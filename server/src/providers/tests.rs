@@ -536,7 +536,7 @@ fn presets_only_send_keys_over_https_to_the_vendors_own_hosts() {
                 assert!(base.starts_with("https://") && list.starts_with("https://"));
             }
             assert_eq!(host(base), host(list), "{base}");
-            assert_eq!(clean_url(base).unwrap(), *base);
+            assert_eq!(clean_url_for(base, &[crate::port()]).unwrap(), *base);
         }
     }
 }
@@ -766,7 +766,10 @@ fn keys_only_go_to_https_or_this_machine() {
         "http://localhost:11434/v1",
         "http://127.0.0.1:8080",
     ] {
-        assert_eq!(clean_url(&format!(" {good}/ ")).unwrap(), good);
+        assert_eq!(
+            clean_url_for(&format!(" {good}/ "), &[crate::port()]).unwrap(),
+            good
+        );
     }
     for bad in [
         "",
@@ -778,7 +781,7 @@ fn keys_only_go_to_https_or_this_machine() {
         "https://user:pass@x.test",
         "https://x.test/?key=1",
     ] {
-        assert!(clean_url(bad).is_err(), "{bad}");
+        assert!(clean_url_for(bad, &[crate::port()]).is_err(), "{bad}");
     }
 }
 #[test]
@@ -1177,14 +1180,35 @@ async fn replacing_a_company_key_without_choices_resets_the_model_options() {
 }
 
 #[test]
+fn cat_and_failover_agree_on_preferred_hidden_and_manual_models() {
+    let listed = [json!({"id":"a"}), json!({"id":"a"}), json!({"id":"b"})];
+    for (preferred, hidden, expected) in [
+        ("a", vec!["a"], "a"),
+        ("manual", vec!["a", "b"], "manual"),
+        ("gone", vec!["a"], "b"),
+        ("gone", vec!["a", "b", "manual"], "a"),
+    ] {
+        let choices = json!({"preferred":preferred,"hidden":hidden,"added":["b","manual"]});
+        for allow_unlisted in [false, true] {
+            assert_eq!(
+                preferred_vendor_model(&listed, Some(&choices), allow_unlisted).as_deref(),
+                Some(expected)
+            );
+        }
+    }
+    let saved = json!({"preferred":"saved"});
+    assert_eq!(preferred_vendor_model(&[], Some(&saved), false), None);
+    assert_eq!(
+        preferred_vendor_model(&[], Some(&saved), true).as_deref(),
+        Some("saved")
+    );
+}
+
+#[test]
 fn a_cli_that_lists_nothing_keeps_the_models_its_owner_hid() {
-    let saved = BTreeMap::from([(
-        "opencode".to_string(),
-        json!({"preferred":null,"hidden":["a","b"],"added":["mine"]}),
-    )]);
-    let like = json!({"efforts":[],"speeds":[]});
+    let saved = json!({"preferred":null,"hidden":["a","b","b"],"added":["mine","mine"]});
     let mut row = json!({"id":"opencode","models":[]});
-    add_choices(&mut row, like.clone(), &saved);
+    add_choices(&mut row, Some(&saved));
     let ids: Vec<&Value> = row["models"]
         .as_array()
         .unwrap()
@@ -1199,7 +1223,7 @@ fn a_cli_that_lists_nothing_keeps_the_models_its_owner_hid() {
         .all(|model| model["listed"] == false));
     // A list that did arrive says what there is.
     let mut row = json!({"id":"opencode","models":[{"id":"c"},{"id":"mine"}]});
-    add_choices(&mut row, like, &saved);
+    add_choices(&mut row, Some(&saved));
     assert_eq!(row["models"].as_array().unwrap().len(), 2);
     assert_eq!(row["models"][1], json!({"id":"mine"}));
 }

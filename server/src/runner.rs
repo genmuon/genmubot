@@ -82,18 +82,8 @@ pub(crate) fn runs_on_windows(provider: &str) -> bool {
     )
 }
 
-/// Whether an API-key vendor turn should automatically execute via Genmubot's built-in
-/// direct HTTP `api-bridge` runtime instead of spawning an external CLI.
-///
-/// Personal CLI subscriptions (`has_vendor == false`) MUST NEVER bypass official CLIs.
-#[cfg(test)]
-pub fn should_use_native_api_bridge(provider: &str, has_vendor: bool, cli_installed: bool) -> bool {
-    has_vendor && matches!(provider, "claude" | "codex") && !cli_installed
-}
-
-/// Vendor-aware variant of [`should_use_native_api_bridge`], additionally enabling zero-CLI
-/// OpenAI-compatible execution for `opencode-console` when the external `opencode` binary is absent,
-/// and ALWAYS executing local loopback runtimes (`ollama` / `lmstudio`) via the built-in `api-bridge`.
+/// Personal subscriptions always use the official CLI. API vendors can fall back to
+/// direct HTTP when their CLI is absent. Local runtimes always use direct HTTP.
 pub fn should_use_native_api_bridge_for_vendor(
     provider: &str,
     vendor_id: Option<&str>,

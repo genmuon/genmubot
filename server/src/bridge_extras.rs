@@ -618,24 +618,7 @@ pub const SUBAGENT_MAX_TASKS_PER_RUN: usize = 16;
 
 /// Returns the longest valid UTF-8 prefix of `text` whose byte length is `<= max_bytes`.
 pub fn utf8_prefix(text: &str, max_bytes: usize) -> &str {
-    if text.len() <= max_bytes {
-        return text;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
-}
-
-fn ceil_char_boundary(text: &str, mut idx: usize) -> usize {
-    if idx >= text.len() {
-        return text.len();
-    }
-    while idx < text.len() && !text.is_char_boundary(idx) {
-        idx += 1;
-    }
-    idx
+    &text[..text.floor_char_boundary(max_bytes)]
 }
 
 /// Smart head+tail tool output compaction: preserves the beginning (~60%) AND the ending (~40%)
@@ -666,15 +649,16 @@ pub fn compact_tool_output(text: &str, max_bytes: usize) -> String {
     let tail_budget = content_budget - head_budget;
 
     let raw_head_end = utf8_prefix(text, head_budget).len();
-    let head_search_start = ceil_char_boundary(text, raw_head_end.saturating_sub(head_budget / 6));
+    let head_search_start = text.ceil_char_boundary(raw_head_end.saturating_sub(head_budget / 6));
     let head_end = text[head_search_start..raw_head_end]
         .rfind('\n')
         .map(|rel| head_search_start + rel)
         .filter(|&pos| pos > 0)
         .unwrap_or(raw_head_end);
 
-    let raw_tail_start =
-        ceil_char_boundary(text, text.len().saturating_sub(tail_budget)).max(head_end);
+    let raw_tail_start = text
+        .ceil_char_boundary(text.len().saturating_sub(tail_budget))
+        .max(head_end);
     let tail_search_end = utf8_prefix(
         text,
         raw_tail_start
@@ -952,22 +936,13 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text.to_owned();
     }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    let mut out = text[..end].to_owned();
+    let mut out = utf8_prefix(text, max_bytes).to_owned();
     out.push_str("\n...[truncated]");
     out
 }
 
 fn decode_html_entity(entity: &str) -> Option<char> {
     match entity {
-        "amp" => Some('&'),
-        "lt" => Some('<'),
-        "gt" => Some('>'),
-        "quot" => Some('"'),
-        "apos" => Some('\''),
         "nbsp" => Some(' '),
         "ndash" => Some('\u{2013}'),
         "mdash" => Some('\u{2014}'),
@@ -975,45 +950,24 @@ fn decode_html_entity(entity: &str) -> Option<char> {
         "copy" => Some('\u{00A9}'),
         "reg" => Some('\u{00AE}'),
         "trade" => Some('\u{2122}'),
-        _ => {
-            let rest = entity.strip_prefix('#')?;
-            let code = if let Some(hex) = rest.strip_prefix('x').or_else(|| rest.strip_prefix('X'))
-            {
-                u32::from_str_radix(hex, 16).ok()?
-            } else {
-                rest.parse::<u32>().ok()?
-            };
-            char::from_u32(code).filter(|&c| c != '\0')
-        }
+        _ => decode_xml_entity(entity),
     }
 }
 
-fn decode_html_entities_str(raw: &str) -> String {
-    let bytes = raw.as_bytes();
+fn decode_entities(raw: &str, decode: fn(&str) -> Option<char>) -> String {
+    let mut pieces = raw.split('&');
     let mut out = String::with_capacity(raw.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'&' {
-            let max_end = (i + 16).min(bytes.len());
-            if let Some(rel_semi) = bytes[i + 1..max_end].iter().position(|&b| b == b';') {
-                let entity = &raw[i + 1..i + 1 + rel_semi];
-                if let Some(ch) = decode_html_entity(entity) {
-                    out.push(ch);
-                    i += rel_semi + 2;
-                    continue;
-                }
+    out.push_str(pieces.next().unwrap_or_default());
+    for piece in pieces {
+        if let Some((name, rest)) = piece.split_once(';') {
+            if let Some(ch) = (name.len() <= 14).then(|| decode(name)).flatten() {
+                out.push(ch);
+                out.push_str(rest);
+                continue;
             }
-            out.push('&');
-            i += 1;
-        } else {
-            let next = bytes[i + 1..]
-                .iter()
-                .position(|&b| b == b'&')
-                .map(|p| i + 1 + p)
-                .unwrap_or(bytes.len());
-            out.push_str(&raw[i..next]);
-            i = next;
         }
+        out.push('&');
+        out.push_str(piece);
     }
     out
 }
@@ -1364,7 +1318,7 @@ fn find_html_attr(tag_attrs: &str, mut match_name: impl FnMut(&str) -> bool) -> 
             None
         };
         if match_name(name) {
-            return value.map(decode_html_entities_str);
+            return value.map(|raw| decode_entities(raw, decode_html_entity));
         }
     }
     None
@@ -1810,24 +1764,9 @@ impl BoundedOutput {
     }
 
     fn push_str(&mut self, s: &str) {
-        if s.is_empty() {
-            return;
-        }
-        if self.buf.len() >= self.limit {
-            self.truncated = true;
-            return;
-        }
-        let remaining = self.limit - self.buf.len();
-        if s.len() <= remaining {
-            self.buf.push_str(s);
-        } else {
-            let mut end = remaining;
-            while end > 0 && !s.is_char_boundary(end) {
-                end -= 1;
-            }
-            self.buf.push_str(&s[..end]);
-            self.truncated = true;
-        }
+        let take = utf8_prefix(s, self.remaining());
+        self.buf.push_str(take);
+        self.truncated |= take.len() < s.len();
     }
 
     fn push(&mut self, ch: char) {
@@ -1836,24 +1775,14 @@ impl BoundedOutput {
     }
 }
 
-fn truncate_utf8_raw(text: &str, max_bytes: usize) -> (&str, bool) {
-    if text.len() <= max_bytes {
-        return (text, false);
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    (&text[..end], true)
+fn cap_document(mut text: String, parser_truncated: bool, max_bytes: usize) -> ExtractedDocument {
+    let truncated = parser_truncated || text.len() > max_bytes;
+    text.truncate(text.floor_char_boundary(max_bytes));
+    ExtractedDocument { text, truncated }
 }
 
 fn finalize_extracted(raw: String, parser_truncated: bool, max_bytes: usize) -> ExtractedDocument {
-    let cleaned = normalize_office_lines(&raw);
-    let (sliced, cut) = truncate_utf8_raw(&cleaned, max_bytes);
-    ExtractedDocument {
-        text: sliced.to_owned(),
-        truncated: parser_truncated || cut,
-    }
+    cap_document(normalize_office_lines(&raw), parser_truncated, max_bytes)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2074,36 +2003,6 @@ fn decode_xml_entity(entity: &str) -> Option<char> {
     }
 }
 
-fn decode_xml_entities(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = String::with_capacity(raw.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'&' {
-            let max_end = (i + 16).min(bytes.len());
-            if let Some(rel_semi) = bytes[i + 1..max_end].iter().position(|&b| b == b';') {
-                let entity = &raw[i + 1..i + 1 + rel_semi];
-                if let Some(ch) = decode_xml_entity(entity) {
-                    out.push(ch);
-                    i += rel_semi + 2;
-                    continue;
-                }
-            }
-            out.push('&');
-            i += 1;
-        } else {
-            let next = bytes[i + 1..]
-                .iter()
-                .position(|&b| b == b'&')
-                .map(|p| i + 1 + p)
-                .unwrap_or(bytes.len());
-            out.push_str(&raw[i..next]);
-            i = next;
-        }
-    }
-    out
-}
-
 fn xml_local_name(tag: &str) -> &str {
     tag.rsplit_once(':').map_or(tag, |(_, local)| local)
 }
@@ -2312,7 +2211,7 @@ fn extract_word_or_slide_xml(xml: &str, handle_cr: bool, out: &mut BoundedOutput
                 _ => {}
             },
             XmlToken::Text(raw) if in_t => {
-                let decoded = decode_xml_entities(raw);
+                let decoded = decode_entities(raw, decode_xml_entity);
                 if !decoded.is_empty() {
                     out.push_str(&decoded);
                     if let Some(last) = cell_has_text_stack.last_mut() {
@@ -2432,7 +2331,7 @@ fn parse_xlsx_shared_strings(xml: &str) -> Vec<String> {
                 _ => {}
             },
             XmlToken::Text(raw) if in_si && !in_rph && in_t => {
-                current.push_str(&decode_xml_entities(raw));
+                current.push_str(&decode_entities(raw, decode_xml_entity));
             }
             XmlToken::CData(raw) if in_si && !in_rph && in_t => {
                 current.push_str(raw);
@@ -2694,28 +2593,20 @@ fn parse_xlsx_sheet_rows(xml: &str, shared_strings: &[String], out: &mut Bounded
                 }
                 _ => {}
             },
-            XmlToken::Text(raw) if in_cell && (in_v || (in_is && !in_rph && in_t)) => {
-                let cap = out.remaining().saturating_sub(row_bytes).saturating_add(64);
-                let decoded = decode_xml_entities(raw);
-                if cell_buf.len() + decoded.len() <= cap {
-                    cell_buf.push_str(&decoded);
+            XmlToken::Text(raw) | XmlToken::CData(raw)
+                if in_cell && (in_v || (in_is && !in_rph && in_t)) =>
+            {
+                let decoded;
+                let text = if matches!(tok, XmlToken::Text(_)) && raw.contains('&') {
+                    decoded = decode_entities(raw, decode_xml_entity);
+                    &decoded
                 } else {
-                    let take = cap.saturating_sub(cell_buf.len());
-                    let (slice, _) = truncate_utf8_raw(&decoded, take);
-                    cell_buf.push_str(slice);
-                    cell_buf_truncated = true;
-                }
-            }
-            XmlToken::CData(raw) if in_cell && (in_v || (in_is && !in_rph && in_t)) => {
+                    raw
+                };
                 let cap = out.remaining().saturating_sub(row_bytes).saturating_add(64);
-                if cell_buf.len() + raw.len() <= cap {
-                    cell_buf.push_str(raw);
-                } else {
-                    let take = cap.saturating_sub(cell_buf.len());
-                    let (slice, _) = truncate_utf8_raw(raw, take);
-                    cell_buf.push_str(slice);
-                    cell_buf_truncated = true;
-                }
+                let take = utf8_prefix(text, cap.saturating_sub(cell_buf.len()));
+                cell_buf.push_str(take);
+                cell_buf_truncated |= take.len() < text.len();
             }
             _ => {}
         }
@@ -2777,11 +2668,7 @@ fn extract_xlsx_text(bytes: &[u8], max_bytes: usize) -> Result<ExtractedDocument
     if !wrote_sheet {
         return Err("XLSX archive contains no readable worksheets".into());
     }
-    let (sliced, cut) = truncate_utf8_raw(&out.buf, max_bytes);
-    Ok(ExtractedDocument {
-        text: sliced.to_owned(),
-        truncated: out.truncated || cut,
-    })
+    Ok(cap_document(out.buf, out.truncated, max_bytes))
 }
 
 fn parse_pptx_slides_from_presentation(
@@ -2915,11 +2802,7 @@ fn extract_pptx_text(bytes: &[u8], max_bytes: usize) -> Result<ExtractedDocument
             }
         }
     }
-    let (sliced, cut) = truncate_utf8_raw(&out.buf, max_bytes);
-    Ok(ExtractedDocument {
-        text: sliced.to_owned(),
-        truncated: out.truncated || cut,
-    })
+    Ok(cap_document(out.buf, out.truncated, max_bytes))
 }
 
 fn decode_winansi_byte(b: u8) -> Option<char> {

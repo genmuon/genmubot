@@ -1536,7 +1536,6 @@ struct SseAssembler {
     stream_error: Option<String>,
     block_reason: Option<String>,
     finish_reason: Option<String>,
-    call_counter: usize,
     msg_id: String,
     started_message: bool,
     open_block: Option<(i64, &'static str)>,
@@ -1552,41 +1551,33 @@ impl SseAssembler {
     }
 
     fn feed_bytes(&mut self, chunk: &[u8], out: &mut Vec<Value>) -> Result<(), String> {
-        let mut rest = chunk;
-        while !rest.is_empty() {
-            if let Some(pos) = rest.iter().position(|&b| b == b'\n') {
-                let piece = &rest[..pos];
-                if self.buf.len().saturating_add(piece.len()) > MAX_SSE_LINE_BYTES {
-                    self.buf.clear();
-                    return Err("SSE event line exceeded 4 MiB limit".into());
-                }
-                self.buf.extend_from_slice(piece);
-                let mut line = std::mem::take(&mut self.buf);
-                while matches!(line.last(), Some(b'\n' | b'\r')) {
-                    line.pop();
-                }
-                self.process_line(&line, out);
-                rest = &rest[pos + 1..];
-            } else {
-                if self.buf.len().saturating_add(rest.len()) > MAX_SSE_LINE_BYTES {
-                    self.buf.clear();
-                    return Err("SSE event line exceeded 4 MiB limit".into());
-                }
-                self.buf.extend_from_slice(rest);
-                break;
+        for piece in chunk.split_inclusive(|b| *b == b'\n') {
+            let line = piece.strip_suffix(b"\n");
+            let bytes = line.unwrap_or(piece);
+            if self.buf.len().saturating_add(bytes.len()) > MAX_SSE_LINE_BYTES {
+                self.buf.clear();
+                return Err("SSE event line exceeded 4 MiB limit".into());
+            }
+            self.buf.extend_from_slice(bytes);
+            if line.is_some() {
+                self.flush_line(out);
             }
         }
         Ok(())
     }
 
-    fn finish_stream(&mut self, out: &mut Vec<Value>) {
-        if !self.buf.is_empty() {
-            let mut line = std::mem::take(&mut self.buf);
-            while matches!(line.last(), Some(b'\n' | b'\r')) {
-                line.pop();
-            }
-            self.process_line(&line, out);
+    fn flush_line(&mut self, out: &mut Vec<Value>) {
+        let mut line = std::mem::take(&mut self.buf);
+        while line.last() == Some(&b'\r') {
+            line.pop();
         }
+        self.process_line(&line, out);
+        line.clear();
+        self.buf = line;
+    }
+
+    fn finish_stream(&mut self, out: &mut Vec<Value>) {
+        self.flush_line(out);
         self.close_open_block(out);
         if self.started_message {
             out.push(json!({
@@ -1715,13 +1706,9 @@ impl SseAssembler {
             return;
         };
         for part in parts {
-            let sig = part
-                .get("thoughtSignature")
-                .map(|v| ("thoughtSignature", v.clone()))
-                .or_else(|| {
-                    part.get("thought_signature")
-                        .map(|v| ("thought_signature", v.clone()))
-                });
+            let sig = ["thoughtSignature", "thought_signature"]
+                .into_iter()
+                .find(|key| part.get(*key).is_some());
 
             if let Some(fc) = part.get("functionCall").and_then(Value::as_object) {
                 let name = fc
@@ -1733,8 +1720,7 @@ impl SseAssembler {
                     continue;
                 }
                 let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
-                self.call_counter += 1;
-                let id = format!("{}-call-{}", self.msg_id, self.call_counter);
+                let id = format!("{}-call-{}", self.msg_id, self.function_calls.len() + 1);
                 self.function_calls.push(FunctionCall { id, name, args });
                 // Preserve exact part verbatim (including thoughtSignature / thought_signature!).
                 self.model_parts.push(part.clone());
@@ -1750,35 +1736,23 @@ impl SseAssembler {
                     self.answer_text.push_str(text);
                     self.emit_delta("text", text, out);
                 }
-                // Merge consecutive text parts of the same kind only if neither has a conflicting
-                // thoughtSignature; otherwise keep/attach thoughtSignature verbatim!
-                let merged = if let Some(last) = self.model_parts.last_mut() {
-                    let same_kind = last.get("functionCall").is_none()
-                        && last.get("text").is_some()
-                        && (last["thought"] == true) == is_thought;
-                    let last_has_sig = last.get("thoughtSignature").is_some()
-                        || last.get("thought_signature").is_some();
-                    if same_kind && !last_has_sig {
-                        if let Some(existing) =
-                            last.get("text").and_then(Value::as_str).map(str::to_owned)
-                        {
-                            last["text"] = json!(format!("{existing}{text}"));
-                            if let Some((k, v)) = sig.clone() {
-                                last[k] = v;
-                            }
-                            true
-                        } else {
-                            false
+                // A signature closes a part. Append in place so a long stream never
+                // copies its entire accumulated answer for each incoming delta.
+                if let Some(last) = self.model_parts.last_mut().filter(|last| {
+                    last.get("functionCall").is_none()
+                        && (last["thought"] == true) == is_thought
+                        && last.get("thoughtSignature").is_none()
+                        && last.get("thought_signature").is_none()
+                }) {
+                    if let Some(Value::String(existing)) = last.get_mut("text") {
+                        existing.push_str(text);
+                        if let Some(key) = sig {
+                            last[key] = part[key].clone();
                         }
-                    } else {
-                        false
+                        continue;
                     }
-                } else {
-                    false
-                };
-                if !merged {
-                    self.model_parts.push(part.clone());
                 }
+                self.model_parts.push(part.clone());
             } else if sig.is_some() {
                 // Standalone thoughtSignature part: preserve verbatim in model history!
                 self.model_parts.push(part.clone());
@@ -1823,16 +1797,7 @@ fn scrub_error(text: &str, secrets: &[String]) -> String {
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
-    let trimmed = single_line.trim();
-    if trimmed.len() <= 300 {
-        trimmed.to_owned()
-    } else {
-        let mut end = 300;
-        while end > 0 && !trimmed.is_char_boundary(end) {
-            end -= 1;
-        }
-        trimmed[..end].to_owned()
-    }
+    crate::bridge_extras::utf8_prefix(single_line.trim(), 300).to_owned()
 }
 
 fn extract_api_error_message(body: &str, secrets: &[String]) -> String {
@@ -3349,6 +3314,37 @@ dK0Hj/rEB9f6KPUBp4Kys8U=
         assert_eq!(totals.input_tokens, 100);
         assert_eq!(totals.cache_read_input_tokens, 20);
         assert_eq!(totals.output_tokens, 40);
+    }
+
+    #[test]
+    fn streamed_text_preserves_signed_part_boundaries() {
+        let mut stream = SseAssembler::new("sample".into());
+        let mut events = Vec::new();
+        let text = "abc界";
+        let delta = json!({"candidates":[{"content":{"parts":[{"text":text}]}}]});
+        for _ in 0..1024 {
+            events.clear();
+            stream.process_chunk(&delta, &mut events);
+        }
+        stream.process_chunk(
+            &json!({"candidates":[{"content":{"parts":[
+                {"text":"!", "thought_signature":"a"},
+                {"text":"next"}, {"text":"?", "thoughtSignature":"b"},
+                {"thought":true,"text":"note"}, {"text":"end"}
+            ]}}]}),
+            &mut events,
+        );
+        let first = text.repeat(1024);
+        assert_eq!(stream.answer_text, format!("{first}!next?end"));
+        assert_eq!(
+            stream.model_parts,
+            [
+                json!({"text":format!("{first}!"),"thought_signature":"a"}),
+                json!({"text":"next?", "thoughtSignature":"b"}),
+                json!({"thought":true,"text":"note"}),
+                json!({"text":"end"}),
+            ]
+        );
     }
 
     #[test]

@@ -2780,7 +2780,11 @@ fn should_use_native_api_bridge_exhaustive_matrix_never_bypasses_subscriptions()
     for provider in providers {
         for has_vendor in [false, true] {
             for cli_installed in [false, true] {
-                let got = should_use_native_api_bridge(provider, has_vendor, cli_installed);
+                let got = should_use_native_api_bridge_for_vendor(
+                    provider,
+                    has_vendor.then_some("custom"),
+                    cli_installed,
+                );
                 let expected =
                     has_vendor && matches!(provider, "claude" | "codex") && !cli_installed;
                 assert_eq!(
