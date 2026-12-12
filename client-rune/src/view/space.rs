@@ -4270,24 +4270,28 @@ mod tests {
         let search = rt.presented("space-search").unwrap().0;
         assert!(title[0] + title[2] <= search[0], "{title:?} {search:?}");
 
-        // A short folder above gives way before this folder's name loses a character.
-        let mut widths = |above: &str, here: &str| {
-            let (above, here) = (above.to_owned(), here.to_owned());
-            rt.update(move |s, _| {
-                let n = s.space.trail.len();
-                s.space.trail[n - 2].1 = above;
-                s.space.trail[n - 1].1 = here;
-            });
+        // Measure the spare room with both names visible. The same names can fit in
+        // the default pane on one platform and need truncation on another.
+        rt.update(|s, _| {
+            let n = s.space.trail.len();
+            s.space.trail[n - 2].1 = "资料空间".into();
+            s.space.trail[n - 1].1 = "第三季度汇总报告".into();
+            s.island_dock.panel.right += 140.0;
+        });
+        let mut widths = |cut: f32| {
+            rt.update(move |s, _| s.island_dock.panel.right -= cut);
             rt.frame(0.0);
             rt.settle_all();
             rt.frame(0.0);
-            let width = |key| rt.presented(key).unwrap().0[2];
-            (width("space-back"), width("space-title"))
+            let row = rt.presented("space-crumbs-row").unwrap().0;
+            let title = rt.presented("space-title").unwrap().0;
+            let spare = row[0] + row[2] - title[0] - title[2];
+            (rt.presented("space-back").unwrap().0[2], title[2], spare)
         };
-        let here = "第三季度汇总";
-        let (back, _) = widths("资料空间", "甲");
-        let (_, whole) = widths("甲", here);
-        let (squeezed, kept) = widths("资料空间", here);
+        // The folder above gives way before this folder's name loses a character.
+        let (back, whole, spare) = widths(0.0);
+        let (squeezed, kept, _) = widths(spare + 16.0);
+        assert!(squeezed >= 28.0, "{squeezed}");
         assert!(squeezed < back - 1.0, "{squeezed} {back}");
         assert!(kept >= whole - 0.5, "{kept} {whole}");
     }
