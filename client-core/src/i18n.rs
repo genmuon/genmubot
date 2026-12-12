@@ -530,7 +530,7 @@ fn fill(line: &str, values: &[&str]) -> String {
 }
 
 // Native update errors have fixed safe captions. An HTTP status means nothing to most people,
-// so it stays in the updater log and every status gets the same plain caption.
+// so it stays in the updater's stderr diagnostics and every status gets the same plain caption.
 fn update_error(text: &str) -> Option<&'static str> {
     if !matches!(
         text.as_bytes().first(),

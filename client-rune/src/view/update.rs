@@ -359,13 +359,16 @@ pub(super) fn content(s: &State, k: &Kit, width: f32) -> Option<El> {
             tr("软件更新"),
         ));
     }
-    let mut content = row()
-        .w(width)
-        .min_h(52.0)
-        .padding(12.0)
-        .gap(12.0)
-        .center_y()
-        .child(words);
+    // The startup gate is too narrow to set a retry key beside a long reason; it goes under it.
+    let mut content = if s.startup_update {
+        col().items_start().child(words.w_full())
+    } else {
+        row().center_y().child(words)
+    }
+    .w(width)
+    .min_h(52.0)
+    .padding(12.0)
+    .gap(12.0);
     if let Some((label, command)) = action {
         content = content.child(
             crate::theme::Button::new(label)
@@ -952,6 +955,21 @@ mod tests {
         let gate = startup_window(Some(UpdateNotice::Failed(long.clone())), 390.0);
         let card = window(Some(UpdateNotice::Failed(long)), 390.0);
         assert!(height(&gate) > height(&card) * 1.4);
+    }
+
+    #[test]
+    fn the_startup_gate_puts_its_retry_key_under_the_reason() {
+        let rt = startup_window(Some(UpdateNotice::Failed("x".into())), 390.0);
+        let elements = rt.elements();
+        let rect = |key: &str| {
+            elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap()
+                .rect
+        };
+        let (detail, retry) = (rect("desktop-update-detail"), rect("desktop-update-action"));
+        assert!(retry[1] >= detail[1] + detail[3], "{retry:?} {detail:?}");
     }
 
     #[test]
