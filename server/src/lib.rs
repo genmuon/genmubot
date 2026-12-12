@@ -521,22 +521,28 @@ pub fn store_event(c: &Connection, id: &str, kind: &str, data: Value) -> rusqlit
         .execute(params![id, kind, data.to_string()])?;
     Ok(c.last_insert_rowid())
 }
+const TASK_SELECT: &str = "SELECT t.id,t.bot_id,t.prompt,t.status,t.created_at,t.updated_at,tc.provider,tc.project,ta.access
+    FROM tasks t JOIN task_context tc ON tc.task_id=t.id
+    LEFT JOIN task_access ta ON ta.task_id=t.id";
+
+fn task_row(r: &rusqlite::Row) -> rusqlite::Result<Value> {
+    Ok(json!({
+        "id": r.get::<_,String>(0)?,
+        "bot_id": r.get::<_,String>(1)?,
+        "prompt": r.get::<_,String>(2)?,
+        "status": r.get::<_,String>(3)?,
+        "created_at": r.get::<_,String>(4)?,
+        "updated_at": r.get::<_,String>(5)?,
+        "provider": r.get::<_,String>(6)?,
+        "project": r.get::<_,String>(7)?,
+        "access": r.get::<_,Option<String>>(8)?,
+    }))
+}
+
 pub fn task(c: &Connection, id: &str) -> rusqlite::Result<Value> {
-    let mut value = c.query_row(
-        "SELECT id,bot_id,prompt,status,created_at,updated_at FROM tasks WHERE id=?1",
-        [id],
-        task_row,
-    )?;
-    let (provider, project, _) = task_context::get(c, id)?;
-    value["provider"] = json!(provider);
-    value["project"] = json!(project);
-    value["access"] = json!(c
-        .query_row(
-            "SELECT access FROM task_access WHERE task_id=?1",
-            [id],
-            |r| { r.get::<_, String>(0) }
-        )
-        .optional()?);
+    let mut value = c
+        .prepare_cached(&format!("{TASK_SELECT} WHERE t.id=?1"))?
+        .query_row([id], task_row)?;
     value["active_descendants"] = json!(fleet::active_descendants(c, id)?);
     if let Some(files) = checkpoints::live(id) {
         value["changing"] = files;
@@ -548,29 +554,13 @@ pub fn tasks_batch(c: &Connection, ids: &[&str]) -> rusqlite::Result<Vec<Value>>
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let mut stmt = c.prepare_cached(
-        "SELECT t.id,t.bot_id,t.prompt,t.status,t.created_at,t.updated_at,tc.provider,tc.project,ta.access
-         FROM tasks t
-         JOIN task_context tc ON tc.task_id=t.id
-         LEFT JOIN task_access ta ON ta.task_id=t.id
-         WHERE t.id IN (SELECT value FROM json_each(?1))",
-    )?;
-    let mut by_id: HashMap<String, Value> = HashMap::with_capacity(ids.len());
-    let mut rows = stmt.query([json!(ids).to_string()])?;
+    let mut stmt = c.prepare_cached(&format!(
+        "{TASK_SELECT} WHERE t.id IN (SELECT value FROM json_each(?1))"
+    ))?;
+    let mut by_id = HashMap::with_capacity(ids.len());
+    let mut rows = stmt.query([serde_json::to_string(ids).unwrap()])?;
     while let Some(r) = rows.next()? {
-        let id: String = r.get(0)?;
-        let value = json!({
-            "id": id,
-            "bot_id": r.get::<_, String>(1)?,
-            "prompt": r.get::<_, String>(2)?,
-            "status": r.get::<_, String>(3)?,
-            "created_at": r.get::<_, String>(4)?,
-            "updated_at": r.get::<_, String>(5)?,
-            "provider": r.get::<_, String>(6)?,
-            "project": r.get::<_, String>(7)?,
-            "access": r.get::<_, Option<String>>(8)?,
-        });
-        by_id.insert(id, value);
+        by_id.insert(r.get::<_, String>(0)?, task_row(r)?);
     }
     let descendants = fleet::active_descendants_batch(c, ids)?;
     let mut live = checkpoints::live_batch(ids);
@@ -586,11 +576,6 @@ pub fn tasks_batch(c: &Connection, ids: &[&str]) -> rusqlite::Result<Vec<Value>>
         out.push(value);
     }
     Ok(out)
-}
-fn task_row(r: &rusqlite::Row) -> rusqlite::Result<Value> {
-    Ok(
-        json!({"id":r.get::<_,String>(0)?,"bot_id":r.get::<_,String>(1)?,"prompt":r.get::<_,String>(2)?,"status":r.get::<_,String>(3)?,"created_at":r.get::<_,String>(4)?,"updated_at":r.get::<_,String>(5)?}),
-    )
 }
 pub async fn bootstrap(State(a): State<App>) -> ApiResult {
     settings::place_currency(&a).await;
@@ -750,9 +735,6 @@ fn task_bot(c: &Connection, id: &str) -> rusqlite::Result<Option<String>> {
 }
 async fn events(State(a): State<App>, Path(id): Path<String>, Query(q): Query<After>) -> ApiResult {
     let c = a.read_db();
-    if let Some(bot) = task_bot(&c, &id)? {
-        quota::task(&a, &c, &bot, &id)?;
-    }
     let mut s=c.prepare("SELECT id,task_id,kind,data,created_at FROM events WHERE task_id=?1 AND id>?2 ORDER BY id LIMIT 500")?;
     let events=s.query_map(params![id,q.after],|r|{let data:String=r.get(3)?;Ok(json!({"id":r.get::<_,i64>(0)?,"task_id":r.get::<_,String>(1)?,"kind":r.get::<_,String>(2)?,"data":serde_json::from_str::<Value>(&data).unwrap_or(json!({"text":data})),"created_at":r.get::<_,String>(4)?}))})?.collect::<Result<Vec<_>,_>>()?;
     Ok(Json(json!({"events":events})))
@@ -855,15 +837,7 @@ pub async fn stop(State(a): State<App>, Path(id): Path<String>, headers: HeaderM
         };
         let mut bots = halt(&a, &tx, &id)?;
         bots.extend(rooms::hush(&a, &tx, &id)?);
-        let stopped = match quota::task(&a, &tx, &bot, &id) {
-            Ok(()) => task(&tx, &id)?,
-            Err(ApiError(StatusCode::PAYMENT_REQUIRED, _)) => {
-                let status: String =
-                    tx.query_row("SELECT status FROM tasks WHERE id=?1", [&id], |r| r.get(0))?;
-                json!({"id":id,"status":status})
-            }
-            Err(error) => return Err(error),
-        };
+        let stopped = task(&tx, &id)?;
         tx.commit()?;
         (stopped, bot, bots, thread)
     };
@@ -2324,13 +2298,6 @@ fn claim_and_plan_turn(
     if task(&c, id).ok().is_none_or(|t| t["status"] != "queued") {
         return None;
     }
-    if let Err(error) = quota::task(a, &c, bot, id) {
-        if let Err(storage) = quota::stop_queued(&c, id, &error.1) {
-            drop(c);
-            pause_for_storage_failure(a, &storage);
-        }
-        return None;
-    }
     // Take the starting ceiling. Connector revocations can narrow it during the run.
     let (access, connectors) =
         bot_config::run_settings(&c, bot).unwrap_or((runner::Access::ReadOnly, Some(Vec::new())));
@@ -3115,7 +3082,7 @@ async fn run_turn_engine_loop(
             stop_rx.clone(),
             sink,
         );
-        result = quota::guard_run(a, bot, id, ran).await;
+        result = ran.await;
         // What the engine found of the owner's key shows in settings.
         // Company keys are the entry's to check; local key-optional vendors never mark KEY_REJECTED.
         let active_vendor = took

@@ -268,6 +268,17 @@ async fn a_finished_parent_can_cancel_descendants_and_their_approvals() {
     )
     .unwrap();
     let action = approvals::create(&a, &c, "c", &grandchild, &request).unwrap();
+    let counts = approvals::pending_counts(&c).unwrap();
+    for bot in ["a", "b", "c"] {
+        assert_eq!(counts[bot], 1);
+        assert_eq!(approvals::pending_count(&c, bot).unwrap(), 1);
+        let cards = approvals::in_thread(&a, &c, bot, "").unwrap();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0]["id"], action["id"]);
+        assert!(approvals::in_thread(&a, &c, bot, "other")
+            .unwrap()
+            .is_empty());
+    }
     c.execute("UPDATE tasks SET status='completed' WHERE id='t'", [])
         .unwrap();
     let a = app(c);

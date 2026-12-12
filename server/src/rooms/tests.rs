@@ -1034,27 +1034,16 @@ async fn room_speaking_modes_persist_and_control_routing_handoffs_and_brief() {
     assert_eq!(first_bot, "a");
     assert_eq!(rest_queue, "b,c");
 
-    // Creating a room with an explicit initial mode saves it immediately (fresh DB for 1-group quota).
-    let fresh_c = Connection::open_in_memory().unwrap();
-    init_db(&fresh_c).unwrap();
-    for id in ["a", "b"] {
-        fresh_c
-            .execute(
-                "INSERT INTO bots(id,name,provider,project) VALUES(?1,?1,'codex',?2)",
-                params![id, _dir.path().to_str().unwrap()],
-            )
-            .unwrap();
-    }
-    let fresh_a = app(fresh_c);
+    // A second room on the same workbench can have its own initial mode.
     let req: NewRoom = serde_json::from_value(json!({
         "name": "有序群",
         "members": ["a", "b"],
         "mode": MODE_ROUND_ROBIN,
     }))
     .unwrap();
-    let created = create(State(fresh_a.clone()), Json(req)).await.unwrap().0;
+    let created = create(State(a.clone()), Json(req)).await.unwrap().0;
     assert_eq!(created["room_mode"], MODE_ROUND_ROBIN);
-    let listed = bot_workbench::all(&fresh_a, &fresh_a.db()).unwrap();
+    let listed = bot_workbench::all(&a, &a.db()).unwrap();
     let room_entry = listed
         .iter()
         .find(|item| item["id"] == created["id"])
@@ -1100,7 +1089,7 @@ async fn room_summarize_targets_chosen_member_with_max_hops_and_validates_inputs
     .await
     .is_err());
 
-    // Default target ("chat") from empty JSON picks first non-sleeping member ("a") and sets hops = MAX_HOPS.
+    // Default target ("chat") from empty JSON picks first member ("a") and sets hops = MAX_HOPS.
     let default_req: SummarizeRequest = serde_json::from_value(json!({})).unwrap();
     let res = summarize(State(a.clone()), Path(room.clone()), Json(default_req))
         .await

@@ -70,11 +70,7 @@ pub async fn search(
         String::new()
     };
 
-    let project = {
-        let c = a.db.lock().unwrap();
-        quota::execution(&a, &c, &bot, None)?;
-        workspace(&a, &c, &bot)?
-    };
+    let project = workspace(&a, &a.db(), &bot)?;
 
     let work_root = if shared
         && !effective_thread.is_empty()

@@ -168,7 +168,6 @@ fn inviting_room(
     if !current.iter().any(|(id, _)| id == bot) || fleet::stopped(c, task)? {
         return Err(conflict("发起邀请的 Bot 已退出群聊或停止任务。"));
     }
-    quota::task(a, c, bot, task)?;
     Ok(InvitationRoom {
         id: room,
         title,
@@ -231,7 +230,6 @@ pub fn request_invite(a: &App, bot: &str, task: &str, name: &str) -> ApiResult {
     let mut ids: Vec<String> = current.into_iter().map(|(id, _)| id).collect();
     ids.push(id.clone());
     valid(a, &tx, &ids)?;
-    quota::execution(a, &tx, &id, Some(&room))?;
 
     let request = connectors::Request {
         connector: INVITATION.into(),
@@ -294,7 +292,6 @@ pub fn join_approved(
     let mut ids: Vec<String> = current.into_iter().map(|(id, _)| id).collect();
     ids.push(id.to_owned());
     valid(a, &tx, &ids)?;
-    quota::execution(a, &tx, id, Some(&room))?;
     tx.execute(
         "INSERT INTO room_members(room_id,bot_id,position) SELECT ?1,?2,COALESCE(MAX(position),-1)+1 FROM room_members WHERE room_id=?1",
         params![room, id],
@@ -316,7 +313,6 @@ pub struct NewRoom {
 pub async fn create(State(a): State<App>, Json(r): Json<NewRoom>) -> ApiResult {
     let mode = r.mode.as_deref().map(valid_mode).transpose()?;
     let mut c = a.db.lock().unwrap();
-    quota::create(&a, &c, quota::Kind::Group)?;
     valid(&a, &c, &r.members)?;
     let id = Uuid::new_v4().to_string();
     let name = match r.name.trim() {
@@ -435,10 +431,6 @@ pub async fn summarize(
             return Err(bad("这不是群聊"));
         }
         let current = members(&c, &id)?;
-        let sleeping = quota::sleeping(&a, &c)?;
-        if sleeping.iter().any(|s| s == &id) {
-            quota::execution(&a, &c, &id, Some(&id))?;
-        }
         let chosen_bot = match r.bot_id.as_deref() {
             Some(bot_id) => {
                 if !current.iter().any(|(m, _)| m == bot_id) {
@@ -449,9 +441,7 @@ pub async fn summarize(
             }
             None => current
                 .iter()
-                .find(|(m, _)| {
-                    !sleeping.iter().any(|s| s == m) && can_summarize(&a, &c, m, target).is_ok()
-                })
+                .find(|(m, _)| can_summarize(&a, &c, m, target).is_ok())
                 .map(|(m, _)| m.clone())
                 .ok_or_else(|| {
                     if target == "space" && a.hooks.policy().read_only(&a) {
@@ -462,7 +452,6 @@ pub async fn summarize(
                 })?,
         };
         let tx = c.transaction()?;
-        quota::execution(&a, &tx, &chosen_bot, Some(&id))?;
         if !active(&tx, &id)?.is_empty() {
             return Err(conflict("请等这段对话的回复结束"));
         }

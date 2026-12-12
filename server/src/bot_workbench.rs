@@ -131,11 +131,6 @@ pub fn record_event(
     }
     Ok(None)
 }
-fn bot_row(r: &rusqlite::Row) -> rusqlite::Result<Value> {
-    Ok(
-        json!({"id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?,"provider":r.get::<_,String>(2)?,"project":r.get::<_,String>(3)?,"created_at":r.get::<_,String>(4)?}),
-    )
-}
 pub fn bot(a: &crate::App, c: &Connection, id: &str) -> Result<Value, ApiError> {
     let main = a
         .hooks
@@ -158,59 +153,37 @@ pub fn bot_with_main(
             crate::hooks::WORK_PURGING.into(),
         ));
     }
-    let sql = format!(
-        "SELECT b.id,b.name,b.provider,b.project,b.created_at,{} FROM bots b LEFT JOIN bot_metadata m ON m.bot_id=b.id WHERE b.id=?1 AND m.deleted_at IS NULL",
-        bot_config::BotMeta::JOINED_COLUMNS
-    );
-    let (value, meta) = c
-        .query_row(&sql, [id], |r| {
-            Ok((bot_row(r)?, bot_config::BotMeta::from_joined_row(r, 5)?))
-        })
+    let value = c
+        .prepare_cached(&format!("{} AND b.id=?1", bot_config::BOT_SELECT))?
+        .query_row([id], |r| bot_config::bot_row(a, r))
         .map_err(|e| match e {
             rusqlite::Error::QueryReturnedNoRows => {
                 ApiError(StatusCode::NOT_FOUND, "找不到这个 Bot".into())
             }
             other => other.into(),
         })?;
-    let (mut bot, _) = bot_config::enrich_batched(a, c, value, main, Some(meta), None, false)?;
-    quota_view(&mut bot, &quota::sleeping(a, c)?);
-    Ok(bot)
-}
-
-fn quota_view(bot: &mut Value, sleeping: &[String]) {
-    let asleep = bot["id"]
-        .as_str()
-        .is_some_and(|id| sleeping.iter().any(|item| item == id));
-    bot["sleeping"] = json!(asleep);
-    if asleep {
-        bot["last_preview"] = json!("");
-    }
+    Ok(bot_config::enrich_batched(a, c, value, main, None)?)
 }
 
 pub fn all(a: &crate::App, c: &Connection) -> rusqlite::Result<Vec<Value>> {
     let batch = bot_config::BatchData::load(a, c)?;
-    all_inner(a, c, &batch, false).map(|rows| rows.into_iter().map(|(bot, _)| bot).collect())
+    all_inner(a, c, &batch).map(|rows| rows.into_iter().map(|(bot, _)| bot).collect())
 }
 
 fn all_inner(
     a: &crate::App,
     c: &Connection,
     batch: &bot_config::BatchData,
-    compute_latest_msg: bool,
 ) -> rusqlite::Result<Vec<(Value, Option<String>)>> {
-    let sql = format!(
-        "SELECT b.id,b.name,b.provider,b.project,b.created_at,{} FROM bots b LEFT JOIN bot_metadata m ON m.bot_id=b.id WHERE m.deleted_at IS NULL ORDER BY b.created_at,b.rowid",
-        bot_config::BotMeta::JOINED_COLUMNS
-    );
-    let mut q = c.prepare_cached(&sql)?;
-    let sleeping = quota::sleeping(a, c)?;
+    let mut q = c.prepare_cached(&format!(
+        "{} ORDER BY b.created_at,b.rowid",
+        bot_config::BOT_SELECT
+    ))?;
     let shared = a.hooks.policy().shared(a);
     let rows = q
-        .query_map([], |r| {
-            Ok((bot_row(r)?, bot_config::BotMeta::from_joined_row(r, 5)?))
-        })?
+        .query_map([], |r| bot_config::bot_row(a, r))?
         .map(|r| {
-            let (value, meta) = r?;
+            let value = r?;
             let main = shared
                 .then(|| {
                     a.hooks
@@ -218,17 +191,8 @@ fn all_inner(
                         .central_main_thread(a, value["id"].as_str().unwrap())
                 })
                 .transpose()?;
-            let (mut bot, latest_msg) = bot_config::enrich_batched(
-                a,
-                c,
-                value,
-                main.as_deref(),
-                Some(meta),
-                Some(batch),
-                compute_latest_msg,
-            )?;
-            quota_view(&mut bot, &sleeping);
-            Ok((bot, latest_msg))
+            let bot = bot_config::enrich_batched(a, c, value, main.as_deref(), Some(batch))?;
+            Ok((bot, main))
         })
         .collect();
     rows
@@ -246,40 +210,26 @@ pub async fn listed(State(a): State<App>, Query(q): Query<ListQuery>) -> ApiResu
 pub async fn list(State(a): State<App>) -> ApiResult {
     list_for(a, None, None).await
 }
-/// Whether `bot` has a visible queued or running task in `thread` (or any thread when `None`),
-/// ignoring hidden and forgotten turns.
-fn visible_working(c: &Connection, bot: &str, threads: Option<&[&str]>) -> rusqlite::Result<bool> {
-    let sql = format!(
-        "SELECT EXISTS(SELECT 1 FROM tasks t
-         JOIN bot_messages m ON m.task_id=t.id
-         WHERE t.bot_id=?1 AND t.status IN ('queued','running')
-           AND json_extract(m.payload,'$.hidden') IS NULL
-           AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id=t.id)
-           AND (?2 IS NULL OR {} IN (SELECT value FROM json_each(?2))))",
-        threads::of("t.id")
-    );
-    let mut stmt = c.prepare_cached(&sql)?;
-    stmt.query_row(
-        params![bot, threads.map(|tabs| json!(tabs).to_string())],
-        |r| r.get(0),
-    )
-}
-
-/// Batched `visible_working(c, bot, None)` across all bots in one query.
-fn visible_working_bots(c: &Connection) -> rusqlite::Result<std::collections::HashSet<String>> {
+/// Load visible activity once for all bots, including private and main tabs.
+fn working_tabs(
+    c: &Connection,
+) -> rusqlite::Result<HashMap<String, std::collections::HashSet<String>>> {
     let mut stmt = c.prepare_cached(
-        "SELECT DISTINCT t.bot_id FROM tasks t
+        "SELECT t.bot_id, COALESCE(x.thread_id,'') FROM tasks t
          JOIN bot_messages m ON m.task_id=t.id
+         LEFT JOIN thread_tasks x ON x.task_id=t.id
          WHERE t.status IN ('queued','running')
            AND json_extract(m.payload,'$.hidden') IS NULL
            AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id=t.id)",
     )?;
-    let mut set = std::collections::HashSet::new();
+    let mut tabs = HashMap::new();
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
-        set.insert(r.get::<_, String>(0)?);
+        tabs.entry(r.get(0)?)
+            .or_insert_with(std::collections::HashSet::new)
+            .insert(r.get(1)?);
     }
-    Ok(set)
+    Ok(tabs)
 }
 
 async fn list_for(a: App, reader: Option<String>, reader_admin: Option<bool>) -> ApiResult {
@@ -294,26 +244,10 @@ async fn list_for(a: App, reader: Option<String>, reader_admin: Option<bool>) ->
     // Only the entry's own read names a reader; a person's request never reaches this list.
     let shared = a.hooks.policy().shared(&a);
     let reader = reader.filter(|_| shared);
-    let compute_latest_msg = !shared && !a.live_previews.has_updates();
     let batch = bot_config::BatchData::load(&a, &c)?;
-    let mut rows = all_inner(&a, &c, &batch, compute_latest_msg)?;
-    let mut fallback_previews = if !shared {
-        let missing: Vec<&str> = rows
-            .iter()
-            .filter_map(|(bot, latest_msg)| {
-                if latest_msg.is_none() {
-                    bot["id"].as_str()
-                } else {
-                    None
-                }
-            })
-            .collect();
-        preview::latest_messages_personal(&c, &a.live_previews, &missing)?
-    } else {
-        HashMap::new()
-    };
-    let mut previews = a.live_previews.by_bot(&a, &c)?;
-    let working_bots = visible_working_bots(&c)?;
+    let rows = all_inner(&a, &c, &batch)?;
+    let mut previews = a.live_previews.snapshot(&a, &c)?;
+    let working = working_tabs(&c)?;
     // What its widgets' schedules have to tell the owner, for a desktop client's notifications.
     let reminders = a.reminders.fresh(approvals::now());
     let catalogue = rows
@@ -328,62 +262,49 @@ async fn list_for(a: App, reader: Option<String>, reader_admin: Option<bool>) ->
         .then(|| providers::company_catalogue(&a, &c))
         .transpose()?;
     let mut bots = Vec::with_capacity(rows.len());
-    for (mut bot, latest_msg) in rows.drain(..) {
+    for (mut bot, main) in rows {
         task_context::enrich_from(&a, &c, &mut bot, catalogue.as_ref(), Some(&batch))?;
         let id = bot["id"].as_str().unwrap_or_default().to_owned();
-        let main = a.hooks.policy().central_main_thread(&a, &id)?;
+        let main = main.as_deref().unwrap_or_default();
         let own = reader
             .as_ref()
             .map(|reader| a.hooks.policy().central_private_tabs(&c, &id, reader))
             .transpose()?
             .unwrap_or_default();
         let own: Vec<&str> = own.iter().map(String::as_str).collect();
-        if let Some(id) = bot["id"].as_str().map(str::to_owned) {
-            if !shared {
-                bot["last_message_preview"] = match latest_msg {
-                    Some(msg) => msg.into(),
-                    None => fallback_previews.remove(&id).unwrap_or_default().into(),
-                };
-            } else if let (Some(reader), Some(admin)) = (&reader, reader_admin) {
-                bot["last_message_preview"] =
-                    preview::latest_message(&c, &a.live_previews, &id, Some(&[&main]), None)?
-                        .into();
-                bot["reader_private_preview"] = preview::latest_message(
-                    &c,
-                    &a.live_previews,
-                    &id,
-                    Some(&own),
-                    admin.then_some(reader.as_str()),
-                )?
+        if !shared {
+            bot["last_message_preview"] = previews.latest_message(&c, &id, None, None)?.into();
+        } else if let (Some(reader), Some(admin)) = (&reader, reader_admin) {
+            bot["last_message_preview"] = previews
+                .latest_message(&c, &id, Some(&[main]), None)?
                 .into();
+            bot["reader_private_preview"] = previews
+                .latest_message(&c, &id, Some(&own), admin.then_some(reader.as_str()))?
+                .into();
+        }
+        if !shared || reader_admin == Some(true) {
+            if let Some(preview) = previews.working.remove(&id) {
+                bot["work_preview"] = preview.into();
             }
         }
-        let awake = bot["sleeping"] != true;
-        if awake && (!shared || reader_admin == Some(true)) {
-            if let Some(preview) = bot["id"].as_str().and_then(|id| previews.remove(id)) {
-                bot["work_preview"] = json!(preview);
-            }
+        let active = working.get(&id);
+        if shared {
+            let main_working = active.is_some_and(|tabs| tabs.contains(main));
+            let private_working =
+                active.is_some_and(|tabs| own.iter().any(|thread| tabs.contains(*thread)));
+            bot["main_working"] = main_working.into();
+            bot["private_working"] = private_working.into();
+            bot["admin_working"] = active.is_some().into();
+            bot["working"] = (main_working || private_working).into();
+        } else {
+            bot["working"] = active.is_some().into();
         }
-        if let Some(id) = bot["id"].as_str().map(str::to_owned) {
-            let any_working = awake && working_bots.contains(&id);
-            if shared {
-                let main_working = any_working && visible_working(&c, &id, Some(&[&main]))?;
-                let admin_working = any_working;
-                let private_working =
-                    any_working && reader.is_some() && visible_working(&c, &id, Some(&own))?;
-                bot["main_working"] = main_working.into();
-                bot["private_working"] = private_working.into();
-                bot["admin_working"] = admin_working.into();
-                bot["working"] = (main_working || private_working).into();
-            } else {
-                bot["working"] = any_working.into();
-            }
-        }
-        if let (Some(reader), Some(id)) = (&reader, bot["id"].as_str()) {
+        if let Some(reader) = &reader {
+            let id = id.as_str();
             let [main_cursor, private, all] = a
                 .hooks
                 .policy()
-                .central_unread_cursors(&c, id, reader, &main, &own, None)?;
+                .central_unread_cursors(&c, id, reader, main, &own, None)?;
             let mut notices = serde_json::Map::new();
             for cursor in [main_cursor, private, all]
                 .into_iter()
@@ -393,7 +314,7 @@ async fn list_for(a: App, reader: Option<String>, reader_admin: Option<bool>) ->
                     entry.insert(receipts::notice(&c, cursor)?);
                 }
             }
-            let pending = approvals::team_pending_counts(&c, id, reader, &main)?;
+            let pending = approvals::team_pending_counts(&c, id, reader, main)?;
             bot["reader_unread"] = json!({
                 "main":main_cursor, "private":private, "all":all, "notices":notices,
                 "marked":a.hooks.policy().central_marked_unread(&c, id, reader)?,
@@ -409,7 +330,9 @@ async fn list_for(a: App, reader: Option<String>, reader_admin: Option<bool>) ->
         }
         bots.push(bot);
     }
-    Ok(Json(json!({"bots":bots})))
+    let mut out = Value::Null;
+    out["bots"] = Value::Array(bots);
+    Ok(Json(out))
 }
 pub async fn detail(State(a): State<App>, Path(id): Path<String>, headers: HeaderMap) -> ApiResult {
     let c = a.read_db();
@@ -474,9 +397,13 @@ async fn chat_for(
 ) -> ApiResult {
     let c = a.read_db();
     let viewer = reader.map(|reader| reader.user);
-    quota::execution(&a, &c, &id, None)?;
-    let mut bot = bot(&a, &c, &id)?;
     let main = a.hooks.policy().central_main_thread(&a, &id)?;
+    let mut bot = bot_with_main(
+        &a,
+        &c,
+        &id,
+        a.hooks.policy().shared(&a).then_some(main.as_str()),
+    )?;
     let company_model = a
         .hooks
         .enrichment()
@@ -500,33 +427,44 @@ async fn chat_for(
         };
         Ok(json!({"tab":q.thread,"cursor":cursor,"needed":needed}))
     };
-    let visible = q.thread.is_empty() || threads::owned_open(&c, &id, &q.thread)? == Some(true);
-    if !visible {
+    let tab = if q.thread.is_empty() {
+        Some(true)
+    } else {
+        threads::owned_open(&c, &id, &q.thread)?
+    };
+    let (threads_list, main_pending_approvals) =
+        threads::list_with_main_pending(&a, &c, &id, &main, reader)?;
+    let mut out = json!({
+        "main_pending_approvals": main_pending_approvals, "forgotten": forgotten(&c, &id)?,
+        "company_model":company_model
+    });
+    out["threads"] = Value::Array(threads_list);
+    if !a.hooks.policy().in_team(&a) {
+        if let Some(st) = a.virtual_browser.status_for(&id) {
+            out["virtual_browser"] = crate::virtual_browser::bridge::status_json(&id, Some(&st));
+        }
+    }
+    if tab != Some(true) {
         // An unopened private tab still belongs to the team member. Its empty page can acknowledge a manual mark.
         let private_draft = viewer.is_some_and(|reader| {
             a.hooks
                 .policy()
                 .central_owns_private_thread(reader, &id, &q.thread)
-        }) && threads::owned_open(&c, &id, &q.thread)?.is_none();
+        }) && tab.is_none();
         let point = if private_draft || q.thread == main {
             read_point(0)?
         } else {
             json!({"tab":q.thread,"cursor":0,"needed":false})
         };
-        let (threads_list, main_pending_approvals) =
-            threads::list_with_main_pending(&a, &c, &id, &main, reader)?;
-        let mut out = json!({
-            "bot":bot,"entries":[],"tasks":[],"threads":threads_list,
-            "main_pending_approvals":main_pending_approvals,
-            "actions":[],"reactions":[],"memory_receipts":{},"next_cursor":q.after,"has_more":false,
-            "older":false,"forgotten":forgotten(&c,&id)?,"team_read":point,"company_model":company_model
-        });
-        if !a.hooks.policy().in_team(&a) {
-            if let Some(st) = a.virtual_browser.status_for(&id) {
-                out["virtual_browser"] =
-                    crate::virtual_browser::bridge::status_json(&id, Some(&st));
-            }
+        out["bot"] = bot;
+        out["team_read"] = point;
+        for field in ["entries", "tasks", "actions", "reactions"] {
+            out[field] = json!([]);
         }
+        out["memory_receipts"] = json!({});
+        out["next_cursor"] = q.after.into();
+        out["has_more"] = false.into();
+        out["older"] = false.into();
         return Ok(Json(out));
     }
     let back = q.latest || q.before.is_some();
@@ -600,15 +538,10 @@ async fn chat_for(
              AND NOT EXISTS (SELECT 1 FROM bot_messages m WHERE m.task_id=t.id
                      AND t.status='queued' AND json_extract(m.payload,'$.queue')=1)
              AND NOT EXISTS (SELECT 1 FROM forgotten_turns f WHERE f.task_id=t.id)
-             AND NOT EXISTS(
-                 SELECT 1 FROM room_runs r WHERE r.task_id=t.id AND r.room_id IN (SELECT value FROM json_each(?3))
-             ) ORDER BY t.created_at DESC,t.rowid DESC LIMIT 1",
+             ORDER BY t.created_at DESC,t.rowid DESC LIMIT 1",
             threads::of("t.id")
         ))?
-        .query_row(
-            params![id, q.thread, json!(quota::sleeping(&a, &c)?).to_string()],
-            |r| r.get(0),
-        )
+        .query_row(params![id, q.thread], |r| r.get(0))
         .optional()?;
     let room = bot["provider"] == rooms::PROVIDER;
     let active = if room {
@@ -669,21 +602,27 @@ async fn chat_for(
             }
         }
     }
-    let queued = messages::queued_in(&c, &id, &q.thread, viewer)?;
-    let background = fleet::background::going(&c, &id, &q.thread, viewer)?;
-    let supplement_task = if room {
+    out["team_read"] = read_point(next_cursor)?;
+    out["bot"] = bot;
+    out["entries"] = Value::Array(entries);
+    out["tasks"] = Value::Array(tasks);
+    out["actions"] = Value::Array(actions);
+    out["reactions"] = reactions::for_bot(
+        &c,
+        &id,
+        a.hooks.policy().shared(&a).then_some(q.thread.as_str()),
+    )?;
+    out["memory_receipts"] = Value::Object(memory_receipts.into_iter().collect());
+    out["next_cursor"] = next_cursor.into();
+    out["has_more"] = (!back && more).into();
+    out["older"] = (back && more).into();
+    out["queued"] = Value::Array(messages::queued_in(&c, &id, &q.thread, viewer)?);
+    out["background"] = Value::Array(fleet::background::going(&c, &id, &q.thread, viewer)?);
+    out["supplement_task"] = json!(if room {
         rooms::supplement_target(&c, &id, viewer)?
     } else {
         messages::supplement_target(&c, &id, &q.thread, viewer)?
-    };
-    let (threads_list, main_pending_approvals) =
-        threads::list_with_main_pending(&a, &c, &id, &main, reader)?;
-    let mut out = json!({"bot":bot,"entries":entries,"tasks":tasks,"threads":threads_list,"main_pending_approvals":main_pending_approvals,"actions":actions,"reactions":reactions::for_bot(&c,&id,a.hooks.policy().shared(&a).then_some(q.thread.as_str()))?,"memory_receipts":memory_receipts,"next_cursor":next_cursor,"has_more":!back && more,"older":back && more,"forgotten":forgotten(&c,&id)?,"team_read":read_point(next_cursor)?,"company_model":company_model,"queued":queued,"background":background,"supplement_task":supplement_task});
-    if !a.hooks.policy().in_team(&a) {
-        if let Some(st) = a.virtual_browser.status_for(&id) {
-            out["virtual_browser"] = crate::virtual_browser::bridge::status_json(&id, Some(&st));
-        }
-    }
+    });
     Ok(Json(out))
 }
 

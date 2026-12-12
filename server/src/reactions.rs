@@ -63,7 +63,6 @@ pub async fn set(
         return Err(bad("请选一个表情"));
     }
     let mut c = a.db.lock().unwrap();
-    quota::execution(&a, &c, &bot, None)?;
     let found: Option<(String, String)> = c
         .query_row(
             &format!(
@@ -191,7 +190,6 @@ async fn quick(a: &App, bot: &str, prompt: &str, isolated: bool) -> Result<Strin
     let fail = |e: rusqlite::Error| e.to_string();
     let (provider, project, choice, traded, managed, company) = {
         let c = a.db.lock().unwrap();
-        quota::execution(a, &c, bot, None).map_err(|error| error.1)?;
         let (provider, project) = c
             .query_row(
                 "SELECT provider,project FROM bots WHERE id=?1",

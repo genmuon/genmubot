@@ -629,31 +629,23 @@ impl VirtualSurfaceInner {
     }
 
     async fn ensure_host_client(self: &Arc<Self>) -> Result<(Arc<CdpClient>, u64), SurfaceError> {
-        {
-            let guard = self.host.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((client, generation)) = guard
+        let connected = || {
+            self.host
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
                 .filter(|host| !host.client.is_closed())
                 .map(|host| (host.client.clone(), host.generation))
-            {
-                drop(guard);
-                self.ensure_reaper_started();
-                return Ok((client, generation));
-            }
+        };
+        if let Some(host) = connected() {
+            self.ensure_reaper_started();
+            return Ok(host);
         }
 
         let _lock = self.host_lock.lock().await;
-        {
-            let guard = self.host.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((client, generation)) = guard
-                .as_ref()
-                .filter(|host| !host.client.is_closed())
-                .map(|host| (host.client.clone(), host.generation))
-            {
-                drop(guard);
-                self.ensure_reaper_started();
-                return Ok((client, generation));
-            }
+        if let Some(host) = connected() {
+            self.ensure_reaper_started();
+            return Ok(host);
         }
 
         // Advance host generation before clearing stale entries so any in-flight surface creator

@@ -310,7 +310,6 @@ fn save_draft(a: &App, bot: String, file: Upload, bytes: &[u8]) -> ApiResult {
     let hash = format!("{:x}", Sha256::digest(bytes));
     let (project, generation) = {
         let c = a.db.lock().unwrap();
-        quota::execution(a, &c, &bot, None)?;
         let owner = bot_workbench::bot(a, &c, &bot)?;
         validate_draft_thread(&c, &owner, &file.thread)?;
         if let Some(key) = &file.request_id {
@@ -419,7 +418,6 @@ pub async fn list(
         return Err(bad("附件状态只能是 draft 或 sent"));
     }
     let c = a.db.lock().unwrap();
-    quota::execution(&a, &c, &bot, None)?;
     let owner = bot_workbench::bot(&a, &c, &bot)?;
     // What was sent is the library; a draft is still in the owner's composer.
     if status == "sent" {
@@ -559,11 +557,7 @@ pub async fn download(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     check_central_bot_allowed(&a, &headers, &bot)?;
-    {
-        let c = a.db.lock().unwrap();
-        quota::execution(&a, &c, &bot, None)?;
-        mine(&a, &c, &headers, &id)?;
-    }
+    mine(&a, &a.db(), &headers, &id)?;
     let (filename, bytes) = load(&a, &bot, &id).await?;
     Ok(file_response(bytes, &filename, query.inline))
 }

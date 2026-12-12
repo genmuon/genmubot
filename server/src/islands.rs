@@ -270,7 +270,6 @@ pub fn secret_key(id: &str) -> String {
 
 /// Every island for the app, or just one bot's for that bot's tools.
 pub fn list(a: &crate::App, c: &Connection, bot: Option<&str>) -> rusqlite::Result<Value> {
-    let frozen = quota::inactive(a, c, quota::Kind::Island)?;
     let mut q = c.prepare(
         "SELECT id,bot_id,name,version,emoji,pinned,kind,manifest,granted,
                 CASE WHEN data_version<>'' THEN data_version
@@ -299,7 +298,7 @@ pub fn list(a: &crate::App, c: &Connection, bot: Option<&str>) -> rusqlite::Resu
                 }
             };
             let mut row = json!({
-                "frozen": frozen.contains(&id),
+                "frozen": false,
                 "approval": approval(&manifest, &version, granted.as_deref()),
                 "manifest": manifest,
                 "id": id,
@@ -355,7 +354,6 @@ fn read_inner(
             return Err(ApiError(StatusCode::NOT_FOUND, "找不到这个挂件".into()));
         }
     }
-    quota::island(a, c, id)?;
     Ok(json!({
         "id": id,
         "owner_bot_id": owner_bot_id,
@@ -480,7 +478,6 @@ pub fn save_validated(
     let name = name.trim();
     let version = &format!("{:x}", Sha256::digest(code))[..16];
     if let Some(id) = id {
-        quota::island(a, c, id)?;
         let existing: Option<(String, Option<String>, Option<String>)> = c
             .query_row(
                 "SELECT version,manifest,granted FROM islands WHERE id=?1 AND bot_id=?2 AND kind IS NULL",
@@ -527,7 +524,6 @@ pub fn patch_data(
     replace: bool,
 ) -> Result<Value, String> {
     require_widget_use(c, bot).map_err(|error| error.1)?;
-    quota::island(a, c, id).map_err(|error| error.1)?;
     let existing: Option<Option<String>> = c
         .query_row(
             "SELECT data FROM islands WHERE id=?1 AND bot_id=?2 AND kind IS NULL",
@@ -593,7 +589,6 @@ pub fn add(
         if count as usize >= ISLAND_SAFETY_LIMIT {
             return Err(bad("挂件数量已达安全上限，请先删除不需要的挂件。"));
         }
-        quota::create(a, c, quota::Kind::Island)?;
     }
     let id = Uuid::new_v4().to_string();
     c.execute(
@@ -958,8 +953,7 @@ struct Stored {
     manifest: Value,
     granted: Option<String>,
 }
-fn stored(a: &crate::App, c: &Connection, id: &str) -> Result<Stored, ApiError> {
-    quota::island(a, c, id)?;
+fn stored(c: &Connection, id: &str) -> Result<Stored, ApiError> {
     c.query_row(
         "SELECT bot_id,code,version,data,manifest,granted FROM islands WHERE id=?1 AND kind IS NULL",
         [id],
@@ -1038,9 +1032,6 @@ pub async fn change(
     }
     let c = a.db.lock().unwrap();
     check_island_id_allowed(&a, &c, &headers, &id)?;
-    if change.name.is_some() || change.emoji.is_some() {
-        quota::island(&a, &c, &id)?;
-    }
     c.execute(
         "UPDATE islands SET name=COALESCE(?2,name),emoji=COALESCE(?3,emoji),pinned=COALESCE(?4,pinned) WHERE id=?1",
         params![id, change.name.as_deref().map(str::trim), change.emoji, change.pinned],
@@ -1100,9 +1091,8 @@ pub async fn delete_route(
 ) -> ApiResult {
     let c = a.db.lock().unwrap();
     check_island_id_allowed(&a, &c, &headers, &id)?;
-    let frozen = quota::inactive(&a, &c, quota::Kind::Island)?.contains(&id);
     if let Some(e) = a.connectors.store.get(&mail::key(&id)) {
-        if !frozen && e.fields.contains_key("password") {
+        if e.fields.contains_key("password") {
             return Err(bad(format!(
                 "先在设置里退出 {}，再删除这个挂件",
                 e.account.unwrap_or_default()
@@ -1127,7 +1117,6 @@ pub async fn keep(
 ) -> ApiResult {
     let c = a.db.lock().unwrap();
     check_island_id_allowed(&a, &c, &headers, &id)?;
-    quota::island(&a, &c, &id)?;
     let serialized = data.to_string();
     let dv = data_version(Some(&serialized));
     let saved = c.execute(
@@ -1147,7 +1136,7 @@ pub async fn data_route(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult {
-    let s = stored(&a, &a.read_db(), &id)?;
+    let s = stored(&a.read_db(), &id)?;
     check_island_bot_allowed(&a, &headers, &s.bot)?;
     let dv = data_version(s.kept.as_deref());
     Ok(Json(json!({
@@ -1156,7 +1145,7 @@ pub async fn data_route(
     })))
 }
 pub async fn code(State(a): State<App>, Path(id): Path<String>, headers: HeaderMap) -> ApiResult {
-    let s = stored(&a, &a.read_db(), &id)?;
+    let s = stored(&a.read_db(), &id)?;
     check_island_bot_allowed(&a, &headers, &s.bot)?;
     let dv = data_version(s.kept.as_deref());
     Ok(Json(json!({
@@ -1184,7 +1173,7 @@ pub async fn source(
     Path((id, name)): Path<(String, String)>,
     Json(given): Json<SourceRequest>,
 ) -> ApiResult {
-    let s = stored(&a, &a.read_db(), &id)?;
+    let s = stored(&a.read_db(), &id)?;
     // A client's list can lag behind the server. Never give the current version's
     // private source to code loaded from another version, even with the same name.
     if given.version != s.version {
@@ -1216,7 +1205,7 @@ pub async fn image(
 ) -> ApiResult {
     let s = {
         let c = a.read_db();
-        let s = stored(&a, &c, &id)?;
+        let s = stored(&c, &id)?;
         check_island_bot_allowed(&a, &headers, &s.bot)?;
         if given.version != s.version {
             return Err(ApiError(StatusCode::CONFLICT, "挂件版本变了".into()));
@@ -1267,7 +1256,6 @@ pub async fn approve(
 ) -> ApiResult {
     let c = a.db.lock().unwrap();
     check_island_id_allowed(&a, &c, &headers, &id)?;
-    quota::island(&a, &c, &id)?;
     let manifest: Option<Option<String>> = c
         .query_row(
             "SELECT manifest FROM islands WHERE id=?1 AND version=?2 AND kind IS NULL",
@@ -1308,7 +1296,7 @@ pub async fn put_secret(
     headers: HeaderMap,
     Json(given): Json<Secret>,
 ) -> ApiResult {
-    let s = stored(&a, &a.read_db(), &id)?;
+    let s = stored(&a.read_db(), &id)?;
     check_island_bot_allowed(&a, &headers, &s.bot)?;
     if !secret_names(&s.manifest).contains(&name) {
         return Err(ApiError(StatusCode::NOT_FOUND, "找不到这个密钥".into()));
@@ -1353,7 +1341,7 @@ pub async fn request(
 ) -> ApiResult {
     let s = {
         let c = a.read_db();
-        let s = stored(&a, &c, &id)?;
+        let s = stored(&c, &id)?;
         check_island_bot_allowed(&a, &headers, &s.bot)?;
         require_widget_use(&c, &s.bot)?;
         s
@@ -1403,7 +1391,7 @@ pub fn spawn_scheduler(a: App) {
                     .and_then(|mut q| q.query_map([], |r| r.get(0))?.collect())
                     .unwrap_or_default();
                 ids.into_iter()
-                    .filter_map(|id| stored(&a, &c, &id).ok().map(|s| (id, s)))
+                    .filter_map(|id| stored(&c, &id).ok().map(|s| (id, s)))
                     .filter(|(id, s)| {
                         let every = s.manifest["schedule"]["every"]
                             .as_u64()

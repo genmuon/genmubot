@@ -4129,7 +4129,7 @@ async fn batched_list_and_chat_helpers_match_unbatched_byte_for_byte() {
         )
         .unwrap();
         c.execute(
-            "INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason,origin) VALUES('m1','b1','r1','t1','{}','fresh','','user')",
+            "INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason,origin) VALUES('m1','b1','r1','t1','{}','fresh','','user'),('m2-open','b1','r2-open','t2','{}','fresh','','user')",
             [],
         )
         .unwrap();
@@ -4157,7 +4157,7 @@ async fn batched_list_and_chat_helpers_match_unbatched_byte_for_byte() {
         .unwrap();
         receipts::delivered(&a, &c, "t1").unwrap();
 
-        // b2: market bot + attachment-only user message (forces latest_messages_personal fallback)
+        // b2: market bot + attachment-only user message
         c.execute(
             "INSERT INTO bots(id,name,provider,project) VALUES('b2','Bot2','claude',?1)",
             [root.to_str().unwrap()],
@@ -4222,12 +4222,14 @@ async fn batched_list_and_chat_helpers_match_unbatched_byte_for_byte() {
         let id = batched["id"].as_str().unwrap();
         let mut expected = bot(&a, &c, id).unwrap();
         task_context::enrich(&a, &c, &mut expected).unwrap();
-        expected["last_message_preview"] =
-            preview::latest_message(&c, &a.live_previews, id, None, None)
-                .unwrap()
-                .into();
-        let awake = expected["sleeping"] != true;
-        expected["working"] = (awake && visible_working(&c, id, None).unwrap()).into();
+        expected["last_message_preview"] = a
+            .live_previews
+            .snapshot(&a, &c)
+            .unwrap()
+            .latest_message(&c, id, None, None)
+            .unwrap()
+            .into();
+        expected["working"] = (id == "b1").into();
         assert_eq!(
             serde_json::to_string(batched).unwrap(),
             serde_json::to_string(&expected).unwrap(),
@@ -4235,7 +4237,7 @@ async fn batched_list_and_chat_helpers_match_unbatched_byte_for_byte() {
         );
     }
 
-    // Verify attachment-only bot resolved its filename preview via batched fallback
+    // Verify attachment-only bot resolved its filename preview in the list
     let b2 = batched_bots.iter().find(|b| b["id"] == "b2").unwrap();
     assert_eq!(b2["last_message_preview"], "report.pdf");
 
@@ -4266,4 +4268,45 @@ async fn batched_list_and_chat_helpers_match_unbatched_byte_for_byte() {
         let actual = batched_threads.get(tid).cloned().unwrap_or_default();
         assert_eq!(actual, expected, "thread mismatch for {tid}");
     }
+}
+
+#[test]
+fn private_preview_respects_first_author_tab_scope_and_closed_tabs() {
+    let (a, _dir) = fixture();
+    let c = a.db();
+    for (id, tab, author) in [
+        ("first", "shared", "alice"),
+        ("later", "shared", "bob"),
+        ("private", "u-bob", "alice"),
+        ("closed", "closed", "alice"),
+    ] {
+        c.execute("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES(?1,'b',?1,'completed',?1)",[id]).unwrap();
+        c.execute("INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason,author)
+            VALUES(?1,'b',?1,?1,'{}','fresh','',?2)",params![id,author]).unwrap();
+        c.execute(
+            "INSERT INTO bot_chat_entries(bot_id,task_id,source_key,kind,content,created_at)
+            VALUES('b',?1,?1,'user_message',?1,'2026-01-01')",
+            [id],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO thread_tasks(task_id,thread_id) VALUES(?1,?2)",
+            params![id, tab],
+        )
+        .unwrap();
+    }
+    c.execute_batch(
+        "INSERT INTO bot_threads(id,bot_id) VALUES('closed','b');
+        INSERT INTO closed_bot_threads(thread_id) VALUES('closed');",
+    )
+    .unwrap();
+    let previews = a.live_previews.snapshot(&a, &c).unwrap();
+    let preview = |tabs: &[&str], admin: Option<&str>| {
+        previews.latest_message(&c, "b", Some(tabs), admin).unwrap()
+    };
+    assert_eq!(preview(&[], Some("alice")), "later");
+    assert_eq!(preview(&[], Some("bob")), "");
+    assert_eq!(preview(&[], None), "");
+    assert_eq!(preview(&["u-bob"], None), "private");
+    assert_eq!(preview(&["closed"], None), "");
 }

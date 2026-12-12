@@ -1444,7 +1444,18 @@ pub fn bump_created(a: &crate::App, bot: &str, room: Option<&str>, thread: &str)
     a.sync.bump_waiting();
     a.sync.bump_bots();
 }
-const VISIBLE_TASKS: &str = "WITH RECURSIVE visible(task_id) AS (SELECT id FROM tasks WHERE bot_id=?1 UNION SELECT task_id FROM room_runs WHERE room_id=?1 UNION SELECT d.task_id FROM delegations d JOIN visible v ON d.parent_task=v.task_id)";
+// Walk up from actual cards, not down from every past turn of a busy bot.
+// UNION keeps each card unique even when several ancestors share a bot or a room.
+pub(crate) const PENDING_OWNERS: &str = "WITH RECURSIVE ancestors(action_id, task_id) AS (
+    SELECT id, task_id FROM connector_actions WHERE status='pending'
+    UNION
+    SELECT a.action_id, d.parent_task FROM ancestors a JOIN delegations d ON d.task_id=a.task_id
+), owners(action_id, bot_id) AS (
+    SELECT a.action_id, t.bot_id FROM ancestors a JOIN tasks t ON t.id=a.task_id
+    UNION
+    SELECT a.action_id, r.room_id FROM ancestors a JOIN room_runs r ON r.task_id=a.task_id
+)";
+
 /// The cards of one tab of the bot's chat, chosen before the limit so another tab's can't crowd them out:
 /// everything still waiting, plus recent outcomes so a card keeps its final state.
 pub fn in_thread(
@@ -1453,23 +1464,27 @@ pub fn in_thread(
     bot: &str,
     thread: &str,
 ) -> rusqlite::Result<Vec<Value>> {
-    let sleeping = json!(quota::sleeping(a, c)?).to_string();
-    let mut q = c.prepare(&format!(
-        "{VISIBLE_TASKS}, sleeping(id) AS (SELECT value FROM json_each(?3))
-         SELECT {COLUMNS} FROM connector_actions WHERE task_id IN (SELECT task_id FROM visible)
+    let mut q = c.prepare_cached(&format!(
+        "WITH RECURSIVE visible(task_id) AS (
+             SELECT task_id FROM room_runs WHERE room_id=?1
+             UNION SELECT d.task_id FROM delegations d JOIN tasks t ON t.id=d.parent_task
+                   WHERE t.bot_id=?1 AND EXISTS(SELECT 1 FROM delegations)
+             UNION SELECT d.task_id FROM delegations d JOIN visible v ON d.parent_task=v.task_id
+         )
+         SELECT {COLUMNS} FROM connector_actions
+         WHERE ((bot_id=?1 AND EXISTS(SELECT 1 FROM tasks t WHERE t.id=connector_actions.task_id AND t.bot_id=?1))
+                OR task_id IN (SELECT task_id FROM visible))
            AND {}=?2
-           AND connector_actions.bot_id NOT IN (SELECT id FROM sleeping)
            AND NOT EXISTS(
                SELECT 1 FROM events e WHERE e.task_id=connector_actions.task_id
                  AND e.kind='connector_action_started' AND json_extract(e.data,'$.automatic')=1
                  AND json_extract(e.data,'$.action_id')=connector_actions.id
            )
-           AND NOT EXISTS(SELECT 1 FROM room_runs r WHERE r.task_id=connector_actions.task_id AND r.room_id IN (SELECT id FROM sleeping))
-         ORDER BY status='pending' DESC,created_at DESC LIMIT 50",
+         ORDER BY status='pending' DESC,created_at DESC,task_id,status,rowid LIMIT 50",
         crate::bot_workbench::shown_sql("connector_actions.task_id")
     ))?;
     let mut rows = q
-        .query_map(params![bot, thread, sleeping], |r| row(a, r))?
+        .query_map(params![bot, thread], |r| row(a, r))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for action in &mut rows {
         ownership(a, c, action)?;
@@ -1477,31 +1492,16 @@ pub fn in_thread(
     Ok(rows)
 }
 pub fn pending_count(c: &Connection, bot: &str) -> rusqlite::Result<i64> {
-    c.prepare_cached(&format!("{VISIBLE_TASKS} SELECT count(*) FROM connector_actions WHERE task_id IN (SELECT task_id FROM visible) AND status='pending'"))?
-        .query_row([bot], |r| r.get(0))
+    c.prepare_cached(&format!(
+        "{PENDING_OWNERS} SELECT count(*) FROM owners WHERE bot_id=?1"
+    ))?
+    .query_row([bot], |r| r.get(0))
 }
-/// Batched `pending_count` across every bot, walking bottom-up from pending actions so workspaces
-/// with zero pending approvals finish in one empty index lookup instead of N recursive CTEs.
+
 pub fn pending_counts(c: &Connection) -> rusqlite::Result<HashMap<String, i64>> {
-    let mut stmt = c.prepare_cached(
-        "WITH RECURSIVE pending(action_id, task_id) AS (
-             SELECT id, task_id FROM connector_actions WHERE status='pending'
-         ),
-         ancestors(action_id, task_id) AS (
-             SELECT action_id, task_id FROM pending
-             UNION
-             SELECT a.action_id, d.parent_task
-             FROM delegations d
-             JOIN ancestors a ON d.task_id=a.task_id
-             WHERE d.parent_task IS NOT NULL
-         ),
-         owners(action_id, bot_id) AS (
-             SELECT a.action_id, t.bot_id FROM ancestors a JOIN tasks t ON t.id=a.task_id
-             UNION
-             SELECT a.action_id, r.room_id FROM ancestors a JOIN room_runs r ON r.task_id=a.task_id
-         )
-         SELECT bot_id, COUNT(*) FROM owners GROUP BY bot_id",
-    )?;
+    let mut stmt = c.prepare_cached(&format!(
+        "{PENDING_OWNERS} SELECT bot_id, COUNT(*) FROM owners GROUP BY bot_id"
+    ))?;
     let mut counts = HashMap::new();
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
@@ -1591,22 +1591,29 @@ pub fn team_pending_counts(
 /// decides where it lands. Questions stay in their chat, where the answer is typed. `home` is the
 /// Bot whose row leads to the action: the group it was raised in, else the Bot the owner asked.
 pub fn waiting_actions(a: &crate::App, c: &Connection) -> rusqlite::Result<Vec<Value>> {
-    let sleeping = json!(quota::sleeping(a, c)?).to_string();
-    let mut q = c.prepare(&format!(
-        "WITH sleeping(id) AS (SELECT value FROM json_each(?3))
-         SELECT {COLUMNS} FROM connector_actions
-         WHERE status='pending' AND connector<>?1 AND expires_at>?2
-           AND bot_id NOT IN (SELECT id FROM sleeping)
-           AND NOT EXISTS(SELECT 1 FROM room_runs r WHERE r.task_id=connector_actions.task_id AND r.room_id IN (SELECT id FROM sleeping))
+    waiting_cards(a, c, false)
+}
+
+/// Personal questions can appear in the desktop overlay. Shared questions are
+/// only delivered in their own conversation.
+pub fn waiting_questions(a: &crate::App, c: &Connection) -> rusqlite::Result<Vec<Value>> {
+    if a.hooks.policy().shared(a) {
+        return Ok(Vec::new());
+    }
+    waiting_cards(a, c, true)
+}
+
+fn waiting_cards(a: &crate::App, c: &Connection, questions: bool) -> rusqlite::Result<Vec<Value>> {
+    let mut q = c.prepare_cached(&format!(
+        "SELECT {COLUMNS} FROM connector_actions
+         WHERE status='pending' AND (connector=?1)=?2 AND expires_at>?3
            AND NOT EXISTS(SELECT 1 FROM bot_metadata m WHERE m.bot_id=connector_actions.bot_id AND m.deleted_at IS NOT NULL)
          ORDER BY created_at,id LIMIT ?4"
     ))?;
-    // The team Bots' workbench serves everyone's cards; the entry keeps each person's, so a page
-    // of other people's cards would hide theirs.
-    // Known limit: no limit there, page by department in SQL if a company keeps hundreds waiting.
+    // The shared entry filters by reader after this query.
     let limit = if a.hooks.policy().shared(a) { -1 } else { 20 };
     let mut rows = q
-        .query_map(params![QUESTION, now(), sleeping, limit], |r| row(a, r))?
+        .query_map(params![QUESTION, questions, now(), limit], |r| row(a, r))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for action in &mut rows {
         ownership(a, c, action)?;
@@ -1622,46 +1629,6 @@ pub fn waiting_actions(a: &crate::App, c: &Connection) -> rusqlite::Result<Vec<V
                 .as_str()
                 .map(str::to_owned)
                 .unwrap_or_default()
-        } else {
-            bot_workbench::thread_of(c, asked)?
-        };
-        let home = room
-            .or_else(|| action["source"]["bot_id"].as_str().map(str::to_owned))
-            .unwrap_or_else(|| action["bot_id"].as_str().unwrap_or_default().to_owned());
-        action["home"] = json!(home);
-        action["thread"] = json!(thread);
-    }
-    Ok(rows)
-}
-/// Pending owner questions across personal bots so desktop overlays (like the Dynamic Island)
-/// can present quick choices without opening another bot's chat first. Shared/team workbenches
-/// return empty so one member's private thread question is never exposed to another user.
-pub fn waiting_questions(a: &crate::App, c: &Connection) -> rusqlite::Result<Vec<Value>> {
-    if a.hooks.policy().shared(a) {
-        return Ok(Vec::new());
-    }
-    let sleeping = json!(quota::sleeping(a, c)?).to_string();
-    let mut q = c.prepare(&format!(
-        "WITH sleeping(id) AS (SELECT value FROM json_each(?3))
-         SELECT {COLUMNS} FROM connector_actions
-         WHERE status='pending' AND connector=?1 AND expires_at>?2
-           AND bot_id NOT IN (SELECT id FROM sleeping)
-           AND NOT EXISTS(SELECT 1 FROM room_runs r WHERE r.task_id=connector_actions.task_id AND r.room_id IN (SELECT id FROM sleeping))
-           AND NOT EXISTS(SELECT 1 FROM bot_metadata m WHERE m.bot_id=connector_actions.bot_id AND m.deleted_at IS NOT NULL)
-         ORDER BY created_at,id LIMIT 20"
-    ))?;
-    let mut rows = q
-        .query_map(params![QUESTION, now(), sleeping], |r| row(a, r))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for action in &mut rows {
-        ownership(a, c, action)?;
-        let asked = action["source"]["task_id"]
-            .as_str()
-            .or(action["task_id"].as_str())
-            .unwrap_or_default();
-        let room = rooms::room_of(c, asked);
-        let thread = if room.is_some() {
-            String::new()
         } else {
             bot_workbench::thread_of(c, asked)?
         };

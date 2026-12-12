@@ -48,7 +48,7 @@ async fn answer_as(a: App, id: String, answer: Answer, headers: &HeaderMap) -> A
     let bot = {
         let mut c = a.db.lock().unwrap();
         let tx = c.transaction()?;
-        let action = visible_action(&a, &tx, &id)?;
+        let action = get(&a, &tx, &id)?;
         if action["connector"] != QUESTION {
             return Err(bad("只有提问才能回答"));
         }
@@ -189,7 +189,7 @@ async fn answer_as(a: App, id: String, answer: Answer, headers: &HeaderMap) -> A
     };
     bot_workbench::drain(&a, &bot);
     let c = a.db.lock().unwrap();
-    Ok(Json(visible_action(&a, &c, &id)?))
+    Ok(Json(get(&a, &c, &id)?))
 }
 
 fn team_card_admin() -> ApiError {
@@ -242,15 +242,8 @@ pub(super) fn reject_claimed(
     if let Some((link_id, msg_id)) = channel_msg {
         crate::channels::record_approval_message(&tx, link_id, msg_id, &id, "reject")?;
     }
-    let response = match action_quota(&a, &tx, &action) {
-        Ok(()) => action,
-        Err(ApiError(StatusCode::PAYMENT_REQUIRED, _)) => {
-            json!({"id":id,"status":action["status"]})
-        }
-        Err(error) => return Err(error),
-    };
     tx.commit()?;
-    Ok((response, claimed))
+    Ok((action, claimed))
 }
 
 fn begin(c: &Connection, action: &Value, hash: &str, automatic: bool) -> Result<bool, ApiError> {
@@ -393,7 +386,6 @@ fn record(
         if !active || fleet::stopped(&tx, task)? {
             return Err(conflict("这个任务已停止。"));
         }
-        quota::task(a, &tx, bot, task)?;
         // The same turn may repeat a tool call if its answer was lost. Keep the original
         // decision and result for those exact operation details, including a refusal.
         let (_, hash) = stored_with_files(request, None);
@@ -488,7 +480,6 @@ pub(super) fn start(
         };
         decider(a, &tx, headers, &action, decision)?;
     }
-    action_quota(a, &tx, &action)?;
     if d.allow_ssh_command {
         if !bot_tools::deployment::is_import(
             action["connector"].as_str().unwrap_or_default(),
@@ -569,7 +560,7 @@ pub async fn approve(
     if action["connector"] == permission::CONNECTOR {
         permission::decided(&a, &action, d.always, d.thread)?;
         let c = a.db.lock().unwrap();
-        return Ok(Json(visible_action(&a, &c, &id)?));
+        return Ok(Json(get(&a, &c, &id)?));
     }
     // Past the claim nothing may be lost: a closed tab cancels this request, and if the work
     // went with it the action would sit at Running with its result gone.
@@ -650,7 +641,7 @@ pub async fn approve_route(
         }
     }
     let c = a.db.lock().unwrap();
-    Ok(Json(visible_action(&a, &c, &id)?))
+    Ok(Json(get(&a, &c, &id)?))
 }
 /// Approves a connector write as the owner changed it on the card: see [`revise`].
 pub async fn edit_route(
@@ -663,14 +654,14 @@ pub async fn edit_route(
         tokio::spawn(execute(a.clone(), id.clone(), action, false));
     }
     let c = a.db.lock().unwrap();
-    Ok(Json(visible_action(&a, &c, &id)?))
+    Ok(Json(get(&a, &c, &id)?))
 }
 /// As [`edit_route`], waiting for the result so a test can read it.
 #[cfg(any(test, feature = "test-support"))]
 pub async fn edit(a: App, id: String, e: Edit) -> ApiResult {
     let Some(action) = revise(&a, &id, &e, None)? else {
         let c = a.db.lock().unwrap();
-        return Ok(Json(visible_action(&a, &c, &id)?));
+        return Ok(Json(get(&a, &c, &id)?));
     };
     tokio::spawn(execute(a, id, action, false))
         .await
@@ -697,7 +688,6 @@ fn revise(
     if let Some(headers) = headers {
         decider(a, &tx, headers, &action, TeamDecision::Once)?;
     }
-    action_quota(a, &tx, &action)?;
     // Any refusal below drops the transaction, and the card stays pending.
     if !claim(&tx, &action, &e.payload_hash, "approved")? {
         return Ok(None);
@@ -803,32 +793,6 @@ pub async fn answer_route(
     let Json(answer) = answer.map_err(|error| ApiError(error.status(), "回答格式无效".into()))?;
     answer_as(a, id, answer, &headers).await
 }
-fn visible_action_raw(a: &crate::App, c: &Connection, id: &str) -> Result<Value, ApiError> {
-    let action = get_raw(a, c, id)?;
-    action_quota(a, c, &action)?;
-    Ok(action)
-}
-fn visible_action(a: &crate::App, c: &Connection, id: &str) -> Result<Value, ApiError> {
-    visible_action_raw(a, c, id).map(|action| present(a, action))
-}
-fn action_quota(a: &crate::App, c: &Connection, action: &Value) -> Result<(), ApiError> {
-    quota::task(
-        a,
-        c,
-        action["bot_id"].as_str().unwrap(),
-        action["task_id"].as_str().unwrap(),
-    )?;
-    if action["connector"] == mail::CONNECTOR {
-        if let Some(island) = action["request"]["path"]
-            .as_str()
-            .and_then(|path| path.trim_matches('/').split('/').next())
-        {
-            quota::island(a, c, island)?;
-        }
-    }
-    Ok(())
-}
-
 /// Whether the owner said this run may always call the tool, as the tool reads today. Every bot
 /// the job passed through must hold the yes: a run handed out cannot borrow a more trusted bot's.
 pub fn granted(
@@ -1161,8 +1125,7 @@ async fn execute_action(
         if fleet::stopped(&c, task).map_err(|_| "Could not check the task state")? {
             return Err("这个任务已停止。".into());
         }
-        connector_write(&a, &c, task, &request)?;
-        action_quota(&a, &c, &action).map_err(|error| error.1)
+        connector_write(&a, &c, task, &request)
     };
     let mut permitted = may_run();
     if always
@@ -1320,7 +1283,7 @@ async fn execute_action(
     a.sync.bump_bots();
     bot_workbench::drain(&a, &bot);
     let c = a.db.lock().unwrap();
-    visible_action(&a, &c, &id)
+    get(&a, &c, &id)
 }
 
 /// What became of what the Bot asked for goes to it as a new message in the same conversation,
@@ -1354,11 +1317,7 @@ pub(super) fn tell_bot(
             &a.hooks.policy().central_task_thread(tx, task)?,
             &a.hooks.policy().central_main_thread(a, bot)?,
         );
-    let asleep = matches!(
-        quota::task(a, tx, bot, task),
-        Err(ApiError(StatusCode::PAYMENT_REQUIRED, _))
-    );
-    if still_here && !archived && !asleep && !fleet::stopped(tx, task)? {
+    if still_here && !archived && !fleet::stopped(tx, task)? {
         let request_id = match channel_kind.filter(|_| room.is_none()) {
             Some(kind) => channel_approval_request_id(kind, id),
             None => format!("{REQUEST_PREFIX}{id}"),

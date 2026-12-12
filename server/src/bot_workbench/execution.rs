@@ -165,14 +165,15 @@ pub fn plan_start(
     vendor: Option<&str>,
     execution: Option<(&str, Option<&str>)>,
 ) -> rusqlite::Result<RunPlan> {
-    let mut bot = c.query_row(
-        "SELECT id,name,provider,project,created_at FROM bots WHERE id=?1",
-        [id],
-        super::bot_row,
-    )?;
-    if let Some(provider) = provider_override {
-        bot["provider"] = json!(provider);
-    }
+    let bot = c
+        .prepare_cached("SELECT COALESCE(?2,provider),project FROM bots WHERE id=?1")?
+        .query_row(params![id, provider_override], |r| {
+            Ok(json!({
+                "id": id,
+                "provider": r.get::<_, String>(0)?,
+                "project": r.get::<_, String>(1)?,
+            }))
+        })?;
     plan(c, &bot, task, vendor, execution)
 }
 fn plan(
@@ -438,29 +439,16 @@ pub(super) fn next_run(a: &App, c: &Connection, bot_id: &str) -> Result<Option<S
         rooms::release(a, c, bot_id)?;
         return Ok(None);
     }
-    let shared = a.hooks.policy().shared(a);
-    loop {
-        let registered: Vec<String> = a.stops.lock().unwrap().keys().cloned().collect();
-        let next = match fleet::background::next(c, bot_id, &registered)? {
-            Some(background) => Some(background),
-            None if shared => next_parallel(c, bot_id, &registered, crate::parallel_team_chat)?,
-            None => next_parallel(c, bot_id, &registered, personal_chat)?,
-        };
-        let Some(next) = next else {
-            return Ok(None);
-        };
-        match quota::task(a, c, bot_id, &next) {
-            Ok(()) => return Ok(Some(next)),
-            Err(ApiError(StatusCode::PAYMENT_REQUIRED, reason)) => {
-                quota::stop_queued(c, &next, &reason)?;
-                // No worker ends this turn, and it may have been the last of a room's round.
-                if let Some(room) = rooms::room_of(c, &next) {
-                    rooms::release(a, c, &room)?;
-                }
-            }
-            Err(error) => return Err(error),
-        }
+    let registered: Vec<String> = a.stops.lock().unwrap().keys().cloned().collect();
+    if let Some(background) = fleet::background::next(c, bot_id, &registered)? {
+        return Ok(Some(background));
     }
+    let lane = if a.hooks.policy().shared(a) {
+        crate::parallel_team_chat
+    } else {
+        personal_chat
+    };
+    Ok(next_parallel(c, bot_id, &registered, lane)?)
 }
 /// Starts queued chats until every available conversation has a worker.
 pub fn drain(a: &App, bot_id: &str) {

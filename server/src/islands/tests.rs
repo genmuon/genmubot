@@ -383,7 +383,7 @@ async fn an_allowed_schedule_runs_on_the_server_and_keeps_what_it_learns() {
     let code = "widget({ needs: ['schedule'], schedule: { every: 300, run: ({ kept }) => { notify('满了', String(kept)); keep({ told: true }); } }, view: () => empty('x') })";
     let made = save(&a, &a.db.lock().unwrap(), "a", None, "提醒", code).unwrap();
     let id = made["id"].as_str().unwrap().to_owned();
-    let s = stored(&a, &a.db.lock().unwrap(), &id).unwrap();
+    let s = stored(&a.db.lock().unwrap(), &id).unwrap();
     assert!(!s.may_run(), "a schedule waits for the owner");
     let (status, _) = call(
         &a,
@@ -393,7 +393,7 @@ async fn an_allowed_schedule_runs_on_the_server_and_keeps_what_it_learns() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let s = stored(&a, &a.db.lock().unwrap(), &id).unwrap();
+    let s = stored(&a.db.lock().unwrap(), &id).unwrap();
     assert!(s.may_run());
     run_schedule(&a, &id, s).await.unwrap();
     assert_eq!(
@@ -427,7 +427,7 @@ async fn disabled_widget_access_stops_effects_but_keeps_the_widget_for_its_owner
             .0,
         StatusCode::OK
     );
-    let scheduled = stored(&a, &a.db.lock().unwrap(), id).unwrap();
+    let scheduled = stored(&a.db.lock().unwrap(), id).unwrap();
     assert!(scheduled.may_run());
     let (status, bot) = call(&a, "PATCH", "/api/bots/a", json!({"widgets_enabled":false})).await;
     assert_eq!(status, StatusCode::OK);
@@ -527,7 +527,7 @@ async fn disabling_bot_network_blocks_an_existing_schedule_and_the_source_route(
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let scheduled = stored(&a, &a.db.lock().unwrap(), &id).unwrap();
+    let scheduled = stored(&a.db.lock().unwrap(), &id).unwrap();
     assert!(scheduled.may_run());
     // The scheduler already selected this version when the owner turned network off.
     a.db.lock()
@@ -572,7 +572,7 @@ async fn a_source_request_cannot_read_a_same_name_private_source_from_a_new_vers
     // the routed handler, stored version, approval, secret expansion and fetch all run.
     {
         let c = a.db.lock().unwrap();
-        let mut manifest = stored(&a, &c, &id).unwrap().manifest;
+        let mut manifest = stored(&c, &id).unwrap().manifest;
         manifest["sources"]["x"]["get"] = json!(format!("http://{address}/value"));
         c.execute(
             "UPDATE islands SET manifest=?2 WHERE id=?1",
@@ -1286,7 +1286,7 @@ async fn capability_hash_preserves_approval_across_ui_edits_key_order_and_legacy
         let c = a.db.lock().unwrap();
         c.execute("UPDATE islands SET granted=version WHERE id=?1", [&id])
             .unwrap();
-        assert!(stored(&a, &c, &id).unwrap().may_run());
+        assert!(stored(&c, &id).unwrap().may_run());
     }
 
     // Reorder `needs`, `sources`, and `headers` keys and edit `view`: approval stays intact.
@@ -1303,7 +1303,7 @@ async fn capability_hash_preserves_approval_across_ui_edits_key_order_and_legacy
     assert_ne!(updated["version"], made["version"]);
     {
         let c = a.db.lock().unwrap();
-        let s = stored(&a, &c, &id).unwrap();
+        let s = stored(&c, &id).unwrap();
         assert!(s.may_run(), "UI & key-order edits must preserve approval");
         let cap = capability_hash(&s.manifest);
         assert!(cap.starts_with(CAP_HASH_PREFIX), "{cap}");
@@ -1323,7 +1323,7 @@ async fn capability_hash_preserves_approval_across_ui_edits_key_order_and_legacy
     .unwrap();
     {
         let c = a.db.lock().unwrap();
-        let s = stored(&a, &c, &id).unwrap();
+        let s = stored(&c, &id).unwrap();
         assert!(
             !s.may_run(),
             "changing schedule.every must require re-approval"
@@ -1347,7 +1347,7 @@ async fn capability_hash_preserves_approval_across_ui_edits_key_order_and_legacy
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert!(stored(&a, &a.db.lock().unwrap(), &dormant_id)
+    assert!(stored(&a.db.lock().unwrap(), &dormant_id)
         .unwrap()
         .may_run());
     let active = r#"widget({
@@ -1366,7 +1366,7 @@ async fn capability_hash_preserves_approval_across_ui_edits_key_order_and_legacy
     .unwrap();
     {
         let c = a.db.lock().unwrap();
-        let s = stored(&a, &c, &dormant_id).unwrap();
+        let s = stored(&c, &dormant_id).unwrap();
         assert!(
             !s.may_run(),
             "adding schedule block must require re-approval"
@@ -1375,7 +1375,7 @@ async fn capability_hash_preserves_approval_across_ui_edits_key_order_and_legacy
     }
 
     // Re-approve v_faster, then verify modifying a source MUST revoke approval.
-    let v_faster_ver = stored(&a, &a.db.lock().unwrap(), &id).unwrap().version;
+    let v_faster_ver = stored(&a.db.lock().unwrap(), &id).unwrap().version;
     let (status, _) = call(
         &a,
         "POST",
@@ -1388,7 +1388,7 @@ async fn capability_hash_preserves_approval_across_ui_edits_key_order_and_legacy
     save(&a, &a.db.lock().unwrap(), "a", Some(&id), "能力哈希", &v3).unwrap();
     {
         let c = a.db.lock().unwrap();
-        let s = stored(&a, &c, &id).unwrap();
+        let s = stored(&c, &id).unwrap();
         assert!(!s.may_run(), "changing a source must require re-approval");
         assert_eq!(s.granted, None);
     }
@@ -1513,7 +1513,7 @@ async fn patch_data_merges_replaces_enforces_limit_and_preserves_version_and_gra
     }
 
     // Version and approval stayed completely untouched.
-    let s = stored(&a, &a.db.lock().unwrap(), &id).unwrap();
+    let s = stored(&a.db.lock().unwrap(), &id).unwrap();
     assert_eq!(s.version, original_version);
     assert!(s.may_run());
 }
@@ -1644,7 +1644,7 @@ async fn schedule_error_surfaces_in_list_scrubs_secrets_and_clears_on_success_or
     assert!(listed["islands"][0].get("schedule_error").is_none());
 
     // Failing run records schedule_error and exposes it in GET /api/islands.
-    let s = stored(&a, &a.db.lock().unwrap(), &id).unwrap();
+    let s = stored(&a.db.lock().unwrap(), &id).unwrap();
     let mut last = HashMap::new();
     run_due(&a, &mut last, id.clone(), s).await;
     let (_, listed) = call(&a, "GET", "/api/islands", Value::Null).await;
@@ -1681,7 +1681,7 @@ async fn schedule_error_surfaces_in_list_scrubs_secrets_and_clears_on_success_or
     a.schedule_errors.record(&id, "transient error");
     let (_, listed) = call(&a, "GET", "/api/islands", Value::Null).await;
     assert_eq!(listed["islands"][0]["schedule_error"], "transient error");
-    let s = stored(&a, &a.db.lock().unwrap(), &id).unwrap();
+    let s = stored(&a.db.lock().unwrap(), &id).unwrap();
     run_due(&a, &mut last, id.clone(), s).await;
     let (_, listed) = call(&a, "GET", "/api/islands", Value::Null).await;
     assert!(listed["islands"][0].get("schedule_error").is_none());

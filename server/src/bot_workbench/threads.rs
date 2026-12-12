@@ -22,7 +22,7 @@ pub fn of(column: &str) -> String {
 /// (`rooms::thread`), but the room shows it in its one conversation.
 pub fn entry_shown(task: &str, chat: &str) -> String {
     let tab = of(task);
-    format!("(CASE WHEN {tab}='room:'||{chat} THEN '' ELSE {tab} END)")
+    format!("COALESCE(NULLIF({tab},'room:'||{chat}),'')")
 }
 pub fn thread_of(c: &Connection, task: &str) -> rusqlite::Result<String> {
     c.query_row(&format!("SELECT {}", of("?1")), [task], |r| r.get(0))
@@ -570,7 +570,6 @@ pub async fn set_meta(
     };
     let (title, custom_title, pinned) = {
         let c = a.db.lock().unwrap();
-        quota::execution(&a, &c, &bot, None)?;
         validate(&c, &bot, &thread)?;
         let _ = super::bot(&a, &c, &bot)?;
         let (cur_title, cur_pinned): (Option<String>, bool) = c
@@ -619,35 +618,26 @@ pub(super) fn pending_approvals_by_thread(
     main: &str,
     reader: Option<approvals::TeamReader<'_>>,
 ) -> rusqlite::Result<std::collections::HashMap<String, u64>> {
-    let sleeping = json!(quota::sleeping(a, c)?).to_string();
     let sql = format!(
-        "WITH RECURSIVE visible(task_id) AS (
-             SELECT id FROM tasks WHERE bot_id=?1
-             UNION SELECT task_id FROM room_runs WHERE room_id=?1
-             UNION SELECT d.task_id FROM delegations d JOIN visible v ON d.parent_task=v.task_id
-         ), sleeping(id) AS (SELECT value FROM json_each(?3))
+        "{}
          SELECT {},
                 ca.task_id,
                 ca.connector,
                 COALESCE(json_extract(ca.request, '$.path'), ''),
                 json_type(ca.request, '$.body.production') IS 'true'
          FROM connector_actions ca
-         WHERE ca.task_id IN (SELECT task_id FROM visible)
-           AND ca.status='pending'
-           AND ca.expires_at>?2
-           AND ca.bot_id NOT IN (SELECT id FROM sleeping)
+         JOIN owners o ON o.action_id=ca.id
+         WHERE o.bot_id=?1 AND ca.expires_at>?2
            AND NOT EXISTS(
                SELECT 1 FROM events e WHERE e.task_id=ca.task_id
                  AND e.kind='connector_action_started' AND json_extract(e.data,'$.automatic')=1
                  AND json_extract(e.data,'$.action_id')=ca.id
-           )
-           AND NOT EXISTS(
-               SELECT 1 FROM room_runs r WHERE r.task_id=ca.task_id AND r.room_id IN (SELECT id FROM sleeping)
            )",
+        approvals::PENDING_OWNERS,
         shown_sql("ca.task_id")
     );
     let mut stmt = c.prepare_cached(&sql)?;
-    let rows = stmt.query_map(params![bot, crate::approvals::now(), sleeping], |r| {
+    let rows = stmt.query_map(params![bot, crate::approvals::now()], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
@@ -819,7 +809,6 @@ pub async fn list_route(
         head: a.hooks.policy().central_approver(&headers),
     });
     let c = a.read_db();
-    quota::execution(&a, &c, &bot, None)?;
     let _ = super::bot(&a, &c, &bot)?;
     let main = {
         let from_entry = a.hooks.policy().central_main_thread(&a, &bot)?;
@@ -1021,17 +1010,91 @@ pub struct HandoffThreadRequest {
     pub summary: Option<String>,
 }
 
-fn collect_changed_files<'a>(
+struct SummaryTurn {
+    id: String,
+    prompt: String,
+    provider: Option<String>,
+    compact: bool,
+}
+
+// Both queries yield newest first. A completed compaction replaces all earlier turns.
+fn summary_turns(mut rows: rusqlite::Rows<'_>) -> rusqlite::Result<Vec<SummaryTurn>> {
+    let mut turns = Vec::new();
+    while let Some(row) = rows.next()? {
+        let compact = row.get::<_, String>(3)? == "compact";
+        if compact && row.get::<_, String>(4)? != "completed" {
+            continue;
+        }
+        turns.push(SummaryTurn {
+            id: row.get(0)?,
+            prompt: row.get(1)?,
+            provider: row.get(2)?,
+            compact,
+        });
+        if compact {
+            break;
+        }
+    }
+    Ok(turns)
+}
+
+fn append_summary(
     c: &Connection,
-    task_ids: impl IntoIterator<Item = &'a str>,
-) -> rusqlite::Result<BTreeSet<String>> {
+    out: &mut String,
+    header: &str,
+    turns: &[SummaryTurn],
+    body_budget: usize,
+) -> rusqlite::Result<usize> {
+    let mut turn_lines = Vec::new();
+    let mut used = 0usize;
+    for turn in turns {
+        let reply = match &turn.provider {
+            Some(provider) => super::last_reply(c, &turn.id, provider)?,
+            None => fork_turn_reply(c, &turn.id)?,
+        }
+        .unwrap_or_default();
+        let clean_reply = crate::upgrade::without_secrets(reply.trim());
+        let entry = if turn.compact {
+            let s = super::clip(clean_reply.trim(), 2400);
+            if s.is_empty() {
+                continue;
+            }
+            format!("- 此前已压缩摘要：{s}\n")
+        } else {
+            let clean_prompt = crate::upgrade::without_secrets(turn.prompt.trim());
+            let p = super::clip(clean_prompt.trim(), 500);
+            let r = super::clip(clean_reply.trim(), 900);
+            if r.is_empty() {
+                format!("- 用户：{p}\n")
+            } else {
+                format!("- 用户：{p}\n  助手：{r}\n")
+            }
+        };
+        if used + entry.len() > body_budget {
+            break;
+        }
+        used += entry.len();
+        turn_lines.push(entry);
+    }
+
+    let count = turn_lines.len();
+    if count > 0 {
+        out.push_str(header);
+        for line in turn_lines.into_iter().rev() {
+            out.push_str(&line);
+        }
+    }
+    Ok(count)
+}
+
+fn summary_files(c: &Connection, turns: &[SummaryTurn]) -> rusqlite::Result<String> {
     let mut changed_files = BTreeSet::new();
     let mut fc_stmt = c.prepare(
         "SELECT data FROM events WHERE task_id = ?1 AND kind = 'file_changes' ORDER BY id DESC LIMIT 1",
     )?;
-    for task_id in task_ids {
+    for turn in turns {
         if let Some(data) = fc_stmt
-            .query_row([task_id], |r| r.get::<_, String>(0))
+            .query_row([&turn.id], |r| r.get::<_, String>(0))
             .optional()?
         {
             if let Ok(parsed) = serde_json::from_str::<Value>(&data) {
@@ -1051,7 +1114,15 @@ fn collect_changed_files<'a>(
             }
         }
     }
-    Ok(changed_files)
+    if changed_files.is_empty() {
+        return Ok(String::new());
+    }
+    let list: Vec<String> = changed_files
+        .iter()
+        .take(30)
+        .map(|p| format!("`{}`", super::clip(&scrub_path(p), 160)))
+        .collect();
+    Ok(format!("- 变更文件：{}\n", list.join(", ")))
 }
 
 fn seed_output_event(provider: &str, summary: &str) -> Value {
@@ -1104,47 +1175,23 @@ fn build_handoff_summary_excluding(
          ORDER BY t.created_at DESC, t.rowid DESC
          LIMIT ?4"
     ))?;
-    let raw_rows: Vec<(String, String, String, String, String)> = stmt
-        .query_map(
-            params![
-                bot,
-                source_thread,
-                bot_provider,
-                HANDOFF_MAX_TURNS as i64,
-                exclude_task
-            ],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )?
-        .collect::<rusqlite::Result<_>>()?;
-    // Walk backwards and stop at the latest completed compaction boundary, keeping that boundary
-    // summary and any subsequent turns without pulling pre-compaction turns back in.
-    let mut rows: Vec<(String, String, String, bool)> = Vec::new();
-    for (id, prompt, provider, origin, status) in raw_rows {
-        if origin == "compact" {
-            if status != "completed" {
-                continue;
-            }
-            rows.push((id, prompt, provider, true));
-            break;
-        }
-        rows.push((id, prompt, provider, false));
-    }
-    rows.reverse();
-
+    let rows = summary_turns(stmt.query(params![
+        bot,
+        source_thread,
+        bot_provider,
+        HANDOFF_MAX_TURNS as i64,
+        exclude_task
+    ])?)?;
     let latest_prompt = rows
         .iter()
-        .rev()
-        .find(|(_, prompt, _, is_compact)| !*is_compact && !prompt.trim().is_empty())
-        .map(|(_, prompt, _, _)| {
-            crate::upgrade::without_secrets(prompt.trim())
+        .find(|turn| !turn.compact && !turn.prompt.trim().is_empty())
+        .map(|turn| {
+            crate::upgrade::without_secrets(turn.prompt.trim())
                 .trim()
                 .to_owned()
         })
         .filter(|prompt| !prompt.is_empty());
-
-    // Collect non-reverted modified files across those turns.
-    let changed_files = collect_changed_files(c, rows.iter().map(|(id, _, _, _)| id.as_str()))?;
-
+    let changed_files = summary_files(c, &rows)?;
     let tracked_pr = crate::bot_pulls::latest_for_thread(c, bot, source_thread)?;
 
     let mut out = String::from("## 对话上下文摘要\n");
@@ -1158,14 +1205,7 @@ fn build_handoff_summary_excluding(
     let mut footer = String::new();
     if !changed_files.is_empty() || tracked_pr.is_some() {
         footer.push_str("\n### 涉及文件与分支\n");
-        if !changed_files.is_empty() {
-            let list: Vec<String> = changed_files
-                .iter()
-                .take(30)
-                .map(|p| format!("`{}`", super::clip(&scrub_path(p), 160)))
-                .collect();
-            footer.push_str(&format!("- 变更文件：{}\n", list.join(", ")));
-        }
+        footer.push_str(&changed_files);
         if let Some(pr) = tracked_pr {
             let branch = pr
                 .head_branch
@@ -1177,41 +1217,9 @@ fn build_handoff_summary_excluding(
     }
 
     let body_budget = HANDOFF_MAX_BYTES.saturating_sub(out.len() + footer.len() + 64);
-    let mut turn_lines = Vec::new();
-    let mut used = 0usize;
-    for (task_id, prompt, provider, is_compact) in rows.iter().rev() {
-        let reply = super::last_reply(c, task_id, provider)?.unwrap_or_default();
-        let clean_reply = crate::upgrade::without_secrets(reply.trim());
-        let entry = if *is_compact {
-            let s = super::clip(clean_reply.trim(), 2400);
-            if s.is_empty() {
-                continue;
-            }
-            format!("- 此前已压缩摘要：{s}\n")
-        } else {
-            let clean_prompt = crate::upgrade::without_secrets(prompt.trim());
-            let p = super::clip(clean_prompt.trim(), 500);
-            let r = super::clip(clean_reply.trim(), 900);
-            if r.is_empty() {
-                format!("- 用户：{p}\n")
-            } else {
-                format!("- 用户：{p}\n  助手：{r}\n")
-            }
-        };
-        if used + entry.len() > body_budget {
-            break;
-        }
-        used += entry.len();
-        turn_lines.push(entry);
-    }
-
-    if !turn_lines.is_empty() {
-        turn_lines.reverse();
-        out.push_str("\n### 最近进展与结论\n");
-        for line in turn_lines {
-            out.push_str(&line);
-        }
-    } else if latest_prompt.is_none() {
+    if append_summary(c, &mut out, "\n### 最近进展与结论\n", &rows, body_budget)? == 0
+        && latest_prompt.is_none()
+    {
         out.push_str("\n当前对话暂无历史消息。\n");
     }
 
@@ -1232,6 +1240,61 @@ fn default_handoff_title(source_title: Option<&str>, latest_prompt: Option<&str>
     "续接对话".to_owned()
 }
 
+fn fresh_thread_id(private: bool, own: Option<&str>) -> Result<String, ApiError> {
+    if !private {
+        return Ok(Uuid::new_v4().to_string());
+    }
+    let prefix = own.ok_or_else(|| {
+        ApiError(
+            StatusCode::FORBIDDEN,
+            "当前团队 Bot 不支持私密新对话".into(),
+        )
+    })?;
+    let suffix = &Uuid::new_v4().simple().to_string()[..12];
+    Ok(format!("{prefix}-{suffix}"))
+}
+
+/// Handoff and fork can read a visible conversation. Compaction also modifies its source.
+fn resolve_source_thread(
+    a: &App,
+    bot: &str,
+    headers: &axum::http::HeaderMap,
+    source: Option<&str>,
+    own: Option<&str>,
+    viewer: (Option<&str>, bool),
+    compact: bool,
+) -> Result<String, ApiError> {
+    let source = source.unwrap_or_default();
+    let policy = a.hooks.policy();
+    if !policy.shared(a) {
+        return Ok(source.to_owned());
+    }
+    let (author, admin) = viewer;
+    let main = policy.central_main_header(headers);
+    let candidate = match source {
+        crate::hooks::CENTRAL_SHARED_THREAD => main,
+        "" => own.unwrap_or(main),
+        crate::hooks::CENTRAL_ORIGINAL_MAIN if admin && !main.is_empty() => "",
+        other => other,
+    };
+    if !policy.central_can_see_thread(a, headers, candidate)
+        || !crate::bot_pulls::thread_visible_for_pulls(a, headers, bot, candidate)
+        || (compact
+            && !admin
+            && (own.is_none()
+                || !author.is_some_and(|u| policy.central_owns_private_thread(u, bot, candidate))))
+    {
+        let message = if compact {
+            "无权压缩这段对话"
+        } else {
+            "无权续接这段对话"
+        };
+        return Err(ApiError(StatusCode::FORBIDDEN, message.into()));
+    }
+    policy.central_watch_only(a, viewer, bot, candidate)?;
+    Ok(candidate.to_owned())
+}
+
 /// `POST /api/bots/{id}/threads/handoff`: create a fresh thread seeded with a structured handoff
 /// summary from `source_thread` so the bot receives it immediately on its next turn.
 pub async fn handoff_thread(
@@ -1248,39 +1311,15 @@ pub async fn handoff_thread(
         return Err(ApiError(StatusCode::FORBIDDEN, "无权续接这段对话".into()));
     }
 
-    let source_thread = req.source_thread.as_deref().unwrap_or("");
-    let resolved_source = if shared {
-        let main_hdr = a.hooks.policy().central_main_header(&headers);
-        let candidate = match source_thread {
-            crate::hooks::CENTRAL_SHARED_THREAD => main_hdr.to_owned(),
-            "" => own.clone().unwrap_or_else(|| main_hdr.to_owned()),
-            other
-                if other == crate::hooks::CENTRAL_ORIGINAL_MAIN
-                    && is_admin
-                    && !main_hdr.is_empty() =>
-            {
-                String::new()
-            }
-            other => other.to_owned(),
-        };
-        if !a
-            .hooks
-            .policy()
-            .central_can_see_thread(&a, &headers, &candidate)
-            || !crate::bot_pulls::thread_visible_for_pulls(&a, &headers, &bot, &candidate)
-        {
-            return Err(ApiError(StatusCode::FORBIDDEN, "无权续接这段对话".into()));
-        }
-        a.hooks.policy().central_watch_only(
-            &a,
-            (author.as_ref().map(|(u, _)| u.as_str()), is_admin),
-            &bot,
-            &candidate,
-        )?;
-        candidate
-    } else {
-        source_thread.to_owned()
-    };
+    let resolved_source = resolve_source_thread(
+        &a,
+        &bot,
+        &headers,
+        req.source_thread.as_deref(),
+        own.as_deref(),
+        (author.as_ref().map(|(user, _)| user.as_str()), is_admin),
+        false,
+    )?;
 
     if req.title.as_ref().is_some_and(|t| {
         t.len() > 256 || t.contains('\0') || crate::chat_secrets::contains(t.as_bytes())
@@ -1293,18 +1332,7 @@ pub async fn handoff_thread(
         return Err(bad("续接摘要无效"));
     }
 
-    let new_thread_id = if shared && !is_admin {
-        let Some(own_prefix) = own else {
-            return Err(ApiError(
-                StatusCode::FORBIDDEN,
-                "当前团队 Bot 不支持私密新对话".into(),
-            ));
-        };
-        let suffix = &Uuid::new_v4().simple().to_string()[..12];
-        format!("{own_prefix}-{suffix}")
-    } else {
-        Uuid::new_v4().to_string()
-    };
+    let new_thread_id = fresh_thread_id(shared && !is_admin, own.as_deref())?;
 
     let (title, summary) = {
         let mut c = a.db.lock().unwrap();
@@ -1451,51 +1479,15 @@ pub async fn compact_thread(
         return Err(ApiError(StatusCode::FORBIDDEN, "无权压缩这段对话".into()));
     }
 
-    let source_thread = req.source_thread.as_deref().unwrap_or("");
-    let resolved_source = if shared {
-        let main_hdr = a.hooks.policy().central_main_header(&headers);
-        let candidate = match source_thread {
-            crate::hooks::CENTRAL_SHARED_THREAD => main_hdr.to_owned(),
-            "" => own.clone().unwrap_or_else(|| main_hdr.to_owned()),
-            other
-                if other == crate::hooks::CENTRAL_ORIGINAL_MAIN
-                    && is_admin
-                    && !main_hdr.is_empty() =>
-            {
-                String::new()
-            }
-            other => other.to_owned(),
-        };
-        if !a
-            .hooks
-            .policy()
-            .central_can_see_thread(&a, &headers, &candidate)
-            || !crate::bot_pulls::thread_visible_for_pulls(&a, &headers, &bot, &candidate)
-        {
-            return Err(ApiError(StatusCode::FORBIDDEN, "无权压缩这段对话".into()));
-        }
-        // Non-admin team members may only compact their own private threads in place, never the
-        // shared team main conversation.
-        if !is_admin
-            && !(own.is_some()
-                && author.as_ref().is_some_and(|(u, _)| {
-                    a.hooks
-                        .policy()
-                        .central_owns_private_thread(u, &bot, &candidate)
-                }))
-        {
-            return Err(ApiError(StatusCode::FORBIDDEN, "无权压缩这段对话".into()));
-        }
-        a.hooks.policy().central_watch_only(
-            &a,
-            (author.as_ref().map(|(u, _)| u.as_str()), is_admin),
-            &bot,
-            &candidate,
-        )?;
-        candidate
-    } else {
-        source_thread.to_owned()
-    };
+    let resolved_source = resolve_source_thread(
+        &a,
+        &bot,
+        &headers,
+        req.source_thread.as_deref(),
+        own.as_deref(),
+        (author.as_ref().map(|(user, _)| user.as_str()), is_admin),
+        true,
+    )?;
 
     let personal_node_author =
         (a.hooks.policy().in_team(&a) && !shared && a.hooks.policy().moves_bots(&a, &headers))
@@ -1810,6 +1802,7 @@ fn build_fork_summary(
     let mut stmt = c.prepare(&format!(
         "SELECT t.id,
                 COALESCE(NULLIF(TRIM(json_extract(bm.payload, '$.display_content')), ''), t.prompt),
+                NULL,
                 COALESCE(bm.origin, ''),
                 t.status
          FROM tasks t
@@ -1825,85 +1818,25 @@ fn build_fork_summary(
          ORDER BY t.created_at DESC, t.rowid DESC
          LIMIT ?5"
     ))?;
-    let raw_rows: Vec<(String, String, String, String)> = stmt
-        .query_map(
-            params![
-                bot,
-                source_thread,
-                anchor_created_at,
-                anchor_rowid,
-                HANDOFF_MAX_TURNS as i64,
-            ],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )?
-        .collect::<rusqlite::Result<_>>()?;
-    // Stop at the latest completed compaction boundary before/at the fork anchor so forking
-    // carries the compacted summary + subsequent turns without pulling pre-compaction turns back in.
-    let mut rows: Vec<(String, String, bool)> = Vec::new();
-    for (id, prompt, origin, status) in raw_rows {
-        if origin == "compact" {
-            if status != "completed" {
-                continue;
-            }
-            rows.push((id, prompt, true));
-            break;
-        }
-        rows.push((id, prompt, false));
-    }
-    rows.reverse();
-
-    let changed_files = collect_changed_files(c, rows.iter().map(|(id, _, _)| id.as_str()))?;
-
+    let rows = summary_turns(stmt.query(params![
+        bot,
+        source_thread,
+        anchor_created_at,
+        anchor_rowid,
+        HANDOFF_MAX_TURNS as i64
+    ])?)?;
+    let changed_files = summary_files(c, &rows)?;
     let mut out = String::from("## 对话分叉上下文\n");
     let mut footer = String::new();
     if !changed_files.is_empty() {
         footer.push_str("\n### 涉及文件\n");
-        let list: Vec<String> = changed_files
-            .iter()
-            .take(30)
-            .map(|p| format!("`{}`", super::clip(&scrub_path(p), 160)))
-            .collect();
-        footer.push_str(&format!("- 变更文件：{}\n", list.join(", ")));
+        footer.push_str(&changed_files);
     }
 
     let section_header = "\n### 分叉前对话记录\n";
     let body_budget =
         HANDOFF_MAX_BYTES.saturating_sub(out.len() + section_header.len() + footer.len());
-    let mut turn_lines = Vec::new();
-    let mut used = 0usize;
-    for (task_id, prompt, is_compact) in rows.iter().rev() {
-        let reply = fork_turn_reply(c, task_id)?.unwrap_or_default();
-        let clean_reply = crate::upgrade::without_secrets(reply.trim());
-        let entry = if *is_compact {
-            let s = super::clip(clean_reply.trim(), 2400);
-            if s.is_empty() {
-                continue;
-            }
-            format!("- 此前已压缩摘要：{s}\n")
-        } else {
-            let clean_prompt = crate::upgrade::without_secrets(prompt.trim());
-            let p = super::clip(clean_prompt.trim(), 500);
-            let r = super::clip(clean_reply.trim(), 900);
-            if r.is_empty() {
-                format!("- 用户：{p}\n")
-            } else {
-                format!("- 用户：{p}\n  助手：{r}\n")
-            }
-        };
-        if used + entry.len() > body_budget {
-            break;
-        }
-        used += entry.len();
-        turn_lines.push(entry);
-    }
-    let included_turns = turn_lines.len();
-    if !turn_lines.is_empty() {
-        turn_lines.reverse();
-        out.push_str(section_header);
-        for line in turn_lines {
-            out.push_str(&line);
-        }
-    }
+    let included_turns = append_summary(c, &mut out, section_header, &rows, body_budget)?;
     out.push_str(&footer);
     Ok((out, included_turns))
 }
@@ -1949,52 +1882,17 @@ pub async fn fork_thread(
         }
     };
 
-    let source_thread = req.source_thread.as_deref().unwrap_or("");
-    let resolved_source = if shared {
-        let main_hdr = a.hooks.policy().central_main_header(&headers);
-        let candidate = match source_thread {
-            crate::hooks::CENTRAL_SHARED_THREAD => main_hdr.to_owned(),
-            "" => own.clone().unwrap_or_else(|| main_hdr.to_owned()),
-            other
-                if other == crate::hooks::CENTRAL_ORIGINAL_MAIN
-                    && is_admin
-                    && !main_hdr.is_empty() =>
-            {
-                String::new()
-            }
-            other => other.to_owned(),
-        };
-        if !a
-            .hooks
-            .policy()
-            .central_can_see_thread(&a, &headers, &candidate)
-            || !crate::bot_pulls::thread_visible_for_pulls(&a, &headers, &bot, &candidate)
-        {
-            return Err(ApiError(StatusCode::FORBIDDEN, "无权续接这段对话".into()));
-        }
-        a.hooks.policy().central_watch_only(
-            &a,
-            (author.as_ref().map(|(u, _)| u.as_str()), is_admin),
-            &bot,
-            &candidate,
-        )?;
-        candidate
-    } else {
-        source_thread.to_owned()
-    };
+    let resolved_source = resolve_source_thread(
+        &a,
+        &bot,
+        &headers,
+        req.source_thread.as_deref(),
+        own.as_deref(),
+        (author.as_ref().map(|(user, _)| user.as_str()), is_admin),
+        false,
+    )?;
 
-    let new_thread_id = if shared && !is_admin {
-        let Some(own_prefix) = own else {
-            return Err(ApiError(
-                StatusCode::FORBIDDEN,
-                "当前团队 Bot 不支持私密新对话".into(),
-            ));
-        };
-        let suffix = &Uuid::new_v4().simple().to_string()[..12];
-        format!("{own_prefix}-{suffix}")
-    } else {
-        Uuid::new_v4().to_string()
-    };
+    let new_thread_id = fresh_thread_id(shared && !is_admin, own.as_deref())?;
 
     let reader = author.as_ref().map(|(user, _)| approvals::TeamReader {
         user,
@@ -2012,7 +1910,6 @@ pub async fn fork_thread(
         }
         a.hooks.policy().require_admission(&a)?;
         a.hooks.policy().require_policy(&a)?;
-        quota::execution(&a, &c, &bot, None)?;
         let bot_info = super::bot(&a, &c, &bot)?;
         let provider = bot_info["provider"].as_str().unwrap_or_default().to_owned();
         if provider == rooms::PROVIDER {

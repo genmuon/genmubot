@@ -176,6 +176,24 @@ where
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
+    let snapshot = scan_workspace(store, root, &last, read_dir, None)?;
+    write_atomic(&manifest, &serde_json::to_vec(&snapshot).ok()?, 0).ok()?;
+    sweep(store, &snapshot);
+    Some(snapshot)
+}
+
+/// A live comparison keeps changed bytes in memory and never writes or sweeps the store.
+/// Saved checkpoints also need to replace missing objects even when mtimes match.
+fn scan_workspace<I>(
+    store: &Path,
+    root: &Path,
+    last: &Snapshot,
+    read_dir: impl Fn(&Path) -> std::io::Result<I>,
+    mut changed_bytes: Option<&mut BTreeMap<String, Vec<u8>>>,
+) -> Option<Snapshot>
+where
+    I: IntoIterator<Item = std::io::Result<std::fs::DirEntry>>,
+{
     // Check aggregate limits from metadata before reading workspace contents.
     let mut found = Vec::new();
     let mut skipped = BTreeSet::new();
@@ -242,7 +260,9 @@ where
             total += meta.len();
             found.push((key, path, meta));
             if total > MAX_TOTAL || found.len() > MAX_FILES {
-                sweep(store, &last);
+                if changed_bytes.is_none() {
+                    sweep(store, last);
+                }
                 return None;
             }
         }
@@ -258,7 +278,7 @@ where
             Some(kept)
                 if kept.size == meta.len()
                     && kept.modified == modified
-                    && object(store, &kept.hash).exists() =>
+                    && (changed_bytes.is_some() || object(store, &kept.hash).exists()) =>
             {
                 kept.hash.clone()
             }
@@ -268,9 +288,15 @@ where
                     continue;
                 };
                 let hash = hex(&Sha256::digest(&bytes));
-                let path = object(store, &hash);
-                if !path.exists() {
-                    write_atomic(&path, &bytes, 0).ok()?;
+                if let Some(changes) = changed_bytes.as_mut() {
+                    if last.files.get(&key).is_none_or(|kept| kept.hash != hash) {
+                        changes.insert(key.clone(), bytes);
+                    }
+                } else {
+                    let path = object(store, &hash);
+                    if !path.exists() {
+                        write_atomic(&path, &bytes, 0).ok()?;
+                    }
                 }
                 hash
             }
@@ -285,15 +311,12 @@ where
             },
         );
     }
-    let snapshot = Snapshot {
+    Some(Snapshot {
         files,
         skipped,
         closed,
         directories,
-    };
-    write_atomic(&manifest, &serde_json::to_vec(&snapshot).ok()?, 0).ok()?;
-    sweep(store, &snapshot);
-    Some(snapshot)
+    })
 }
 
 fn relative(root: &Path, path: &Path) -> Option<String> {
@@ -1712,110 +1735,14 @@ pub fn live_batch(tasks: &[&str]) -> std::collections::HashMap<String, Value> {
 /// `manifest.json`, writing intermediate blobs into `store/objects`, mutating object mtimes, or
 /// constructing unified diff strings. Returns `None` if the workspace cannot be scanned.
 fn live_changes(store: &Path, root: &Path, before: &Snapshot) -> Option<Option<Value>> {
-    let mut found = Vec::new();
-    let mut skipped = BTreeSet::new();
-    let mut closed = BTreeSet::new();
-    let mut directories = BTreeMap::new();
-    let mut total = 0;
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(dir) = pending.pop() {
-        let pinned = workspace_fs::PinnedPath::directory(&dir);
-        let Some(mut entries) = pinned
-            .as_ref()
-            .ok()
-            .and_then(|dir| std::fs::read_dir(dir.as_path()).ok())
-            .and_then(|entries| {
-                entries
-                    .into_iter()
-                    .collect::<std::io::Result<Vec<_>>>()
-                    .ok()
-            })
-        else {
-            if dir == root {
-                return None;
-            }
-            if let Some(dir) = relative(root, &dir) {
-                closed.insert(format!("{dir}/"));
-            }
-            continue;
-        };
-        entries.sort_by_key(|entry| entry.file_name());
-        for entry in entries {
-            let filename = entry.file_name();
-            let path = dir.join(&filename);
-            let name = filename.to_string_lossy();
-            let Ok(meta) = entry.path().symlink_metadata() else {
-                if let Some(key) = relative(root, &path) {
-                    closed.insert(format!("{key}/"));
-                    skipped.insert(key);
-                }
-                continue;
-            };
-            if meta.is_dir() {
-                if !skipped_dir(&name) {
-                    let dir = path;
-                    if let Some(key) = relative(root, &dir) {
-                        directories.insert(format!("{key}/"), directory_id(&meta));
-                    }
-                    pending.push(dir);
-                }
-                continue;
-            }
-            if !meta.is_file() || private(&name) {
-                continue;
-            }
-            let Some(key) = relative(root, &path) else {
-                continue;
-            };
-            if meta.len() > MAX_FILE {
-                skipped.insert(key);
-                continue;
-            }
-            total += meta.len();
-            found.push((key, path, meta));
-            if total > MAX_TOTAL || found.len() > MAX_FILES {
-                return None;
-            }
-        }
-    }
-    let mut after_files = BTreeMap::new();
-    let mut changed_bytes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    for (key, path, meta) in found {
-        let modified = meta
-            .modified()
-            .ok()
-            .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |at| at.as_nanos());
-        let hash = match before.files.get(&key) {
-            Some(kept) if kept.size == meta.len() && kept.modified == modified => kept.hash.clone(),
-            _ => {
-                let Ok(bytes) = workspace_fs::read_bytes_no_follow(&path, MAX_FILE) else {
-                    skipped.insert(key);
-                    continue;
-                };
-                let hash = hex(&Sha256::digest(&bytes));
-                if before.files.get(&key).map(|kept| kept.hash.as_str()) != Some(hash.as_str()) {
-                    changed_bytes.insert(key.clone(), bytes);
-                }
-                hash
-            }
-        };
-        after_files.insert(
-            key,
-            Kept {
-                size: meta.len(),
-                modified,
-                mode: mode(&meta),
-                hash,
-            },
-        );
-    }
-    let after = Snapshot {
-        files: after_files,
-        skipped,
-        closed,
-        directories,
-    };
+    let mut changed_bytes = BTreeMap::new();
+    let after = scan_workspace(
+        store,
+        root,
+        before,
+        |dir| std::fs::read_dir(dir),
+        Some(&mut changed_bytes),
+    )?;
     let until = Instant::now() + DIFF_TIME;
     let paths: BTreeSet<&String> = before.files.keys().chain(after.files.keys()).collect();
     let closed = closed_paths(before, &after);
