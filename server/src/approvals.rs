@@ -1231,6 +1231,9 @@ fn row_raw(a: &App, r: &rusqlite::Row) -> rusqlite::Result<Value> {
         "created_at": r.get::<_, String>(8)?,
         "expires_at": r.get::<_, i64>(9)?
     });
+    if a.hooks.policy().shared(a) {
+        action["author"] = r.get::<_, Option<String>>(10)?.into();
+    }
     if let Some(attached) = attached {
         action[ATTACHED_FILES] = attached;
     }
@@ -1248,7 +1251,8 @@ fn row(a: &App, r: &rusqlite::Row) -> rusqlite::Result<Value> {
     row_raw(a, r).map(|action| present(a, action))
 }
 const COLUMNS: &str =
-    "id,bot_id,task_id,connector,request,payload_hash,status,result,created_at,expires_at";
+    "id,bot_id,task_id,connector,request,payload_hash,status,result,created_at,expires_at,
+     (SELECT author FROM bot_messages WHERE task_id=connector_actions.task_id)";
 fn get_raw(a: &crate::App, c: &Connection, id: &str) -> Result<Value, ApiError> {
     let mut action = c
         .query_row(
@@ -1301,9 +1305,7 @@ fn ownership(a: &crate::App, c: &Connection, action: &mut Value) -> rusqlite::Re
     }
     if a.hooks.policy().shared(a) {
         let task = action["task_id"].as_str().unwrap_or_default();
-        let author = a.hooks.policy().author_of(c, task)?;
         let thread = a.hooks.policy().central_task_thread(c, task)?;
-        action["author"] = author.into();
         action["thread"] = thread.into();
     }
     // A yes that lasts is on offer for one MCP tool, on the bot's own run.

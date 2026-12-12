@@ -525,6 +525,31 @@ fn older_pages_preserve_live_cards_tabs_reactions_and_forward_cursor() {
     assert!(!chat.older);
 }
 #[test]
+fn history_and_replayed_entries_preserve_the_live_deletion_cursor() {
+    let mut chat = Chat::default();
+    let mut page1 = page(json!([{"id":20},{"id":30}]), json!([]), 30);
+    page1["older"] = true.into();
+    page1["forgotten"] = json!(["first", "last"]);
+    chat.merge(page1, false).unwrap();
+    assert_eq!(
+        chat.path("b", None, true).unwrap(),
+        "/bots/b/chat?before=20&history_only=true"
+    );
+    let old = json!({"entries":[{"id":10},{"id":20}],"forgotten":["stale"]});
+    chat.merge(old, true).unwrap();
+    chat.merge(
+        page(json!([{"id":30},{"id":40},{"id":40}]), json!([]), 40),
+        false,
+    )
+    .unwrap();
+    assert_eq!(chat.entries.len(), 4);
+    assert_eq!(
+        chat.path("b", None, false).unwrap(),
+        "/bots/b/chat?after=40&forgotten_after=last"
+    );
+}
+
+#[test]
 fn forgetting_the_last_loaded_turn_resets_to_latest_surviving_history() {
     let mut chat = chat_with(json!([{"id":90,"task_id":"deleted"}]), json!([]), 90);
     let mut deleted = page(json!([]), json!([]), 90);

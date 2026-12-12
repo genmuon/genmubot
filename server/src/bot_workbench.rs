@@ -42,6 +42,7 @@ CREATE TRIGGER IF NOT EXISTS immutable_execution_prompt BEFORE UPDATE ON task_ex
 CREATE INDEX IF NOT EXISTS bot_chat_cursor ON bot_chat_entries(bot_id,id);
 CREATE INDEX IF NOT EXISTS bot_chat_task ON bot_chat_entries(task_id);
 CREATE TABLE IF NOT EXISTS forgotten_turns(task_id TEXT PRIMARY KEY REFERENCES tasks(id),bot_id TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS forgotten_by_bot ON forgotten_turns(bot_id);
 ")?;
     threads::init(c)?;
     bookmarks::init(c)?;
@@ -367,8 +368,13 @@ pub async fn detail(State(a): State<App>, Path(id): Path<String>, headers: Heade
     }
     Ok(Json(json!({"bot":bot})))
 }
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub struct ChatQuery {
+    /// Last deletion applied by this tab, only for forward reads.
+    forgotten_after: Option<String>,
+    /// Older entries for a client which already has the live view.
+    #[serde(default)]
+    history_only: bool,
     #[serde(default)]
     after: i64,
     /// The newest page only: a long chat is not read from its first message.
@@ -389,7 +395,7 @@ pub async fn chat(
     Path(id): Path<String>,
     Query(q): Query<ChatQuery>,
 ) -> ApiResult {
-    chat_for(a, id, q, None).await
+    chat_for(a, id, q, None, false).await
 }
 
 pub async fn chat_route(
@@ -404,7 +410,8 @@ pub async fn chat_route(
         admin: a.hooks.policy().admin(&headers),
         head: a.hooks.policy().central_approver(&headers),
     });
-    chat_for(a, id, q, reader).await
+    let private = a.hooks.policy().central_private_enabled(&headers);
+    chat_for(a, id, q, reader, private).await
 }
 
 fn chat_entries(mut rows: rusqlite::Rows<'_>) -> rusqlite::Result<(Vec<Value>, bool)> {
@@ -476,7 +483,9 @@ async fn chat_for(
     id: String,
     q: ChatQuery,
     reader: Option<approvals::TeamReader<'_>>,
+    private: bool,
 ) -> ApiResult {
+    let history = q.history_only && q.before.is_some();
     let c = a.read_db();
     let viewer = reader.map(|reader| reader.user);
     let main = a.hooks.policy().central_main_thread(&a, &id)?;
@@ -486,14 +495,32 @@ async fn chat_for(
         &id,
         a.hooks.policy().shared(&a).then_some(main.as_str()),
     )?;
-    let company_model = a
-        .hooks
-        .enrichment()
-        .bot_model_view(&a, &c, &bot, Some(&q.thread))?;
-    task_context::enrich(&a, &c, &mut bot)?;
-    if let Some(reader) = reader.filter(|reader| !reader.admin) {
-        computer::retain_member_grants(&mut bot["computer_grants"], reader.user);
-        bot["thread_grants"] = json!([]);
+    let mut out = json!({});
+    if !history {
+        let company_model = a
+            .hooks
+            .enrichment()
+            .bot_model_view(&a, &c, &bot, Some(&q.thread))?;
+        task_context::enrich(&a, &c, &mut bot)?;
+        if let Some(reader) = reader.filter(|reader| !reader.admin) {
+            computer::retain_member_grants(&mut bot["computer_grants"], reader.user);
+            bot["thread_grants"] = json!([]);
+        }
+        let (tabs, pending) = threads::list_with_main_pending(&a, &c, &id, &main, reader, private)?;
+        let anchor = q
+            .forgotten_after
+            .as_deref()
+            .filter(|_| q.after > 0 && !q.latest && q.before.is_none());
+        out["threads"] = Value::Array(tabs);
+        out["main_pending_approvals"] = pending.into();
+        out["company_model"] = json!(company_model);
+        out["forgotten"] = Value::Array(forgotten(&c, &id, anchor)?);
+        if !a.hooks.policy().in_team(&a) {
+            if let Some(st) = a.virtual_browser.status_for(&id) {
+                out["virtual_browser"] =
+                    crate::virtual_browser::bridge::status_json(&id, Some(&st));
+            }
+        }
     }
     let read_point = |cursor| -> rusqlite::Result<Value> {
         let needed = if a.hooks.policy().shared(&a) {
@@ -514,18 +541,6 @@ async fn chat_for(
     } else {
         threads::owned_open(&c, &id, &q.thread)?
     };
-    let (threads_list, main_pending_approvals) =
-        threads::list_with_main_pending(&a, &c, &id, &main, reader)?;
-    let mut out = json!({
-        "main_pending_approvals": main_pending_approvals, "forgotten": forgotten(&c, &id)?,
-        "company_model":company_model
-    });
-    out["threads"] = Value::Array(threads_list);
-    if !a.hooks.policy().in_team(&a) {
-        if let Some(st) = a.virtual_browser.status_for(&id) {
-            out["virtual_browser"] = crate::virtual_browser::bridge::status_json(&id, Some(&st));
-        }
-    }
     if tab != Some(true) {
         // An unopened private tab still belongs to the team member. Its empty page can acknowledge a manual mark.
         let private_draft = viewer.is_some_and(|reader| {
@@ -538,7 +553,9 @@ async fn chat_for(
         } else {
             json!({"tab":q.thread,"cursor":0,"needed":false})
         };
-        out["bot"] = bot;
+        if !history {
+            out["bot"] = bot;
+        }
         out["team_read"] = point;
         for field in ["entries", "tasks", "actions", "reactions"] {
             out[field] = json!([]);
@@ -555,19 +572,64 @@ async fn chat_for(
     } else {
         (q.after, i64::MAX, "ASC")
     };
+    // A short tab can run out of entries before LIMIT and scan the entire Bot.
+    // Bound both the number of entries and the number of tasks (including empty
+    // ones) before using the task index for the page and its latest status.
+    // A live poll on the newest task can skip counting and sorting the tab.
+    let live_tail = after > 0
+        && !q.thread.is_empty()
+        && c.prepare_cached(
+            "SELECT 1 FROM thread_tasks WHERE thread_id=?1 AND task_id=(
+                 SELECT id FROM tasks WHERE bot_id=?2 ORDER BY created_at DESC,rowid DESC LIMIT 1
+             )",
+        )?
+        .exists(params![q.thread, id])?;
+    let (source, tasks) = if q.thread.is_empty() {
+        (
+            "bot_chat_entries ce LEFT JOIN thread_tasks tt ON tt.task_id=ce.task_id",
+            "tasks t LEFT JOIN thread_tasks tt ON tt.task_id=t.id",
+        )
+    } else if live_tail
+        || c.prepare_cached(
+            "SELECT 1 FROM thread_tasks tt LEFT JOIN bot_chat_entries ce INDEXED BY bot_chat_task
+             ON ce.task_id=tt.task_id WHERE tt.thread_id=?1 LIMIT 1 OFFSET ?2",
+        )?
+        .exists(params![q.thread, PAGE])?
+    {
+        (
+            "bot_chat_entries ce CROSS JOIN thread_tasks tt ON tt.task_id=ce.task_id AND tt.thread_id=?4",
+            "tasks t CROSS JOIN thread_tasks tt ON tt.task_id=t.id AND tt.thread_id=?2",
+        )
+    } else {
+        (
+            "thread_tasks tt CROSS JOIN bot_chat_entries ce INDEXED BY bot_chat_task
+             ON ce.task_id=tt.task_id AND tt.thread_id=?4",
+            "thread_tasks tt CROSS JOIN tasks t ON t.id=tt.task_id AND tt.thread_id=?2",
+        )
+    };
     // What `remark` says has no message above it; the empty one would be drawn as a bubble.
     // A `hidden` message is only for the bot, like where an answered key was saved.
     // Older versions stored Claude's thinking token counters as chat entries. Skip them here so
     // they do not take up the page or obscure the actual messages when opening an existing chat.
-    let mut query=c.prepare_cached(&format!("SELECT ce.id,ce.task_id,ce.kind,ce.content,ce.created_at,e.id,e.kind,e.data,e.created_at,bm.id,bm.continuation,bm.continuation_reason,bm.origin,bm.payload,bm.author,bm.author_name
-        FROM bot_chat_entries ce LEFT JOIN thread_tasks tt ON tt.task_id=ce.task_id
+    // Most forward polls are already at the end. Skip the joined page, but
+    // still refresh permissions, pending cards, and tasks without new events.
+    let (mut entries, more) = if after > 0
+        && !c
+            .prepare_cached("SELECT 1 FROM bot_chat_entries WHERE bot_id=?1 AND id>?2")?
+            .exists(params![id, after])?
+    {
+        (Vec::new(), false)
+    } else {
+        let mut query=c.prepare_cached(&format!("SELECT ce.id,ce.task_id,ce.kind,ce.content,ce.created_at,e.id,e.kind,e.data,e.created_at,bm.id,bm.continuation,bm.continuation_reason,bm.origin,bm.payload,bm.author,bm.author_name
+        FROM {source}
         LEFT JOIN events e ON e.id=ce.event_id JOIN bot_messages bm ON bm.task_id=ce.task_id
         WHERE ce.bot_id=?1 AND ce.id>?2 AND ce.id<?3 AND {}=?4
         AND (ce.kind<>'user_message' OR ((bm.origin<>'notice' OR ce.content<>'') AND json_extract(bm.payload,'$.hidden') IS NULL))
         AND (e.kind IS NOT 'output' OR json_extract(e.data,'$.type') IS NOT 'system' OR json_extract(e.data,'$.subtype') IS NOT 'thinking_tokens')
         ORDER BY ce.id {order} LIMIT ?5",threads::entry_tab("tt.thread_id","ce.bot_id")))?;
-    let (mut entries, more) =
-        chat_entries(query.query(params![id, after, before, q.thread, PAGE + 1])?)?;
+        let rows = query.query(params![id, after, before, q.thread, PAGE + 1])?;
+        chat_entries(rows)?
+    };
     if back {
         entries.reverse();
     }
@@ -590,19 +652,22 @@ async fn chat_for(
         .last()
         .and_then(|v| v["cursor"].as_i64())
         .unwrap_or(q.after);
-    let latest_task: Option<String> = c
+    let latest_task: Option<String> = if history {
+        None
+    } else {
+        c
         .prepare_cached(&format!(
-            "SELECT t.id FROM tasks t WHERE t.bot_id=?1 AND t.status<>'usage' AND {}=?2
+            "SELECT t.id FROM {tasks} WHERE t.bot_id=?1 AND t.status<>'usage' AND COALESCE(tt.thread_id,'')=?2
              AND NOT EXISTS (SELECT 1 FROM bot_messages m WHERE m.task_id=t.id
                      AND t.status='queued' AND json_extract(m.payload,'$.queue')=1)
              AND NOT EXISTS (SELECT 1 FROM forgotten_turns f WHERE f.task_id=t.id)
              ORDER BY t.created_at DESC,t.rowid DESC LIMIT 1",
-            threads::of("t.id")
         ))?
         .query_row(params![id, q.thread], |r| r.get(0))
-        .optional()?;
+        .optional()?
+    };
     let room = bot["provider"] == rooms::PROVIDER;
-    let active = if room {
+    let active = if room && !history {
         rooms::active(&c, &id)?
     } else {
         Vec::new()
@@ -631,7 +696,18 @@ async fn chat_for(
     let memory_receipts = crate::memory::turn_receipts(&c, &id_list)?;
     attach_memory_receipts(&c, &mut entries, &memory_receipts)?;
     // A card waiting in another tab is answered there.
-    let mut actions = approvals::in_thread(&a, &c, &id, &q.thread)?;
+    let approval_event = |event: &Value| {
+        matches!(
+            event["kind"].as_str(),
+            Some("connector_action" | "connector_action_started" | "connector_action_finished")
+        ) && event["data"]["automatic"] != true
+    };
+    let mut actions =
+        if !history || (reader.is_some() && entries.iter().any(|e| approval_event(&e["event"]))) {
+            approvals::in_thread(&a, &c, &id, &q.thread)?
+        } else {
+            Vec::new()
+        };
     if let Some(reader) = reader {
         let archived = a.hooks.policy().central_archived_main(&q.thread, &main);
         actions = actions
@@ -641,11 +717,7 @@ async fn chat_for(
             .collect();
         for entry in &mut entries {
             let event = &mut entry["event"];
-            if !matches!(
-                event["kind"].as_str(),
-                Some("connector_action" | "connector_action_started" | "connector_action_finished")
-            ) || event["data"]["automatic"] == true
-            {
+            if !approval_event(event) {
                 continue;
             }
             match actions
@@ -660,20 +732,24 @@ async fn chat_for(
             }
         }
     }
-    out["team_read"] = read_point(next_cursor)?;
-    out["bot"] = bot;
     out["entries"] = Value::Array(entries);
     out["tasks"] = Value::Array(tasks);
+    out["memory_receipts"] = Value::Object(memory_receipts.into_iter().collect());
+    out["older"] = (back && more).into();
+    if history {
+        out["team_read"] = json!({"tab": q.thread});
+        return Ok(Json(out));
+    }
+    out["team_read"] = read_point(next_cursor)?;
+    out["bot"] = bot;
     out["actions"] = Value::Array(actions);
     out["reactions"] = reactions::for_bot(
         &c,
         &id,
         a.hooks.policy().shared(&a).then_some(q.thread.as_str()),
     )?;
-    out["memory_receipts"] = Value::Object(memory_receipts.into_iter().collect());
     out["next_cursor"] = next_cursor.into();
     out["has_more"] = (!back && more).into();
-    out["older"] = (back && more).into();
     out["queued"] = Value::Array(messages::queued_in(&c, &id, &q.thread, viewer)?);
     out["background"] = Value::Array(fleet::background::going(&c, &id, &q.thread, viewer)?);
     out["supplement_task"] = json!(if room {
@@ -895,11 +971,15 @@ fn assistant_receipt_rank(entry: &Value) -> u8 {
     }
 }
 /// So a chat open in another tab drops them too.
-// Known limit: every deleted turn on every read; send only newer ones if a bot ever has thousands.
-fn forgotten(c: &Connection, bot: &str) -> rusqlite::Result<Vec<String>> {
-    c.prepare("SELECT task_id FROM forgotten_turns WHERE bot_id=?1")?
-        .query_map([bot], |r| r.get(0))?
-        .collect()
+/// Resolve the stable task ID inside this Bot. Missing anchors replay all deletions.
+fn forgotten(c: &Connection, bot: &str, after: Option<&str>) -> rusqlite::Result<Vec<Value>> {
+    c.prepare_cached(
+        "SELECT task_id FROM forgotten_turns WHERE bot_id=?1
+         AND rowid > COALESCE((SELECT rowid FROM forgotten_turns WHERE bot_id=?1 AND task_id=?2),0)
+         ORDER BY rowid",
+    )?
+    .query_map(params![bot, after], |r| r.get(0).map(Value::String))?
+    .collect()
 }
 /// What the next run should pick up from. Decided when it leaves the queue, not when sent.
 #[derive(Default)]

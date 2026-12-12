@@ -601,10 +601,7 @@ async fn empty_bot_exists_without_a_task() {
         State(a),
         Path("b".into()),
         Query(ChatQuery {
-            after: 0,
-            latest: false,
-            before: None,
-            thread: String::new(),
+            ..Default::default()
         }),
     )
     .await
@@ -1079,10 +1076,8 @@ async fn a_template_display_label_preserves_the_full_message_for_execution_and_r
         State(a.clone()),
         Path("b".into()),
         Query(ChatQuery {
-            after: 0,
             latest: true,
-            before: None,
-            thread: String::new(),
+            ..Default::default()
         }),
     )
     .await
@@ -1130,10 +1125,7 @@ async fn a_reply_quotes_and_a_reaction_stays_out_of_the_conversation() {
         State(a.clone()),
         Path("b".into()),
         Query(ChatQuery {
-            after: 0,
-            latest: false,
-            before: None,
-            thread: String::new(),
+            ..Default::default()
         }),
     )
     .await
@@ -1918,10 +1910,7 @@ async fn a_failed_turn_sent_again_leaves_the_chat_and_keeps_its_session() {
         State(a.clone()),
         Path("b".into()),
         Query(ChatQuery {
-            after: 0,
-            latest: false,
-            before: None,
-            thread: String::new(),
+            ..Default::default()
         }),
     )
     .await
@@ -2105,10 +2094,7 @@ async fn empty_cursor_refreshes_latest_selected_task_only() {
         State(a.clone()),
         Path("b".into()),
         Query(ChatQuery {
-            after: 0,
-            latest: false,
-            before: None,
-            thread: String::new(),
+            ..Default::default()
         }),
     )
     .await
@@ -2125,9 +2111,7 @@ async fn empty_cursor_refreshes_latest_selected_task_only() {
         Path("b".into()),
         Query(ChatQuery {
             after: cursor,
-            latest: false,
-            before: None,
-            thread: String::new(),
+            ..Default::default()
         }),
     )
     .await
@@ -2161,10 +2145,7 @@ async fn bot_chat_isolated_and_pagination_has_no_duplicate_entries() {
         State(a.clone()),
         Path("b".into()),
         Query(ChatQuery {
-            after: 0,
-            latest: false,
-            before: None,
-            thread: String::new(),
+            ..Default::default()
         }),
     )
     .await
@@ -2177,9 +2158,7 @@ async fn bot_chat_isolated_and_pagination_has_no_duplicate_entries() {
         Path("b".into()),
         Query(ChatQuery {
             after: cursor,
-            latest: false,
-            before: None,
-            thread: String::new(),
+            ..Default::default()
         }),
     )
     .await
@@ -2192,6 +2171,106 @@ async fn bot_chat_isolated_and_pagination_has_no_duplicate_entries() {
         .all(|e| e["cursor"].as_i64().unwrap() > cursor));
     assert!(!first.to_string().contains("private other"));
     assert!(!second.to_string().contains("other bot only"));
+}
+
+#[tokio::test]
+async fn forward_reads_replay_only_unacknowledged_deletions_for_this_bot() {
+    let (a, _d) = fixture();
+    a.db()
+        .execute_batch(
+            "INSERT INTO bots(id,name,provider,project) VALUES('other','Other','codex','other');
+         INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
+           VALUES('first','b','','completed','1'),('foreign','other','','completed','2'),
+                 ('last','b','','completed','3');
+         INSERT INTO forgotten_turns VALUES('first','b'),('foreign','other'),('last','b');",
+        )
+        .unwrap();
+    for (query, expected) in [
+        ("after=5", json!(["first", "last"])),
+        ("after=5&forgotten_after=first", json!(["last"])),
+        ("after=5&forgotten_after=last", json!([])),
+        ("after=5&forgotten_after=foreign", json!(["first", "last"])),
+        ("after=5&forgotten_after=missing", json!(["first", "last"])),
+        ("latest=true&forgotten_after=last", json!(["first", "last"])),
+    ] {
+        let q =
+            Query::<ChatQuery>::try_from_uri(&format!("/chat?{query}").parse().unwrap()).unwrap();
+        let reply = chat(State(a.clone()), Path("b".into()), q).await.unwrap();
+        assert_eq!(reply["forgotten"], expected, "{query}");
+    }
+}
+
+#[tokio::test]
+async fn a_named_tab_keeps_its_cursor_when_it_grows_past_one_page() {
+    let (a, _d) = fixture();
+    {
+        let c = a.db();
+        c.execute_batch(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
+                VALUES('a','b','first','completed','a'),('b','b','second','completed','b'),
+                      ('outside','b','other','completed','other');
+             INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason)
+                SELECT id,'b',id,id,'{}','fresh','' FROM tasks;",
+        ).unwrap();
+        // The order of tasks in the tab must not determine the order of entries.
+        threads::place(&c, "b", "tab", "b").unwrap();
+        threads::place(&c, "b", "tab", "a").unwrap();
+        c.execute(
+            "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<?1)
+             INSERT INTO bot_chat_entries(bot_id,task_id,source_key,kind,content,created_at)
+             SELECT 'b',CASE n%4 WHEN 1 THEN 'a' WHEN 3 THEN 'b' ELSE 'outside' END,
+                    n,'user_message','text','' FROM seq",
+            [2 * PAGE],
+        )
+        .unwrap();
+    }
+    let read = |after: i64, before: Option<i64>| {
+        chat(
+            State(a.clone()),
+            Path("b".into()),
+            Query(ChatQuery {
+                latest: after == 0 && before.is_none(),
+                after,
+                before,
+                thread: "tab".into(),
+                ..Default::default()
+            }),
+        )
+    };
+    let ids = |v: &Value| -> Vec<i64> {
+        v["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["cursor"].as_i64().unwrap())
+            .collect()
+    };
+    let first = read(0, None).await.unwrap();
+    let expected: Vec<_> = (1..2 * PAGE).step_by(2).collect();
+    assert_eq!(ids(&first), expected);
+    assert_eq!(first["older"], false);
+    let idle = read(2 * PAGE - 1, None).await.unwrap();
+    assert!(ids(&idle).is_empty());
+    assert_eq!(idle["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(idle["tasks"][0]["id"], "b");
+    a.db()
+        .execute(
+            "INSERT INTO bot_chat_entries(bot_id,task_id,source_key,kind,content,created_at)
+             VALUES('b','a','last','user_message','last','')",
+            [],
+        )
+        .unwrap();
+    let latest = read(0, None).await.unwrap();
+    assert_eq!(latest["older"], true);
+    assert_eq!(
+        ids(&latest),
+        (3..=2 * PAGE + 1).step_by(2).collect::<Vec<_>>()
+    );
+    let previous = read(0, Some(3)).await.unwrap();
+    assert_eq!(ids(&previous), [1]);
+    assert_eq!(previous["older"], false);
+    let next = read(2 * PAGE - 1, None).await.unwrap();
+    assert_eq!(ids(&next), [2 * PAGE + 1]);
 }
 
 #[test]
@@ -2293,14 +2372,28 @@ async fn a_long_chat_opens_at_its_newest_page_and_reads_back_a_page_at_a_time() 
             State(a.clone()),
             Path("b".into()),
             Query(ChatQuery {
-                after: 0,
                 latest,
                 before,
-                thread: String::new(),
+                ..Default::default()
             }),
         )
     };
     let newest = read(true, None).await.unwrap();
+    let history = chat(
+        State(a.clone()),
+        Path("b".into()),
+        Query(ChatQuery {
+            before: Some(151),
+            history_only: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ids(&history), (1..151).collect::<Vec<_>>());
+    assert_eq!(history["team_read"]["tab"], "");
+    assert!(history.get("bot").is_none() && history.get("threads").is_none());
+
     assert_eq!(ids(&newest), (151..=400).collect::<Vec<_>>());
     assert_eq!(newest["next_cursor"], 400);
     assert_eq!(newest["older"], true);
@@ -2313,9 +2406,7 @@ async fn a_long_chat_opens_at_its_newest_page_and_reads_back_a_page_at_a_time() 
         Path("b".into()),
         Query(ChatQuery {
             after: 400,
-            latest: false,
-            before: None,
-            thread: String::new(),
+            ..Default::default()
         }),
     )
     .await
@@ -2352,10 +2443,8 @@ async fn a_long_interleaved_run_can_be_read_back_without_gaps() {
         State(a.clone()),
         Path("b".into()),
         Query(ChatQuery {
-            after: 0,
             latest: true,
-            before: None,
-            thread: String::new(),
+            ..Default::default()
         }),
     )
     .await
@@ -2372,10 +2461,8 @@ async fn a_long_interleaved_run_can_be_read_back_without_gaps() {
         State(a),
         Path("b".into()),
         Query(ChatQuery {
-            after: 0,
-            latest: false,
             before: newest["entries"][0]["id"].as_i64(),
-            thread: String::new(),
+            ..Default::default()
         }),
     )
     .await
@@ -2425,10 +2512,8 @@ async fn old_thinking_counters_do_not_fill_chat_pages() {
             State(a.clone()),
             Path("b".into()),
             Query(ChatQuery {
-                after: 0,
                 latest,
-                before: None,
-                thread: String::new(),
+                ..Default::default()
             }),
         )
     };
@@ -2692,10 +2777,7 @@ async fn a_deleted_turn_leaves_the_chat_and_search_but_not_the_run() {
         State(a.clone()),
         Path("b".into()),
         Query(ChatQuery {
-            after: 0,
-            latest: false,
-            before: None,
-            thread: String::new(),
+            ..Default::default()
         }),
     )
     .await
@@ -2710,10 +2792,8 @@ async fn a_tab_is_another_conversation_with_the_same_bot() {
             State(a.clone()),
             Path("b".into()),
             Query(ChatQuery {
-                after: 0,
-                latest: false,
-                before: None,
                 thread: thread.into(),
+                ..Default::default()
             }),
         )
     };
@@ -2954,10 +3034,8 @@ INSERT INTO delegations(task_id,parent_task,from_bot,hops) VALUES('job','{asked}
                 State(a),
                 Path("b".into()),
                 Query(ChatQuery {
-                    after: 0,
-                    latest: false,
-                    before: None,
                     thread,
+                    ..Default::default()
                 }),
             )
             .await
@@ -3386,10 +3464,7 @@ async fn widget_mentions_retry_recovers_only_a_message_whose_turn_has_ended() {
         State(a.clone()),
         Path("b".into()),
         Query(ChatQuery {
-            after: 0,
-            latest: false,
-            before: None,
-            thread: String::new(),
+            ..Default::default()
         }),
     )
     .await
@@ -4127,10 +4202,7 @@ async fn chat_attaches_memory_receipt_only_to_final_assistant_entry() {
         State(a.clone()),
         Path("b".into()),
         Query(ChatQuery {
-            after: 0,
-            latest: false,
-            before: None,
-            thread: String::new(),
+            ..Default::default()
         }),
     )
     .await
@@ -4174,10 +4246,8 @@ async fn chat_attaches_memory_receipt_only_to_final_assistant_entry() {
         State(a.clone()),
         Path("b".into()),
         Query(ChatQuery {
-            after: 0,
-            latest: false,
             before: Some(completed_cursor),
-            thread: String::new(),
+            ..Default::default()
         }),
     )
     .await
@@ -4195,9 +4265,7 @@ async fn chat_attaches_memory_receipt_only_to_final_assistant_entry() {
         Path("b".into()),
         Query(ChatQuery {
             after: completed_cursor - 1,
-            latest: false,
-            before: None,
-            thread: String::new(),
+            ..Default::default()
         }),
     )
     .await

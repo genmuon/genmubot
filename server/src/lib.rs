@@ -2080,16 +2080,28 @@ fn done_so_far_for(seen: &[Value], reason: &str) -> Result<Option<String>, Strin
         format!("{lead}下面先列工具操作及实际结果，再列最近的文字进展（从新到旧）。成功的操作不要再做一遍，尤其是发送、创建、付款。失败不代表没有副作用，重试前先核实外部状态；只从未完成且已核实的部分接着做：\n<done_so_far>\n{done}</done_so_far>")
     }))
 }
+/// The scheduler and the workspace lock must agree on which conversations can run together.
+/// An exclusive task has no row. A parallel chat on the main tab has an empty tab ID.
+fn parallel_chat_sql(task: &str, team: bool) -> String {
+    let allowed = if team {
+        "m.origin IN ('user','compact') AND m.author IS NOT NULL
+         AND json_extract(m.payload,'$.team_admin') IS NOT 1"
+    } else {
+        "m.origin IN ('user','room','compact')
+         AND NOT EXISTS(SELECT 1 FROM delegations d WHERE d.task_id=m.task_id)"
+    };
+    format!(
+        "SELECT {} FROM bot_messages m WHERE m.task_id={task} AND {allowed}",
+        bot_workbench::thread_sql("m.task_id"),
+    )
+}
+
 /// An ordinary member chat can read the shared Bot workspace in parallel. Its writable
 /// directory belongs to its own conversation, including a private subfolder on the main tab.
 fn parallel_team_chat(c: &Connection, task: &str) -> rusqlite::Result<Option<String>> {
-    c.prepare_cached(&format!(
-        "SELECT {} FROM bot_messages m WHERE m.task_id=?1 AND m.origin IN ('user','compact')
-         AND m.author IS NOT NULL AND json_extract(m.payload,'$.team_admin') IS NOT 1",
-        bot_workbench::thread_sql("m.task_id"),
-    ))?
-    .query_row([task], |row| row.get(0))
-    .optional()
+    c.prepare_cached(&parallel_chat_sql("?1", true))?
+        .query_row([task], |row| row.get(0))
+        .optional()
 }
 
 fn paths_overlap(a: &std::path::Path, b: &std::path::Path) -> bool {

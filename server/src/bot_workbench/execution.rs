@@ -327,67 +327,58 @@ fn record_plan(
 /// two sessions of one CLI share a folder. A group's turn is the member's tab for that group.
 /// Work handed in or on, workflows and automation need the Bot to themselves: `None`.
 pub fn personal_chat(c: &Connection, task: &str) -> rusqlite::Result<Option<String>> {
-    c.prepare_cached(&format!(
-        "SELECT {} FROM bot_messages m WHERE m.task_id=?1 AND m.origin IN ('user','room','compact')
-         AND NOT EXISTS(SELECT 1 FROM delegations d WHERE d.task_id=m.task_id)",
-        super::threads::of("m.task_id"),
-    ))?
-    .query_row([task], |row| row.get(0))
-    .optional()
+    c.prepare_cached(&crate::parallel_chat_sql("?1", false))?
+        .query_row([task], |row| row.get(0))
+        .optional()
 }
 
 /// One run per tab, several tabs at once. A run is held from its claim through its cleanup.
-/// `lane` is the tab a task may share the Bot in, or `None` for one that needs it to itself.
 fn next_parallel(
     c: &Connection,
     bot: &str,
     registered: &[String],
-    lane: fn(&Connection, &str) -> rusqlite::Result<Option<String>>,
+    team: bool,
 ) -> rusqlite::Result<Option<String>> {
     // Workers register before running and stay registered through cleanup. Look them up
     // by ID separately so the status index can skip this Bot's entire finished history.
+    let lane = crate::parallel_chat_sql("t.id", team);
     let mut running = c.prepare_cached(&format!(
-        "SELECT id FROM (
+        "SELECT ({lane}) FROM (
              SELECT id FROM tasks INDEXED BY tasks_bot_status WHERE bot_id=?1 AND status='running'
              UNION ALL
-             SELECT t.id FROM json_each(?2) w CROSS JOIN tasks t ON t.id=w.value WHERE t.bot_id=?1
-         ) WHERE NOT {}",
-        fleet::background::sql("id")
+             SELECT t.id FROM json_each(?2) w CROSS JOIN tasks t ON t.id=w.value
+             WHERE t.bot_id=?1 AND t.status<>'running'
+         ) t WHERE NOT {}",
+        fleet::background::sql("t.id")
     ))?;
-    let active = running
-        .query_map(
-            params![bot, serde_json::to_string(registered).unwrap()],
-            |r| r.get::<_, String>(0),
-        )?
-        .collect::<rusqlite::Result<HashSet<_>>>()?;
     let mut occupied = HashSet::new();
-    for id in &active {
-        let Some(thread) = lane(c, id)? else {
+    let mut active = running.query(params![bot, serde_json::to_string(registered).unwrap()])?;
+    while let Some(row) = active.next()? {
+        let Some(thread) = row.get::<_, Option<String>>(0)? else {
             return Ok(None);
         };
         occupied.insert(thread);
     }
+
+    // Seek the first candidate without checking conversation ownership on an idle Bot.
+    // A registered but still queued task already occupies its own tab.
     let mut queued = c.prepare_cached(&format!(
-        "SELECT id FROM tasks INDEXED BY tasks_queued
-         WHERE bot_id=?1 AND status='queued' AND NOT {} ORDER BY created_at,rowid",
-        fleet::background::sql("id")
+        "SELECT t.id, CASE WHEN ?2 THEN ({lane}) END FROM tasks t INDEXED BY tasks_queued
+         WHERE t.bot_id=?1 AND t.status='queued' AND NOT {} ORDER BY t.created_at,t.rowid",
+        fleet::background::sql("t.id")
     ))?;
-    for id in queued.query_map([bot], |r| r.get::<_, String>(0))? {
-        let id = id?;
-        if active.is_empty() {
-            return Ok(Some(id));
+    let mut candidates = queued.query(params![bot, !occupied.is_empty()])?;
+    while let Some(row) = candidates.next()? {
+        if !occupied.is_empty() {
+            // An exclusive task blocks later chats even if their own tabs are free.
+            let Some(thread) = row.get_ref(1)?.as_str_or_null()? else {
+                return Ok(None);
+            };
+            if occupied.contains(thread) {
+                continue;
+            }
         }
-        if active.contains(&id) {
-            continue;
-        }
-        // Administration and automation need the Bot to themselves. Later chats must wait
-        // behind such a task, even when they have a free conversation.
-        let Some(thread) = lane(c, &id)? else {
-            return Ok(None);
-        };
-        if !occupied.contains(&thread) {
-            return Ok(Some(id));
-        }
+        return row.get(0).map(Some);
     }
     Ok(None)
 }
@@ -402,12 +393,12 @@ pub(super) fn next_run(a: &App, c: &Connection, bot_id: &str) -> Result<Option<S
     if let Some(background) = fleet::background::next(c, bot_id, &registered)? {
         return Ok(Some(background));
     }
-    let lane = if a.hooks.policy().shared(a) {
-        crate::parallel_team_chat
-    } else {
-        personal_chat
-    };
-    Ok(next_parallel(c, bot_id, &registered, lane)?)
+    Ok(next_parallel(
+        c,
+        bot_id,
+        &registered,
+        a.hooks.policy().shared(a),
+    )?)
 }
 /// Starts queued chats until every available conversation has a worker.
 pub fn drain(a: &App, bot_id: &str) {
@@ -447,4 +438,57 @@ pub fn resume_waiting(a: &App) -> rusqlite::Result<()> {
         drain(a, &bot);
     }
     Ok(())
+}
+
+#[test]
+fn dispatch_respects_exclusive_work_before_later_tabs() {
+    let c = Connection::open_in_memory().unwrap();
+    crate::init_db(&c).unwrap();
+    c.execute_batch(
+        "INSERT INTO bots(id,name,provider,project) VALUES('b','Bot','codex','');
+         INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key,created_at)
+         VALUES('active','b','','queued','a','0'),('candidate','b','','queued','b','0'),
+               ('later','b','','queued','c','0');
+         INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason,author)
+         SELECT id,'b',id,id,'{}','','','member' FROM tasks;
+         INSERT INTO thread_tasks VALUES('later','free');",
+    ).unwrap();
+    let registered = ["active".to_owned()];
+    for (origin, author, admin, personal, team) in [
+        ("user", Some("member"), false, true, true),
+        ("compact", Some("member"), false, true, true),
+        ("compact", Some("admin"), true, true, false),
+        ("room", Some("member"), false, true, false),
+        ("user", None, false, true, false),
+        ("routine", None, false, false, false),
+    ] {
+        c.execute(
+            "UPDATE bot_messages SET origin=?1,author=?2,payload=json_object('team_admin',?3)
+             WHERE task_id='candidate'",
+            params![origin, author, admin],
+        )
+        .unwrap();
+        for (shared, parallel) in [(false, personal), (true, team)] {
+            // The candidate shares the active main tab. Only a parallel chat can be passed.
+            assert_eq!(
+                next_parallel(&c, "b", &registered, shared)
+                    .unwrap()
+                    .as_deref(),
+                parallel.then_some("later"),
+                "{origin}, {author:?}, shared={shared}"
+            );
+        }
+    }
+    c.execute_batch(
+        "UPDATE bot_messages SET origin='user' WHERE task_id='candidate';
+         INSERT INTO delegations(task_id,parent_task,hops) VALUES('candidate','active',1);",
+    )
+    .unwrap();
+    assert_eq!(next_parallel(&c, "b", &registered, false).unwrap(), None);
+    c.execute("UPDATE tasks SET status='completed' WHERE id='active'", [])
+        .unwrap();
+    assert_eq!(
+        next_parallel(&c, "b", &[], false).unwrap().as_deref(),
+        Some("candidate")
+    );
 }

@@ -662,12 +662,13 @@ pub(super) fn pending_approvals_by_thread(
     let sql = format!(
         "{}
          SELECT {},
-                ca.task_id,
+                m.author,
                 ca.connector,
                 COALESCE(json_extract(ca.request, '$.path'), ''),
                 json_type(ca.request, '$.body.production') IS 'true'
          FROM connector_actions ca
          JOIN owners o ON o.action_id=ca.id
+         LEFT JOIN bot_messages m ON m.task_id=ca.task_id
          WHERE o.bot_id=?1 AND ca.expires_at>?2
            AND NOT EXISTS(
                SELECT 1 FROM events e WHERE e.task_id=ca.task_id
@@ -681,7 +682,7 @@ pub(super) fn pending_approvals_by_thread(
     let rows = stmt.query_map(params![bot, crate::approvals::now()], |r| {
         Ok((
             r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(1)?,
             r.get::<_, String>(2)?,
             r.get::<_, String>(3)?,
             r.get::<_, bool>(4)?,
@@ -690,12 +691,11 @@ pub(super) fn pending_approvals_by_thread(
     let shared = a.hooks.policy().shared(a);
     let mut map = std::collections::HashMap::new();
     for row in rows {
-        let (thread, task_id, connector, path, production) = row?;
+        let (thread, author, connector, path, production) = row?;
         if shared && a.hooks.policy().central_archived_main(&thread, main) {
             continue;
         }
         if let Some(reader) = reader.filter(|_| shared) {
-            let author = a.hooks.policy().author_of(c, &task_id)?;
             let prod = connector == crate::bot_tools::deployment::CONNECTOR && production;
             if !reader.can_act_on_pending(&connector, &path, prod, author.as_deref()) {
                 continue;
@@ -714,10 +714,29 @@ pub(super) fn list_with_main_pending(
     bot: &str,
     main: &str,
     reader: Option<approvals::TeamReader<'_>>,
+    private: bool,
 ) -> rusqlite::Result<(Vec<Value>, u64)> {
     let pending = pending_approvals_by_thread(a, c, bot, main, reader)?;
     let main_pending = pending.get(main).copied().unwrap_or(0);
     let shared = a.hooks.policy().shared(a);
+    // Use the same allowed private tabs as the rest of the workbench. Never
+    // compute titles or look up owners of another member's private conversations.
+    let visible = if let Some(member) = reader.filter(|r| shared && !r.admin) {
+        let mut ids = if private {
+            a.hooks.policy().central_private_tabs(c, bot, member.user)?
+        } else {
+            Vec::new()
+        };
+        if !main.is_empty() {
+            ids.push(main.to_owned());
+        }
+        if ids.is_empty() {
+            return Ok((Vec::new(), main_pending));
+        }
+        Some(json!(ids).to_string())
+    } else {
+        None
+    };
     let tab_models = !shared && !a.hooks.policy().company_models(a);
     let mut tabs = c
         .prepare_cached(
@@ -737,39 +756,44 @@ pub(super) fn list_with_main_pending(
              LEFT JOIN thread_models md ON ?3 AND md.thread_id=th.id
                AND md.provider=(SELECT provider FROM bots WHERE id=?1)
                AND md.vendor IS (SELECT vendor FROM bot_metadata WHERE bot_id=?1)
-             WHERE th.bot_id=?1 AND NOT EXISTS(SELECT 1 FROM closed_bot_threads WHERE thread_id=th.id)
+             WHERE th.bot_id=?1 AND (?4 IS NULL OR th.id IN (SELECT value FROM json_each(?4)))
+               AND NOT EXISTS(SELECT 1 FROM closed_bot_threads WHERE thread_id=th.id)
              ORDER BY COALESCE(tm.pinned,0) DESC, th.created_at, th.rowid",
         )?
-        .query_map(params![bot, shared, tab_models], |r| {
-            let id: String = r.get(0)?;
-            let custom: Option<String> = r.get(1)?;
-            let title = custom.filter(|t| !t.trim().is_empty());
-            let custom_title = title.is_some();
-            // A new empty tab must not keep the history scan running to the very end.
-            let title = if !custom_title && r.get::<_, Option<bool>>("empty_tab")? == Some(true) {
-                Some(String::new())
-            } else {
-                title
-            };
-            let pending_approvals = pending.get(&id).copied().unwrap_or(0);
-            let mut tab = json!({
-                "id": id,
-                "title": title,
-                "custom_title": custom_title,
-                "pinned": r.get::<_, bool>(2)?,
-                "pending_approvals": pending_approvals,
-            });
-            if shared {
-                tab["owner"] = r.get::<_, Option<String>>(3)?.into();
-            } else if r.get::<_, bool>(4)? {
-                tab["model"] = json!({
-                    "model": r.get::<_, Option<String>>(5)?,
-                    "effort": r.get::<_, Option<String>>(6)?,
-                    "speed": r.get::<_, Option<String>>(7)?,
+        .query_map(
+            params![bot, shared && visible.is_none(), tab_models, visible],
+            |r| {
+                let id: String = r.get(0)?;
+                let custom: Option<String> = r.get(1)?;
+                let title = custom.filter(|t| !t.trim().is_empty());
+                let custom_title = title.is_some();
+                // A new empty tab must not keep the history scan running to the very end.
+                let title = if !custom_title && r.get::<_, Option<bool>>("empty_tab")? == Some(true)
+                {
+                    Some(String::new())
+                } else {
+                    title
+                };
+                let pending_approvals = pending.get(&id).copied().unwrap_or(0);
+                let mut tab = json!({
+                    "id": id,
+                    "title": title,
+                    "custom_title": custom_title,
+                    "pinned": r.get::<_, bool>(2)?,
+                    "pending_approvals": pending_approvals,
                 });
-            }
-            Ok(tab)
-        })?
+                if shared && visible.is_none() {
+                    tab["owner"] = r.get::<_, Option<String>>(3)?.into();
+                } else if r.get::<_, bool>(4)? {
+                    tab["model"] = json!({
+                        "model": r.get::<_, Option<String>>(5)?,
+                        "effort": r.get::<_, Option<String>>(6)?,
+                        "speed": r.get::<_, Option<String>>(7)?,
+                    });
+                }
+                Ok(tab)
+            },
+        )?
         .collect::<Result<Vec<_>, _>>()?;
     let mut titles = vec![String::new(); tabs.len()];
     let wanted = tabs
@@ -790,7 +814,7 @@ pub(super) fn list_with_main_pending(
 #[cfg(test)]
 pub(super) fn list(a: &crate::App, c: &Connection, bot: &str) -> rusqlite::Result<Vec<Value>> {
     let main = a.hooks.policy().central_main_thread(a, bot)?;
-    Ok(list_with_main_pending(a, c, bot, &main, None)?.0)
+    Ok(list_with_main_pending(a, c, bot, &main, None, false)?.0)
 }
 
 pub async fn list_route(
@@ -814,8 +838,14 @@ pub async fn list_route(
             a.hooks.policy().central_main_header(&headers).to_owned()
         }
     };
-    let (mut threads, main_pending_approvals) =
-        list_with_main_pending(&a, &c, &bot, &main, reader)?;
+    let (mut threads, main_pending_approvals) = list_with_main_pending(
+        &a,
+        &c,
+        &bot,
+        &main,
+        reader,
+        a.hooks.policy().central_private_enabled(&headers),
+    )?;
     if a.hooks.policy().shared(&a) {
         threads.retain(|tab| {
             tab["id"]
@@ -1959,7 +1989,14 @@ pub async fn fork_thread(
                 a.hooks.policy().central_main_header(&headers).to_owned()
             }
         };
-        let (mut threads, _) = list_with_main_pending(&a, &c, &bot, &main, reader)?;
+        let (mut threads, _) = list_with_main_pending(
+            &a,
+            &c,
+            &bot,
+            &main,
+            reader,
+            a.hooks.policy().central_private_enabled(&headers),
+        )?;
         if shared {
             threads.retain(|tab| {
                 tab["id"]
@@ -2265,10 +2302,7 @@ mod tests {
             State(a.clone()),
             Path("b".into()),
             Query(super::super::ChatQuery {
-                after: 0,
-                latest: false,
-                before: None,
-                thread: String::new(),
+                ..Default::default()
             }),
         )
         .await
