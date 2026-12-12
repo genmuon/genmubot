@@ -973,6 +973,8 @@ pub(crate) fn key_input(
             .child(rune::auto_grow(field, 1, 8)),
         theme::Field::new(edit.focused).disabled(disabled),
     )
+    // The well's own 2pt left inset replaces the field's; give its 8pt back.
+    .pl(8.0)
     .key(key)
 }
 
@@ -2414,6 +2416,28 @@ pub(in crate::view) fn personal_page(s: &State, k: &Kit) -> El {
 #[cfg(test)]
 mod oss_tests {
     use super::*;
+
+    #[test]
+    fn the_key_field_keeps_its_words_as_far_from_the_left_edge_as_the_right() {
+        use rune::{Env, Runtime};
+
+        let mut rt = Runtime::new(
+            State::default(),
+            |s, _| {
+                let k = crate::theme::kit(false);
+                key_input(s, &k, "vault-key", "密钥", "安全输入", false, |_, _| {})
+            },
+            (400.0, 120.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let well = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("vault-key"))
+            .unwrap();
+        assert_eq!(well.inset[0], well.inset[2], "{:?}", well.inset);
+    }
 
     #[test]
     fn personal_vault_menus_open_and_close_via_company_router() {

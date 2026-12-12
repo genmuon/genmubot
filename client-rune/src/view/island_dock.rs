@@ -955,6 +955,8 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             .key(key_name)
             .role("button")
             .label(spoken)
+            // The name below is cut at 64pt; the pointer can still read it whole.
+            .help(item.name.clone())
             .focusable(true)
             .h(if narrow { 36.0 } else { BOOKMARK })
             .pl(if narrow {
@@ -2305,6 +2307,13 @@ mod tests {
         let ([tab, ..], _) = rt.presented("island-bookmark-one").unwrap();
         assert!(width(&rt.state) > 0.0);
         assert_eq!(tab, shelf - TUCK);
+        // Its name is cut short at 64pt; the pointer still reads it whole.
+        let help = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("island-bookmark-one"))
+            .and_then(|e| e.help);
+        assert_eq!(help.as_deref(), Some("日历"));
     }
 
     #[test]

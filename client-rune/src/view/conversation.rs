@@ -2025,7 +2025,8 @@ fn room_header_pills(
                 .font(font(k, 12.0, 500.0))
                 .color(k.c.text_base)
                 .max_lines(1)
-                .max_w(if compact { 96.0 } else { 136.0 })
+                // Narrow puts the pills on their own row under the title, with room to spare.
+                .max_w(if compact && !narrow { 96.0 } else { 136.0 })
                 .truncate(),
         )
     }

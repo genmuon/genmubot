@@ -597,6 +597,40 @@ mod tests {
     }
 
     #[test]
+    fn the_terminal_fills_a_tall_sheet_and_still_scrolls_in_a_short_one() {
+        use rune::{Env, Runtime};
+        // The bottoms of the terminal and of the sheet's scroll viewport.
+        let bottoms = |size: (f32, f32)| {
+            let mut s = State::default();
+            crate::fixtures::terminal(&mut s);
+            let mut rt = Runtime::new(s, crate::fixtures::window, size, Env::new(false, 1.0));
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let bottom = |key: &str| {
+                let [_, y, _, h] = rt
+                    .elements()
+                    .into_iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("no {key}"))
+                    .rect;
+                y + h
+            };
+            (bottom("terminal-screen"), bottom("settings-page-scroll"))
+        };
+        let (screen, sheet) = bottoms((1280.0, 1100.0));
+        assert!(
+            sheet - screen < 40.0,
+            "terminal ends at {screen}, sheet at {sheet}"
+        );
+        let (screen, sheet) = bottoms((1180.0, 560.0));
+        assert!(
+            screen > sheet,
+            "terminal ends at {screen}, sheet at {sheet}"
+        );
+    }
+
+    #[test]
     fn keys_become_what_a_terminal_reads() {
         use rune::{Key, Mods};
         let none = Mods::default();
