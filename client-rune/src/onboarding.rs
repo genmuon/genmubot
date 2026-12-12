@@ -4139,20 +4139,37 @@ fn team_page(k: &Kit, card: El, o: &Onboarding) -> El {
                         .color(k.c.text_base)
                         .selectable(true),
                 )
-                .child(label(k, &tr("等管理员批准这台设备")))
-                .child(label(k, &tr("批准后这里会自动继续"))),
+                .child(label(k, &tr("等管理员批准这台设备")).align(rune::Align::Center))
+                .child(
+                    label(k, &tr("把上面的数字告诉管理员，批准后这里会自动继续"))
+                        .align(rune::Align::Center),
+                ),
         );
     }
     let hooks = crate::hooks::default_hooks();
     let ready = f.names(hooks.as_ref()).is_some() && f.secret().is_some();
     let submit = when(!busy && ready, |s| s.onboarding.team_submit());
-    card.child(input(
-        k,
-        "onboarding-team-company",
-        &tr("团队 ID 或主账号 GenmuID"),
+    // A field filled in (from a team link, say) has lost its placeholder: its name stays above it.
+    let named = |name: &str, value: &TextEdit, field: El| {
+        col()
+            .w_full()
+            .gap(4.0)
+            .children((!value.text.is_empty()).then(|| label(k, name)))
+            .child(field)
+    };
+    let company = tr("团队 ID 或主账号 GenmuID");
+    let user = tr("子账号");
+    card.child(named(
+        &company,
         &f.company,
-        |o| &mut o.team.company,
-        submit,
+        input(
+            k,
+            "onboarding-team-company",
+            &company,
+            &f.company,
+            |o| &mut o.team.company,
+            submit,
+        ),
     ))
     .children(
         hooks
@@ -4160,13 +4177,17 @@ fn team_page(k: &Kit, card: El, o: &Onboarding) -> El {
             .team_company_invalid(&f.company.text)
             .then(|| label(k, &tr("填管理员给你的团队 ID，或主账号的 GenmuID"))),
     )
-    .child(input(
-        k,
-        "onboarding-team-user",
-        &tr("子账号"),
+    .child(named(
+        &user,
         &f.user,
-        |o| &mut o.team.user,
-        submit,
+        input(
+            k,
+            "onboarding-team-user",
+            &user,
+            &f.user,
+            |o| &mut o.team.user,
+            submit,
+        ),
     ))
     .children(
         hooks

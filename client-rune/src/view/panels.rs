@@ -1779,7 +1779,7 @@ fn new_bot(s: &State, k: &Kit) -> El {
         let rows = vec![
             hinted_row(
                 "允许私密聊天",
-                "成员可与该 Bot 发起仅自己可见的私密对话",
+                TEAM_HINTS[0],
                 general::switch(
                     k,
                     "new-team-bot-private",
@@ -1795,7 +1795,7 @@ fn new_bot(s: &State, k: &Kit) -> El {
             ),
             hinted_row(
                 "从私密聊天开始",
-                "创建后先在仅管理员可见的私密对话中调试",
+                TEAM_HINTS[1],
                 general::switch(
                     k,
                     "new-team-bot-start-private",
@@ -2093,8 +2093,28 @@ pub(super) fn new_bot_height(s: &State, k: &Kit, width: f32) -> f32 {
     if !team_bot(s) && crate::capabilities::local_chat_import(s) && s.local_chats.expanded() {
         height += 276.0;
     }
+    if team_bot(s) {
+        // Each switch's hint wraps beside it (the row's 10pt sides, 8pt gap, 36pt switch):
+        // room for every line past its first.
+        let room = width - 24.0 - super::parts::SCROLL_ROOM - 20.0 - 8.0 - 36.0;
+        let face = crate::theme::font(k, 12.0, 400.0);
+        height += TEAM_HINTS
+            .iter()
+            .map(|hint| {
+                let hint = tr(hint);
+                rune::text::measure(&hint, &[], face, Some(room)).1
+                    - rune::text::measure(&hint, &[], face, None).1
+            })
+            .sum::<f32>();
+    }
     height
 }
+
+/// The hints under the team Bot dialog's two switches, which the dialog's height makes room for.
+const TEAM_HINTS: [&str; 2] = [
+    "成员可与该 Bot 发起仅自己可见的私密对话",
+    "创建后先在仅管理员可见的私密对话中调试",
+];
 
 /// How many rows the preset chips wrap to in a new-bot dialog `width` wide.
 fn preset_rows(k: &Kit, width: f32) -> usize {
@@ -2734,6 +2754,16 @@ mod tests {
             ),
             new_bot_height(&min_font, &crate::theme::for_state(&min_font), width)
         );
+    }
+
+    #[test]
+    fn new_team_bot_height_makes_room_for_switch_hints_that_wrap() {
+        let mut s = State::default();
+        s.edits.insert(TEAM_BOT.into(), TextEdit::new("on"));
+        let k = crate::theme::for_state(&s);
+        let (wide, narrow) = (crate::view::bot_avatar::SHEET_W, 200.0);
+        let chips = (preset_rows(&k, narrow) - preset_rows(&k, wide)) as f32 * 30.0;
+        assert!(new_bot_height(&s, &k, narrow) - new_bot_height(&s, &k, wide) > chips);
     }
 
     #[test]

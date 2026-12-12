@@ -161,12 +161,22 @@ impl ChoiceGroup {
                         crate::theme::radius::SM
                     },
                 )
-                .child(
-                    row()
+                .child({
+                    let line = row()
                         .gap(6.0)
                         .center_y()
-                        .children(std::iter::once(label_text).chain(choice.tag)),
-                );
+                        .children(std::iter::once(label_text).chain(choice.tag));
+                    // In a list of checkboxes a tick, not the tint alone, says which are chosen.
+                    if self.multiple && selected && !capsule {
+                        line.w_full().child(el().grow(1.0)).child(
+                            rune::icon(&icons::CHECK, 14.0)
+                                .color(k.c.text_accent)
+                                .a11y_hidden(),
+                        )
+                    } else {
+                        line
+                    }
+                });
             if capsule {
                 option = option.items_center();
             }
@@ -186,5 +196,38 @@ impl ChoiceGroup {
             track = track.child(option);
         }
         track
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Runtime};
+
+    fn group(multiple: bool) -> El {
+        ChoiceGroup::new("group", "group")
+            .multiple(multiple)
+            .choice(Choice::new("group-a", "A", true, |_| {}))
+            .choice(Choice::new("group-b", "B", false, |_| {}))
+            .build(&crate::theme::kit(false))
+    }
+
+    #[test]
+    fn a_checkbox_group_ticks_its_chosen_options_and_a_radio_group_does_not() {
+        // How many more elements the chosen option draws than the one beside it.
+        let extra = |view: fn(&State, &mut rune::Cx<State>) -> El| {
+            let mut rt = Runtime::new(State::default(), view, (300.0, 200.0), Env::new(false, 1.0));
+            rt.frame(0.0);
+            let under = |key: &str| {
+                let key = format!("/{key}/");
+                rt.elements()
+                    .into_iter()
+                    .filter(|e| e.path.contains(&key))
+                    .count() as i64
+            };
+            under("group-a") - under("group-b")
+        };
+        assert!(extra(|_, _| group(true)) > 0);
+        assert_eq!(extra(|_, _| group(false)), 0);
     }
 }

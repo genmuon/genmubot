@@ -698,7 +698,7 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
                 .mb(8.0),
         );
     }
-    let bot_panel = bot_panel.child(contacts);
+    let bot_panel = bot_panel.children(guest_banner(s, k)).child(contacts);
     let bot_panel = if narrow {
         bot_panel
     } else {
@@ -725,6 +725,51 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
         );
     }
     dock
+}
+
+/// Inside a workbench handed over by a colleague: whose it is, and the way back to one's own.
+fn guest_banner(s: &State, k: &Kit) -> Option<El> {
+    let user = s.team().filter(|team| team["guest"] == true)?["user"]
+        .as_str()
+        .unwrap_or_default();
+    let name = s
+        .hooks
+        .navigation()
+        .handed_workbenches(s)
+        .into_iter()
+        .find(|(id, _)| id == user)
+        .map_or_else(|| user.to_owned(), |(_, name)| name);
+    Some(
+        col()
+            .key("sidebar-guest")
+            .mx(8.0)
+            .mb(8.0)
+            .padding(10.0)
+            .gap(8.0)
+            .radius(crate::theme::radius::MD)
+            .fill(crate::theme::well_fill(k))
+            .border(1.0, k.c.bg_accent.alpha(0.35))
+            .child(
+                text(genmubot_client_core::i18n::t("{0}的工作台", &[&name]))
+                    .font(font(k, 13.0, 600.0))
+                    .color(k.c.text_base)
+                    .min_w(0.0)
+                    .max_lines(1),
+            )
+            .child(
+                panels::small_action(
+                    k,
+                    "sidebar-guest-back",
+                    "回到自己的工作台",
+                    s.busy,
+                    |s| {
+                        let hooks = std::sync::Arc::clone(&s.hooks);
+                        hooks.navigation().open_handed_workbench(s, None);
+                    },
+                )
+                .self_start(),
+            ),
+    )
 }
 
 fn contact_key(s: &State, contact: &Contact) -> String {

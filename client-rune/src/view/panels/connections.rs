@@ -1582,7 +1582,7 @@ pub(crate) fn tabs(s: &State, k: &Kit, iconic: bool) -> Option<El> {
                 strip,
                 "connection-own",
                 &tr("个人连接器"),
-                &crate::view::panels::icons::BOT,
+                &crate::view::icons::USER,
                 iconic,
                 !team,
                 false,

@@ -1346,10 +1346,24 @@ pub(super) fn message_row_indexed(
                 .child(bubble),
         );
         if s.avatars_owner {
-            line = line.child(match author {
-                Some(_) => el().size(32.0, 32.0),
-                None => face.mt(-6.0),
-            });
+            line = line.child(
+                match author {
+                    // A colleague's own initial on a tile, where this person's face would be.
+                    Some(name) => el()
+                        .size(32.0, 32.0)
+                        .radius(crate::theme::radius::MD)
+                        .fill(crate::theme::tint(k))
+                        .center()
+                        .child(
+                            text(crate::theme::tr(name).chars().take(1).collect::<String>())
+                                .font(font(k, 14.0, 600.0))
+                                .color(k.c.text_accent)
+                                .a11y_hidden(),
+                        ),
+                    None => face,
+                }
+                .mt(-6.0),
+            );
         }
     } else {
         // A reply carries its small face in its bubble.

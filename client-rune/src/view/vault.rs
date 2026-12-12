@@ -105,7 +105,7 @@ impl Kind {
     fn glyph(self) -> &'static Icon {
         match self {
             Self::Key => &panels::icons::SHIELD_CHECK,
-            Self::Login => &icons::LINK,
+            Self::Login => &icons::HYPERLINK,
             Self::Card => &icons::CARD,
             Self::Contact => &icons::USER,
         }

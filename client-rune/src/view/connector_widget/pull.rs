@@ -2329,7 +2329,7 @@ fn checks_tab(_s: &State, k: &Kit, _pull: &Pull, pull_data: &Value) -> El {
                 .cursor(rune::Cursor::Pointer)
                 .hover(crate::theme::hover_fill(k))
                 .focus_halo(k, crate::theme::radius::XS)
-                .child(rune::icon(&icons::LINK, 13.0).color(k.c.text_accent))
+                .child(rune::icon(&icons::HYPERLINK, 13.0).color(k.c.text_accent))
                 .on_press(move |s: &mut State| s.dispatch(Action::OpenUrl(url.clone())));
         }
         list = list.child(line);
