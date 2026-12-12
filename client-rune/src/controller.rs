@@ -4445,12 +4445,12 @@ fn apply_prepared_chat(
             || state.reactions != prepared.reactions
             || state.virtual_browser != prepared.virtual_browser
     };
-    state.chat_ui_fingerprint = Some((view, prepared.ui_fingerprint));
     state.reactions = prepared.reactions;
     state.thinking = prepared.thinking;
     state.plans = prepared.plans;
     state.task_heard = prepared.heard;
     state.replace_messages(prepared.messages);
+    state.chat_ui_fingerprint = Some((view, prepared.ui_fingerprint));
     state.queued_messages = prepared.queued;
     state.supplement_task = prepared.supplement;
     state.background = prepared.background;

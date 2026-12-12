@@ -948,10 +948,11 @@ pub(crate) fn receive(s: &mut State, request: Request, reply: Result<Reply, Stri
             if space.selecting && space.folder() == path {
                 match &listing {
                     Ok((items, writable)) => {
-                        let allowed: HashSet<String> = selectable_paths(&path, items, *writable)
-                            .into_iter()
-                            .collect();
-                        space.selected_paths.retain(|p| allowed.contains(p));
+                        let allowed: HashSet<_> =
+                            selectable_paths(&path, items, *writable).collect();
+                        space
+                            .selected_paths
+                            .retain(|p| allowed.contains(p.as_str()));
                     }
                     Err(_) => space.selected_paths.clear(),
                 }
@@ -2042,26 +2043,26 @@ pub(super) fn pane(s: &State, k: &Kit) -> El {
             upload(s, &folder, files.to_vec(), false, None)
         });
     }
-    let listed = match &space.search {
-        Some(edit) if inside.is_none() => search(s, k, edit),
-        _ => folder(s, k, listing),
-    };
-    match shown {
-        // The editors keep their own scroll.
-        Some(shown) => pane.child(body.grow(1.0).min_h(0.0).child(shown.grow(1.0).min_h(0.0))),
-        None => pane.child(super::parts::scrollbar(
-            k,
-            col()
-                .key("space-scroll")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(body.child(listed)),
-        )),
+    // The editors keep their own scroll and replace the folder entirely.
+    if let Some(shown) = shown {
+        return pane.child(body.grow(1.0).min_h(0.0).child(shown.grow(1.0).min_h(0.0)));
     }
+    let listed = match &space.search {
+        Some(edit) => search(s, k, edit),
+        None => folder(s, k, listing),
+    };
+    pane.child(super::parts::scrollbar(
+        k,
+        col()
+            .key("space-scroll")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(body.child(listed)),
+    ))
 }
 
 /// The open file, over the window ([`CARD`]): its name, its history and a close, then the file.
@@ -2366,33 +2367,29 @@ fn path_at_or_under(path: &str, root: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-fn selectable_paths(folder: &str, items: &[Value], writable: bool) -> Vec<String> {
-    if folder.is_empty() {
-        return Vec::new();
-    }
+fn selectable_paths<'a>(
+    folder: &str,
+    items: &'a [Value],
+    writable: bool,
+) -> impl Iterator<Item = &'a str> {
+    let items = if folder.is_empty() { &[] } else { items };
     items
         .iter()
-        .filter(|item| item_editable(item, writable))
-        .filter_map(|item| item["path"].as_str().map(str::to_owned))
-        .collect()
+        .filter(move |item| item_editable(item, writable))
+        .filter_map(|item| item["path"].as_str())
 }
 
 fn selected_for_batch(s: &State) -> Vec<String> {
     let folder = s.space.folder();
-    let allowed: HashSet<String> = match s.space.listings.get(folder) {
-        Some(Ok((items, writable))) => selectable_paths(folder, items, *writable)
-            .into_iter()
-            .collect(),
-        _ => return Vec::new(),
+    let Some(Ok((items, writable))) = s.space.listings.get(folder) else {
+        return Vec::new();
     };
-    let mut paths: Vec<String> = s
-        .space
-        .selected_paths
-        .iter()
-        .filter(|path| allowed.contains(*path))
-        .cloned()
+    let mut paths: Vec<String> = selectable_paths(folder, items, *writable)
+        .filter(|path| s.space.selected_paths.contains(*path))
+        .map(str::to_owned)
         .collect();
     paths.sort();
+    paths.dedup();
     paths
 }
 
@@ -2467,7 +2464,7 @@ fn batch_destinations(s: &State) -> Vec<(String, String)> {
     out
 }
 
-fn selection_toolbar(s: &State, k: &Kit, selectable: &[String]) -> El {
+fn selection_toolbar<'a>(s: &State, k: &Kit, selectable: impl Iterator<Item = &'a str>) -> El {
     let space = &s.space;
     if !space.selecting {
         return row()
@@ -2493,14 +2490,16 @@ fn selection_toolbar(s: &State, k: &Kit, selectable: &[String]) -> El {
             );
     }
     let can_move = space.folder() != "company";
-    let count = space
-        .selected_paths
-        .iter()
-        .filter(|path| selectable.contains(*path))
-        .count();
-    let select_cap = selectable.len().min(BATCH_LIMIT);
-    let all_selected = !selectable.is_empty() && count >= select_cap;
-    let all_paths = selectable.to_vec();
+    // Only the first batch and one extra path (for the limit warning) are needed.
+    let mut count = 0;
+    let mut all_paths = Vec::new();
+    for path in selectable {
+        count += usize::from(space.selected_paths.contains(path));
+        if all_paths.len() <= BATCH_LIMIT {
+            all_paths.push(path.to_owned());
+        }
+    }
+    let all_selected = count >= all_paths.len().min(BATCH_LIMIT);
     let off = !s.ready || space.busy() || count == 0 || count > BATCH_LIMIT;
     let mut bar = col().key("space-selection-bar").w_full().gap(8.0).child(
         crate::theme::card(k)
@@ -2786,34 +2785,64 @@ fn folder(s: &State, k: &Kit, listing: Option<&Listing>) -> El {
         }
         Some(Ok((items, writable))) => (items, *writable),
     };
-    let selectable = selectable_paths(space.folder(), items, writable);
-    let mut rows: Vec<El> = items
-        .iter()
-        .map(|item| item_row(s, k, item, writable))
-        .collect();
-    if space.folder().is_empty() && space.company == Some(true) {
-        let company = serde_json::json!({"path": "company", "name": "公司空间", "kind": "folder", "fixed": true});
-        rows.push(item_row(s, k, &company, false));
-    }
-    if space.folder().is_empty() && !rows.is_empty() {
-        let recent_entry =
-            serde_json::json!({"path": "recent", "name": "最近", "kind": "recent", "fixed": true});
-        rows.push(item_row(s, k, &recent_entry, false));
-        let trash =
-            serde_json::json!({"path": "trash", "name": "回收站", "kind": "trash", "fixed": true});
-        rows.push(item_row(s, k, &trash, false));
-    }
-    if rows.is_empty() {
-        return empty_note(k, "空文件夹");
-    }
-    if selectable.is_empty() {
+    let list = if !space.folder().is_empty() && items.len() > 60 {
+        let row_kit = k.clone();
+        fn item_at(s: &State, i: usize) -> Option<&Value> {
+            let space = &s.space;
+            space.listings.get(space.folder())?.as_ref().ok()?.0.get(i)
+        }
+        super::virtual_column()
+            .key(format!("space-folder-{}", space.folder()))
+            .w_full()
+            .role("list")
+            .gap(2.0)
+            .virtual_rows(
+                items.len(),
+                52.0,
+                move |s: &State, i| {
+                    let path = item_at(s, i).and_then(|item| item["path"].as_str());
+                    let Some(path) = path else {
+                        return format!("space-item-{i}").into();
+                    };
+                    if s.space.renaming.as_deref() == Some(path) {
+                        format!("space-rename-{path}").into()
+                    } else {
+                        format!("space-item-{path}").into()
+                    }
+                },
+                move |s: &State, i| {
+                    item_at(s, i).map_or_else(el, |item| item_row(s, &row_kit, item, writable))
+                },
+            )
+    } else {
+        let mut rows: Vec<El> = items
+            .iter()
+            .map(|item| item_row(s, k, item, writable))
+            .collect();
+        if space.folder().is_empty() && space.company == Some(true) {
+            let company = serde_json::json!({"path": "company", "name": "公司空间", "kind": "folder", "fixed": true});
+            rows.push(item_row(s, k, &company, false));
+        }
+        if space.folder().is_empty() && !rows.is_empty() {
+            let recent_entry = serde_json::json!({"path": "recent", "name": "最近", "kind": "recent", "fixed": true});
+            rows.push(item_row(s, k, &recent_entry, false));
+            let trash = serde_json::json!({"path": "trash", "name": "回收站", "kind": "trash", "fixed": true});
+            rows.push(item_row(s, k, &trash, false));
+        }
+        if rows.is_empty() {
+            return empty_note(k, "空文件夹");
+        }
         listed(k, rows)
+    };
+    let mut selectable = selectable_paths(space.folder(), items, writable).peekable();
+    if selectable.peek().is_none() {
+        list
     } else {
         col()
             .w_full()
             .gap(8.0)
-            .child(selection_toolbar(s, k, &selectable))
-            .child(listed(k, rows))
+            .child(selection_toolbar(s, k, selectable))
+            .child(list)
     }
 }
 
@@ -6417,6 +6446,32 @@ mod tests {
         tap(&mut rt, "space-recent-item-mine/周报.md");
         assert_eq!(rt.state.space_shown().as_deref(), Some("mine/周报.md"));
         assert!(rt.find("space-card-title").is_some());
+    }
+
+    #[test]
+    fn large_folders_mount_visible_rows_and_select_by_path_after_reordering() {
+        let mut rt = shelf((1180.0, 800.0));
+        rt.update(|s, _| {
+            fixture(s, "mine");
+            let files = (0..500)
+                .map(|i| json!({"path": format!("mine/{i}.md"), "name": format!("{i}.md"), "kind": "page"}))
+                .collect();
+            s.space.insert_listing("mine".into(), Ok((files, true)));
+        });
+        rt.frame(0.0);
+        tap(&mut rt, "space-select-toggle");
+        assert!(rt.find("space-item-mine/0.md").is_some());
+        assert!(rt.find("space-item-mine/499.md").is_none());
+        rt.update(|_, tx| tx.scroll_into_view("space-item-mine/499.md"));
+        tap(&mut rt, "space-item-mine/499.md");
+        assert_eq!(selected_for_batch(&rt.state), ["mine/499.md"]);
+        rt.update(|s, tx| {
+            let (items, _) = s.space.listings.get_mut("mine").unwrap().as_mut().unwrap();
+            items.reverse();
+            tx.scroll_into_view("space-item-mine/0.md");
+        });
+        tap(&mut rt, "space-item-mine/0.md");
+        assert_eq!(selected_for_batch(&rt.state), ["mine/0.md", "mine/499.md"]);
     }
 
     #[test]

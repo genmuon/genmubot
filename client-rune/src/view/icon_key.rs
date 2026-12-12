@@ -161,7 +161,7 @@ pub(super) fn name_layer(s: &State, k: &Kit, window: [f32; 2]) -> Option<El> {
 /// The same key for any state, such as the screen edge's usage card; `hook` dresses its base.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn icon_key_in<S: 'static>(
-    key: impl Into<String>,
+    key: impl rune::memo::IntoMemoKey,
     label: impl Into<String>,
     glyph: &'static Icon,
     size: f32,
@@ -185,7 +185,7 @@ pub(crate) fn icon_key_in<S: 'static>(
 
 #[allow(clippy::too_many_arguments)]
 fn icon_key_in_radius<S: 'static>(
-    key: impl Into<String>,
+    key: impl rune::memo::IntoMemoKey,
     label: impl Into<String>,
     glyph: &'static Icon,
     size: f32,

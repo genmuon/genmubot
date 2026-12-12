@@ -12,8 +12,7 @@ use genmubot_client_core::collab::live::Replica;
 use genmubot_client_core::collab::table::{self, Edit, FIELD_LIMIT, Field, ROW_LIMIT, Table};
 use genmubot_client_core::collab::yrs::{self, ReadTxn, Transact};
 use rune::{
-    Align, Color, El, GrowthSpec, Icon, Key, KeyEvent, ScrollSpec, Side, TextEdit, Tx, col, el,
-    row, text,
+    Align, Color, El, Icon, Key, KeyEvent, ScrollSpec, Side, TextEdit, Tx, col, el, row, text,
 };
 use rune_kit::{Kit, TextInput};
 use serde_json::{Value, json};
@@ -519,6 +518,10 @@ fn start(s: &mut State, path: &str, seed: Option<&str>) {
     }
 }
 
+fn row_key(row: &str) -> String {
+    format!("grid-row-{row}")
+}
+
 fn cell_key(row: &str, field: &str) -> String {
     format!("grid-cell-{row}-{field}")
 }
@@ -543,7 +546,7 @@ fn keys(s: &mut State, path: &str, event: &KeyEvent, tx: &mut Tx) -> bool {
     let back = event.mods.shift;
     if let Some((r, c)) = moved(at, &event.key, back, order.len(), table.fields.len()) {
         let (row, field) = (table.rows[order[r]].id.clone(), table.fields[c].id.clone());
-        tx.scroll_into_view(cell_key(&row, &field));
+        tx.scroll_into_view(format!("{}/{}", row_key(&row), cell_key(&row, &field)));
         choose(s, path, Some((row, field)));
         return true;
     }
@@ -896,16 +899,15 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
         .child(header)
         .child(crate::theme::hairline(k).w(width))
         .child(
-            col()
+            crate::view::virtual_column()
                 .key("grid-rows")
                 .w(width)
-                .growth(GrowthSpec::default())
                 .virtual_rows(
                     count,
                     LINE + 1.0,
                     move |_: &State, i| {
                         Cow::Owned(match &keyed.lines[i] {
-                            Line::Row(r, _) => format!("grid-row-{}", keyed.table.rows[*r].id),
+                            Line::Row(r, _) => row_key(&keyed.table.rows[*r].id),
                             Line::Group(name, _) => format!("grid-group-{name}"),
                         })
                     },
@@ -3013,6 +3015,48 @@ mod tests {
     fn cell_of(rt: &rune::Runtime<State>, row: usize, field: &str) -> Option<Value> {
         let link = rt.state.documents["mine/进货.table"].clone();
         now(&link).rows[row].cells.get(field).cloned()
+    }
+
+    #[test]
+    fn arrow_keys_reveal_a_grid_cell_after_its_row_was_unmounted() {
+        let rows: Vec<_> = (1..=200).map(|i| json!({"id": format!("r{i}")})).collect();
+        let (mut s, _link) = opened(
+            &json!({
+                "fields": [{"id": "f1", "name": "Name", "type": "text"}],
+                "rows": rows
+            })
+            .to_string(),
+        );
+        let path = "mine/t.table";
+        s.grid.alone = Some(path.into());
+        s.grid.at = Some(("r1".into(), "f1".into()));
+        let mut rt = rune::Runtime::new(
+            s,
+            |s, _| view(s, &crate::theme::kit(false), "mine/t.table"),
+            (720., 480.),
+            rune::Env::new(false, 1.),
+        );
+        rt.frame(0.);
+        rt.settle_all();
+        rt.update(|_, tx| tx.scroll_to_bottom_instant("grid-scroll"));
+        rt.frame(0.);
+        rt.settle_all();
+        assert!(rt.find("grid-cell-r2-f1").is_none());
+        rt.update(|s, tx| {
+            assert!(keys(
+                s,
+                path,
+                &KeyEvent {
+                    key: Key::Down,
+                    mods: rune::Mods::default()
+                },
+                tx
+            ));
+        });
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        assert!(rt.find("grid-cell-r2-f1").is_some());
     }
 
     #[test]

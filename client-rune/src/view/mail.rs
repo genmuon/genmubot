@@ -16,7 +16,7 @@ use serde_json::json;
 mod context;
 use context::View;
 
-fn note(line: impl Into<String>, k: &Kit) -> El {
+fn note(line: impl rune::el::IntoTextStr, k: &Kit) -> El {
     copy(line, k).color(k.c.text_muted)
 }
 fn group(k: &Kit) -> El {
@@ -26,7 +26,7 @@ const LAST_LETTER_PREFIX: &str = "mail-last-letter-";
 
 fn btn(
     view: &View<'_>,
-    key: impl Into<String>,
+    key: impl rune::memo::IntoMemoKey,
     label: &str,
     disabled: bool,
     k: &Kit,
@@ -2498,11 +2498,10 @@ fn list(s: &View<'_>, k: &Kit) -> El {
         let key_indices = visible_indices.clone();
         let row_indices = visible_indices;
         let row_estimate = 45.0 * (s.font_size / 14.0).clamp(0.85, 1.5);
-        col()
+        super::virtual_column()
             .key("mail-list-rows")
             .w_full()
             .role("list")
-            .growth(rune::GrowthSpec::default())
             .virtual_rows(
                 count,
                 row_estimate,

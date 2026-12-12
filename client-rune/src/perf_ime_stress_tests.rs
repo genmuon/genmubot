@@ -513,3 +513,101 @@ fn escape_during_ime_preedit_keeps_enclosing_modal_open() {
         "Escape after preedit finishes should dismiss menu-layer modal"
     );
 }
+
+// Run in release mode, with one test thread. This measures a dirty frame up to
+// GPU submission preparation, not presentation or the refresh rate of a display.
+#[test]
+#[ignore = "manual frame budget comparison across the registered desktop scenes"]
+fn desktop_frame_budget() {
+    use crate::fixtures;
+    use std::time::Instant;
+
+    let spec = crate::app_spec::workbench(|_, _, _| false);
+    type Scene = (&'static str, fn(&mut State));
+    let extra: &[Scene] = &[
+        ("team-roster", |s| {
+            fixtures::chat(s);
+            s.bots.extend((0..500).map(|i| json!({
+                "id":format!("team-{i}"), "name":format!("Team {i}"), "team":{"department":format!("d-{}", i/20)},
+                "last_preview":"Ready", "avatar_emoji":"🤖"
+            })));
+        }),
+        ("folder-500", |s| {
+            fixtures::space(s, "mine");
+            let files = (0..500).map(|i| json!({"path":format!("mine/doc-{i}.pdf"),"name":format!("doc-{i}.pdf"),"kind":"pdf","size":12345,"modified":1789000000})).collect();
+            space::scenes::folder(s, "mine", serde_json::Value::Array(files));
+        }),
+        ("pulls-200", |s| {
+            fixtures::github_widget(s);
+            let feed = s
+                .panel_cache
+                .get_mut("/project-updates?repos=genmuon%2Fgenmubot%2Cgenmuon%2Fwidgets")
+                .unwrap();
+            for project in feed["projects"].as_array_mut().unwrap() {
+                project["updates"] = (1..=100).map(|i| json!({
+                    "number":i, "subject":format!("Pull request {i}"), "labels":[{"label":"Merged"}],
+                    "updated_at":"2026-11-24T10:00:00+09:00"
+                })).collect();
+            }
+        }),
+        ("code-chat", |s| {
+            fixtures::chat(s);
+            let code = "let number = 123;\n".repeat(10_000);
+            s.messages =
+                vec![json!({"role":"assistant", "text":format!("```rust\n{code}```"), "entry":1})];
+        }),
+        ("loaded-chat", |s| {
+            fixtures::long_chat(s);
+            s.chat_ui_fingerprint = Some((1, 1));
+        }),
+    ];
+    let filter = std::env::var("GENMUBOT_BENCH_SCENES").ok();
+    let mut measured = 0;
+    for &(name, setup) in extra.iter().chain(spec.scenes) {
+        if filter
+            .as_deref()
+            .is_some_and(|list| !list.split(',').any(|key| key == name))
+        {
+            continue;
+        }
+        measured += 1;
+        clear_render_caches();
+        let mut state = State {
+            fixture: true,
+            ..State::default()
+        };
+        setup(&mut state);
+        let mut rt = Runtime::new(state, fixtures::window, (1920., 1080.), Env::new(false, 2.));
+        for &font in spec.fonts {
+            rt.add_font(font);
+        }
+        rt.set_font_families(spec.families.0, spec.families.1);
+        rt.track_marks = true;
+        rt.frame(0.);
+        rt.settle_all();
+        let mut samples = Vec::with_capacity(120);
+        for step in 0..132 {
+            let start = Instant::now();
+            rt.update(|s, _| {
+                if step % 2 == 0 {
+                    s.composer.text.push('a');
+                } else {
+                    s.composer.text.pop();
+                }
+            });
+            rt.frame(1. / 120.);
+            if step >= 12 {
+                samples.push(start.elapsed().as_secs_f64() * 1000.);
+            }
+        }
+        samples.sort_by(f64::total_cmp);
+        let missed = samples.iter().filter(|&&ms| ms > 1000. / 120.).count();
+        let nodes = rt.elements().len();
+        assert!(nodes > 0, "{name}");
+        println!(
+            "frame,{name},{nodes},{:.4},{:.4},{:.4},{:.4},{missed}",
+            samples[59], samples[113], samples[118], samples[119]
+        );
+    }
+    assert!(measured > 0, "no matching desktop scenes");
+}

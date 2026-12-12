@@ -17,6 +17,7 @@ struct ResolvedWidget {
     subtitle: Option<String>,
 }
 
+#[derive(Clone)]
 enum SearchItem {
     Bot { id: String, key: String },
     Widget { widget: ResolvedWidget, key: String },
@@ -90,7 +91,7 @@ fn names(s: &State) -> impl Iterator<Item = &Value> {
         bot["id"].is_string()
             && bot["name"]
                 .as_str()
-                .is_some_and(|name| name.to_lowercase().contains(&needle))
+                .is_some_and(|name| needle.is_empty() || name.to_lowercase().contains(&needle))
     })
 }
 
@@ -674,7 +675,6 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
     } else {
         s.search.selected_index.min(total_items - 1)
     };
-    let show_headers = !sections.is_empty();
 
     let mut results = col()
         .key("search-results")
@@ -687,14 +687,32 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
         });
 
     let mut flat_index = 0usize;
-    for section in sections {
-        if show_headers {
-            results = results.child(section_header(&section.title, k));
-        }
-        for item in section.items {
-            let is_selected = flat_index == selected;
-            results = results.child(render_item(s, k, item, is_selected));
-            flat_index += 1;
+    for (index, section) in sections.into_iter().enumerate() {
+        results = results.child(section_header(&section.title, k));
+        let start = flat_index;
+        flat_index += section.items.len();
+        if section.items.len() > 32 {
+            // Keep the same result keys so arrow navigation can reveal unmounted rows.
+            let items = std::rc::Rc::new(section.items);
+            let keys = items.clone();
+            let kit = k.clone();
+            results = results.child(
+                crate::view::virtual_column()
+                    .key(format!("search-section-{index}"))
+                    .w_full()
+                    .virtual_rows(
+                        items.len(),
+                        44.0,
+                        move |_: &State, i| keys[i].key().to_owned().into(),
+                        move |s: &State, i| {
+                            render_item(s, &kit, items[i].clone(), start + i == selected)
+                        },
+                    ),
+            );
+        } else {
+            for (i, item) in section.items.into_iter().enumerate() {
+                results = results.child(render_item(s, k, item, start + i == selected));
+            }
         }
     }
 
@@ -1155,6 +1173,27 @@ mod tests {
         tap(&mut rt, "search-bot-hidden");
         assert_eq!(rt.state.selected.as_deref(), Some("hidden"));
         assert!(rt.state.panel.is_none());
+    }
+
+    #[test]
+    fn search_can_wrap_to_and_activate_an_offscreen_result() {
+        let mut s = unified_state();
+        s.islands.clear();
+        s.bots.extend(
+            (0..500).map(|i| json!({"id": format!("b{i}"), "name": format!("Result {i}")})),
+        );
+        s.open_search();
+        let mut rt = Runtime::new(s, crate::view::view, (1180.0, 800.0), Env::new(false, 1.0));
+        rt.settle_all();
+        rt.frame(0.);
+        assert!(rt.find("search-bot-visible").is_some());
+        assert!(rt.find("search-bot-b499").is_none());
+        press_key(&mut rt, Key::Up);
+        rt.settle_all();
+        rt.frame(0.);
+        assert!(rt.find("search-bot-b499").is_some());
+        press_key(&mut rt, Key::Enter);
+        assert_eq!(rt.state.selected.as_deref(), Some("b499"));
     }
 
     #[test]

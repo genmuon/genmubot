@@ -1328,7 +1328,7 @@ pub struct State {
     pub(crate) pending_unread_divider: bool,
     /// Global code block soft-wrap preference across Markdown messages.
     pub code_wrap: bool,
-    /// Collapsed long code blocks, keyed by deterministic block hash (`code_block::fold_key`).
+    /// Collapsed long code blocks, keyed by deterministic block hash (`CodeBlock::fold_key`).
     pub collapsed_code: HashSet<String>,
     pub(crate) company_conversation_model: Value,
     pub(crate) chat_ui_fingerprint: Option<(u64, u64)>,
@@ -1958,6 +1958,8 @@ impl State {
         }
     }
     pub(crate) fn replace_messages(&mut self, messages: Vec<Value>) {
+        // Only the controller can supply a fingerprint for the complete replacement.
+        self.chat_ui_fingerprint = None;
         // A password belongs only to its currently pending question, never to a
         // later action hash, another chat, or a new backend generation.
         if self.edits.keys().any(|key| key.starts_with("secret-")) {

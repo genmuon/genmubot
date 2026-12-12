@@ -1121,7 +1121,7 @@ fn caption(line: &str, k: &Kit) -> El {
         .font(crate::theme::font(k, 12.0, 400.0))
         .color(k.c.text_muted)
 }
-fn label(line: impl Into<String>, k: &Kit) -> El {
+fn label(line: impl rune::el::IntoTextStr, k: &Kit) -> El {
     text(line)
         .font(crate::theme::font(k, 13.0, 400.0))
         .color(k.c.text_base)
