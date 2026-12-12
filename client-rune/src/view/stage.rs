@@ -126,7 +126,7 @@ pub(crate) fn page(s: &State, k: &Kit, narrow: bool) -> Option<El> {
         s,
         k,
         // A card over the chat is paper as settings is, so the chat's words don't show through.
-        if narrow { 20 } else { 5 },
+        5,
     ))
 }
 

@@ -4121,7 +4121,8 @@ fn team_page(k: &Kit, card: El, o: &Onboarding) -> El {
                         .color(k.c.text_base)
                         .selectable(true),
                 )
-                .child(label(k, &tr("等管理员批准这台设备"))),
+                .child(label(k, &tr("等管理员批准这台设备")))
+                .child(label(k, &tr("批准后这里会自动继续"))),
         );
     }
     let hooks = crate::hooks::default_hooks();

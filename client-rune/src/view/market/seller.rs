@@ -987,13 +987,19 @@ fn publish_form(s: &State, form: &PublishDraft, k: &Kit) -> (El, Option<El>) {
             },
         )
     };
+    // Only a shared market has other users; the built-in one is this device's alone.
+    let audience = tr(if s.market.shared {
+        "其他用户会看到这些"
+    } else {
+        "Bot 包里会有这些"
+    });
     let mut seen = col().w_full().gap(4.0).child(
         row()
             .w_full()
             .gap(8.0)
             .center_y()
             .child(
-                text(tr("其他用户会看到这些"))
+                text(audience)
                     .font(font(k, 12.0, 500.0))
                     .color(k.c.text_weak)
                     .wrap_anywhere()
@@ -1610,6 +1616,39 @@ mod tests {
         assert!(rt.find("market-owned").is_some());
         assert!(rt.state.market.seller.form.is_none());
         assert!(rt.state.actions.is_empty());
+    }
+
+    #[test]
+    fn publish_preview_claims_other_users_only_in_a_shared_market() {
+        for (shared, header) in [(false, "Bot 包里会有这些"), (true, "其他用户会看到这些")]
+        {
+            let mut s = State {
+                fixture: true,
+                ready: true,
+                backend_session: Some(12),
+                ..State::default()
+            };
+            s.market.begin(Some(12));
+            s.market.connected = Some(true);
+            s.market.shared = shared;
+            open(
+                &mut s,
+                Form::Publish(PublishDraft::select("fixture".into())),
+            );
+            let mut rt = Runtime::new(
+                s,
+                |s, _| form(s, &crate::theme::kit(false)).unwrap().body,
+                (600.0, 700.0),
+                Env::new(false, 1.0),
+            );
+            rt.frame(0.0);
+            assert!(
+                rt.elements()
+                    .iter()
+                    .any(|e| e.text.as_deref() == Some(header)),
+                "shared={shared}"
+            );
+        }
     }
 
     #[test]
