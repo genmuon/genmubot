@@ -233,8 +233,9 @@ pub(super) fn general(s: &State, k: &Kit) -> El {
             false,
             |s| s.send_key = "mod".into(),
         ));
-    let developer_row = setting_row(
+    let developer_row = setting_row_hint(
         "开发者模式",
+        "显示代码改动、终端、GitHub PR 面板、SSH 部署与自定义 MCP；不影响权限和审批。",
         switch(
             k,
             "general-developer",
@@ -287,8 +288,9 @@ pub(super) fn general(s: &State, k: &Kit) -> El {
     // This computer's own switches, where it keeps its data and how to remove it.
     let mut computer: Vec<El> = Vec::new();
     if cfg!(any(target_os = "macos", target_os = "windows")) {
-        computer.push(setting_row(
+        computer.push(setting_row_hint(
             "侧边用量栏",
+            "在屏幕边缘显示一条可随时查看额度的浮条",
             switch(
                 k,
                 "general-usage-edge",
@@ -299,8 +301,9 @@ pub(super) fn general(s: &State, k: &Kit) -> El {
             ),
             k,
         ));
-        computer.push(setting_row(
+        computer.push(setting_row_hint(
             "灵动岛",
+            "在屏幕顶部显示当前对话状态与快捷切换条",
             switch(
                 k,
                 "general-screen-island",

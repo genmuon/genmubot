@@ -673,6 +673,42 @@ fn a_connected_app_keeps_its_keys_out_of_sight_and_disconnect_in_its_card() {
 }
 
 #[test]
+fn an_open_credential_form_holds_the_only_save_button() {
+    let settle = |rt: &mut Runtime<State>| {
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+    };
+    let mut rt = Runtime::new(
+        state("apple"),
+        crate::view::view,
+        (1180.0, 800.0),
+        Env::new(false, 1.0),
+    );
+    settle(&mut rt);
+    assert!(rt.find("connection-form-save").is_some());
+    assert!(rt.find("connection-primary").is_none());
+    // A server that takes a key: once one is typed the open form holds the only save, and
+    // with the form folded away the card's button saves it.
+    let mut s = state("notion");
+    s.boot["connectors"]
+        .as_array_mut()
+        .unwrap()
+        .push(added("disconnected"));
+    select(&mut s, Some(ADDED.into()));
+    let mut rt = Runtime::new(s, crate::view::view, (1180.0, 800.0), Env::new(false, 1.0));
+    settle(&mut rt);
+    tap(&mut rt, "connection-advanced");
+    *editor(&mut rt.state, "api_token") = TextEdit::new(SECRET);
+    settle(&mut rt);
+    assert!(rt.find("connection-form-save").is_some());
+    assert!(rt.find("connection-primary").is_none());
+    tap(&mut rt, "connection-advanced");
+    settle(&mut rt);
+    assert!(rt.find("connection-primary").is_some());
+}
+
+#[test]
 fn connections_scopes_credentials_and_requires_disconnect_confirmation() {
     let mut s = state("apple");
     request(&mut s, Kind::Disconnect);

@@ -1953,6 +1953,11 @@ fn detail(s: &State, k: &Kit, item: &Value) -> El {
     // A local Stdio MCP server never uses URL/OAuth sign-in.
     let settled =
         stdio || (connected && (custom.is_some() || (operation == Kind::Save && !editing_oauth)));
+    // An app that can also take typed credentials folds them behind a disclosure.
+    let advanced = !stdio && (!connected || oauth) && !credential_fields(item).is_empty();
+    // An open credential form ends in its own save button, so the card does not repeat it.
+    let form_shown = (keyed && !connected) || (advanced && state.disclosure);
+    let saved_below = operation == Kind::Save && form_shown;
     use crate::view::badge::{Tone, badge};
     let (standing, tone) = match item["status"].as_str() {
         Some("connected") => ("已连接", Tone::Success),
@@ -1985,7 +1990,7 @@ fn detail(s: &State, k: &Kit, item: &Value) -> El {
                     )
                     .children(account.map(|account| note(account, k))),
             )
-            .children((!settled).then_some(primary))
+            .children((!settled && !saved_below).then_some(primary))
             .children((!disconnected || own(item)).then(|| leave(s, k, own(item)))),
     ];
     if state.pending.is_some() || state.authorization.is_some() {
@@ -2184,7 +2189,7 @@ fn detail(s: &State, k: &Kit, item: &Value) -> El {
     }
     if keyed && !connected {
         body = body.child(credential_form(s, k, item, PHONE));
-    } else if !stdio && (!connected || oauth) && !credential_fields(item).is_empty() {
+    } else if advanced {
         body = body.child(
             button(
                 "connection-advanced",
