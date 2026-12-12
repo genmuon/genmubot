@@ -196,7 +196,7 @@ pub(in crate::view) fn composer_approval_menu(s: &State, k: &Kit) -> Option<menu
 
 fn toggle(
     k: &Kit,
-    key: impl Into<String>,
+    key: impl rune::memo::IntoMemoKey,
     label: impl Into<String>,
     checked: bool,
     disabled: bool,

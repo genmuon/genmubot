@@ -1,7 +1,7 @@
 //! The small pieces more than one screen draws: Spinner, ThinkingDots, ProgressBar,
 //! StatGroup, Tooltip, Toast, Slider, Textarea, ResizeHandle and Scrollbar.
 use crate::theme::FocusHalo as _;
-use rune::{Color, Cycle, Drag, Easing, El, Icon, LoopKind, LoopSpec, Phase, Spring, TextEdit};
+use rune::{Color, Cycle, Drag, Easing, El, Icon, LoopSpec, Phase, Spring, TextEdit};
 use rune::{col, el, row, text};
 use rune_kit::Kit;
 
@@ -131,13 +131,9 @@ pub(crate) fn thinking_dots(k: &Kit, nap: bool, reduced: bool) -> El {
             fps: 30.0,
         });
         let hop = LoopSpec {
-            period: f64::from(period),
             delay: f64::from(i as f32 * delay),
-            kind: LoopKind::SlideEased {
-                from: [0.0, 0.0],
-                to: [0.0, -lift / height],
-                easing: Easing::Piecewise(if nap { &NAP_HOP } else { &HOP }),
-            },
+            ..LoopSpec::slide(f64::from(period), [0.0, 0.0], [0.0, -lift / height])
+                .easing(Easing::Piecewise(if nap { &NAP_HOP } else { &HOP }))
         };
         dots = dots.child(el().child(mark).looping(hop));
     }
@@ -199,13 +195,8 @@ pub(crate) fn hopping_bot(
         return bot;
     }
     el().child(bot).looping(LoopSpec {
-        period: 1.6,
         delay: 0.16 * i as f64,
-        kind: LoopKind::SlideEased {
-            from: [0.0, 0.0],
-            to: [0.0, -lift / size],
-            easing: Easing::Piecewise(&HOP),
-        },
+        ..LoopSpec::slide(1.6, [0.0, 0.0], [0.0, -lift / size]).easing(Easing::Piecewise(&HOP))
     })
 }
 

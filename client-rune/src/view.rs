@@ -1323,7 +1323,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 
 /// Button.css `secondary` at md: the one button, drawn by `theme::Button`.
 fn button(
-    key: impl Into<String>,
+    key: impl rune::memo::IntoMemoKey,
     caption: impl Into<String>,
     k: &Kit,
     action: impl Fn(&mut State) + 'static,
@@ -1333,7 +1333,7 @@ fn button(
 
 /// `button` that may be unavailable: dimmed, out of the focus order, and its press does nothing.
 fn button_off(
-    key: impl Into<String>,
+    key: impl rune::memo::IntoMemoKey,
     caption: impl Into<String>,
     k: &Kit,
     off: bool,
@@ -1349,7 +1349,7 @@ fn button_off(
 /// `button` for a Cancel or Skip beside the action it backs out of: the Ghost key
 /// `confirm_dialog` gives its Cancel, so it never reads as a second primary.
 fn ghost(
-    key: impl Into<String>,
+    key: impl rune::memo::IntoMemoKey,
     caption: impl Into<String>,
     k: &Kit,
     action: impl Fn(&mut State) + 'static,
@@ -1359,7 +1359,7 @@ fn ghost(
 
 /// `ghost` that may be unavailable, as `button_off` is.
 fn ghost_off(
-    key: impl Into<String>,
+    key: impl rune::memo::IntoMemoKey,
     caption: impl Into<String>,
     k: &Kit,
     off: bool,
@@ -1469,7 +1469,7 @@ pub fn reading(s: &State, k: &Kit) -> El {
 }
 
 /// A paragraph of body copy: 13pt in the base ink, wrapping anywhere.
-pub fn copy(value: impl Into<String>, k: &Kit) -> El {
+pub fn copy(value: impl rune::el::IntoTextStr, k: &Kit) -> El {
     text(value)
         .font(crate::theme::font(k, 13.0, 400.0).lh(crate::theme::line(k, 20.0)))
         .color(k.c.text_base)
@@ -1509,7 +1509,7 @@ fn slider(
 /// drawing, which every other row takes under the pointer (`icons::hover_glyph`).
 pub fn nav_row(
     k: &Kit,
-    key: impl Into<String>,
+    key: impl rune::memo::IntoMemoKey,
     title: &str,
     glyph: &'static rune::Icon,
     current: bool,
@@ -1907,7 +1907,7 @@ pub fn disclosure_chevron(k: &Kit, open: bool) -> El {
 }
 
 /// Disclosure.css: a 28pt summary, the title then a chevron that turns down when open.
-fn disclosure_head(k: &Kit, key: impl Into<String>, title: String, open: bool) -> El {
+fn disclosure_head(k: &Kit, key: impl rune::memo::IntoMemoKey, title: String, open: bool) -> El {
     row()
         .key(key)
         .role("button")
@@ -1936,7 +1936,7 @@ fn disclosure_head(k: &Kit, key: impl Into<String>, title: String, open: bool) -
 /// `meta`, the chevron) and the content opens in a well under it.
 pub fn disclosure(
     k: &Kit,
-    key: impl Into<String>,
+    key: impl rune::memo::IntoMemoKey,
     summary: El,
     meta: Option<String>,
     open: bool,
@@ -1984,7 +1984,12 @@ pub fn disclosure(
 }
 
 /// Disclosure quiet: a 24pt caption with its chevron turning down when open.
-pub fn quiet_disclosure(k: &Kit, key: impl Into<String>, title: String, open: bool) -> El {
+pub fn quiet_disclosure(
+    k: &Kit,
+    key: impl rune::memo::IntoMemoKey,
+    title: String,
+    open: bool,
+) -> El {
     row()
         .key(key)
         .role("button")
@@ -2015,7 +2020,7 @@ pub fn quiet_disclosure(k: &Kit, key: impl Into<String>, title: String, open: bo
 /// ListRow: a leading glyph, a title over a muted subtitle, and something at the end.
 fn list_row(
     k: &Kit,
-    key: impl Into<String>,
+    key: impl rune::memo::IntoMemoKey,
     lead: El,
     title: &str,
     ink: Color,
@@ -2028,7 +2033,7 @@ fn list_row(
 /// ListRow where the page sets line-height 1.6 (Bot settings).
 fn list_row_loose(
     k: &Kit,
-    key: impl Into<String>,
+    key: impl rune::memo::IntoMemoKey,
     lead: El,
     title: &str,
     ink: Color,
@@ -2041,7 +2046,7 @@ fn list_row_loose(
 #[allow(clippy::too_many_arguments)]
 fn row_lines(
     k: &Kit,
-    key: impl Into<String>,
+    key: impl rune::memo::IntoMemoKey,
     lead: El,
     title: &str,
     ink: Color,
