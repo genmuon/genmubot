@@ -421,7 +421,7 @@ fn describe_company_scope(tool: &mut Value) {
 pub fn lookup_manual() -> Value {
     tool(
         cat::MANUAL_TOOL,
-        "按主题查阅 Genmubot 操作手册的详细章节。每段对话开头只给了入门概览和目录；用户问到具体功能、设置路径、快捷键、挂件、连接器、远程屏幕、虚拟浏览器、开发者模式、排障或团队功能时，先用这个工具查对应章节再回答。",
+        "查阅 Genmubot 操作手册的详细内容。每段对话开头只给了入门概览和目录；用户问到具体功能、设置路径、快捷键、排障或团队功能时，先用这个工具查再回答。一章太长时只返回和 topic 最相关的小节，所以 topic 越贴近目录里的小节名，查到的越准。",
         json!({
             "type": "object",
             "required": ["topic"],
@@ -430,7 +430,7 @@ pub fn lookup_manual() -> Value {
                 "topic": {
                     "type": "string",
                     "maxLength": 120,
-                    "description": "要查阅的主题或手册目录里的章节名，例如「挂件」「模型供应商」「远程屏幕」「虚拟浏览器」「开发者模式」「撤回改动」"
+                    "description": "手册目录里的小节名或章节名，例如「隐藏与删除」「语音输入与朗读」「定时任务」；目录里没有对得上的，写一两个中文关键词，例如「撤回改动」"
                 }
             }
         }),
