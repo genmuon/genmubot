@@ -129,10 +129,15 @@ pub fn run_settings(
     let (access, connectors) = row.unwrap_or_default();
     Ok((
         parse_access(access.as_deref()),
-        // Only an unset value grants all connectors. Invalid stored selections grant none.
-        connectors.map(|raw| serde_json::from_str(&raw).unwrap_or_default()),
+        parse_connectors(connectors),
     ))
 }
+
+// Only an unset value grants all connectors. Invalid stored selections grant none.
+fn parse_connectors(connectors: Option<String>) -> Option<Vec<String>> {
+    connectors.map(|raw| serde_json::from_str(&raw).unwrap_or_default())
+}
+
 pub fn connector_selection(a: &App, connectors: Option<Vec<String>>) -> Option<Vec<String>> {
     if a.hooks.policy().shared(a) {
         return Some(connectors.unwrap_or_default());
@@ -314,120 +319,85 @@ fn cached_personality(path: &FsPath) -> Option<&'static str> {
     personality
 }
 
-/// Consolidated `bot_metadata` columns read in a single query (or `LEFT JOIN`) instead of six
-/// separate lookups per bot.
-pub struct BotMeta {
-    avatar_shape: String,
-    pinned: bool,
-    group_id: Option<String>,
-    unread: bool,
-    hidden: bool,
-    avatar_emoji: String,
-    avatar_angle: i64,
-    avatar_body: String,
-    avatar_face: String,
-    main: bool,
-    avatar_material: String,
-    access: Option<String>,
-    connectors: Option<String>,
-    widgets_enabled: bool,
-    computer_use: bool,
-    daily_tokens: Option<i64>,
-    model: Option<String>,
-    effort: Option<String>,
-    speed: Option<String>,
-    vendor: Option<String>,
+/// The list and detail routes both project these fields. Read metadata by name because
+/// upgraded databases and fresh installs can have different physical column orders.
+pub(crate) const BOT_SELECT: &str = "SELECT b.id,b.name,b.provider,b.project,b.created_at,
+    repo.repos AS github_repos, follow.bot_id IS NOT NULL AS follow_pulls,
+    approval.mode AS approval_mode, bg.version AS background_version, room.mode AS room_mode,
+    m.*,
+    (SELECT count(*) FROM bot_messages m WHERE m.bot_id=b.id AND m.origin='user'
+     AND m.created_at>=strftime('%Y-%m-%dT%H:%M:%fZ','now','-30 days')) AS used
+    FROM bots b LEFT JOIN bot_metadata m ON m.bot_id=b.id
+    LEFT JOIN bot_github_repos repo ON repo.bot_id=b.id
+    LEFT JOIN bot_pull_follows follow ON follow.bot_id=b.id
+    LEFT JOIN bot_approval_modes approval ON approval.bot_id=b.id
+    LEFT JOIN bot_backgrounds bg ON bg.bot_id=b.id
+    LEFT JOIN room_settings room ON room.room_id=b.id
+    WHERE m.deleted_at IS NULL";
+
+pub(crate) fn bot_row(a: &App, r: &rusqlite::Row) -> rusqlite::Result<Value> {
+    let text = |column: &str| r.get::<_, Option<String>>(column);
+    let flag = |column: &str| r.get::<_, Option<bool>>(column);
+    let mut bot = json!({
+        "id": r.get::<_,String>("id")?,
+        "name": r.get::<_,String>("name")?,
+        "provider": r.get::<_,String>("provider")?,
+        "project": r.get::<_,String>("project")?,
+        "created_at": r.get::<_,String>("created_at")?,
+        "avatar_shape": text("avatar_shape")?.unwrap_or_else(shape),
+        "pinned": flag("pinned")?.unwrap_or(false),
+        "group_id": text("group_id")?,
+        "unread": flag("unread")?.unwrap_or(false),
+        "hidden": flag("hidden")?.unwrap_or(false),
+        "avatar_emoji": text("avatar_emoji")?.unwrap_or_else(emoji),
+        "avatar_angle": r.get::<_,Option<i64>>("avatar_angle")?.unwrap_or(ANGLE),
+        "avatar_body": text("avatar_body")?.unwrap_or_default(),
+        "avatar_face": text("avatar_face")?.unwrap_or_default(),
+        "main": r.get::<_,Option<i64>>("is_main")? == Some(1),
+        "avatar_material": text("avatar_material")?.unwrap_or_default(),
+        "access": parse_access(text("access")?.as_deref()).as_str(),
+        "connectors": connector_selection(a, parse_connectors(text("connectors")?)),
+        "widgets_enabled": flag("widgets_enabled")?.unwrap_or(true),
+        "computer_use": flag("computer_use")?.unwrap_or(false),
+        "daily_tokens": r.get::<_,Option<i64>>("daily_tokens")?,
+        "model": text("model")?,
+        "effort": text("effort")?,
+        "speed": text("speed")?,
+        "vendor": text("vendor")?,
+        "used": r.get::<_,i64>("used")?,
+        "sleeping": false,
+        "github_repos": text("github_repos")?.and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok()),
+        "follow_pulls": r.get::<_, bool>("follow_pulls")?,
+        "background": text("background_version")?,
+    });
+    if bot["provider"] == rooms::PROVIDER {
+        bot["room_mode"] = rooms::saved_mode(text("room_mode")?).into();
+    }
+    let modes = approvals::team_modes_from_saved(&text("approval_mode")?.unwrap_or_default());
+    if !a.hooks.policy().shared(a) {
+        bot["approval"] = modes["connectors"].clone();
+    }
+    bot["approval_by_operation"] = modes;
+    Ok(bot)
 }
 
-impl Default for BotMeta {
-    fn default() -> Self {
-        Self {
-            avatar_shape: shape(),
-            pinned: false,
-            group_id: None,
-            unread: false,
-            hidden: false,
-            avatar_emoji: emoji(),
-            avatar_angle: ANGLE,
-            avatar_body: String::new(),
-            avatar_face: String::new(),
-            main: false,
-            avatar_material: String::new(),
-            access: None,
-            connectors: None,
-            widgets_enabled: true,
-            computer_use: false,
-            daily_tokens: None,
-            model: None,
-            effort: None,
-            speed: None,
-            vendor: None,
-        }
-    }
+#[derive(Default)]
+struct Activity {
+    queued: i64,
+    running: bool,
+    visible_tabs: std::collections::HashSet<String>,
 }
 
-impl BotMeta {
-    /// Column list matching `from_joined_row` for queries that `LEFT JOIN bot_metadata m`.
-    pub const JOINED_COLUMNS: &'static str = "m.bot_id IS NOT NULL,m.avatar_shape,m.pinned,m.group_id,m.unread,m.hidden,COALESCE(m.avatar_emoji,'🤖'),m.avatar_angle,m.avatar_body,m.avatar_face,(m.is_main=1 AND m.deleted_at IS NULL),m.avatar_material,m.access,m.connectors,m.widgets_enabled,m.computer_use,m.daily_tokens,m.model,m.effort,m.speed,m.vendor";
-
-    pub fn from_joined_row(r: &rusqlite::Row, offset: usize) -> rusqlite::Result<Self> {
-        let has_meta: bool = r.get(offset)?;
-        if !has_meta {
-            return Ok(Self::default());
-        }
-        Ok(Self {
-            avatar_shape: r.get(offset + 1)?,
-            pinned: r.get(offset + 2)?,
-            group_id: r.get(offset + 3)?,
-            unread: r.get(offset + 4)?,
-            hidden: r.get(offset + 5)?,
-            avatar_emoji: r.get(offset + 6)?,
-            avatar_angle: r.get(offset + 7)?,
-            avatar_body: r.get(offset + 8)?,
-            avatar_face: r.get(offset + 9)?,
-            main: r.get(offset + 10)?,
-            avatar_material: r.get(offset + 11)?,
-            access: r.get(offset + 12)?,
-            connectors: r.get(offset + 13)?,
-            widgets_enabled: r.get(offset + 14)?,
-            computer_use: r.get(offset + 15)?,
-            daily_tokens: r.get(offset + 16)?,
-            model: r.get(offset + 17)?,
-            effort: r.get(offset + 18)?,
-            speed: r.get(offset + 19)?,
-            vendor: r.get(offset + 20)?,
-        })
-    }
-
-    fn load(c: &Connection, id: &str) -> rusqlite::Result<Self> {
-        use rusqlite::OptionalExtension;
-        let sql = format!(
-            "SELECT {} FROM bot_metadata m WHERE m.bot_id=?1",
-            Self::JOINED_COLUMNS
-        );
-        c.prepare_cached(&sql)?
-            .query_row([id], |r| Self::from_joined_row(r, 0))
-            .optional()
-            .map(Option::unwrap_or_default)
-    }
-}
-
-/// Preloaded per-bot maps for `GET /api/bots` so listing N bots executes O(1) aggregate queries
-/// instead of per-bot N+1 lookups across metadata, receipts, grants, and task context tables.
+/// Request-local projections shared by the Bot list and task context.
 pub struct BatchData {
-    queued_counts: HashMap<String, i64>,
-    running_counts: HashMap<String, i64>,
-    used_counts: HashMap<String, i64>,
+    activity: HashMap<String, Activity>,
     pending_actions: HashMap<String, i64>,
-    github_repos: HashMap<String, Vec<String>>,
     backups: HashMap<String, Vec<String>>,
     unread_cursors: HashMap<String, i64>,
     unread_notices: HashMap<i64, Value>,
     chosen_computers: HashMap<String, String>,
     moving_bots: std::collections::HashSet<String>,
     move_statuses: HashMap<String, Value>,
-    approval_modes: HashMap<String, String>,
-    follow_pulls: std::collections::HashSet<String>,
     cat_bot: Option<String>,
     system_bot: Option<String>,
     managed_workspaces: HashMap<String, String>,
@@ -436,10 +406,7 @@ pub struct BatchData {
     tool_grants: HashMap<String, Vec<Value>>,
     thread_grants: HashMap<String, Vec<Value>>,
     market_summaries: HashMap<String, Value>,
-    backgrounds: HashMap<String, String>,
     room_members: HashMap<String, Vec<String>>,
-    room_modes: HashMap<String, String>,
-    closed_threads: std::collections::HashSet<String>,
     cleaning_up_bots: std::collections::HashSet<String>,
     team_model_prefs: Option<hooks::ModelBatch>,
 }
@@ -447,49 +414,33 @@ pub struct BatchData {
 impl BatchData {
     pub fn load(a: &crate::App, c: &Connection) -> rusqlite::Result<Self> {
         use rusqlite::OptionalExtension;
-        let mut queued_counts = HashMap::new();
-        let mut running_counts = HashMap::new();
+        let mut activity = HashMap::<String, Activity>::new();
         {
+            // Every active task counts for the queue, including hidden and delegated jobs.
+            // Only visible messages put a working indicator on a reader's tab.
             let mut stmt = c.prepare_cached(
-                "SELECT bot_id, status, count(*) FROM tasks WHERE status IN ('queued','running') GROUP BY bot_id, status",
+                "SELECT t.bot_id,t.status='running',
+                     CASE WHEN m.task_id IS NOT NULL AND json_extract(m.payload,'$.hidden') IS NULL
+                     AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id=t.id)
+                     THEN COALESCE(x.thread_id,'') END
+                 FROM tasks t LEFT JOIN bot_messages m ON m.task_id=t.id
+                 LEFT JOIN thread_tasks x ON x.task_id=t.id
+                 WHERE t.status IN ('queued','running')",
             )?;
             let mut rows = stmt.query([])?;
             while let Some(r) = rows.next()? {
-                let bot_id: String = r.get(0)?;
-                let status: String = r.get(1)?;
-                let count: i64 = r.get(2)?;
-                if status == "queued" {
-                    queued_counts.insert(bot_id, count);
+                let active = activity.entry(r.get(0)?).or_default();
+                if r.get(1)? {
+                    active.running = true;
                 } else {
-                    running_counts.insert(bot_id, count);
+                    active.queued += 1;
                 }
-            }
-        }
-        let mut used_counts = HashMap::new();
-        {
-            let mut stmt = c.prepare_cached(
-                "SELECT bot_id, count(*) FROM bot_messages
-                 WHERE origin='user' AND created_at>=strftime('%Y-%m-%dT%H:%M:%fZ','now','-30 days')
-                 GROUP BY bot_id",
-            )?;
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                used_counts.insert(r.get::<_, String>(0)?, r.get::<_, i64>(1)?);
+                if let Some(tab) = r.get(2)? {
+                    active.visible_tabs.insert(tab);
+                }
             }
         }
         let pending_actions = approvals::pending_counts(c)?;
-        let mut github_repos = HashMap::new();
-        {
-            let mut stmt = c.prepare_cached("SELECT bot_id, repos FROM bot_github_repos")?;
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                let bot_id: String = r.get(0)?;
-                let raw: String = r.get(1)?;
-                if let Ok(parsed) = serde_json::from_str::<Vec<String>>(&raw) {
-                    github_repos.insert(bot_id, parsed);
-                }
-            }
-        }
         let mut backups: HashMap<String, Vec<String>> = HashMap::new();
         {
             let mut stmt =
@@ -519,15 +470,6 @@ impl BatchData {
         let chosen_computers = a.hooks.execution().chosen_all(a, c)?;
         let moving_bots = a.hooks.execution().moving_all(a);
         let move_statuses = a.hooks.execution().move_statuses_all(c, &moving_bots)?;
-        let approval_modes = crate::approvals::saved_modes_all(c)?;
-        let mut follow_pulls = std::collections::HashSet::new();
-        {
-            let mut stmt = c.prepare_cached("SELECT bot_id FROM bot_pull_follows")?;
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                follow_pulls.insert(r.get::<_, String>(0)?);
-            }
-        }
         let cat_bot = crate::cat::id(c)?;
         let system_bot: Option<String> = c
             .prepare_cached("SELECT bot_id FROM workbench_system_bot LIMIT 1")?
@@ -544,20 +486,9 @@ impl BatchData {
         }
         let canonical_workspace_root = a.workspace_root.canonicalize().ok();
         let computer_grants = computer::grants_all(c)?;
-        let tool_grants = approvals::grants_all(c)?;
-        let thread_grants = approvals::thread_grants_all(c)?;
+        let (tool_grants, thread_grants) = approvals::read_grants(c, None)?;
         let market_summaries = market::summaries_all(c)?;
-        let backgrounds = backgrounds::versions_all(c)?;
         let room_members = rooms::members_all(c)?;
-        let room_modes = rooms::modes_all(c)?;
-        let mut closed_threads = std::collections::HashSet::new();
-        {
-            let mut stmt = c.prepare_cached("SELECT thread_id FROM closed_bot_threads")?;
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                closed_threads.insert(r.get::<_, String>(0)?);
-            }
-        }
         let cleaning_up_bots = {
             let stop_tasks: Vec<String> = a.stops.lock().unwrap().keys().cloned().collect();
             let mut set = std::collections::HashSet::new();
@@ -574,19 +505,14 @@ impl BatchData {
         };
         let team_model_prefs = a.hooks.enrichment().load_model_batch(a, c)?;
         Ok(Self {
-            queued_counts,
-            running_counts,
-            used_counts,
+            activity,
             pending_actions,
-            github_repos,
             backups,
             unread_cursors,
             unread_notices,
             chosen_computers,
             moving_bots,
             move_statuses,
-            approval_modes,
-            follow_pulls,
             cat_bot,
             system_bot,
             managed_workspaces,
@@ -595,10 +521,7 @@ impl BatchData {
             tool_grants,
             thread_grants,
             market_summaries,
-            backgrounds,
             room_members,
-            room_modes,
-            closed_threads,
             cleaning_up_bots,
             team_model_prefs,
         })
@@ -617,13 +540,18 @@ impl BatchData {
     }
 
     pub fn has_active_tasks(&self, bot: &str) -> bool {
-        self.queued_counts.get(bot).copied().unwrap_or(0) > 0
-            || self.running_counts.get(bot).copied().unwrap_or(0) > 0
+        self.activity.contains_key(bot)
+    }
+
+    pub(crate) fn working_tabs(&self, bot: &str) -> Option<&std::collections::HashSet<String>> {
+        self.activity
+            .get(bot)
+            .map(|a| &a.visible_tabs)
+            .filter(|tabs| !tabs.is_empty())
     }
 
     pub fn is_running(&self, bot: &str) -> bool {
-        self.running_counts.get(bot).copied().unwrap_or(0) > 0
-            || self.cleaning_up_bots.contains(bot)
+        self.activity.get(bot).is_some_and(|a| a.running) || self.cleaning_up_bots.contains(bot)
     }
 
     pub fn is_cleaning_up(&self, bot: &str) -> bool {
@@ -649,46 +577,14 @@ impl BatchData {
     }
 }
 
-#[cfg(test)]
-pub fn enrich(
-    a: &crate::App,
-    c: &Connection,
-    bot: Value,
-    shared_main: Option<&str>,
-) -> rusqlite::Result<Value> {
-    enrich_batched(a, c, bot, shared_main, None, None, false).map(|(bot, _)| bot)
-}
-
-pub fn enrich_batched(
+pub(crate) fn enrich_batched(
     a: &crate::App,
     c: &Connection,
     mut bot: Value,
     shared_main: Option<&str>,
-    meta: Option<BotMeta>,
     batch: Option<&BatchData>,
-    compute_latest_msg: bool,
-) -> rusqlite::Result<(Value, Option<String>)> {
+) -> rusqlite::Result<Value> {
     let id = bot["id"].as_str().unwrap().to_string();
-    let meta = match meta {
-        Some(meta) => meta,
-        None => BotMeta::load(c, &id)?,
-    };
-    let access = parse_access(meta.access.as_deref());
-    let connectors = meta
-        .connectors
-        .map(|raw| serde_json::from_str(&raw).unwrap_or_default());
-    let obj = bot.as_object_mut().expect("bot object");
-    obj.insert("avatar_shape".into(), json!(meta.avatar_shape));
-    obj.insert("pinned".into(), json!(meta.pinned));
-    obj.insert("group_id".into(), json!(meta.group_id));
-    obj.insert("unread".into(), json!(meta.unread));
-    obj.insert("hidden".into(), json!(meta.hidden));
-    obj.insert("avatar_emoji".into(), json!(meta.avatar_emoji));
-    obj.insert("avatar_angle".into(), json!(meta.avatar_angle));
-    obj.insert("avatar_body".into(), json!(meta.avatar_body));
-    obj.insert("avatar_face".into(), json!(meta.avatar_face));
-    obj.insert("main".into(), json!(meta.main));
-    obj.insert("avatar_material".into(), json!(meta.avatar_material));
     if !a.hooks.policy().shared(a) {
         let cursor = match batch {
             Some(b) => b.unread_cursors.get(&id).copied().unwrap_or(0),
@@ -716,24 +612,9 @@ pub fn enrich_batched(
         Some(b) => json!(b.chosen_computers.get(&id)),
         None => json!(a.hooks.execution().chosen(a, c, &id)),
     };
-    bot["access"] = json!(access.as_str());
     if a.hooks.policy().shared(a) {
         let limit = a.hooks.policy().capped(a, runner::Access::Workspace);
         bot["file_access_limit"] = json!(limit.as_str());
-    }
-    bot["connectors"] = json!(connector_selection(a, connectors));
-    bot["widgets_enabled"] = json!(meta.widgets_enabled);
-    bot["computer_use"] = json!(meta.computer_use);
-    let saved_approval = batch.map(|b| b.approval_modes.get(&id).map(String::as_str).unwrap_or(""));
-    bot["approval_by_operation"] = match saved_approval {
-        Some(saved) => crate::approvals::team_modes_from_saved(saved),
-        None => crate::approvals::team_modes(c, &id),
-    };
-    if !a.hooks.policy().shared(a) {
-        bot["approval"] = match saved_approval {
-            Some(saved) => json!(crate::approvals::mode_from_saved(saved)),
-            None => json!(crate::approvals::mode(c, &id)),
-        };
     }
     match batch {
         Some(b) => {
@@ -750,19 +631,10 @@ pub fn enrich_batched(
             }
         }
     }
-    bot["follow_pulls"] = match batch {
-        Some(b) => json!(b.follow_pulls.contains(&id)),
-        None => json!(crate::bot_pulls::follow::on(c, &id)),
-    };
-    bot["github_repos"] = match batch {
-        Some(b) => json!(b.github_repos.get(&id)),
-        None => json!(github_repos(c, &id)),
-    };
     bot["backups"] = match batch {
         Some(b) => json!(b.backups.get(&id).map(Vec::as_slice).unwrap_or(&[])),
         None => json!(backups(c, &id)),
     };
-    bot["daily_tokens"] = json!(meta.daily_tokens);
     bot["special"] = match batch {
         Some(b) => json!((b.cat_bot.as_deref() == Some(id.as_str())).then_some("cat")),
         None => json!(special::kind(c, &id)?),
@@ -774,28 +646,26 @@ pub fn enrich_batched(
         ),
         None => json!(quota::builtin(c, &id)?),
     };
-    bot["model"] = json!(meta.model);
-    bot["effort"] = json!(meta.effort);
-    bot["speed"] = json!(meta.speed);
-    bot["vendor"] = json!(meta.vendor);
     bot["computer_grants"] = match batch {
         Some(b) => json!(b.computer_grants.get(&id).map(Vec::as_slice).unwrap_or(&[])),
         None => json!(computer::grants(c, &id)?),
     };
-    bot["tool_grants"] = match batch {
-        Some(b) => json!(b.tool_grants.get(&id).map(Vec::as_slice).unwrap_or(&[])),
-        None => json!(approvals::grants(c, &id)?),
+    let single;
+    let (tools, threads) = match batch {
+        Some(b) => (&b.tool_grants, &b.thread_grants),
+        None => {
+            single = approvals::read_grants(c, Some(&id))?;
+            (&single.0, &single.1)
+        }
     };
-    bot["thread_grants"] = match batch {
-        Some(b) => json!(b.thread_grants.get(&id).map(Vec::as_slice).unwrap_or(&[])),
-        None => json!(approvals::thread_grants(c, &id)?),
-    };
+    bot["tool_grants"] = json!(tools.get(&id).map(Vec::as_slice).unwrap_or_default());
+    bot["thread_grants"] = json!(threads.get(&id).map(Vec::as_slice).unwrap_or_default());
     bot["market"] = match batch {
         Some(b) => b.market_summaries.get(&id).cloned().unwrap_or(Value::Null),
         None => market::summary(c, &id)?,
     };
     bot["queued_count"] = match batch {
-        Some(b) => json!(b.queued_counts.get(&id).copied().unwrap_or(0)),
+        Some(b) => json!(b.activity.get(&id).map_or(0, |a| a.queued)),
         None => json!(c
             .prepare_cached("SELECT count(*) FROM tasks WHERE bot_id=?1 AND status='queued'")?
             .query_row([&id], |r| r.get::<_, i64>(0))?),
@@ -804,234 +674,74 @@ pub fn enrich_batched(
         Some(b) => json!(b.pending_actions.get(&id).copied().unwrap_or(0)),
         None => json!(approvals::pending_count(c, &id)?),
     };
-    bot["background"] = match batch {
-        Some(b) => json!(b.backgrounds.get(&id)),
-        None => json!(backgrounds::version(c, &id)?),
-    };
-    bot["used"] = match batch {
-        Some(b) => json!(b.used_counts.get(&id).copied().unwrap_or(0)),
-        None => json!(c
-            .prepare_cached("SELECT count(*) FROM bot_messages WHERE bot_id=?1 AND origin='user' AND created_at>=strftime('%Y-%m-%dT%H:%M:%fZ','now','-30 days')")?
-            .query_row([&id], |r| r.get::<_, i64>(0))?),
-    };
     bot["last_preview"] = json!("");
     bot["last_failed"] = json!(false);
     bot["last_message_at"] = Value::Null;
     if bot["provider"] == rooms::PROVIDER {
-        match batch {
-            Some(b) => {
-                bot["members"] = json!(b.room_members.get(&id).map(Vec::as_slice).unwrap_or(&[]));
-                bot["room_mode"] = json!(b
-                    .room_modes
-                    .get(&id)
-                    .map(String::as_str)
-                    .unwrap_or(rooms::MODE_AUTO));
-            }
-            None => {
-                let members = rooms::members(c, &id)?;
-                bot["members"] = json!(members.iter().map(|m| &m.0).collect::<Vec<_>>());
-                bot["room_mode"] = json!(rooms::mode(c, &id)?);
-            }
-        }
-    }
-    let latest_msg = if compute_latest_msg && shared_main.is_none() {
-        let mut q = if batch.is_some() {
-            c.prepare_cached(
-                "SELECT ce.kind,ce.content,e.kind,e.data,ce.created_at,
-                        COALESCE(m.origin,'user'),
-                        json_extract(m.payload,'$.hidden') IS NULL,
-                        NULLIF(TRIM(COALESCE(json_extract(m.payload,'$.display_content'),ce.content)),''),
-                        COALESCE(x.thread_id,''),
-                        0
-                 FROM bot_chat_entries ce
-                 LEFT JOIN events e ON e.id=ce.event_id
-                 LEFT JOIN bot_messages m ON m.task_id=ce.task_id
-                 LEFT JOIN thread_tasks x ON x.task_id=ce.task_id
-                 WHERE ce.bot_id=?1 AND json_extract(e.data,'$.type') IS NOT 'stream_event'
-                 ORDER BY ce.id DESC LIMIT 50",
-            )?
-        } else {
-            c.prepare_cached(
-                "SELECT ce.kind,ce.content,e.kind,e.data,ce.created_at,
-                        COALESCE(m.origin,'user'),
-                        json_extract(m.payload,'$.hidden') IS NULL,
-                        NULLIF(TRIM(COALESCE(json_extract(m.payload,'$.display_content'),ce.content)),''),
-                        COALESCE(x.thread_id,''),
-                        EXISTS(SELECT 1 FROM closed_bot_threads WHERE thread_id=x.thread_id)
-                 FROM bot_chat_entries ce
-                 LEFT JOIN events e ON e.id=ce.event_id
-                 LEFT JOIN bot_messages m ON m.task_id=ce.task_id
-                 LEFT JOIN thread_tasks x ON x.task_id=ce.task_id
-                 WHERE ce.bot_id=?1 AND json_extract(e.data,'$.type') IS NOT 'stream_event'
-                 ORDER BY ce.id DESC LIMIT 50",
-            )?
+        bot["members"] = match batch {
+            Some(b) => json!(b.room_members.get(&id).map(Vec::as_slice).unwrap_or(&[])),
+            None => json!(rooms::members(c, &id)?
+                .into_iter()
+                .map(|m| m.0)
+                .collect::<Vec<_>>()),
         };
-        let mut rows = q.query([&id])?;
-        let mut preview_done = false;
-        let mut latest_msg: Option<String> = None;
-        let mut latest_unresolved = false;
-        let mut seen_rows = 0usize;
-        while let Some(r) = rows.next()? {
-            seen_rows += 1;
-            let kind: String = r.get(0)?;
-            let content: Option<String> = r.get(1)?;
-            let event_kind: Option<String> = r.get(2)?;
-            let data: Option<String> = r.get(3)?;
-            let time: String = r.get(4)?;
-            let value = if matches!(
-                event_kind.as_deref(),
-                Some("output" | "failed" | "bot_file")
-            ) {
-                data.and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            } else {
-                None
-            };
-            if !preview_done {
-                let text = if kind == "user_message" {
-                    content
-                } else {
-                    match (event_kind.as_deref(), value.as_ref()) {
-                        (Some("output"), Some(v)) => display_text(v).map(|text| plain(&text)),
-                        // The runner's own words mean nothing to the owner; the page says it in theirs.
-                        (Some("failed"), Some(v)) => {
-                            bot["last_failed"] = json!(true);
-                            bot["last_message_at"] = json!(time);
-                            if let Some(alert) = v["routine_alert"].as_bool() {
-                                bot["routine_alert"] = json!(alert);
-                                bot["last_preview"] = json!(v["message"]
-                                    .as_str()
-                                    .unwrap_or_default()
-                                    .replace(['\r', '\n'], " ")
-                                    .chars()
-                                    .take(160)
-                                    .collect::<String>());
-                            }
-                            preview_done = true;
-                            None
-                        }
-                        _ => None,
-                    }
-                };
-                if !preview_done {
-                    if let Some(text) = text.filter(|s| !s.is_empty()) {
-                        bot["last_preview"] = json!(text
-                            .replace(['\r', '\n'], " ")
-                            .chars()
-                            .take(160)
-                            .collect::<String>());
-                        bot["last_message_at"] = json!(time);
-                        preview_done = true;
-                    }
-                }
-            }
-            if latest_msg.is_none() && !latest_unresolved {
-                let not_hidden: bool = r.get(6)?;
-                let thread_id: String = r.get(8)?;
-                let thread_closed: bool = match batch {
-                    Some(b) => !thread_id.is_empty() && b.closed_threads.contains(&thread_id),
-                    None => r.get(9)?,
-                };
-                if not_hidden && !thread_id.starts_with("bg:") && !thread_closed {
-                    if kind == "user_message" {
-                        let origin: String = r.get(5)?;
-                        if matches!(origin.as_str(), "user" | "notice" | "room") {
-                            let display_or_content: Option<String> = r.get(7)?;
-                            match display_or_content
-                                .as_deref()
-                                .and_then(bot_workbench::preview::preview_text_line)
-                            {
-                                Some(text) => latest_msg = Some(text),
-                                None => latest_unresolved = true,
-                            }
-                        }
-                    } else if event_kind.as_deref() == Some("bot_file") {
-                        if let Some(text) = value
-                            .as_ref()
-                            .and_then(|v| v["file"]["filename"].as_str())
-                            .and_then(bot_workbench::preview::preview_text_line)
-                        {
-                            latest_msg = Some(text);
-                        }
-                    } else if event_kind.as_deref() == Some("output") {
-                        if let Some(line) = value
-                            .as_ref()
-                            .and_then(bot_workbench::preview::preview_output_line)
-                        {
-                            latest_msg = Some(line);
-                        }
-                    }
-                }
-            }
-            if preview_done && (latest_msg.is_some() || latest_unresolved) {
-                break;
-            }
-        }
-        if latest_msg.is_some() {
-            latest_msg
-        } else if !latest_unresolved && seen_rows < 50 {
-            Some(String::new())
-        } else {
-            None
-        }
-    } else {
-        let mut q = c.prepare_cached(
+    }
+    let mut q = c.prepare_cached(
             "SELECT ce.kind,ce.content,e.kind,e.data,ce.created_at FROM bot_chat_entries ce
              LEFT JOIN events e ON e.id=ce.event_id
              WHERE ce.bot_id=?1 AND (?2 IS NULL OR COALESCE((SELECT tt.thread_id FROM thread_tasks tt WHERE tt.task_id=ce.task_id),'')=?2)
              AND json_extract(e.data,'$.type') IS NOT 'stream_event' ORDER BY ce.id DESC LIMIT 50",
         )?;
-        for row in q.query_map(params![id, shared_main], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, String>(4)?,
-            ))
-        })? {
-            let (kind, content, event_kind, data, time) = row?;
-            let value = if matches!(event_kind.as_deref(), Some("output" | "failed")) {
-                data.and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            } else {
-                None
-            };
-            let text = if kind == "user_message" {
-                content
-            } else {
-                match (event_kind.as_deref(), value) {
-                    (Some("output"), Some(v)) => display_text(&v).map(|text| plain(&text)),
-                    // The runner's own words mean nothing to the owner; the page says it in theirs.
-                    (Some("failed"), Some(v)) => {
-                        bot["last_failed"] = json!(true);
-                        bot["last_message_at"] = json!(time);
-                        if let Some(alert) = v["routine_alert"].as_bool() {
-                            bot["routine_alert"] = json!(alert);
-                            bot["last_preview"] = json!(v["message"]
-                                .as_str()
-                                .unwrap_or_default()
-                                .replace(['\r', '\n'], " ")
-                                .chars()
-                                .take(160)
-                                .collect::<String>());
-                        }
-                        break;
+    for row in q.query_map(params![id, shared_main], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, String>(4)?,
+        ))
+    })? {
+        let (kind, content, event_kind, data, time) = row?;
+        let value = if matches!(event_kind.as_deref(), Some("output" | "failed")) {
+            data.and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        } else {
+            None
+        };
+        let text = if kind == "user_message" {
+            content
+        } else {
+            match (event_kind.as_deref(), value) {
+                (Some("output"), Some(v)) => display_text(&v).map(|text| plain(&text)),
+                // The runner's own words mean nothing to the owner; the page says it in theirs.
+                (Some("failed"), Some(v)) => {
+                    bot["last_failed"] = json!(true);
+                    bot["last_message_at"] = json!(time);
+                    if let Some(alert) = v["routine_alert"].as_bool() {
+                        bot["routine_alert"] = json!(alert);
+                        bot["last_preview"] = json!(v["message"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .replace(['\r', '\n'], " ")
+                            .chars()
+                            .take(160)
+                            .collect::<String>());
                     }
-                    _ => None,
+                    break;
                 }
-            };
-            if let Some(text) = text.filter(|s| !s.is_empty()) {
-                bot["last_preview"] = json!(text
-                    .replace(['\r', '\n'], " ")
-                    .chars()
-                    .take(160)
-                    .collect::<String>());
-                bot["last_message_at"] = json!(time);
-                break;
+                _ => None,
             }
+        };
+        if let Some(text) = text.filter(|s| !s.is_empty()) {
+            bot["last_preview"] = json!(text
+                .replace(['\r', '\n'], " ")
+                .chars()
+                .take(160)
+                .collect::<String>());
+            bot["last_message_at"] = json!(time);
+            break;
         }
-        None
-    };
-    Ok((bot, latest_msg))
+    }
+    Ok(bot)
 }
 /// A reply as one line of words, without its Markdown marks.
 // Known limit: a single `*` stays, it may be multiplication; a real parser if italics show up.
@@ -1664,9 +1374,6 @@ async fn create_initialized(
             return Ok(Json(bot));
         }
     }
-    if !builtin {
-        quota::create(&a, &a.db.lock().unwrap(), quota::Kind::Bot)?;
-    }
     let id = Uuid::new_v4().to_string();
     let managed = explicit.is_none();
     let project = match explicit {
@@ -1692,9 +1399,6 @@ async fn create_initialized(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "服务器正在关闭".into(),
             ));
-        }
-        if !builtin {
-            quota::create(&a, &tx, quota::Kind::Bot)?;
         }
         tx.execute(
             "INSERT INTO bots(id,name,provider,project) VALUES(?1,?2,COALESCE(?3,(SELECT value FROM app_settings WHERE key='default_provider'),(SELECT b.provider FROM bots b JOIN bot_metadata m ON m.bot_id=b.id WHERE m.is_main=1),'codex'),?4)",
@@ -2939,7 +2643,7 @@ mod tests {
             assert_eq!(turned.is_ok(), ok);
         }
         assert_eq!(
-            enrich(&a, &a.db.lock().unwrap(), json!({ "id": id }), None).unwrap()["avatar_angle"],
+            bot_workbench::bot(&a, &a.db.lock().unwrap(), &id).unwrap()["avatar_angle"],
             30
         );
         for (color, ok) in [
@@ -2963,7 +2667,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let tinted = enrich(&a, &a.db.lock().unwrap(), json!({ "id": id }), None).unwrap();
+        let tinted = bot_workbench::bot(&a, &a.db.lock().unwrap(), &id).unwrap();
         assert_eq!(tinted["avatar_body"], "");
         assert_eq!(tinted["avatar_face"], "#ffee00");
         assert_eq!(tinted["avatar_material"], "");
@@ -2985,15 +2689,13 @@ mod tests {
             if let Ok(saved) = made {
                 assert_eq!(saved["avatar_material"], material);
                 assert_eq!(
-                    enrich(&a, &a.db.lock().unwrap(), json!({ "id": id }), None).unwrap()
-                        ["avatar_material"],
+                    bot_workbench::bot(&a, &a.db.lock().unwrap(), &id).unwrap()["avatar_material"],
                     material
                 );
             }
         }
         assert_eq!(
-            enrich(&a, &a.db.lock().unwrap(), json!({ "id": id }), None).unwrap()
-                ["avatar_material"],
+            bot_workbench::bot(&a, &a.db.lock().unwrap(), &id).unwrap()["avatar_material"],
             "felt"
         );
         assert_eq!(create(a.clone(), make("👩🏿‍💻")).await.unwrap()["id"], id);

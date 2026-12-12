@@ -165,7 +165,7 @@ async fn complete(
         return Err(EXPIRED.into());
     }
     let c = a.db.lock().unwrap();
-    is_mail(a, &c, island).map_err(|error| error.1)?;
+    mail_exists(&c, island).map_err(|error| error.1)?;
     // Or begun again while this try was being checked. Held until the tokens are kept, so a
     // newer try either ended this one before now or begins once it is through.
     let attempts = a.mail_attempts.0.lock().unwrap();
@@ -194,7 +194,7 @@ pub(super) async fn start_route(
     forwarded: Option<axum::Extension<OAuthScope>>,
     Json(body): Json<Start>,
 ) -> ApiResult {
-    is_mail(&a, &a.db.lock().unwrap(), &island)?;
+    mail_exists(&a.db.lock().unwrap(), &island)?;
     let scope = match (forwarded, target) {
         (Some(scope), _) => Some(scope.0),
         (_, Some(target)) => Some(a.hooks.lifecycle().local_oauth_scope(&a, &target.0)?),

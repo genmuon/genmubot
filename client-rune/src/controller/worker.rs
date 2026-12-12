@@ -303,6 +303,7 @@ struct Chat {
     tasks: HashMap<String, Value>,
     task_order: Vec<String>,
     cursor: i64,
+    last_forgotten: Option<String>,
     older: bool,
     body: Value,
     live_etag: Option<(String, String)>,
@@ -320,11 +321,16 @@ impl Chat {
                 .get("id")?
                 .as_i64()
                 .filter(|_| self.older)?;
-            format!("before={oldest}")
+            format!("before={oldest}&history_only=true")
         } else if self.cursor == 0 {
             "latest=true".into()
         } else {
-            format!("after={}", self.cursor)
+            let mut query = format!("after={}", self.cursor);
+            if let Some(last) = &self.last_forgotten {
+                query.push_str("&forgotten_after=");
+                query.push_str(&encode(last));
+            }
+            query
         };
         Some(format!("/bots/{}/chat?{query}{tab}", encode(bot)))
     }
@@ -391,12 +397,22 @@ impl Chat {
         };
         let had_incoming = !incoming.is_empty();
         if had_incoming {
-            let mut ids: HashSet<String> = self
-                .entries
-                .iter()
-                .map(|entry| entry["id"].to_string())
-                .collect();
-            incoming.retain(|entry| ids.insert(entry["id"].to_string()));
+            // Normal pages have increasing, disjoint IDs. Only a replay needs to
+            // walk the retained history. Keep the fallback for overlapping pages.
+            let id = |v: &Value| v["id"].as_i64();
+            let ordered = incoming.iter().all(|v| id(v).is_some())
+                && incoming.windows(2).all(|w| id(&w[0]) < id(&w[1]));
+            let disjoint = self.entries.is_empty()
+                || if before {
+                    incoming.last().and_then(id) < self.entries.first().and_then(id)
+                } else {
+                    self.entries.last().and_then(id) < incoming.first().and_then(id)
+                };
+            if !ordered || !disjoint {
+                let mut ids: HashSet<_> =
+                    self.entries.iter().map(|v| v["id"].to_string()).collect();
+                incoming.retain(|entry| ids.insert(entry["id"].to_string()));
+            }
             // Keep `self.tasks` as the single source of truth instead of duplicating full task
             // JSON objects onto every entry in `self.entries`.
             for entry in &mut incoming {
@@ -425,9 +441,11 @@ impl Chat {
             self.cursor = next;
         }
         if !before {
-            let forgotten: HashSet<&str> = metadata
-                .get("forgotten")
-                .and_then(Value::as_array)
+            let deleted = metadata.get("forgotten").and_then(Value::as_array);
+            if let Some(last) = deleted.and_then(|ids| ids.last()).and_then(Value::as_str) {
+                self.last_forgotten = Some(last.to_owned());
+            }
+            let forgotten: HashSet<&str> = deleted
                 .into_iter()
                 .flatten()
                 .filter_map(Value::as_str)
@@ -457,28 +475,13 @@ impl Chat {
             }
         }
         if before {
-            // Older metadata cannot rewind live cards or the forward catch-up cursor.
-            for key in [
-                "actions",
-                "threads",
-                "main_pending_approvals",
-                "private_thread",
-                "team_read",
-                "company_model",
-                "queued",
-                "supplement_task",
-                "background",
-                "reactions",
-                "has_more",
-                "bot",
-                "virtual_browser",
-            ] {
-                if let Some(value) = self.body.get(key) {
-                    metadata.insert(key.to_owned(), value.clone());
-                }
+            // Live cards and the forward cursor stay put while scrolling back.
+            if let Some(receipts) = metadata.remove("memory_receipts") {
+                self.body["memory_receipts"] = receipts;
             }
+        } else {
+            self.body = Value::Object(metadata);
         }
-        self.body = Value::Object(metadata);
         Ok(())
     }
 

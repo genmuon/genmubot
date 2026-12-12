@@ -728,7 +728,7 @@ fn launch_envelope_roundtrips_and_validates_base_url() {
     })
     .unwrap();
     assert!(encoded.starts_with(LAUNCH_ENVELOPE_PREFIX));
-    let decoded = decode_launch_stdin(&encoded).unwrap();
+    let decoded = decode_launch_stdin(encoded).unwrap();
     assert_eq!(decoded.prompt, "hello");
     assert_eq!(decoded.credential.as_deref(), Some("sk-secret-123"));
     assert_eq!(
@@ -738,7 +738,7 @@ fn launch_envelope_roundtrips_and_validates_base_url() {
     assert_eq!(decoded.lease_token.as_deref(), Some("tok-abc"));
 
     // Plain prompt fallback works when envelope prefix is absent.
-    let plain = decode_launch_stdin("plain prompt").unwrap();
+    let plain = decode_launch_stdin("plain prompt".into()).unwrap();
     assert_eq!(plain.prompt, "plain prompt");
     assert!(plain.credential.is_none());
 
@@ -772,7 +772,7 @@ async fn keyless_openai_local_run_omits_auth_header_and_decodes_empty_envelope()
         lease_token: None,
     })
     .unwrap();
-    let decoded = decode_launch_stdin(&encoded).unwrap();
+    let decoded = decode_launch_stdin(encoded).unwrap();
     assert_eq!(decoded.prompt, "hi ollama");
     assert!(decoded.credential.is_none());
 
@@ -1100,6 +1100,53 @@ async fn openai_block_indices_do_not_collide_when_content_precedes_reasoning_and
     assert_eq!(received_reqs.lock().unwrap().len(), 2);
 
     server_handle.abort();
+}
+
+#[tokio::test]
+async fn sse_retries_only_non_context_400s_and_scrubs_final_errors() {
+    let app = Router::new()
+        .route(
+            "/unsupported",
+            post(|| async { (StatusCode::BAD_REQUEST, "unsupported test-token") }),
+        )
+        .route(
+            "/long",
+            post(|| async { (StatusCode::BAD_REQUEST, "prompt is too long") }),
+        )
+        .route(
+            "/busy",
+            post(|| async { (StatusCode::TOO_MANY_REQUESTS, "busy") }),
+        )
+        .route("/plain", post(|| async { "plain test-token" }));
+    let (url, server) = spawn_mock_server(app).await;
+    let client = crate::http_client::no_proxy_no_redirect();
+    for (path, expected_retries, expected) in [
+        ("unsupported", 3, "API Error: 400 unsupported [REDACTED]"),
+        ("long", 0, "API Error: 400 prompt is too long"),
+        ("busy", 0, "API Error: 429 busy"),
+        (
+            "plain",
+            0,
+            "API Error: unexpected non-SSE response: plain [REDACTED]",
+        ),
+    ] {
+        let mut retries = 0;
+        let err = send_sse(
+            "test-token",
+            &mut retries,
+            |_| (client.post(format!("{url}/{path}")), ()),
+            |count, (), _| {
+                *count += 1;
+                true
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(retries, expected_retries);
+        assert_eq!(matches!(err, CallError::ContextLength(_)), path == "long");
+        assert_eq!(err.into_message(), expected);
+    }
+    server.abort();
 }
 
 #[tokio::test]
@@ -2264,6 +2311,49 @@ async fn no_builtin_tools_skips_prompt_attachment_reads() {
 }
 
 #[test]
+fn folded_summaries_preserve_step_and_turn_formats() {
+    let short = "x".repeat(239);
+    let long = format!("{short}🌍{}", "y".repeat(56));
+    let turn: Turn = serde_json::from_value(json!({
+        "user": " request ",
+        "steps": [
+            {"assistant": [
+                {"type":"tool_use","id":"1","name":"read","input":{}},
+                {"type":"tool_use","id":"2","name":"read","input":{}}
+            ],"tool_results":[{"tool_use_id":"1","content":"failed","is_error":true}]},
+            {"assistant":[
+                {"type":"text","text":"old"},
+                {"type":"tool_use","id":"3","name":"edit","input":{}},
+                {"type":"text","text":format!(" {long}🌍 ")},
+                {"type":"text","text":" "},
+                {"type":"thinking","thinking":"hidden","signature":"signed"}
+            ]}
+        ]
+    }))
+    .unwrap();
+    let prev = format!("{COMPACT_STEP_SUMMARY_PREFIX} earlier ");
+    assert_eq!(
+        summarize_folded_steps(&turn.steps, Some(&prev)),
+        format!("{COMPACT_STEP_SUMMARY_PREFIX}earlier\n- Step: [tools: read] (1 error)\n- Step: [tools: edit] {short}")
+    );
+    let folded = summarize_folded_turns(&[turn]);
+    assert_eq!(
+        folded.user,
+        format!("{COMPACT_SUMMARY_PREFIX}- Turn 1 user: request")
+    );
+    assert_eq!(
+        folded.steps[0].assistant,
+        [ContentBlock::Text {
+            text: format!("- Turn 1 assistant: [tools: read, edit] {long}"),
+        }]
+    );
+    let large = "a".repeat(8000);
+    let capped = summarize_folded_steps(&[], Some(&large));
+    assert!(capped.starts_with(COMPACT_STEP_SUMMARY_PREFIX));
+    assert!(capped.contains("omitted") && capped.len() <= 6 * 1024);
+}
+
+#[test]
 fn compact_turns_for_budget_pass1_and_pass2_preserve_protocol_invariants() {
     let make_step = |id: &str, result_body: String, is_error: bool| Step {
         assistant: vec![ContentBlock::ToolUse {
@@ -2360,7 +2450,7 @@ fn compact_turns_for_budget_pass1_and_pass2_preserve_protocol_invariants() {
     );
     assert!(many_turns[0].user.starts_with(COMPACT_SUMMARY_PREFIX));
     assert!(
-        estimate_turns_bytes(&many_turns[..1], 0, &[]) <= COMPACT_SUMMARY_TURN_MAX_BYTES,
+        estimate_turns_bytes(&many_turns[..1], 0, &[]) <= COMPACT_SUMMARY_MAX_BYTES,
         "summary turn must be <= 12 KiB"
     );
     // Latest 2 turns untouched!
@@ -2845,7 +2935,7 @@ fn api_bridge_pass2_non_destructive_at_len_3_and_compacts_single_turn_inputs_thi
     assert!(compact_turns_for_budget(&mut single_turn, 100, &[], 2_000));
     assert_eq!(single_turn.len(), 2);
     assert_eq!(single_turn[0].user, "SINGLE_TURN_GOAL_PRESERVED");
-    assert!(is_step_summary_step(&single_turn[0].steps[0]));
+    assert!(step_summary_text(&single_turn[0].steps[0]).is_some());
     assert_eq!(single_turn[1].user, COMPACT_STEPS_CONTINUE);
     assert_eq!(single_turn[1].steps.len(), 2);
 

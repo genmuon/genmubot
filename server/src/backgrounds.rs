@@ -19,13 +19,10 @@ pub fn version(c: &Connection, bot: &str) -> rusqlite::Result<Option<String>> {
 
 pub fn versions_all(c: &Connection) -> rusqlite::Result<HashMap<String, String>> {
     let mut stmt = c.prepare_cached("SELECT bot_id,version FROM bot_backgrounds")?;
-    let mut out = HashMap::new();
-    let mut rows = stmt.query([])?;
-    while let Some(r) = rows.next()? {
-        out.insert(r.get::<_, String>(0)?, r.get::<_, String>(1)?);
-    }
-    Ok(out)
+    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    rows.collect()
 }
+
 // SVG stays out: it can carry scripts.
 fn kind(bytes: &[u8]) -> Option<&'static str> {
     match bytes {

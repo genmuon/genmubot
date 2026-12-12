@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 
 mod decisions;
 pub mod permission;
+pub(crate) use decisions::read_grants;
 #[cfg(unix)]
 pub use decisions::submit_deployment;
 #[cfg(any(test, feature = "test-support"))]
@@ -824,12 +825,8 @@ fn valid_mode(mode: &str) -> &'static str {
 
 pub fn saved_modes_all(c: &Connection) -> rusqlite::Result<HashMap<String, String>> {
     let mut stmt = c.prepare_cached("SELECT bot_id, mode FROM bot_approval_modes")?;
-    let mut out = HashMap::new();
-    let mut rows = stmt.query([])?;
-    while let Some(r) = rows.next()? {
-        out.insert(r.get::<_, String>(0)?, r.get::<_, String>(1)?);
-    }
-    Ok(out)
+    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    rows.collect()
 }
 
 pub fn mode_from_saved(saved: &str) -> &'static str {
@@ -877,7 +874,11 @@ pub fn set_team_mode(
 fn task_mode(a: &App, c: &Connection, bot: &str, operation: &str) -> &'static str {
     let saved = saved_mode(c, bot);
     if a.hooks.policy().shared(a) || saved.trim_start().starts_with('{') {
-        return valid_mode(team_modes(c, bot)[operation].as_str().unwrap_or_default());
+        return valid_mode(
+            team_modes_from_saved(&saved)[operation]
+                .as_str()
+                .unwrap_or_default(),
+        );
     }
     valid_mode(&saved)
 }
@@ -1230,6 +1231,9 @@ fn row_raw(a: &App, r: &rusqlite::Row) -> rusqlite::Result<Value> {
         "created_at": r.get::<_, String>(8)?,
         "expires_at": r.get::<_, i64>(9)?
     });
+    if a.hooks.policy().shared(a) {
+        action["author"] = r.get::<_, Option<String>>(10)?.into();
+    }
     if let Some(attached) = attached {
         action[ATTACHED_FILES] = attached;
     }
@@ -1247,7 +1251,8 @@ fn row(a: &App, r: &rusqlite::Row) -> rusqlite::Result<Value> {
     row_raw(a, r).map(|action| present(a, action))
 }
 const COLUMNS: &str =
-    "id,bot_id,task_id,connector,request,payload_hash,status,result,created_at,expires_at";
+    "id,bot_id,task_id,connector,request,payload_hash,status,result,created_at,expires_at,
+     (SELECT author FROM bot_messages WHERE task_id=connector_actions.task_id)";
 fn get_raw(a: &crate::App, c: &Connection, id: &str) -> Result<Value, ApiError> {
     let mut action = c
         .query_row(
@@ -1300,9 +1305,7 @@ fn ownership(a: &crate::App, c: &Connection, action: &mut Value) -> rusqlite::Re
     }
     if a.hooks.policy().shared(a) {
         let task = action["task_id"].as_str().unwrap_or_default();
-        let author = a.hooks.policy().author_of(c, task)?;
         let thread = a.hooks.policy().central_task_thread(c, task)?;
-        action["author"] = author.into();
         action["thread"] = thread.into();
     }
     // A yes that lasts is on offer for one MCP tool, on the bot's own run.
@@ -1444,7 +1447,18 @@ pub fn bump_created(a: &crate::App, bot: &str, room: Option<&str>, thread: &str)
     a.sync.bump_waiting();
     a.sync.bump_bots();
 }
-const VISIBLE_TASKS: &str = "WITH RECURSIVE visible(task_id) AS (SELECT id FROM tasks WHERE bot_id=?1 UNION SELECT task_id FROM room_runs WHERE room_id=?1 UNION SELECT d.task_id FROM delegations d JOIN visible v ON d.parent_task=v.task_id)";
+// Walk up from actual cards, not down from every past turn of a busy bot.
+// UNION keeps each card unique even when several ancestors share a bot or a room.
+pub(crate) const PENDING_OWNERS: &str = "WITH RECURSIVE ancestors(action_id, task_id) AS (
+    SELECT id, task_id FROM connector_actions WHERE status='pending'
+    UNION
+    SELECT a.action_id, d.parent_task FROM ancestors a JOIN delegations d ON d.task_id=a.task_id
+), owners(action_id, bot_id) AS (
+    SELECT a.action_id, t.bot_id FROM ancestors a JOIN tasks t ON t.id=a.task_id
+    UNION
+    SELECT a.action_id, r.room_id FROM ancestors a JOIN room_runs r ON r.task_id=a.task_id
+)";
+
 /// The cards of one tab of the bot's chat, chosen before the limit so another tab's can't crowd them out:
 /// everything still waiting, plus recent outcomes so a card keeps its final state.
 pub fn in_thread(
@@ -1453,23 +1467,27 @@ pub fn in_thread(
     bot: &str,
     thread: &str,
 ) -> rusqlite::Result<Vec<Value>> {
-    let sleeping = json!(quota::sleeping(a, c)?).to_string();
-    let mut q = c.prepare(&format!(
-        "{VISIBLE_TASKS}, sleeping(id) AS (SELECT value FROM json_each(?3))
-         SELECT {COLUMNS} FROM connector_actions WHERE task_id IN (SELECT task_id FROM visible)
+    let mut q = c.prepare_cached(&format!(
+        "WITH RECURSIVE visible(task_id) AS (
+             SELECT task_id FROM room_runs WHERE room_id=?1
+             UNION SELECT d.task_id FROM delegations d JOIN tasks t ON t.id=d.parent_task
+                   WHERE t.bot_id=?1 AND EXISTS(SELECT 1 FROM delegations)
+             UNION SELECT d.task_id FROM delegations d JOIN visible v ON d.parent_task=v.task_id
+         )
+         SELECT {COLUMNS} FROM connector_actions
+         WHERE ((bot_id=?1 AND EXISTS(SELECT 1 FROM tasks t WHERE t.id=connector_actions.task_id AND t.bot_id=?1))
+                OR task_id IN (SELECT task_id FROM visible))
            AND {}=?2
-           AND connector_actions.bot_id NOT IN (SELECT id FROM sleeping)
            AND NOT EXISTS(
                SELECT 1 FROM events e WHERE e.task_id=connector_actions.task_id
                  AND e.kind='connector_action_started' AND json_extract(e.data,'$.automatic')=1
                  AND json_extract(e.data,'$.action_id')=connector_actions.id
            )
-           AND NOT EXISTS(SELECT 1 FROM room_runs r WHERE r.task_id=connector_actions.task_id AND r.room_id IN (SELECT id FROM sleeping))
-         ORDER BY status='pending' DESC,created_at DESC LIMIT 50",
+         ORDER BY status='pending' DESC,created_at DESC,task_id,status,rowid LIMIT 50",
         crate::bot_workbench::shown_sql("connector_actions.task_id")
     ))?;
     let mut rows = q
-        .query_map(params![bot, thread, sleeping], |r| row(a, r))?
+        .query_map(params![bot, thread], |r| row(a, r))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for action in &mut rows {
         ownership(a, c, action)?;
@@ -1477,31 +1495,16 @@ pub fn in_thread(
     Ok(rows)
 }
 pub fn pending_count(c: &Connection, bot: &str) -> rusqlite::Result<i64> {
-    c.prepare_cached(&format!("{VISIBLE_TASKS} SELECT count(*) FROM connector_actions WHERE task_id IN (SELECT task_id FROM visible) AND status='pending'"))?
-        .query_row([bot], |r| r.get(0))
+    c.prepare_cached(&format!(
+        "{PENDING_OWNERS} SELECT count(*) FROM owners WHERE bot_id=?1"
+    ))?
+    .query_row([bot], |r| r.get(0))
 }
-/// Batched `pending_count` across every bot, walking bottom-up from pending actions so workspaces
-/// with zero pending approvals finish in one empty index lookup instead of N recursive CTEs.
+
 pub fn pending_counts(c: &Connection) -> rusqlite::Result<HashMap<String, i64>> {
-    let mut stmt = c.prepare_cached(
-        "WITH RECURSIVE pending(action_id, task_id) AS (
-             SELECT id, task_id FROM connector_actions WHERE status='pending'
-         ),
-         ancestors(action_id, task_id) AS (
-             SELECT action_id, task_id FROM pending
-             UNION
-             SELECT a.action_id, d.parent_task
-             FROM delegations d
-             JOIN ancestors a ON d.task_id=a.task_id
-             WHERE d.parent_task IS NOT NULL
-         ),
-         owners(action_id, bot_id) AS (
-             SELECT a.action_id, t.bot_id FROM ancestors a JOIN tasks t ON t.id=a.task_id
-             UNION
-             SELECT a.action_id, r.room_id FROM ancestors a JOIN room_runs r ON r.task_id=a.task_id
-         )
-         SELECT bot_id, COUNT(*) FROM owners GROUP BY bot_id",
-    )?;
+    let mut stmt = c.prepare_cached(&format!(
+        "{PENDING_OWNERS} SELECT bot_id, COUNT(*) FROM owners GROUP BY bot_id"
+    ))?;
     let mut counts = HashMap::new();
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
@@ -1509,14 +1512,40 @@ pub fn pending_counts(c: &Connection) -> rusqlite::Result<HashMap<String, i64>> 
     }
     Ok(counts)
 }
-/// The entry checks the Bot that owns the card to decide who can approve it. A question goes to
-/// the person who asked the Bot, even when an admin could inspect that conversation.
+#[derive(Default, serde::Serialize)]
+pub(crate) struct TeamPending {
+    main: i64,
+    private: i64,
+    all: i64,
+    approvals: i64,
+    other_approvals: i64,
+    private_approvals: i64,
+    other_private_approvals: i64,
+}
+
 pub fn team_pending_counts(
     c: &Connection,
     bot: &str,
     reader: &str,
     main_tab: &str,
 ) -> rusqlite::Result<Value> {
+    let mut counts = team_pending_for(
+        c,
+        crate::default_policy_hooks(),
+        reader,
+        HashMap::from([(bot, main_tab)]),
+    )?;
+    Ok(json!(counts.remove(bot).unwrap_or_default()))
+}
+
+/// Each card is scoped to its owning Bot. Questions belong to the person who
+/// asked, even when an admin can inspect the conversation.
+pub(crate) fn team_pending_for(
+    c: &Connection,
+    policy: &dyn hooks::PolicyHooks,
+    reader: &str,
+    mains: HashMap<&str, &str>,
+) -> rusqlite::Result<HashMap<String, TeamPending>> {
     let admin = TeamReader {
         user: reader,
         admin: true,
@@ -1528,85 +1557,90 @@ pub fn team_pending_counts(
         head: true,
     };
     let mut query = c.prepare_cached(
-        "SELECT a.connector,coalesce(json_extract(a.request,'$.path'),''),
-                json_type(a.request,'$.body.production') IS 'true',m.author,x.thread_id
+        "SELECT a.bot_id, a.connector, coalesce(json_extract(a.request,'$.path'),''),
+                json_type(a.request,'$.body.production') IS 'true', m.author, coalesce(x.thread_id,'')
          FROM connector_actions a
          LEFT JOIN bot_messages m ON m.task_id=a.task_id
          LEFT JOIN thread_tasks x ON x.task_id=a.task_id
-         WHERE a.bot_id=?1 AND a.status='pending' AND a.expires_at>?2",
+         WHERE a.status='pending' AND a.expires_at>?2
+           AND a.bot_id IN (SELECT key FROM json_each(?1))",
     )?;
-    let mut rows = query.query(params![bot, now()])?;
-    let (mut main, mut private, mut all, mut approvals, mut other_approvals) = (0, 0, 0, 0, 0);
-    let (mut private_approvals, mut other_private_approvals) = (0, 0);
+    let mut rows = query.query(params![serde_json::to_string(&mains).unwrap(), now()])?;
+    let mut counts = HashMap::<String, TeamPending>::new();
     while let Some(row) = rows.next()? {
-        let connector: String = row.get(0)?;
-        let path: String = row.get(1)?;
-        let production: bool = row.get(2)?;
-        let kind = CardKind::new(&connector, &path, true, production);
-        let author: Option<String> = row.get(3)?;
-        let author = author.as_deref();
-        let thread: Option<String> = row.get(4)?;
-        let thread = thread.as_deref().unwrap_or_default();
-        let policy = crate::default_policy_hooks();
-        if policy.central_archived_main(thread, main_tab) {
+        let bot: String = row.get(0)?;
+        let Some(&main) = mains.get(bot.as_str()) else {
+            continue;
+        };
+        let tab: String = row.get(5)?;
+        if policy.central_archived_main(&tab, main) {
             continue;
         }
+        let kind = CardKind::new(
+            &row.get::<_, String>(1)?,
+            &row.get::<_, String>(2)?,
+            true,
+            row.get(3)?,
+        );
+        let author: Option<String> = row.get(4)?;
+        let author = author.as_deref();
         if kind == CardKind::Question {
             if admin.denial(kind, author, TeamDecision::Answer).is_none() {
-                main += i64::from(thread == main_tab);
-                private += i64::from(policy.central_owns_private_thread(reader, bot, thread));
-                all += 1;
+                let private = policy.central_owns_private_thread(reader, &bot, &tab);
+                let count = counts.entry(bot).or_default();
+                count.main += i64::from(tab == main);
+                count.private += i64::from(private);
+                count.all += 1;
             }
         } else {
-            let admin_can_decide = admin.denial(kind, author, TeamDecision::Once).is_none();
-            let head_can_decide = head.denial(kind, author, TeamDecision::Once).is_none();
-            if thread.starts_with("u-") {
-                private_approvals += i64::from(
-                    admin_can_decide
-                        && policy.central_approval_thread(thread, main_tab, true, true),
-                );
-                other_private_approvals += i64::from(
-                    head_can_decide
-                        && policy.central_approval_thread(thread, main_tab, true, false),
-                );
+            let count = counts.entry(bot).or_default();
+            let private = tab.starts_with("u-");
+            let (admins, heads) = if private {
+                (
+                    &mut count.private_approvals,
+                    &mut count.other_private_approvals,
+                )
             } else {
-                approvals += i64::from(
-                    admin_can_decide
-                        && policy.central_approval_thread(thread, main_tab, false, true),
-                );
-                other_approvals += i64::from(
-                    head_can_decide
-                        && policy.central_approval_thread(thread, main_tab, false, false),
-                );
+                (&mut count.approvals, &mut count.other_approvals)
+            };
+            for (role, total) in [(admin, admins), (head, heads)] {
+                if role.denial(kind, author, TeamDecision::Once).is_none()
+                    && policy.central_approval_thread(&tab, main, private, role.admin)
+                {
+                    *total += 1;
+                }
             }
         }
     }
-    Ok(json!({
-        "main":main,"private":private,"all":all,
-        "approvals":approvals,"other_approvals":other_approvals,
-        "private_approvals":private_approvals,"other_private_approvals":other_private_approvals,
-    }))
+    Ok(counts)
 }
 /// Every approval the owner can still decide, oldest first: the Bot list shows them, so a phone
 /// decides where it lands. Questions stay in their chat, where the answer is typed. `home` is the
 /// Bot whose row leads to the action: the group it was raised in, else the Bot the owner asked.
 pub fn waiting_actions(a: &crate::App, c: &Connection) -> rusqlite::Result<Vec<Value>> {
-    let sleeping = json!(quota::sleeping(a, c)?).to_string();
-    let mut q = c.prepare(&format!(
-        "WITH sleeping(id) AS (SELECT value FROM json_each(?3))
-         SELECT {COLUMNS} FROM connector_actions
-         WHERE status='pending' AND connector<>?1 AND expires_at>?2
-           AND bot_id NOT IN (SELECT id FROM sleeping)
-           AND NOT EXISTS(SELECT 1 FROM room_runs r WHERE r.task_id=connector_actions.task_id AND r.room_id IN (SELECT id FROM sleeping))
+    waiting_cards(a, c, false)
+}
+
+/// Personal questions can appear in the desktop overlay. Shared questions are
+/// only delivered in their own conversation.
+pub fn waiting_questions(a: &crate::App, c: &Connection) -> rusqlite::Result<Vec<Value>> {
+    if a.hooks.policy().shared(a) {
+        return Ok(Vec::new());
+    }
+    waiting_cards(a, c, true)
+}
+
+fn waiting_cards(a: &crate::App, c: &Connection, questions: bool) -> rusqlite::Result<Vec<Value>> {
+    let mut q = c.prepare_cached(&format!(
+        "SELECT {COLUMNS} FROM connector_actions
+         WHERE status='pending' AND (connector=?1)=?2 AND expires_at>?3
            AND NOT EXISTS(SELECT 1 FROM bot_metadata m WHERE m.bot_id=connector_actions.bot_id AND m.deleted_at IS NOT NULL)
          ORDER BY created_at,id LIMIT ?4"
     ))?;
-    // The team Bots' workbench serves everyone's cards; the entry keeps each person's, so a page
-    // of other people's cards would hide theirs.
-    // Known limit: no limit there, page by department in SQL if a company keeps hundreds waiting.
+    // The shared entry filters by reader after this query.
     let limit = if a.hooks.policy().shared(a) { -1 } else { 20 };
     let mut rows = q
-        .query_map(params![QUESTION, now(), sleeping, limit], |r| row(a, r))?
+        .query_map(params![QUESTION, questions, now(), limit], |r| row(a, r))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for action in &mut rows {
         ownership(a, c, action)?;
@@ -1622,46 +1656,6 @@ pub fn waiting_actions(a: &crate::App, c: &Connection) -> rusqlite::Result<Vec<V
                 .as_str()
                 .map(str::to_owned)
                 .unwrap_or_default()
-        } else {
-            bot_workbench::thread_of(c, asked)?
-        };
-        let home = room
-            .or_else(|| action["source"]["bot_id"].as_str().map(str::to_owned))
-            .unwrap_or_else(|| action["bot_id"].as_str().unwrap_or_default().to_owned());
-        action["home"] = json!(home);
-        action["thread"] = json!(thread);
-    }
-    Ok(rows)
-}
-/// Pending owner questions across personal bots so desktop overlays (like the Dynamic Island)
-/// can present quick choices without opening another bot's chat first. Shared/team workbenches
-/// return empty so one member's private thread question is never exposed to another user.
-pub fn waiting_questions(a: &crate::App, c: &Connection) -> rusqlite::Result<Vec<Value>> {
-    if a.hooks.policy().shared(a) {
-        return Ok(Vec::new());
-    }
-    let sleeping = json!(quota::sleeping(a, c)?).to_string();
-    let mut q = c.prepare(&format!(
-        "WITH sleeping(id) AS (SELECT value FROM json_each(?3))
-         SELECT {COLUMNS} FROM connector_actions
-         WHERE status='pending' AND connector=?1 AND expires_at>?2
-           AND bot_id NOT IN (SELECT id FROM sleeping)
-           AND NOT EXISTS(SELECT 1 FROM room_runs r WHERE r.task_id=connector_actions.task_id AND r.room_id IN (SELECT id FROM sleeping))
-           AND NOT EXISTS(SELECT 1 FROM bot_metadata m WHERE m.bot_id=connector_actions.bot_id AND m.deleted_at IS NOT NULL)
-         ORDER BY created_at,id LIMIT 20"
-    ))?;
-    let mut rows = q
-        .query_map(params![QUESTION, now(), sleeping], |r| row(a, r))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for action in &mut rows {
-        ownership(a, c, action)?;
-        let asked = action["source"]["task_id"]
-            .as_str()
-            .or(action["task_id"].as_str())
-            .unwrap_or_default();
-        let room = rooms::room_of(c, asked);
-        let thread = if room.is_some() {
-            String::new()
         } else {
             bot_workbench::thread_of(c, asked)?
         };

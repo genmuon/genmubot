@@ -258,6 +258,23 @@ fn codex_bills_requests_once_across_replays_forks_and_moved_files() {
 }
 
 #[test]
+fn catalog_skips_non_numeric_and_non_object_metadata() {
+    let raw = br#"{
+        "metadata":[{},true],"version":2,
+        "a":{"max_input_tokens":1.5,"max_tokens":42,"input_cost_per_token":{}},
+        "b":{"max_input_tokens":-1,"max_tokens":"12","provider_specific_entry":true,
+            "input_cost_per_token":0.1,"output_cost_per_token":0.2},
+        "c":{"provider_specific_entry":{"fast":[1]},"input_cost_per_token":0,"output_cost_per_token":0},
+        "d":{"provider_specific_entry":{"fast":2,"fast":null},"input_cost_per_token":1,"output_cost_per_token":1}
+    }"#;
+    let (prices, windows) = parse_price_catalog(raw).unwrap();
+    assert_eq!(windows, HashMap::from([("a".into(), 42)]));
+    assert_eq!(prices.len(), 3);
+    assert!(prices["d"].fast.is_none());
+    assert!(prices["b"].fast.is_none() && prices["c"].fast.is_none());
+}
+
+#[test]
 fn costs_use_each_models_tier_and_unknown_models_stay_unpriced() {
     let (dir, usage) = fixture();
     std::fs::write(
@@ -563,6 +580,38 @@ fn a_database_from_before_the_vendor_mark_is_counted_again() {
         )
         .unwrap();
     assert_eq!(left, 0);
+}
+
+#[test]
+fn merge_multi_year_daily_usage() {
+    let mut daily = Vec::new();
+    for day in 0..1095 {
+        let date = format!(
+            "{:04}-{:02}-{:02}",
+            2023 + day / 336,
+            1 + day / 28 % 12,
+            1 + day % 28
+        );
+        for provider in ["claude", "codex", "gemini", "opencode"] {
+            daily.push(
+                json!({"day": date,"provider":provider,"tokens":30,"input":10,"output":20,
+                "cached":0,"cache_write":0,"requests":1,"cost":0.25}),
+            );
+        }
+    }
+    let remote =
+        json!({"daily": daily, "models":[], "vendors":[], "per_bot":[], "totals":{}, "api":{}});
+    let mut local = remote.clone();
+    let start = std::time::Instant::now();
+    merge(&mut local, &remote);
+    eprintln!("merge 4380 matching daily rows: {:?}", start.elapsed());
+    let rows = local["daily"].as_array().unwrap();
+    assert_eq!(rows.len(), 4380);
+    assert!(rows
+        .iter()
+        .all(|row| row["requests"] == 2 && row["tokens"] == 60 && row["cost"] == 0.5));
+    assert_eq!(rows[0]["provider"], "claude");
+    assert_eq!(rows[3]["provider"], "opencode");
 }
 
 #[test]
@@ -1604,8 +1653,7 @@ async fn api_bridge_spend_counts_toward_budget_without_double_counting_and_price
     )
     .unwrap();
     let fb_prices = fb_usage.open().map(|c| load_prices(&c)).unwrap();
-    let fb_db = Mutex::new(fb_c);
-    let fb_report = workbench_runs(&fb_db, 30, 0, RunFilter::All, &fb_prices).unwrap();
+    let fb_report = workbench_runs(&fb_c, 30, 0, RunFilter::All, &fb_prices).unwrap();
     assert_eq!(fb_report["totals"]["runs"], 2);
     assert_eq!(fb_report["totals"]["tokens"], 950);
 }

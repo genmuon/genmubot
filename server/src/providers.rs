@@ -77,8 +77,14 @@ pub const WINDOWS_OPENCODE_MODEL: &str = "opencode/deepseek-v4.1-flash-free";
 pub fn init(c: &Connection) -> rusqlite::Result<()> {
     c.execute_batch("CREATE TABLE IF NOT EXISTS model_vendors(id TEXT PRIMARY KEY,name TEXT NOT NULL,engine TEXT NOT NULL,base_url TEXT NOT NULL,models TEXT NOT NULL,error TEXT,efforts TEXT,fast INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));CREATE TABLE IF NOT EXISTS provider_choices(id TEXT PRIMARY KEY,preferred TEXT,hidden TEXT NOT NULL DEFAULT '[]',added TEXT NOT NULL DEFAULT '[]');CREATE TABLE IF NOT EXISTS computer_provider_choices(computer TEXT NOT NULL,id TEXT NOT NULL,preferred TEXT,hidden TEXT NOT NULL DEFAULT '[]',added TEXT NOT NULL DEFAULT '[]',PRIMARY KEY(computer,id));")
 }
-fn model(id: Value, name: &Value, description: &Value, efforts: Value, speeds: Value) -> Value {
-    json!({"id":id,"name":name,"description":description,"efforts":efforts,"speeds":speeds})
+fn model(id: Value, name: Value, description: Value, efforts: Value, speeds: Value) -> Value {
+    let mut row = json!({});
+    row["id"] = id;
+    row["name"] = name;
+    row["description"] = description;
+    row["efforts"] = efforts;
+    row["speeds"] = speeds;
+    row
 }
 /// Whether it is signed in, as whom, and its models.
 type Found = (Option<bool>, Option<String>, Vec<Value>);
@@ -910,10 +916,8 @@ pub fn company_catalogue(a: &App, c: &Connection) -> rusqlite::Result<CompanyCat
             .filter_map(|row| row["id"].as_str())
             .collect();
         let added: Vec<_> = allowed.difference(&listed).copied().collect();
-        let choices =
-            BTreeMap::from([(id, json!({"preferred":default,"hidden":[],"added":added}))]);
-        let like = vendor.clone();
-        add_choices(&mut vendor, like, &choices);
+        let choices = json!({"preferred":default,"hidden":[],"added":added});
+        add_choices(&mut vendor, Some(&choices));
         vendor["models"]
             .as_array_mut()
             .unwrap()
@@ -936,19 +940,19 @@ async fn engines(a: &App) -> Value {
         .flatten()
         .filter_map(|provider| usable(a, provider))
         .collect();
-    let found = answers(a, &ids).await;
+    let mut found = answers(a, &ids).await;
     for provider in providers.as_array_mut().into_iter().flatten() {
         let (signed_in, account, models) = provider["id"]
             .as_str()
             .filter(|id| ids.iter().any(|usable| usable == id))
-            .and_then(|id| found.get(id).cloned())
+            .and_then(|id| found.remove(id))
             .unwrap_or((None, None, Vec::new()));
         // Running on its free models with no account: usable, and still offered a sign-in.
         provider["free"] =
             json!(provider["id"] == "opencode" && signed_in == Some(true) && account.is_none());
         provider["signed_in"] = json!(signed_in);
         provider["account"] = json!(account);
-        provider["models"] = json!(models);
+        provider["models"] = Value::Array(models);
     }
     providers
 }
@@ -1217,22 +1221,27 @@ async fn listed(a: &App, on: On, owner: Option<String>, own_cli: bool) -> ApiRes
                 let error = there["error"].as_str().unwrap_or("那台电脑没能读取 CLI");
                 return Err(bad(error.to_owned()));
             }
-            let remote = there["providers"].take();
-            let providers = json!(runner::ENGINES.map(|(id, name, binary)| {
-                remote
-                    .as_array()
+            let mut remote = there["providers"].take();
+            let providers = Value::Array(
+                runner::ENGINES
                     .into_iter()
-                    .flatten()
-                    .find(|row| row["id"] == id)
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        json!({
-                            "id":id, "name":name, "binary":binary, "enabled":false,
-                            "installed":null, "installable":false, "models":[],
-                            "unavailable_reason":"那台电脑没能读取 CLI"
-                        })
+                    .map(|(id, name, binary)| {
+                        remote
+                            .as_array_mut()
+                            .into_iter()
+                            .flatten()
+                            .find(|row| row["id"] == id)
+                            .map(Value::take)
+                            .unwrap_or_else(|| {
+                                json!({
+                                    "id":id, "name":name, "binary":binary, "enabled":false,
+                                    "installed":null, "installable":false, "models":[],
+                                    "unavailable_reason":"那台电脑没能读取 CLI"
+                                })
+                            })
                     })
-            }));
+                    .collect(),
+            );
             (providers, Some(there))
         }
     };
@@ -1245,29 +1254,37 @@ async fn listed(a: &App, on: On, owner: Option<String>, own_cli: bool) -> ApiRes
                     .is_some()
             })
     });
-    let (mut vendors, shared, mut saved) = {
+    let (mut vendors, mut saved) = {
         let c = a.db.lock().unwrap();
-        (
-            if on.computer.is_none() {
-                vendor_rows(a, &c)?
-            } else {
-                Vec::new()
-            },
-            saved_choices(&c)?,
-            saved_on(&c, on.computer.as_deref())?,
-        )
+        let saved = saved_on(&c, on.computer.as_deref())?;
+        let vendors = if on.computer.is_none() {
+            vendor_rows(a, &c)?
+        } else {
+            Vec::new()
+        };
+        (vendors, saved)
     };
-    if on.computer.is_none() {
+    if let Some(there) = jobs.as_mut() {
+        vendors = there["vendors"]
+            .as_array_mut()
+            .map(std::mem::take)
+            .unwrap_or_default();
+        mark_copies(a, &mut vendors);
+    } else {
         vendors.retain(|vendor| {
             !vendor["id"].as_str().is_some_and(|id| team_preset(a, id)) || vendor["has_key"] == true
         });
+        for vendor in &mut vendors {
+            let choices = vendor["id"].as_str().and_then(|id| saved.get(id));
+            add_choices(vendor, choices);
+        }
     }
     if !own_cli && isolated {
         saved.clear();
     } else if a.hooks.policy().shared(a) {
-        let theirs = jobs.as_ref().map(|jobs| jobs["choices"].clone());
-        saved = theirs
-            .and_then(|theirs| serde_json::from_value(theirs).ok())
+        saved = jobs
+            .as_mut()
+            .and_then(|jobs| serde_json::from_value(jobs["choices"].take()).ok())
             .unwrap_or_default();
     }
     for provider in providers.as_array_mut().into_iter().flatten() {
@@ -1302,48 +1319,27 @@ async fn listed(a: &App, on: On, owner: Option<String>, own_cli: bool) -> ApiRes
         if !own_cli && isolated {
             continue;
         }
-        let like = provider["models"][0].clone();
         if !a.hooks.policy().in_team(a)
             && provider["id"] == "opencode"
             && !saved.contains_key("opencode")
         {
-            let models: Vec<Value> =
-                serde_json::from_value(provider["models"].clone()).unwrap_or_default();
-            let defaults =
-                opencode_defaults(&a.db.lock().unwrap(), on.computer.as_deref(), &models);
+            let defaults = opencode_defaults(
+                &a.db.lock().unwrap(),
+                on.computer.as_deref(),
+                provider["models"].as_array().unwrap(),
+            );
             if let Some(choices) = defaults {
                 saved.insert("opencode".into(), choices);
             }
         }
-        add_choices(
-            provider,
-            if like.is_null() {
-                json!({"efforts":[],"speeds":[]})
-            } else {
-                like
-            },
-            &saved,
-        );
-    }
-    let saved = shared;
-    if let Some(there) = jobs.as_mut() {
-        vendors = there["vendors"]
-            .take()
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        mark_copies(a, &mut vendors);
-    } else {
-        for vendor in &mut vendors {
-            let like = vendor.clone();
-            add_choices(vendor, like, &saved);
-        }
+        let choices = provider["id"].as_str().and_then(|id| saved.get(id));
+        add_choices(provider, choices);
     }
     let mut listed = json!({
-        "providers": providers,
-        "vendors": vendors,
         "presets": preset_catalogue_for(false, a.hooks.policy().in_team(a) || on.computer.is_some()),
     });
+    listed["providers"] = providers;
+    listed["vendors"] = Value::Array(vendors);
     if on.computer.is_none() {
         listed["default_provider"] = settings::default_provider(&a.db.lock().unwrap())?.into();
     }
@@ -1396,51 +1392,74 @@ fn saved_on(c: &Connection, computer: Option<&str>) -> rusqlite::Result<BTreeMap
     };
     let rows = q
         .query_map([computer], |r| {
-            let list = |i: usize| {
-                r.get::<_, String>(i)
-                    .map(|text| serde_json::from_str(&text).unwrap_or_else(|_| json!([])))
-            };
-            let choices = json!({
-                "preferred": r.get::<_, Option<String>>(1)?,
-                "hidden": list(2)?,
-                "added": list(3)?,
-            });
-            Ok((r.get::<_, String>(0)?, choices))
+            Ok((r.get::<_, String>(0)?, read_choices(r)?))
         })?
         .collect();
     rows
 }
-/// A model added by hand runs like `like`: nothing says what it can do.
-fn add_choices(row: &mut Value, like: Value, saved: &BTreeMap<String, Value>) {
-    let none = json!({"preferred":null,"hidden":[],"added":[]});
-    let choices = row["id"]
-        .as_str()
-        .and_then(|id| saved.get(id))
-        .unwrap_or(&none);
+
+fn read_choices(r: &rusqlite::Row) -> rusqlite::Result<Value> {
+    let list = |i: usize| {
+        r.get::<_, String>(i)
+            .map(|text| serde_json::from_str(&text).unwrap_or_else(|_| json!([])))
+    };
+    Ok(json!({"preferred": r.get::<_, Option<String>>(1)?, "hidden": list(2)?, "added": list(3)?}))
+}
+fn choices_for(c: &Connection, id: &str) -> rusqlite::Result<Option<Value>> {
+    c.query_row(
+        "SELECT id,preferred,hidden,added FROM provider_choices WHERE id=?1",
+        [id],
+        read_choices,
+    )
+    .optional()
+}
+
+/// Manually added models take a vendor's options or the CLI's first model's options.
+fn add_choices(row: &mut Value, choices: Option<&Value>) {
+    let Some(choices) = choices else {
+        row["preferred"] = Value::Null;
+        row["hidden"] = json!([]);
+        row["added"] = json!([]);
+        return;
+    };
     for field in ["preferred", "hidden", "added"] {
         row[field] = choices[field].clone();
     }
-    let models = row["models"].as_array_mut().unwrap();
-    // A CLI that couldn't list its models this time still has the ones its owner hid. Listed as
-    // hidden, a source with nothing else to offer stays out of the chat's model menu instead of
-    // coming back as a lone default row.
-    let unlisted = models.is_empty();
-    let hidden = choices["hidden"].as_array().into_iter().flatten();
-    let added = choices["added"].as_array().into_iter().flatten();
-    for id in hidden.filter(|_| unlisted).chain(added) {
-        if !models.iter().any(|m| m["id"] == *id) {
-            let mut fallback = model(
-                id.clone(),
-                id,
-                &json!(""),
-                like["efforts"].clone(),
-                like["speeds"].clone(),
-            );
-            // Existing selections still resolve. Provider settings count and show listed rows.
-            fallback["listed"] = json!(false);
-            models.push(fallback);
-        }
+    // Keep hidden rows when the CLI cannot list any models. Otherwise a hidden source
+    // would reappear as a single default entry in chat.
+    let models = row["models"].as_array().unwrap();
+    let hidden = choices["hidden"].as_array().filter(|_| models.is_empty());
+    let mut ids = hidden
+        .into_iter()
+        .flatten()
+        .chain(choices["added"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .peekable();
+    if ids.peek().is_none() {
+        return;
     }
+    let mut known: BTreeSet<_> = models.iter().filter_map(|m| m["id"].as_str()).collect();
+    let like: &Value = if row.get("engine").is_some() {
+        row
+    } else {
+        &row["models"][0]
+    };
+    let options = |field: &str| like[field].as_array().cloned().unwrap_or_default().into();
+    let additions: Vec<_> = ids
+        .filter(|id| known.insert(id))
+        .map(|id| {
+            let mut row = model(
+                id.into(),
+                id.into(),
+                "".into(),
+                options("efforts"),
+                options("speeds"),
+            );
+            row["listed"] = false.into();
+            row
+        })
+        .collect();
+    row["models"].as_array_mut().unwrap().extend(additions);
 }
 /// Words that mark a provider's cheap, quick models, in the order tried.
 const CHEAP: [&str; 6] = ["haiku", "luna", "flash", "-mini", "lite", "instant"];
@@ -1506,7 +1525,19 @@ pub fn quick_choice(
 /// local runtimes like Ollama / LM Studio) and at least one listed or manually added model,
 /// returning `(vendor_id, engine, preferred_or_first_model)`.
 pub fn cat_vendor_candidates(a: &App, c: &Connection) -> Vec<(String, String, Option<String>)> {
-    let Ok(rows) = vendor_rows(a, c) else {
+    let Ok(mut query) =
+        c.prepare("SELECT id,engine,models,error FROM model_vendors ORDER BY created_at,rowid")
+    else {
+        return Vec::new();
+    };
+    let Ok(rows) = query.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, Option<String>>(3)?,
+        ))
+    }) else {
         return Vec::new();
     };
     #[cfg(not(windows))]
@@ -1519,19 +1550,15 @@ pub fn cat_vendor_candidates(a: &App, c: &Connection) -> Vec<(String, String, Op
     let saved = saved_choices(c).unwrap_or_default();
     let mut out = Vec::new();
     for row in rows {
-        let Some(id) = row["id"].as_str().filter(|id| bot_config::valid_choice(id)) else {
-            continue;
+        let Ok((id, engine, models, error)) = row else {
+            return Vec::new();
         };
-        if is_local_vendor(id) && a.hooks.policy().in_team(a) {
-            continue;
-        }
-        let Some(engine) = row["engine"].as_str() else {
-            continue;
-        };
-        if !runner::known(engine) || !runner::enabled(engine) {
-            continue;
-        }
-        if row["error"].as_str().is_some_and(|e| !e.trim().is_empty()) {
+        if !bot_config::valid_choice(&id)
+            || (is_local_vendor(&id) && a.hooks.policy().in_team(a))
+            || !runner::known(&engine)
+            || !runner::enabled(&engine)
+            || error.is_some_and(|e| !e.trim().is_empty())
+        {
             continue;
         }
         #[cfg(windows)]
@@ -1542,54 +1569,19 @@ pub fn cat_vendor_candidates(a: &App, c: &Connection) -> Vec<(String, String, Op
         if engine == "opencode" && !opencode_installed && id != OPENCODE_CONSOLE {
             continue;
         }
-        let key = if team_preset(a, id) {
-            company_key(a, id)
+        let key = if team_preset(a, &id) {
+            company_key(a, &id)
         } else {
-            stored_key(a, id)
+            stored_key(a, &id)
         };
-        if !is_key_optional_vendor(id) && !key.as_deref().is_some_and(|k| !k.trim().is_empty()) {
+        if !is_key_optional_vendor(&id) && !key.as_deref().is_some_and(|k| !k.trim().is_empty()) {
             continue;
         }
-        let choices = saved.get(id);
-        let mut available: Vec<String> = Vec::new();
-        for m in row["models"].as_array().into_iter().flatten() {
-            if let Some(mid) = m["id"].as_str().filter(|mid| bot_config::valid_choice(mid)) {
-                if !available.iter().any(|existing| existing == mid) {
-                    available.push(mid.to_owned());
-                }
-            }
+        let listed =
+            normalize_vendor_models(&id, serde_json::from_str(&models).unwrap_or_default());
+        if let Some(model) = preferred_vendor_model(&listed, saved.get(&id), false) {
+            out.push((id, engine, Some(model)));
         }
-        if let Some(added) = choices.and_then(|ch| ch["added"].as_array()) {
-            for m in added {
-                if let Some(mid) = m.as_str().filter(|mid| bot_config::valid_choice(mid)) {
-                    if !available.iter().any(|existing| existing == mid) {
-                        available.push(mid.to_owned());
-                    }
-                }
-            }
-        }
-        if available.is_empty() {
-            continue;
-        }
-        let hidden: BTreeSet<&str> = choices
-            .and_then(|ch| ch["hidden"].as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
-        let preferred = choices
-            .and_then(|ch| ch["preferred"].as_str())
-            .filter(|pref| available.iter().any(|mid| mid == pref))
-            .map(str::to_owned);
-        let model = preferred
-            .or_else(|| {
-                available
-                    .iter()
-                    .find(|mid| !hidden.contains(mid.as_str()))
-                    .cloned()
-            })
-            .or_else(|| available.into_iter().next());
-        out.push((id.to_owned(), engine.to_owned(), model));
     }
     out
 }
@@ -1613,63 +1605,75 @@ pub fn preferred_on(c: &Connection, computer: &str, id: &str) -> Option<String> 
     .ok()
     .flatten()
 }
+/// Match exact model IDs first. Antigravity also lists individual effort variants
+/// as `<base>-<effort>`, which run with separate model and effort flags.
+fn catalogue_entry<'a>(
+    models: &'a [Value],
+    model: Option<&str>,
+    grouped: bool,
+) -> Option<(&'a Value, Option<&'a str>)> {
+    if let Some(entry) = models.iter().find(|entry| entry["id"].as_str() == model) {
+        return Some((entry, None));
+    }
+    if !grouped {
+        return None;
+    }
+    let (base, effort) = model?.rsplit_once('-')?;
+    models
+        .iter()
+        .filter(|entry| !base.is_empty() && entry["id"] == base)
+        .find_map(|entry| {
+            let level = entry["efforts"]
+                .as_array()?
+                .iter()
+                .find(|level| *level == effort)?;
+            Some((entry, level.as_str()))
+        })
+}
+
 /// A level or speed the model about to run doesn't list (kept from another model, or dropped since
 /// by its CLI or vendor) is left out, so the model runs at its own rather than being refused.
 /// Nothing changes where nothing says what the model offers: no list heard yet, or a model the
 /// owner added by hand.
-/// Matches a legacy Antigravity `<base>-<effort>` model ID saved before efforts were grouped.
-fn grouped_antigravity<'a>(
-    models: &'a [Value],
-    model: &'a str,
-) -> Option<(&'a Value, &'a str, &'a str)> {
-    models.iter().find_map(|entry| {
-        let base = entry["id"].as_str().filter(|id| !id.is_empty())?;
-        let effort = model.strip_prefix(base)?.strip_prefix('-')?;
-        entry["efforts"]
-            .as_array()
-            .is_some_and(|e| e.iter().any(|v| v.as_str() == Some(effort)))
-            .then_some((entry, base, effort))
-    })
-}
-
 pub fn fit_choice(a: &App, c: &Connection, provider: &str, choice: &mut bot_config::ModelChoice) {
-    let models = match &choice.vendor {
-        Some(id) => {
-            let sql = format!("SELECT {VENDOR_COLUMNS} FROM model_vendors WHERE id=?1");
-            let row = c.query_row(&sql, [id], |r| vendor_row(a, r));
-            row.ok().map(|mut row| row["models"].take())
-        }
-        None => {
-            let heard = a.probes.heard.lock().unwrap();
-            let listed = heard.models.get(provider).map(|(_, models)| models);
-            let listed = listed.or(heard.found.get(provider).map(|found| &found.2));
-            match listed.filter(|models| !models.is_empty()) {
-                Some(models) => Some(json!(models)),
-                None if provider == "codex" => Some(json!(codex_models(a, &a.profile))),
-                None => None,
-            }
-        }
-    };
-    let Some(listed) = models.as_ref().and_then(Value::as_array) else {
-        return;
-    };
-    if let Some(row) = listed
-        .iter()
-        .find(|m| m["id"].as_str() == choice.model.as_deref())
-    {
-        fit_model(row, choice);
+    let grouped = provider == "antigravity" && choice.vendor.is_none();
+    if !grouped && choice.effort.is_none() && choice.speed.is_none() {
         return;
     }
-    if provider == "antigravity" && choice.vendor.is_none() {
-        if let Some(model) = choice.model.clone() {
-            if let Some((row, base, saved_effort)) = grouped_antigravity(listed, &model) {
-                choice.model = Some(base.to_owned());
-                fit_model(row, choice);
-                if choice.effort.is_none() {
-                    choice.effort = Some(saved_effort.to_owned());
-                }
+    if let Some(id) = &choice.vendor {
+        let Some(selected) = &choice.model else {
+            return;
+        };
+        let sql = format!("SELECT {VENDOR_COLUMNS} FROM model_vendors WHERE id=?1");
+        if let Ok(row) = c.query_row(&sql, [id], |r| vendor_options(r, Some(selected))) {
+            if let Some(model) = row["models"].get(0) {
+                fit_model(model, choice);
             }
         }
+        return;
+    }
+    let heard = a.probes.heard.lock().unwrap();
+    let listed = heard
+        .models
+        .get(provider)
+        .map(|(_, models)| models)
+        .or_else(|| heard.found.get(provider).map(|found| &found.2));
+    if let Some(models) = listed.filter(|models| !models.is_empty()) {
+        fit_listed(models, grouped, choice);
+    } else if provider == "codex" {
+        drop(heard);
+        fit_listed(&codex_models(a, &a.profile), false, choice);
+    }
+}
+
+fn fit_listed(listed: &[Value], grouped: bool, choice: &mut bot_config::ModelChoice) {
+    let Some((entry, effort)) = catalogue_entry(listed, choice.model.as_deref(), grouped) else {
+        return;
+    };
+    fit_model(entry, choice);
+    if let Some(effort) = effort {
+        choice.model = entry["id"].as_str().map(str::to_owned);
+        choice.effort.get_or_insert_with(|| effort.to_owned());
     }
 }
 
@@ -1702,28 +1706,24 @@ pub async fn validate_for(
     provider: &str,
     choice: &bot_config::ModelChoice,
 ) -> Result<(), String> {
-    if a.hooks.policy().in_team(a) {
-        let on_node = a
-            .hooks
+    let team_opencode = provider == "opencode" && a.hooks.policy().in_team(a);
+    let use_node = !a.hooks.policy().company_models(a) || a.hooks.policy().shared(a);
+    let on_node = (team_opencode || use_node)
+        && a.hooks
             .execution()
             .chosen(a, &a.db.lock().unwrap(), bot)
             .is_some();
-        if on_node && provider == "opencode" {
+    if team_opencode {
+        if on_node {
             return Err(TEAM_OPENCODE_NODE_UNAVAILABLE.into());
         }
-        if provider == "opencode"
-            && !(choice.vendor.as_deref() == Some(OPENCODE_CONSOLE)
-                && a.hooks.execution().team_opencode(a).is_some())
+        if !(choice.vendor.as_deref() == Some(OPENCODE_CONSOLE)
+            && a.hooks.execution().team_opencode(a).is_some())
         {
             return Err(TEAM_OPENCODE_COMPANY_ONLY.into());
         }
     }
-    if (!a.hooks.policy().company_models(a) || a.hooks.policy().shared(a))
-        && a.hooks
-            .execution()
-            .chosen(a, &a.db.lock().unwrap(), bot)
-            .is_some()
-    {
+    if use_node && on_node {
         return Ok(());
     }
     validate_choice(a, provider, choice).await
@@ -1820,16 +1820,12 @@ pub async fn validate_choice(
 /// answer. A CLI's own list that came back empty was not read (its command timed out, say), so
 /// the turn goes on and the CLI refuses a model it doesn't have.
 fn in_catalogue(provider: &str, models: &[Value], model: &str, live: bool) -> Result<(), String> {
-    let normalized =
-        (provider == "gemini").then(|| crate::gemini_bridge::normalize_model_id(model));
     if (live && models.is_empty())
-        || models.iter().any(|entry| {
-            entry["id"] == *model
-                || normalized
-                    .as_deref()
-                    .is_some_and(|clean| entry["id"] == clean)
+        || catalogue_entry(models, Some(model), provider == "antigravity").is_some()
+        || (provider == "gemini" && {
+            let clean = crate::gemini_bridge::normalize_model_id(model);
+            clean != model && catalogue_entry(models, Some(&clean), false).is_some()
         })
-        || (provider == "antigravity" && grouped_antigravity(models, model).is_some())
     {
         Ok(())
     } else {
@@ -1966,16 +1962,7 @@ fn write_choices_on(
     id: &str,
     choices: ProviderChoices,
 ) -> Result<(), ApiError> {
-    let ids = choices
-        .preferred
-        .iter()
-        .chain(&choices.hidden)
-        .chain(&choices.added);
-    if choices.hidden.len().max(choices.added.len()) > MAX_VENDOR_MODELS
-        || !ids.into_iter().all(|m| bot_config::valid_choice(m))
-    {
-        return Err(bad("模型 ID 无效"));
-    }
+    choices.validate_ids()?;
     if !runner::known(id) {
         return Err(ApiError(StatusCode::NOT_FOUND, "未知的引擎".into()));
     }
@@ -1991,23 +1978,39 @@ fn write_choices_on(
     )?;
     Ok(())
 }
+impl ProviderChoices {
+    fn model_ids(&self) -> impl Iterator<Item = &String> {
+        self.preferred.iter().chain(&self.hidden).chain(&self.added)
+    }
+
+    fn validate_ids(&self) -> Result<(), ApiError> {
+        if self.hidden.len().max(self.added.len()) > MAX_VENDOR_MODELS
+            || !self
+                .model_ids()
+                .all(|model| bot_config::valid_choice(model))
+        {
+            return Err(bad("模型 ID 无效"));
+        }
+        Ok(())
+    }
+}
+
 fn validate_choices(_id: &str, choices: &ProviderChoices) -> Result<(), ApiError> {
-    let mut ids = choices
-        .preferred
-        .iter()
-        .chain(&choices.hidden)
-        .chain(&choices.added);
     #[cfg(windows)]
-    if _id == "opencode" && ids.clone().any(|model| model != WINDOWS_OPENCODE_MODEL) {
+    if _id == "opencode"
+        && choices
+            .model_ids()
+            .any(|model| model != WINDOWS_OPENCODE_MODEL)
+    {
         return Err(bad("Windows 上的 OpenCode 只用 DeepSeek V4.1 Flash Free"));
     }
-    if choices.hidden.len().max(choices.added.len()) > MAX_VENDOR_MODELS
-        || !ids.all(|m| bot_config::valid_choice(m))
+    choices.validate_ids()?;
+    if choices
+        .efforts
+        .iter()
+        .flatten()
+        .any(|l| !LEVELS.contains(&l.as_str()))
     {
-        return Err(bad("模型 ID 无效"));
-    }
-    let levels = choices.efforts.iter().flatten();
-    if levels.into_iter().any(|l| !LEVELS.contains(&l.as_str())) {
         return Err(bad("思考强度无效"));
     }
     Ok(())
@@ -2056,7 +2059,7 @@ fn write_choices(c: &Connection, id: &str, choices: ProviderChoices) -> Result<(
 #[cfg(test)]
 fn choices_of(c: &Connection, id: &str) -> rusqlite::Result<Value> {
     let none = json!({"preferred":null,"hidden":[],"added":[]});
-    let mut choices = saved_choices(c)?.remove(id).unwrap_or(none);
+    let mut choices = choices_for(c, id)?.unwrap_or(none);
     let (efforts, fast) = c
         .query_row(
             "SELECT efforts,fast FROM model_vendors WHERE id=?1",

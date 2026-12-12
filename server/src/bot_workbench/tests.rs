@@ -14,6 +14,61 @@ fn fixture() -> (App, tempfile::TempDir) {
 }
 
 #[tokio::test]
+async fn replayed_and_out_of_order_batches_keep_one_prompt_and_a_searchable_reply() {
+    let (a, _d) = fixture();
+    let task = saved_task(&a, &mut a.db(), "question", "example", "running");
+    a.db()
+        .execute(
+            "INSERT INTO runs(task_id, run, node) VALUES(?1,'job','desktop')",
+            [&task],
+        )
+        .unwrap();
+
+    // A restart loses the in-memory cursor. The next writer must use the committed one.
+    for batches in [&[1, 1, 3, 2][..], &[1, 2, 4, 3][..]] {
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        for &n in batches {
+            let events = if n == 2 {
+                json!([])
+            } else {
+                json!([
+                    ["output", {"type":"stream_event", "n":n}],
+                    ["output", {"type":"item.completed","item":{"type":"agent_message","text":format!("answer{n}")}}],
+                ])
+            };
+            tx.try_send((runner::REMOTE_BATCH.into(), json!({"n":n, "events":events})))
+                .unwrap();
+        }
+        drop(tx);
+        crate::persist_output(&a, &task, rx).await.unwrap();
+    }
+    let c = a.db();
+    let cursor: i64 = c
+        .query_row("SELECT batch FROM runs WHERE task_id=?1", [&task], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(cursor, 3);
+    let (prompts, deltas, indexed): (i64, String, i64) = c
+        .query_row(
+            "SELECT count(*) FILTER (WHERE ce.kind='user_message'),
+                group_concat(json_extract(e.data,'$.n') ORDER BY ce.id),
+                count(*) FILTER (WHERE e.kind='output' AND f.rowid IS NOT NULL)
+         FROM bot_chat_entries ce LEFT JOIN events e ON e.id=ce.event_id
+         LEFT JOIN chat_search_fts f ON f.rowid=ce.id WHERE ce.task_id=?1",
+            [&task],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!((prompts, deltas, indexed), (1, "1,3".to_owned(), 2));
+    let current: bool = c.query_row(
+        "SELECT last_entry_id=(SELECT max(id) FROM bot_chat_entries) FROM chat_search_state WHERE id=1",
+        [], |r| r.get(0)
+    ).unwrap();
+    assert!(current);
+}
+
+#[tokio::test]
 async fn the_bot_list_updates_its_preview_while_the_output_writer_is_open() {
     let (a, _d) = fixture();
     let task = {
@@ -546,10 +601,7 @@ async fn empty_bot_exists_without_a_task() {
         State(a),
         Path("b".into()),
         Query(ChatQuery {
-            after: 0,
-            latest: false,
-            before: None,
-            thread: String::new(),
+            ..Default::default()
         }),
     )
     .await
@@ -1024,10 +1076,8 @@ async fn a_template_display_label_preserves_the_full_message_for_execution_and_r
         State(a.clone()),
         Path("b".into()),
         Query(ChatQuery {
-            after: 0,
             latest: true,
-            before: None,
-            thread: String::new(),
+            ..Default::default()
         }),
     )
     .await
@@ -1075,10 +1125,7 @@ async fn a_reply_quotes_and_a_reaction_stays_out_of_the_conversation() {
         State(a.clone()),
         Path("b".into()),
         Query(ChatQuery {
-            after: 0,
-            latest: false,
-            before: None,
-            thread: String::new(),
+            ..Default::default()
         }),
     )
     .await
@@ -1207,6 +1254,41 @@ fn a_personal_bots_tabs_run_side_by_side_with_one_turn_per_tab() {
     assert_eq!(next(), None);
 }
 
+#[test]
+fn a_registered_turn_holds_only_its_own_tab_until_cleanup() {
+    let (a, _d) = fixture();
+    let c = a.db();
+    c.execute(
+        "INSERT INTO bots(id,name,provider,project) VALUES('peer','Peer','codex','')",
+        [],
+    )
+    .unwrap();
+    let chat = |bot, key| insert_from(&a, &c, bot, key, "work", "work", "{}", "user").unwrap();
+    let peer = chat("peer", "other-bot");
+    let worker = chat("b", "worker");
+    let same = chat("b", "same-tab");
+    let other = chat("b", "other-tab");
+    threads::place(&c, "b", "another", &other).unwrap();
+    c.execute("UPDATE tasks SET created_at='2026-01-01'", [])
+        .unwrap();
+
+    let (tx, _rx) = watch::channel(false);
+    a.stops.lock().unwrap().insert(peer, tx.clone());
+    let next = || super::execution::next_run(&a, &c, "b").unwrap();
+    assert_eq!(next(), Some(worker.clone()));
+    a.stops.lock().unwrap().insert(worker.clone(), tx);
+    for status in ["queued", "running", "completed", "failed", "stopped"] {
+        c.execute(
+            "UPDATE tasks SET status=?2 WHERE id=?1",
+            params![worker, status],
+        )
+        .unwrap();
+        assert_eq!(next().as_deref(), Some(other.as_str()), "{status}");
+    }
+    a.stops.lock().unwrap().remove(&worker);
+    assert_eq!(next(), Some(same));
+}
+
 #[tokio::test]
 async fn a_message_sent_while_the_run_waits_on_an_approval_card_queues_and_keeps_the_card() {
     let (a, _d) = fixture();
@@ -1278,6 +1360,44 @@ fn a_turn_that_another_run_worked_beside_cannot_have_its_changes_put_back() {
     assert!(
         crate::overlapped(&c, &a.workspace_root, "b", project, &mine, since_after_peer).unwrap()
     );
+}
+
+#[test]
+fn overlap_requires_a_live_run_or_activity_since_the_checkpoint() {
+    let (a, _d) = fixture();
+    let c = a.db();
+    let mine = insert_from(&a, &c, "b", "mine", "work", "work", "{}", "user").unwrap();
+    let peer = insert_from(&a, &c, "b", "peer", "work", "work", "{}", "user").unwrap();
+    c.execute("UPDATE tasks SET status='running' WHERE id=?1", [&mine])
+        .unwrap();
+    for live in [false, true] {
+        for started in [false, true] {
+            for recent in [false, true] {
+                let status = if live { "running" } else { "completed" };
+                c.execute(
+                    "UPDATE tasks SET status=?2 WHERE id=?1",
+                    params![peer, status],
+                )
+                .unwrap();
+                c.execute("DELETE FROM bot_chat_entries", []).unwrap();
+                c.execute("DELETE FROM events", []).unwrap();
+                if started {
+                    crate::store_event(&c, &peer, "running", json!({})).unwrap();
+                }
+                let since = crate::store_event(&c, &mine, "running", json!({})).unwrap();
+                for _ in 0..2 {
+                    crate::store_event(&c, &mine, "output", json!({})).unwrap();
+                    if recent {
+                        crate::store_event(&c, &peer, "output", json!({})).unwrap();
+                    }
+                }
+                assert_eq!(
+                    crate::overlapped(&c, &a.workspace_root, "b", "", &mine, since).unwrap(),
+                    live || (started && recent)
+                );
+            }
+        }
+    }
 }
 
 fn saved_task(
@@ -1489,7 +1609,16 @@ fn a_completed_run_keeps_its_reply_and_drops_its_deltas() {
         [],
     )
     .unwrap();
-    drop_deltas(&c, Some("now")).unwrap();
+    // A failed trim must leave the event and its visible entry together for the next sweep.
+    c.execute_batch(
+        "CREATE TRIGGER fail_trim BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT, 'busy'); END;",
+    )
+    .unwrap();
+    assert!(drop_deltas(&c, Some("now")).is_err());
+    assert_eq!((events("now"), entries("now")), (1, 1));
+    c.execute_batch("DROP TRIGGER fail_trim;").unwrap();
+    assert_eq!(drop_deltas(&c, Some("now")).unwrap(), 1);
+    assert_eq!(drop_deltas(&c, Some("now")).unwrap(), 0);
     assert_eq!((events("now"), events("other")), (0, 1));
     drop_deltas(&c, None).unwrap();
     assert_eq!((events("other"), events("old")), (0, 1));
@@ -1781,10 +1910,7 @@ async fn a_failed_turn_sent_again_leaves_the_chat_and_keeps_its_session() {
         State(a.clone()),
         Path("b".into()),
         Query(ChatQuery {
-            after: 0,
-            latest: false,
-            before: None,
-            thread: String::new(),
+            ..Default::default()
         }),
     )
     .await
@@ -1845,6 +1971,51 @@ async fn an_answered_turn_asked_again_is_deleted_with_its_session() {
     assert!(!run.handoff.unwrap_or_default().contains("secret"));
     a.stops.lock().unwrap().clear();
 }
+#[test]
+fn resuming_checks_deletions_through_the_start_of_a_long_session() {
+    let (a, _d) = fixture();
+    let c = a.db();
+    let bot = bot(&a, &c, "b").unwrap();
+    c.execute_batch(
+        "WITH RECURSIVE seq(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM seq WHERE n<204)
+         INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
+         SELECT 't'||n,'b','turn '||n,'completed','key'||n FROM seq;
+         INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason)
+         SELECT id,'b',id,id,'{}','native','' FROM tasks;
+         INSERT INTO events(task_id,kind,data)
+         VALUES('t203','output','{\"type\":\"thread.started\",\"thread_id\":\"live\"}');",
+    )
+    .unwrap();
+    for start in [4, 3, 2, 1] {
+        c.execute(
+            "UPDATE bot_messages SET continuation='native',payload='{}'",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE bot_messages SET continuation='handoff',payload='{\"handed_off\":[\"t0\"]}' WHERE task_id=?1",
+            [format!("t{start}")],
+        ).unwrap();
+        // Turn 0 was handed off. Turn 1 may predate the session without being carried.
+        for removed in [None, Some(0), Some(1), Some(start), Some(203)] {
+            c.execute("DELETE FROM forgotten_turns", []).unwrap();
+            if let Some(n) = removed {
+                c.execute(
+                    "INSERT INTO forgotten_turns VALUES(?1,'b')",
+                    [format!("t{n}")],
+                )
+                .unwrap();
+            }
+            let planned = plan_run(&c, &bot, "t204").unwrap();
+            assert_eq!(
+                planned.resume_id.is_some(),
+                removed.is_none() || (removed == Some(1) && start > 1),
+                "start={start}, removed={removed:?}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn deleting_a_turn_a_handoff_carried_drops_the_session_it_started() {
     let (a, _d) = fixture();
@@ -1923,10 +2094,7 @@ async fn empty_cursor_refreshes_latest_selected_task_only() {
         State(a.clone()),
         Path("b".into()),
         Query(ChatQuery {
-            after: 0,
-            latest: false,
-            before: None,
-            thread: String::new(),
+            ..Default::default()
         }),
     )
     .await
@@ -1943,9 +2111,7 @@ async fn empty_cursor_refreshes_latest_selected_task_only() {
         Path("b".into()),
         Query(ChatQuery {
             after: cursor,
-            latest: false,
-            before: None,
-            thread: String::new(),
+            ..Default::default()
         }),
     )
     .await
@@ -1979,10 +2145,7 @@ async fn bot_chat_isolated_and_pagination_has_no_duplicate_entries() {
         State(a.clone()),
         Path("b".into()),
         Query(ChatQuery {
-            after: 0,
-            latest: false,
-            before: None,
-            thread: String::new(),
+            ..Default::default()
         }),
     )
     .await
@@ -1995,9 +2158,7 @@ async fn bot_chat_isolated_and_pagination_has_no_duplicate_entries() {
         Path("b".into()),
         Query(ChatQuery {
             after: cursor,
-            latest: false,
-            before: None,
-            thread: String::new(),
+            ..Default::default()
         }),
     )
     .await
@@ -2013,22 +2174,190 @@ async fn bot_chat_isolated_and_pagination_has_no_duplicate_entries() {
 }
 
 #[tokio::test]
+async fn forward_reads_replay_only_unacknowledged_deletions_for_this_bot() {
+    let (a, _d) = fixture();
+    a.db()
+        .execute_batch(
+            "INSERT INTO bots(id,name,provider,project) VALUES('other','Other','codex','other');
+         INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
+           VALUES('first','b','','completed','1'),('foreign','other','','completed','2'),
+                 ('last','b','','completed','3');
+         INSERT INTO forgotten_turns VALUES('first','b'),('foreign','other'),('last','b');",
+        )
+        .unwrap();
+    for (query, expected) in [
+        ("after=5", json!(["first", "last"])),
+        ("after=5&forgotten_after=first", json!(["last"])),
+        ("after=5&forgotten_after=last", json!([])),
+        ("after=5&forgotten_after=foreign", json!(["first", "last"])),
+        ("after=5&forgotten_after=missing", json!(["first", "last"])),
+        ("latest=true&forgotten_after=last", json!(["first", "last"])),
+    ] {
+        let q =
+            Query::<ChatQuery>::try_from_uri(&format!("/chat?{query}").parse().unwrap()).unwrap();
+        let reply = chat(State(a.clone()), Path("b".into()), q).await.unwrap();
+        assert_eq!(reply["forgotten"], expected, "{query}");
+    }
+}
+
+#[tokio::test]
+async fn a_named_tab_keeps_its_cursor_when_it_grows_past_one_page() {
+    let (a, _d) = fixture();
+    {
+        let c = a.db();
+        c.execute_batch(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
+                VALUES('a','b','first','completed','a'),('b','b','second','completed','b'),
+                      ('outside','b','other','completed','other');
+             INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason)
+                SELECT id,'b',id,id,'{}','fresh','' FROM tasks;",
+        ).unwrap();
+        // The order of tasks in the tab must not determine the order of entries.
+        threads::place(&c, "b", "tab", "b").unwrap();
+        threads::place(&c, "b", "tab", "a").unwrap();
+        c.execute(
+            "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<?1)
+             INSERT INTO bot_chat_entries(bot_id,task_id,source_key,kind,content,created_at)
+             SELECT 'b',CASE n%4 WHEN 1 THEN 'a' WHEN 3 THEN 'b' ELSE 'outside' END,
+                    n,'user_message','text','' FROM seq",
+            [2 * PAGE],
+        )
+        .unwrap();
+    }
+    let read = |after: i64, before: Option<i64>| {
+        chat(
+            State(a.clone()),
+            Path("b".into()),
+            Query(ChatQuery {
+                latest: after == 0 && before.is_none(),
+                after,
+                before,
+                thread: "tab".into(),
+                ..Default::default()
+            }),
+        )
+    };
+    let ids = |v: &Value| -> Vec<i64> {
+        v["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["cursor"].as_i64().unwrap())
+            .collect()
+    };
+    let first = read(0, None).await.unwrap();
+    let expected: Vec<_> = (1..2 * PAGE).step_by(2).collect();
+    assert_eq!(ids(&first), expected);
+    assert_eq!(first["older"], false);
+    let idle = read(2 * PAGE - 1, None).await.unwrap();
+    assert!(ids(&idle).is_empty());
+    assert_eq!(idle["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(idle["tasks"][0]["id"], "b");
+    a.db()
+        .execute(
+            "INSERT INTO bot_chat_entries(bot_id,task_id,source_key,kind,content,created_at)
+             VALUES('b','a','last','user_message','last','')",
+            [],
+        )
+        .unwrap();
+    let latest = read(0, None).await.unwrap();
+    assert_eq!(latest["older"], true);
+    assert_eq!(
+        ids(&latest),
+        (3..=2 * PAGE + 1).step_by(2).collect::<Vec<_>>()
+    );
+    let previous = read(0, Some(3)).await.unwrap();
+    assert_eq!(ids(&previous), [1]);
+    assert_eq!(previous["older"], false);
+    let next = read(2 * PAGE - 1, None).await.unwrap();
+    assert_eq!(ids(&next), [2 * PAGE + 1]);
+}
+
+#[test]
+fn tab_list_and_single_title_agree_on_visibility_and_chronology() {
+    let (a, _d) = fixture();
+    let mut c = a.db();
+    for (prompt, time) in [("later", 3), ("first", 2), ("tie", 2), ("hidden", 1)] {
+        let id = saved_task(&a, &mut c, prompt, prompt, "completed");
+        threads::place(&c, "b", "one", &id).unwrap();
+        c.execute(
+            "UPDATE tasks SET created_at=?1 WHERE id=?2",
+            params![time, id],
+        )
+        .unwrap();
+    }
+    c.execute_batch(
+        r#"UPDATE bot_messages SET payload='{"hidden":true}' WHERE request_id='hidden';
+         INSERT INTO bot_threads(id,bot_id) VALUES('two','b');
+         INSERT INTO thread_meta VALUES('two',NULL,1);"#,
+    )
+    .unwrap();
+    for second in ["automatic", "named", "closed"] {
+        match second {
+            "named" => c.execute_batch("UPDATE thread_meta SET title='manual'").unwrap(),
+            "closed" => c.execute_batch("UPDATE thread_meta SET title=NULL; INSERT INTO closed_bot_threads VALUES('two')").unwrap(),
+            _ => {}
+        }
+        let tabs = threads::list(&a, &c, "b").unwrap();
+        let (title, _) = threads::effective_title(&c, "b", "one").unwrap();
+        assert_eq!(title, "first");
+        assert_eq!(tabs.last().unwrap()["title"], title);
+        assert_eq!(tabs.len(), if second == "closed" { 1 } else { 2 });
+        if second != "closed" {
+            assert_eq!(tabs[0]["id"], "two");
+            assert_eq!(tabs[0]["custom_title"], second == "named");
+            assert_eq!(
+                tabs[0]["title"],
+                if second == "named" { "manual" } else { "" }
+            );
+        }
+    }
+}
+
+#[test]
+fn named_tabs_skip_prompt_reads_and_blank_titles_use_the_visible_prompt() {
+    let (a, _d) = fixture();
+    let mut c = a.db();
+    let task = saved_task(&a, &mut c, "question", "original", "completed");
+    threads::place(&c, "b", "tab", &task).unwrap();
+    for title in [None, Some(""), Some("\t\u{3000}"), Some("named")] {
+        c.execute(
+            "INSERT OR REPLACE INTO thread_meta(thread_id,title) VALUES('tab',?1)",
+            [title],
+        )
+        .unwrap();
+        // Invalid JSON would fail the lookup if a named tab still read the prompt.
+        let named = title == Some("named");
+        let payload = if named {
+            "invalid"
+        } else {
+            r#"{"display_content":"display"}"#
+        };
+        c.execute("UPDATE bot_messages SET payload=?1", [payload])
+            .unwrap();
+        let tab = &threads::list(&a, &c, "b").unwrap()[0];
+        assert_eq!(tab["title"], if named { "named" } else { "display" });
+        assert_eq!(tab["custom_title"], named);
+    }
+}
+
+#[tokio::test]
 async fn a_long_chat_opens_at_its_newest_page_and_reads_back_a_page_at_a_time() {
     let (a, _d) = fixture();
     {
         let c = a.db.lock().unwrap();
-        // Three runs: 1–100, 101–250 and 251–400.
-        for (task, entries) in [("t1", 100), ("t2", 150), ("t3", 150)] {
+        // Three visible runs (1–100, 101–250 and 251–400), then two unrelated turns.
+        for (task, entries) in [("t1", 100), ("t2", 150), ("t3", 150), ("t4", 1), ("t5", 1)] {
             c.execute("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES(?1,'b','p','completed',?1)", [task]).unwrap();
             c.execute("INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason,origin) VALUES(?1,'b',?1,?1,'{}','fresh','','user')", [task]).unwrap();
             for n in 0..entries {
                 c.execute("INSERT INTO bot_chat_entries(bot_id,task_id,source_key,kind,content,created_at) VALUES('b',?1,?2,'user_message','x','2026-11-04T00:00:00Z')", params![task, format!("{task}-{n}")]).unwrap();
             }
         }
-        // A turn in another tab doesn't move this chat's pages.
-        c.execute("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t4','b','p','completed','t4')", []).unwrap();
-        super::threads::place(&c, "b", "tab-1", "t4").unwrap();
-        c.execute("INSERT INTO bot_chat_entries(bot_id,task_id,source_key,kind,content,created_at) VALUES('b','t4','t4-0','user_message','x','2026-11-04T00:00:00Z')", []).unwrap();
+        // Only the current room's turns belong alongside unfiled messages.
+        c.execute_batch("INSERT INTO thread_tasks VALUES('t2','room:b'),('t5','room:other');")
+            .unwrap();
+        threads::place(&c, "b", "tab-1", "t4").unwrap();
     }
     let ids = |v: &Value| -> Vec<i64> {
         v["entries"]
@@ -2043,14 +2372,28 @@ async fn a_long_chat_opens_at_its_newest_page_and_reads_back_a_page_at_a_time() 
             State(a.clone()),
             Path("b".into()),
             Query(ChatQuery {
-                after: 0,
                 latest,
                 before,
-                thread: String::new(),
+                ..Default::default()
             }),
         )
     };
     let newest = read(true, None).await.unwrap();
+    let history = chat(
+        State(a.clone()),
+        Path("b".into()),
+        Query(ChatQuery {
+            before: Some(151),
+            history_only: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ids(&history), (1..151).collect::<Vec<_>>());
+    assert_eq!(history["team_read"]["tab"], "");
+    assert!(history.get("bot").is_none() && history.get("threads").is_none());
+
     assert_eq!(ids(&newest), (151..=400).collect::<Vec<_>>());
     assert_eq!(newest["next_cursor"], 400);
     assert_eq!(newest["older"], true);
@@ -2063,9 +2406,7 @@ async fn a_long_chat_opens_at_its_newest_page_and_reads_back_a_page_at_a_time() 
         Path("b".into()),
         Query(ChatQuery {
             after: 400,
-            latest: false,
-            before: None,
-            thread: String::new(),
+            ..Default::default()
         }),
     )
     .await
@@ -2083,6 +2424,7 @@ async fn a_long_interleaved_run_can_be_read_back_without_gaps() {
             c.execute("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES(?1,'b','p','completed',?1)", [task]).unwrap();
             c.execute("INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason,origin) VALUES(?1,'b',?1,?1,'{}','fresh','','user')", [task]).unwrap();
         }
+        c.execute("UPDATE bot_messages SET payload=json_object('reply',json_object('text',task_id),'from',task_id)", []).unwrap();
         // The active run writes 1–100, a queued message lands at 101–102, the run goes on to 351.
         for (n, task) in (1..=351).map(|n| {
             (
@@ -2101,14 +2443,16 @@ async fn a_long_interleaved_run_can_be_read_back_without_gaps() {
         State(a.clone()),
         Path("b".into()),
         Query(ChatQuery {
-            after: 0,
             latest: true,
-            before: None,
-            thread: String::new(),
+            ..Default::default()
         }),
     )
     .await
     .unwrap();
+    for entry in newest["entries"].as_array().unwrap() {
+        assert_eq!(entry["reply"]["text"], entry["task_id"]);
+        assert_eq!(entry["from"], entry["task_id"]);
+    }
     assert_eq!(newest["entries"][0]["id"], 102);
     assert_eq!(newest["entries"].as_array().unwrap().len(), 250);
     assert_eq!(newest["next_cursor"], 351);
@@ -2117,10 +2461,8 @@ async fn a_long_interleaved_run_can_be_read_back_without_gaps() {
         State(a),
         Path("b".into()),
         Query(ChatQuery {
-            after: 0,
-            latest: false,
             before: newest["entries"][0]["id"].as_i64(),
-            thread: String::new(),
+            ..Default::default()
         }),
     )
     .await
@@ -2170,10 +2512,8 @@ async fn old_thinking_counters_do_not_fill_chat_pages() {
             State(a.clone()),
             Path("b".into()),
             Query(ChatQuery {
-                after: 0,
                 latest,
-                before: None,
-                thread: String::new(),
+                ..Default::default()
             }),
         )
     };
@@ -2437,10 +2777,7 @@ async fn a_deleted_turn_leaves_the_chat_and_search_but_not_the_run() {
         State(a.clone()),
         Path("b".into()),
         Query(ChatQuery {
-            after: 0,
-            latest: false,
-            before: None,
-            thread: String::new(),
+            ..Default::default()
         }),
     )
     .await
@@ -2455,10 +2792,8 @@ async fn a_tab_is_another_conversation_with_the_same_bot() {
             State(a.clone()),
             Path("b".into()),
             Query(ChatQuery {
-                after: 0,
-                latest: false,
-                before: None,
                 thread: thread.into(),
+                ..Default::default()
             }),
         )
     };
@@ -2699,10 +3034,8 @@ INSERT INTO delegations(task_id,parent_task,from_bot,hops) VALUES('job','{asked}
                 State(a),
                 Path("b".into()),
                 Query(ChatQuery {
-                    after: 0,
-                    latest: false,
-                    before: None,
                     thread,
+                    ..Default::default()
                 }),
             )
             .await
@@ -3131,10 +3464,7 @@ async fn widget_mentions_retry_recovers_only_a_message_whose_turn_has_ended() {
         State(a.clone()),
         Path("b".into()),
         Query(ChatQuery {
-            after: 0,
-            latest: false,
-            before: None,
-            thread: String::new(),
+            ..Default::default()
         }),
     )
     .await
@@ -3872,10 +4202,7 @@ async fn chat_attaches_memory_receipt_only_to_final_assistant_entry() {
         State(a.clone()),
         Path("b".into()),
         Query(ChatQuery {
-            after: 0,
-            latest: false,
-            before: None,
-            thread: String::new(),
+            ..Default::default()
         }),
     )
     .await
@@ -3919,10 +4246,8 @@ async fn chat_attaches_memory_receipt_only_to_final_assistant_entry() {
         State(a.clone()),
         Path("b".into()),
         Query(ChatQuery {
-            after: 0,
-            latest: false,
             before: Some(completed_cursor),
-            thread: String::new(),
+            ..Default::default()
         }),
     )
     .await
@@ -3940,9 +4265,7 @@ async fn chat_attaches_memory_receipt_only_to_final_assistant_entry() {
         Path("b".into()),
         Query(ChatQuery {
             after: completed_cursor - 1,
-            latest: false,
-            before: None,
-            thread: String::new(),
+            ..Default::default()
         }),
     )
     .await
@@ -4129,7 +4452,7 @@ async fn batched_list_and_chat_helpers_match_unbatched_byte_for_byte() {
         )
         .unwrap();
         c.execute(
-            "INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason,origin) VALUES('m1','b1','r1','t1','{}','fresh','','user')",
+            "INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason,origin) VALUES('m1','b1','r1','t1','{}','fresh','','user'),('m2-open','b1','r2-open','t2','{}','fresh','','user')",
             [],
         )
         .unwrap();
@@ -4157,7 +4480,14 @@ async fn batched_list_and_chat_helpers_match_unbatched_byte_for_byte() {
         .unwrap();
         receipts::delivered(&a, &c, "t1").unwrap();
 
-        // b2: market bot + attachment-only user message (forces latest_messages_personal fallback)
+        c.execute_batch(
+            r#"INSERT INTO bot_github_repos VALUES('b1','["demo/project"]');
+               INSERT INTO computer_grants(bot_id,computer,app,name,expires_at)
+                 VALUES('b1','old','shell','Expired',0);"#,
+        )
+        .unwrap();
+
+        // b2: market bot + attachment-only user message
         c.execute(
             "INSERT INTO bots(id,name,provider,project) VALUES('b2','Bot2','claude',?1)",
             [root.to_str().unwrap()],
@@ -4194,6 +4524,14 @@ async fn batched_list_and_chat_helpers_match_unbatched_byte_for_byte() {
         )
         .unwrap();
 
+        // Hidden, forgotten and unmessaged tasks count, but never light up a tab.
+        c.execute_batch(r#"INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
+                VALUES('h','b2','','queued','hidden'), ('f','b2','','running','forgotten'),
+                      ('n','b2','','queued','no-message');
+            INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason)
+                VALUES('h','b2','h','h','{"hidden":true}','fresh',''),('f','b2','f','f','{}','fresh','');
+            INSERT INTO forgotten_turns(task_id,bot_id) VALUES('f','b2');
+            INSERT INTO bot_approval_modes VALUES('b2','{"github":"never","connectors":"auto"}');"#).unwrap();
         // r1: room bot with members and mode
         c.execute(
             "INSERT INTO bots(id,name,provider,project) VALUES('r1','Room1',?1,'')",
@@ -4222,12 +4560,14 @@ async fn batched_list_and_chat_helpers_match_unbatched_byte_for_byte() {
         let id = batched["id"].as_str().unwrap();
         let mut expected = bot(&a, &c, id).unwrap();
         task_context::enrich(&a, &c, &mut expected).unwrap();
-        expected["last_message_preview"] =
-            preview::latest_message(&c, &a.live_previews, id, None, None)
-                .unwrap()
-                .into();
-        let awake = expected["sleeping"] != true;
-        expected["working"] = (awake && visible_working(&c, id, None).unwrap()).into();
+        expected["last_message_preview"] = a
+            .live_previews
+            .snapshot(&a, &c)
+            .unwrap()
+            .latest_message(&c, id, None, None)
+            .unwrap()
+            .into();
+        expected["working"] = (id == "b1").into();
         assert_eq!(
             serde_json::to_string(batched).unwrap(),
             serde_json::to_string(&expected).unwrap(),
@@ -4235,9 +4575,24 @@ async fn batched_list_and_chat_helpers_match_unbatched_byte_for_byte() {
         );
     }
 
-    // Verify attachment-only bot resolved its filename preview via batched fallback
+    let b1 = batched_bots.iter().find(|b| b["id"] == "b1").unwrap();
+    assert_eq!(b1["approval"], "auto");
+    assert_eq!(b1["github_repos"], json!(["demo/project"]));
+    assert_eq!(b1["follow_pulls"], true);
+    assert_eq!(b1["background"], "v1");
+    assert_eq!(b1["computer_grants"].as_array().unwrap().len(), 1);
+    assert_eq!(b1["thread_grants"].as_array().unwrap().len(), 1);
+    assert_eq!(b1["queued_count"], 1);
+    let room = batched_bots.iter().find(|b| b["id"] == "r1").unwrap();
+    assert_eq!(room["room_mode"], rooms::MODE_ROUND_ROBIN);
+    // Verify attachment-only bot resolved its filename preview in the list
     let b2 = batched_bots.iter().find(|b| b["id"] == "b2").unwrap();
     assert_eq!(b2["last_message_preview"], "report.pdf");
+    assert_eq!(b2["approval"], "auto");
+    assert_eq!(b2["approval_by_operation"]["github"], "never");
+    assert_eq!(b2["queued_count"], 2);
+    assert_eq!(b2["working"], false);
+    assert!(b2["github_repos"].is_null());
 
     // Compare batched chat helpers against single-item helpers
     let task_ids = ["t1", "t2", "t3"];
@@ -4266,4 +4621,45 @@ async fn batched_list_and_chat_helpers_match_unbatched_byte_for_byte() {
         let actual = batched_threads.get(tid).cloned().unwrap_or_default();
         assert_eq!(actual, expected, "thread mismatch for {tid}");
     }
+}
+
+#[test]
+fn private_preview_respects_first_author_tab_scope_and_closed_tabs() {
+    let (a, _dir) = fixture();
+    let c = a.db();
+    for (id, tab, author) in [
+        ("first", "shared", "alice"),
+        ("later", "shared", "bob"),
+        ("private", "u-bob", "alice"),
+        ("closed", "closed", "alice"),
+    ] {
+        c.execute("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES(?1,'b',?1,'completed',?1)",[id]).unwrap();
+        c.execute("INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason,author)
+            VALUES(?1,'b',?1,?1,'{}','fresh','',?2)",params![id,author]).unwrap();
+        c.execute(
+            "INSERT INTO bot_chat_entries(bot_id,task_id,source_key,kind,content,created_at)
+            VALUES('b',?1,?1,'user_message',?1,'2026-01-01')",
+            [id],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO thread_tasks(task_id,thread_id) VALUES(?1,?2)",
+            params![id, tab],
+        )
+        .unwrap();
+    }
+    c.execute_batch(
+        "INSERT INTO bot_threads(id,bot_id) VALUES('closed','b');
+        INSERT INTO closed_bot_threads(thread_id) VALUES('closed');",
+    )
+    .unwrap();
+    let previews = a.live_previews.snapshot(&a, &c).unwrap();
+    let preview = |tabs: &[&str], admin: Option<&str>| {
+        previews.latest_message(&c, "b", Some(tabs), admin).unwrap()
+    };
+    assert_eq!(preview(&[], Some("alice")), "later");
+    assert_eq!(preview(&[], Some("bob")), "");
+    assert_eq!(preview(&[], None), "");
+    assert_eq!(preview(&["u-bob"], None), "private");
+    assert_eq!(preview(&["closed"], None), "");
 }

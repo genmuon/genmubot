@@ -2,7 +2,6 @@
 //! Personal workbenches have no local Bot, group, or widget quantity caps.
 use super::*;
 use rusqlite::OptionalExtension;
-use std::future::Future;
 
 /// The appearance plan (Supporter), listed among the looks an account keeps.
 pub const APPEARANCE: &str = "plan:appearance";
@@ -89,33 +88,17 @@ pub enum Kind {
     Island,
 }
 
-impl Kind {
-    fn ids(self, c: &Connection) -> rusqlite::Result<Vec<String>> {
-        let sql = match self {
-            Self::Bot => {
-                "SELECT b.id FROM bots b LEFT JOIN bot_metadata m ON m.bot_id=b.id
-                 WHERE b.provider<>'room' AND m.deleted_at IS NULL
-                   AND b.id<>COALESCE((SELECT bot_id FROM workbench_system_bot WHERE id=1),'')
-                   AND b.id<>COALESCE((SELECT value FROM app_settings WHERE key='cat_bot'),'')
-                 ORDER BY b.created_at,b.rowid"
-            }
-            Self::Group => {
-                "SELECT b.id FROM bots b LEFT JOIN bot_metadata m ON m.bot_id=b.id
-                 WHERE b.provider='room' AND m.deleted_at IS NULL ORDER BY b.created_at,b.rowid"
-            }
-            Self::Island => "SELECT id FROM islands WHERE kind IS NULL ORDER BY created_at,rowid",
-        };
-        let mut query = c.prepare(sql)?;
-        let rows = query.query_map([], |row| row.get(0))?;
-        rows.collect()
-    }
-}
-
 pub fn status(_a: &crate::App, c: &Connection) -> rusqlite::Result<Value> {
-    let bots = Kind::Bot.ids(c)?;
-    let groups = Kind::Group.ids(c)?;
-    let islands = Kind::Island.ids(c)?;
-    let counts = json!({"bots":bots.len(),"groups":groups.len(),"islands":islands.len()});
+    let counts = c.prepare_cached(
+        "SELECT count(*) FILTER (WHERE b.provider<>'room'
+                     AND b.id<>COALESCE((SELECT bot_id FROM workbench_system_bot WHERE id=1),'')
+                     AND b.id<>COALESCE((SELECT value FROM app_settings WHERE key='cat_bot'),'')),
+                count(*) FILTER (WHERE b.provider='room'),
+                (SELECT count(*) FROM islands WHERE kind IS NULL)
+         FROM bots b LEFT JOIN bot_metadata m ON m.bot_id=b.id WHERE m.deleted_at IS NULL"
+    )?.query_row([], |r| Ok(json!({
+        "bots": r.get::<_, i64>(0)?, "groups": r.get::<_, i64>(1)?, "islands": r.get::<_, i64>(2)?,
+    })))?;
     let items: Option<String> = c
         .query_row(
             "SELECT i.items FROM workbench_items i JOIN workbench_quota q ON q.owner=i.owner WHERE q.id=1",
@@ -138,14 +121,7 @@ pub fn status(_a: &crate::App, c: &Connection) -> rusqlite::Result<Value> {
     }))
 }
 
-pub fn inactive(_a: &crate::App, _c: &Connection, _kind: Kind) -> rusqlite::Result<Vec<String>> {
-    Ok(Vec::new())
-}
-
-pub fn sleeping(_a: &crate::App, _c: &Connection) -> rusqlite::Result<Vec<String>> {
-    Ok(Vec::new())
-}
-
+// The extension API still exposes these checks. Local workbenches have no plan cap.
 pub fn create(_a: &crate::App, _c: &Connection, _kind: Kind) -> Result<(), ApiError> {
     Ok(())
 }
@@ -156,36 +132,6 @@ pub fn execution(
     _bot: &str,
     _room: Option<&str>,
 ) -> Result<(), ApiError> {
-    Ok(())
-}
-
-pub fn task(_a: &crate::App, _c: &Connection, _bot: &str, _task: &str) -> Result<(), ApiError> {
-    Ok(())
-}
-
-pub async fn guard_run(
-    _a: &App,
-    _bot: &str,
-    _id: &str,
-    run: impl Future<Output = Result<(), String>>,
-) -> Result<(), String> {
-    run.await
-}
-
-pub fn stop_queued(c: &Connection, task: &str, reason: &str) -> rusqlite::Result<()> {
-    let tx = c.unchecked_transaction()?;
-    let changed = tx.execute(
-        "UPDATE tasks SET status='stopped',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
-         WHERE id=?1 AND status='queued'",
-        [task],
-    )?;
-    if changed == 1 {
-        event(&tx, task, "stopped", json!({"message":reason}))?;
-    }
-    tx.commit()
-}
-
-pub fn island(_a: &crate::App, _c: &Connection, _id: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
@@ -250,23 +196,31 @@ mod tests {
         assert!(create(&a, &c, Kind::Island).is_ok());
         assert!(execution(&a, &c, "b12", None).is_ok());
         assert!(execution(&a, &c, "b1", Some("g3")).is_ok());
-        assert!(island(&a, &c, "i6").is_ok());
-        assert!(sleeping(&a, &c).unwrap().is_empty());
-        assert!(inactive(&a, &c, Kind::Island).unwrap().is_empty());
+        c.execute(
+            "INSERT INTO bot_metadata(bot_id,deleted_at) VALUES('b1','gone'),('g2','gone')",
+            [],
+        )
+        .unwrap();
+        c.execute("UPDATE islands SET kind='mail' WHERE id='i1'", [])
+            .unwrap();
+        assert_eq!(
+            status(&a, &c).unwrap()["counts"],
+            json!({"bots":11,"groups":2,"islands":5})
+        );
     }
 
     #[test]
-    fn oss_quota_lifts_free_tier_limits() {
+    fn looks_follow_the_signed_in_owner_only() {
         let a = crate::solo_app();
         let c = fixture();
-        let info = status(&a, &c).unwrap();
-        assert_eq!(info["unlimited"], true);
-        assert_eq!(info["sleeping_bots"], json!([]));
-        assert_eq!(info["sleeping_groups"], json!([]));
-        assert_eq!(info["frozen_islands"], json!([]));
-        assert!(create(&a, &c, Kind::Bot).is_ok());
-        assert!(create(&a, &c, Kind::Group).is_ok());
-        assert!(create(&a, &c, Kind::Island).is_ok());
-        assert!(execution(&a, &c, "b12", None).is_ok());
+        owned(&c, "first", &[json!(APPEARANCE)]).unwrap();
+        for (id, expected) in [
+            (Some("first"), json!([APPEARANCE])),
+            (Some("second"), json!([])),
+            (None, json!([])),
+        ] {
+            owner(&c, id).unwrap();
+            assert_eq!(status(&a, &c).unwrap()["items"], expected);
+        }
     }
 }

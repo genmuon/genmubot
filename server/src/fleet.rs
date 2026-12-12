@@ -134,6 +134,7 @@ async fn overview(State(a): State<App>) -> ApiResult {
         })?
         .collect::<Result<Vec<_>, _>>()?;
     let mut bots = Vec::new();
+    let pending = approvals::pending_counts(&c)?;
     for (id, name, doing, queued, runs, provider) in rows {
         let (tokens, measured) = measured_today(&c, &id);
         let tokens_known = provider != "antigravity" || tokens > 0 || measured;
@@ -142,7 +143,7 @@ async fn overview(State(a): State<App>) -> ApiResult {
             "name": name,
             "doing": doing.map(|text| text.replace(['\r', '\n'], " ").chars().take(80).collect::<String>()),
             "queued": queued,
-            "waiting": approvals::pending_count(&c, &id)?,
+            "waiting": pending.get(&id).copied().unwrap_or_default(),
             "runs": runs,
             "tokens": tokens,
             "tokens_known": tokens_known,

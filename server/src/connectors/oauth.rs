@@ -927,7 +927,7 @@ impl Hub {
         // primary-scope check finish, neither a grant nor its proof touches the vault.
         let candidate = Hub::new(Store::memory());
         // An added server is known only to the hub whose vault holds it.
-        candidate.added.write().unwrap().push(c);
+        candidate.added.write().unwrap().insert(c.id, c);
         #[cfg(any(test, feature = "test-support"))]
         {
             *candidate.test_base.lock().unwrap() = self.test_base.lock().unwrap().clone();

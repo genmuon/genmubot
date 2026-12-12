@@ -23,11 +23,7 @@ pub async fn files(
     Query(query): Query<FileQuery>,
 ) -> ApiResult {
     check_central_bot_allowed(&a, &headers, &bot)?;
-    let project = {
-        let c = a.db.lock().unwrap();
-        quota::execution(&a, &c, &bot, None)?;
-        workspace(&a, &c, &bot)?
-    };
+    let project = workspace(&a, &a.db(), &bot)?;
     let dir = inside(&a, &project, &query.path)?;
     #[cfg(target_os = "linux")]
     let directory = if a.hooks.policy().member(&a).is_some() {
@@ -86,11 +82,7 @@ pub async fn file_download(
     Query(query): Query<FileQuery>,
 ) -> Result<Response, ApiError> {
     check_central_bot_allowed(&a, &headers, &bot)?;
-    let project = {
-        let c = a.db.lock().unwrap();
-        quota::execution(&a, &c, &bot, None)?;
-        workspace(&a, &c, &bot)?
-    };
+    let project = workspace(&a, &a.db(), &bot)?;
     let root = inside(&a, &project, "")?;
     let root = if a.hooks.policy().member(&a).is_some() {
         PathBuf::from(project)

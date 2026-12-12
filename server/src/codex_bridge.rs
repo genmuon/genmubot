@@ -866,15 +866,13 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
     Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
 }
 
-async fn write_all_cancellable<W, F>(
-    writer: &mut W,
-    bytes: &[u8],
+async fn cancellable_io<F>(
+    operation: impl std::future::Future<Output = std::io::Result<()>>,
     stop: &mut tokio::sync::watch::Receiver<bool>,
     mut policy_changed: std::pin::Pin<&mut F>,
     mut run_limit: std::pin::Pin<&mut tokio::time::Sleep>,
 ) -> Result<(), TurnError>
 where
-    W: tokio::io::AsyncWrite + Unpin,
     F: std::future::Future<Output = ()>,
 {
     tokio::select! {
@@ -882,26 +880,7 @@ where
         _ = stop.changed() => Err(TurnError::Stopped),
         _ = &mut policy_changed => Err(TurnError::PolicyChanged),
         _ = &mut run_limit => Err(TurnError::RunLimit),
-        res = writer.write_all(bytes) => res.map_err(|e| TurnError::Io(e.to_string())),
-    }
-}
-
-async fn flush_cancellable<W, F>(
-    writer: &mut W,
-    stop: &mut tokio::sync::watch::Receiver<bool>,
-    mut policy_changed: std::pin::Pin<&mut F>,
-    mut run_limit: std::pin::Pin<&mut tokio::time::Sleep>,
-) -> Result<(), TurnError>
-where
-    W: tokio::io::AsyncWrite + Unpin,
-    F: std::future::Future<Output = ()>,
-{
-    tokio::select! {
-        biased;
-        _ = stop.changed() => Err(TurnError::Stopped),
-        _ = &mut policy_changed => Err(TurnError::PolicyChanged),
-        _ = &mut run_limit => Err(TurnError::RunLimit),
-        res = writer.flush() => res.map_err(|e| TurnError::Io(e.to_string())),
+        res = operation => res.map_err(|e| TurnError::Io(e.to_string())),
     }
 }
 
@@ -1209,9 +1188,8 @@ impl WarmCodex {
             let mut step = Step::default();
             self.bridge.start_turn(&mut step, &json!(thread_id));
             for printed in &step.print {
-                write_all_cancellable(
-                    &mut out,
-                    format!("{printed}\n").as_bytes(),
+                cancellable_io(
+                    out.write_all(format!("{printed}\n").as_bytes()),
                     stop,
                     policy_changed.as_mut(),
                     run_limit.as_mut(),
@@ -1225,17 +1203,16 @@ impl WarmCodex {
 
         loop {
             for message in pending.drain(..) {
-                write_all_cancellable(
-                    &mut self.stdin,
-                    format!("{message}\n").as_bytes(),
+                cancellable_io(
+                    self.stdin.write_all(format!("{message}\n").as_bytes()),
                     stop,
                     policy_changed.as_mut(),
                     run_limit.as_mut(),
                 )
                 .await?;
             }
-            flush_cancellable(
-                &mut self.stdin,
+            cancellable_io(
+                self.stdin.flush(),
                 stop,
                 policy_changed.as_mut(),
                 run_limit.as_mut(),
@@ -1249,9 +1226,8 @@ impl WarmCodex {
                     _ = &mut policy_changed => return Err(TurnError::PolicyChanged),
                     _ = &mut run_limit => return Err(TurnError::RunLimit),
                     Some(stderr_line) = err_rx.recv() => {
-                        match write_all_cancellable(
-                            &mut err,
-                            format!("{stderr_line}\n").as_bytes(),
+                        match cancellable_io(
+                            err.write_all(format!("{stderr_line}\n").as_bytes()),
                             stop,
                             policy_changed.as_mut(),
                             run_limit.as_mut(),
@@ -1288,9 +1264,8 @@ impl WarmCodex {
                 self.initialized = true;
             }
             for printed in &step.print {
-                write_all_cancellable(
-                    &mut out,
-                    format!("{printed}\n").as_bytes(),
+                cancellable_io(
+                    out.write_all(format!("{printed}\n").as_bytes()),
                     stop,
                     policy_changed.as_mut(),
                     run_limit.as_mut(),
@@ -1311,9 +1286,8 @@ impl WarmCodex {
                             _ = &mut policy_changed => return Err(TurnError::PolicyChanged),
                             _ = &mut run_limit => return Err(TurnError::RunLimit),
                             Some(stderr_line) = err_rx.recv() => {
-                                match write_all_cancellable(
-                                    &mut err,
-                                    format!("{stderr_line}\n").as_bytes(),
+                                match cancellable_io(
+                                    err.write_all(format!("{stderr_line}\n").as_bytes()),
                                     stop,
                                     policy_changed.as_mut(),
                                     run_limit.as_mut(),
@@ -1340,9 +1314,8 @@ impl WarmCodex {
                         }
                     }
                     while let Ok(stderr_line) = err_rx.try_recv() {
-                        match write_all_cancellable(
-                            &mut err,
-                            format!("{stderr_line}\n").as_bytes(),
+                        match cancellable_io(
+                            err.write_all(format!("{stderr_line}\n").as_bytes()),
                             stop,
                             policy_changed.as_mut(),
                             run_limit.as_mut(),
@@ -1353,8 +1326,8 @@ impl WarmCodex {
                             Err(e) => return Err(e),
                         }
                     }
-                    match flush_cancellable(
-                        &mut out,
+                    match cancellable_io(
+                        out.flush(),
                         stop,
                         policy_changed.as_mut(),
                         run_limit.as_mut(),
@@ -1364,8 +1337,8 @@ impl WarmCodex {
                         Ok(()) | Err(TurnError::Io(_)) => {}
                         Err(e) => return Err(e),
                     }
-                    match flush_cancellable(
-                        &mut err,
+                    match cancellable_io(
+                        err.flush(),
                         stop,
                         policy_changed.as_mut(),
                         run_limit.as_mut(),
@@ -1381,9 +1354,8 @@ impl WarmCodex {
                 }
                 Some(false) => {
                     while let Ok(stderr_line) = err_rx.try_recv() {
-                        match write_all_cancellable(
-                            &mut err,
-                            format!("{stderr_line}\n").as_bytes(),
+                        match cancellable_io(
+                            err.write_all(format!("{stderr_line}\n").as_bytes()),
                             stop,
                             policy_changed.as_mut(),
                             run_limit.as_mut(),
@@ -1394,15 +1366,15 @@ impl WarmCodex {
                             Err(e) => return Err(e),
                         }
                     }
-                    let _ = flush_cancellable(
-                        &mut out,
+                    let _ = cancellable_io(
+                        out.flush(),
                         stop,
                         policy_changed.as_mut(),
                         run_limit.as_mut(),
                     )
                     .await;
-                    let _ = flush_cancellable(
-                        &mut err,
+                    let _ = cancellable_io(
+                        err.flush(),
                         stop,
                         policy_changed.as_mut(),
                         run_limit.as_mut(),

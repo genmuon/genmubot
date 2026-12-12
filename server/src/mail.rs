@@ -91,11 +91,12 @@ fn from_fields(fields: &BTreeMap<String, String>) -> Result<Account, String> {
     })
 }
 fn saved(store: &Store, id: &str) -> Result<Account, String> {
-    let saved = store
-        .get(&key(id))
-        .filter(|e| e.fields.contains_key("password"))
-        .ok_or("这个邮箱还没有登录")?;
-    from_fields(&saved.fields)
+    store.with_entry(&key(id), |entry| {
+        let saved = entry
+            .filter(|e| e.fields.contains_key("password"))
+            .ok_or("这个邮箱还没有登录")?;
+        from_fields(&saved.fields)
+    })
 }
 /// Ready to talk to its servers: a Google or Microsoft sign-in fetches a live token each time.
 async fn account(a: &crate::App, hub: &Hub, id: &str) -> Result<Account, String> {
@@ -552,11 +553,10 @@ fn newest(list: &mut [Value]) {
     list.sort_by(|a, b| b["date"].as_str().cmp(&a["date"].as_str()));
 }
 fn matches(item: &Value, q: &str) -> bool {
-    let q = q.to_lowercase();
     ["from", "subject"].iter().any(|k| {
         item[k]
             .as_str()
-            .is_some_and(|v| v.to_lowercase().contains(&q))
+            .is_some_and(|v| v.to_lowercase().contains(q))
     })
 }
 
@@ -672,7 +672,8 @@ async fn list(
     newest(&mut items);
     let more = match q {
         Some(q) => {
-            items.retain(|item| matches(item, q));
+            let q = q.to_lowercase();
+            items.retain(|item| matches(item, &q));
             items.drain(..skip.min(items.len()));
             items.len() > PAGE
         }
@@ -1404,7 +1405,11 @@ async fn letter(
             .references(format!("<{id}>"));
     }
     let mut text = body["text"].as_str().unwrap_or_default().to_owned();
-    let mut html = mail_html(body).and_then(Value::as_str).map(str::to_owned);
+    // Only an owner can compose rich text. Apply the same rule when replaying a saved request.
+    let mut html = match caller {
+        Caller::Owner(_) => mail_html(body).and_then(Value::as_str).map(str::to_owned),
+        Caller::Bot(..) => None,
+    };
     if signed && !a.signature.trim().is_empty() {
         let signature = a.signature.trim();
         text = format!("{}\n\n-- \n{signature}", text.trim_end());
@@ -1796,8 +1801,8 @@ pub fn accounts(store: &Store) -> Vec<Value> {
         .ids("mail:")
         .into_iter()
         .filter_map(|k| {
-            let id = k.strip_prefix("mail:")?.to_owned();
-            let a = saved(store, &id).ok()?;
+            let id = k.strip_prefix("mail:")?;
+            let a = saved(store, id).ok()?;
             Some(
                 json!({"id": id, "address": a.address, "protocol": if a.pop {"pop"} else {"imap"}}),
             )
@@ -1832,9 +1837,9 @@ fn status(store: &Store, island: &str) -> Value {
 }
 /// Gmail has been connected in Settings, so a mail island can sign in with it instead of a password.
 fn google_connected(store: &Store) -> bool {
-    store
-        .get("google")
-        .is_some_and(|e| e.fields.contains_key("refresh_token"))
+    store.with_entry("google", |e| {
+        e.is_some_and(|e| e.fields.contains_key("refresh_token"))
+    })
 }
 /// Which bots may use this mailbox. Until the owner says, the Main Bot and the mailbox's own
 /// mail assistant: a bot made for something else has no business in the owner's mail.
@@ -1880,41 +1885,35 @@ pub fn marks_only(r: &Request) -> bool {
 fn mail_html(body: &Value) -> Option<&Value> {
     body.get("html").filter(|html| !html.is_null())
 }
-/// The mailbox list shared by discovery and the accounts route; hidden counts exclude frozen grants.
+/// The mailbox list and withheld count shared by discovery and the accounts route.
 pub fn accounts_for_bot(
-    a: &crate::App,
+    _a: &crate::App,
     c: &Connection,
     store: &Store,
     bot: &str,
 ) -> (Vec<Value>, usize) {
-    let mut visible = Vec::new();
-    let mut withheld = 0;
-    for mailbox in accounts(store) {
-        if let Some(id) = mailbox["id"].as_str() {
-            if !grantees(c, store, id).iter().any(|grantee| grantee == bot) {
-                withheld += 1;
-            } else if quota::island(a, c, id).is_ok() {
-                visible.push(mailbox);
-            }
-        }
-    }
+    let mut visible = accounts(store);
+    let total = visible.len();
+    visible.retain(|mailbox| {
+        mailbox["id"]
+            .as_str()
+            .is_some_and(|id| grantees(c, store, id).iter().any(|grantee| grantee == bot))
+    });
+    let withheld = total - visible.len();
     (visible, withheld)
 }
 
 /// What a bot gets before its request reaches a mailbox: its own list of mailboxes, or a no.
 pub fn mailbox_permitted(
-    a: &crate::App,
+    _a: &crate::App,
     c: &Connection,
     store: &Store,
     bot: &str,
     path: &str,
 ) -> Result<(), String> {
     let island = path.trim_matches('/').split('/').next().unwrap_or_default();
-    if island == "accounts" {
-        return Ok(());
-    }
-    if grantees(c, store, island).iter().any(|b| b == bot) {
-        quota::island(a, c, island).map_err(|error| error.1)
+    if island == "accounts" || grantees(c, store, island).iter().any(|b| b == bot) {
+        Ok(())
     } else {
         Err(
             "主人没让这个 Bot 用这个邮箱。要用的话，请主人到这个 Bot 的设置、权限和连接里打开"
@@ -1997,7 +1996,7 @@ async fn grant_route(
     }
     {
         let c = a.db.lock().unwrap();
-        is_mail(&a, &c, &island)?;
+        mail_exists(&c, &island)?;
         bot_workbench::bot(&a, &c, &bot)?;
         let store = &a.connectors.store;
         saved(store, &island).map_err(bad)?;
@@ -2042,11 +2041,7 @@ async fn dispatch(
         .and_then(Value::as_str)
         .filter(|f| !f.is_empty())
         .unwrap_or("INBOX");
-    let mut body = r.body.clone().unwrap_or(Value::Null);
-    // Pending Bot requests from before rich text may carry the previously unused field.
-    if !matches!(caller, Caller::Owner(_)) && mail_html(&body).is_some() {
-        body["html"] = Value::Null;
-    }
+    let body = r.body.as_ref().unwrap_or(&Value::Null);
     let data = match (r.method.as_str(), parts.as_slice()) {
         ("GET", ["accounts"]) => json!(accounts(store)),
         ("GET", [id, "status"]) => status(store, id),
@@ -2109,16 +2104,16 @@ async fn dispatch(
         ("POST", [id, action @ ("send" | "drafts")]) => {
             let acct = account(a, hub, id).await?;
             let result = if *action == "send" {
-                send(&acct, folder, &body, caller).await?
+                send(&acct, folder, body, caller).await?
             } else {
-                draft(&acct, folder, &body, caller).await?
+                draft(&acct, folder, body, caller).await?
             };
             changed(&acct);
             result
         }
         ("PATCH", [id, "messages", m]) => {
             let acct = account(a, hub, id).await?;
-            let result = change(a, &acct, folder, m, &body).await?;
+            let result = change(a, &acct, folder, m, body).await?;
             changed(&acct);
             result
         }
@@ -2134,7 +2129,9 @@ async fn dispatch(
         }
         _ => return Err(format!("邮箱不支持这个请求。{HINT}")),
     };
-    Ok(json!({"status": 200, "data": data, "truncated": false}))
+    let mut response = json!({"status": 200, "truncated": false});
+    response["data"] = data;
+    Ok(response)
 }
 
 /// How often each mailbox has been changed through this backend, by the owner on any device
@@ -2230,10 +2227,6 @@ fn keep(
     })
 }
 
-fn is_mail(a: &crate::App, c: &Connection, island: &str) -> Result<(), ApiError> {
-    quota::island(a, c, island)?;
-    mail_exists(c, island)
-}
 fn mail_exists(c: &Connection, island: &str) -> Result<(), ApiError> {
     let kind: Option<String> = c
         .query_row("SELECT kind FROM islands WHERE id=?1", [island], |r| {
@@ -2245,19 +2238,8 @@ fn mail_exists(c: &Connection, island: &str) -> Result<(), ApiError> {
         .then_some(())
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "找不到这个邮箱挂件".into()))
 }
-pub async fn login_route(
-    State(a): State<App>,
-    Path(island): Path<String>,
-    Json(fields): Json<BTreeMap<String, String>>,
-) -> ApiResult {
-    is_mail(&a, &a.db.lock().unwrap(), &island)?;
-    let keys = [
-        "protocol", "address", "user", "password", "in_host", "in_port", "out_host", "out_port",
-    ];
-    if fields.keys().any(|k| !keys.contains(&k.as_str())) {
-        return Err(bad("未知的字段"));
-    }
-    let address = sign_in(&a, &a.connectors, &island, fields)
+async fn connect_mailbox(a: &App, island: &str, fields: BTreeMap<String, String>) -> ApiResult {
+    let address = sign_in(a, &a.connectors, island, fields)
         .await
         .map_err(bad)?;
     let c = a.db.lock().unwrap();
@@ -2265,7 +2247,21 @@ pub async fn login_route(
         "UPDATE islands SET name=?2 WHERE id=?1",
         params![island, address.chars().take(24).collect::<String>()],
     )?;
-    Ok(Json(islands::list(&a, &c, None)?))
+    Ok(Json(islands::list(a, &c, None)?))
+}
+pub async fn login_route(
+    State(a): State<App>,
+    Path(island): Path<String>,
+    Json(fields): Json<BTreeMap<String, String>>,
+) -> ApiResult {
+    mail_exists(&a.db.lock().unwrap(), &island)?;
+    let keys = [
+        "protocol", "address", "user", "password", "in_host", "in_port", "out_host", "out_port",
+    ];
+    if fields.keys().any(|k| !keys.contains(&k.as_str())) {
+        return Err(bad("未知的字段"));
+    }
+    connect_mailbox(&a, &island, fields).await
 }
 /// The owner's own hand on the mailbox: same requests as a bot's, without waiting for approval.
 pub async fn owner_route(
@@ -2275,7 +2271,7 @@ pub async fn owner_route(
     Query(query): Query<BTreeMap<String, Value>>,
     body: Option<Json<Value>>,
 ) -> ApiResult {
-    is_mail(&a, &a.db.lock().unwrap(), &island)?;
+    mail_exists(&a.db.lock().unwrap(), &island)?;
     let r = Request {
         connector: CONNECTOR.into(),
         method: method.to_string(),
@@ -2283,10 +2279,10 @@ pub async fn owner_route(
         query,
         body: body.map(|Json(b)| b),
     };
-    let reply = dispatch(&a, &a.connectors, &r, Caller::Owner(&a))
+    let mut reply = dispatch(&a, &a.connectors, &r, Caller::Owner(&a))
         .await
         .map_err(bad)?;
-    let data = reply["data"].clone();
+    let data = reply["data"].take();
     Ok(Json(if rest == "status" {
         living(
             &a,
@@ -2332,7 +2328,7 @@ async fn page_route(
     Query(query): Query<BTreeMap<String, String>>,
 ) -> Result<Response, ApiError> {
     use axum::http::header;
-    is_mail(&a, &a.db.lock().unwrap(), &island)?;
+    mail_exists(&a.db.lock().unwrap(), &island)?;
     let folder = query.get("folder").map_or("INBOX", String::as_str);
     let account = account(&a, &a.connectors, &island).await.map_err(bad)?;
     let page = page(&again(&account, folder, &id).await.map_err(bad)?)
@@ -2354,7 +2350,7 @@ async fn page_route(
 }
 /// Signs in with the Gmail account connected in Settings: no app password.
 async fn google_route(State(a): State<App>, Path(island): Path<String>) -> ApiResult {
-    is_mail(&a, &a.db.lock().unwrap(), &island)?;
+    mail_exists(&a.db.lock().unwrap(), &island)?;
     let profile = a
         .connectors
         .request(
@@ -2384,15 +2380,7 @@ async fn google_route(State(a): State<App>, Path(island): Path<String>) -> ApiRe
     ]
     .map(|(k, v)| (k.to_owned(), v.to_owned()))
     .into();
-    let address = sign_in(&a, &a.connectors, &island, fields)
-        .await
-        .map_err(bad)?;
-    let c = a.db.lock().unwrap();
-    c.execute(
-        "UPDATE islands SET name=?2 WHERE id=?1",
-        params![island, address.chars().take(24).collect::<String>()],
-    )?;
-    Ok(Json(islands::list(&a, &c, None)?))
+    connect_mailbox(&a, &island, fields).await
 }
 pub async fn logout_route(State(a): State<App>, Path(island): Path<String>) -> ApiResult {
     mail_exists(&a.db.lock().unwrap(), &island)?;
@@ -2416,7 +2404,7 @@ pub async fn settings_route(
     Path(island): Path<String>,
     Json(s): Json<Setup>,
 ) -> ApiResult {
-    is_mail(&a, &a.db.lock().unwrap(), &island)?;
+    mail_exists(&a.db.lock().unwrap(), &island)?;
     let store = &a.connectors.store;
     saved(store, &island).map_err(bad)?;
     let roles = ["inbox", "sent", "drafts", "junk", "archive", "trash"];
@@ -2462,7 +2450,7 @@ pub async fn attachment_route(
     Path((island, id, n)): Path<(String, String, String)>,
     Query(query): Query<BTreeMap<String, String>>,
 ) -> Result<Response, ApiError> {
-    is_mail(&a, &a.db.lock().unwrap(), &island)?;
+    mail_exists(&a.db.lock().unwrap(), &island)?;
     let folder = query.get("folder").map_or("INBOX", String::as_str);
     let account = account(&a, &a.connectors, &island).await.map_err(bad)?;
     let (_, bytes) = attachment(&account, folder, &id, &n).await.map_err(bad)?;
@@ -2541,9 +2529,8 @@ impl WatchBinding {
                 .all(|key| fields.get(*key) == self.sign_in.get(*key))
             && explicit_grantees(fields)
                 .is_none_or(|mut bots| bots.any(|bot| bot == self.bot.as_str()))
-            && is_mail(a, c, island).is_ok()
+            && mail_exists(c, island).is_ok()
             && bot_workbench::bot(a, c, &self.bot).is_ok()
-            && quota::execution(a, c, &self.bot, None).is_ok()
     }
 }
 
@@ -2613,7 +2600,7 @@ pub fn client_mail(a: &App, bot: &str, task: &str, id: &str) -> Result<ClientMai
                     !account.pop && watch_fingerprint(&account) == batch.fingerprint
                 })
         });
-    if !current || is_mail(a, &c, &batch.mailbox).is_err() {
+    if !current || mail_exists(&c, &batch.mailbox).is_err() {
         return Err(denied());
     }
     let letter = batch
@@ -2637,7 +2624,7 @@ fn current_inbox_account(a: &App, island: &str, fingerprint: &str) -> Option<Acc
     (!account.pop
         && watch_fingerprint(&account) == fingerprint
         && a.hooks.policy().accepting_work(a)
-        && is_mail(a, &a.db(), island).is_ok())
+        && mail_exists(&a.db(), island).is_ok())
     .then_some(account)
 }
 
@@ -2912,7 +2899,7 @@ async fn keeps_clients(a: &App) -> bool {
 /// A bot that looks after this one mailbox. Made once; asked again, it is the same bot.
 /// Once the owner deletes it, the next one starts fresh: new id, new workspace, no memory of it.
 pub async fn bot_route(State(a): State<App>, Path(island): Path<String>) -> ApiResult {
-    is_mail(&a, &a.db.lock().unwrap(), &island)?;
+    mail_exists(&a.db.lock().unwrap(), &island)?;
     let store = &a.connectors.store;
     let address = saved(store, &island).map_err(bad)?.address;
     let known = store
@@ -4705,6 +4692,11 @@ pub mod tests {
         assert!(sent.contains("multipart/alternative"));
         assert!(sent.contains("<p><b>hi</b></p><p>-- <br>Ann &lt;QA&gt;</p>"));
         assert!(sent.contains("hi\r\n\r\n-- \r\nAnn <QA>"));
+        let from_bot = letter(&acct, "INBOX", &body, true, Caller::Bot(&a, "b"))
+            .await
+            .unwrap()
+            .formatted();
+        assert!(!String::from_utf8_lossy(&from_bot).contains("multipart/alternative"));
         // Plain words stay one plain part.
         let plain = letter(
             &acct,
