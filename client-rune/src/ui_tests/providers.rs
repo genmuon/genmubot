@@ -59,6 +59,61 @@ fn api_key_sync_is_explicit_and_remote_api_edits_stay_on_the_selected_node() {
 }
 
 #[test]
+fn a_draft_key_cannot_sync_an_older_saved_value() {
+    let mut s = provider_state();
+    let source = s.panel_cache.get_mut("/providers").unwrap();
+    source["presets"] = json!([{"id":"openai","name":"OpenAI","engine":"codex"}]);
+    source["vendors"] = json!([{"id":"openai","name":"OpenAI","engine":"codex","has_key":true}]);
+    s.put(
+        "/computers",
+        json!({"computers":[{"id":"primary"},{"id":"desk","name":"Desk","online":true}]}),
+    );
+    s.ed("providers-open", "openai");
+    s.ed("vendor-sync-done-openai", "desk");
+    let mut rt = runtime(s, (1180.0, 800.0));
+    assert!(rt.has_text("API Key 已同步到 Desk"));
+    set_ed(&mut rt, "vendor-key-openai", "fixture-draft");
+    assert!(!rt.shows("fixture-draft") && rt.no("vendor-sync-done"));
+    rt.tap_key("provider-more-trigger");
+    assert_texts(&rt, &["同步到节点", "请先保存更改"]);
+    rt.tap_key("vendor-sync-openai");
+    assert!(rt.no("vendor-sync-dialog") && rt.state.actions.is_empty());
+    set_ed(&mut rt, "vendor-key-openai", "");
+    rt.tap_key("vendor-sync-openai");
+    assert!(rt.has("vendor-sync-dialog"));
+    // The dialog must recheck the source even if it was clean when the picker opened.
+    set_ed(&mut rt, "vendor-key-openai", "fixture-newer");
+    rt.tap_key("vendor-sync-confirm");
+    assert!(rt.state.actions.is_empty());
+}
+
+#[test]
+fn sync_waits_for_a_custom_vendors_new_endpoint_and_uses_only_the_saved_source() {
+    let mut s = provider_state();
+    let source = s.panel_cache.get_mut("/providers").unwrap();
+    source["vendors"] = json!([{
+        "id":"relay","engine":"codex","name":"Relay","has_key":true,"base_url":"https://relay.example/v1"
+    }]);
+    s.put(
+        "/computers",
+        json!({"computers":[{"id":"primary"},{"id":"desk","name":"Desk","online":true}]}),
+    );
+    s.ed("providers-open", "relay");
+    s.ed("vendor-url-relay", "https://updated.example/v1");
+    let mut rt = runtime(s, (1180.0, 800.0));
+    rt.tap_key("provider-more-trigger");
+    assert!(rt.has_text("请先保存更改"));
+    rt.tap_key("vendor-sync-relay");
+    assert!(rt.no("vendor-sync-dialog") && rt.state.actions.is_empty());
+    set_ed(&mut rt, "vendor-url-relay", "https://relay.example/v1");
+    rt.clicks(&["vendor-sync-relay", "vendor-sync-confirm"]);
+    assert_eq!(
+        last_provider_op(&rt),
+        ("relay", "sync-key", Some("desk"), &json!({}))
+    );
+}
+
+#[test]
 fn an_old_copy_of_the_primarys_vendor_says_so_on_its_computer_and_syncs_again_in_one_press() {
     let mut s = provider_state();
     let source = s.panel_cache.get_mut("/providers").unwrap();
@@ -81,13 +136,33 @@ fn an_old_copy_of_the_primarys_vendor_says_so_on_its_computer_and_syncs_again_in
 
     pick_computer(&mut rt, "studio");
     assert!(rt.has("vendor-stale"));
-    rt.clicks(&["provider-more-trigger", "vendor-resync-openrouter"]);
+    set_ed(&mut rt, "vendor-key-openrouter", "fixture-node");
+    rt.tap_key("provider-more-trigger");
+    assert!(rt.has_text("请先保存更改"));
+    rt.tap_key("vendor-resync-openrouter");
+    assert!(!has_action(&rt, |a| matches!(
+        a,
+        Action::ProviderOperation { .. }
+    )));
+    set_ed(&mut rt, "vendor-key-openrouter", "");
+    rt.tap_key("vendor-resync-openrouter");
     assert_eq!(
         last_provider_op(&rt),
         ("openrouter", "sync-key", Some("studio"), &json!({}))
     );
 
     rt.clear();
+    rt.upd(|s| {
+        s.ed("vendor-sync-done-openrouter", "studio");
+        s.panel_cache.get_mut("/providers?computer=studio").unwrap()["vendors"][0]["stale"] =
+            false.into();
+    });
+    assert!(rt.has_text("API Key 已同步到 Studio"));
+    rt.upd(|s| {
+        s.panel_cache.get_mut("/providers?computer=studio").unwrap()["vendors"][0]["stale"] =
+            true.into()
+    });
+    assert!(rt.no("vendor-sync-done"));
     rt.tap_key("providers-back");
     assert!(rt.has("vendor-stale-mark-openrouter"));
     rt.hidden(&["vendor-stale-mark-deepseek", "vendor-stale-mark-openai"]);
@@ -405,6 +480,131 @@ fn a_long_model_list_runs_two_across_on_a_wide_card_and_one_on_a_narrow_card_or_
 }
 
 #[test]
+fn provider_groups_put_configured_entries_first_and_report_actual_visibility() {
+    let mut s = provider_state();
+    let data = s.panel_cache.get_mut("/providers").unwrap();
+    data["providers"] = json!([
+        {"id":"cursor","name":"Cursor","installed":false},
+        {"id":"opencode","name":"OpenCode","installed":true,"account":null,"signed_in":true,"free":true},
+        {"id":"antigravity","name":"Antigravity","installed":true,"account":null,"signed_in":true}
+    ]);
+    data["presets"] = json!([
+        {"id":"anthropic","name":"Anthropic","engine":"claude"},
+        {"id":"openai","name":"OpenAI","engine":"codex"}
+    ]);
+    data["vendors"] = json!([{
+        "id":"openai","name":"OpenAI","engine":"codex","has_key":true,
+        "hidden":["one","two","legacy"],
+        "models":[{"id":"one"},{"id":"two"},{"id":"legacy","listed":false}]
+    }]);
+    let mut rt = runtime(s, (1180.0, 800.0));
+    for (first, last) in [
+        ("provider-toggle-opencode", "provider-toggle-cursor"),
+        ("vendor-toggle-openai", "vendor-toggle-anthropic"),
+    ] {
+        assert!(rect(&rt, first)[1] < rect(&rt, last)[1]);
+    }
+    assert_texts(&rt, &["免费模型可用", "可用", "已显示 0 / 2"]);
+    assert!(!rt.has_text("已登录"));
+    rt.tap_key("vendor-toggle-openai");
+    assert!(rt.has_text("已显示 0 / 2") && rt.no("provider-preferred-openai-trigger"));
+    assert_eq!(
+        all_texts(&rt)
+            .iter()
+            .filter(|name| *name == "OpenAI")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn only_the_actual_shared_default_is_marked_and_nodes_keep_their_own_preference() {
+    let mut s = provider_state();
+    s.boot["team"] = json!({"admin":true});
+    let data = s.panel_cache.get_mut("/providers").unwrap();
+    data["default_model"] = json!({"vendor":"openai","model":"two"});
+    data["presets"] = json!([
+        {"id":"openai","name":"OpenAI","engine":"codex"},
+        {"id":"anthropic","name":"Anthropic","engine":"claude"}
+    ]);
+    data["vendors"] = json!([
+        {"id":"openai","name":"OpenAI","has_key":true,"team_revision":"fixture","models":[{"id":"one"},{"id":"two"}]},
+        {"id":"anthropic","name":"Anthropic","has_key":true,"team_revision":"fixture","models":[{"id":"three"}]}
+    ]);
+    let mut node = data.clone();
+    node["node_vendors"] = json!(true);
+    s.put("/providers?computer=desk", node);
+    s.put(
+        "/computers",
+        json!({"computers":[{"id":"primary"},{"id":"desk","name":"Desk","online":true}]}),
+    );
+    let mut rt = runtime(s, (1180.0, 800.0));
+    assert_eq!(
+        all_texts(&rt)
+            .iter()
+            .filter(|name| *name == "团队默认")
+            .count(),
+        1
+    );
+    rt.tap_key("vendor-toggle-openai");
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("two")
+                && e.path.contains("provider-preferred-openai-trigger"))
+    );
+    rt.clicks(&["providers-back", "vendor-toggle-anthropic"]);
+    assert_texts(&rt, &["设为团队默认", "已开放 1 / 1"]);
+    rt.clicks(&["provider-preferred-anthropic-trigger", "option0"]);
+    let (id, op, _, body) = last_provider_op(&rt);
+    assert_eq!((id, op), ("anthropic", "choices"));
+    assert_eq!(body["preferred"], "three");
+    assert_eq!(body["team_revision"], "fixture");
+    rt.clear();
+    pick_computer(&mut rt, "desk");
+    // The same detail is still open, but choices now apply to the node.
+    assert_texts(&rt, &["首选模型", "已显示 1 / 1"]);
+    assert!(!rt.has_text("团队默认"));
+}
+
+#[test]
+fn filtered_bulk_actions_only_affect_matches_and_keep_the_total_at_phone_width() {
+    let mut s = provider_state();
+    let provider = &mut s.panel_cache.get_mut("/providers").unwrap()["providers"][0];
+    provider["models"] = (0..14).map(|i| json!({"id":format!("m{i}")})).collect();
+    provider["hidden"] = json!(["m1", "m5"]);
+    s.ed("settings-mobile-reading", "on");
+    s.ed("providers-open", "codex");
+    s.ed("provider-filter-codex", "m1");
+    let mut rt = runtime(s, (380.0, 780.0));
+    assert_texts(&rt, &["已显示 12 / 14", "显示结果", "隐藏结果"]);
+    for key in [
+        "provider-preferred-codex-trigger",
+        "provider-count-codex",
+        "field-provider-filter-codex",
+        "provider-codex-show-all",
+        "provider-codex-hide-all",
+    ] {
+        let bounds = rect(&rt, key);
+        assert!(
+            bounds[0] >= 12.0 && bounds[0] + bounds[2] <= 368.0,
+            "{key} {bounds:?}"
+        );
+    }
+    let field = rect(&rt, "field-provider-filter-codex");
+    let buttons = rect(&rt, "provider-codex-hide-all");
+    assert!(field[1] >= buttons[1] + buttons[3]);
+    rt.tap_key("provider-codex-show-all");
+    assert_eq!(last_provider_op(&rt).3["hidden"], json!(["m5"]));
+    rt.clear();
+    rt.tap_key("provider-codex-hide-all");
+    assert_eq!(
+        last_provider_op(&rt).3["hidden"],
+        json!(["m1", "m5", "m10", "m11", "m12", "m13"])
+    );
+}
+
+#[test]
 fn a_team_primary_shows_the_default_provider_and_every_cli_as_it_is() {
     // Whether Bots may run a CLI is the model menu's to say; this page only shows the CLI.
     let mut s = provider_state();
@@ -541,7 +741,8 @@ fn opencode_console_key_is_masked_and_cleared_on_cancel_or_save() {
     context_already_read(&mut s);
     s.ed("providers-open", "opencode");
     let mut rt = runtime(s, (1180.0, 800.0));
-    assert!(rt.has_text("未登录"));
+    assert_texts(&rt, &["免费模型可用", "登录 Console"]);
+    assert!(!rt.has_text("未登录") && !rt.has_text("已登录"));
     rt.clicks(&[
         "provider-login-opencode",
         "provider-key-opencode/value/input",

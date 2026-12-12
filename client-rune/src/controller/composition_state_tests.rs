@@ -526,6 +526,24 @@ fn an_old_model_catalogue_receipt_cannot_replace_the_new_node_read() {
 }
 
 #[test]
+fn a_sync_receipt_names_its_target_until_the_source_changes() {
+    let (mut state, _, _) = connected();
+    let saved = |operation: &str, computer: Option<&str>| Event::ProviderSaved {
+        session: 0,
+        id: "openai".into(),
+        operation: operation.into(),
+        new_vendor: false,
+        computer: computer.map(str::to_owned),
+        code_job: None,
+    };
+    let mut tx = Tx::default();
+    apply(&mut state, saved("sync-key", Some("studio")), &mut tx);
+    assert_eq!(state.edits["vendor-sync-done-openai"].text, "studio");
+    apply(&mut state, saved("vendor-save", None), &mut tx);
+    assert!(!state.edits.contains_key("vendor-sync-done-openai"));
+}
+
+#[test]
 fn an_old_provider_code_receipt_cannot_clear_a_new_sessions_input() {
     let (mut state, _, _) = connected();
     let key = "provider-code-codex";

@@ -483,8 +483,14 @@ pub(crate) fn chat_only(bot: &Value) -> bool {
 
 #[derive(PartialEq, Eq)]
 pub(crate) enum CatalogueRead {
-    Pending(u64),
+    Pending { read: u64, retry: bool },
     Failed(String),
+}
+
+impl CatalogueRead {
+    pub(crate) fn stale(&self) -> bool {
+        matches!(self, Self::Failed(_) | Self::Pending { retry: true, .. })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2677,7 +2683,7 @@ impl State {
         if !self.ready
             || matches!(
                 self.chat_model_reads.get(&path),
-                Some(CatalogueRead::Pending(_))
+                Some(CatalogueRead::Pending { .. })
             )
             || (!refresh
                 && (self.panel_cache.contains_key(&path)
@@ -2687,9 +2693,22 @@ impl State {
         }
         self.chat_model_read = self.chat_model_read.wrapping_add(1);
         let read = self.chat_model_read;
+        let retry = self
+            .chat_model_reads
+            .get(&path)
+            .is_some_and(CatalogueRead::stale);
         self.chat_model_reads
-            .insert(path.clone(), CatalogueRead::Pending(read));
+            .insert(path.clone(), CatalogueRead::Pending { read, retry });
         self.dispatch(Action::ReadChatModels { path, read });
+    }
+
+    /// A failed catalogue stays read-only until a retry actually succeeds.
+    pub(crate) fn stale_chat_models(&self, bot: &str) -> bool {
+        !self.chat_model_reads.is_empty()
+            && self
+                .chat_model_reads
+                .get(&self.providers_path(Some(bot)))
+                .is_some_and(CatalogueRead::stale)
     }
 
     /// `bot`'s models as last read; a team Bot's are never one's own.

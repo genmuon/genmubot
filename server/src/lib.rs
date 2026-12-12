@@ -2456,7 +2456,7 @@ fn claim_and_plan_turn(
             }
         }
     }
-    let mentions = bot_workbench::mentions::for_task(&c, id);
+    let mentions = bot_workbench::mentions::for_run(a, &c, id);
     let mention_check = mentions
         .as_ref()
         .map_err(Clone::clone)

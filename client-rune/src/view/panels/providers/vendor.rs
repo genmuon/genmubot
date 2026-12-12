@@ -33,6 +33,47 @@ fn valid_loopback_url(value: &str) -> bool {
 const ISOLATED_PRESETS: &str = "个人主服务器上的团队 Bot 只支持 Codex 预设供应商";
 pub(super) const STALE: &str = "这台电脑上的是旧的";
 
+pub(super) const SAVE_FIRST: &str = "请先保存更改";
+
+/// Sync references the saved source, never the current form or a dedicated target key.
+pub(super) fn pending_changes(s: &State, id: &str) -> bool {
+    if s.edits
+        .get(&format!("vendor-key-{id}"))
+        .is_some_and(|edit| !edit.text.is_empty())
+    {
+        return true;
+    }
+    let Some(saved) = s.providers_data()["vendors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|v| v["id"] == id)
+    else {
+        return true;
+    };
+    [("name", "name"), ("engine", "engine"), ("url", "base_url")]
+        .into_iter()
+        .any(|(field, property)| {
+            s.edits
+                .get(&format!("vendor-{field}-{id}"))
+                .is_some_and(|edit| {
+                    edit.text.trim() != saved[property].as_str().unwrap_or_default()
+                })
+        })
+}
+
+pub(super) fn error(vendor: &Value) -> Option<String> {
+    let error = vendor["error"].as_str().filter(|v| !v.is_empty())?;
+    let error = error.strip_suffix("，请手动添加模型").unwrap_or(error);
+    Some(genmubot_client_core::i18n::t_server(
+        if error == "模型列表为空" {
+            "这个地址没有模型列表"
+        } else {
+            error
+        },
+    ))
+}
+
 pub(super) fn row(
     s: &State,
     k: &Kit,
@@ -46,11 +87,6 @@ pub(super) fn row(
         .or(vendor)
         .and_then(|v| v["id"].as_str())
         .unwrap_or("new");
-    let fallback = tr("自定义");
-    let name = preset
-        .or(vendor)
-        .and_then(|v| v["name"].as_str())
-        .unwrap_or(&fallback);
     let engine = preset
         .or(vendor)
         .and_then(|v| v["engine"].as_str())
@@ -84,17 +120,7 @@ pub(super) fn row(
     let direct_api = crate::composition::models::direct_api_engine(effective_engine);
     let cli = providers.iter().find(|p| p["id"] == effective_engine);
     let status = vendor
-        .and_then(|v| v["error"].as_str())
-        .filter(|v| !v.is_empty())
-        .map(|error| {
-            let error = error.strip_suffix("，请手动添加模型").unwrap_or(error);
-            let error = if error == "模型列表为空" {
-                "这个地址没有模型列表"
-            } else {
-                error
-            };
-            genmubot_client_core::i18n::t_server(error)
-        })
+        .and_then(error)
         .or_else(|| unavailable.map(genmubot_client_core::i18n::t_server))
         .or_else(|| {
             (!direct_api && effective_engine != "gemini")
@@ -113,32 +139,20 @@ pub(super) fn row(
                     }
                 })
         });
-    let count = if status.is_none() {
-        vendor.map(|v| choices::listed_models(v).count())
-    } else {
-        None
-    };
     let failed = vendor
         .and_then(|v| v["error"].as_str())
         .is_some_and(|e| !e.is_empty());
     let stale = !failed && vendor.is_some_and(|v| v["stale"] == true);
-    let (status_dot, subtitle) = if failed {
-        (Some(crate::theme::danger(k)), status.clone())
-    } else if stale {
-        (Some(k.c.warning.fg), Some(tr(STALE)))
-    } else if let Some(msg) = status.clone() {
-        (Some(k.c.warning.fg), Some(msg))
-    } else if vendor.is_some() {
-        let text = match count {
-            Some(n) if n > 0 => format!("{} · {n} {}", tr("已连接"), tr("个模型")),
-            _ => tr("已连接"),
-        };
-        (
-            Some(crate::theme::status(k.dark, crate::theme::Kind::Success).fill),
-            Some(text),
-        )
+    let subtitle = if stale {
+        tr(STALE)
     } else {
-        (None, Some(tr("未配置")))
+        status.clone().unwrap_or_else(|| {
+            tr(if vendor.is_some() {
+                "已连接"
+            } else {
+                "未配置"
+            })
+        })
     };
     let mut header_actions = Vec::new();
     if unavailable.is_none()
@@ -169,16 +183,12 @@ pub(super) fn row(
             body.push(rune::row().w_full().px(16.0).py(10.0).child(label(text, k)));
         }
     } else {
-        body.push(head(
-            k,
-            id,
-            &tr(name),
-            None,
-            status_dot,
-            subtitle.as_deref(),
-            failed,
-            header_actions,
-        ));
+        let header = head(k, id, None, &subtitle, failed, header_actions);
+        body.push(if stale {
+            header.key("vendor-stale")
+        } else {
+            header
+        });
     }
     if unavailable.is_some() {
         return if body.is_empty() {
@@ -436,25 +446,31 @@ pub(super) fn row(
             );
         }
     }
-    let sync_done = has_key
+    if has_key
         && !key_optional
-        && s.providers_computer.is_none()
+        && !stale
+        && !failed
         && id != OPENCODE_CONSOLE
-        && s.edits.contains_key(&format!("vendor-sync-done-{id}"));
-    if sync_done {
-        body.push(
-            rune::row().w_full().px(16.0).py(10.0).child(
-                crate::view::notice::success(k, tr("API Key 已同步")).key("vendor-sync-done"),
-            ),
-        );
-    }
-    if s.providers_computer.is_some() && stale {
+        && let Some(done) = s.edits.get(&format!("vendor-sync-done-{id}"))
+        && s.providers_computer
+            .as_ref()
+            .is_none_or(|target| *target == done.text)
+        && !pending_changes(s, id)
+    {
+        let message = sync_targets(s)
+            .find(|(computer, _, _)| *computer == done.text)
+            .and_then(|(_, target, _)| target["name"].as_str())
+            .filter(|name| !name.trim().is_empty())
+            .map_or_else(
+                || tr("API Key 已同步"),
+                |name| t("API Key 已同步到 {0}", &[name]),
+            );
         body.push(
             rune::row()
                 .w_full()
                 .px(16.0)
                 .py(10.0)
-                .child(crate::view::notice::caution(k, tr(STALE)).key("vendor-stale")),
+                .child(crate::view::notice::success(k, message).key("vendor-sync-done")),
         );
     }
     if embedded && let Some(vendor) = vendor {
@@ -496,6 +512,9 @@ pub(super) fn has_sync_targets(s: &State) -> bool {
 }
 
 pub(super) fn open_sync(s: &mut State, id: &str) {
+    if locked(s) || s.providers_computer.is_some() || pending_changes(s, id) {
+        return;
+    }
     cancel_sync(s);
     s.edits.remove(&format!("vendor-sync-done-{id}"));
     s.edits.insert(SYNC.into(), TextEdit::new(id));
@@ -664,6 +683,7 @@ fn supports_sync(s: &State, computer: &Value, vendor: &str) -> bool {
 fn submit_sync(s: &mut State, vendor: &str) {
     if locked(s)
         || s.providers_computer.is_some()
+        || pending_changes(s, vendor)
         || s.edits.get(SYNC).is_none_or(|edit| edit.text != vendor)
     {
         return;
@@ -720,7 +740,12 @@ pub(super) fn sync_dialog(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
         "同步 {0} 的 API Key",
         &[vendor["name"].as_str().unwrap_or(id)],
     );
-    let details = tr("同步会替换目标节点上该供应商的 API Key。");
+    let unsaved = pending_changes(s, id);
+    let details = tr(if unsaved {
+        SAVE_FIRST
+    } else {
+        "同步会替换目标节点上该供应商的 API Key。"
+    });
     let selected = s.edits.get(SYNC_COMPUTER).map(|edit| edit.text.as_str());
     let mut choices = crate::view::tabs::choices(k, "vendor-sync-computers", "执行节点");
     let mut eligible = None;
@@ -765,7 +790,7 @@ pub(super) fn sync_dialog(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
         && s.edits
             .get(SYNC_KEY)
             .is_none_or(|edit| edit.text.trim().is_empty());
-    let blocked = locked(s) || eligible.is_none() || missing_key;
+    let blocked = locked(s) || unsaved || eligible.is_none() || missing_key;
     let pick_hint = (eligible.is_none() && has_supported_node).then(|| tr("请选择目标节点"));
     let restriction =
         has_restricted_node.then(|| genmubot_client_core::i18n::t_server(ISOLATED_PRESETS));
