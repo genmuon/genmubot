@@ -1982,6 +1982,51 @@ async fn an_answered_turn_asked_again_is_deleted_with_its_session() {
     assert!(!run.handoff.unwrap_or_default().contains("secret"));
     a.stops.lock().unwrap().clear();
 }
+#[test]
+fn resuming_checks_deletions_through_the_start_of_a_long_session() {
+    let (a, _d) = fixture();
+    let c = a.db();
+    let bot = bot(&a, &c, "b").unwrap();
+    c.execute_batch(
+        "WITH RECURSIVE seq(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM seq WHERE n<204)
+         INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
+         SELECT 't'||n,'b','turn '||n,'completed','key'||n FROM seq;
+         INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason)
+         SELECT id,'b',id,id,'{}','native','' FROM tasks;
+         INSERT INTO events(task_id,kind,data)
+         VALUES('t203','output','{\"type\":\"thread.started\",\"thread_id\":\"live\"}');",
+    )
+    .unwrap();
+    for start in [4, 3, 2, 1] {
+        c.execute(
+            "UPDATE bot_messages SET continuation='native',payload='{}'",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE bot_messages SET continuation='handoff',payload='{\"handed_off\":[\"t0\"]}' WHERE task_id=?1",
+            [format!("t{start}")],
+        ).unwrap();
+        // Turn 0 was handed off. Turn 1 may predate the session without being carried.
+        for removed in [None, Some(0), Some(1), Some(start), Some(203)] {
+            c.execute("DELETE FROM forgotten_turns", []).unwrap();
+            if let Some(n) = removed {
+                c.execute(
+                    "INSERT INTO forgotten_turns VALUES(?1,'b')",
+                    [format!("t{n}")],
+                )
+                .unwrap();
+            }
+            let planned = plan_run(&c, &bot, "t204").unwrap();
+            assert_eq!(
+                planned.resume_id.is_some(),
+                removed.is_none() || (removed == Some(1) && start > 1),
+                "start={start}, removed={removed:?}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn deleting_a_turn_a_handoff_carried_drops_the_session_it_started() {
     let (a, _d) = fixture();
@@ -2147,6 +2192,47 @@ async fn bot_chat_isolated_and_pagination_has_no_duplicate_entries() {
         .all(|e| e["cursor"].as_i64().unwrap() > cursor));
     assert!(!first.to_string().contains("private other"));
     assert!(!second.to_string().contains("other bot only"));
+}
+
+#[test]
+fn tab_list_and_single_title_agree_on_visibility_and_chronology() {
+    let (a, _d) = fixture();
+    let mut c = a.db();
+    for (prompt, time) in [("later", 3), ("first", 2), ("tie", 2), ("hidden", 1)] {
+        let id = saved_task(&a, &mut c, prompt, prompt, "completed");
+        threads::place(&c, "b", "one", &id).unwrap();
+        c.execute(
+            "UPDATE tasks SET created_at=?1 WHERE id=?2",
+            params![time, id],
+        )
+        .unwrap();
+    }
+    c.execute_batch(
+        r#"UPDATE bot_messages SET payload='{"hidden":true}' WHERE request_id='hidden';
+         INSERT INTO bot_threads(id,bot_id) VALUES('two','b');
+         INSERT INTO thread_meta VALUES('two',NULL,1);"#,
+    )
+    .unwrap();
+    for second in ["automatic", "named", "closed"] {
+        match second {
+            "named" => c.execute_batch("UPDATE thread_meta SET title='manual'").unwrap(),
+            "closed" => c.execute_batch("UPDATE thread_meta SET title=NULL; INSERT INTO closed_bot_threads VALUES('two')").unwrap(),
+            _ => {}
+        }
+        let tabs = threads::list(&a, &c, "b").unwrap();
+        let (title, _) = threads::effective_title(&c, "b", "one").unwrap();
+        assert_eq!(title, "first");
+        assert_eq!(tabs.last().unwrap()["title"], title);
+        assert_eq!(tabs.len(), if second == "closed" { 1 } else { 2 });
+        if second != "closed" {
+            assert_eq!(tabs[0]["id"], "two");
+            assert_eq!(tabs[0]["custom_title"], second == "named");
+            assert_eq!(
+                tabs[0]["title"],
+                if second == "named" { "manual" } else { "" }
+            );
+        }
+    }
 }
 
 #[test]

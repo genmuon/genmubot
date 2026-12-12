@@ -2107,7 +2107,7 @@ fn overlapped(
     task: &str,
     since: i64,
 ) -> rusqlite::Result<bool> {
-    let mine = project_lock_key(std::path::Path::new(project), workspace_root);
+    let mut mine = None;
     // Start with live tasks and the event tail. Check for a run only once per changed
     // task, including runs that started before the checkpoint and have since finished.
     let mut q = c.prepare_cached(
@@ -2134,7 +2134,10 @@ fn overlapped(
         }
         if !other_project.is_empty() {
             let other_key = project_lock_key(std::path::Path::new(&other_project), workspace_root);
-            if paths_overlap(&mine, &other_key) {
+            let key = mine.get_or_insert_with(|| {
+                project_lock_key(std::path::Path::new(project), workspace_root)
+            });
+            if paths_overlap(key, &other_key) {
                 return Ok(true);
             }
         }
@@ -2848,13 +2851,18 @@ async fn start_turn_checkpoints(
         let root = std::path::PathBuf::from(&meta.project);
         (checkpoints::store(data, &root), root)
     });
-    let since: i64 = a
-        .read_db()
-        .query_row("SELECT COALESCE(MAX(id),0) FROM events", [], |r| r.get(0))
-        .unwrap_or_default();
-    let before = match &checkpoint {
-        Some((store, root)) => checkpoints::take_async(store.clone(), root.clone()).await,
-        None => None,
+    let (since, before) = match &checkpoint {
+        Some((store, root)) => {
+            let since = a
+                .read_db()
+                .query_row("SELECT COALESCE(MAX(id),0) FROM events", [], |r| r.get(0))
+                .unwrap_or_default();
+            (
+                since,
+                checkpoints::take_async(store.clone(), root.clone()).await,
+            )
+        }
+        None => (0, None),
     };
     let private_before = match &private_work {
         Some((store, root)) => checkpoints::team_baseline(store.clone(), root.clone()).await,

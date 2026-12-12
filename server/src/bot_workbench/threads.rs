@@ -96,18 +96,14 @@ pub fn place(c: &Connection, bot: &str, thread: &str, task: &str) -> Result<(), 
 /// The model a tab picked for itself. It counts only while the bot stays on the engine and vendor
 /// it was picked on; after a switch the tab follows the bot again.
 fn picked(
-    a: &crate::App,
     c: &Connection,
     bot: &str,
     thread: &str,
+    vendor: Option<&str>,
 ) -> rusqlite::Result<Option<Value>> {
-    if a.hooks.policy().shared(a) {
-        return Ok(None);
-    }
-    let choice = bot_config::model_choice(c, bot);
     c.query_row(
         "SELECT m.model,m.effort,m.speed FROM thread_models m JOIN bot_threads th ON th.id=m.thread_id JOIN bots b ON b.id=th.bot_id WHERE m.thread_id=?1 AND th.bot_id=?2 AND m.provider=b.provider AND m.vendor IS ?3",
-        params![thread, bot, choice.vendor],
+        params![thread, bot, vendor],
         |r| {
             Ok(json!({
                 "model": r.get::<_, Option<String>>(0)?,
@@ -121,7 +117,10 @@ fn picked(
 /// The bot's model choice, or the one the run's tab picked.
 pub fn choice(a: &crate::App, c: &Connection, bot: &str, thread: &str) -> bot_config::ModelChoice {
     let mut choice = bot_config::model_choice(c, bot);
-    if let Ok(Some(tab)) = picked(a, c, bot, thread) {
+    if a.hooks.policy().shared(a) {
+        return choice;
+    }
+    if let Ok(Some(tab)) = picked(c, bot, thread, choice.vendor.as_deref()) {
         let text = |key: &str| tab[key].as_str().map(str::to_owned);
         choice.model = text("model");
         choice.effort = text("effort");
@@ -227,7 +226,7 @@ pub async fn pick(
     tx.commit()?;
     crate::sync_hub::bump_chat_for_thread(&a, &bot, &thread);
     Ok(Json(
-        json!({"id":thread,"model":picked(&a, &c, &bot, &thread)?}),
+        json!({"id":thread,"model":picked(&c, &bot, &thread, vendor.as_deref())?}),
     ))
 }
 fn deserialize_some<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
@@ -481,27 +480,57 @@ pub(super) fn auto_title(first: Option<String>) -> String {
     clip_title_width(&clean, AUTO_TITLE_MAX_UNITS)
 }
 
-fn first_prompt_sql(thread: &str, bot: &str) -> String {
-    format!(
+// Read turns in chronological order once. Only inspect a message while its tab
+// still needs a title, and stop as soon as all requested tabs have one.
+fn fill_auto_titles(
+    c: &Connection,
+    bot: &str,
+    mut pending: HashMap<&str, &mut String>,
+) -> rusqlite::Result<()> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    // For a single late tab SQLite can seek by thread instead of scanning older tabs.
+    let single = pending.len() == 1;
+    let filter = if single { "AND x.thread_id=?2" } else { "" };
+    let mut turns = c.prepare_cached(&format!(
+        "SELECT x.thread_id, t.id FROM tasks t JOIN thread_tasks x ON x.task_id=t.id
+         WHERE t.bot_id=?1 AND t.status<>'usage' {filter} ORDER BY t.created_at, t.rowid",
+    ))?;
+    let mut message = c.prepare_cached(
         "SELECT COALESCE(NULLIF(TRIM(json_extract(bm.payload, '$.display_content')), ''), t.prompt)
-         FROM thread_tasks x
-         JOIN tasks t ON t.id = x.task_id
-         LEFT JOIN bot_messages bm ON bm.task_id = t.id
-         WHERE x.thread_id = {thread}
-           AND t.bot_id = {bot}
-           AND t.status <> 'usage'
+         FROM tasks t LEFT JOIN bot_messages bm ON bm.task_id=t.id
+         WHERE t.id=?1
            AND (bm.task_id IS NULL OR (bm.origin NOT IN ('notice', 'compact') AND json_extract(bm.payload, '$.hidden') IS NULL))
            AND NOT (t.status = 'queued' AND COALESCE(json_extract(bm.payload, '$.queue'), 0) = 1)
-           AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id = t.id)
-         ORDER BY t.created_at, t.rowid
-         LIMIT 1"
-    )
+           AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id=t.id)"
+    )?;
+    let mut rows = if single {
+        turns.query(params![bot, pending.keys().next()])?
+    } else {
+        turns.query([bot])?
+    };
+    while let Some(row) = rows.next()? {
+        let thread = row.get_ref(0)?.as_str()?;
+        let Some(slot) = pending.get_mut(thread) else {
+            continue;
+        };
+        let id = row.get_ref(1)?.as_str()?;
+        if let Some(prompt) = message.query_row([id], |r| r.get(0)).optional()? {
+            **slot = auto_title(Some(prompt));
+            pending.remove(thread);
+            if pending.is_empty() {
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
-fn first_prompt(c: &Connection, bot: &str, thread: &str) -> rusqlite::Result<Option<String>> {
-    c.prepare_cached(&first_prompt_sql("?1", "?2"))?
-        .query_row(params![thread, bot], |r| r.get(0))
-        .optional()
+fn automatic_title(c: &Connection, bot: &str, thread: &str) -> rusqlite::Result<String> {
+    let mut title = String::new();
+    fill_auto_titles(c, bot, HashMap::from([(thread, &mut title)]))?;
+    Ok(title)
 }
 
 fn stored_title(c: &Connection, thread: &str) -> rusqlite::Result<Option<String>> {
@@ -528,7 +557,7 @@ pub(super) fn effective_title(
     }
     match stored_title(c, thread)? {
         Some(t) => Ok((t, true)),
-        None => Ok((auto_title(first_prompt(c, bot, thread)?), false)),
+        None => Ok((automatic_title(c, bot, thread)?, false)),
     }
 }
 
@@ -610,7 +639,7 @@ pub async fn set_meta(
         tx.commit()?;
         let (effective, is_custom) = match final_title.filter(|t| !t.trim().is_empty()) {
             Some(t) => (t, true),
-            None => (auto_title(first_prompt(&c, &bot, &thread)?), false),
+            None => (automatic_title(&c, &bot, &thread)?, false),
         };
         (effective, is_custom, final_pinned)
     };
@@ -688,106 +717,71 @@ pub(super) fn list_with_main_pending(
 ) -> rusqlite::Result<(Vec<Value>, u64)> {
     let pending = pending_approvals_by_thread(a, c, bot, main, reader)?;
     let main_pending = pending.get(main).copied().unwrap_or(0);
-    let mut tabs: Vec<Value> = c
-        .prepare_cached(&format!(
+    let shared = a.hooks.policy().shared(a);
+    let tab_models = !shared && !a.hooks.policy().company_models(a);
+    let mut tabs = c
+        .prepare_cached(
             "SELECT th.id, tm.title, COALESCE(tm.pinned,0),
-                    CASE WHEN tm.title IS NULL THEN ({}) END
+                    CASE WHEN ?2 THEN (
+                        SELECT m.author_name FROM thread_tasks x INDEXED BY thread_tasks_thread
+                        CROSS JOIN bot_messages m ON m.task_id=x.task_id
+                        WHERE x.thread_id=th.id AND m.author_name IS NOT NULL
+                        ORDER BY m.rowid LIMIT 1
+                    ) END,
+                    md.thread_id IS NOT NULL, md.model, md.effort, md.speed,
+                    CASE WHEN tm.title IS NULL THEN NOT EXISTS(
+                        SELECT 1 FROM thread_tasks WHERE thread_id=th.id
+                    ) END AS empty_tab
              FROM bot_threads th
              LEFT JOIN thread_meta tm ON tm.thread_id=th.id
-             WHERE th.bot_id=?1
-               AND NOT EXISTS(SELECT 1 FROM closed_bot_threads WHERE thread_id=th.id)
+             LEFT JOIN thread_models md ON ?3 AND md.thread_id=th.id
+               AND md.provider=(SELECT provider FROM bots WHERE id=?1)
+               AND md.vendor IS (SELECT vendor FROM bot_metadata WHERE bot_id=?1)
+             WHERE th.bot_id=?1 AND NOT EXISTS(SELECT 1 FROM closed_bot_threads WHERE thread_id=th.id)
              ORDER BY COALESCE(tm.pinned,0) DESC, th.created_at, th.rowid",
-            first_prompt_sql("th.id", "th.bot_id")
-        ))?
-        .query_map([bot], |r| {
+        )?
+        .query_map(params![bot, shared, tab_models], |r| {
             let id: String = r.get(0)?;
             let custom: Option<String> = r.get(1)?;
-            let pinned = r.get::<_, i64>(2)? != 0;
-            let (title, custom_title) = match custom {
-                Some(t) if !t.trim().is_empty() => (t, true),
-                // SQLite trim() does not recognize all the whitespace Rust does.
-                Some(_) => (auto_title(first_prompt(c, bot, &id)?), false),
-                None => (auto_title(r.get(3)?), false),
+            let title = custom.filter(|t| !t.trim().is_empty());
+            let custom_title = title.is_some();
+            // A new empty tab must not keep the history scan running to the very end.
+            let title = if !custom_title && r.get::<_, Option<bool>>("empty_tab")? == Some(true) {
+                Some(String::new())
+            } else {
+                title
             };
             let pending_approvals = pending.get(&id).copied().unwrap_or(0);
-            Ok(json!({
+            let mut tab = json!({
                 "id": id,
                 "title": title,
                 "custom_title": custom_title,
-                "pinned": pinned,
+                "pinned": r.get::<_, bool>(2)?,
                 "pending_approvals": pending_approvals,
-            }))
+            });
+            if shared {
+                tab["owner"] = r.get::<_, Option<String>>(3)?.into();
+            } else if r.get::<_, bool>(4)? {
+                tab["model"] = json!({
+                    "model": r.get::<_, Option<String>>(5)?,
+                    "effort": r.get::<_, Option<String>>(6)?,
+                    "speed": r.get::<_, Option<String>>(7)?,
+                });
+            }
+            Ok(tab)
         })?
-        .collect::<Result<_, _>>()?;
-    if !tabs.is_empty() {
-        let shared = a.hooks.policy().shared(a);
-        let company = a.hooks.policy().company_models(a)
-            && (!shared || a.hooks.execution().chosen(a, c, bot).is_none());
-        let mut picked_by_thread: HashMap<String, Value> = HashMap::new();
-        if !company && !shared {
-            let choice = bot_config::model_choice(c, bot);
-            let mut stmt = c.prepare_cached(
-                "SELECT m.thread_id,m.model,m.effort,m.speed
-                 FROM thread_models m
-                 JOIN bot_threads th ON th.id=m.thread_id
-                 JOIN bots b ON b.id=th.bot_id
-                 WHERE th.bot_id=?1 AND m.provider=b.provider AND m.vendor IS ?2",
-            )?;
-            let mut rows = stmt.query(params![bot, choice.vendor])?;
-            while let Some(r) = rows.next()? {
-                picked_by_thread.insert(
-                    r.get::<_, String>(0)?,
-                    json!({
-                        "model": r.get::<_, Option<String>>(1)?,
-                        "effort": r.get::<_, Option<String>>(2)?,
-                        "speed": r.get::<_, Option<String>>(3)?,
-                    }),
-                );
-            }
-        }
-        let mut owners_by_thread: HashMap<String, String> = HashMap::new();
-        if shared {
-            let tab_ids: Vec<&str> = tabs.iter().filter_map(|t| t["id"].as_str()).collect();
-            let mut stmt = c.prepare_cached(
-                "SELECT x.thread_id, m.author_name
-                 FROM thread_tasks x
-                 JOIN bot_messages m ON m.task_id=x.task_id
-                 WHERE x.thread_id IN (SELECT value FROM json_each(?1))
-                   AND m.author_name IS NOT NULL
-                 ORDER BY x.thread_id, m.rowid",
-            )?;
-            let mut rows = stmt.query([json!(tab_ids).to_string()])?;
-            while let Some(r) = rows.next()? {
-                let tid: String = r.get(0)?;
-                owners_by_thread
-                    .entry(tid)
-                    .or_insert(r.get::<_, String>(1)?);
-            }
-        }
-        for tab in &mut tabs {
-            let model = if !company && !shared {
-                tab["id"]
-                    .as_str()
-                    .and_then(|id| picked_by_thread.remove(id))
-            } else {
-                None
-            };
-            let owner = if shared {
-                Some(
-                    tab["id"]
-                        .as_str()
-                        .and_then(|id| owners_by_thread.remove(id)),
-                )
-            } else {
-                None
-            };
-            if let Some(model) = model {
-                tab["model"] = model;
-            }
-            // A team Bot's admin sees whose each conversation is.
-            if let Some(owner) = owner {
-                tab["owner"] = owner.into();
-            }
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut titles = vec![String::new(); tabs.len()];
+    let wanted = tabs
+        .iter()
+        .zip(&mut titles)
+        .filter(|(tab, _)| tab["title"].is_null())
+        .filter_map(|(tab, slot)| Some((tab["id"].as_str()?, slot)))
+        .collect();
+    fill_auto_titles(c, bot, wanted)?;
+    for (tab, title) in tabs.iter_mut().zip(titles) {
+        if tab["title"].is_null() {
+            tab["title"] = title.into();
         }
     }
     Ok((tabs, main_pending))

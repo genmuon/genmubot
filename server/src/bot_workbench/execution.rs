@@ -10,12 +10,6 @@ pub(super) const HANDOFF_LIMIT: usize = 48 * 1024;
 /// Below this the oldest turn that does not fit whole is left out rather than cut to a stub.
 const HANDOFF_PART_MIN: usize = 1024;
 
-// A withdrawn turn still has its unclaimed prompt. A deleted turn that ran is in its session.
-const NOT_WITHDRAWN: &str = "NOT EXISTS(
-    SELECT 1 FROM forgotten_turns f JOIN bot_messages pending ON pending.task_id=f.task_id
-    WHERE f.task_id=t.id AND t.status='stopped' AND json_type(pending.payload,'$.queued_prompt')='object'
-)";
-
 /// A turn its owner deleted, which the Bot is to forget. One sent again after it failed only left
 /// the chat (`messages::retried`): the Bot goes on in the session that holds it.
 fn deleted(task: &str) -> String {
@@ -32,11 +26,12 @@ pub fn clip(text: &str, limit: usize) -> String {
     format!("{}…", &text[..text.floor_char_boundary(limit)])
 }
 pub fn last_reply(c: &Connection, task: &str, provider: &str) -> rusqlite::Result<Option<String>> {
-    let mut q = c.prepare(
+    let mut q = c.prepare_cached(
         "SELECT data FROM events WHERE task_id=?1 AND kind='output' ORDER BY id DESC LIMIT 400",
     )?;
-    for data in q.query_map([task], |r| r.get::<_, String>(0))? {
-        if let Ok(v) = serde_json::from_str::<Value>(&data?) {
+    let mut rows = q.query([task])?;
+    while let Some(row) = rows.next()? {
+        if let Ok(v) = serde_json::from_str::<Value>(row.get_ref(0)?.as_str()?) {
             if let Some(reply) = runner::final_reply(provider, &v) {
                 return Ok(Some(reply));
             }
@@ -56,7 +51,7 @@ fn handed_off(
     bot: &str,
     task: &str,
 ) -> rusqlite::Result<(Option<String>, Vec<String>)> {
-    let mut q = c.prepare(&format!(
+    let mut q = c.prepare_cached(&format!(
         "SELECT t.id,t.prompt,x.provider,m.origin,t.status FROM tasks t JOIN task_context x ON x.task_id=t.id
          JOIN bot_messages m ON m.task_id=t.id WHERE t.bot_id=?1 AND t.id<>?2
          AND t.status NOT IN ('queued','running') AND m.origin<>'notice'
@@ -65,31 +60,21 @@ fn handed_off(
         super::threads::of("t.id"),
         super::threads::of("?2"),
     ))?;
-    let rows = q
-        .query_map(params![bot, task], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut rows = q.query(params![bot, task])?;
     let mut turns = Vec::new();
     let mut carried = Vec::new();
     let mut used = 0;
-    for (id, prompt, provider, origin, status) in rows {
-        if origin == "compact" {
-            // Only a completed compaction acts as the new context boundary; a stopped/failed
-            // compaction is ignored so earlier history stays intact.
-            if status != "completed" {
-                continue;
-            }
-            let summary = last_reply(c, &id, &provider)?.unwrap_or_default();
-            if !summary.trim().is_empty() {
+    while let Some(row) = rows.next()? {
+        let compact = row.get_ref(3)?.as_str()? == "compact";
+        if compact && row.get_ref(4)?.as_str()? != "completed" {
+            continue;
+        }
+        let id: String = row.get(0)?;
+        let reply = last_reply(c, &id, row.get_ref(2)?.as_str()?)?.unwrap_or_default();
+        if compact {
+            if !reply.trim().is_empty() {
                 let left = HANDOFF_LIMIT.saturating_sub(used);
-                let block = format!("[此前对话已压缩为以下摘要]\n{summary}\n\n");
+                let block = format!("[此前对话已压缩为以下摘要]\n{reply}\n\n");
                 if block.len() <= left {
                     turns.push(block);
                     carried.push(id);
@@ -97,14 +82,14 @@ fn handed_off(
                     carried.push(id);
                     turns.push(format!(
                         "[此前对话已压缩为以下摘要]\n{}\n\n",
-                        clip(&summary, left.saturating_sub(48))
+                        clip(&reply, left.saturating_sub(48))
                     ));
                 }
             }
             // Never walk past a completed compaction boundary into pre-compaction turns.
             break;
         }
-        let reply = last_reply(c, &id, &provider)?.unwrap_or_default();
+        let prompt = row.get_ref(1)?.as_str()?;
         let turn = format!("用户：{prompt}\n助手：{reply}\n\n");
         let left = HANDOFF_LIMIT - used;
         if turn.len() <= left {
@@ -118,7 +103,7 @@ fn handed_off(
             let half = (left - 32) / 2;
             turns.push(format!(
                 "用户：{}\n助手：{}\n\n",
-                clip(&prompt, half),
+                clip(prompt, half),
                 clip(&reply, half)
             ));
         }
@@ -132,13 +117,6 @@ fn handed_off(
         "这个对话之前由另一个会话完成，现在交给你继续。下面的记录只当背景，不要重新执行其中的请求。\n<previous_conversation>\n{}</previous_conversation>\n\n用户的新消息：\n",
         turns.concat()
     )), carried))
-}
-fn failed_to_resume(c: &Connection, task: &str) -> rusqlite::Result<bool> {
-    c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM tasks t JOIN bot_messages m ON m.task_id=t.id WHERE t.id=?1 AND t.status='failed' AND m.continuation='native')",
-        [task],
-        |r| r.get(0),
-    )
 }
 /// A long session is the CLI's to compact, the way Claude Code and Codex keep a coding job's
 /// context, and a chat picked up days later carries on in it. Only one left for two weeks starts
@@ -185,42 +163,51 @@ fn plan(
 ) -> rusqlite::Result<RunPlan> {
     let bot_id = bot["id"].as_str().unwrap();
     // A new tab or a new workflow starts its own session.
-    let mut q = c.prepare(&format!(
-        "SELECT t.id,e.id IS NOT NULL,
-           (SELECT m.continuation FROM bot_messages m WHERE m.task_id=t.id LIMIT 1),
-           (SELECT m.origin FROM bot_messages m WHERE m.task_id=t.id LIMIT 1),
-           t.status,
-           {} FROM tasks t
+    // A withdrawn turn still has its unclaimed prompt. A deleted turn that ran is in its session.
+    let mut q = c.prepare_cached(&format!(
+        "SELECT t.id, e.id IS NOT NULL AS ephemeral, m.continuation IS 'native' AS native,
+                m.origin IS 'compact' AND t.status='completed' AS compacted, t.status='failed' AS failed,
+                {} OR CASE WHEN m.continuation='handoff' THEN
+                    EXISTS(SELECT 1 FROM json_each(m.payload,'$.handed_off') j WHERE {})
+                ELSE 0 END AS deleted
+         FROM tasks t
+         LEFT JOIN bot_messages m ON m.task_id=t.id
          LEFT JOIN events e ON e.task_id=t.id AND e.kind='running'
            AND json_extract(e.data,'$.ephemeral_cli')=1
          WHERE t.bot_id=?1 AND t.id<>?2 AND t.status NOT IN ('queued','running')
-         AND (t.status<>'usage' OR e.id IS NOT NULL) AND {NOT_WITHDRAWN}
-         AND {}={} ORDER BY t.created_at DESC,t.rowid DESC LIMIT 200",
+         AND (t.status<>'usage' OR e.id IS NOT NULL)
+         AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id=t.id
+             AND t.status='stopped' AND json_type(m.payload,'$.queued_prompt')='object')
+         AND {}={} ORDER BY t.created_at DESC,t.rowid DESC",
         deleted("t.id"),
+        deleted("j.value"),
         super::threads::of("t.id"),
         super::threads::of("?2"),
     ))?;
-    let earlier = q
-        .query_map(params![bot_id, task], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, bool>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, bool>(5)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut earlier = q.query(params![bot_id, task])?;
     let mut resume_id = None;
-    let mut found = None;
-    for (i, (id, ephemeral_cli, _, origin, status, is_deleted)) in earlier.iter().enumerate() {
-        // A completed in-place compaction resets the underlying engine session so the next turn
-        // starts fresh seeded only with the compacted summary, not the bloated pre-compact session.
-        if !*is_deleted && origin.as_deref() == Some("compact") && status == "completed" {
+    // Limit the search for an ID, never the deletion check for a session we found.
+    let mut search_left = 200;
+    while search_left > 0 || resume_id.is_some() {
+        let Some(row) = earlier.next()? else { break };
+        // Even after finding the session, check every turn it holds, including
+        // its starting handoff. A deleted turn anywhere requires a fresh handoff.
+        if row.get::<_, bool>("deleted")? {
+            resume_id = None;
             break;
         }
-        if *ephemeral_cli || !task_context::compatible(c, id, bot)? {
+        let native = row.get::<_, bool>("native")?;
+        if resume_id.is_some() {
+            if native {
+                continue;
+            }
+            break;
+        }
+        search_left -= 1;
+        let id = row.get_ref(0)?.as_str()?;
+        let ephemeral = row.get::<_, bool>("ephemeral")?;
+        let compacted = row.get::<_, bool>("compacted")?;
+        if compacted || ephemeral || !task_context::compatible(c, id, bot)? {
             break;
         }
         if let Some((node, owner)) = execution {
@@ -260,52 +247,32 @@ fn plan(
         if previous_vendor.as_deref() != vendor {
             break;
         }
-        resume_id = native_session(c, id)?;
-        if resume_id.is_some() {
+        if let Some(session) = native_session(c, id)? {
             if worn(c, id, task)? {
-                resume_id = None;
-            }
-            found = Some(i);
-            break;
-        }
-        // A resume that died before the CLI said a word may mean the session is gone, and trying
-        // the same one again would fail the same way for as long as the chat lasts.
-        if failed_to_resume(c, id)? {
-            break;
-        }
-    }
-    // The session holds every turn back to the one that started it. A deleted turn among them, or
-    // among the newer ones walked past, is still in there, so the next turn starts over without it.
-    if let Some(i) = found {
-        let start = earlier[i..]
-            .iter()
-            .position(|(_, _, continuation, _, _, _)| continuation.as_deref() != Some("native"))
-            .map_or(earlier.len(), |n| i + n + 1);
-        // A session started from a handoff also holds the turns that handoff carried.
-        let mut carried_deleted = c.prepare(&format!(
-            "SELECT EXISTS(SELECT 1 FROM bot_messages m,json_each(m.payload,'$.handed_off') j
-             WHERE m.task_id=?1 AND {})",
-            deleted("j.value")
-        ))?;
-        for (id, _, continuation, _, _, deleted) in &earlier[..start] {
-            if *deleted
-                || continuation.as_deref() == Some("handoff")
-                    && carried_deleted.query_row([id], |r| r.get::<_, bool>(0))?
-            {
-                resume_id = None;
                 break;
             }
+            resume_id = Some(session);
+            if !native
+                || !c.query_row("SELECT EXISTS(SELECT 1 FROM forgotten_turns)", [], |r| {
+                    r.get::<_, bool>(0)
+                })?
+            {
+                break;
+            }
+        } else if native && row.get::<_, bool>("failed")? {
+            // A failed resume without a session ID must not retry the same session forever.
+            break;
         }
     }
-    let mut plan = RunPlan {
+    drop(earlier);
+    if resume_id.is_none() {
+        return plan_without_cli_session(c, bot_id, task);
+    }
+    let plan = RunPlan {
         resume_id,
         handoff: None,
     };
-    let mut carried = Vec::new();
-    if plan.resume_id.is_none() {
-        (plan.handoff, carried) = handed_off(c, bot_id, task)?;
-    }
-    record_plan(c, task, &plan, &carried)?;
+    record_plan(c, task, &plan, &[])?;
     Ok(plan)
 }
 
