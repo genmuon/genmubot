@@ -1563,9 +1563,10 @@ fn task_execution_uses_the_recorded_attempt_before_and_after_the_reply() {
         .unwrap()["activity"];
     assert_eq!(activity["execution"]["node"]["kind"], "desktop");
     assert!(rows.iter().any(|row| {
-        row["text"]
-            .as_str()
-            .is_some_and(|s| s.starts_with("Genmubot 连接器 · "))
+        row["execution_permission"] == true
+            && row["text"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("Genmubot 连接器 · "))
     }));
     assert!(!json!(rows).to_string().contains("private-"));
 }

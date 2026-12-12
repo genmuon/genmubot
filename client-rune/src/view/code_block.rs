@@ -1,6 +1,7 @@
 //! CodeBlock.css: a block with a narrow shelf on top for the language and a copy key, code at
 //! 12 on 1.6, 8 by 10 inside. Standing alone it is raised; on a card or bubble it sinks.
 use std::rc::Rc;
+use std::sync::Arc;
 
 use super::*;
 
@@ -37,16 +38,6 @@ fn fnv1a_hash(source: &str) -> u64 {
     hash
 }
 
-/// Keyed by the code, so another message's block keeps its copy mark without cloning the whole source.
-pub(crate) fn copy_key(source: &str) -> String {
-    format!("code:{:016x}:{}", fnv1a_hash(source), source.len())
-}
-
-/// Deterministic compact key for a block's collapsed state in [`State::collapsed_code`].
-pub(crate) fn fold_key(source: &str) -> String {
-    format!("fold:{:016x}", fnv1a_hash(source))
-}
-
 /// Deterministic compact key for a previewable code block.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn preview_key(source: &str) -> String {
@@ -71,10 +62,15 @@ fn collapsed_preview(source: &str) -> String {
         .join("\n")
 }
 
+// Markdown keeps this immutable template with its parsed segments. Each row can
+// apply the current controls without copying or rescanning a folded source.
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CodeBlock {
     id: String,
-    language: String,
-    source: String,
+    pub(super) language: String,
+    source: Arc<str>,
+    hash: u64,
+    lines: usize,
     copied: bool,
     sunken: bool,
     wrap: bool,
@@ -84,11 +80,14 @@ pub(crate) struct CodeBlock {
 
 impl CodeBlock {
     /// Keyed `code-{id}`, its copy key `code-copy-{id}`.
-    pub(crate) fn new(id: impl Into<String>, source: impl Into<String>) -> Self {
+    pub(crate) fn new(id: impl Into<String>, source: impl Into<Arc<str>>) -> Self {
+        let source = source.into();
         Self {
             id: id.into(),
             language: String::new(),
-            source: source.into(),
+            hash: fnv1a_hash(&source),
+            lines: source.lines().count(),
+            source,
             copied: false,
             sunken: false,
             wrap: false,
@@ -96,6 +95,38 @@ impl CodeBlock {
             collapsed: false,
         }
     }
+    pub(super) fn source(&self) -> &str {
+        &self.source
+    }
+
+    pub(super) fn copy_key(&self) -> String {
+        format!("code:{:016x}:{}", self.hash, self.source.len())
+    }
+
+    fn fold_key(&self) -> String {
+        format!("fold:{:016x}", self.hash)
+    }
+
+    pub(super) fn markdown(&self, s: &State, k: &Kit) -> El {
+        let held = self.source.clone();
+        let collapsible = self.lines > COLLAPSE_THRESHOLD;
+        let default_collapsed = collapsible && !s.developer;
+        let collapsed = default_collapsed != s.collapsed_code.contains(&self.fold_key());
+        self.clone()
+            .copied(s.copied(&self.copy_key()))
+            .wrap(s.code_wrap)
+            .collapsible(collapsible, collapsed)
+            .sunken()
+            .build(k)
+            .on_secondary_press(move |s: &mut State, at, tx| {
+                let target = match super::context_menu::selection(tx) {
+                    Some(text) => super::context_menu::Target::Text(text),
+                    None => super::context_menu::Target::Code(held.to_string()),
+                };
+                super::context_menu::open(s, target, at)
+            })
+    }
+
     pub(crate) fn language(mut self, language: impl Into<String>) -> Self {
         self.language = language.into();
         self
@@ -130,7 +161,8 @@ impl CodeBlock {
         self
     }
     pub(crate) fn build(self, k: &Kit) -> El {
-        let fold_id = fold_key(&self.source);
+        let fold_id = self.fold_key();
+        let copy_id = self.copy_key();
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         let preview_action = preview_kind(&self.language).map(|kind| {
             let source = self.source.clone();
@@ -139,7 +171,7 @@ impl CodeBlock {
                     s,
                     crate::content_host::Request::CodePreview {
                         kind,
-                        source: source.clone(),
+                        source: source.to_string(),
                         title: preview_title(kind),
                     },
                 );
@@ -150,8 +182,8 @@ impl CodeBlock {
         let preview_action: Option<StateAction<State>> = None;
         self.build_impl(
             k,
-            |s: &mut State, code, tx| {
-                s.mark_copied(&copy_key(code));
+            move |s: &mut State, code, tx| {
+                s.mark_copied(&copy_id);
                 tx.copy(code.to_owned());
                 tx.wake_after(std::time::Duration::from_secs(2));
             },
@@ -189,7 +221,7 @@ impl CodeBlock {
         let ink = if clay { k.c.text_accent } else { k.c.text_weak };
         let copied = self.source.clone();
         let done = self.copied;
-        let line_count = self.source.lines().count();
+        let line_count = self.lines;
         let can_fold = self.collapsible && line_count > COLLAPSE_THRESHOLD;
         let is_collapsed = can_fold && self.collapsed;
         let lines_text = line_count.to_string();
@@ -300,7 +332,7 @@ impl CodeBlock {
         let displayed = if is_collapsed {
             collapsed_preview(&self.source)
         } else {
-            self.source
+            self.source.to_string()
         };
         let body = if self.wrap {
             let code = text(displayed)
@@ -472,16 +504,17 @@ mod tests {
     #[test]
     fn long_code_block_collapses_expands_and_copies_full_source() {
         let expected_source = sample_lines(25);
-        let key = fold_key(&expected_source);
+        let key = format!("fold:{:016x}", fnv1a_hash(&expected_source));
         let mut rt = Runtime::new(
             State::default(),
             |s, _| {
                 let k = crate::theme::kit(false);
                 let source = sample_lines(25);
-                let fold_id = fold_key(&source);
-                CodeBlock::new("0", source.clone())
-                    .language("rust")
-                    .copied(s.copied(&copy_key(&source)))
+                let code = CodeBlock::new("0", source.clone());
+                let fold_id = code.fold_key();
+                let copied = s.copied(&code.copy_key());
+                code.language("rust")
+                    .copied(copied)
                     .wrap(s.code_wrap)
                     .collapsible(
                         source.lines().count() > COLLAPSE_THRESHOLD,
@@ -515,7 +548,11 @@ mod tests {
 
         // Copying while collapsed still marks the full source copied.
         click(&mut rt, "code-copy-0");
-        assert!(rt.state.copied(&copy_key(&expected_source)));
+        assert!(rt.state.copied(&format!(
+            "code:{:016x}:{}",
+            fnv1a_hash(&expected_source),
+            expected_source.len()
+        )));
 
         // Expand via the clickable footer.
         click(&mut rt, "code-expand-0");
@@ -582,7 +619,7 @@ mod tests {
     fn collapsed_code_is_bounded_and_clears_on_chat_reset() {
         let mut s = State::default();
         for i in 0..300 {
-            s.toggle_collapsed_code(fold_key(&format!("snippet-{i}")));
+            s.toggle_collapsed_code(CodeBlock::new("0", format!("snippet-{i}")).fold_key());
         }
         assert_eq!(s.collapsed_code.len(), State::MAX_COLLAPSED_CODE);
 

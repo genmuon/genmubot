@@ -206,6 +206,19 @@ fn html_to_text_decodes_entities_and_preserves_block_structure() {
 }
 
 #[test]
+fn entity_decoding_keeps_html_extensions_out_of_xml() {
+    let mixed = "a&&amp;&#33;&#x754C;&nbsp;&bad;&#0;z";
+    assert_eq!(
+        decode_entities(mixed, decode_html_entity),
+        "a&&!界 &bad;&#0;z"
+    );
+    assert_eq!(
+        decode_entities(mixed, decode_xml_entity),
+        "a&&!界&nbsp;&bad;&#0;z"
+    );
+}
+
+#[test]
 fn parse_duckduckgo_html_unwraps_uddg_and_extracts_snippets() {
     let html = r#"
         <div class="result">

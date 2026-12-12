@@ -64,7 +64,7 @@ impl SyncRequest {
             || self.api_key.as_deref().is_some_and(|key| {
                 self.vendors.len() != 1
                     || key.trim().is_empty()
-                    || !valid_key_for(&self.vendors[0], key)
+                    || valid_vendor_key(&self.vendors[0], key, false).is_err()
             })
         {
             return Err(bad("模型设置无效"));
@@ -102,7 +102,19 @@ struct NodeVendor {
 
 impl NodeVendor {
     fn read(entry: &credentials::Entry) -> Option<Self> {
-        serde_json::from_str(entry.fields.get("vendor")?).ok()
+        let mut node: Self = serde_json::from_str(entry.fields.get("vendor")?).ok()?;
+        // An installed preset owns its engine. Node copies live outside the workbench migrations.
+        if let Some(preset) = PRESETS.iter().find(|p| {
+            p.id == node.vendor.id
+                && p.regions
+                    .iter()
+                    .any(|(url, _)| *url == node.vendor.base_url)
+        }) {
+            if node.vendor.engine != preset.engine {
+                node.vendor.engine = preset.engine.to_owned();
+            }
+        }
+        Some(node)
     }
 
     fn put(&self, entry: &mut credentials::Entry) -> Result<(), String> {
@@ -134,9 +146,7 @@ impl NodeVendor {
         if let Some(synced) = &v.synced {
             row["synced"] = json!(synced);
         }
-        let choices = BTreeMap::from([(v.id.clone(), json!(self.choices))]);
-        let like = row.clone();
-        add_choices(&mut row, like, &choices);
+        add_choices(&mut row, Some(&json!(self.choices)));
         row
     }
 }
@@ -178,26 +188,6 @@ pub(super) fn rows(a: &App, node: &NodeContext) -> Vec<Value> {
         .collect()
 }
 
-fn valid_key_for(id: &str, key: &str) -> bool {
-    valid_vendor_key(id, key, false).is_ok()
-}
-
-fn validate_key_for(id: &str, key: &str) -> Result<(), ApiError> {
-    valid_vendor_key(id, key, false)
-}
-
-fn remove_secret_models(models: &mut Vec<Value>, secret: &str) {
-    if !secret.is_empty() {
-        models.retain(|model| {
-            ["id", "name"].iter().all(|field| {
-                model[*field]
-                    .as_str()
-                    .is_none_or(|value| !value.contains(secret))
-            })
-        });
-    }
-}
-
 fn identity(id: &str, form: &VendorForm) -> Result<(String, String, String), ApiError> {
     if id == OPENCODE_CONSOLE || is_local_vendor(id) || !valid_id(id) {
         return Err(missing());
@@ -209,14 +199,8 @@ fn identity(id: &str, form: &VendorForm) -> Result<(String, String, String), Api
             preset.regions[0].0.into(),
         ));
     }
-    let name = form.name.trim();
-    if name.is_empty() || name.chars().count() > 60 {
-        return Err(bad("供应商名字须为 1–60 个字符"));
-    }
-    if !["claude", "codex"].contains(&form.engine.as_str()) {
-        return Err(bad("只有 Claude Code 和 Codex 能用供应商"));
-    }
-    Ok((name.into(), form.engine.clone(), clean_url(&form.base_url)?))
+    let (name, engine, url) = form.custom(&[crate::port()])?;
+    Ok((name.into(), engine.into(), url))
 }
 
 pub(super) async fn save(a: &App, node: &NodeContext, id: String, form: VendorForm) -> ApiResult {
@@ -228,7 +212,7 @@ pub(super) async fn save(a: &App, node: &NodeContext, id: String, form: VendorFo
     let old = a.node_providers.get(&slot);
     let previous = old.as_ref().and_then(NodeVendor::read);
     let key = form.api_key.trim();
-    validate_key_for(&id, key)?;
+    valid_vendor_key(&id, key, false)?;
     if key.is_empty()
         && !PRESETS.iter().any(|p| p.id == id)
         && previous.as_ref().is_some_and(|old| {
@@ -247,41 +231,32 @@ pub(super) async fn save(a: &App, node: &NodeContext, id: String, form: VendorFo
         key.to_owned()
     };
     let preset = PRESETS.iter().find(|p| p.id == id);
-    validate_key_for(&id, &api_key)?;
+    valid_vendor_key(&id, &api_key, false)?;
     let discovered = match preset {
         Some(preset) => {
-            let (region, mut listed) = find_region(preset, &api_key).await;
-            if let Ok(models) = &mut listed {
-                remove_secret_models(models, &api_key);
-            }
+            let (region, listed) = find_region(preset, &api_key).await;
             base_url = region.to_owned();
             listed
         }
-        None => {
-            let path = if engine == "claude" {
-                "/v1/models?limit=1000"
-            } else {
-                "/models"
-            };
-            probe(&format!("{base_url}{path}"), &api_key)
-                .await
-                .map(|mut models| {
-                    remove_secret_models(&mut models, &api_key);
-                    models
-                })
-        }
-    };
+        None => probe_custom(&engine, &base_url, &api_key).await,
+    }
+    .and_then(|models| checked_models(models, &api_key));
     let (models, error) = match discovered {
         Ok(models) => (models, None),
         Err(error) => {
-            let models = previous
-                .as_ref()
-                .filter(|v| {
-                    v.vendor.engine == engine
-                        && v.vendor.base_url == base_url
-                        && v.vendor.api_key == api_key
+            let unchanged = previous.as_ref().filter(|v| {
+                v.vendor.engine == engine
+                    && (preset.is_some() || v.vendor.base_url == base_url)
+                    && v.vendor.api_key == api_key
+            });
+            if unchanged.is_none() && (previous.is_some() || error == KEY_REJECTED) {
+                return Err(conflict(&error));
+            }
+            let models = unchanged
+                .map(|v| {
+                    base_url = v.vendor.base_url.clone();
+                    v.vendor.models.clone()
                 })
-                .map(|v| v.vendor.models.clone())
                 .unwrap_or_default();
             (models, Some(error))
         }
@@ -372,7 +347,7 @@ pub async fn import(
         return Err(bad("模型设置无效"));
     }
     for v in &vendors {
-        validate_key_for(&v.id, &v.api_key)?;
+        valid_vendor_key(&v.id, &v.api_key, false)?;
         let digest = |d: &String| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit());
         if v.api_key.is_empty()
             || v.models.len() > MAX_VENDOR_MODELS
@@ -477,16 +452,26 @@ pub fn sync_candidates(a: &App, ids: &[String]) -> Result<Vec<SyncVendor>, ApiEr
     let c = a.db();
     ids.iter()
         .map(|id| {
-            let (name, engine, base_url, models): (String, String, String, String) = c
+            let (name, engine, base_url, models, error) = c
                 .query_row(
-                    "SELECT name,engine,base_url,models FROM model_vendors WHERE id=?1",
+                    "SELECT name,engine,base_url,models,error FROM model_vendors WHERE id=?1",
                     [id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, Option<String>>(4)?,
+                        ))
+                    },
                 )
                 .optional()?
                 .ok_or_else(missing)?;
+            if let Some(reason) = error {
+                return Err(conflict(&reason));
+            }
             let api_key = stored_key(a, id).ok_or_else(|| bad("API Key 无效"))?;
-            let engine = normalize_vendor_engine(id, engine);
             let models =
                 normalize_vendor_models(id, serde_json::from_str(&models).unwrap_or_default());
             let mut vendor = SyncVendor {
@@ -517,8 +502,8 @@ pub fn node_launch(
         .node_providers
         .with_entry(&slot, |entry| entry.and_then(NodeVendor::read))
         .filter(|node| {
-            normalize_vendor_engine(&node.vendor.id, node.vendor.engine.clone()) == engine
-                && valid_key_for(&node.vendor.id, &node.vendor.api_key)
+            node.vendor.engine == engine
+                && valid_vendor_key(&node.vendor.id, &node.vendor.api_key, false).is_ok()
                 && (!node.vendor.api_key.is_empty()
                     || !PRESETS.iter().any(|preset| preset.id == id))
                 && (a.desktop_primary.is_none()
@@ -537,4 +522,20 @@ pub fn node_launch(
         },
         saved.choices.preferred,
     ))
+}
+
+#[test]
+fn node_presets_use_the_current_engine_without_overriding_custom_endpoints() {
+    let preset = PRESETS.iter().find(|p| p.id == GOOGLE).unwrap();
+    let read = |id: &str, url: &str| {
+        let mut entry = credentials::Entry::default();
+        entry.fields.insert("vendor".into(), json!({
+            "vendor": { "id":id,"name":"Example","base_url":url,"engine":"opencode","api_key":"","models":[] },
+            "choices": {}
+        }).to_string());
+        NodeVendor::read(&entry).unwrap().vendor.engine
+    };
+    assert_eq!(read(GOOGLE, preset.regions[0].0), preset.engine);
+    assert_eq!(read(GOOGLE, "https://custom.example"), "opencode");
+    assert_eq!(read("custom", preset.regions[0].0), "opencode");
 }

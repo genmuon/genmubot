@@ -175,6 +175,24 @@ fn show_team(s: &mut State, team: bool) {
     }
 }
 
+pub(in crate::view) fn can_reconnect(s: &State, team: bool) -> bool {
+    (!team || team_tab(s))
+        && s.connections.pending.is_none()
+        && s.connections.authorization.is_none()
+        && !(active(s) && has_detail(s))
+}
+
+pub(in crate::view) fn reconnect(s: &mut State, team: bool, id: Option<&str>) {
+    if !s.ready || s.busy || !can_reconnect(s, team) {
+        return;
+    }
+    crate::view::market::sheet::open(s, crate::view::market::sheet::APPS);
+    show_team(s, team);
+    if let Some(id) = id {
+        select(s, Some(id.to_owned()));
+    }
+}
+
 fn refresh_catalog(s: &mut State) {
     s.dispatch(if s.connections.team {
         Action::ReadPanel(TEAM.into())

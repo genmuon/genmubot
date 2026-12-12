@@ -9,7 +9,7 @@ fn value<'a>(input: &'a Value, key: &str) -> &'a str {
 }
 
 /// A line of small print: 12pt, muted, wrapping anywhere.
-pub(in crate::view) fn label(value: impl Into<String>, k: &Kit) -> El {
+pub(in crate::view) fn label(value: impl rune::el::IntoTextStr, k: &Kit) -> El {
     text(value)
         .font(font(k, 12.0, 400.0))
         .color(k.c.text_muted)
@@ -630,33 +630,40 @@ impl<'a> DetailRows<'a> {
         }
     }
 
-    fn line(&mut self, key: impl Into<String>, words: impl Into<String>) {
-        self.body.push(label(words, self.k).key(key.into()));
+    fn line(&mut self, key: impl rune::memo::IntoMemoKey, words: impl rune::el::IntoTextStr) {
+        self.body.push(label(words, self.k).key(key));
     }
 
-    fn accent(&mut self, key: impl Into<String>, words: impl Into<String>) {
-        self.body.push(
-            label(words, self.k)
-                .key(key.into())
-                .color(self.k.c.text_accent),
-        );
+    fn accent(&mut self, key: impl rune::memo::IntoMemoKey, words: impl rune::el::IntoTextStr) {
+        self.body
+            .push(label(words, self.k).key(key).color(self.k.c.text_accent));
     }
 
-    fn copy(&mut self, key: impl Into<String>, words: impl Into<String>) {
-        self.body.push(copy(words, self.k).key(key.into()));
+    fn copy(&mut self, key: impl rune::memo::IntoMemoKey, words: impl rune::el::IntoTextStr) {
+        self.body.push(copy(words, self.k).key(key));
     }
 
-    fn dot(&mut self, key: impl Into<String>, caption: &str, val: impl std::fmt::Display) {
+    fn dot(
+        &mut self,
+        key: impl rune::memo::IntoMemoKey,
+        caption: &str,
+        val: impl std::fmt::Display,
+    ) {
         self.line(key, format!("{} · {val}", tr(caption)));
     }
 
-    fn opt_dot(&mut self, key: impl Into<String>, caption: &str, val: &str) {
+    fn opt_dot(&mut self, key: impl rune::memo::IntoMemoKey, caption: &str, val: &str) {
         if !val.is_empty() {
             self.dot(key, caption, val);
         }
     }
 
-    fn space(&mut self, key: impl Into<String>, caption: &str, val: impl std::fmt::Display) {
+    fn space(
+        &mut self,
+        key: impl rune::memo::IntoMemoKey,
+        caption: &str,
+        val: impl std::fmt::Display,
+    ) {
         self.line(key, format!("{} {val}", tr(caption)));
     }
 
@@ -664,10 +671,9 @@ impl<'a> DetailRows<'a> {
         col().w_full().gap(5.0).key(key).children(self.body)
     }
 
-    fn unavailable(&mut self, key: impl Into<String>, what: &str) {
+    fn unavailable(&mut self, key: impl rune::memo::IntoMemoKey, what: &str) {
         self.body.push(
-            super::super::notice::danger(self.k, t("无法读取{0}，请重试。", &[&tr(what)]))
-                .key(key.into()),
+            super::super::notice::danger(self.k, t("无法读取{0}，请重试。", &[&tr(what)])).key(key),
         );
     }
 
@@ -698,7 +704,12 @@ impl<'a> DetailRows<'a> {
         self.parts(mark, title, detail)
     }
 
-    fn company_parts(self, title: String, detail_key: &str, detail: impl Into<String>) -> Parts {
+    fn company_parts(
+        self,
+        title: String,
+        detail_key: &str,
+        detail: impl rune::el::IntoTextStr,
+    ) -> Parts {
         let detail = Some(label(detail, self.k).key(detail_key));
         self.icon_parts(&super::super::panels::icons::BUILDINGS, title, detail)
     }

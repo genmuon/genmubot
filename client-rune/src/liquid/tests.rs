@@ -208,32 +208,37 @@ fn milk_covers_the_bezel_and_hover_draws_a_flowing_accent_edge() {
         clip: [0.0, 0.0, 1000.0, 1000.0],
         ..<Instance as bytemuck::Zeroable>::zeroed()
     };
-    let resting = paint(0.3, false, false).over(&slot, [0.0, 0.0], false);
+    let layers = |solid, colors, edge, fallback| {
+        let mut out = Vec::new();
+        paint(0.3, solid, colors).over(&slot, edge, fallback, &mut out);
+        out
+    };
+    let resting = layers(false, false, [0.0, 0.0], false);
     assert_eq!(resting.len(), 1, "only the milk at rest");
     assert_eq!(
         (resting[0].rect, resting[0].radii),
         (slot.rect, slot.radii),
         "no clear ring around the sheet"
     );
-    let fallback = paint(0.3, false, false).over(&slot, [0.0, 0.0], true);
+    let fallback = layers(false, false, [0.0, 0.0], true);
     assert!(
         fallback[0].fill[3] > 0.9,
         "missing backdrop falls back to an opaque readable sheet"
     );
-    let washed = paint(0.3, false, true).over(&slot, [0.0, 0.0], false);
+    let washed = layers(false, true, [0.0, 0.0], false);
     assert_eq!(
         washed[1].params[1], KIND_RADIAL,
         "the flow colours wash the glass"
     );
-    let hovered = paint(0.3, false, false).over(&slot, [0.25, 1.0], false);
+    let hovered = layers(false, false, [0.25, 1.0], false);
     let ring = &hovered[1];
     assert_eq!(ring.params[0], 1.0, "a 1pt ring");
     assert!((ring.border[3] - 0.35).abs() < 1e-4);
-    let solid = paint(0.3, true, false).over(&slot, [0.25, 1.0], false);
+    let solid = layers(true, false, [0.25, 1.0], false);
     assert!((solid[1].border[3] - 0.2).abs() < 1e-4);
     let lit = |edge: &[Instance]| edge.iter().skip(2).map(|i| i.clip[2]).fold(0.0, f32::max);
     assert!(
-        lit(&paint(0.3, false, false).over(&slot, [0.5, 1.0], false)) > lit(&hovered),
+        lit(&layers(false, false, [0.5, 1.0], false)) > lit(&hovered),
         "the light runs left to right"
     );
 }
@@ -319,4 +324,87 @@ fn glass_without_backdrop_falls_back_to_light_sheet_instead_of_dark_charcoal() {
         center[0] > 215 && center[1] > 215 && center[2] > 210,
         "missing backdrop must render a light readable sheet, not dark charcoal: {center:?}"
     );
+}
+
+#[test]
+fn stationary_sheet_keeps_pixels_but_tracks_live_images_and_foreground() {
+    thread_local! { static IMAGE: rune::Pixels = rune::Pixels::new(); }
+    fn sheet(s: &State, _: &mut Cx<State>) -> El {
+        let page = el()
+            .size(160., 110.)
+            .fill(rgb(0xeff0f4))
+            .child(page_probe())
+            .child(IMAGE.with(|p| el().absolute(0., 0.).size(80., 80.).pixels(p)))
+            .child(slot(
+                el().absolute(90., 0.).size(45., 50.),
+                3,
+                Weight::Pill,
+                1.,
+            ));
+        if s.composer.text == "closed" {
+            return page;
+        }
+        page.child(el().absolute(0., 0.).size(160., 110.).backdrop_blur(4.))
+            .child(page_probe())
+            .child(slot(
+                el().absolute(50., 30.).size(100., 70.),
+                2,
+                Weight::Sheet,
+                1.,
+            ))
+            .child(
+                el().absolute(100., 90.)
+                    .size(10., 10.)
+                    .fill(if s.composer.text.is_empty() {
+                        rgb(0xff0000)
+                    } else {
+                        rgb(0x0000ff)
+                    }),
+            )
+    }
+    let gpu = Gpu::headless();
+    let mut rt = Runtime::new(State::default(), sheet, (160., 110.), Env::new(false, 1.));
+    rt.set_srgb_blend(true);
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let mut ui = Renderer::new(&gpu.device, format);
+    ui.set_srgb_blend(true);
+    let mut liquid = Liquid::default();
+    let mut frame = |liquid: &mut Liquid, value: &str| {
+        rt.update(|s, _| s.composer.text = value.into());
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        ui.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
+        // A new drawable each frame catches accidental dependence on old surface pixels.
+        let target = Offscreen::with_format(&gpu.device, 160, 110, format);
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        liquid.render(&mut Frame {
+            device: &gpu.device,
+            queue: &gpu.queue,
+            encoder: &mut encoder,
+            target: &target.view,
+            format,
+            size: (160, 110),
+            dt: 0.,
+            update_ms: 0.,
+            rt: &mut rt,
+            ui: &mut ui,
+        });
+        target.copy(&mut encoder);
+        gpu.queue.submit([encoder.finish()]);
+        target.read(&gpu.device)
+    };
+    IMAGE.with(|p| p.set(16, 16, [255, 0, 0, 255].repeat(256)));
+    let first = frame(&mut liquid, "");
+    assert_eq!(first, frame(&mut liquid, ""));
+    assert!(liquid.backdrop.as_ref().unwrap().pixels().is_some());
+    let changed = frame(&mut liquid, "blue");
+    assert_ne!(pixel(&changed, 160, 105, 95), pixel(&first, 160, 105, 95));
+    assert_eq!(changed, frame(&mut Liquid::default(), "blue"));
+    IMAGE.with(|p| p.set(16, 16, [0, 255, 0, 255].repeat(256)));
+    let updated = frame(&mut liquid, "blue");
+    assert_ne!(pixel(&updated, 160, 10, 10), pixel(&changed, 160, 10, 10));
+    assert_eq!(updated, frame(&mut Liquid::default(), "blue"));
+    frame(&mut liquid, "closed");
+    assert!(liquid.backdrop.is_none());
 }

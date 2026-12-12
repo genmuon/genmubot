@@ -2780,7 +2780,11 @@ fn should_use_native_api_bridge_exhaustive_matrix_never_bypasses_subscriptions()
     for provider in providers {
         for has_vendor in [false, true] {
             for cli_installed in [false, true] {
-                let got = should_use_native_api_bridge(provider, has_vendor, cli_installed);
+                let got = should_use_native_api_bridge_for_vendor(
+                    provider,
+                    has_vendor.then_some("custom"),
+                    cli_installed,
+                );
                 let expected =
                     has_vendor && matches!(provider, "claude" | "codex") && !cli_installed;
                 assert_eq!(
@@ -3126,6 +3130,38 @@ fn local_vendors_always_use_native_api_bridge_even_when_codex_cli_installed() {
                 "personal subscriptions must never bypass official CLI"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn successful_turn_with_stderr_refusal_is_not_reusable_and_stop_beats_key_errors() {
+    let finish = |outcome, vendor| {
+        let stdout = StreamSummary {
+            terminal_success: true,
+            ..Default::default()
+        };
+        let stderr = StreamSummary {
+            refused: true,
+            ..Default::default()
+        };
+        finish_streams(
+            tokio::spawn(async move { Ok(stdout) }),
+            tokio::spawn(async move { Ok(stderr) }),
+            outcome,
+            vendor,
+        )
+    };
+    assert_eq!(finish(Ok(()), false).await, Ok(false));
+    assert_eq!(
+        finish(Err("failed".into()), false).await.unwrap_err(),
+        "failed"
+    );
+    assert_eq!(
+        finish(Err("failed".into()), true).await.unwrap_err(),
+        KEY_REFUSED
+    );
+    for reason in [STOPPED, crate::hooks::TEAM_POLICY_CHANGED] {
+        assert_eq!(finish(Err(reason.into()), true).await.unwrap_err(), reason);
     }
 }
 

@@ -1245,6 +1245,8 @@ pub(crate) fn dialogue_with_models_and_tasks(
             row["notice"] = json!(true);
             if notice["reason"] == "ssh_deployment_setup" {
                 row["ssh_deployment_setup"] = true.into();
+            } else if notice["reason"] == "execution_permission" {
+                row["execution_permission"] = true.into();
             }
             rows.push((position, 0, row));
             continue;

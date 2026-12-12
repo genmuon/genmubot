@@ -115,7 +115,48 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
         "rows" => {
             // An app's own widget rules its rows off from one another, as the mailbox does.
             let lined = props(node)["lined"] == true;
-            let mut list = col().self_stretch().mx(-8.0);
+            let stack = |column: El| column.self_stretch().mx(-8.0);
+            // Only built-in connector lists have a guaranteed scrolling ancestor and
+            // independent rows. Scripted and embedded reply cards can have arbitrary children.
+            if let Some(rows) = node["c"].as_array()
+                && rows.len() > 32
+                && island(cx.s, cx.id)
+                    .and_then(crate::view::connector_widget::kind)
+                    .is_some()
+            {
+                let id = cx.id.to_owned();
+                let kit = k.clone();
+                let room = cx.room;
+                // Dragging a single row needs its card header, never its siblings.
+                let card = cx.card.map(|card| json!({"p": props(card)}));
+                let path = path.to_owned();
+                let key_path = path.clone();
+                let rows = rows.clone();
+                return stack(crate::view::virtual_column()).key(key).virtual_rows(
+                    rows.len(),
+                    46.0,
+                    move |_: &State, i| format!("widget-slot-{key_path}.{i}").into(),
+                    move |s: &State, i| {
+                        let cx = Cx {
+                            s,
+                            k: &kit,
+                            id: &id,
+                            card: card.as_ref(),
+                            room,
+                        };
+                        let row = &rows[i];
+                        col()
+                            .w_full()
+                            .children(
+                                (lined && i > 0).then(|| {
+                                    el().w_full().px(8.0).child(crate::theme::hairline(&kit))
+                                }),
+                            )
+                            .child(part(&cx, row, &child_path(&path, i, row)))
+                    },
+                );
+            }
+            let mut list = stack(col());
             for (i, row) in children(cx, node, path).into_iter().enumerate() {
                 if lined && i > 0 {
                     list = list.child(el().w_full().px(8.0).child(crate::theme::hairline(k)));
@@ -419,7 +460,8 @@ fn carry(cx: &Cx, body: El, path: &str, card: &Value, press: Option<u64>) -> El 
                     }
                     return;
                 }
-                if at.is_some_and(|point| super::super::island_dock::over_chat(s, point))
+                if !super::super::island_dock::detached(s, &id)
+                    && at.is_some_and(|point| super::super::island_dock::over_chat(s, point))
                     && island(s, &id)
                         .is_some_and(|item| !crate::view::connector_widget::read_only(item))
                 {
@@ -1100,6 +1142,10 @@ fn select(cx: &Cx, node: &Value, key: &str) -> El {
 
 /// The open widget select's list, mounted over the window as the app's other selects are.
 pub(in crate::view) fn overlays(s: &State, k: &Kit) -> Vec<El> {
+    overlays_for(s, k, None)
+}
+
+pub(in crate::view) fn overlays_for(s: &State, k: &Kit, owner: Option<&str>) -> Vec<El> {
     let Some((id, key)) = s
         .edits
         .get(super::super::SELECT_OPEN)
@@ -1108,6 +1154,11 @@ pub(in crate::view) fn overlays(s: &State, k: &Kit) -> Vec<El> {
     else {
         return Vec::new();
     };
+    if !super::super::island_dock::is_shown(s, id)
+        || owner != super::super::island_dock::detached(s, id).then_some(id)
+    {
+        return Vec::new();
+    }
     let Some(live) = s.widgets.live.get(id) else {
         return Vec::new();
     };
@@ -1752,6 +1803,21 @@ fn draw(cx: &Cx, node: &Value, key: &str) -> El {
     let p = props(node);
     let width = p["width"].as_f64().unwrap_or(100.0).max(1.0) as f32;
     let height = p["height"].as_f64().unwrap_or(100.0).max(1.0) as f32;
+    let laid =
+        cx.s.widgets
+            .cards
+            .get(&format!("{}\n{key}", cx.id))
+            .copied();
+    let zoom = crate::theme::zoom(cx.s);
+    let scale = laid.map_or(
+        // Before the first layout: the pane's width less a card's padding.
+        cx.s.widgets
+            .live
+            .get(cx.id)
+            .map_or(width, |l| (l.width - 24.0).max(40.0))
+            / width,
+        |r| r[2] / zoom / width,
+    );
     let mut shape = Shape::new();
     let mut labels = Vec::new();
     for item in p["shapes"].as_array().into_iter().flatten() {
@@ -1773,11 +1839,18 @@ fn draw(cx: &Cx, node: &Value, key: &str) -> El {
                 .filter_map(|v| v.as_f64().map(|v| v as f32))
                 .collect();
             if let [x, y, w, h] = v[..] {
-                let points = rounded(x, y, w, h, item["radius"].as_f64().unwrap_or(0.0) as f32);
+                let radius = item["radius"].as_f64().unwrap_or(0.0) as f32;
                 if fill.is_some() || stroke.is_none() {
-                    shape = shape.fill(points.clone(), fill.unwrap_or(k.c.text_base));
+                    let ink = fill.unwrap_or(k.c.text_base);
+                    shape = if radius <= 0. {
+                        shape.rect([x, y, w, h], ink)
+                    } else {
+                        shape.fill(rounded(x, y, w, h, radius), ink)
+                    };
                 }
-                shape = outline(shape, points, true);
+                if stroke.is_some() {
+                    shape = outline(shape, rounded(x, y, w, h, radius), true);
+                }
             }
         } else if let Some(c) = item["circle"].as_array() {
             let v: Vec<f32> = c
@@ -1785,12 +1858,40 @@ fn draw(cx: &Cx, node: &Value, key: &str) -> El {
                 .filter_map(|v| v.as_f64().map(|v| v as f32))
                 .collect();
             if let [x, y, r] = v[..] {
-                let mut points = arc(x, y, r, 0.0, std::f32::consts::TAU);
-                points.pop();
                 if fill.is_some() || stroke.is_none() {
-                    shape = shape.fill(points.clone(), fill.unwrap_or(k.c.text_base));
+                    shape = shape.rounded_rect(
+                        [x - r, y - r, 2. * r, 2. * r],
+                        crate::theme::radius::PILL,
+                        fill.unwrap_or(k.c.text_base),
+                    );
                 }
-                shape = outline(shape, points, true);
+                if let Some(ink) = stroke {
+                    let half = line / (2. * scale);
+                    // Rune expands translucent polylines into a mesh on every paint.
+                    // A radial edge inside a disk draws the ring in one pass. The
+                    // view box scales coordinates but line widths stay in points.
+                    let aa = 0.5 / scale;
+                    if ink.a < 1. && line >= 1. && half > 0. && r > half + aa {
+                        let outer = r + half;
+                        let inner = r - half;
+                        shape = shape.rounded_rect_gradient(
+                            [x - outer, y - outer, 2. * outer, 2. * outer],
+                            crate::theme::radius::PILL,
+                            rune::ShapeGradient::radial(
+                                [x, y],
+                                outer,
+                                [
+                                    ((inner - aa) / outer, ink.alpha(0.)),
+                                    ((inner + aa) / outer, ink),
+                                ],
+                            ),
+                        );
+                    } else {
+                        let mut points = arc(x, y, r, 0.0, std::f32::consts::TAU);
+                        points.pop();
+                        shape = outline(shape, points, true);
+                    }
+                }
             }
         } else if let Some(a) = item["arc"].as_array() {
             let v: Vec<f32> = a
@@ -1836,21 +1937,6 @@ fn draw(cx: &Cx, node: &Value, key: &str) -> El {
             ));
         }
     }
-    let laid =
-        cx.s.widgets
-            .cards
-            .get(&format!("{}\n{key}", cx.id))
-            .copied();
-    let zoom = crate::theme::zoom(cx.s);
-    let scale = laid.map_or(
-        // Before the first layout: the pane's width less a card's padding.
-        cx.s.widgets
-            .live
-            .get(cx.id)
-            .map_or(width, |l| (l.width - 24.0).max(40.0))
-            / width,
-        |r| r[2] / zoom / width,
-    );
     let mut e = canvas(shape.view_box(width, height))
         .w_full()
         .aspect_ratio(width / height)

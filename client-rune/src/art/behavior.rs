@@ -708,12 +708,12 @@ mod tests {
             hz: 60.0,
             scale: 1.0,
         });
-        rt.scene.set_trace(Some(trace));
+        rt.set_trace(Some(trace));
         assert!(rt.tracing());
         for frame in 0..4 {
             step(&mut rt, frame as f64 / 60.0, true);
         }
-        rt.scene.trace_mut().unwrap().flush().unwrap();
+        rt.take_trace().unwrap().flush().unwrap();
         let lines: Vec<Value> = recorded
             .contents()
             .lines()

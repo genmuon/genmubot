@@ -413,13 +413,13 @@ impl Hub {
         &self,
         a: &crate::App,
         c: &'static Connector,
-    ) -> Result<Vec<Value>, String> {
+    ) -> Result<ToolCatalog, String> {
         if let Some((tools, until)) = self.tools.lock().unwrap().get(c.id) {
             if Instant::now() < *until {
                 return Ok(tools.clone());
             }
         }
-        let tools = self.fetch_tools(a, c, false).await?;
+        let tools: ToolCatalog = self.fetch_tools(a, c, false).await?.into();
         let until = Instant::now() + Duration::from_secs(TOOLS_SECONDS);
         self.tools
             .lock()
@@ -436,12 +436,14 @@ impl Hub {
         let mut tools = Vec::new();
         let mut params = json!({});
         for page_index in 0..10 {
-            let page = if bare {
+            let mut page = if bare {
                 self.mcp_with_token(c, "tools/list", params, "").await?
             } else {
                 self.mcp(a, c, "tools/list", params).await?
             };
-            tools.extend(page["tools"].as_array().cloned().unwrap_or_default());
+            if let Some(items) = page.get_mut("tools").and_then(Value::as_array_mut) {
+                tools.append(items);
+            }
             match page["nextCursor"].as_str() {
                 Some(_) if page_index == 9 => {
                     return Err(format!("{} tool pagination exceeds 10 pages", c.name));
@@ -477,6 +479,13 @@ impl Hub {
     }
     /// What a bot may call on an MCP-backed connector.
     pub async fn tools(&self, a: &crate::App, id: &str) -> Result<Vec<Value>, String> {
+        Ok(self.tool_catalog(a, id).await?.to_vec())
+    }
+    pub(crate) async fn tool_catalog(
+        &self,
+        a: &crate::App,
+        id: &str,
+    ) -> Result<ToolCatalog, String> {
         let c = self.connector(id)?;
         if c.auth != Auth::Mcp {
             return Err(format!("{}: use connector_request", c.name));
@@ -492,17 +501,18 @@ impl Hub {
         id: &str,
         wanted: &Value,
     ) -> Result<Value, String> {
-        let tools = self.tools(a, id).await?;
+        let tools = self.tool_catalog(a, id).await?;
         if let Some(wanted) = wanted.as_array() {
             let picked: Vec<_> = tools
-                .into_iter()
+                .iter()
                 .filter(|t| wanted.contains(&t["name"]))
                 .collect();
             return Ok(json!({"tools": picked}));
         }
-        let all = json!({"tools": tools});
-        if all.to_string().len() <= TOOLS_FOR_BOT {
-            return Ok(all);
+        // Bound sizing work even when the server advertises megabytes of schemas.
+        let mut remaining = vec![0u8; TOOLS_FOR_BOT - r#"{"tools":}"#.len()];
+        if serde_json::to_writer(remaining.as_mut_slice(), tools.as_ref()).is_ok() {
+            return Ok(json!({"tools": tools.as_ref()}));
         }
         let brief: Vec<_> = tools
             .iter()

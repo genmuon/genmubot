@@ -907,6 +907,28 @@ struct TurnBaselineRow {
     owner_gen: i64,
 }
 
+fn take_turn_baseline(c: &Connection, task_id: &str) -> rusqlite::Result<Option<TurnBaselineRow>> {
+    let baseline = c
+        .query_row(
+            "SELECT memory_hash, memory_text, skills_json, owner_gen FROM turn_memory_baselines WHERE task_id=?1",
+            [task_id],
+            |r| {
+                Ok(TurnBaselineRow {
+                    memory_hash: r.get(0)?,
+                    memory_text: r.get(1)?,
+                    skills_json: r.get(2)?,
+                    owner_gen: r.get(3)?,
+                })
+            },
+        )
+        .optional()?;
+    c.execute(
+        "DELETE FROM turn_memory_baselines WHERE task_id=?1",
+        [task_id],
+    )?;
+    Ok(baseline)
+}
+
 fn store_turn_baseline(
     c: &Connection,
     task_id: &str,
@@ -1008,17 +1030,17 @@ fn persist_turn_receipt(
             let owner_edited = now_owner_gen != base.owner_gen
                 || setting(c, &format!("memory_edited:{bot}:MEMORY.md"))?.is_some();
             if owner_edited {
-                (false, String::new())
+                (false, "")
             } else {
-                (base.memory_hash != now_hash, base.memory_text.clone())
+                (base.memory_hash != now_hash, base.memory_text.as_str())
             }
         }
-        _ => (false, String::new()),
+        _ => (false, ""),
     };
 
     if memory_updated && !prev_memory_text.is_empty() {
         let scope = format!("bot:{bot}:MEMORY.md");
-        snapshot_if_changed(c, &scope, &prev_memory_text, "bot")?;
+        snapshot_if_changed(c, &scope, prev_memory_text, "bot")?;
     }
 
     let shared_updated = setting(c, &shared_by(task_id))?.is_some_and(|s| !s.is_empty());
@@ -1064,24 +1086,7 @@ pub async fn record_turn_receipt_async(
         if special::is(&c, bot)? {
             return Ok(());
         }
-        let baseline = c
-            .query_row(
-                "SELECT memory_hash, memory_text, skills_json, owner_gen FROM turn_memory_baselines WHERE task_id=?1",
-                [task_id],
-                |r| {
-                    Ok(TurnBaselineRow {
-                        memory_hash: r.get(0)?,
-                        memory_text: r.get(1)?,
-                        skills_json: r.get(2)?,
-                        owner_gen: r.get(3)?,
-                    })
-                },
-            )
-            .optional()?;
-        c.execute(
-            "DELETE FROM turn_memory_baselines WHERE task_id=?1",
-            [task_id],
-        )?;
+        let baseline = take_turn_baseline(&c, task_id)?;
         if is_private_team_thread(a, thread) {
             return Ok(());
         }
@@ -1122,24 +1127,7 @@ pub fn record_turn_receipt(
     if special::is(c, bot)? {
         return Ok(());
     }
-    let baseline = c
-        .query_row(
-            "SELECT memory_hash, memory_text, skills_json, owner_gen FROM turn_memory_baselines WHERE task_id=?1",
-            [task_id],
-            |r| {
-                Ok(TurnBaselineRow {
-                    memory_hash: r.get(0)?,
-                    memory_text: r.get(1)?,
-                    skills_json: r.get(2)?,
-                    owner_gen: r.get(3)?,
-                })
-            },
-        )
-        .optional()?;
-    c.execute(
-        "DELETE FROM turn_memory_baselines WHERE task_id=?1",
-        [task_id],
-    )?;
+    let baseline = take_turn_baseline(c, task_id)?;
     let now_memory_hash = baseline
         .as_ref()
         .and_then(|_| file(c, bot, "MEMORY.md").ok())
@@ -1163,7 +1151,7 @@ pub fn turn_receipts(
     if task_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let ids_json = json!(task_ids).to_string();
+    let ids_json = serde_json::to_string(task_ids).unwrap();
     let mut stmt = c.prepare_cached(
         "SELECT task_id, memory_updated, shared_updated, skills_saved
          FROM turn_memory_receipts

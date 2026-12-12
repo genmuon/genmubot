@@ -1274,7 +1274,7 @@ impl Scope {
                 }
                 let c = self.app.db.lock().unwrap();
                 #[cfg(unix)]
-                if asks_for_key && self.app.hooks.policy().shared(&self.app) {
+                if (asks_for_key || asks_for_command) && self.app.hooks.policy().shared(&self.app) {
                     let admin = self
                         .app
                         .hooks
@@ -1292,29 +1292,12 @@ impl Scope {
                         .policy()
                         .central_member_turn(&self.app, &c, &self.task)
                     {
-                        return Err("只有管理员发起的团队 Bot 任务可以请求密钥".into());
-                    }
-                }
-                #[cfg(unix)]
-                if asks_for_command && self.app.hooks.policy().shared(&self.app) {
-                    let admin = self
-                        .app
-                        .hooks
-                        .policy()
-                        .author_of(&c, &self.task)
-                        .map_err(|_| "Could not read the question's author")?;
-                    if !admin.as_deref().is_some_and(|author| {
-                        self.app
-                            .hooks
-                            .vault()
-                            .card_author_is_admin(&self.app, author)
-                    }) || self
-                        .app
-                        .hooks
-                        .policy()
-                        .central_member_turn(&self.app, &c, &self.task)
-                    {
-                        return Err("只有管理员发起的团队 Bot 任务可以请求在终端执行命令".into());
+                        return Err(if asks_for_key {
+                            "只有管理员发起的团队 Bot 任务可以请求密钥"
+                        } else {
+                            "只有管理员发起的团队 Bot 任务可以请求在终端执行命令"
+                        }
+                        .into());
                     }
                 }
                 if asks_for_key

@@ -33,6 +33,28 @@ fn code_reply(code: &str, version: &str, kept: Value) -> Result<Value, String> {
 }
 
 #[test]
+fn collapsed_widgets_pause_without_losing_their_runtime() {
+    let mut s = state(COUNTER);
+    let run = run_scope(&s, "w").unwrap();
+    super::super::island_dock::collapse(&mut s);
+    assert!(poll(&mut s, Instant::now(), true).is_none());
+    assert!(!current(&s, "w", &run));
+    open(&mut s);
+    assert!(current(&s, "w", &run));
+    assert!(s.widgets.jobs.is_empty());
+
+    super::super::island_dock::collapse(&mut s);
+    s.islands[0]["approval"] = json!({"needed":true,"granted":false});
+    poll(&mut s, Instant::now(), true);
+    assert!(run_scope(&s, "w").is_none());
+    open(&mut s);
+    assert!(matches!(take_job(&mut s), Job::Code { .. }));
+    super::super::island_dock::collapse(&mut s);
+    poll(&mut s, Instant::now(), true);
+    assert!(run_scope(&s, "w").is_none());
+}
+
+#[test]
 fn the_program_hears_when_its_pane_turns_dark() {
     let mut s = state(r#"widget({ view: ({ dark }) => text(dark ? "dark" : "light") })"#);
     assert_eq!(s.widgets.live["w"].tree["p"]["value"], "light");

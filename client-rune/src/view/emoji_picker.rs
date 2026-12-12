@@ -500,10 +500,9 @@ fn body(
     let row_host = host.clone();
     let key_host = host.clone();
     let chosen = selected.to_owned();
-    let rows = col()
+    let rows = super::virtual_column()
         .key("emoji-grid")
         .w_full()
-        .growth(GrowthSpec::default())
         .focus_group()
         .role("grid")
         .virtual_rows(

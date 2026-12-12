@@ -130,7 +130,6 @@ pub async fn list(
     let user = bookmark_user(&a, &headers);
     let main = effective_main(&a, &bot, &headers)?;
     let c = a.read_db();
-    quota::execution(&a, &c, &bot, None)?;
     let _ = super::bot(&a, &c, &bot)?;
     let mut stmt = c.prepare(
         "SELECT b.entry_id, b.thread_id, b.sender, b.preview, b.created_at
@@ -182,7 +181,6 @@ pub async fn add(
     let main = effective_main(&a, &bot, &headers)?;
     let (raw_thread, from, preview, created_at) = {
         let c = a.db.lock().unwrap();
-        quota::execution(&a, &c, &bot, None)?;
         let _ = super::bot(&a, &c, &bot)?;
         let entry_sql = format!(
             "SELECT ce.kind, ce.content, bm.payload, e.kind, e.data, {}
@@ -298,7 +296,6 @@ pub async fn remove(
     let main = effective_main(&a, &bot, &headers)?;
     let (deleted, thread) = {
         let c = a.db.lock().unwrap();
-        quota::execution(&a, &c, &bot, None)?;
         let _ = super::bot(&a, &c, &bot)?;
         let existing_thread: Option<String> = c
             .query_row(

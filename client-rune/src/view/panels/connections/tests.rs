@@ -29,6 +29,53 @@ fn state(id: &str) -> State {
     s
 }
 
+#[test]
+fn reconnect_stays_in_the_original_scope_and_preserves_an_open_editor() {
+    struct Admin;
+    impl crate::hooks::SessionHooks for Admin {
+        fn is_team_admin(&self, _: &State) -> bool {
+            true
+        }
+    }
+    impl crate::hooks::ClientHooks for Admin {
+        fn session(&self) -> &dyn crate::hooks::SessionHooks {
+            self
+        }
+        fn navigation(&self) -> &dyn crate::hooks::NavigationHooks {
+            &crate::hooks::NoopClientHooks
+        }
+        fn decorators(&self) -> &dyn crate::hooks::DecoratorHooks {
+            &crate::hooks::NoopClientHooks
+        }
+        fn runtime(&self) -> &dyn crate::hooks::RuntimeHooks {
+            &crate::hooks::NoopClientHooks
+        }
+    }
+    let mut s = State {
+        ready: true,
+        boot: json!({"team":{"admin":false},"connectors":[{"id":"github","name":"personal"}]}),
+        ..State::default()
+    };
+    reconnect(&mut s, true, Some("github"));
+    assert!(s.stage.open.is_none() && s.actions.is_empty());
+    s.hooks = std::sync::Arc::new(Admin);
+    s.panel_cache.insert(
+        TEAM.into(),
+        json!({"connectors":[{"id":"github","name":"shared"}]}),
+    );
+    reconnect(&mut s, true, Some("github"));
+    assert!(s.connections.team);
+    assert_eq!(item(&s).unwrap()["name"], "shared");
+    assert!(
+        s.actions
+            .iter()
+            .any(|a| matches!(a, Action::ReadPanel(path) if path == TEAM))
+    );
+    assert!(s.actions.iter().all(|a| !a.is_mutation()));
+    reconnect(&mut s, false, Some("github"));
+    assert_eq!(item(&s).unwrap()["name"], "shared");
+}
+
 fn take_write(s: &mut State) -> Request {
     let Some(Action::Scoped { session: 7, action }) = s.actions.pop() else {
         panic!("expected scope");

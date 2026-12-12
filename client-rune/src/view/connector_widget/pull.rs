@@ -2023,14 +2023,8 @@ fn files_tab(s: &State, k: &Kit, pull: &Pull, pull_data: &Value, private: bool) 
                         },
                     ),
                 );
-                if super::needs_reauth(value) {
-                    actions = actions.child(super::super::panels::small_primary(
-                        k,
-                        &format!("connector-reconnect-{kind}"),
-                        "重新连接",
-                        false,
-                        move |s| super::open_connections(s, kind),
-                    ));
+                if let Some(action) = super::reconnect_button(s, k, value, kind) {
+                    actions = actions.child(action);
                 }
                 return col()
                     .key("pull-files-body")

@@ -1428,7 +1428,7 @@ pub(super) fn panel(s: &State, k: &Kit, room: f32) -> El {
         ChatSideTab::Terminal => tr("终端"),
         ChatSideTab::Browser => tr("浏览器"),
         ChatSideTab::Overview => match page {
-            Some(tab) => tr(super::bot_details::label(tab)),
+            Some(tab) => super::bot_details::page_title(s, tab),
             // When tabs are visible, label the Overview tab; otherwise the name stands under its face.
             None if settings.is_some() => {
                 if show_tabs {
@@ -1449,10 +1449,7 @@ pub(super) fn panel(s: &State, k: &Kit, room: f32) -> El {
             &icons::ARROW_LEFT,
             28.0,
             k,
-            |s, tx| {
-                super::bot_details::back(s);
-                tx.instant();
-            },
+            super::bot_details::go_back,
         )
     });
     let title_el = if title.is_empty() {
@@ -1477,16 +1474,18 @@ pub(super) fn panel(s: &State, k: &Kit, room: f32) -> El {
         .pl(if back.is_some() { 0.0 } else { 6.0 })
         .children(back)
         .child(title_el)
-        .children(show_tabs.then(|| {
-            tab_keys(
-                k,
-                active_tab,
-                meter.is_some(),
-                show_dev_tabs,
-                can_terminal,
-                can_browser,
-            )
-        }))
+        .children(
+            (show_tabs && page != Some(super::bot_details::Tab::Access)).then(|| {
+                tab_keys(
+                    k,
+                    active_tab,
+                    meter.is_some(),
+                    show_dev_tabs,
+                    can_terminal,
+                    can_browser,
+                )
+            }),
+        )
         .child(round_icon_button(
             "chat-side-close",
             tr("收起这段对话"),
@@ -1544,6 +1543,11 @@ pub(super) fn panel(s: &State, k: &Kit, room: f32) -> El {
                     stick_bottom: false,
                 })
                 .child(body.px(4.0).pb(12.0));
+            let scroll = if page == Some(super::bot_details::Tab::Access) {
+                super::bot_details::track_access_scroll(s, scroll)
+            } else {
+                scroll
+            };
             let inner = inner.shrink();
             match pulled {
                 Some(h) => inner.h(h),

@@ -2,12 +2,16 @@
 use super::*;
 use crate::desktop::content::Request;
 use rune::{Phase, TextEdit};
-use std::{cell::Cell, collections::HashMap};
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, HashMap},
+};
 
 mod gesture;
 mod layout;
 mod prompts;
 mod resize;
+mod windows;
 use super::space::BOOKMARK as SPACE;
 pub(crate) use layout::Layout;
 pub(super) use layout::{BOT, PANEL_FLOOR, PANEL_GAP};
@@ -30,6 +34,7 @@ enum Menu {
 
 enum Popup {
     Add,
+    Layouts,
     Bookmark {
         id: String,
         session: Option<u32>,
@@ -42,6 +47,13 @@ enum Popup {
 pub(crate) struct DockState {
     pub order: Vec<String>,
     pub layout: Layout,
+    /// Named layouts belong to the device's scoped navigation. Only the active layout is synced.
+    pub(crate) layouts: BTreeMap<String, Value>,
+    /// Fingerprinting preferences runs on every UI tick. Do not rehash each saved layout.
+    pub(crate) layouts_revision: u64,
+    collapsed: bool,
+    visits: HashMap<String, u32>,
+    windows: HashMap<String, rune::WindowHandle>,
     pub panel: PanelBox,
     pub feedback: HashMap<String, Feedback>,
     space: Cell<Space>,
@@ -58,6 +70,21 @@ pub(crate) struct DockState {
 }
 
 impl DockState {
+    pub(crate) fn restore_layouts(&mut self, saved: &Value) {
+        self.collapsed = false;
+        self.layouts_revision = self.layouts_revision.wrapping_add(1);
+        self.layouts = saved
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(name, data)| valid_name(name) && data["columns"].is_array())
+            .map(|(name, data)| {
+                let (layout, panel) = read_layout(data);
+                (name.clone(), snapshot(&layout, panel))
+            })
+            .collect();
+    }
+
     pub(crate) fn has_active_preedit(&self) -> bool {
         self.input.preedit().is_some()
     }
@@ -174,31 +201,22 @@ pub(super) fn measure(s: &State, width: f32, height: f32, top: f32, narrow: bool
     ));
 }
 
+fn visible_pane(s: &State, id: &str) -> bool {
+    matches!(id, BOT | SPACE)
+        || island(s, id)
+            .is_some_and(|item| dockable(item) && super::connector_widget::visible(s, item))
+}
+
 fn columns(s: &State) -> Vec<Vec<&str>> {
     let space = s.island_dock.space.get();
-    if space.narrow && s.selected.is_some() {
+    if (space.narrow && s.selected.is_some()) || (!space.narrow && s.island_dock.collapsed) {
         return Vec::new();
     }
-    let mut columns = s
-        .island_dock
-        .layout
-        .shown(space)
-        .into_iter()
-        .map(|column| {
-            column
-                .iter()
-                .map(String::as_str)
-                .filter(|id| {
-                    *id == BOT
-                        || *id == SPACE
-                        || island(s, id).is_some_and(|item| {
-                            dockable(item) && super::connector_widget::visible(s, item)
-                        })
-                })
-                .collect::<Vec<_>>()
-        })
-        .filter(|column| !column.is_empty())
-        .collect::<Vec<_>>();
+    let mut columns = s.island_dock.layout.shown(
+        space,
+        |id| !s.island_dock.windows.contains_key(id) && visible_pane(s, id),
+        |id| s.island_dock.visits.get(id).copied().unwrap_or_default(),
+    );
     if columns.is_empty() && (space.narrow || !s.ready) {
         columns.push(vec![BOT]);
     }
@@ -224,8 +242,12 @@ pub(super) fn width(s: &State) -> f32 {
 }
 
 pub(super) fn geometry(s: &State) -> PanelBox {
-    let mut box_ = s.island_dock.space.get().panel;
-    if columns(s).iter().map(Vec::len).sum::<usize>() > 1 {
+    geometry_for(s.island_dock.space.get(), &columns(s))
+}
+
+fn geometry_for(space: Space, columns: &[Vec<&str>]) -> PanelBox {
+    let mut box_ = space.panel;
+    if columns.iter().map(Vec::len).sum::<usize>() > 1 {
         box_.bottom = PANEL_FLOOR;
     }
     box_
@@ -237,7 +259,7 @@ pub(super) fn grips(s: &State, k: &Kit) -> Vec<El> {
         s,
         k,
         s.island_dock.space.get(),
-        geometry(s),
+        geometry_for(s.island_dock.space.get(), &columns),
         &positioned(s, &columns),
     )
 }
@@ -257,7 +279,7 @@ impl Pane<'_> {
 fn positioned<'a>(s: &State, columns: &[Vec<&'a str>]) -> Vec<Vec<Pane<'a>>> {
     let dock = &s.island_dock;
     let space = dock.space.get();
-    let box_ = geometry(s);
+    let box_ = geometry_for(space, columns);
     let joined = columns.iter().map(Vec::len).sum::<usize>() > 1;
     let preview = dock.pulling.as_ref().map(|pull| &pull.preview.heights);
     columns
@@ -307,6 +329,18 @@ fn positioned<'a>(s: &State, columns: &[Vec<&'a str>]) -> Vec<Vec<Pane<'a>>> {
         .collect()
 }
 
+fn widget_pane(s: &State, k: &Kit, id: &str) -> El {
+    if id == SPACE {
+        super::space::pane(s, k)
+    } else if island(s, id).is_some_and(|item| item["kind"] == "mail")
+        && !super::quota::frozen(s, id)
+    {
+        super::mail::widget(s, k, id)
+    } else {
+        super::content::widget(s, k, id)
+    }
+}
+
 pub(super) fn panels(s: &State, k: &Kit, narrow: bool, width: f32) -> Option<El> {
     let columns = columns(s);
     if columns.is_empty() {
@@ -335,15 +369,8 @@ pub(super) fn panels(s: &State, k: &Kit, narrow: bool, width: f32) -> Option<El>
             let glass = 64 + (32 * index + at) as u32;
             let pane = if id == BOT {
                 super::sidebar(s, k, narrow, pane_width)
-            } else if id == SPACE {
-                crate::theme::surface(super::space::pane(s, k), s, k, glass)
-            } else if island(s, id).is_some_and(|item| item["kind"] == "mail")
-                && !super::quota::frozen(s, id)
-            {
-                crate::theme::surface(super::mail::widget(s, k, id), s, k, glass)
             } else {
-                let body = super::content::widget(s, k, id);
-                crate::theme::surface(body, s, k, glass)
+                crate::theme::surface(widget_pane(s, k, id), s, k, glass)
             };
             let cell = col()
                 .key(format!("island-pane-{id}"))
@@ -392,8 +419,21 @@ pub(super) fn show_space(s: &mut State) {
     }
 }
 
+pub(super) fn detached(s: &State, id: &str) -> bool {
+    s.island_dock.windows.contains_key(id) && windows::allowed(s, id)
+}
+
+pub(super) fn foreground(s: &State, id: &str, main_visible: bool) -> bool {
+    s.island_dock
+        .windows
+        .get(id)
+        .map_or(main_visible, |window| {
+            !window.is_closed() && window.is_minimized() != Some(true)
+        })
+}
+
 pub(crate) fn is_shown(s: &State, id: &str) -> bool {
-    columns(s).iter().any(|column| column.contains(&id))
+    detached(s, id) || columns(s).iter().any(|column| column.contains(&id))
 }
 
 /// Opens the new-widget prompt dialog (first-party widgets remain available at custom-widget limit).
@@ -410,6 +450,9 @@ pub(super) fn open_new_widget(s: &mut State) {
 }
 
 pub(super) fn minimize(s: &mut State, id: &str) {
+    if let Some(window) = s.island_dock.windows.remove(id) {
+        window.close();
+    }
     if s.mail.current.as_deref() == Some(id) {
         s.mail.cancel_assistant();
     }
@@ -431,15 +474,25 @@ pub(crate) fn covers_content(s: &State) -> bool {
 }
 
 pub(super) fn drag_header(s: &State, header: El, id: &str) -> El {
+    if detached(s, id) {
+        return header;
+    }
+    let header = if !narrow(s) && windows::allowed(s, id) {
+        let target = id.to_owned();
+        let session = s.backend_session;
+        header.on_double_press(move |s: &mut State, tx: &mut rune::Tx| {
+            if session == s.backend_session {
+                windows::open(s, &target, tx);
+            }
+        })
+    } else {
+        header
+    };
     gesture::bind(s, header, id, false)
 }
 
 pub(super) fn drop_indicator(s: &State, k: &Kit) -> Option<El> {
     gesture::indicator(s, k)
-}
-
-fn hidden(s: &State, id: &str) -> bool {
-    is_shown(s, id)
 }
 
 fn dockable(item: &Value) -> bool {
@@ -454,6 +507,13 @@ pub(super) fn shown_ids(s: &State) -> Vec<String> {
         .into_iter()
         .flatten()
         .map(str::to_owned)
+        .chain(
+            s.island_dock
+                .windows
+                .keys()
+                .filter(|id| windows::allowed(s, id))
+                .cloned(),
+        )
         .collect()
 }
 
@@ -476,6 +536,28 @@ pub fn over_chat(s: &State, point: [f32; 2]) -> bool {
     gesture::contains(chat_rect(s), point) && !super::stage::covers(s, point)
 }
 
+/// A file can land only on an actual, unobscured mailbox in this workbench.
+pub(super) fn mail_at(s: &State, point: [f32; 2]) -> Option<&str> {
+    if s.panel.is_some() || narrow(s) || covers_content(s) || super::stage::covers(s, point) {
+        return None;
+    }
+    let space = s.island_dock.space.get();
+    positioned(s, &columns(s))
+        .into_iter()
+        .flatten()
+        .find_map(|pane| {
+            let rect = [
+                pane.box_.left,
+                pane.box_.top,
+                pane.box_.width(),
+                pane.height(space),
+            ];
+            (gesture::contains(rect, point)
+                && island(s, pane.id).is_some_and(|item| item["kind"] == "mail"))
+            .then_some(pane.id)
+        })
+}
+
 pub(crate) fn clip_content(s: &State, id: &str, rect: [f32; 4]) -> [f32; 4] {
     let columns = columns(s);
     let lanes = positioned(s, &columns);
@@ -491,11 +573,31 @@ pub(crate) fn clip_content(s: &State, id: &str, rect: [f32; 4]) -> [f32; 4] {
     [left, top, (right - left).max(0.0), (bottom - top).max(0.0)]
 }
 
+/// An explicit selection takes precedence over automatic folding. Keep the desktop
+/// column so the original arrangement comes back on expansion.
+fn reveal(s: &mut State, id: &str) {
+    let hidden = !is_shown(s, id);
+    let dock = &mut s.island_dock;
+    let space = dock.space.get();
+    let present = dock.layout.columns.iter().flatten().any(|open| open == id);
+    if hidden && present && !space.narrow {
+        let highest = dock.visits.values().copied().max().unwrap_or_default();
+        dock.visits.insert(id.to_owned(), highest.saturating_add(1));
+        return;
+    }
+    let visits = dock.visits.entry(id.to_owned()).or_default();
+    *visits = visits.saturating_add(1);
+    if !present || (hidden && space.narrow) {
+        dock.layout.show(id, space);
+    }
+}
+
 pub(crate) fn open_mail(s: &mut State, id: &str) {
     if !island(s, id).is_some_and(|item| item["kind"] == "mail") {
         return;
     }
     close_popup(s);
+    s.island_dock.collapsed = false;
     if s.mail.current.as_deref() != Some(id) {
         s.mail.cancel_assistant();
     }
@@ -504,7 +606,7 @@ pub(crate) fn open_mail(s: &mut State, id: &str) {
     if !s.mail.busy_for(id) {
         s.mail.open(id.to_owned());
     }
-    s.island_dock.layout.show(id, s.island_dock.space.get());
+    reveal(s, id);
     if s.island_dock.space.get().narrow {
         s.deselect_bot();
     }
@@ -540,26 +642,37 @@ pub(super) fn show_widgets(s: &mut State) {
 
 pub(crate) fn show(s: &mut State, id: &str) {
     close_popup(s);
+    if let Some(window) = s
+        .island_dock
+        .windows
+        .get(id)
+        .filter(|w| !w.is_closed() && windows::allowed(s, id))
+    {
+        window.focus();
+        return;
+    }
+    s.island_dock.collapsed = false;
     if matches!(id, BOT | SPACE) {
-        s.island_dock.layout.show(id, s.island_dock.space.get());
+        reveal(s, id);
         return;
     }
     let Some(item) = island(s, id).filter(|item| super::connector_widget::visible(s, item)) else {
         return;
     };
     if super::quota::frozen(s, id) {
-        s.island_dock.layout.show(id, s.island_dock.space.get());
+        reveal(s, id);
     } else if item["kind"] == "mail" {
         open_mail(s, id);
     } else if super::connector_widget::kind(item).is_some() {
-        s.island_dock.layout.show(id, s.island_dock.space.get());
+        reveal(s, id);
         super::connector_widget::read(s);
     } else if super::widget::is_widget(item) {
-        s.island_dock.layout.show(id, s.island_dock.space.get());
+        reveal(s, id);
     }
 }
 
 pub(crate) fn sync(s: &mut State) {
+    windows::sync(s);
     let islands = &s.islands;
     s.island_dock.layout.retain(|id| {
         matches!(id, BOT | SPACE)
@@ -567,9 +680,10 @@ pub(crate) fn sync(s: &mut State) {
                 .iter()
                 .any(|item| item["id"] == id && dockable(item))
     });
-    s.island_dock.drag_rects.retain(|id, _| {
-        matches!(id.as_str(), BOT | SPACE) || islands.iter().any(|item| item["id"] == id.as_str())
-    });
+    let exists =
+        |id: &str| matches!(id, BOT | SPACE) || islands.iter().any(|item| item["id"] == id);
+    s.island_dock.visits.retain(|id, _| exists(id));
+    s.island_dock.drag_rects.retain(|id, _| exists(id));
     if matches!(&s.island_dock.popup, Some(Popup::Bookmark { id, menu, .. }) if
         island(s, id).is_none_or(|item| *menu != Menu::Actions && super::connector_widget::read_only(item)))
     {
@@ -593,14 +707,15 @@ pub(crate) fn sync(s: &mut State) {
     }
     super::connector_widget::read(s);
     if s.ready && s.mail.session.is_some() && s.panel.as_deref() != Some("mail") {
-        for id in shown_ids(s) {
-            if s.mail.current.as_ref() != Some(&id) && s.mail.boxes.contains_key(&id) {
-                s.mail.refresh_changed(&id);
+        let shown = shown_ids(s);
+        for id in &shown {
+            if s.mail.current.as_ref() != Some(id) && s.mail.boxes.contains_key(id) {
+                s.mail.refresh_changed(id);
             }
         }
-        let missing = columns(s)
-            .into_iter()
-            .flatten()
+        let missing = shown
+            .iter()
+            .map(String::as_str)
             .filter(|id| island(s, id).is_some_and(|item| item["kind"] == "mail"))
             .filter(|id| {
                 s.mail
@@ -642,16 +757,21 @@ pub(crate) fn saved(before: &[Value], after: &[Value]) -> Option<String> {
 /// Opens what a Bot just saved beside the chat, not over it on a narrow window and not while
 /// the owner is busy with the dock.
 pub(crate) fn open_saved(s: &mut State, id: &str) {
-    if !s.island_dock.space.get().narrow && !covers_content(s) && !is_shown(s, id) {
+    if !s.island_dock.collapsed && !narrow(s) && !covers_content(s) && !is_shown(s, id) {
         show(s, id);
     }
 }
 
 pub(crate) fn reset(s: &mut State) {
     close_popup(s);
+    s.island_dock.close_windows();
     s.island_dock.pulling = None;
     s.island_dock.carry = None;
     s.island_dock.feedback.clear();
+    s.island_dock.visits.clear();
+    s.island_dock.layouts.clear();
+    s.island_dock.layouts_revision = s.island_dock.layouts_revision.wrapping_add(1);
+    s.island_dock.collapsed = false;
 }
 
 fn manage(s: &mut State, id: &str) {
@@ -754,6 +874,23 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
         }
     };
     let mut list = super::menu::Menu::new(200.0);
+    if !narrow(s) && windows::allowed(s, id) {
+        let target = id.clone();
+        let session = s.backend_session;
+        list = list.item_tx(
+            "island-popout",
+            tr("在新窗口中打开"),
+            move |s: &mut State, tx| {
+                if s.backend_session != session {
+                    return;
+                }
+                s.panel = None;
+                s.menu_at = None;
+                close_popup(s);
+                windows::open(s, &target, tx);
+            },
+        );
+    }
     let moves = |list: super::menu::Menu| {
         list.item(
             "island-earlier",
@@ -857,9 +994,10 @@ pub(super) fn open_delete(s: &mut State, id: &str) {
 
 /// The bookmark `id` would take the place of, moved `offset` keys along its own partition.
 fn sort_to(s: &State, id: &str, offset: isize) -> Option<(String, bool)> {
+    let shown = columns(s);
     let visible = items(s)
         .into_iter()
-        .filter(|item| !hidden(s, item.id))
+        .filter(|item| !shown.iter().any(|ids| ids.contains(&item.id)))
         .collect::<Vec<_>>();
     let from = visible.iter().position(|item| item.id == id)?;
     let to = from.saturating_add_signed(offset).min(visible.len() - 1);
@@ -892,11 +1030,30 @@ fn move_bookmark(s: &mut State, id: &str, offset: isize) {
 pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
     let mut list = if narrow { row() } else { col().items_stretch() }.gap(6.0);
     // Beside an open panel the bookmarks tuck under its edge; with none, they float whole.
-    let tucked = !narrow && width(s) > 0.0;
+    if !narrow && s.island_dock.collapsed {
+        let restore = icon_button(
+            "island-restore-all",
+            tr("恢复挂件"),
+            &icons::LAYOUT_DASHBOARD,
+            BOOKMARK,
+            k,
+            |s| {
+                s.island_dock.collapsed = false;
+                sync(s);
+            },
+        )
+        .help(tr("恢复挂件"));
+        return crate::theme::surface(restore, s, k, 199).radius(crate::theme::radius::MD);
+    }
+    // Resolve the visible panes once for the entire shelf, not once per bookmark.
+    let shown = columns(s);
+    let tucked = !narrow && !shown.is_empty();
     let visible = items(s)
         .into_iter()
         // The phone's tab bar already leads to the Bot list.
-        .filter(|item| !hidden(s, item.id) && !(narrow && item.id == BOT))
+        .filter(|item| {
+            !(narrow && item.id == BOT || shown.iter().any(|ids| ids.contains(&item.id)))
+        })
         .collect::<Vec<_>>();
     let natural_height = (visible.len() as f32 + 1.0) * STEP - 6.0;
     for (at, item) in visible.into_iter().enumerate() {
@@ -1054,6 +1211,11 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         k,
         open_new_widget,
     );
+    let add = if narrow {
+        add
+    } else {
+        add.on_secondary_press(|s, _, _| open_layouts(s))
+    };
     let add = if !narrow && natural_height <= height.max(30.0) {
         add.wheel_passes_below()
     } else {
@@ -1628,10 +1790,196 @@ fn add_dialog(s: &State, k: &Kit, width: f32, height: f32) -> El {
         "island-popup",
         &tr("新建挂件"),
         body,
-        Vec::new(),
+        if narrow(s) {
+            Vec::new()
+        } else {
+            let editing =
+                !s.island_dock.input.text.is_empty() || s.island_dock.has_active_preedit();
+            vec![
+                panels::small_action(k, "island-layouts", "挂件布局", editing, open_layouts),
+                panels::small_action(k, "island-collapse-all", "收起全部挂件", editing, collapse),
+            ]
+        },
         dismiss,
     );
     super::panels::stacked(s, k, sheet, 410.0, [width, height], dismiss)
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name == name.trim()
+        && name.chars().count() <= 30
+        && !name.chars().any(char::is_control)
+}
+
+pub(super) fn parked(s: &State, id: &str) -> bool {
+    !narrow(s)
+        && s.island_dock
+            .layout
+            .columns
+            .iter()
+            .flatten()
+            .any(|open| open == id)
+}
+
+pub(super) fn collapse(s: &mut State) {
+    close_popup(s);
+    s.island_dock.collapsed = true;
+}
+
+fn open_layouts(s: &mut State) {
+    close_popup(s);
+    s.island_dock.input = TextEdit::new("");
+    s.island_dock.popup = Some(Popup::Layouts);
+}
+
+// Keep only pane IDs and geometry. Content, connector bindings and grants belong to this session.
+fn snapshot(layout: &Layout, panel: PanelBox) -> Value {
+    serde_json::json!({"columns":layout.columns,"second":layout.second,"heights":layout.heights,"panel":panel})
+}
+
+fn read_layout(value: &Value) -> (Layout, PanelBox) {
+    let mut layout = Layout::restore(&value["columns"]);
+    layout.restore_sizes(&value["second"], &value["heights"]);
+    (layout, PanelBox::restore(&value["panel"]))
+}
+
+fn can_save_layout(s: &State) -> bool {
+    let dock = &s.island_dock;
+    let name = dock.input.text.trim();
+    s.ready
+        && matches!(dock.popup, Some(Popup::Layouts))
+        && !dock.has_active_preedit()
+        && valid_name(name)
+        && !dock.layouts.contains_key(name)
+}
+
+fn save_layout(s: &mut State) {
+    if !can_save_layout(s) {
+        return;
+    }
+    let dock = &mut s.island_dock;
+    dock.layouts_revision = dock.layouts_revision.wrapping_add(1);
+    dock.layouts.insert(
+        dock.input.text.trim().to_owned(),
+        snapshot(&dock.layout, dock.panel),
+    );
+    dock.input = TextEdit::new("");
+}
+
+fn apply_layout(s: &mut State, name: &str) {
+    if !s.ready || !matches!(s.island_dock.popup, Some(Popup::Layouts)) {
+        return;
+    }
+    let Some(value) = s.island_dock.layouts.get(name) else {
+        return;
+    };
+    let (mut layout, panel) = read_layout(value);
+    layout.retain(|id| visible_pane(s, id));
+    s.island_dock.panel = panel;
+    s.island_dock.layout = layout;
+    s.island_dock.collapsed = false;
+    close_popup(s);
+    sync(s);
+}
+
+fn layouts_dialog(s: &State, k: &Kit, width: f32, height: f32) -> El {
+    let dock = &s.island_dock;
+    let count = dock.layouts.len();
+    let mut body = col().w_full().gap(6.0);
+    let name = dock.input.text.trim();
+    body = body.child(
+        crate::theme::well(
+            k,
+            TextInput::new(&dock.input)
+                .label(tr("布局名称"))
+                .placeholder(tr("布局名称"))
+                .width(None)
+                .on_edit(|s: &mut State| &mut s.island_dock.input)
+                .on_submit(|s: &mut State, _| save_layout(s))
+                .plain()
+                .build(k),
+            dock.input.focused,
+        )
+        .key("island-layout-name"),
+    );
+    if dock.layouts.contains_key(name) || name.chars().count() > 30 {
+        body = body.child(
+            text(tr(if dock.layouts.contains_key(name) {
+                "已经有同名的了"
+            } else {
+                "名称不能超过 30 个字符"
+            }))
+            .font(font(k, 12.0, 400.0))
+            .color(k.c.text_muted),
+        );
+    }
+
+    for (i, name) in dock.layouts.keys().enumerate() {
+        let target = name.clone();
+        let deleted = name.clone();
+        body = body.child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(4.0)
+                .child(
+                    super::list_row::pressable(k, false)
+                        .key(format!("island-layout-load-{i}"))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .min_h(36.0)
+                        .label(name.clone())
+                        .child(
+                            text(name.clone())
+                                .font(font(k, 13.0, 500.0))
+                                .color(k.c.text_base)
+                                .max_lines(1)
+                                .truncate()
+                                .grow(1.0)
+                                .min_w(0.0),
+                        )
+                        .child(
+                            text(tr("切换"))
+                                .font(font(k, 12.0, 500.0))
+                                .color(k.c.text_accent),
+                        )
+                        .on_press(move |s: &mut State| apply_layout(s, &target)),
+                )
+                .child(icon_button(
+                    format!("island-layout-remove-{i}"),
+                    genmubot_client_core::i18n::t("删除 {0}", &[name]),
+                    &icons::TRASH_2,
+                    28.0,
+                    k,
+                    move |s| {
+                        if matches!(s.island_dock.popup, Some(Popup::Layouts)) {
+                            let dock = &mut s.island_dock;
+                            dock.layouts.remove(&deleted);
+                            dock.layouts_revision = dock.layouts_revision.wrapping_add(1);
+                        }
+                    },
+                )),
+        );
+    }
+
+    let buttons = vec![panels::small_primary(
+        k,
+        "island-layout-save",
+        "保存当前布局",
+        !can_save_layout(s),
+        save_layout,
+    )];
+    let title = tr("挂件布局");
+    let sheet = panels::dialog_sheet(s, k, "island-layout-popup", &title, body, buttons, dismiss);
+    panels::stacked(
+        s,
+        k,
+        sheet,
+        176.0 + count as f32 * 42.0,
+        [width, height],
+        dismiss,
+    )
 }
 
 fn dismiss(s: &mut State) {
@@ -1710,6 +2058,7 @@ pub(super) fn popup(s: &State, k: &Kit, width: f32, height: f32) -> Option<El> {
     let mut footer_override: Option<El> = None;
     match popup {
         Popup::Add => return Some(add_dialog(s, k, width, height)),
+        Popup::Layouts => return Some(layouts_dialog(s, k, width, height)),
         Popup::Bookmark { id, menu, .. } => {
             let item = island(s, id)?;
             let menu = *menu;
@@ -1911,6 +2260,97 @@ mod tests {
             backend_session: Some(4),
             ..State::default()
         }
+    }
+
+    #[test]
+    fn compact_desktop_keeps_frequent_widgets_and_restores_the_full_layout_on_expansion() {
+        let mut s = workbench();
+        show(&mut s, "one");
+        show(&mut s, "one");
+        show(&mut s, "two");
+        let original = s.island_dock.layout.columns.clone();
+        assert_eq!(columns(&s), vec![vec![BOT], vec!["one", "two"]]);
+        measure(&s, 780.0, 700.0, 10.0, false);
+        assert_eq!(columns(&s), vec![vec!["one"]]);
+        measure(&s, 1180.0, 320.0, 10.0, false);
+        assert_eq!(columns(&s), vec![vec![BOT], vec!["one"]]);
+        show(&mut s, "two");
+        assert_eq!(columns(&s), vec![vec![BOT], vec!["two"]]);
+        measure(&s, 1180.0, 800.0, 10.0, false);
+        assert_eq!(s.island_dock.layout.columns, original);
+        assert_eq!(columns(&s), vec![vec![BOT], vec!["one", "two"]]);
+        reset(&mut s);
+        assert!(s.island_dock.visits.is_empty());
+    }
+
+    #[test]
+    fn named_layouts_restore_only_available_panes_and_safe_geometry() {
+        let mut s = workbench();
+        s.island_dock.layout.columns = vec![
+            vec![BOT.into()],
+            vec!["one".into(), "two".into(), "private".into()],
+        ];
+        s.island_dock.layout.heights =
+            HashMap::from([("one".into(), 180.0), ("two".into(), 300.0)]);
+        s.island_dock.layout.second = Some(280.0);
+        s.island_dock.panel.left = 18.0;
+        open_layouts(&mut s);
+        s.island_dock.input = TextEdit::new("  Writing  ");
+        save_layout(&mut s);
+        s.island_dock.layout = Layout::default();
+        s.island_dock.input = TextEdit::new("Writing");
+        assert!(!can_save_layout(&s));
+        save_layout(&mut s);
+        s.island_dock.input = TextEdit::new("Reading");
+        save_layout(&mut s);
+        let mut saved = json!(s.island_dock.layouts);
+        saved["Writing"]["content"] = json!("never persisted");
+        saved["  "] = json!({"columns":[["bots"]]});
+        let mut next = workbench();
+        next.islands.retain(|item| item["id"] != "one");
+        next.islands
+            .push(json!({"id":"private","kind":"github","name":"GitHub"}));
+        next.developer = false;
+        next.island_dock.restore_layouts(&saved);
+        assert_eq!(next.island_dock.layouts.len(), 2);
+        assert!(next.island_dock.layouts["Writing"].get("content").is_none());
+        open_layouts(&mut next);
+        apply_layout(&mut next, "Writing");
+        assert_eq!(shown_ids(&next), vec![BOT, "two"]);
+        assert_eq!(
+            next.island_dock.layout.heights,
+            HashMap::from([("two".into(), 300.0)])
+        );
+        assert_eq!(next.island_dock.layout.second, Some(280.0));
+        assert_eq!(next.island_dock.panel.left, 18.0);
+        open_layouts(&mut next);
+        apply_layout(&mut next, "Reading");
+        assert_eq!(shown_ids(&next), vec![BOT]);
+        reset(&mut next);
+        assert!(next.island_dock.layouts.is_empty());
+    }
+
+    #[test]
+    fn files_land_only_in_an_uncovered_mailbox_in_the_current_workbench() {
+        let mut s = workbench();
+        s.mail.set_session(4);
+        s.island_dock.layout.columns = vec![vec![SPACE.into()], vec!["pinned".into()]];
+        s.mail.boxes.entry("pinned".into()).or_default().status =
+            Some(crate::mail_operations::MailStatus {
+                address: Some("owner@example.invalid".into()),
+                attachments: true,
+                ..Default::default()
+            });
+        assert_eq!(mail_at(&s, [315., 80.]), Some("pinned"));
+        super::super::mail::drop_into_draft(&mut s, "pinned", |mail| {
+            mail.attach_space_file("mine/guide.txt".into(), "guide.txt".into(), 3)
+        });
+        assert_eq!(s.mail.card.as_deref(), Some("pinned"));
+        assert_eq!(s.mail.compose().unwrap().files.len(), 1);
+        assert!(s.mail.actions.is_empty());
+        assert_eq!(mail_at(&s, [315., 80.]), None);
+        s.backend_session = Some(8);
+        super::super::mail::drop_into_draft(&mut s, "pinned", |_| panic!("stale workbench"));
     }
 
     #[test]
@@ -2498,6 +2938,21 @@ mod tests {
         let (_, first_y) = rt.find("island-column-1/island-pane-one").unwrap();
         let (_, second_y) = rt.find("island-column-1/island-pane-two").unwrap();
         assert!(first_y < second_y);
+        click(&mut rt, "island-add");
+        click(&mut rt, "island-collapse-all");
+        assert!(rt.find("chat-surface").is_some());
+        assert!(shown_ids(&rt.state).is_empty());
+        assert!(rt.find("island-bookmark-pinned").is_none());
+        open_saved(&mut rt.state, "pinned");
+        assert!(shown_ids(&rt.state).is_empty());
+        click(&mut rt, "island-restore-all");
+        assert_eq!(shown_ids(&rt.state), vec![BOT, "one", "two"]);
+        click(&mut rt, "island-add");
+        click(&mut rt, "island-layouts");
+        rt.state.island_dock.input = TextEdit::new("Daily");
+        click(&mut rt, "island-layout-save");
+        assert!(rt.state.island_dock.layouts.contains_key("Daily"));
+        click(&mut rt, "island-layout-load-0");
         click(&mut rt, "island-minimize-one");
         assert!(rt.find("island-bookmark-one").is_some());
         assert!(rt.find("island-column-1/island-pane-two").is_some());
@@ -2906,6 +3361,37 @@ mod tests {
             );
             rt.state.actions.clear();
         }
+    }
+
+    #[test]
+    fn files_dropped_directly_on_the_mail_widget_can_be_removed_before_sending() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("example report.txt");
+        std::fs::write(&file, b"test").unwrap();
+        let mut s = State::default();
+        crate::fixtures::mail_inbox(&mut s);
+        s.backend_session = s.mail.session;
+        let mut rt = Runtime::new(s, crate::view::view, (1180.0, 800.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let target = rt.find("mail-message-0").unwrap();
+        // A native file drop can arrive without a drag preview on Windows.
+        rt.drop_files(vec![file], Some(target));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert_eq!(rt.state.mail.card.as_deref(), Some("fixture-mail"));
+        assert_eq!(
+            rt.state.mail.compose().unwrap().files[0].name,
+            "example report.txt"
+        );
+        let (x, y) = rt.find("mail-unattach-0").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(rt.state.mail.compose().unwrap().files.is_empty());
+        assert!(rt.state.mail.actions.is_empty());
     }
 
     #[test]

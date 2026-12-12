@@ -122,6 +122,7 @@ enum Target {
         /// Every pane in the lane at its drawn height: a drag saves them all, so the panes
         /// it doesn't touch stay put whatever heights were saved at another window size.
         column: Vec<(String, f32)>,
+        peer_edges: Vec<f32>,
         keep_second: bool,
     },
 }
@@ -142,6 +143,7 @@ impl Target {
                 height,
                 next,
                 column,
+                peer_edges,
                 keep_second,
             } => {
                 if grip.x != 0 && dx.abs() >= 1.0 {
@@ -150,7 +152,13 @@ impl Target {
                         let panel = space.fit(edge.pulled(*primary, dx, 0.0), *keep_second);
                         change.panel = (panel != *primary).then_some(panel);
                     } else {
-                        change.second = Some(space.fit_second((width + dx).round()));
+                        let proposed = width + dx;
+                        let aligned = if (proposed - primary.width()).abs() <= SNAP {
+                            primary.width()
+                        } else {
+                            proposed
+                        };
+                        change.second = Some(space.fit_second(aligned.round()));
                     }
                 }
                 // Only the line between two panes moves: a column always reaches the floor.
@@ -159,7 +167,12 @@ impl Target {
                     && let Some((other, below)) = next
                 {
                     let pair = height + below;
-                    let wanted = (height + dy)
+                    let requested = height + dy;
+                    let wanted = peer_edges
+                        .iter()
+                        .copied()
+                        .find(|edge| (*edge - requested).abs() <= SNAP)
+                        .unwrap_or(requested)
                         .clamp(MIN_HEIGHT, (pair - MIN_HEIGHT).max(MIN_HEIGHT))
                         .round();
                     change.heights = column
@@ -415,6 +428,7 @@ pub(super) fn grips(
     if !joined {
         return handles;
     }
+    let bookmarks = items(s);
     for (lane, panes) in lanes.iter().enumerate() {
         for (at, pane) in panes.iter().enumerate() {
             let target = Target::Cell {
@@ -426,16 +440,22 @@ pub(super) fn grips(
                 next: panes
                     .get(at + 1)
                     .map(|next| (next.id.to_owned(), next.height(space))),
+                peer_edges: lanes
+                    .get(1 - lane)
+                    .into_iter()
+                    .flatten()
+                    .map(|other| space.height - other.box_.bottom - pane.box_.top)
+                    .collect(),
                 column: panes
                     .iter()
                     .map(|pane| (pane.id.to_owned(), pane.height(space)))
                     .collect(),
                 keep_second,
             };
-            let name = items(s)
-                .into_iter()
+            let name = bookmarks
+                .iter()
                 .find(|item| item.id == pane.id)
-                .map(|item| item.name)
+                .map(|item| item.name.clone())
                 .unwrap_or_else(|| tr("挂件"));
             let last = at + 1 == panes.len();
             for grip in [GRIPS[1], GRIPS[2], GRIPS[7]] {
@@ -477,8 +497,13 @@ mod tests {
             height: 300.0,
             next: Some(("b".into(), 300.0)),
             column,
+            peer_edges: vec![330.0],
             keep_second: true,
         };
+        let aligned = target.change(GRIPS[7], Space::default(), -40.0, 26.0);
+        assert_eq!(aligned.second, Some(OWNER_WIDTH));
+        assert_eq!(aligned.heights[0].1, 330.0);
+        assert_eq!(aligned.heights[1].1, 270.0);
         let change = target.change(GRIPS[2], Space::default(), 0.0, -10.0);
         assert_eq!(
             change.heights,

@@ -1,4 +1,5 @@
 //! One run's changes, deliverables and recorded check results.
+use super::timeline::TimelineIndex;
 use super::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -545,12 +546,7 @@ fn is_private_team_tab(s: &State) -> bool {
 
 fn ci_path(s: &State, task: &str, url: &str) -> Option<String> {
     let bot = s.selected.as_deref()?;
-    if task.is_empty()
-        || (is_private_team_tab(s)
-            && s.messages
-                .iter()
-                .any(|message| message["task_id"] == task && s.other_author(message).is_some()))
-    {
+    if task.is_empty() || (is_private_team_tab(s) && TimelineIndex::has_other_author(s, task)) {
         return None;
     }
     use crate::composition::encode;
@@ -654,12 +650,12 @@ pub(crate) fn poll(s: &mut State, now: Instant, tx: &mut rune::Tx) {
     }
     let mut active = Vec::new();
     let mut seen = HashSet::new();
-    for message in s.messages.iter().rev() {
+    let mut visit = |message: &Value| {
         let Some(task) = message["task_id"].as_str().filter(|id| !id.is_empty()) else {
-            continue;
+            return;
         };
         let Some(pulls) = message["result"]["pulls"].as_array() else {
-            continue;
+            return;
         };
         for item in pulls {
             if item["verified"] != true {
@@ -675,6 +671,13 @@ pub(crate) fn poll(s: &mut State, now: Instant, tx: &mut rune::Tx) {
                 active.push(path);
             }
         }
+    };
+    if s.chat_ui_fingerprint.is_some() {
+        for &row in TimelineIndex::cached(s).pull_rows.iter().rev() {
+            visit(&s.messages[row]);
+        }
+    } else {
+        s.messages.iter().rev().for_each(visit);
     }
     s.preview_polls
         .pending
@@ -1220,8 +1223,13 @@ fn list_with(s: &State, m: &Value, k: &Kit, prefix: &str) -> El {
         .filter(|checks| !checks.is_empty())
     {
         list = list.child(section(k, &tr("检查结果")));
-        for (index, item) in checks.iter().enumerate() {
-            list = list.child(check(k, format!("{key}-check-{index}"), item));
+        if s.developer {
+            for (index, item) in checks.iter().enumerate() {
+                list = list.child(check(k, format!("{key}-check-{index}"), item));
+            }
+        } else {
+            let status = failed_checks(result).unwrap_or_else(|| tr("检查通过"));
+            list = list.child(ci_line(k, &status));
         }
     }
     list
@@ -1259,8 +1267,33 @@ fn total(k: &Kit, m: &Value) -> El {
     super::diff::counts(k, added, removed)
 }
 
-/// The run's changes as this mode shows them. Outside developer mode no files, diffs or checks:
-/// only what it delivered and its PRs, as Run results, and nothing when there are none.
+/// Fold retries by exact command only in the summary. Developer details keep every execution.
+fn latest_checks(result: &Value) -> impl Iterator<Item = bool> + '_ {
+    let mut seen = HashSet::new();
+    result["checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .rev()
+        .filter_map(move |check| {
+            let passed = check["passed"].as_bool()?;
+            if let Some(cmd) = check["command"].as_str()
+                && super::run_steps::can_identify_retry(cmd)
+                && !seen.insert(cmd)
+            {
+                return None;
+            }
+            Some(passed)
+        })
+}
+
+fn failed_checks(result: &Value) -> Option<String> {
+    let failures = latest_checks(result).filter(|passed| !passed).count();
+    (failures > 0)
+        .then(|| genmubot_client_core::i18n::t("{0} 项检查未通过", &[&failures.to_string()]))
+}
+
+/// Outside developer mode show deliverables, PRs and outcomes without commands or local paths.
 pub(super) fn shown<'a>(s: &State, m: &'a Value) -> Option<std::borrow::Cow<'a, Value>> {
     if s.developer {
         return Some(std::borrow::Cow::Borrowed(m));
@@ -1271,10 +1304,13 @@ pub(super) fn shown<'a>(s: &State, m: &'a Value) -> Option<std::borrow::Cow<'a, 
             .as_array()
             .is_some_and(|items| !items.is_empty())
     };
-    (some("delivered") || some("pulls")).then(|| {
+    let checks: Vec<_> = latest_checks(result)
+        .map(|passed| serde_json::json!({"passed":passed}))
+        .collect();
+    (some("delivered") || some("pulls") || !checks.is_empty()).then(|| {
         std::borrow::Cow::Owned(serde_json::json!({
             "task_id": m["task_id"],
-            "result": {"delivered": result["delivered"], "pulls": result["pulls"]},
+            "result": {"delivered": result["delivered"], "pulls": result["pulls"], "checks":checks},
         }))
     })
 }
@@ -1417,14 +1453,7 @@ pub(super) fn line(s: &State, m: &Value, k: &Kit) -> (El, Option<El>) {
     let opened = open(s, &key);
     let has_files = m["files"].as_array().is_some_and(|files| !files.is_empty());
     let title = title(m);
-    let failures = m["result"]["checks"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|check| check["passed"] == false)
-        .count();
-    let failed = (failures > 0)
-        .then(|| genmubot_client_core::i18n::t("{0} 项检查未通过", &[&failures.to_string()]));
+    let failed = failed_checks(&m["result"]);
     let label = failed
         .as_ref()
         .map_or_else(|| title.clone(), |failed| format!("{title} · {failed}"));
@@ -1525,6 +1554,36 @@ mod tests {
     use super::*;
     use rune::{Env, Runtime};
     use serde_json::json;
+
+    #[test]
+    fn checks_fold_retries_but_keep_all_attempts_inside_developer_details() {
+        let mut s = State {
+            developer: false,
+            ..State::default()
+        };
+        let change = json!({"task_id":"t", "result":{"checks":[
+            {"command":"cargo test","passed":false},
+            {"command":"cargo check","passed":false},
+            {"command":"cargo test","passed":true}
+        ]}});
+        let compact = shown(&s, &change).unwrap();
+        assert_eq!(
+            latest_checks(&compact["result"])
+                .filter(|passed| !passed)
+                .count(),
+            1
+        );
+        assert!(!compact.to_string().contains("cargo"));
+        s.developer = true;
+        let full = shown(&s, &change).unwrap();
+        assert_eq!(
+            latest_checks(&full["result"])
+                .filter(|passed| !passed)
+                .count(),
+            1
+        );
+        assert_eq!(full["result"]["checks"].as_array().unwrap().len(), 3);
+    }
 
     #[test]
     fn github_preview_click_opens_only_a_freshly_approved_link_for_the_same_revision() {
@@ -1821,6 +1880,62 @@ mod tests {
                 .reading
                 .contains("/team/project-updates/pull?repo=me%2Fsite&number=42")
         );
+    }
+
+    #[test]
+    fn preview_poll_rechecks_links_and_private_authors_without_reindexing_on_ticks() {
+        const URL: &str = "https://github.com/team/website/pull/17";
+        for versioned in [false, true] {
+            super::super::timeline::reset_timeline_index_cache_for_test();
+            let stamp = |n| versioned.then_some((1, n));
+            let mut s = State {
+                ready: true,
+                backend_session: Some(1),
+                selected: Some("bot".into()),
+                thread: Some("u-private".into()),
+                boot: json!({"team":{"me":"a"}}),
+                chat_ui_fingerprint: stamp(1),
+                messages: vec![
+                    json!({"role":"user","task_id":"t","author":{"user":"a"}}),
+                    json!({"role":"assistant","task_id":"t"}),
+                ],
+                ..State::default()
+            };
+            let now = Instant::now();
+            let mut tx = rune::Tx::default();
+            poll(&mut s, now, &mut tx);
+            assert!(s.actions.is_empty());
+            s.messages[1]["result"] = json!({"pulls":[{"url":URL,"verified":false}]});
+            s.chat_ui_fingerprint = stamp(2);
+            poll(&mut s, now, &mut tx);
+            assert!(s.actions.is_empty());
+            s.messages[1]["result"]["pulls"][0]["verified"] = json!(true);
+            s.chat_ui_fingerprint = stamp(3);
+            s.boot["team"]["me"] = json!("b");
+            poll(&mut s, now, &mut tx);
+            assert!(s.actions.is_empty());
+            s.boot["team"]["me"] = json!("a");
+            poll(&mut s, now, &mut tx);
+            assert_eq!(s.actions.len(), 1);
+            s.actions.clear();
+            let path = ci_path(&s, "t", URL).unwrap();
+            s.panel_cache
+                .insert(path.clone(), json!({"preview":{"status":"pending"}}));
+            ci_answered(&mut s, &path, now);
+            let builds = super::super::timeline::timeline_index_build_count();
+            assert_eq!(builds, if versioned { 2 } else { 0 });
+            poll(&mut s, now + Duration::from_secs(1), &mut tx);
+            assert_eq!(builds, super::super::timeline::timeline_index_build_count());
+            s.messages[0]["author"]["user"] = json!("b");
+            s.chat_ui_fingerprint = stamp(4);
+            poll(&mut s, now + Duration::from_secs(9), &mut tx);
+            assert!(s.actions.is_empty());
+            assert!(!s.preview_polls.pending.contains_key(&path));
+            assert!(ci_path(&s, "t", URL).is_none());
+            s.messages[0]["task_id"] = json!("other");
+            s.chat_ui_fingerprint = stamp(5);
+            assert!(ci_path(&s, "t", URL).is_some());
+        }
     }
 
     #[test]

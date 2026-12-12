@@ -591,6 +591,29 @@ pub(crate) fn gmail_preview(source: &str) -> Value {
 pub fn chat_side(s: &mut State, tab: view::bot_details::Tab) {
     chat_gallery(s);
     let bot = s.selected.clone().unwrap_or_default();
+    if tab == view::bot_details::Tab::Access
+        && let Ok(scope) = std::env::var("GENMUBOT_SCENE_ACCESS")
+    {
+        let apps = json!([{"id":"github","name":"GitHub","status":"connected"},
+            {"id":"notion","name":"Notion","status":"connected"}]);
+        if let Some(entry) = s.bots.iter_mut().find(|entry| entry["id"] == bot) {
+            entry["connectors"] = json!(["github"]);
+            entry["approval_by_operation"] =
+                json!({"files":"auto","connectors":"ask","ssh":"ask","github":"auto"});
+            if scope == "team" {
+                entry["team"] =
+                    json!({"role":"admin","department":"design","department_name":"Studio"});
+                s.boot["team"] = json!({"user":"owner","admin":true});
+                s.put(format!("/connectors?bot={bot}"), json!({"connectors":apps}));
+                s.put(format!("/team/bots/{bot}/deployment"),json!({"ssh_enabled":true,"can_manage_ssh":true,"deployments":[{"name":"Demo"},{"name":"Staging"}]}));
+            } else {
+                s.boot["connectors"] = apps;
+            }
+        }
+        for key in ["telegram", "slack", "discord", "feishu"] {
+            s.put(format!("/bots/{bot}/{key}"), json!({key:null}));
+        }
+    }
     view::bot_details::open(s, &bot, 1180.0);
     // Profile is no page of its own beside the chat: the card the panel opens on.
     s.bot_details.tab = (tab != view::bot_details::Tab::Profile).then_some(tab);
@@ -1430,6 +1453,7 @@ pub fn mail_signin(s: &mut State) {
     view::island_dock::fixture_show(s, "fixture-mail");
     // Nothing answers a fixture's reads; showing the pane queued one.
     s.mail.actions.clear();
+    s.mail.busy = false;
 }
 
 /// The GitHub widget docked: seven repositories, two chosen, their week of PRs.
@@ -1920,7 +1944,7 @@ pub fn mail_compose(s: &mut State) {
     );
     if let Some(d) = s.mail.compose_mut() {
         d.files.push(crate::mail_operations::OutFile {
-            path: format!("/fixture/{file}").into(),
+            path: crate::mail_operations::AttachmentPath::Device(format!("/fixture/{file}").into()),
             name: file.into(),
             size: 1_240_000,
         });

@@ -688,7 +688,7 @@ fn textarea(s: &State, label: &str, k: &Kit) -> El {
 fn trigger(
     s: &State,
     k: &Kit,
-    key: impl Into<String>,
+    key: impl rune::memo::IntoMemoKey,
     label: String,
     press: impl Fn(&mut State) + 'static,
 ) -> El {

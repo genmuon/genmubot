@@ -132,7 +132,7 @@ fn message_path(scope: &Scope, ids: &[String]) -> Result<String, String> {
         query(&scope.folder)
     ))
 }
-fn draft_body(draft: &DraftData) -> Result<Value, String> {
+fn draft_body(t: &impl MailTransport, draft: &DraftData) -> Result<Value, String> {
     if draft.to.len() > 16000
         || draft.cc.len() > 16000
         || draft.subject.len() > 4000
@@ -163,8 +163,16 @@ fn draft_body(draft: &DraftData) -> Result<Value, String> {
             .files
             .iter()
             .map(|file| {
-                let bytes = crate::attachments::read_file(&file.path)
-                    .map_err(|_| "有附件读不到了，请移除后重新添加。".to_owned())?;
+                let bytes = match &file.path {
+                    AttachmentPath::Device(path) => crate::attachments::read_file(path),
+                    AttachmentPath::Space { space } => {
+                        t.bytes(&crate::view::space::file_route(space))
+                    }
+                }
+                .map_err(|_| "有附件读不到了，请移除后重新添加。".to_owned())?;
+                if bytes.len() as u64 != file.size || !t.current() {
+                    return Err("有附件读不到了，请移除后重新添加。".into());
+                }
                 total += bytes.len();
                 if total > crate::attachments::MAX_FILE_BYTES {
                     return Err("附件加起来不能超过 25 MB。".to_owned());
@@ -185,6 +193,7 @@ pub fn execute(t: &impl MailTransport, action: MailAction) -> Result<Outcome, St
     if let Some(scope) = action.scope() {
         guarded(t, scope)?;
     }
+    let sending = matches!(&action, MailAction::Send { .. });
     let result = match action {
         MailAction::CreateMailbox { .. } => {
             Outcome::Islands(islands(t.post("/islands/mail", json!({}))?)?)
@@ -422,50 +431,26 @@ pub fn execute(t: &impl MailTransport, action: MailAction) -> Result<Outcome, St
             }
         }
         MailAction::Send {
-            mut scope,
+            scope,
             draft,
             revision,
-        } => {
-            let status = account(t, &scope)?;
-            if draft.account != scope.address {
-                return Err("草稿的发件账号已变化，未发送。".into());
-            }
-            if draft.html.is_some() && !status.rich_text {
-                return Ok(Outcome::DraftFormatUnavailable {
-                    revision,
-                    was_uncertain: draft.uncertain,
-                });
-            }
-            if !draft.files.is_empty() && !status.attachments {
-                return Err(super::ATTACHMENTS_NEED_UPDATE.into());
-            }
-            if draft.to.trim().is_empty() {
-                return Err("至少要有一个收件人。".into());
-            }
-            scope.folder = draft.folder.clone();
-            let reply = t.post(
-                &format!("{}/send{}", scope.base()?, query(&scope.folder)),
-                draft_body(&draft)?,
-            )?;
-            if reply["sent"] != true {
-                return Err("发送结果未确认，请检查已发送邮箱，草稿已保留。".into());
-            }
-            Outcome::Sent {
-                revision,
-                warning: reply["warning"].as_str().map(str::to_owned),
-            }
         }
-        MailAction::SaveDraft {
-            mut scope,
+        | MailAction::SaveDraft {
+            scope,
             draft,
             revision,
         } => {
             let status = account(t, &scope)?;
-            if status.protocol == "pop" {
+            if !sending && status.protocol == "pop" {
                 return Err("POP3 邮箱没有草稿箱。".into());
             }
             if draft.account != scope.address {
-                return Err("草稿的发件账号已变化，未保存。".into());
+                return Err(if sending {
+                    "草稿的发件账号已变化，未发送。"
+                } else {
+                    "草稿的发件账号已变化，未保存。"
+                }
+                .into());
             }
             if draft.html.is_some() && !status.rich_text {
                 return Ok(Outcome::DraftFormatUnavailable {
@@ -476,17 +461,36 @@ pub fn execute(t: &impl MailTransport, action: MailAction) -> Result<Outcome, St
             if !draft.files.is_empty() && !status.attachments {
                 return Err(super::ATTACHMENTS_NEED_UPDATE.into());
             }
-            scope.folder = draft.folder.clone();
-            let reply = t.post(
-                &format!("{}/drafts{}", scope.base()?, query(&scope.folder)),
-                draft_body(&draft)?,
-            )?;
-            if reply["saved"] != true {
-                return Err("保存结果未确认，请检查草稿箱，原稿已保留。".into());
+            if sending && draft.to.trim().is_empty() {
+                return Err("至少要有一个收件人。".into());
             }
-            Outcome::DraftSaved {
-                revision,
-                warning: reply["warning"].as_str().map(str::to_owned),
+            let body = match draft_body(t, &draft) {
+                Ok(body) => body,
+                Err(error) if !draft.files.is_empty() => {
+                    return Ok(Outcome::DraftNotSubmitted {
+                        revision,
+                        was_uncertain: draft.uncertain,
+                        error,
+                    });
+                }
+                Err(error) => return Err(error),
+            };
+            let operation = if sending { "send" } else { "drafts" };
+            let reply = t.post(
+                &format!("{}/{operation}{}", scope.base()?, query(&draft.folder)),
+                body,
+            )?;
+            let warning = reply["warning"].as_str().map(str::to_owned);
+            if sending {
+                if reply["sent"] != true {
+                    return Err("发送结果未确认，请检查已发送邮箱，草稿已保留。".into());
+                }
+                Outcome::Sent { revision, warning }
+            } else {
+                if reply["saved"] != true {
+                    return Err("保存结果未确认，请检查草稿箱，原稿已保留。".into());
+                }
+                Outcome::DraftSaved { revision, warning }
             }
         }
         MailAction::Settings { scope, settings } => {

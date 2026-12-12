@@ -293,6 +293,32 @@ fn is_active_channel(s: &State, id: &str, channel: Channel) -> bool {
         || s.bot_details.errors.contains_key(&path)
 }
 
+pub(super) fn summary(s: &State, bot: &Value) -> (String, bool) {
+    let id = bot["id"].as_str().unwrap_or("");
+    let mut loading = false;
+    for &channel in available_channels(s) {
+        let path = resource(id, channel).path();
+        if s.bot_details.errors.contains_key(&path) {
+            return (tr("加载失败"), true);
+        }
+        if linked_data(s, id, channel).is_some_and(|linked| !linked["error"].is_null()) {
+            return (tr("连接失败"), true);
+        }
+        loading |= !s.panel_cache.contains_key(&path);
+    }
+    if loading {
+        return (tr("加载中"), false);
+    }
+    let (connected, total) = summary_counts(s, bot);
+    (
+        t(
+            "{0}/{1} 已连接",
+            &[&connected.to_string(), &total.to_string()],
+        ),
+        false,
+    )
+}
+
 pub(super) fn summary_counts(s: &State, bot: &Value) -> (usize, usize) {
     let id = bot["id"].as_str().unwrap_or("");
     let channels = available_channels(s);
@@ -555,17 +581,11 @@ fn channel_item(s: &State, k: &Kit, id: &str, channel: Channel, divider: bool) -
         let detail = Some(body(s, k, id, channel, data, None));
         (status, cancel, detail)
     } else if data.is_none() {
-        let waiting = !s.ready || s.bot_details.reading.contains(&path);
-        let bot = id.to_owned();
-        let status = status_line(tr("加载中"), None, k).role("status");
-        let retry = button(
-            k,
-            format!("{slug}-read-again"),
-            tr("重试"),
-            waiting,
-            move |s| read(s, &bot),
-        );
-        (status, retry, None)
+        (
+            status_line(tr("加载中"), None, k).role("status"),
+            el(),
+            None,
+        )
     } else {
         let status = status_line(tr("未连接"), None, k);
         let connect_btn = start(s, k, id, channel);
@@ -809,23 +829,7 @@ fn setup(s: &State, k: &Kit, id: &str, channel: Channel, data: Option<&Value>) -
     // Telegram asks for a token only after its own window could not make the bot.
     if !(telegram && form.open) {
         if data.is_none() {
-            let waiting = !s.ready
-                || s.bot_details
-                    .reading
-                    .contains(&resource(id, channel).path());
-            return col()
-                .gap(6.0)
-                .child(muted(tr("加载中"), k).role("status"))
-                .child(
-                    button(
-                        k,
-                        format!("{slug}-read-again"),
-                        tr("重试"),
-                        waiting,
-                        move |s| read(s, &bot),
-                    )
-                    .self_start(),
-                );
+            return muted(tr("加载中"), k).role("status");
         }
         if telegram {
             return row()
@@ -1140,6 +1144,7 @@ mod tests {
         };
         super::super::open(&mut s, "test-bot", 390.0);
         s.bot_details.tab = Some(Tab::Access);
+        s.bot_details.access_page = super::super::access::Page::Channels;
         s.panel_cache
             .insert("/bots/test-bot/telegram".into(), json!({"telegram":null}));
         s

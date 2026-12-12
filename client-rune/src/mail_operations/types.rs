@@ -203,11 +203,18 @@ pub struct DraftData {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<OutFile>,
 }
-/// A file on this device to send with the letter.
+/// Store a reference in the device draft. Read the bytes only with the current user's transport.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum AttachmentPath {
+    Device(std::path::PathBuf),
+    Space { space: String },
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct OutFile {
-    pub path: std::path::PathBuf,
+    pub path: AttachmentPath,
     pub name: String,
     pub size: u64,
 }
@@ -781,6 +788,12 @@ pub enum Outcome {
         revision: u64,
         warning: Option<String>,
     },
+    /// Attachment preparation failed before the outgoing request was made.
+    DraftNotSubmitted {
+        revision: u64,
+        was_uncertain: bool,
+        error: String,
+    },
     DraftFormatUnavailable {
         revision: u64,
         was_uncertain: bool,
@@ -1214,6 +1227,28 @@ impl MailState {
     /// Files dropped on the card or picked with the paperclip join the open draft: ten at
     /// most and 25 MB together, as the mail server takes them.
     pub fn attach(&mut self, paths: Vec<std::path::PathBuf>) {
+        self.attach_files(paths.into_iter().map(|path| {
+            let name = path.file_name()?.to_string_lossy().into_owned();
+            let meta = std::fs::metadata(&path)
+                .ok()
+                .filter(|meta| meta.is_file())?;
+            Some(OutFile {
+                path: AttachmentPath::Device(path),
+                name,
+                size: meta.len(),
+            })
+        }));
+    }
+
+    pub(crate) fn attach_space_file(&mut self, space: String, name: String, size: u64) {
+        self.attach_files([Some(OutFile {
+            path: AttachmentPath::Space { space },
+            name,
+            size,
+        })]);
+    }
+
+    fn attach_files(&mut self, files: impl IntoIterator<Item = Option<OutFile>>) {
         use crate::attachments::{MAX_DRAFT_FILES, MAX_FILE_BYTES};
         // Only a draft being written, not one left behind a letter or already on its way.
         if !self.ui.writing || self.busy || self.session.is_none() {
@@ -1227,31 +1262,27 @@ impl MailState {
             return;
         };
         let mut refused = None;
-        for path in paths {
-            let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
-                continue;
-            };
-            let Some(meta) = std::fs::metadata(&path).ok().filter(|meta| meta.is_file()) else {
+        for file in files {
+            let Some(file) = file else {
                 refused = Some("只能添加文件，不能添加文件夹。");
                 continue;
             };
-            if d.files.iter().any(|file| file.path == path) {
+            if d.files.iter().any(|other| other.path == file.path) {
                 continue;
             }
             if d.files.len() >= MAX_DRAFT_FILES {
                 refused = Some("附件最多 10 个。");
                 break;
             }
-            let total: u64 = d.files.iter().map(|file| file.size).sum::<u64>() + meta.len();
+            let total = d
+                .files
+                .iter()
+                .fold(file.size, |size, f| size.saturating_add(f.size));
             if total > MAX_FILE_BYTES as u64 {
                 refused = Some("附件加起来不能超过 25 MB。");
                 continue;
             }
-            d.files.push(OutFile {
-                path,
-                name,
-                size: meta.len(),
-            });
+            d.files.push(file);
             d.changed();
         }
         if let Some(refused) = refused {
@@ -1282,7 +1313,7 @@ impl MailState {
             revision: b.revision,
         })
     }
-    pub(super) fn matches_account(&self, scope: &Scope) -> bool {
+    pub(crate) fn matches_account(&self, scope: &Scope) -> bool {
         self.session == Some(scope.session)
             && scope.address.is_some()
             && self.boxes.get(&scope.island).is_some_and(|b| {

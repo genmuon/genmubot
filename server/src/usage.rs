@@ -114,25 +114,24 @@ struct Price {
 static CONTEXT_WINDOWS: std::sync::LazyLock<Mutex<HashMap<String, u64>>> =
     std::sync::LazyLock::new(Default::default);
 
-/// Deserialize an optional non-negative float while silently skipping non-numeric JSON values.
-fn de_opt_f64<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
+/// Keep the catalog streaming even when a numeric field unexpectedly contains nested data.
+fn catalog_number<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<serde_json::Number>, D::Error> {
     struct Visitor;
     impl<'de> serde::de::Visitor<'de> for Visitor {
-        type Value = Option<f64>;
+        type Value = Option<serde_json::Number>;
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("an optional float")
+            f.write_str("an optional number")
         }
         fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
-            Ok(Some(v))
+            Ok(serde_json::Number::from_f64(v))
         }
         fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
-            Ok(Some(v as f64))
+            Ok(Some(v.into()))
         }
         fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
-            Ok(Some(v as f64))
+            Ok(Some(v.into()))
         }
         fn visit_unit<E>(self) -> Result<Self::Value, E> {
             Ok(None)
@@ -167,128 +166,12 @@ where
     deserializer.deserialize_any(Visitor)
 }
 
-/// Deserialize an optional u64 while silently skipping non-integer or negative JSON values.
-fn de_opt_u64<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    struct Visitor;
-    impl<'de> serde::de::Visitor<'de> for Visitor {
-        type Value = Option<u64>;
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("an optional u64")
-        }
-        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
-            Ok(Some(v))
-        }
-        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
-            Ok(u64::try_from(v).ok())
-        }
-        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_unit<E>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_none<E>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_seq<A: serde::de::SeqAccess<'de>>(
-            self,
-            mut seq: A,
-        ) -> Result<Self::Value, A::Error> {
-            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-            Ok(None)
-        }
-        fn visit_map<A: serde::de::MapAccess<'de>>(
-            self,
-            mut map: A,
-        ) -> Result<Self::Value, A::Error> {
-            while map
-                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
-                .is_some()
-            {}
-            Ok(None)
-        }
-    }
-    deserializer.deserialize_any(Visitor)
+fn de_opt_f64<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    Ok(catalog_number(d)?.and_then(|n| n.as_f64()))
 }
 
-#[derive(Default)]
-struct RawProviderSpecific {
-    fast: Option<f64>,
-}
-
-impl<'de> serde::Deserialize<'de> for RawProviderSpecific {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = RawProviderSpecific;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("an optional provider_specific_entry object")
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut fast = None;
-                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
-                    if key == "fast" {
-                        fast = map.next_value_seed(OptF64Seed)?;
-                    } else {
-                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
-                    }
-                }
-                Ok(RawProviderSpecific { fast })
-            }
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(RawProviderSpecific::default())
-            }
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(RawProviderSpecific::default())
-            }
-            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(RawProviderSpecific::default())
-            }
-            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(RawProviderSpecific::default())
-            }
-            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(RawProviderSpecific::default())
-            }
-            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(RawProviderSpecific::default())
-            }
-            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(RawProviderSpecific::default())
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-                Ok(RawProviderSpecific::default())
-            }
-        }
-        deserializer.deserialize_any(Visitor)
-    }
-}
-
-struct OptF64Seed;
-impl<'de> serde::de::DeserializeSeed<'de> for OptF64Seed {
-    type Value = Option<f64>;
-    fn deserialize<D: serde::Deserializer<'de>>(
-        self,
-        deserializer: D,
-    ) -> Result<Self::Value, D::Error> {
-        de_opt_f64(deserializer)
-    }
+fn de_opt_u64<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    Ok(catalog_number(d)?.and_then(|n| n.as_u64()))
 }
 
 #[derive(Default, Deserialize)]
@@ -318,23 +201,24 @@ struct RawPriceEntry {
     #[serde(default, deserialize_with = "de_opt_f64")]
     cache_creation_input_token_cost_ultrafast: Option<f64>,
     #[serde(default)]
-    provider_specific_entry: RawProviderSpecific,
+    provider_specific_entry: Value,
     #[serde(default, deserialize_with = "de_opt_u64")]
     max_input_tokens: Option<u64>,
     #[serde(default, deserialize_with = "de_opt_u64")]
     max_tokens: Option<u64>,
 }
 
-/// Top-level entry wrapper so non-object metadata values in the LiteLLM catalog are skipped cleanly.
-struct MaybeRawPriceEntry(Option<RawPriceEntry>);
+/// Skip non-object entries in the pricing catalog.
+#[derive(Default)]
+struct CatalogObject(Option<RawPriceEntry>);
 
-impl<'de> serde::Deserialize<'de> for MaybeRawPriceEntry {
+impl<'de> Deserialize<'de> for CatalogObject {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct Visitor;
         impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = MaybeRawPriceEntry;
+            type Value = CatalogObject;
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a model catalog entry")
+                f.write_str("a catalog object")
             }
             fn visit_map<A: serde::de::MapAccess<'de>>(
                 self,
@@ -342,35 +226,35 @@ impl<'de> serde::Deserialize<'de> for MaybeRawPriceEntry {
             ) -> Result<Self::Value, A::Error> {
                 let entry =
                     RawPriceEntry::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
-                Ok(MaybeRawPriceEntry(Some(entry)))
+                Ok(CatalogObject(Some(entry)))
             }
             fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(MaybeRawPriceEntry(None))
+                Ok(CatalogObject(None))
             }
             fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(MaybeRawPriceEntry(None))
+                Ok(CatalogObject(None))
             }
             fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(MaybeRawPriceEntry(None))
+                Ok(CatalogObject(None))
             }
             fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(MaybeRawPriceEntry(None))
+                Ok(CatalogObject(None))
             }
             fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(MaybeRawPriceEntry(None))
+                Ok(CatalogObject(None))
             }
             fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(MaybeRawPriceEntry(None))
+                Ok(CatalogObject(None))
             }
             fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(MaybeRawPriceEntry(None))
+                Ok(CatalogObject(None))
             }
             fn visit_seq<A: serde::de::SeqAccess<'de>>(
                 self,
                 mut seq: A,
             ) -> Result<Self::Value, A::Error> {
                 while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-                Ok(MaybeRawPriceEntry(None))
+                Ok(CatalogObject(None))
             }
         }
         deserializer.deserialize_any(Visitor)
@@ -392,7 +276,11 @@ impl RawPriceEntry {
             self.cache_creation_input_token_cost,
             None,
         )?;
-        let multiple = self.provider_specific_entry.fast.filter(|n| *n > 0.0);
+        let multiple = self
+            .provider_specific_entry
+            .get("fast")
+            .and_then(Value::as_f64)
+            .filter(|n| *n > 0.0);
         let fast = match multiple {
             Some(multiple) => Some(Rates {
                 input: standard.input * multiple,
@@ -448,8 +336,8 @@ fn parse_price_catalog(bytes: &[u8]) -> Result<PriceCatalog, String> {
                 ) -> Result<Self::Value, A::Error> {
                     let mut prices = HashMap::new();
                     let mut windows = HashMap::new();
-                    while let Some((name, MaybeRawPriceEntry(entry))) =
-                        map.next_entry::<String, MaybeRawPriceEntry>()?
+                    while let Some((name, CatalogObject(entry))) =
+                        map.next_entry::<String, CatalogObject>()?
                     {
                         let Some(entry) = entry else {
                             continue;
@@ -505,9 +393,7 @@ fn builtin_context_window(model: &str) -> Option<u64> {
     {
         Some(200_000)
     } else if short.starts_with("gpt-4o")
-        || short.starts_with("deepseek")
         || short.contains("deepseek")
-        || short.starts_with("qwen")
         || short.contains("qwen")
         || short.starts_with("glm-")
         || short.starts_with("minimax")
@@ -1005,7 +891,7 @@ impl Usage {
 
     fn local_budget_parts(
         &self,
-        db: &Mutex<Connection>,
+        workbench: &App,
     ) -> rusqlite::Result<(BudgetConfig, String, String, f64, f64)> {
         let c = self.open()?;
         let config = load_budget_config(&c);
@@ -1036,43 +922,34 @@ impl Usage {
                 },
             ))
         })?;
-        for row in rows {
-            let (day, model, speed, vendor, tally) = row?;
-            let vendor = (!vendor.is_empty()).then_some(vendor.as_str());
-            let Some(c) = cost_for_vendor(&prices, &tally, &model, &speed, vendor) else {
-                continue;
-            };
-            let usd = c.total();
-            if day == today {
-                daily_spent_usd += usd;
-            }
-            if day.starts_with(&this_month) {
-                monthly_spent_usd += usd;
-            }
-        }
-        // Include priced built-in Gemini and api-bridge runs recorded in the workbench DB
-        // (no external CLI transcript).
-        if let Ok(runs) = workbench_run_rows(
-            db,
-            0,
-            start,
-            RunFilter::Providers {
-                providers: &["gemini"],
-                include_api_bridge: true,
-            },
-        ) {
-            for (day, _provider, model, speed, tally, paid) in runs {
-                let Some(c) = cost_for_vendor(&prices, &tally, &model, &speed, paid.as_deref())
-                else {
-                    continue;
+        let mut add_cost =
+            |day: &str, model: &str, speed: &str, vendor: Option<&str>, tally: &Tally| {
+                let Some(c) = cost_for_vendor(&prices, tally, model, speed, vendor) else {
+                    return;
                 };
-                let usd = c.total();
                 if day == today {
-                    daily_spent_usd += usd;
+                    daily_spent_usd += c.total();
                 }
                 if day.starts_with(&this_month) {
-                    monthly_spent_usd += usd;
+                    monthly_spent_usd += c.total();
                 }
+            };
+        for row in rows {
+            let (day, model, speed, vendor, tally) = row?;
+            add_cost(
+                &day,
+                &model,
+                &speed,
+                (!vendor.is_empty()).then_some(vendor.as_str()),
+                &tally,
+            );
+        }
+        // Built-in Gemini and API bridge runs have no CLI transcript.
+        if let Ok((runs, _)) =
+            workbench_run_rows(&workbench.read_db(), 0, start, RunFilter::Budget, None)
+        {
+            for (day, _, model, speed, tally, paid) in runs {
+                add_cost(&day, &model, &speed, paid.as_deref(), &tally);
             }
         }
         Ok((
@@ -1388,38 +1265,69 @@ fn aggregate(
 }
 
 #[derive(Clone, Copy)]
-enum RunFilter<'a> {
-    /// All workbench runs (member fallback mode when no CLI transcripts exist).
+enum RunFilter {
     All,
-    /// Only built-in run-only engines (e.g. `antigravity`, `gemini`) and/or `api_bridge` runs.
-    Providers {
-        providers: &'a [&'a str],
-        include_api_bridge: bool,
-    },
+    WithoutTranscript,
+    Budget,
 }
 
-fn query_run_rows(
+impl RunFilter {
+    fn report(fallback: bool) -> Self {
+        if fallback {
+            Self::All
+        } else {
+            Self::WithoutTranscript
+        }
+    }
+
+    fn includes(self, provider: &str, api_bridge: bool) -> bool {
+        api_bridge
+            || provider == "gemini"
+            || match self {
+                Self::All => true,
+                Self::WithoutTranscript => provider == "antigravity",
+                Self::Budget => false,
+            }
+    }
+}
+
+/// Read the launch and usage once per run. A report also attributes all runs to their Bot,
+/// even when their tokens are already counted from transcripts in the main totals.
+fn workbench_run_rows(
     c: &Connection,
     days: u32,
     after: i64,
-    filter: RunFilter<'_>,
-) -> rusqlite::Result<Vec<UsageRow>> {
-    // A fresh workbench can already read its CLI transcripts before its task schema exists.
+    filter: RunFilter,
+    per_bot_prices: Option<&HashMap<String, Price>>,
+) -> rusqlite::Result<(Vec<UsageRow>, Vec<Value>)> {
+    // A fresh workbench can read its transcripts before its task schema exists.
     if !crate::schema::table_exists(c, "events")? {
-        return Ok(Vec::new());
+        return Ok(Default::default());
     }
-    let mut query = c.prepare(
+    let (columns, joins) = if per_bot_prices.is_some()
+        && crate::schema::table_exists(c, "tasks")?
+        && crate::schema::table_exists(c, "bots")?
+    {
+        (
+            ",t.bot_id, COALESCE(b.name,t.bot_id), COALESCE(b.provider,'')",
+            "LEFT JOIN tasks t ON t.id=r.task_id LEFT JOIN bots b ON b.id=t.bot_id",
+        )
+    } else {
+        (",NULL,NULL,''", "")
+    };
+    let mut query = c.prepare_cached(&format!(
         "SELECT date(r.created_at,'localtime'), json_extract(r.data,'$.type'),
                 json_extract(r.data,'$.usage'), (
                     SELECT start.data FROM events start
                     WHERE start.task_id=r.task_id AND start.id<r.id
                       AND start.kind IN ('running','fallback')
                     ORDER BY start.id DESC LIMIT 1
-                )
-         FROM events r WHERE r.kind='output' AND r.created_at>=?1
+                ) {columns}
+         FROM events r {joins}
+         WHERE r.kind='output' AND r.created_at>=?1
            AND json_extract(r.data,'$.type') IN ('result','turn.completed')
            AND json_type(r.data,'$.usage')='object'",
-    )?;
+    ))?;
     let start = since(c, days)?.max(after).max(0);
     let from: String = c
         .query_row(
@@ -1428,66 +1336,89 @@ fn query_run_rows(
             |r| r.get::<_, Option<String>>(0),
         )?
         .unwrap_or_else(|| "9999-12-31T23:59:59.999Z".into());
-    let rows = query.query_map(params![from], |r| {
-        let day = r.get::<_, String>(0)?;
-        let kind = r.get::<_, String>(1)?;
+    let mut rows = query.query([from])?;
+    let mut runs = Vec::new();
+    let mut by_bot = BTreeMap::new();
+    while let Some(r) = rows.next()? {
+        let kind: String = r.get(1)?;
         let usage: Value = serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default();
         let launch: Value = r
             .get::<_, Option<String>>(3)?
             .and_then(|data| serde_json::from_str(&data).ok())
             .unwrap_or_default();
-        let Some(provider) = launch["provider"].as_str().filter(|id| runner::known(id)) else {
-            return Ok(None);
-        };
-        let is_api_bridge = usage["api_bridge"] == true;
-        match filter {
-            RunFilter::All => {}
-            RunFilter::Providers {
-                providers,
-                include_api_bridge,
-            } => {
-                let matched = (include_api_bridge && is_api_bridge)
-                    || (!is_api_bridge && providers.contains(&provider));
-                if !matched {
-                    return Ok(None);
-                }
-            }
-        }
-        let Some((input, cached, write, output)) = parse_run_tokens(&kind, provider, &usage) else {
-            return Ok(None);
-        };
-        let speed = if is_api_bridge {
-            launch["speed"].as_str().unwrap_or("").to_owned()
+        let launch_provider = launch["provider"].as_str().filter(|p| !p.is_empty());
+        let bot_provider: String = if launch_provider.is_none() {
+            r.get(6)?
         } else {
             String::new()
         };
-        let paid = if is_api_bridge {
-            Some(launch["vendor"].as_str().unwrap_or("").to_owned())
+        let provider = launch_provider.unwrap_or(&bot_provider);
+        let model = launch["model"].as_str();
+        let speed = launch["speed"].as_str().unwrap_or("");
+        let vendor = launch["vendor"].as_str().filter(|v| !v.is_empty());
+        let Some((input, cached, write, output)) = parse_run_tokens(&kind, provider, &usage) else {
+            continue;
+        };
+        let tally = Tally {
+            requests: 1,
+            input,
+            cached,
+            write,
+            output,
+            cost: None,
+        };
+        if let (Some(prices), Some(bot_id)) = (per_bot_prices, r.get::<_, Option<String>>(4)?) {
+            let bot_name: String = r.get(5)?;
+            let run_cost = model
+                .filter(|name| !name.is_empty() && provider != "antigravity")
+                .and_then(|name| cost_for_vendor(prices, &tally, name, speed, vendor))
+                .map(|c| c.total());
+            let entry = by_bot.entry(bot_id.clone()).or_insert_with(|| BotUsage {
+                bot_id,
+                bot_name,
+                ..Default::default()
+            });
+            entry.runs = entry.runs.saturating_add(1);
+            entry.input = entry.input.saturating_add(input as u64);
+            entry.cache_read = entry.cache_read.saturating_add(cached as u64);
+            entry.cache_write = entry.cache_write.saturating_add(write as u64);
+            entry.output = entry.output.saturating_add(output as u64);
+            if let Some(usd) = run_cost {
+                *entry.cost.get_or_insert(0.0) += usd;
+            } else {
+                entry.unpriced_tokens = entry
+                    .unpriced_tokens
+                    .saturating_add(tally.tokens().max(0) as u64);
+            }
+        }
+        let api_bridge = usage["api_bridge"] == true;
+        if launch_provider.is_none()
+            || !runner::known(provider)
+            || !filter.includes(provider, api_bridge)
+        {
+            continue;
+        }
+        let paid = if api_bridge {
+            Some(vendor.unwrap_or("").to_owned())
         } else if provider == "gemini" {
-            launch["vendor"]
-                .as_str()
-                .filter(|v| !v.is_empty())
-                .map(str::to_owned)
+            vendor.map(str::to_owned)
         } else {
             None
         };
-        Ok(Some((
-            day,
+        runs.push((
+            r.get(0)?,
             provider.to_owned(),
-            launch["model"].as_str().unwrap_or("—").to_owned(),
-            speed,
-            Tally {
-                requests: 1,
-                input,
-                cached,
-                write,
-                output,
-                cost: None,
+            model.unwrap_or("—").to_owned(),
+            if api_bridge {
+                speed.to_owned()
+            } else {
+                String::new()
             },
+            tally,
             paid,
-        )))
-    })?;
-    rows.filter_map(Result::transpose).collect()
+        ));
+    }
+    Ok((runs, bot_rows(by_bot)))
 }
 
 fn parse_run_tokens(kind: &str, provider: &str, usage: &Value) -> Option<(i64, i64, i64, i64)> {
@@ -1516,53 +1447,19 @@ fn parse_run_tokens(kind: &str, provider: &str, usage: &Value) -> Option<(i64, i
     Some((input, cached, write, output))
 }
 
-/// Saved turn results can report usage even when the worker left no readable CLI transcript.
-/// These are run totals. Keep them separate from the request-by-request transcript counts.
-fn from_runs(
+/// Saved turn results count runs, separately from per-request transcript totals.
+fn workbench_runs(
     c: &Connection,
     days: u32,
     after: i64,
-    filter: RunFilter<'_>,
+    filter: RunFilter,
     prices: &HashMap<String, Price>,
 ) -> rusqlite::Result<Value> {
-    let rows = query_run_rows(c, days, after, filter)?;
+    let (rows, bots) = workbench_run_rows(c, days, after, filter, Some(prices))?;
     let mut report = aggregate(days, prices, rows.into_iter().map(Ok), true)?;
     report["source"] = json!("runs");
+    report["per_bot"] = Value::Array(bots);
     Ok(report)
-}
-
-fn workbench_runs(
-    db: &Mutex<Connection>,
-    days: u32,
-    after: i64,
-    filter: RunFilter<'_>,
-    prices: &HashMap<String, Price>,
-) -> rusqlite::Result<Value> {
-    let c = db.lock().unwrap();
-    let Some(path) = c.path().filter(|path| !path.is_empty()).map(str::to_owned) else {
-        return from_runs(&c, days, after, filter, prices);
-    };
-    // Read a snapshot without holding the workbench database lock during a historical scan.
-    drop(c);
-    let c = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    c.busy_timeout(Duration::from_secs(5))?;
-    from_runs(&c, days, after, filter, prices)
-}
-
-fn workbench_run_rows(
-    db: &Mutex<Connection>,
-    days: u32,
-    after: i64,
-    filter: RunFilter<'_>,
-) -> rusqlite::Result<Vec<UsageRow>> {
-    let c = db.lock().unwrap();
-    let Some(path) = c.path().filter(|path| !path.is_empty()).map(str::to_owned) else {
-        return query_run_rows(&c, days, after, filter);
-    };
-    drop(c);
-    let c = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    c.busy_timeout(Duration::from_secs(5))?;
-    query_run_rows(&c, days, after, filter)
 }
 
 #[derive(Default)]
@@ -1587,100 +1484,7 @@ impl BotUsage {
     }
 }
 
-fn per_bot_from_conn(
-    c: &Connection,
-    prices: &HashMap<String, Price>,
-    days: u32,
-    after: i64,
-) -> rusqlite::Result<Vec<Value>> {
-    if !crate::schema::table_exists(c, "events")?
-        || !crate::schema::table_exists(c, "tasks")?
-        || !crate::schema::table_exists(c, "bots")?
-    {
-        return Ok(Vec::new());
-    }
-    let start = since(c, days)?.max(after).max(0);
-    let from: String = c
-        .query_row(
-            "SELECT strftime('%Y-%m-%dT%H:%M:%fZ',?1/1000.0,'unixepoch')",
-            [start],
-            |r| r.get::<_, Option<String>>(0),
-        )?
-        .unwrap_or_else(|| "9999-12-31T23:59:59.999Z".into());
-    let mut query = c.prepare(
-        "SELECT t.bot_id, COALESCE(b.name, t.bot_id), COALESCE(b.provider, ''),
-                json_extract(r.data,'$.type'),
-                json_extract(r.data,'$.usage'), (
-                    SELECT start.data FROM events start
-                    WHERE start.task_id=r.task_id AND start.id<r.id
-                      AND start.kind IN ('running','fallback')
-                    ORDER BY start.id DESC LIMIT 1
-                )
-         FROM events r
-         JOIN tasks t ON t.id = r.task_id
-         LEFT JOIN bots b ON b.id = t.bot_id
-         WHERE r.kind='output' AND r.created_at>=?1
-           AND json_extract(r.data,'$.type') IN ('result','turn.completed')
-           AND json_type(r.data,'$.usage')='object'",
-    )?;
-    let mut by_bot: BTreeMap<String, BotUsage> = BTreeMap::new();
-    let rows = query.query_map([from], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, String>(4)?,
-            r.get::<_, Option<String>>(5)?,
-        ))
-    })?;
-    for row in rows {
-        let (bot_id, bot_name, bot_provider, kind, usage_raw, launch_raw) = row?;
-        let usage: Value = serde_json::from_str(&usage_raw).unwrap_or_default();
-        let launch: Value = launch_raw
-            .and_then(|data| serde_json::from_str(&data).ok())
-            .unwrap_or_default();
-        let provider = launch["provider"]
-            .as_str()
-            .filter(|p| !p.is_empty())
-            .unwrap_or(bot_provider.as_str());
-        let model = launch["model"].as_str().unwrap_or("");
-        let speed = launch["speed"].as_str().unwrap_or("");
-        let vendor = launch["vendor"].as_str().filter(|v| !v.is_empty());
-        let Some((input, cached, write, output)) = parse_run_tokens(&kind, provider, &usage) else {
-            continue;
-        };
-        let run_tally = Tally {
-            requests: 1,
-            input,
-            cached,
-            write,
-            output,
-            cost: None,
-        };
-        let run_cost = if provider != "antigravity" && !model.is_empty() {
-            cost_for_vendor(prices, &run_tally, model, speed, vendor).map(|c| c.total())
-        } else {
-            None
-        };
-        let entry = by_bot.entry(bot_id.clone()).or_insert_with(|| BotUsage {
-            bot_id,
-            bot_name: bot_name.clone(),
-            ..Default::default()
-        });
-        entry.runs = entry.runs.saturating_add(1);
-        entry.input = entry.input.saturating_add(input as u64);
-        entry.cache_read = entry.cache_read.saturating_add(cached as u64);
-        entry.cache_write = entry.cache_write.saturating_add(write as u64);
-        entry.output = entry.output.saturating_add(output as u64);
-        if let Some(usd) = run_cost {
-            *entry.cost.get_or_insert(0.0) += usd;
-        } else {
-            entry.unpriced_tokens = entry
-                .unpriced_tokens
-                .saturating_add(run_tally.tokens().max(0) as u64);
-        }
-    }
+fn bot_rows(by_bot: BTreeMap<String, BotUsage>) -> Vec<Value> {
     let mut list: Vec<BotUsage> = by_bot.into_values().collect();
     list.sort_by(|a, b| {
         b.cost
@@ -1689,8 +1493,7 @@ fn per_bot_from_conn(
             .then_with(|| b.tokens().cmp(&a.tokens()))
             .then_with(|| a.bot_id.cmp(&b.bot_id))
     });
-    Ok(list
-        .into_iter()
+    list.into_iter()
         .map(|entry| {
             json!({
                 "bot_id": entry.bot_id,
@@ -1705,23 +1508,7 @@ fn per_bot_from_conn(
                 "unpriced_tokens": entry.unpriced_tokens,
             })
         })
-        .collect())
-}
-
-fn per_bot_usage(
-    db: &Mutex<Connection>,
-    prices: &HashMap<String, Price>,
-    days: u32,
-    after: i64,
-) -> rusqlite::Result<Vec<Value>> {
-    let c = db.lock().unwrap();
-    let Some(path) = c.path().filter(|path| !path.is_empty()).map(str::to_owned) else {
-        return per_bot_from_conn(&c, prices, days, after);
-    };
-    drop(c);
-    let c = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    c.busy_timeout(Duration::from_secs(5))?;
-    per_bot_from_conn(&c, prices, days, after)
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -1764,43 +1551,31 @@ pub async fn route(
     let after = range.after.unwrap_or(0);
     let member = a.hooks.policy().company_models(&a) && !a.hooks.policy().shared(&a);
     let include_budget = !member && node.is_none();
-    let db = a.db.clone();
+    let workbench = a.clone();
     let (mut report, budget_parts) = tokio::task::spawn_blocking(move || {
         let (mut report, prices) = usage.report_with_prices(days, after)?;
         let fallback = member && report["totals"]["requests"] == 0;
-        // Antigravity, built-in Gemini, and built-in `api-bridge` runs have no external CLI
-        // transcript directory. Merge their recorded workbench runs even for a mixed report; other
-        // engines still get their normal transcript counts (no double counting). In member fallback
-        // mode (`requests == 0`), include all workbench runs once without double-counting.
-        const RUN_ONLY_PROVIDERS: &[&str] = &["antigravity", "gemini"];
-        let run_filter = if fallback {
-            RunFilter::All
-        } else {
-            RunFilter::Providers {
-                providers: RUN_ONLY_PROVIDERS,
-                include_api_bridge: true,
+        // Without CLI transcripts a member must count all workbench runs once.
+        report["per_bot"] = json!([]);
+        match workbench_runs(
+            &workbench.read_db(),
+            days,
+            after,
+            RunFilter::report(fallback),
+            &prices,
+        ) {
+            Ok(mut runs) => {
+                report["per_bot"] = runs["per_bot"].take();
+                if runs["totals"]["runs"].as_u64().unwrap_or(0) > 0 {
+                    merge(&mut report, &runs);
+                }
             }
-        };
-        match workbench_runs(&db, days, after, run_filter, &prices) {
-            Ok(runs) if runs["totals"]["runs"].as_u64().unwrap_or(0) > 0 => {
-                merge(&mut report, &runs)
-            }
-            Ok(_) => {}
             Err(error) if fallback => return Err(error),
-            // The additional stream is optional: don't hide a valid transcript report if the
-            // live workbench can't be read on this poll.
+            // Failure to read optional runs must not hide a valid transcript report.
             Err(error) => eprintln!("could not read workbench run usage: {error}"),
         }
-        let per_bot = match per_bot_usage(&db, &prices, days, after) {
-            Ok(rows) => rows,
-            Err(error) => {
-                eprintln!("could not read per-bot usage: {error}");
-                Vec::new()
-            }
-        };
-        report["per_bot"] = json!(per_bot);
         let budget_parts = if include_budget {
-            match usage.local_budget_parts(&db) {
+            match usage.local_budget_parts(&workbench) {
                 Ok(parts) => Some(parts),
                 Err(error) => {
                     eprintln!("could not read spend budget: {error}");
@@ -1907,8 +1682,8 @@ pub async fn get_budget(State(a): State<App>, headers: HeaderMap) -> ApiResult {
     ensure_budget_allowed(&a, &headers)?;
     a.usage.refresh();
     let usage = a.usage.clone();
-    let db = a.db.clone();
-    let parts = tokio::task::spawn_blocking(move || usage.local_budget_parts(&db))
+    let workbench = a.clone();
+    let parts = tokio::task::spawn_blocking(move || usage.local_budget_parts(&workbench))
         .await
         .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "没能读取用量".into()))??;
     Ok(Json(budget_status_with_elsewhere(&a, parts).await))
@@ -1922,10 +1697,10 @@ pub async fn put_budget(
     ensure_budget_allowed(&a, &headers)?;
     let config = validate_budget(input)?;
     let usage = a.usage.clone();
-    let db = a.db.clone();
+    let workbench = a.clone();
     let parts = tokio::task::spawn_blocking(move || {
         usage.save_budget_config(config)?;
-        usage.local_budget_parts(&db)
+        usage.local_budget_parts(&workbench)
     })
     .await
     .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "没能读取用量".into()))??;
@@ -2022,21 +1797,18 @@ pub async fn export_csv(State(a): State<App>, Query(range): Query<Range>) -> Api
     let days = range.days.unwrap_or(30).min(36_500);
     let after = range.after.unwrap_or(0);
     let member = a.hooks.policy().company_models(&a) && !a.hooks.policy().shared(&a);
-    let db = a.db.clone();
+    let workbench = a.clone();
     let mut grouped = tokio::task::spawn_blocking(move || {
         let (mut grouped, total_requests, prices) = usage.csv_rows(days, after)?;
         let fallback = member && total_requests == 0;
-        const RUN_ONLY_PROVIDERS: &[&str] = &["antigravity", "gemini"];
-        let run_filter = if fallback {
-            RunFilter::All
-        } else {
-            RunFilter::Providers {
-                providers: RUN_ONLY_PROVIDERS,
-                include_api_bridge: true,
-            }
-        };
-        match workbench_run_rows(&db, days, after, run_filter) {
-            Ok(runs) => {
+        match workbench_run_rows(
+            &workbench.read_db(),
+            days,
+            after,
+            RunFilter::report(fallback),
+            None,
+        ) {
+            Ok((runs, _)) => {
                 for (day, provider, model, speed, mut tally, paid) in runs {
                     if provider != "antigravity" {
                         tally.cost =
@@ -2160,26 +1932,46 @@ async fn elsewhere(
 }
 
 /// Adds the numbers of one tally's JSON to another's; a cost known on either side is kept.
-fn add_json(to: &mut Value, from: &Value) {
-    for field in [
-        "requests",
-        "input",
-        "cached",
-        "cache_write",
-        "output",
-        "tokens",
-    ] {
-        to[field] = json!(to[field].as_u64().unwrap_or(0) + from[field].as_u64().unwrap_or(0));
+fn add_json(to: &mut Value, from: &Value, per_bot: bool) {
+    let counts = if per_bot {
+        &[
+            "input",
+            "cache_read",
+            "cache_write",
+            "output",
+            "tokens",
+            "runs",
+            "unpriced_tokens",
+        ][..]
+    } else {
+        &[
+            "input",
+            "cached",
+            "cache_write",
+            "output",
+            "tokens",
+            "requests",
+        ][..]
+    };
+    for &field in counts {
+        to[field] = json!(to[field]
+            .as_u64()
+            .unwrap_or(0)
+            .saturating_add(from[field].as_u64().unwrap_or(0)));
+    }
+    if let Some(more) = from["cost"].as_f64() {
+        to["cost"] = json!(to["cost"].as_f64().unwrap_or(0.0) + more);
+    }
+    if per_bot {
+        return;
     }
     for field in ["runs", "unpriced", "unpriced_tokens"] {
         if let Some(more) = from[field].as_u64() {
             to[field] = json!(to[field].as_u64().unwrap_or(0).saturating_add(more));
         }
     }
-    for field in ["cost", "saved"] {
-        if let Some(more) = from[field].as_f64() {
-            to[field] = json!(to[field].as_f64().unwrap_or(0.0) + more);
-        }
+    if let Some(more) = from["saved"].as_f64() {
+        to["saved"] = json!(to["saved"].as_f64().unwrap_or(0.0) + more);
     }
     if let Some(parts) = from["costs"].as_object() {
         if !to["costs"].is_object() {
@@ -2194,11 +1986,9 @@ fn add_json(to: &mut Value, from: &Value) {
 
 /// Another computer's report added into `report`: its totals, days and models.
 fn merge(report: &mut Value, there: &Value) {
-    let (mut totals, mut api) = (report["totals"].take(), report["api"].take());
-    add_json(&mut totals, &there["totals"]);
-    add_json(&mut api, &there["api"]);
-    report["totals"] = totals;
-    report["api"] = api;
+    for section in ["totals", "api"] {
+        add_json(&mut report[section], &there[section], false);
+    }
     if report["totals"]["requests"] == 0 && report["totals"]["runs"].as_u64().unwrap_or(0) > 0 {
         let already_priced_runs = report["source"] == "runs" && report["priced"] == true;
         report["source"] = json!("runs");
@@ -2210,73 +2000,50 @@ fn merge(report: &mut Value, there: &Value) {
         report.as_object_mut().unwrap().remove("source");
         report["priced"] = there["priced"].clone();
     }
-    for (list, same) in [
+    for (list, fields) in [
         ("daily", &["day", "provider"][..]),
         ("models", &["provider", "model", "api", "vendor"][..]),
         ("vendors", &["vendor"][..]),
+        ("per_bot", &["bot_id"][..]),
     ] {
-        let mut rows = report[list].as_array().cloned().unwrap_or_default();
+        let per_bot = list == "per_bot";
+        if per_bot && !there[list].is_array() {
+            continue;
+        }
+        let mut rows = match report[list].take() {
+            Value::Array(rows) => rows,
+            _ => Vec::new(),
+        };
+        // Look up a day's/provider's tally once per row. Retain input order for ranking ties.
+        let key = |row: &Value| fields.iter().map(|f| row[*f].clone()).collect::<Vec<_>>();
+        let mut positions = HashMap::with_capacity(rows.len());
+        for (i, row) in rows.iter().enumerate() {
+            positions.entry(key(row)).or_insert(i);
+        }
         for row in there[list].as_array().into_iter().flatten() {
-            match rows
-                .iter_mut()
-                .find(|kept| same.iter().all(|field| kept[*field] == row[*field]))
-            {
-                Some(kept) => add_json(kept, row),
-                None => rows.push(row.clone()),
+            let i = *positions.entry(key(row)).or_insert(rows.len());
+            if i == rows.len() {
+                rows.push(row.clone());
+            } else {
+                add_json(&mut rows[i], row, per_bot);
             }
         }
-        report[list] = json!(rows);
-    }
-    let order = |a: &Value, b: &Value, by: &str| a[by].as_str().cmp(&b[by].as_str());
-    if let Some(days) = report["daily"].as_array_mut() {
-        days.sort_by(|a, b| order(a, b, "day").then(order(a, b, "provider")));
-    }
-    for list in ["models", "vendors"] {
-        let Some(rows) = report[list].as_array_mut() else {
-            continue;
-        };
+        let order = |a: &Value, b: &Value, by: &str| a[by].as_str().cmp(&b[by].as_str());
         let cost = |row: &Value| row["cost"].as_f64().unwrap_or(0.0);
         rows.sort_by(|a, b| {
-            cost(b)
-                .total_cmp(&cost(a))
-                .then(b["tokens"].as_u64().cmp(&a["tokens"].as_u64()))
-        });
-    }
-    if let Some(other_bots) = there["per_bot"].as_array() {
-        let mut rows = report["per_bot"].as_array().cloned().unwrap_or_default();
-        for row in other_bots {
-            match rows.iter_mut().find(|kept| kept["bot_id"] == row["bot_id"]) {
-                Some(kept) => {
-                    for field in [
-                        "runs",
-                        "tokens",
-                        "input",
-                        "cache_read",
-                        "cache_write",
-                        "output",
-                        "unpriced_tokens",
-                    ] {
-                        kept[field] = json!(kept[field]
-                            .as_u64()
-                            .unwrap_or(0)
-                            .saturating_add(row[field].as_u64().unwrap_or(0)));
-                    }
-                    if let Some(more) = row["cost"].as_f64() {
-                        kept["cost"] = json!(kept["cost"].as_f64().unwrap_or(0.0) + more);
-                    }
-                }
-                None => rows.push(row.clone()),
+            if list == "daily" {
+                return order(a, b, "day").then_with(|| order(a, b, "provider"));
             }
-        }
-        rows.sort_by(|a, b| {
-            b["cost"]
-                .as_f64()
-                .unwrap_or(0.0)
-                .total_cmp(&a["cost"].as_f64().unwrap_or(0.0))
-                .then_with(|| b["tokens"].as_u64().cmp(&a["tokens"].as_u64()))
-                .then_with(|| a["bot_id"].as_str().cmp(&b["bot_id"].as_str()))
+            let rank = cost(b)
+                .total_cmp(&cost(a))
+                .then_with(|| b["tokens"].as_u64().cmp(&a["tokens"].as_u64()));
+            if per_bot {
+                rank.then_with(|| order(a, b, "bot_id"))
+            } else {
+                rank
+            }
         });
-        report["per_bot"] = json!(rows);
+        report[list] = Value::Array(rows);
     }
 }
 

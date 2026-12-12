@@ -60,7 +60,7 @@ pub(crate) fn result_mark(ending: Ending, k: &Kit) -> El {
 }
 
 /// The shelf's words: accent ink and 500 while the card still waits.
-pub(crate) fn shelf_note(words: impl Into<String>, waiting: bool, k: &Kit) -> El {
+pub(crate) fn shelf_note(words: impl rune::el::IntoTextStr, waiting: bool, k: &Kit) -> El {
     text(words)
         .font(font(k, 12.0, if waiting { 500.0 } else { 400.0 }))
         .color(if waiting {
@@ -144,7 +144,7 @@ impl ActionCard {
 }
 
 /// The ending's mark, then its words, filling the shelf from the left.
-pub(crate) fn outcome(words: impl Into<String>, ending: Option<Ending>, k: &Kit) -> El {
+pub(crate) fn outcome(words: impl rune::el::IntoTextStr, ending: Option<Ending>, k: &Kit) -> El {
     row()
         .grow(1.0)
         .min_w(0.0)

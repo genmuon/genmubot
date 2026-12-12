@@ -206,11 +206,6 @@ pub(super) fn wake(
     if !members(&tx, room)?.iter().any(|(id, _)| id == member) {
         return Ok(None);
     }
-    match quota::execution(a, &tx, member, Some(room)) {
-        Ok(()) => {}
-        Err(ApiError(StatusCode::PAYMENT_REQUIRED, _)) => return Ok(None),
-        Err(error) => return Err(error),
-    }
     let active = |status: &str| -> rusqlite::Result<bool> {
         tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM room_runs r
@@ -379,10 +374,6 @@ pub fn supplement(
     author: Option<&str>,
 ) -> Result<Vec<String>, ApiError> {
     let speaking = speaking(c, room, author)?;
-    // Stopping a run can't be rolled back: nobody is cut short unless all of them can go on.
-    for (member, _) in &speaking {
-        quota::execution(a, c, member, Some(room))?;
-    }
     let mut woken = Vec::new();
     for (member, task) in speaking {
         let (hops, queue): (i64, String) = c.query_row(
@@ -458,11 +449,8 @@ pub(super) fn route(a: &App, room: &str, text: &str, reply: Option<i64>) -> (Vec
             } else if !named.is_empty() {
                 (named, true)
             } else {
-                let sleeping = quota::sleeping(a, &c).unwrap_or_default();
                 let picked = everyone
-                    .iter()
-                    .find(|(id, _)| !sleeping.contains(id))
-                    .or_else(|| everyone.first())
+                    .first()
                     .map(|(id, _)| id.clone())
                     .into_iter()
                     .collect();

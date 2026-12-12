@@ -78,17 +78,19 @@ pub fn latest_all(c: &Connection) -> rusqlite::Result<std::collections::HashMap<
     Ok(out)
 }
 
-fn notice_from_row(
-    c: &Connection,
-    cursor: i64,
-    task: &str,
-    provider: &str,
-    kind: &str,
-    data: &str,
-    tab: String,
-) -> rusqlite::Result<Value> {
-    let data: Value = serde_json::from_str(data).unwrap_or_default();
-    let text = match kind {
+const NOTICE: &str =
+    "SELECT ce.id, ce.task_id, COALESCE(x.provider,b.provider), e.kind, e.data,
+     CASE WHEN COALESCE(tt.thread_id,'')='room:'||ce.bot_id THEN '' ELSE COALESCE(tt.thread_id,'') END
+     FROM bot_chat_entries ce JOIN events e ON e.id=ce.event_id JOIN bots b ON b.id=ce.bot_id
+     LEFT JOIN task_context x ON x.task_id=ce.task_id LEFT JOIN thread_tasks tt ON tt.task_id=ce.task_id";
+
+fn notice_from_row(c: &Connection, r: &rusqlite::Row) -> rusqlite::Result<Value> {
+    let cursor: i64 = r.get(0)?;
+    let kind: String = r.get(3)?;
+    let data: String = r.get(4)?;
+    let tab: String = r.get(5)?;
+    let data: Value = serde_json::from_str(&data).unwrap_or_default();
+    let text = match kind.as_str() {
         "output" => data
             .pointer("/item/text")
             .and_then(Value::as_str)
@@ -98,7 +100,8 @@ fn notice_from_row(
             data["message"].as_str().unwrap_or("没有完成").to_owned()
         }
         "failed" => "没有完成".to_owned(),
-        _ => super::last_reply(c, task, provider)?.unwrap_or_default(),
+        _ => super::last_reply(c, &r.get::<_, String>(1)?, &r.get::<_, String>(2)?)?
+            .unwrap_or_default(),
     };
     Ok(json!({
         "cursor":cursor,
@@ -115,13 +118,8 @@ pub fn notice(c: &Connection, cursor: i64) -> rusqlite::Result<Value> {
     if cursor == 0 {
         return Ok(json!({"cursor":0,"preview":"","failed":false,"routine_alert":null,"tab":null}));
     }
-    let (task, provider, kind, data, tab): (String, String, String, String, String) = c.prepare_cached(
-        "SELECT ce.task_id, COALESCE(x.provider,b.provider), e.kind, e.data,
-         CASE WHEN COALESCE(tt.thread_id,'')='room:'||ce.bot_id THEN '' ELSE COALESCE(tt.thread_id,'') END FROM bot_chat_entries ce
-         JOIN events e ON e.id=ce.event_id JOIN bots b ON b.id=ce.bot_id
-         LEFT JOIN task_context x ON x.task_id=ce.task_id LEFT JOIN thread_tasks tt ON tt.task_id=ce.task_id WHERE ce.id=?1",
-    )?.query_row([cursor], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
-    notice_from_row(c, cursor, &task, &provider, &kind, &data, tab)
+    c.prepare_cached(&format!("{NOTICE} WHERE ce.id=?1"))?
+        .query_row([cursor], |r| notice_from_row(c, r))
 }
 
 pub fn notices_batch(
@@ -131,26 +129,13 @@ pub fn notices_batch(
     if cursors.is_empty() {
         return Ok(std::collections::HashMap::new());
     }
-    let mut stmt = c.prepare_cached(
-        "SELECT ce.id, ce.task_id, COALESCE(x.provider,b.provider), e.kind, e.data,
-         CASE WHEN COALESCE(tt.thread_id,'')='room:'||ce.bot_id THEN '' ELSE COALESCE(tt.thread_id,'') END FROM bot_chat_entries ce
-         JOIN events e ON e.id=ce.event_id JOIN bots b ON b.id=ce.bot_id
-         LEFT JOIN task_context x ON x.task_id=ce.task_id LEFT JOIN thread_tasks tt ON tt.task_id=ce.task_id
-         WHERE ce.id IN (SELECT value FROM json_each(?1))",
-    )?;
+    let mut stmt = c.prepare_cached(&format!(
+        "{NOTICE} WHERE ce.id IN (SELECT value FROM json_each(?1))",
+    ))?;
     let mut out = std::collections::HashMap::with_capacity(cursors.len());
-    let mut rows = stmt.query([json!(cursors).to_string()])?;
+    let mut rows = stmt.query([serde_json::to_string(cursors).unwrap()])?;
     while let Some(r) = rows.next()? {
-        let cursor: i64 = r.get(0)?;
-        let task: String = r.get(1)?;
-        let provider: String = r.get(2)?;
-        let kind: String = r.get(3)?;
-        let data: String = r.get(4)?;
-        let tab: String = r.get(5)?;
-        out.insert(
-            cursor,
-            notice_from_row(c, cursor, &task, &provider, &kind, &data, tab)?,
-        );
+        out.insert(r.get(0)?, notice_from_row(c, r)?);
     }
     Ok(out)
 }

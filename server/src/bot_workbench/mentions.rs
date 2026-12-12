@@ -155,6 +155,18 @@ pub fn widget_prompt(context: &Value) -> String {
     )
 }
 
+/// Queued messages from older clients can still contain a per-message model.
+/// Apply the same selection policy to execution and approval continuations.
+pub fn for_run(a: &App, c: &Connection, task: &str) -> Result<Option<Mentions>, String> {
+    let mut mentions = for_task(c, task)?;
+    if let Some(selection) = mentions.as_mut().filter(|m| m.picks_model()) {
+        if a.hooks.policy().central_member_turn(a, c, task) {
+            selection.model = None;
+        }
+    }
+    Ok(mentions)
+}
+
 pub fn for_task(c: &Connection, task: &str) -> Result<Option<Mentions>, String> {
     let selected: Option<String> = c
         .query_row(

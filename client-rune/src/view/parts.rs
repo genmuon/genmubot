@@ -1,7 +1,7 @@
 //! The small pieces more than one screen draws: Spinner, ThinkingDots, ProgressBar,
 //! StatGroup, Tooltip, Toast, Slider, Textarea, ResizeHandle and Scrollbar.
 use crate::theme::FocusHalo as _;
-use rune::{Color, Cycle, Drag, Easing, El, Icon, LoopKind, LoopSpec, Phase, Spring, TextEdit};
+use rune::{Color, Cycle, Drag, Easing, El, Icon, LoopSpec, Phase, Spring, TextEdit};
 use rune::{col, el, row, text};
 use rune_kit::Kit;
 
@@ -131,13 +131,9 @@ pub(crate) fn thinking_dots(k: &Kit, nap: bool, reduced: bool) -> El {
             fps: 30.0,
         });
         let hop = LoopSpec {
-            period: f64::from(period),
             delay: f64::from(i as f32 * delay),
-            kind: LoopKind::SlideEased {
-                from: [0.0, 0.0],
-                to: [0.0, -lift / height],
-                easing: Easing::Piecewise(if nap { &NAP_HOP } else { &HOP }),
-            },
+            ..LoopSpec::slide(f64::from(period), [0.0, 0.0], [0.0, -lift / height])
+                .easing(Easing::Piecewise(if nap { &NAP_HOP } else { &HOP }))
         };
         dots = dots.child(el().child(mark).looping(hop));
     }
@@ -199,13 +195,8 @@ pub(crate) fn hopping_bot(
         return bot;
     }
     el().child(bot).looping(LoopSpec {
-        period: 1.6,
         delay: 0.16 * i as f64,
-        kind: LoopKind::SlideEased {
-            from: [0.0, 0.0],
-            to: [0.0, -lift / size],
-            easing: Easing::Piecewise(&HOP),
-        },
+        ..LoopSpec::slide(1.6, [0.0, 0.0], [0.0, -lift / size]).easing(Easing::Piecewise(&HOP))
     })
 }
 
@@ -291,7 +282,27 @@ pub(crate) fn tooltip(k: &Kit, content: El) -> El {
 /// A danger toast: the danger ink on a red-tinted raised surface, 13pt, 6 by 12 inside,
 /// with an X to close it. It only draws itself; the caller places it above the composer.
 pub(crate) fn toast(k: &Kit, key: &str, message: &str, close: impl Fn(&mut State) + 'static) -> El {
-    toast_toned(k, key, message, true, close)
+    toast_toned(k, key, message, true, None, close)
+}
+
+/// Only a chat toast has a Bot context. Other forms keep their own recovery actions.
+pub(super) fn problem_toast(
+    s: &State,
+    k: &Kit,
+    key: &str,
+    message: &str,
+    close: impl Fn(&mut State) + 'static,
+) -> El {
+    let bot = s
+        .selected
+        .as_deref()
+        .and_then(|id| s.bots.iter().find(|b| b["id"] == id));
+    let action = if s.panel.is_none() {
+        super::notice::recovery_button(s, k, message, bot, None)
+    } else {
+        None
+    };
+    toast_toned(k, key, message, true, action, close)
 }
 
 /// A toast that is news, not a failure: the plain raised paper and ink, read out politely.
@@ -301,7 +312,7 @@ pub(crate) fn toast_plain(
     message: &str,
     close: impl Fn(&mut State) + 'static,
 ) -> El {
-    toast_toned(k, key, message, false, close)
+    toast_toned(k, key, message, false, None, close)
 }
 
 fn toast_toned(
@@ -309,6 +320,7 @@ fn toast_toned(
     key: &str,
     message: &str,
     danger: bool,
+    action: Option<El>,
     close: impl Fn(&mut State) + 'static,
 ) -> El {
     let message = genmubot_client_core::i18n::t_server(message);
@@ -345,6 +357,7 @@ fn toast_toned(
                 .wrap_anywhere()
                 .a11y_hidden(),
         )
+        .children(action)
         .child(super::icon_button(
             format!("{key}-close"),
             crate::theme::tr("关闭提示"),

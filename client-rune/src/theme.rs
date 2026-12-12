@@ -760,8 +760,8 @@ impl Button {
                 k.c.text_base,
             ),
             _ => (
-                k.c.bg_accent.alpha(0.28),
-                k.c.bg_accent.alpha(0.38),
+                k.c.bg_accent.alpha(0.14),
+                k.c.bg_accent.alpha(0.24),
                 k.c.text_accent,
             ),
         };
@@ -866,11 +866,29 @@ pub(crate) fn flow_band(h: f32) -> El {
         .a11y_hidden()
 }
 
-/// Card.css (a settings group): the key face, raised; rows inside split by hairlines.
+/// Settings groups use one quiet shadow. Reserve raised edges for interactive controls.
 pub fn card(k: &Kit) -> El {
-    raise_on(k, rune::col(), face_fill(k))
-        .w_full()
-        .radius(crate::theme::radius::MD)
+    let fill = face_fill(k);
+    let group = if is_solid(k) || is_clay(k) {
+        raise_on(k, rune::col(), fill)
+    } else {
+        let ink = if k.dark {
+            Color::BLACK.alpha(0.23)
+        } else {
+            c("#241e5a").alpha(0.09)
+        };
+        on_face(
+            rune::col(),
+            fill,
+            vec![rune::Shadow {
+                y: 1.0,
+                blur: 3.0,
+                color: ink,
+                ..Default::default()
+            }],
+        )
+    };
+    group.w_full().radius(crate::theme::radius::MD)
 }
 
 /// --gm-separator: the ink at 10%.

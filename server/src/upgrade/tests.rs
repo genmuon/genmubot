@@ -964,7 +964,7 @@ fn parser_edge_cases_cursorrules_json_like_content_windows_labels_and_memory_cap
         ..MigrationInput::default()
     };
     let capped = gather_migration(None, &cap_input).unwrap();
-    assert!(capped.memory_bytes <= MEMORY_LIMIT as usize);
+    assert!(capped.memory_bytes <= MEMORY_LIMIT);
     assert!(!capped.skipped.is_empty());
 
     // PreviewRequest custom Deserialize supports both legacy array and rich object.
@@ -1116,4 +1116,30 @@ async fn api_key_only_migration_excludes_unusable_vendors_and_attaches_resolved_
     assert_eq!(task_title, "把迁移资料整理成记忆");
     assert!(exec_prompt.contains("协助整理研发周报"), "{exec_prompt}");
     assert!(!exec_prompt.contains("本地对话"), "{exec_prompt}");
+}
+
+#[test]
+fn upgrade_uses_the_preview_fields_without_changing_the_wire_format() {
+    let request: Upgrade = serde_json::from_str(
+        r#"{
+        "name":"bot", "chats":[{"provider":"codex","id":"abc"}],
+        "files":[{"name":"notes.txt","content":"sample"}], "pasted_text":"hello"
+    }"#,
+    )
+    .unwrap();
+    assert_eq!(request.input.chats[0].id, "abc");
+    assert_eq!(request.input.files[0].name, "notes.txt");
+    assert_eq!(request.input.pasted_text.as_deref(), Some("hello"));
+    assert!(serde_json::from_str::<Upgrade>(r#"{"name":"bot"}"#).is_ok());
+    for invalid in [
+        r#"{"name":"bot","unknown":true}"#,
+        r#"{"name":"bot","files":[],"files":[]}"#,
+        r#"{"name":"bot","chats":[{"id":"abc"}]}"#,
+        r#"{"name":"bot","input":{}}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<Upgrade>(invalid).is_err(),
+            "{invalid}"
+        );
+    }
 }

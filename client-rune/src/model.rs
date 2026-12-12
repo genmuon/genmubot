@@ -63,6 +63,8 @@ fn estimated_json_bytes(value: &Value) -> usize {
 pub struct PanelCache {
     entries: HashMap<String, (Value, usize, Cell<u64>)>,
     tick: Cell<u64>,
+    // Unlike LRU reads, writes invalidate derived widget rows.
+    revision: u64,
     total_bytes: usize,
     bytes_dirty: bool,
 }
@@ -90,6 +92,10 @@ impl PanelCache {
         let next = self.tick.get().wrapping_add(1);
         self.tick.set(next);
         next
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
     }
 
     fn sync_bytes(&mut self) {
@@ -136,6 +142,7 @@ impl PanelCache {
         self.sync_bytes();
         let bytes = key.len().saturating_add(estimated_json_bytes(&value));
         let tick = self.next_tick();
+        self.revision = tick;
         let old = self
             .entries
             .insert(key.clone(), (value, bytes, Cell::new(tick)));
@@ -165,6 +172,7 @@ impl PanelCache {
         let tick = self.next_tick();
         let (value, _, last_used) = self.entries.get_mut(key)?;
         last_used.set(tick);
+        self.revision = tick;
         self.bytes_dirty = true;
         Some(value)
     }
@@ -183,6 +191,7 @@ impl PanelCache {
         Q: Hash + Eq + ?Sized,
     {
         let (value, removed_bytes, _) = self.entries.remove(key)?;
+        self.revision = self.next_tick();
         if !self.bytes_dirty {
             self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
         }
@@ -190,6 +199,7 @@ impl PanelCache {
     }
 
     pub fn clear(&mut self) {
+        self.revision = self.next_tick();
         self.entries.clear();
         self.total_bytes = 0;
         self.bytes_dirty = false;
@@ -199,6 +209,7 @@ impl PanelCache {
     /// keeping tiny background-essential keys (tray/edge usage and session identity chrome).
     #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
     pub(crate) fn trim_for_background(&mut self) {
+        self.revision = self.next_tick();
         self.entries
             .retain(|key, _| is_background_essential_panel_key(key));
         self.entries.shrink_to_fit();
@@ -219,6 +230,7 @@ impl PanelCache {
     where
         F: FnMut(&String, &mut Value) -> bool,
     {
+        self.revision = self.next_tick();
         self.entries.retain(|k, (v, _, _)| f(k, v));
         self.bytes_dirty = true;
         self.sync_bytes();
@@ -257,11 +269,7 @@ where
     Q: Hash + Eq + ?Sized,
 {
     fn index_mut(&mut self, key: &Q) -> &mut Self::Output {
-        let tick = self.next_tick();
-        self.bytes_dirty = true;
-        let (value, _, last_used) = self.entries.get_mut(key).expect("no entry found for key");
-        last_used.set(tick);
-        value
+        self.get_mut(key).expect("no entry found for key")
     }
 }
 
@@ -286,6 +294,7 @@ impl<'a> IntoIterator for &'a mut PanelCache {
 
     fn into_iter(self) -> Self::IntoIter {
         self.bytes_dirty = true;
+        self.revision = self.next_tick();
         self.entries.iter_mut().map(|(k, (v, _, _))| (k, v))
     }
 }
@@ -387,9 +396,17 @@ pub struct SearchLocation {
     pub assistant: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BotStatus {
+    Waiting,
+    Working,
+    Failed,
+}
+
 pub(crate) struct SearchState {
     pub input: TextEdit,
     pub scope: SearchScope,
+    pub bot_status: Option<BotStatus>,
     pub selected_index: usize,
     pub hits: Vec<SearchHit>,
     pub space_hits: Vec<SpaceSearchHit>,
@@ -410,6 +427,7 @@ impl Default for SearchState {
         Self {
             input: TextEdit::new(""),
             scope: SearchScope::All,
+            bot_status: None,
             selected_index: 0,
             hits: Vec::new(),
             space_hits: Vec::new(),
@@ -483,8 +501,14 @@ pub(crate) fn chat_only(bot: &Value) -> bool {
 
 #[derive(PartialEq, Eq)]
 pub(crate) enum CatalogueRead {
-    Pending(u64),
+    Pending { read: u64, retry: bool },
     Failed(String),
+}
+
+impl CatalogueRead {
+    pub(crate) fn stale(&self) -> bool {
+        matches!(self, Self::Failed(_) | Self::Pending { retry: true, .. })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1328,7 +1352,7 @@ pub struct State {
     pub(crate) pending_unread_divider: bool,
     /// Global code block soft-wrap preference across Markdown messages.
     pub code_wrap: bool,
-    /// Collapsed long code blocks, keyed by deterministic block hash (`code_block::fold_key`).
+    /// Collapsed long code blocks, keyed by deterministic block hash (`CodeBlock::fold_key`).
     pub collapsed_code: HashSet<String>,
     pub(crate) company_conversation_model: Value,
     pub(crate) chat_ui_fingerprint: Option<(u64, u64)>,
@@ -1479,6 +1503,8 @@ pub struct State {
     pub chat_top: f32,
     /// The chat is scrolled up from its newest message.
     pub chat_away: bool,
+    pub(crate) chat_anchor: Option<(String, f32)>,
+    pub(crate) chat_positions: HashMap<String, (String, f32)>,
     pub chat_side: bool,
     /// Active tab in `chat_side` (Overview / Changes / Terminal in Developer Mode).
     pub chat_side_tab: ChatSideTab,
@@ -1763,6 +1789,8 @@ impl Default for State {
             older_asked: String::new(),
             chat_top: 0.0,
             chat_away: false,
+            chat_anchor: None,
+            chat_positions: HashMap::new(),
             chat_side: false,
             chat_side_tab: ChatSideTab::Overview,
             chat_side_width: 0.0,
@@ -1832,6 +1860,11 @@ impl State {
         if self.selected.is_none() {
             return;
         }
+        if self.chat_away
+            && let Some(anchor) = self.chat_anchor.take()
+        {
+            self.chat_positions.insert(self.draft_key(), anchor);
+        }
         let seen = max_message_entry_id(&self.messages).or_else(|| {
             self.chat_read_point
                 .as_ref()
@@ -1841,6 +1874,8 @@ impl State {
         if let Some(id) = seen {
             self.record_last_read_for(self.draft_key(), id, false);
         }
+        self.chat_positions
+            .retain(|key, _| self.last_read_entries.contains_key(key));
     }
     pub(crate) fn record_last_read_for(&mut self, key: String, id: i64, reset_stale: bool) {
         if id <= 0 {
@@ -1926,6 +1961,8 @@ impl State {
         self.composer_hold_height = false;
     }
     pub fn clear_messages(&mut self) {
+        self.chat_away = false;
+        self.chat_anchor = None;
         self.edits.retain(|key, _| !key.starts_with("secret-"));
         self.search.clear_location();
         self.thinking.clear();
@@ -1958,6 +1995,8 @@ impl State {
         }
     }
     pub(crate) fn replace_messages(&mut self, messages: Vec<Value>) {
+        // Only the controller can supply a fingerprint for the complete replacement.
+        self.chat_ui_fingerprint = None;
         // A password belongs only to its currently pending question, never to a
         // later action hash, another chat, or a new backend generation.
         if self.edits.keys().any(|key| key.starts_with("secret-")) {
@@ -2677,7 +2716,7 @@ impl State {
         if !self.ready
             || matches!(
                 self.chat_model_reads.get(&path),
-                Some(CatalogueRead::Pending(_))
+                Some(CatalogueRead::Pending { .. })
             )
             || (!refresh
                 && (self.panel_cache.contains_key(&path)
@@ -2687,9 +2726,22 @@ impl State {
         }
         self.chat_model_read = self.chat_model_read.wrapping_add(1);
         let read = self.chat_model_read;
+        let retry = self
+            .chat_model_reads
+            .get(&path)
+            .is_some_and(CatalogueRead::stale);
         self.chat_model_reads
-            .insert(path.clone(), CatalogueRead::Pending(read));
+            .insert(path.clone(), CatalogueRead::Pending { read, retry });
         self.dispatch(Action::ReadChatModels { path, read });
+    }
+
+    /// A failed catalogue stays read-only until a retry actually succeeds.
+    pub(crate) fn stale_chat_models(&self, bot: &str) -> bool {
+        !self.chat_model_reads.is_empty()
+            && self
+                .chat_model_reads
+                .get(&self.providers_path(Some(bot)))
+                .is_some_and(CatalogueRead::stale)
     }
 
     /// `bot`'s models as last read; a team Bot's are never one's own.
@@ -3049,6 +3101,7 @@ impl State {
         self.mail.cancel_assistant();
         self.search.clear_results();
         self.search.scope = SearchScope::All;
+        self.search.bot_status = None;
         self.search.selected_index = 0;
         self.search.input = TextEdit::new("");
         self.search.input.focused = true;
@@ -3058,6 +3111,7 @@ impl State {
     pub(crate) fn close_search(&mut self) {
         self.search.clear_results();
         self.search.scope = SearchScope::All;
+        self.search.bot_status = None;
         self.search.input = TextEdit::new("");
     }
 

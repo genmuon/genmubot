@@ -47,6 +47,10 @@ fn cli_availability_matches_installed_enabled_and_explicit_sign_in_false() {
             .collect::<Vec<_>>(),
         vec![json!("codex"), json!("claude")]
     );
+    assert_eq!(groups[0]["unavailable"], "未安装");
+    assert_eq!(super::current(&bot(), &groups)["unavailable"], true);
+    assert!(pick(&bot(), &groups[0], &groups[0]["rows"][0]).is_err());
+    assert!(groups[1]["unavailable"].is_null());
 }
 
 #[test]
@@ -85,7 +89,7 @@ fn preferred_cli_model_becomes_null_default_with_its_capabilities() {
     cli["hidden"] = json!(["a"]);
     let groups = groups(&bot(), &[cli], &[]);
     let group = &groups[0];
-    assert_eq!(ids(group), vec![Value::Null]);
+    assert_eq!(ids(group), vec![Value::Null, json!("b")]);
     assert_eq!(group["rows"][0]["name"], "Preferred B");
     assert_eq!(group["rows"][0]["efforts"], json!(["low", "high"]));
     assert_eq!(

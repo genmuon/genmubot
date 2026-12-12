@@ -300,20 +300,21 @@ pub fn company_key(a: &App, id: &str) -> Option<String> {
     key_in(a, &company_key_slot(id))
 }
 
-pub(super) fn team_preset(a: &crate::App, id: &str) -> bool {
+pub(super) fn team_vendor(a: &crate::App, id: &str) -> bool {
     a.hooks.policy().member(a).is_some()
         && !is_local_vendor(id)
-        && PRESETS.iter().any(|preset| preset.id == id)
+        && (PRESETS.iter().any(|preset| preset.id == id)
+            || (company_custom_id(id) && company_key(a, id).is_some()))
 }
 
-pub(super) fn require_company_preset_key(
+pub(super) fn require_company_vendor_key(
     a: &App,
     choice: &bot_config::ModelChoice,
 ) -> Result<(), String> {
     if choice
         .vendor
         .as_deref()
-        .is_some_and(|id| team_preset(a, id) && company_key(a, id).is_none())
+        .is_some_and(|id| team_vendor(a, id) && company_key(a, id).is_none())
     {
         return Err("模型供应商不可用，请重新选择".into());
     }
@@ -348,14 +349,6 @@ fn key_in(a: &App, slot: &str) -> Option<String> {
         .remove("api_key")
         .filter(|key| !key.is_empty())
 }
-pub(super) fn normalize_vendor_engine(id: &str, engine: String) -> String {
-    if id == GOOGLE && engine == "opencode" {
-        "gemini".to_owned()
-    } else {
-        engine
-    }
-}
-
 pub(super) fn normalize_vendor_models(id: &str, mut listed: Vec<Value>) -> Vec<Value> {
     if id == GOOGLE || id == VERTEX {
         for m in &mut listed {
@@ -401,18 +394,37 @@ pub(super) fn valid_vendor_key(id: &str, key: &str, allow_op: bool) -> Result<()
     Ok(())
 }
 
-pub(super) fn vendor_row(a: &App, r: &rusqlite::Row) -> rusqlite::Result<Value> {
+pub(super) fn vendor_options(r: &rusqlite::Row, selected: Option<&str>) -> rusqlite::Result<Value> {
     let id: String = r.get(0)?;
-    let engine = normalize_vendor_engine(&id, r.get(2)?);
-    let listed: Vec<Value> = normalize_vendor_models(
+    let engine: String = r.get(2)?;
+    let listed = normalize_vendor_models(
         &id,
         serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_default(),
     );
     let chosen: Option<Vec<Value>> = r
         .get::<_, Option<String>>(6)?
         .and_then(|levels| serde_json::from_str(&levels).ok());
-    let mut row = vendor_models(&id, &engine, &listed, chosen.as_ref(), r.get(7)?);
-    row["has_key"] = json!(if team_preset(a, &id) {
+    let models = match selected {
+        Some(selected) => listed
+            .iter()
+            .find(|m| m["id"] == selected)
+            .map(std::slice::from_ref)
+            .unwrap_or_default(),
+        None => &listed,
+    };
+    Ok(vendor_models(
+        &id,
+        &engine,
+        models,
+        chosen.as_ref(),
+        r.get(7)?,
+    ))
+}
+
+pub(super) fn vendor_row(a: &App, r: &rusqlite::Row) -> rusqlite::Result<Value> {
+    let id: String = r.get(0)?;
+    let mut row = vendor_options(r, None)?;
+    row["has_key"] = json!(if team_vendor(a, &id) {
         company_key(a, &id).is_some()
     } else {
         is_key_optional_vendor(&id) || stored_key(a, &id).is_some()
@@ -449,81 +461,70 @@ pub(super) fn vendor_models(
     } else {
         json!([])
     };
-    let own = |m: &Value| {
-        let said = m["efforts"].as_array().cloned();
-        said.or_else(|| preset?.levels(m["id"].as_str()?))
-    };
-    let models: Vec<Value> = listed
+    let mut levels = [false; LEVELS.len()];
+    let mut explicit = false;
+    let models = listed
         .iter()
         .filter_map(|m| {
+            let own = m["efforts"]
+                .as_array()
+                .cloned()
+                .or_else(|| preset?.levels(m["id"].as_str()?));
+            if let Some(own) = &own {
+                explicit = true;
+                for (index, level) in LEVELS.iter().enumerate() {
+                    levels[index] |= own.iter().any(|l| l == level);
+                }
+            }
             let id = m["id"].as_str()?;
             let name = m["name"].as_str().unwrap_or(id);
-            let efforts = effective_efforts(own(m).as_ref(), chosen);
+            let efforts = effective_efforts(own.as_ref(), chosen);
             Some(model(
-                json!(id),
-                &json!(name),
-                &json!(""),
-                json!(efforts),
+                id.into(),
+                name.into(),
+                "".into(),
+                Value::Array(efforts),
                 speeds.clone(),
             ))
         })
         .collect();
-    let lists = |level: &str| {
-        let own = |m: &Value| own(m).unwrap_or_default();
-        listed.iter().any(|m| own(m).iter().any(|l| l == level))
-    };
-    let any_own = listed.iter().any(|m| own(m).is_some());
-    let supported_efforts: Option<Vec<Value>> = if any_own {
+    let discovered: Vec<_> = LEVELS
+        .iter()
+        .zip(levels)
+        .filter_map(|(level, supported)| supported.then_some(*level))
+        .collect();
+    let supported = if explicit {
+        Some(discovered.clone())
+    } else if let Some(preset) = preset.filter(|p| !p.efforts.is_empty()) {
         Some(
             LEVELS
-                .iter()
-                .filter(|level| lists(level))
-                .map(|level| json!(level))
+                .into_iter()
+                .filter(|level| {
+                    preset
+                        .efforts
+                        .iter()
+                        .any(|(_, levels)| levels.contains(level))
+                })
                 .collect(),
         )
-    } else if let Some(preset) = preset {
-        if !preset.efforts.is_empty() {
-            Some(
-                LEVELS
-                    .iter()
-                    .filter(|level| {
-                        preset
-                            .efforts
-                            .iter()
-                            .any(|(_, levels)| levels.contains(level))
-                    })
-                    .map(|level| json!(level))
-                    .collect(),
-            )
-        } else if id == "anthropic" {
-            Some(
-                ["low", "medium", "high", "max"]
-                    .into_iter()
-                    .map(|level| json!(level))
-                    .collect(),
-            )
-        } else if is_local_vendor(id) || id == OPENCODE_CONSOLE {
-            Some(Vec::new())
-        } else {
-            None
-        }
+    } else if id == "anthropic" {
+        Some(vec!["low", "medium", "high", "max"])
+    } else if is_local_vendor(id) || id == OPENCODE_CONSOLE {
+        Some(Vec::new())
     } else {
         None
     };
-    let efforts = chosen.cloned().unwrap_or_else(|| {
-        let levels = LEVELS.iter().filter(|level| lists(level));
-        levels.map(|level| json!(level)).collect()
-    });
-    json!({
+    let mut row = json!({
         "id": id,
         "engine": engine,
-        "models": models,
-        "efforts": efforts,
-        "supported_efforts": supported_efforts,
+        "supported_efforts": supported,
         "speeds": speeds,
         "fast": fast,
         "can_fast": can_fast,
-    })
+    });
+    row["models"] = Value::Array(models);
+    row["efforts"] = chosen.map_or_else(|| json!(discovered), |levels| json!(levels));
+    row
 }
 
 #[cfg(unix)]
@@ -600,12 +601,7 @@ pub fn company_custom_vendor_row(
     row["base_url"] = json!(base_url);
     row["has_key"] = json!(has_key);
     row["error"] = json!(error);
-    let like = row.clone();
-    add_choices(
-        &mut row,
-        like,
-        &BTreeMap::from([(id.to_owned(), json!(choices))]),
-    );
+    add_choices(&mut row, Some(&json!(choices)));
     Ok(row)
 }
 /// A model takes no level its vendor doesn't list for it, and a vendor that lists nothing about a
@@ -636,7 +632,6 @@ pub fn vendor_engine(c: &Connection, id: &str) -> rusqlite::Result<Option<String
         r.get::<_, String>(0)
     })
     .optional()
-    .map(|engine| engine.map(|e| normalize_vendor_engine(id, e)))
 }
 
 pub fn vendor_exists(c: &Connection, id: &str) -> rusqlite::Result<bool> {
@@ -646,48 +641,44 @@ pub fn vendor_exists(c: &Connection, id: &str) -> rusqlite::Result<bool> {
     Ok(vendor_engine(c, id)?.is_some())
 }
 
-fn preferred_for_vendor_from(c: &Connection, id: &str, listed: &[Value]) -> Option<String> {
-    let saved = c
-        .query_row(
-            "SELECT preferred,hidden,added FROM provider_choices WHERE id=?1",
-            [id],
-            |r| {
-                let preferred: Option<String> = r.get(0)?;
-                let hidden: Vec<String> =
-                    serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or_default();
-                let added: Vec<String> =
-                    serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default();
-                Ok((preferred, hidden, added))
-            },
-        )
-        .optional()
-        .ok()
-        .flatten();
-    let (preferred, hidden, added) = saved.unwrap_or_default();
-    let mut available: Vec<String> = Vec::new();
-    for m in listed {
-        if let Some(mid) = m["id"].as_str().filter(|mid| bot_config::valid_choice(mid)) {
-            if !available.iter().any(|existing| existing == mid) {
-                available.push(mid.to_owned());
-            }
-        }
-    }
-    for mid in added {
-        if bot_config::valid_choice(&mid) && !available.iter().any(|existing| existing == &mid) {
-            available.push(mid);
-        }
-    }
-    if let Some(pref) = preferred.filter(|p| bot_config::valid_choice(p)) {
-        if available.is_empty() || available.iter().any(|mid| mid == &pref) {
-            return Some(pref);
-        }
-    }
-    let hidden_set: BTreeSet<&str> = hidden.iter().map(String::as_str).collect();
-    available
+/// The same order for failover and Cat: preferred (even if hidden), first visible,
+/// then first available. Only failover may use a saved preference without a catalogue.
+pub(super) fn preferred_vendor_model(
+    listed: &[Value],
+    choices: Option<&Value>,
+    allow_unlisted: bool,
+) -> Option<String> {
+    let choices = choices.unwrap_or(&Value::Null);
+    let preferred = choices["preferred"]
+        .as_str()
+        .filter(|id| bot_config::valid_choice(id));
+    let added = choices["added"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str);
+    let mut ids = listed
         .iter()
-        .find(|mid| !hidden_set.contains(mid.as_str()))
-        .cloned()
-        .or_else(|| available.into_iter().next())
+        .filter_map(|m| m["id"].as_str())
+        .chain(added)
+        .filter(|id| bot_config::valid_choice(id));
+    let Some(first) = ids.clone().next() else {
+        return preferred.filter(|_| allow_unlisted).map(str::to_owned);
+    };
+    if let Some(id) = preferred.filter(|id| ids.clone().any(|mid| mid == *id)) {
+        return Some(id.to_owned());
+    }
+    let hidden: BTreeSet<_> = choices["hidden"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    Some(
+        ids.find(|id| !hidden.contains(id))
+            .unwrap_or(first)
+            .to_owned(),
+    )
 }
 
 /// Resolved vendor ready for a backup/failover run.
@@ -703,7 +694,7 @@ pub fn vendor_for_run(a: &App, c: &Connection, id: &str) -> Option<RunnableVendo
     if is_local_vendor(id) && a.hooks.policy().in_team(a) {
         return None;
     }
-    let (name, raw_engine, base_url, models_json): (String, String, String, String) = c
+    let (name, engine, base_url, models_json): (String, String, String, String) = c
         .query_row(
             "SELECT name,engine,base_url,models FROM model_vendors WHERE id=?1",
             [id],
@@ -713,7 +704,6 @@ pub fn vendor_for_run(a: &App, c: &Connection, id: &str) -> Option<RunnableVendo
     if clean_url_for(&base_url, &own_loopback_ports(a)).is_err() {
         return None;
     }
-    let engine = normalize_vendor_engine(id, raw_engine);
     if !runner::known(&engine) {
         return None;
     }
@@ -724,7 +714,7 @@ pub fn vendor_for_run(a: &App, c: &Connection, id: &str) -> Option<RunnableVendo
         return None;
     }
     let company = a.hooks.policy().company_models(a);
-    let key = if company || team_preset(a, id) {
+    let key = if company || team_vendor(a, id) {
         company_key(a, id)?
     } else {
         match (stored_key(a, id), PRESETS.iter().find(|p| p.id == id)) {
@@ -736,7 +726,8 @@ pub fn vendor_for_run(a: &App, c: &Connection, id: &str) -> Option<RunnableVendo
     };
     let listed =
         normalize_vendor_models(id, serde_json::from_str(&models_json).unwrap_or_default());
-    let model = preferred_for_vendor_from(c, id, &listed)?;
+    let choices = choices_for(c, id).ok().flatten();
+    let model = preferred_vendor_model(&listed, choices.as_ref(), true)?;
     let display_name = PRESETS
         .iter()
         .find(|p| p.id == id)
@@ -819,10 +810,34 @@ pub(super) fn clean_url_for(value: &str, blocked_ports: &[u16]) -> Result<String
     Ok(url.as_str().trim_end_matches('/').to_owned())
 }
 
-/// Keys go to this address, so plain http is only for something on this machine.
-pub(super) fn clean_url(value: &str) -> Result<String, ApiError> {
-    clean_url_for(value, &[crate::port()])
+impl VendorForm {
+    pub(super) fn custom(&self, blocked_ports: &[u16]) -> Result<(&str, &str, String), ApiError> {
+        let name = self.name.trim();
+        if name.is_empty() || name.chars().count() > 60 {
+            return Err(bad("供应商名字须为 1–60 个字符"));
+        }
+        let engine = self.engine.as_str();
+        if !matches!(engine, "claude" | "codex") {
+            return Err(bad("只有 Claude Code 和 Codex 能用供应商"));
+        }
+        Ok((name, engine, clean_url_for(&self.base_url, blocked_ports)?))
+    }
 }
+
+pub(super) async fn probe_custom(
+    engine: &str,
+    base_url: &str,
+    key: &str,
+) -> Result<Vec<Value>, String> {
+    // Claude Code adds /v1 itself. Anthropic's list stops at 20 unless told otherwise.
+    let path = if engine == "claude" {
+        "/v1/models?limit=1000"
+    } else {
+        "/models"
+    };
+    probe(&format!("{base_url}{path}"), key).await
+}
+
 /// One row of a vendor's list. Anthropic spells out each level, OpenRouter only says whether a
 /// model takes one, and elsewhere nothing is said, which stays null rather than meaning "none".
 pub(super) fn listed_model(m: &Value) -> Option<Value> {
@@ -930,8 +945,8 @@ pub(super) async fn probe(url: &str, key: &str) -> Result<Vec<Value>, String> {
     let body = model_list(url, key).await?;
     Ok(body["data"]
         .as_array()
-        .into_iter()
-        .flatten()
+        .ok_or_else(|| "这个地址返回的不是模型列表".to_owned())?
+        .iter()
         .filter_map(listed_model)
         .take(MAX_VENDOR_MODELS)
         .collect())
@@ -1267,8 +1282,7 @@ pub(super) async fn find_region(
     (preset.regions[0].0, refused)
 }
 
-#[cfg(unix)]
-fn remove_secret_models(models: &mut Vec<Value>, secret: &str) {
+pub(super) fn remove_secret_models(models: &mut Vec<Value>, secret: &str) {
     if !secret.is_empty() {
         models.retain(|model| {
             ["id", "name"].iter().all(|field| {
@@ -1280,7 +1294,15 @@ fn remove_secret_models(models: &mut Vec<Value>, secret: &str) {
     }
 }
 
-/// Check a company key with a preset's own addresses. A failed probe can still allow manual IDs.
+pub(super) fn checked_models(mut models: Vec<Value>, key: &str) -> Result<Vec<Value>, String> {
+    remove_secret_models(&mut models, key);
+    if models.is_empty() {
+        return Err("这个地址没有模型列表".into());
+    }
+    Ok(models)
+}
+
+/// Check a company key with a preset's own addresses before publishing it.
 #[cfg(unix)]
 pub async fn probe_company_vendor(
     id: &str,
@@ -1292,11 +1314,8 @@ pub async fn probe_company_vendor(
         return Err(bad("API Key 无效"));
     }
     valid_vendor_key(id, key, false)?;
-    let (region, mut found) = find_region(preset, key).await;
-    if let Ok(models) = &mut found {
-        remove_secret_models(models, key);
-    }
-    Ok((region, found))
+    let (region, found) = find_region(preset, key).await;
+    Ok((region, found.and_then(|models| checked_models(models, key))))
 }
 
 #[cfg(unix)]
@@ -1306,22 +1325,14 @@ pub async fn probe_company_custom_vendor(
     previous_base_url: Option<&str>,
     previous_engine: Option<&str>,
 ) -> Result<(String, String, String, String, Result<Vec<Value>, String>), ApiError> {
-    let name = form.name.trim();
-    if name.is_empty() || name.chars().count() > 60 {
-        return Err(bad("供应商名字须为 1–60 个字符"));
-    }
-    if !["claude", "codex"].contains(&form.engine.as_str()) {
-        return Err(bad("只有 Claude Code 和 Codex 能用供应商"));
-    }
-    let base_url = clean_url(&form.base_url)?;
+    let (name, engine, base_url) = form.custom(&[crate::port()])?;
     let asked = form.api_key.trim();
     if asked.len() > 4096 || asked.chars().any(char::is_control) || asked.starts_with("op://") {
         return Err(bad("API Key 无效"));
     }
     if asked.is_empty()
         && previous_key.is_some_and(|key| !key.is_empty())
-        && (previous_base_url != Some(base_url.as_str())
-            || previous_engine != Some(form.engine.as_str()))
+        && (previous_base_url != Some(base_url.as_str()) || previous_engine != Some(engine))
     {
         return Err(bad("更换供应商地址时请重新输入 API Key"));
     }
@@ -1333,16 +1344,10 @@ pub async fn probe_company_custom_vendor(
     } else {
         asked.to_owned()
     };
-    let list = if form.engine == "claude" {
-        "/v1/models?limit=1000"
-    } else {
-        "/models"
-    };
-    let mut found = probe(&format!("{base_url}{list}"), &key).await;
-    if let Ok(models) = &mut found {
-        remove_secret_models(models, &key);
-    }
-    Ok((name.to_owned(), form.engine.clone(), base_url, key, found))
+    let found = probe_custom(engine, &base_url, &key)
+        .await
+        .and_then(|models| checked_models(models, &key));
+    Ok((name.to_owned(), engine.to_owned(), base_url, key, found))
 }
 
 pub(super) async fn save_vendor(a: &App, id: &str, form: VendorForm) -> ApiResult {
@@ -1375,20 +1380,7 @@ async fn save_vendor_in(
             (preset.name, preset.engine, url)
         }
         Some(preset) => (preset.name, preset.engine, preset.regions[0].0.to_owned()),
-        None => {
-            let name = form.name.trim();
-            if name.is_empty() || name.chars().count() > 60 {
-                return Err(bad("供应商名字须为 1–60 个字符"));
-            }
-            if !["claude", "codex"].contains(&form.engine.as_str()) {
-                return Err(bad("只有 Claude Code 和 Codex 能用供应商"));
-            }
-            (
-                name,
-                form.engine.as_str(),
-                clean_url_for(&form.base_url, &blocked_ports)?,
-            )
-        }
+        None => form.custom(&blocked_ports)?,
     };
     let key = form.api_key.trim();
     valid_vendor_key(id, key, true)?;
@@ -1397,7 +1389,23 @@ async fn save_vendor_in(
     } else {
         key_slot(id)
     };
+    let version = a.probes.vendor_version(id);
     let existing = key_in(a, &slot);
+    let endpoint_changed = if !company && (preset.is_none() || is_local_vendor(id)) {
+        a.db()
+            .query_row(
+                "SELECT base_url != ?2 OR engine != ?3 FROM model_vendors WHERE id=?1",
+                params![id, base_url, engine],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()?
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    if key.is_empty() && endpoint_changed && existing.is_some() {
+        return Err(bad("更换供应商地址时请重新输入 API Key"));
+    }
     if company && key.is_empty() {
         return Err(bad("公司的 API Key 无效"));
     }
@@ -1420,29 +1428,42 @@ async fn save_vendor_in(
                 &blocked_ports,
             )?;
         }
-        Ok((json!(catalogue.models).to_string(), catalogue.error.clone()))
+        Ok((
+            serde_json::to_string(&catalogue.models).map_err(|_| bad("模型设置无效"))?,
+            catalogue.error.clone(),
+        ))
     } else {
-        match (a.connectors.store.resolve(a, &key).await, preset) {
-            (Ok(secret), Some(preset)) if is_local_vendor(preset.id) => {
-                probe_local_vendor_with_blocked(preset.id, &base_url, &secret, &blocked_ports).await
-            }
-            (Ok(secret), Some(preset)) => {
-                let (region, found) = find_region(preset, &secret).await;
-                base_url = region.to_owned();
-                found
-            }
-            // Claude Code adds /v1 itself, and Anthropic's list stops at 20 unless told otherwise.
-            (Ok(secret), None) => {
-                let list = if engine == "claude" {
-                    "/v1/models?limit=1000"
-                } else {
-                    "/models"
+        match a.connectors.store.resolve(a, &key).await {
+            Ok(secret) => {
+                let found = match preset {
+                    Some(preset) if is_local_vendor(preset.id) => {
+                        probe_local_vendor_with_blocked(
+                            preset.id,
+                            &base_url,
+                            &secret,
+                            &blocked_ports,
+                        )
+                        .await
+                    }
+                    Some(preset) => {
+                        let (region, found) = find_region(preset, &secret).await;
+                        base_url = region.to_owned();
+                        found
+                    }
+                    None => probe_custom(engine, &base_url, &secret).await,
                 };
-                probe(&format!("{base_url}{list}"), &secret).await
+                found
+                    .and_then(|models| {
+                        if is_local_vendor(id) {
+                            Ok(models)
+                        } else {
+                            checked_models(models, &secret)
+                        }
+                    })
+                    .map(|models| (Value::Array(models).to_string(), None))
             }
-            (Err(error), _) => Err(error),
+            Err(error) => Err(error),
         }
-        .map(|models| (json!(models).to_string(), None))
     };
     let mut c = a.db.lock().unwrap();
     let tx = c.transaction()?;
@@ -1454,7 +1475,21 @@ async fn save_vendor_in(
         .map(String::as_str)
         .filter(|key| !key.is_empty());
     let write_key = !key.is_empty() && active != Some(key.as_str());
-    if vendor_engine(&tx, id)?.is_some_and(|saved| saved != engine) {
+    let saved_engine = vendor_engine(&tx, id)?;
+    if !company {
+        if version != a.probes.vendor_version(id) || active != existing.as_deref() {
+            return Err(conflict("模型设置已经改变，请重新读取"));
+        }
+        // A retry on the same connection may record its error, but never install a
+        // refused key or replace a working vendor with an unverified connection.
+        if let Err(reason) = &found {
+            if endpoint_changed || (write_key && (saved_engine.is_some() || reason == KEY_REJECTED))
+            {
+                return Err(conflict(reason));
+            }
+        }
+    }
+    if saved_engine.is_some_and(|saved| saved != engine) {
         leave_vendor(&tx, id, None)?;
     }
     // A failed check is no reason to forget what the last good one found.
@@ -1527,8 +1562,7 @@ async fn save_vendor_in(
     }
     let sql = format!("SELECT {VENDOR_COLUMNS} FROM model_vendors WHERE id=?1");
     let mut row = c.query_row(&sql, [id], |r| vendor_row(a, r))?;
-    let like = row.clone();
-    add_choices(&mut row, like, &saved_choices(&c)?);
+    add_choices(&mut row, choices_for(&c, id)?.as_ref());
     Ok(Json(row))
 }
 /// Bots on a vendor that is gone go back to their CLI's own default.
@@ -1680,9 +1714,9 @@ pub async fn company_keys(
     let custom_ids: std::collections::BTreeSet<&str> = catalogues
         .iter()
         .filter(|(id, cat)| {
-            !PRESETS.iter().any(|p| p.id == id.as_str())
+            company_custom_id(id)
                 && cat.name.is_some()
-                && cat.engine.is_some()
+                && matches!(cat.engine.as_deref(), Some("codex" | "claude"))
                 && cat.base_url.is_some()
                 && keys
                     .get(id.as_str())
@@ -1754,7 +1788,7 @@ pub async fn launch_vendor(a: &App, id: &str) -> Result<runner::Vendor, String> 
             .map_err(|_| "This bot's model vendor no longer exists")?;
         clean_url_for(&base_url, &own_loopback_ports(a)).map_err(|err| err.1)?;
         let company = a.hooks.policy().company_models(a);
-        let stored = if company || team_preset(a, id) {
+        let stored = if company || team_vendor(a, id) {
             company_key(a, id).ok_or(super::COMPANY_MODEL_REQUIRED)?
         } else {
             match (stored_key(a, id), PRESETS.iter().find(|p| p.id == id)) {

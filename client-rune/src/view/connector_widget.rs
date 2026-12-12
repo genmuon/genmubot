@@ -137,6 +137,7 @@ pub(crate) struct WidgetState {
     notion_fresh: [bool; 2],
     /// Live PR filter search box per scope (personal = 0, team = 1).
     pr_query: [rune::TextEdit; 2],
+    pr_cards: [std::cell::RefCell<Option<PrCards>>; 2],
     /// Live filter inside the GitHub repository picker menu.
     pub(super) repo_query: rune::TextEdit,
     /// The kind just asked for, shown once its widget is in the list.
@@ -166,10 +167,24 @@ pub(crate) struct WidgetState {
     /// Last successful refresh timestamp (`HH:MM`) per `(app, slot)`.
     synced_at: [[Option<String>; 2]; 3],
     /// Error from the latest background poll while cached data stays visible, per `(app, slot)`.
-    stale_error: [[Option<String>; 2]; 3],
+    stale_error: [[Option<Value>; 2]; 3],
+}
+
+struct PrCards {
+    revision: u64,
+    path: String,
+    filter: PrFilter,
+    query: String,
+    language: &'static str,
+    date: chrono::NaiveDate,
+    stack: Value,
 }
 
 impl WidgetState {
+    pub(crate) fn release_cards(&mut self) {
+        self.pr_cards = Default::default();
+    }
+
     pub(crate) fn has_active_preedit(&self) -> bool {
         self.repo_query.preedit().is_some()
             || self.query.iter().any(|edit| edit.preedit().is_some())
@@ -490,26 +505,35 @@ fn paths(s: &State, kind: &str) -> Vec<String> {
     }
 }
 
+/// Each visible feed is read once, even if two panes share it. Personal and team feeds stay distinct.
+fn shown_kinds(s: &State, main_visible: bool) -> Vec<&'static str> {
+    let mut kinds = Vec::new();
+    for id in super::island_dock::shown_ids(s) {
+        if super::island_dock::foreground(s, &id, main_visible)
+            && !super::quota::frozen(s, &id)
+            && let Some(kind) = s
+                .islands
+                .iter()
+                .find(|item| item["id"] == id)
+                .and_then(kind)
+            && !kinds.contains(&kind)
+        {
+            kinds.push(kind);
+        }
+    }
+    kinds
+}
+
 /// Sends every read a widget on screen still lacks.
 pub(crate) fn read(s: &mut State) {
     if !s.ready {
         return;
     }
-    let kinds: Vec<&str> = super::island_dock::shown_ids(s)
-        .iter()
-        .filter(|id| !super::quota::frozen(s, id))
-        .filter_map(|id| s.islands.iter().find(|item| item["id"] == id.as_str()))
-        .filter_map(kind)
-        .collect();
-    let github_kinds: Vec<&str> = kinds
-        .iter()
-        .copied()
-        .filter(|kind| app(kind) == "github")
-        .collect();
+    let kinds = shown_kinds(s, true);
     // The open PR card's reads are among them: after the backend comes back they are asked again.
     let card = pull::reading(s);
     let wanted: Vec<String> = kinds
-        .into_iter()
+        .iter()
         .flat_map(|kind| paths(s, kind))
         .chain(
             (s.panel.as_deref() == Some(TEAM_MENU) && s.hooks.session().is_team_admin(s))
@@ -544,7 +568,7 @@ pub(crate) fn read(s: &mut State) {
             s.dispatch(Action::ReadPanel(dispatch_path));
         }
     }
-    for kind in github_kinds {
+    for kind in kinds.into_iter().filter(|kind| app(kind) == "github") {
         sync_dev_overview(s, kind);
     }
 }
@@ -606,18 +630,6 @@ pub(crate) fn answer(s: &mut State, path: String, reply: Result<Value, String>) 
     if let Some(app_i) = app_i {
         s.connector_widgets.read_at[app_i][slot] = Some(Instant::now());
     }
-    // A read again in the background keeps what is shown when it fails; the refresh key does not.
-    if let Err(error) = &reply
-        && !cache_path.starts_with(TEAM_FEED)
-        && s.panel_cache
-            .get(&cache_path)
-            .is_some_and(|old| old["error"].is_null())
-    {
-        if let Some(app_i) = app_i {
-            s.connector_widgets.stale_error[app_i][slot] = Some(error.clone());
-        }
-        return;
-    }
     let is_ok = reply.is_ok();
     let value = reply.unwrap_or_else(|error| {
         let mut obj = serde_json::json!({ "error": error });
@@ -626,6 +638,18 @@ pub(crate) fn answer(s: &mut State, path: String, reply: Result<Value, String>) 
         }
         obj
     });
+    // A read again in the background keeps what is shown when it fails; the refresh key does not.
+    if !is_ok
+        && !cache_path.starts_with(TEAM_FEED)
+        && s.panel_cache
+            .get(&cache_path)
+            .is_some_and(|old| old["error"].is_null())
+    {
+        if let Some(app_i) = app_i {
+            s.connector_widgets.stale_error[app_i][slot] = Some(value);
+        }
+        return;
+    }
     if value["missing"] == true {
         return pull::missing(s, &cache_path);
     }
@@ -705,6 +729,7 @@ pub(crate) fn replace_islands(s: &mut State, islands: Vec<Value>) {
     };
     if team_item(&s.islands) != team_item(&islands) {
         close_team_pull(s);
+        s.connector_widgets.pr_cards[slot("team-github")].take();
         if s.panel.as_deref() == Some(TEAM_MENU) {
             s.panel = None;
         }
@@ -743,47 +768,38 @@ pub(crate) fn saved_team_settings(s: &mut State, reply: Result<Value, String>) {
 /// Reads shown connector widgets again over what they show, without a loading state in between.
 /// Nothing is read while the window is hidden. Returns how soon it wants to run again.
 pub(crate) fn poll(s: &mut State, now: Instant, visible: bool) -> Option<Duration> {
-    let mut next = [
-        "github",
-        "team-github",
-        "calendar",
-        "team-calendar",
-        "notion",
-        "team-notion",
-    ]
-    .into_iter()
-    .filter_map(|kind| poll_one(s, kind, now, visible))
-    .min();
-    if visible && s.developer {
-        for kind in ["github", "team-github"] {
-            let shown = super::island_dock::shown_ids(s).iter().any(|id| {
-                !super::quota::frozen(s, id)
-                    && s.islands
-                        .iter()
-                        .any(|item| item["id"] == id.as_str() && item["kind"] == kind)
-            });
-            if shown {
-                let overview_wait = match s.dev_overview[slot(kind)].fetched_at {
-                    Some(at) if at + DEV_OVERVIEW_TTL > now => Some((at + DEV_OVERVIEW_TTL) - now),
-                    _ => {
-                        if sync_dev_overview(s, kind) {
-                            Some(Duration::ZERO)
-                        } else {
-                            Some(DEV_OVERVIEW_TTL)
-                        }
-                    }
-                };
-                next = match (next, overview_wait) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (a, b) => a.or(b),
-                };
-            }
+    let shown = shown_kinds(s, visible);
+    if !visible && shown.is_empty() {
+        s.connector_widgets.in_view = Default::default();
+        return None;
+    }
+    // Polling runs on the foreground frame path. Resolve the dock once across all six feeds.
+
+    let mut next = KINDS
+        .into_iter()
+        .filter_map(|(kind, ..)| poll_one(s, kind, now, shown.contains(&kind), visible))
+        .min();
+    if s.developer {
+        for kind in shown.into_iter().filter(|kind| app(kind) == "github") {
+            let fetched = s.dev_overview[slot(kind)].fetched_at;
+            let wait = match fetched {
+                Some(at) if at + DEV_OVERVIEW_TTL > now => (at + DEV_OVERVIEW_TTL) - now,
+                _ if sync_dev_overview(s, kind) => Duration::ZERO,
+                _ => DEV_OVERVIEW_TTL,
+            };
+            next = Some(next.map_or(wait, |d| d.min(wait)));
         }
     }
     next
 }
 
-fn poll_one(s: &mut State, kind: &str, now: Instant, visible: bool) -> Option<Duration> {
+fn poll_one(
+    s: &mut State,
+    kind: &str,
+    now: Instant,
+    pane_open: bool,
+    main_visible: bool,
+) -> Option<Duration> {
     let app_i = app_index(kind);
     let slot = slot(kind);
     let card_open = match app_i {
@@ -798,14 +814,7 @@ fn poll_one(s: &mut State, kind: &str, now: Instant, visible: bool) -> Option<Du
         }
         _ => false,
     };
-    let shown = visible
-        && (card_open
-            || super::island_dock::shown_ids(s).iter().any(|id| {
-                !super::quota::frozen(s, id)
-                    && s.islands
-                        .iter()
-                        .any(|item| item["id"] == id.as_str() && item["kind"] == kind)
-            }));
+    let shown = main_visible && card_open || pane_open;
     let back = shown && !s.connector_widgets.in_view[app_i][slot];
     s.connector_widgets.in_view[app_i][slot] = shown;
     if !shown {
@@ -937,7 +946,14 @@ fn parts(s: &State, k: &Kit, id: &str, mut cards: Vec<Value>, none: &str) -> El 
     if cards.is_empty() {
         cards.push(json!({"t": "empty", "p": {"value": tr(none)}}));
     }
-    super::widget::parts(s, k, id, &json!({"t": "stack", "c": cards}))
+    let stack = with_children(json!({"t": "stack"}), cards);
+    super::widget::parts(s, k, id, &stack)
+}
+
+// Move the completed rows into their parent. json! would serialize the entire subtree again.
+fn with_children(mut node: Value, children: Vec<Value>) -> Value {
+    node["c"] = Value::Array(children);
+    node
 }
 
 /// A row of an app's widget was pressed: a PR, Notion page, or Calendar event opens in its card
@@ -976,26 +992,26 @@ fn row_of(title: &str, meta: &str, open: Option<&str>) -> Value {
 }
 
 fn needs_reauth(value: &Value) -> bool {
-    if matches!(value["status"].as_u64(), Some(401 | 403)) {
-        return true;
+    match value["status"].as_u64() {
+        Some(401) => true,
+        Some(403) | None => value["error"]
+            .as_str()
+            .is_some_and(notice::connector_auth_error),
+        _ => false,
     }
-    value["error"].as_str().is_some_and(|msg| {
-        let lower = msg.to_ascii_lowercase();
-        msg.contains("连接")
-            || msg.contains("授权")
-            || msg.contains("重新连接")
-            || msg.contains("重新验证")
-            || lower.contains("reconnect")
-            || lower.contains("unauthorized")
-            || lower.contains("reauth")
-    })
 }
 
-fn open_connections(s: &mut State, kind: &str) {
-    crate::view::market::sheet::open(s, crate::view::market::sheet::APPS);
-    if !team(kind) {
-        crate::view::panels::connections::select(s, Some(app(kind).to_owned()));
-    }
+fn reconnect_button(s: &State, k: &Kit, value: &Value, kind: &'static str) -> Option<El> {
+    use super::panels::connections;
+    (needs_reauth(value) && connections::can_reconnect(s, team(kind))).then(|| {
+        super::panels::small_primary(
+            k,
+            &format!("connector-reconnect-{kind}"),
+            "重新连接",
+            !s.ready || s.busy,
+            move |s| connections::reconnect(s, team(kind), Some(app(kind))),
+        )
+    })
 }
 
 /// What a read stands at: nothing yet, a failure with recovery buttons, or the reply.
@@ -1013,14 +1029,8 @@ fn reply<'a>(s: &'a State, k: &Kit, path: &str, kind: &'static str) -> Result<&'
                         move |s| manual_refresh(s, kind),
                     ),
                 );
-                if needs_reauth(value) {
-                    actions = actions.child(super::panels::small_primary(
-                        k,
-                        &format!("connector-reconnect-{kind}"),
-                        "重新连接",
-                        false,
-                        move |s| open_connections(s, kind),
-                    ));
+                if let Some(action) = reconnect_button(s, k, value, kind) {
+                    actions = actions.child(action);
                 }
                 Err(Box::new(
                     col()
@@ -1038,7 +1048,7 @@ fn reply<'a>(s: &'a State, k: &Kit, path: &str, kind: &'static str) -> Result<&'
 fn stale_banner(s: &State, k: &Kit, kind: &'static str) -> Option<El> {
     let app_i = app_index(kind);
     let idx = slot(kind);
-    let _error = s.connector_widgets.stale_error[app_i][idx].as_deref()?;
+    let error = s.connector_widgets.stale_error[app_i][idx].as_ref()?;
     Some(
         row()
             .key(format!("connector-stale-{kind}"))
@@ -1047,6 +1057,7 @@ fn stale_banner(s: &State, k: &Kit, kind: &'static str) -> Option<El> {
             .px(8.0)
             .py(4.0)
             .center_y()
+            .flex_wrap()
             .radius(crate::theme::radius::SM)
             .fill(crate::theme::tint(k))
             .role("status")
@@ -1069,7 +1080,8 @@ fn stale_banner(s: &State, k: &Kit, kind: &'static str) -> Option<El> {
                 "重试",
                 !s.ready,
                 move |s| manual_refresh(s, kind),
-            )),
+            ))
+            .children(reconnect_button(s, k, error, kind)),
     )
 }
 
@@ -1775,77 +1787,101 @@ fn pr_search_box(s: &State, k: &Kit, kind: &'static str) -> El {
     bar
 }
 
+// Chat input can redraw the dock on every keystroke. Keep only the rendered row data for the
+// active filter in each scope. Always check the current feed and repository access first.
+fn project_stack<'a>(
+    s: &'a State,
+    idx: usize,
+    path: &str,
+    picked: &[String],
+    value: &Value,
+) -> std::cell::Ref<'a, Value> {
+    let cache = &s.connector_widgets.pr_cards[idx];
+    let revision = s.panel_cache.revision();
+    let filter = s.connector_widgets.pr_filter[idx];
+    let query = s.connector_widgets.pr_query[idx].text.trim();
+    let language = genmubot_client_core::i18n::current();
+    let date = chrono::Local::now().date_naive();
+    if !cache.borrow().as_ref().is_some_and(|c| {
+        c.revision == revision
+            && c.path == path
+            && c.filter == filter
+            && c.query == query
+            && c.language == language
+            && c.date == date
+    }) {
+        let cards = project_cards(picked, value, filter, query);
+        cache.replace(Some(PrCards {
+            revision,
+            path: path.to_owned(),
+            filter,
+            query: query.to_owned(),
+            language,
+            date,
+            stack: with_children(json!({"t": "stack"}), cards),
+        }));
+    }
+    std::cell::Ref::map(cache.borrow(), |c| &c.as_ref().unwrap().stack)
+}
+
 fn github(s: &State, k: &Kit, id: &str, kind: &'static str) -> El {
-    let idx = slot(kind);
-    let page = col()
+    let mut page = col()
         .gap(10.0)
         .children(stale_banner(s, k, kind))
         .children(dev_overview_strip(s, k, id, kind));
-    let filter = s.connector_widgets.pr_filter[idx];
-    let query = s.connector_widgets.pr_query[idx].text.trim();
-    if team(kind) {
-        let value = match reply(s, k, TEAM_FEED, kind) {
-            Ok(value) => value,
+    if !team(kind) {
+        let list = match reply(s, k, &at(kind, REPOS), kind) {
+            Ok(list) => list,
             Err(status) => return page.child(*status),
         };
-        let cards = project_cards(&team_projects(value), value, filter, query);
-        if cards.is_empty() && s.hooks.session().is_team_admin(s) {
-            return page.child(choose_repos(s, k, kind));
+        if !list.is_array() {
+            return page.child(notice::danger(k, tr("无法读取仓库。")));
         }
-        let page = if cards.is_empty() {
-            page
-        } else {
-            page.child(pr_search_box(s, k, kind))
-                .child(pr_filter_chips(s, k, id, kind))
-        };
-        return page
-            .child(parts(s, k, id, cards, "管理员尚未选择共享仓库。"))
-            .children(synced_footer(s, k, kind));
+        if repositories(s, kind).is_empty() {
+            return page.child(parts(s, k, id, Vec::new(), "还没有已授权的 GitHub 仓库。"));
+        }
     }
-    let list = match reply(s, k, &at(kind, REPOS), kind) {
-        Ok(list) => list,
-        Err(status) => return page.child(*status),
-    };
-    if list.as_array().is_none() {
-        return page.child(notice::danger(k, tr("无法读取仓库。")));
-    }
-    if repositories(s, kind).is_empty() {
-        return page.child(parts(s, k, id, Vec::new(), "还没有已授权的 GitHub 仓库。"));
-    }
-    let picked = chosen(s, kind);
-    // Nothing chosen yet: the one thing to do here, opening the same menu as the header key.
     let Some(path) = updates_path(s, kind) else {
         return page.child(choose_repos(s, k, kind));
     };
-    match reply(s, k, &path, kind) {
-        Err(status) => page.child(*status),
-        Ok(value) => {
-            let cards = project_cards(&picked, value, filter, query);
-            let page = if cards.is_empty() {
-                page
-            } else {
-                page.child(pr_search_box(s, k, kind))
-                    .child(pr_filter_chips(s, k, id, kind))
-            };
-            if cards.len() == picked.len() {
-                return page
-                    .child(parts(s, k, id, cards, ""))
-                    .children(synced_footer(s, k, kind));
-            }
-            let page = page.child(notice::danger(k, tr("GitHub 只返回了部分信息。")));
-            if cards.is_empty() {
-                return page.child(row().w_full().child(super::panels::small_action(
-                    k,
-                    &format!("connector-retry-{kind}"),
-                    "重试",
-                    !s.ready,
-                    move |s| manual_refresh(s, kind),
-                )));
-            }
-            page.child(parts(s, k, id, cards, ""))
-                .children(synced_footer(s, k, kind))
+    let value = match reply(s, k, &path, kind) {
+        Ok(value) => value,
+        Err(status) => return page.child(*status),
+    };
+    let picked = if team(kind) {
+        team_projects(value)
+    } else {
+        chosen(s, kind)
+    };
+    let expected = picked.len();
+    let stack = project_stack(s, slot(kind), &path, &picked, value);
+    let count = stack["c"].as_array().map_or(0, Vec::len);
+    if count > 0 {
+        page = page
+            .child(pr_search_box(s, k, kind))
+            .child(pr_filter_chips(s, k, id, kind));
+    } else if team(kind) {
+        if s.hooks.session().is_team_admin(s) {
+            return page.child(choose_repos(s, k, kind));
+        }
+        return page
+            .child(parts(s, k, id, Vec::new(), "管理员尚未选择共享仓库。"))
+            .children(synced_footer(s, k, kind));
+    }
+    if !team(kind) && count != expected {
+        page = page.child(notice::danger(k, tr("GitHub 只返回了部分信息。")));
+        if count == 0 {
+            return page.child(row().w_full().child(super::panels::small_action(
+                k,
+                &format!("connector-retry-{kind}"),
+                "重试",
+                !s.ready,
+                move |s| manual_refresh(s, kind),
+            )));
         }
     }
+    page.child(super::widget::parts(s, k, id, &stack))
+        .children(synced_footer(s, k, kind))
 }
 
 fn toggle(s: &mut State, kind: &str, repo: &str) {
@@ -2036,8 +2072,13 @@ fn pull_row(repo: &str, private: bool, pr: &Value) -> Option<Value> {
         .flatten()
         .filter_map(|label| label["label"].as_str());
     let state = labels.next().unwrap_or("");
-    let first = labels.filter_map(|label| Some((rank(label)?, label))).min();
-    let (stands, tone) = match (mark(state), first) {
+    let status = mark(state);
+    let first = if matches!(status, Mark::Merged | Mark::Closed) {
+        None
+    } else {
+        labels.filter_map(|label| Some((rank(label)?, label))).min()
+    };
+    let (stands, tone) = match (status, first) {
         (Mark::Merged | Mark::Closed, _) => (state, ""),
         (_, Some((at, label))) if at < WRONG => (label, "danger"),
         (Mark::Draft, _) => (state, ""),
@@ -2100,10 +2141,16 @@ fn project(value: &Value, picked: &[String], filter: PrFilter, query: &str) -> V
             };
             parts.push(json!({"t": "text", "p": {"value": tr(empty), "tone": "muted"}}));
         } else if !rows.is_empty() {
-            parts.push(json!({"t": "rows", "p": {"lined": true}, "c": rows}));
+            parts.push(with_children(
+                json!({"t": "rows", "p": {"lined": true}}),
+                rows,
+            ));
         }
     }
-    json!({"t": "card", "p": {"title": short(repo, picked), "fold": repo}, "c": parts})
+    with_children(
+        json!({"t": "card", "p": {"title": short(repo, picked), "fold": repo}}),
+        parts,
+    )
 }
 
 fn when(at: &str) -> Option<chrono::DateTime<chrono::Local>> {
@@ -2225,7 +2272,8 @@ fn day_cards(value: &Value, kind: &str) -> Vec<Value> {
             if let Some(key) = fold {
                 props["fold"] = json!(key);
             }
-            json!({"t": "card", "p": props, "c": [{"t": "rows", "c": rows}]})
+            let rows = with_children(json!({"t": "rows"}), rows);
+            with_children(json!({"t": "card", "p": props}), vec![rows])
         })
         .collect()
 }
@@ -2411,7 +2459,8 @@ fn page_card(title: Option<&str>, pages: &Value) -> Option<Value> {
         if let Some(label) = title {
             props["fold"] = json!(label);
         }
-        json!({"t": "card", "p": props, "c": [{"t": "rows", "p": {"lined": true}, "c": rows}]})
+        let rows = with_children(json!({"t": "rows", "p": {"lined": true}}), rows);
+        with_children(json!({"t": "card", "p": props}), vec![rows])
     })
 }
 
@@ -2503,6 +2552,91 @@ fn notion(s: &State, k: &Kit, id: &str, kind: &'static str) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pr_rows_follow_repository_page_scope_filter_and_feed_updates() {
+        let mut s = State::default();
+        for (path, subject) in [
+            ("page1", "First"),
+            ("page2", "Second"),
+            (TEAM_FEED, "Shared"),
+        ] {
+            s.panel_cache.insert(
+                path.into(),
+                json!({"projects":[{"repo":"org/app","status":"ok",
+                "updates":[{"number":7,"subject":subject}]}]}),
+            );
+        }
+        let picked = ["org/app".to_owned()];
+        let show = |s: &State, idx, path: &str| {
+            let view = project_stack(s, idx, path, &picked, &s.panel_cache[path]);
+            // Reading the same rows twice does not replace the borrowed tree.
+            let same = project_stack(s, idx, path, &picked, &s.panel_cache[path]);
+            assert!(std::ptr::eq(&*view, &*same));
+            view["c"][0]["c"][0]["c"][0]["p"]["title"].clone()
+        };
+        assert_eq!(show(&s, 0, "page1"), "First");
+        assert_eq!(show(&s, 0, "page2"), "Second");
+        assert_eq!(show(&s, 1, TEAM_FEED), "Shared");
+        s.connector_widgets.pr_query[0] = rune::TextEdit::new("unknown");
+        assert!(show(&s, 0, "page2").is_null());
+        assert_eq!(show(&s, 1, TEAM_FEED), "Shared");
+        s.connector_widgets.pr_query[0] = rune::TextEdit::default();
+        s.connector_widgets.pr_filter[0] = PrFilter::Merged;
+        assert!(show(&s, 0, "page2").is_null());
+        s.connector_widgets.pr_filter[0] = PrFilter::All;
+        assert_eq!(show(&s, 0, "page2"), "Second");
+        s.panel_cache["page2"]["projects"][0]["updates"][0]["subject"] = json!("Revised");
+        assert_eq!(show(&s, 0, "page2"), "Revised");
+        s.connector_widgets.release_cards();
+        assert!(
+            s.connector_widgets
+                .pr_cards
+                .iter()
+                .all(|slot| slot.borrow().is_none())
+        );
+    }
+
+    #[test]
+    fn large_connector_lists_mount_on_demand_and_keep_the_full_quote() {
+        let mut s = State {
+            fixture: true,
+            ..State::default()
+        };
+        crate::fixtures::github_widget(&mut s);
+        let feed = updates_path(&s, "github").unwrap();
+        let project = &mut s.panel_cache.get_mut(&feed).unwrap()["projects"][0];
+        project["updates"] = (1..=100)
+            .map(|i| json!({"number": i, "subject": format!("Change {i}")}))
+            .collect();
+        let mut rt = rune::Runtime::new(
+            s,
+            |s, _| {
+                col().w_full().h_full().child(body(
+                    s,
+                    &crate::theme::kit(false),
+                    "fixture-github",
+                    "github",
+                ))
+            },
+            (320.0, 480.0),
+            rune::Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("widget-row-r.0.0.0").is_some());
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Change 100"))
+        );
+        let quote = crate::view::widget::markdown(&cards(&rt.state, "github")[0]);
+        assert!(quote.contains("Change 100"));
+        rt.update(|_, tx| tx.scroll_into_view("widget-slot-r.0.0.99"));
+        crate::view::market::tests::tap(&mut rt, "widget-row-r.0.0.99");
+        assert!(
+            pull::path(rt.state.connector_widgets.pull.as_ref().unwrap()).ends_with("&number=100")
+        );
+    }
 
     #[test]
     fn a_pr_row_says_the_one_most_pressing_thing_about_it() {
@@ -2883,6 +3017,13 @@ mod tests {
 
     #[test]
     fn structured_errors_offer_retry_and_reconnect_only_when_auth_failed() {
+        assert!(!needs_reauth(&json!({"error":"连接失败，请稍后重试"})));
+        assert!(!needs_reauth(
+            &json!({"status":403,"error":"Access denied"})
+        ));
+        assert!(needs_reauth(
+            &json!({"status":403,"error":"应用权限不足，请重新连接并授予所需权限。"})
+        ));
         let mut s = State {
             ready: true,
             ..State::default()
@@ -2956,7 +3097,9 @@ mod tests {
         answer(&mut s, cal_path.clone(), Err("network down".into()));
         assert!(s.panel_cache[&cal_path]["error"].is_null());
         assert_eq!(
-            s.connector_widgets.stale_error[APP_CALENDAR][0].as_deref(),
+            s.connector_widgets.stale_error[APP_CALENDAR][0]
+                .as_ref()
+                .and_then(|value| value["error"].as_str()),
             Some("network down")
         );
 
@@ -2972,7 +3115,52 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("connector-stale-calendar").is_some());
         assert!(rt.find("connector-stale-retry-calendar").is_some());
+        assert!(rt.find("connector-reconnect-calendar").is_none());
+        rt.update(|s, _| {
+            s.connector_widgets.reading.insert(cal_path.clone());
+            answer(
+                s,
+                cal_path.clone(),
+                Ok(json!({"_connector_error":true, "status":401, "error":"Expired"})),
+            );
+        });
+        rt.frame(0.0);
+        assert!(rt.find("connector-reconnect-calendar").is_some());
         assert!(rt.find("connector-synced-calendar").is_none());
+    }
+
+    #[test]
+    fn collapsed_connectors_pause_and_shared_feeds_poll_once_per_scope() {
+        let mut s = State {
+            ready: true,
+            islands: vec![
+                json!({"id":"first","kind":"calendar"}),
+                json!({"id":"second","kind":"calendar"}),
+                json!({"id":"team","kind":"team-calendar"}),
+            ],
+            ..State::default()
+        };
+        s.island_dock.layout.columns =
+            vec![vec!["first".into(), "second".into()], vec!["team".into()]];
+        assert_eq!(shown_kinds(&s, true), vec!["calendar", "team-calendar"]);
+        let start = Instant::now();
+        s.connector_widgets.read_at[APP_CALENDAR] = [Some(start); 2];
+        s.connector_widgets.reading.clear();
+        s.actions.clear();
+        super::island_dock::collapse(&mut s);
+        let now = start + Duration::from_secs(600);
+        assert!(poll(&mut s, now, true).is_none());
+        assert!(s.actions.is_empty());
+        super::island_dock::fixture_show(&mut s, "first");
+        s.connector_widgets.reading.clear();
+        s.actions.clear();
+        assert_eq!(poll(&mut s, now, true), Some(Duration::ZERO));
+        assert_eq!(
+            s.connector_widgets.reading,
+            HashSet::from([CALENDAR.to_owned(), at("team-calendar", CALENDAR)])
+        );
+        assert!(poll(&mut s, now, false).is_none());
+        assert_eq!(s.connector_widgets.in_view[APP_CALENDAR], [false, false]);
     }
 
     #[test]

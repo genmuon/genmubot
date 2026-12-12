@@ -792,7 +792,7 @@ async fn store_opencode_key(
     still_allowed: &impl Fn() -> Result<(), ApiError>,
 ) -> Result<Option<()>, ApiError> {
     if !a.hooks.policy().in_team(a) || cfg!(any(test, feature = "test-support")) {
-        return opencode_key_to(|| providers::cli(a, "opencode"), key, still_allowed).await;
+        return opencode_auth_to(|| providers::cli(a, "opencode"), Some(key), still_allowed).await;
     }
     still_allowed()?;
     let mut job = providers::cli(a, crate::hooks::TEAM_RUN_PROGRAM);
@@ -821,144 +821,22 @@ pub async fn opencode_key_command() -> Result<(), Box<dyn std::error::Error>> {
     let mut key = String::new();
     tokio::io::stdin().read_to_string(&mut key).await?;
     let here = std::env::current_dir()?;
-    let cli = || {
-        let mut command = Command::new("opencode");
-        command
-            .current_dir(&here)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        command
-    };
-    opencode_key_to(cli, key.trim(), &|| Ok(()))
+    opencode_auth_to(|| sandbox_opencode(&here), Some(key.trim()), &|| Ok(()))
         .await
         .ok()
         .flatten()
         .ok_or_else(|| "OpenCode did not take the key".into())
 }
 
-async fn opencode_key_to(
-    cli: impl Fn() -> Command,
-    key: &str,
-    still_allowed: &impl Fn() -> Result<(), ApiError>,
-) -> Result<Option<()>, ApiError> {
-    let Ok(version) = cli().arg("--version").output().await else {
-        return Ok(None);
-    };
-    if !version.status.success() {
-        return Ok(None);
-    }
-    let Some(version) = std::str::from_utf8(&version.stdout)
-        .ok()
-        .and_then(|text| updates::version(text.trim()))
-    else {
-        return Ok(None);
-    };
-    still_allowed()?;
-    let password = Uuid::new_v4().to_string();
-    let mut command = cli();
+fn sandbox_opencode(here: &std::path::Path) -> Command {
+    let mut command = Command::new("opencode");
     command
-        .args(["serve", "--hostname", "127.0.0.1", "--port", "0"])
-        .stdin(Stdio::piped())
-        .env("OPENCODE_SERVER_USERNAME", "opencode")
-        .env("OPENCODE_SERVER_PASSWORD", &password);
-    let (method, path, body) = match version[0] {
-        1 => {
-            command.arg("--no-mdns").env_remove("OPENCODE_AUTH_CONTENT");
-            (
-                reqwest::Method::PUT,
-                "/auth/opencode",
-                json!({"type":"api","key":key}),
-            )
-        }
-        2 => {
-            command.arg("--stdio").env("OPENCODE_PASSWORD", &password);
-            (
-                reqwest::Method::POST,
-                "/api/integration/opencode/connect/key",
-                json!({"key":key}),
-            )
-        }
-        _ => return Ok(None),
-    };
-    let Some(directory) = command
-        .as_std()
-        .get_current_dir()
-        .and_then(|dir| dir.to_str())
-        .map(str::to_owned)
-    else {
-        return Ok(None);
-    };
-    let Ok(mut child) = command.spawn() else {
-        return Ok(None);
-    };
-    let Some(stdout) = child.stdout.take() else {
-        return Ok(None);
-    };
-    let mut lines = BufReader::new(stdout).lines();
-    let endpoint = loop {
-        let Ok(Some(line)) = lines.next_line().await else {
-            return Ok(None);
-        };
-        let url = if version[0] == 1 {
-            line.strip_prefix("opencode server listening on ")
-                .and_then(|url| reqwest::Url::parse(url).ok())
-        } else {
-            serde_json::from_str::<Value>(&line)
-                .ok()
-                .and_then(|value| reqwest::Url::parse(value["url"].as_str()?).ok())
-        };
-        if let Some(url) = url {
-            break url;
-        }
-    };
-    let Some(port) = endpoint.port() else {
-        return Ok(None);
-    };
-    if endpoint.scheme() != "http" || endpoint.host_str() != Some("127.0.0.1") {
-        return Ok(None);
-    }
-    let client = crate::http_client::no_proxy_no_redirect();
-    let base = format!("http://127.0.0.1:{port}");
-    let request = client
-        .request(method, format!("{base}{path}"))
-        .basic_auth("opencode", Some(&password))
-        .json(&body);
-    let request = if version[0] == 2 {
-        // V2 can announce its port before the Console integration is loaded.
-        let ready = timeout(Duration::from_secs(5), async {
-            loop {
-                let status = client
-                    .get(format!("{base}/api/integration/opencode"))
-                    .basic_auth("opencode", Some(&password))
-                    .query(&[("directory", &directory)])
-                    .send()
-                    .await
-                    .ok()?
-                    .status();
-                match status {
-                    reqwest::StatusCode::OK => return Some(()),
-                    reqwest::StatusCode::NOT_FOUND => {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
-                    _ => return None,
-                }
-            }
-        })
-        .await;
-        if !matches!(ready, Ok(Some(()))) {
-            return Ok(None);
-        }
-        request.query(&[("directory", &directory)])
-    } else {
-        request
-    };
-    still_allowed()?;
-    let Ok(answer) = request.send().await else {
-        return Ok(None);
-    };
-    Ok(answer.status().is_success().then_some(()))
+        .current_dir(here)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    command
 }
 
 #[derive(Deserialize)]
@@ -1045,17 +923,7 @@ pub const OPENCODE_LOGOUT: &str = "team-opencode-logout";
 
 pub async fn opencode_logout_command() -> Result<(), Box<dyn std::error::Error>> {
     let here = std::env::current_dir()?;
-    let cli = || {
-        let mut command = Command::new("opencode");
-        command
-            .current_dir(&here)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        command
-    };
-    opencode_logout_to(cli, &|| Ok(()))
+    opencode_auth_to(|| sandbox_opencode(&here), None, &|| Ok(()))
         .await
         .ok()
         .flatten()
@@ -1067,7 +935,7 @@ async fn clear_opencode_account(
     still_allowed: &impl Fn() -> Result<(), ApiError>,
 ) -> Result<Option<()>, ApiError> {
     if !a.hooks.policy().in_team(a) || cfg!(any(test, feature = "test-support")) {
-        return opencode_logout_to(|| providers::cli(a, "opencode"), still_allowed).await;
+        return opencode_auth_to(|| providers::cli(a, "opencode"), None, still_allowed).await;
     }
     still_allowed()?;
     let mut job = providers::cli(a, crate::hooks::TEAM_RUN_PROGRAM);
@@ -1082,8 +950,11 @@ async fn clear_opencode_account(
         .map(|_| ()))
 }
 
-async fn opencode_logout_to(
+/// Keep the server, its input and its output alive through the native API call.
+/// Some(key) saves a Console key, None signs out.
+async fn opencode_auth_to(
     cli: impl Fn() -> Command,
+    key: Option<&str>,
     still_allowed: &impl Fn() -> Result<(), ApiError>,
 ) -> Result<Option<()>, ApiError> {
     let Ok(version) = cli().arg("--version").output().await else {
@@ -1154,42 +1025,77 @@ async fn opencode_logout_to(
     }
     let client = crate::http_client::no_proxy_no_redirect();
     let base = format!("http://127.0.0.1:{port}");
-    still_allowed()?;
-    if version[0] == 1 {
-        let Ok(answer) = client
-            .delete(format!("{base}/auth/opencode"))
-            .basic_auth("opencode", Some(&password))
-            .send()
-            .await
-        else {
-            return Ok(None);
-        };
-        return Ok((answer.status().is_success()
-            || answer.status() == reqwest::StatusCode::NOT_FOUND)
-            .then_some(()));
-    }
-    let integration = timeout(Duration::from_secs(5), async {
-        loop {
-            let answer = client
-                .get(format!("{base}/api/integration/opencode"))
-                .basic_auth("opencode", Some(&password))
-                .query(&[("directory", &directory)])
+    let request = |method, path: &str| {
+        let request = client
+            .request(method, format!("{base}{path}"))
+            .basic_auth("opencode", Some(&password));
+        if version[0] == 2 {
+            request.query(&[("directory", &directory)])
+        } else {
+            request
+        }
+    };
+    let disconnected = |answer: reqwest::Response| {
+        answer.status().is_success() || answer.status() == reqwest::StatusCode::NOT_FOUND
+    };
+    if key.is_none() {
+        still_allowed()?;
+        if version[0] == 1 {
+            return Ok(request(reqwest::Method::DELETE, "/auth/opencode")
                 .send()
                 .await
-                .ok()?;
-            match answer.status() {
-                reqwest::StatusCode::OK => return answer.json::<Value>().await.ok(),
-                reqwest::StatusCode::NOT_FOUND => {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                _ => return None,
-            }
+                .is_ok_and(disconnected)
+                .then_some(()));
         }
-    })
-    .await;
-    let Ok(Some(integration)) = integration else {
-        return Ok(None);
-    };
+    }
+
+    let mut integration = Value::Null;
+    if version[0] == 2 {
+        // V2 can announce its port before the Console integration is loaded.
+        // Saving only needs a 200. Logout needs the connections within the same deadline.
+        let ready = timeout(Duration::from_secs(5), async {
+            loop {
+                let answer = request(reqwest::Method::GET, "/api/integration/opencode")
+                    .send()
+                    .await
+                    .ok()?;
+                match answer.status() {
+                    reqwest::StatusCode::OK => {
+                        if key.is_none() {
+                            integration = answer.json().await.ok()?;
+                        }
+                        return Some(());
+                    }
+                    reqwest::StatusCode::NOT_FOUND => {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    _ => return None,
+                }
+            }
+        })
+        .await;
+        if !matches!(ready, Ok(Some(()))) {
+            return Ok(None);
+        }
+    }
+    if let Some(key) = key {
+        let save = if version[0] == 1 {
+            request(reqwest::Method::PUT, "/auth/opencode").json(&json!({"type":"api","key":key}))
+        } else {
+            request(
+                reqwest::Method::POST,
+                "/api/integration/opencode/connect/key",
+            )
+            .json(&json!({"key":key}))
+        };
+        still_allowed()?;
+        return Ok(save
+            .send()
+            .await
+            .is_ok_and(|answer| answer.status().is_success())
+            .then_some(()));
+    }
+
     let mut cleared = false;
     for connection in integration["connections"].as_array().into_iter().flatten() {
         if connection["type"] != "credential" {
@@ -1203,16 +1109,15 @@ async fn opencode_logout_to(
             continue;
         };
         still_allowed()?;
-        if let Ok(answer) = client
-            .delete(format!("{base}/api/credential/{cred_id}"))
-            .basic_auth("opencode", Some(&password))
-            .query(&[("directory", &directory)])
-            .send()
-            .await
+        if request(
+            reqwest::Method::DELETE,
+            &format!("/api/credential/{cred_id}"),
+        )
+        .send()
+        .await
+        .is_ok_and(disconnected)
         {
-            if answer.status().is_success() || answer.status() == reqwest::StatusCode::NOT_FOUND {
-                cleared = true;
-            }
+            cleared = true;
         }
     }
     if !cleared {
@@ -1224,18 +1129,9 @@ async fn opencode_logout_to(
             (reqwest::Method::DELETE, "/api/integration/opencode/connect"),
         ] {
             still_allowed()?;
-            if let Ok(answer) = client
-                .request(method, format!("{base}{path}"))
-                .basic_auth("opencode", Some(&password))
-                .query(&[("directory", &directory)])
-                .send()
-                .await
-            {
-                if answer.status().is_success() || answer.status() == reqwest::StatusCode::NOT_FOUND
-                {
-                    cleared = true;
-                    break;
-                }
+            if request(method, path).send().await.is_ok_and(disconnected) {
+                cleared = true;
+                break;
             }
         }
     }

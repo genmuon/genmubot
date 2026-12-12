@@ -306,7 +306,7 @@ fn choosing_model_updates_typed_metadata_and_preserves_text_after_caret() {
 }
 
 #[test]
-fn a_team_member_can_mention_a_company_model_for_this_message() {
+fn only_a_members_personal_bot_can_mention_a_company_model_for_this_message() {
     let mut c = Catalog::new();
     c.bot["team"] = json!({"role":"member"});
     c.bot["computer"] = json!("admins-computer");
@@ -318,6 +318,10 @@ fn a_team_member_can_mention_a_company_model_for_this_message() {
     let called = trigger("@模型", None, &c.scope).unwrap();
     let mut context = c.context(None, false);
     assert!(choices(&called, &context, None, None).is_empty());
+    context.company_models = true;
+    assert!(choices(&called, &context, None, None).is_empty());
+    c.bot["team"] = Value::Null;
+    let mut context = c.context(None, false);
     context.company_models = true;
     let rows = choices(&called, &context, None, None);
     assert_eq!(rows.len(), 2);

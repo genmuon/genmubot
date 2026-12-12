@@ -1473,7 +1473,7 @@ fn update_form(s: &State, form: &UpdateDraft, k: &Kit) -> (El, Option<El>) {
 fn button_for(
     s: &State,
     k: &Kit,
-    key: impl Into<String>,
+    key: impl rune::memo::IntoMemoKey,
     label: String,
     press: impl Fn(&mut State) + 'static,
 ) -> El {
@@ -1483,7 +1483,7 @@ fn button_for(
 fn submit_button(
     s: &State,
     k: &Kit,
-    key: impl Into<String>,
+    key: impl rune::memo::IntoMemoKey,
     label: String,
     operation: Option<Operation>,
 ) -> El {

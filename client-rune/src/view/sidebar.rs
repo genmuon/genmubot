@@ -1,5 +1,7 @@
 //! Floating Bot panel and the independent owner bar.
 use super::*;
+use crate::model::BotStatus;
+use std::rc::Rc;
 
 pub fn open_new_bot(s: &mut State) {
     if super::quota::at_limit(s, "bots") {
@@ -346,7 +348,7 @@ enum Contact {
     /// A group that folds: its id, name, hidden unread news and hidden approval count.
     Group(String, String, bool, u64),
     Team {
-        rows: Vec<Contact>,
+        rows: Rc<Vec<Contact>>,
         pinned: Vec<usize>,
     },
     Bot(usize),
@@ -363,43 +365,39 @@ enum Contact {
 /// The sidebar group key that collapses the desktop waiting approvals tray.
 const WAITING_TRAY_GROUP: &str = "waiting-approvals-tray";
 
+/// Some reviewers can decide an approval here but cannot open its author's private thread.
+fn approval_outside_chat(s: &State, action: &Value) -> bool {
+    !action["author"].is_null()
+        && s.bots.iter().any(|bot| {
+            bot["id"] == action["bot_id"]
+                && bot["team"]["private"] == true
+                && crate::model::chat_only(bot)
+        })
+}
+
 pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
-    let mut bots: Vec<usize> = s
-        .bots
-        .iter()
-        .enumerate()
-        .filter(|(_, b)| {
-            b["hidden"] != true && !super::quota::sleeping(s, b["id"].as_str().unwrap_or_default())
-        })
-        .map(|(i, _)| i)
-        .collect();
-    let asleep: Vec<usize> = (0..s.bots.len())
-        .filter(|&i| {
-            s.bots[i]["hidden"] != true
-                && super::quota::sleeping(s, s.bots[i]["id"].as_str().unwrap_or_default())
-        })
-        .collect();
-    let hidden: Vec<usize> = (0..s.bots.len())
-        .filter(|&i| s.bots[i]["hidden"] == true)
-        .collect();
-    // Every Bot hidden reads as none: the list still offers to make one.
-    let empty = bots.is_empty() && asleep.is_empty();
-    // Every awake Bot the list shows, pinned ones included.
-    let visible = bots.len();
-    bots.sort_by_key(|i| s.bots[*i]["main"] != true);
-    let pinned: Vec<usize> = bots
-        .iter()
-        .copied()
-        .filter(|i| s.bots[*i]["pinned"] == true)
-        .collect();
+    let (mut bots, mut pinned, mut asleep, mut hidden) = (vec![], vec![], vec![], vec![]);
+    for (i, bot) in s.bots.iter().enumerate() {
+        if bot["hidden"] == true {
+            hidden.push(i);
+        } else if super::quota::sleeping(s, bot["id"].as_str().unwrap_or_default()) {
+            asleep.push(i);
+        } else if bot["pinned"] == true {
+            pinned.push(i);
+        } else {
+            bots.push(i);
+        }
+    }
+    let visible = bots.len() + pinned.len();
+    let empty = visible == 0 && asleep.is_empty();
+    for group in [&mut bots, &mut pinned] {
+        group.sort_by_key(|i| s.bots[*i]["main"] != true);
+    }
     super::motion::observe_pins(s, pinned.iter().filter_map(|&i| s.bots[i]["id"].as_str()));
-    bots.retain(|i| !pinned.contains(i));
-    let needs = |i: &usize| {
-        pending_count(&s.bots[*i]) > 0
-            || (s.bots[*i]["unread"] == true
-                && s.bots[*i]["unread_failed"].as_bool().unwrap_or_else(|| {
-                    !s.bots[*i]["team"].is_object() && s.bots[*i]["last_failed"] == true
-                }))
+    let needs = |i: &usize| match bot_status(&s.bots[*i]) {
+        Some(BotStatus::Waiting) => true,
+        Some(BotStatus::Failed) => s.bots[*i]["unread"] == true,
+        _ => false,
     };
     let is_team = |i: &usize| s.bots[*i]["team"].is_object();
     let (team_pinned, pinned): (Vec<_>, Vec<_>) = pinned.into_iter().partition(is_team);
@@ -412,16 +410,7 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
     // to it. If its Bot is elsewhere in the list, the card comes first and names the Bot.
     let home = |n: usize| s.waiting[n]["home"].as_str().unwrap_or("");
     let rowed = |n: usize| waiting.iter().any(|i| s.bots[*i]["id"] == home(n));
-    // A head decides a private team Bot's cards here too: they are in others' conversations.
-    let elsewhere = |n: &usize| {
-        let action = &s.waiting[*n];
-        !action["author"].is_null()
-            && s.bots.iter().any(|bot| {
-                bot["id"] == action["bot_id"]
-                    && bot["team"]["private"] == true
-                    && crate::model::chat_only(bot)
-            })
-    };
+    let elsewhere = |n: &usize| approval_outside_chat(s, &s.waiting[*n]);
     let cards: Vec<usize> = (0..s.waiting.len())
         .filter(|n| narrow || elsewhere(n))
         .collect();
@@ -468,15 +457,6 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
     // Team Bots stay above personal groups. With multiple scopes, Whole company comes first
     // and Not shared (admins only) comes last.
     if !team.is_empty() || !team_pinned.is_empty() {
-        let of = |i: &usize| {
-            let team = &s.bots[*i]["team"];
-            let id = team["department"].as_str().map(str::to_owned);
-            let name = team["department_name"].as_str().unwrap_or_default();
-            (id, name.to_owned())
-        };
-        let mut departments: Vec<(Option<String>, String)> = team.iter().map(of).collect();
-        departments.sort_by_key(|(id, _)| (id.is_none(), id.clone()));
-        departments.dedup_by(|a, b| a.0 == b.0);
         let unread = |members: &[usize]| members.iter().any(|i| s.bots[*i]["unread"] == true);
         let pending = |members: &[usize]| {
             members
@@ -497,18 +477,27 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
             news,
             approvals,
         )];
-        for (department, name) in departments.iter().filter(|_| !folded) {
-            let members: Vec<usize> = team
-                .iter()
-                .copied()
-                .filter(|i| of(i).0 == *department)
-                .collect();
-            let id = format!("{TEAM_GROUP}-{}", department.as_deref().unwrap_or("none"));
-            let folded = departments.len() > 1 && s.folded_groups.contains(&id);
-            if departments.len() > 1 {
-                let name = match department.as_deref() {
+        let mut departments = std::collections::BTreeMap::new();
+        if !folded {
+            for i in team {
+                let id = s.bots[i]["team"]["department"].as_str();
+                departments
+                    .entry((id.is_none(), id))
+                    .or_insert_with(Vec::new)
+                    .push(i);
+            }
+        }
+        let headed = departments.len() > 1;
+        for ((_, department), members) in departments {
+            let id = format!("{TEAM_GROUP}-{}", department.unwrap_or("none"));
+            let folded = headed && s.folded_groups.contains(&id);
+            if headed {
+                let name = s.bots[members[0]]["team"]["department_name"]
+                    .as_str()
+                    .unwrap_or_default();
+                let name = match department {
                     Some("") => tr("全公司"),
-                    Some(_) if !name.is_empty() => name.clone(),
+                    Some(_) if !name.is_empty() => name.to_owned(),
                     _ => tr("不共享"),
                 };
                 let approvals = if folded { pending(&members) } else { 0 };
@@ -530,7 +519,7 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
             }
         }
         contacts_rows.push(Contact::Team {
-            rows,
+            rows: Rc::new(rows),
             pinned: team_pinned,
         });
     }
@@ -573,21 +562,8 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
             contacts_rows.extend(hidden.iter().copied().map(Contact::Hidden));
         }
     }
-    let count = contacts_rows.len();
-    let contacts_rows = std::rc::Rc::new(contacts_rows);
-    let keys = std::rc::Rc::clone(&contacts_rows);
-    let shown = std::rc::Rc::clone(&contacts_rows);
-    let row_kit = k.clone();
-    let list = col()
-        .key("bot-rows")
-        .growth(GrowthSpec::default())
-        .gap(2.0)
-        .virtual_rows(
-            count,
-            44.0,
-            move |s: &State, i| Cow::Owned(contact_key(s, &keys[i])),
-            move |s: &State, i| contact_row(s, &row_kit, narrow, width, &contacts_rows[i]),
-        );
+    let shown = Rc::new(contacts_rows);
+    let list = contact_list(Rc::clone(&shown), k, narrow, width, 0).key("bot-rows");
     // An offscreen heading keeps the rect it was last drawn at; only those in view take a drop.
     let list = list.on_visible_rows(move |s: &mut State, rows| {
         s.bot_groups_shown = shown[rows.start.min(shown.len())..rows.end.min(shown.len())]
@@ -727,6 +703,19 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
     dock
 }
 
+// The team card shares the outer scroll viewport. Its heading and pins precede
+// the virtual rows so the card keeps its continuous outline and only visible Bots mount.
+fn contact_list(rows: Rc<Vec<Contact>>, k: &Kit, narrow: bool, width: f32, start: usize) -> El {
+    let keys = Rc::clone(&rows);
+    let kit = k.clone();
+    super::virtual_column().gap(2.0).virtual_rows(
+        rows.len() - start,
+        ROW,
+        move |s: &State, i| Cow::Owned(contact_key(s, &keys[start + i])),
+        move |s: &State, i| contact_row(s, &kit, narrow, width, &rows[start + i]),
+    )
+}
+
 /// Inside a workbench handed over by a colleague: whose it is, and the way back to one's own.
 fn guest_banner(s: &State, k: &Kit) -> Option<El> {
     let user = s.team().filter(|team| team["guest"] == true)?["user"]
@@ -804,10 +793,9 @@ fn contact_row(s: &State, k: &Kit, narrow: bool, width: f32, contact: &Contact) 
                 .radius(crate::theme::radius::SM)
                 .fill(k.c.bg_accent.alpha(if folded { 0.14 } else { 0.10 }))
                 .border(1.0, k.c.bg_accent.alpha(0.42));
-            let mut rows = rows
-                .iter()
-                .map(|row| contact_row(s, k, narrow, width, row).key(contact_key(s, row)));
-            card = card.children(rows.next());
+            let heading = &rows[0];
+            card =
+                card.child(contact_row(s, k, narrow, width, heading).key(contact_key(s, heading)));
             if !folded {
                 card = card
                     .pb(2.0)
@@ -815,7 +803,9 @@ fn contact_row(s: &State, k: &Kit, narrow: bool, width: f32, contact: &Contact) 
                         pinned_grid(s, k, width - 4.0, pinned)
                             .map(|grid| grid.key("team-pinned-bots")),
                     )
-                    .children(rows);
+                    .children((rows.len() > 1).then(|| {
+                        contact_list(Rc::clone(rows), k, narrow, width, 1).key("team-bot-rows")
+                    }));
             }
             card
         }
@@ -1323,7 +1313,7 @@ fn pinned_grid(s: &State, k: &Kit, width: f32, pinned: &[usize]) -> Option<El> {
                 )
                 .on_press(move |s: &mut State| {
                     s.panel = None;
-                    s.select_bot(id.clone());
+                    select_status_bot(s, &id);
                 })
                 .on_secondary_press(move |s: &mut State, p, _| {
                     super::bot_menu::open(s, &menu_id);
@@ -1444,16 +1434,9 @@ fn face(s: &State, bot: &Value, size: f32, k: &Kit) -> El {
 
 /// A working Bot's dance for a `face` of `size`, wherever that face is drawn.
 pub(crate) fn dance(face: El, size: f32) -> El {
-    let step =
-        |period: f64, from: [f32; 2], to: [f32; 2], easing: &'static [[f32; 2]]| rune::LoopSpec {
-            period,
-            delay: 0.0,
-            kind: rune::LoopKind::SlideEased {
-                from,
-                to,
-                easing: rune::Easing::Piecewise(easing),
-            },
-        };
+    let step = |period, from, to, easing| {
+        rune::LoopSpec::slide(period, from, to).easing(rune::Easing::Piecewise(easing))
+    };
     let (hop, sway) = (size * 0.2, size * 0.14);
     el().key("bot-dancing")
         .child(
@@ -1536,6 +1519,83 @@ fn carry(line: El, bot: &Value) -> El {
     )
 }
 
+pub(super) fn bot_status(bot: &Value) -> Option<BotStatus> {
+    if bot["sleeping"] == true {
+        None
+    } else if pending_count(bot) > 0 {
+        Some(BotStatus::Waiting)
+    } else if busy(bot) {
+        Some(BotStatus::Working)
+    } else if bot["unread_failed"]
+        .as_bool()
+        .unwrap_or_else(|| !bot["team"].is_object() && bot["last_failed"] == true)
+    {
+        Some(BotStatus::Failed)
+    } else {
+        None
+    }
+}
+
+/// Follow only thread IDs visible to the reader. An absent destination keeps the last open tab.
+pub(super) fn select_status_bot(s: &mut State, id: &str) {
+    let Some(bot) = s.bots.iter().find(|bot| bot["id"] == id) else {
+        return;
+    };
+    let tab = match bot_status(bot) {
+        Some(BotStatus::Waiting) => s
+            .waiting_questions
+            .iter()
+            .chain(&s.waiting)
+            .find(|action| {
+                let home = action["home"]
+                    .as_str()
+                    .filter(|home| !home.is_empty())
+                    .or_else(|| action["bot_id"].as_str());
+                home == Some(id)
+                    && !approval_outside_chat(s, action)
+                    && action["can_decide"] != false
+                    && action["status"]
+                        .as_str()
+                        .is_none_or(|status| status == "pending")
+            })
+            .map(|action| action["thread"].as_str().map(str::to_owned)),
+        Some(BotStatus::Failed) => bot
+            .get("unread_tab")
+            .map(|tab| tab.as_str().map(str::to_owned)),
+        _ => None,
+    };
+    if let Some(thread) = tab {
+        s.select_bot_and_thread(id, thread.as_deref());
+    } else {
+        s.select_bot(id.to_owned());
+    }
+}
+
+fn bot_subtitle(bot: &Value) -> String {
+    match bot_status(bot) {
+        Some(BotStatus::Waiting) => {
+            genmubot_client_core::i18n::t("{0} 项等你处理", &[&pending_count(bot).to_string()])
+        }
+        // A team work preview can describe another conversation. Only use its scoped activity flag.
+        Some(BotStatus::Working) => bot["work_preview"]
+            .as_str()
+            .filter(|text| !bot["team"].is_object() && !text.is_empty())
+            .map(|text| crate::presentation::redact_text(text, &[]))
+            .unwrap_or_else(|| tr("工作中")),
+        Some(BotStatus::Failed) => tr("没有完成，点开看看"),
+        None => bot["last_message_preview"]
+            .as_str()
+            .or_else(|| {
+                bot["last_preview"]
+                    .as_str()
+                    .filter(|_| bot["team"]["private"] != true)
+            })
+            .filter(|text| !text.is_empty())
+            .map(|text| crate::presentation::redact_text(text, &[]))
+            .unwrap_or_else(|| tr("还没有消息")),
+    }
+}
+
 fn bot_row(s: &State, bot: &Value, k: &Kit, draggable: bool) -> El {
     let id = bot["id"].as_str().unwrap_or("").to_owned();
     let menu_id = id.clone();
@@ -1543,28 +1603,7 @@ fn bot_row(s: &State, bot: &Value, k: &Kit, draggable: bool) -> El {
     let anchor_id = format!("bot-{id}");
     let selected = s.selected.as_deref() == Some(&id);
     let name = bot["name"].as_str().unwrap_or("Bot");
-    let subtitle = if let Some(message) = bot["last_message_preview"].as_str() {
-        Cow::Owned(if message.is_empty() {
-            tr("还没有消息")
-        } else {
-            crate::presentation::redact_text(message, &[])
-        })
-    } else if bot["team"]["private"] == true {
-        // Older workbenches only supply the shared conversation's preview.
-        Cow::Owned(tr("还没有消息"))
-    } else if let Some(words) = bot["work_preview"].as_str().filter(|text| !text.is_empty()) {
-        Cow::Borrowed(words)
-    } else if busy(bot) && bot["sleeping"] != true {
-        Cow::Owned(tr("工作中"))
-    } else if bot["last_failed"] == true {
-        Cow::Owned(tr("没有完成，点开看看"))
-    } else {
-        bot["last_preview"]
-            .as_str()
-            .filter(|preview| !preview.is_empty())
-            .map(Cow::Borrowed)
-            .unwrap_or_else(|| Cow::Owned(tr("还没有消息")))
-    };
+    let subtitle = bot_subtitle(bot);
     let avatar = super::bot_pulls::watch(
         s,
         el().size(AVATAR, AVATAR)
@@ -1600,7 +1639,7 @@ fn bot_row(s: &State, bot: &Value, k: &Kit, draggable: bool) -> El {
                         .max_lines(1),
                 )
                 .child(
-                    text(subtitle.as_ref())
+                    text(subtitle)
                         .font(font(k, 12.0, 400.0).lh(line(k, 16.8)))
                         .color(k.c.text_muted)
                         .max_lines(1),
@@ -1608,7 +1647,7 @@ fn bot_row(s: &State, bot: &Value, k: &Kit, draggable: bool) -> El {
         )
         .on_press(move |s: &mut State| {
             s.panel = None;
-            s.select_bot(id.clone());
+            select_status_bot(s, &id);
         })
         .on_secondary_press(move |s: &mut State, p, _| {
             super::bot_menu::open(s, &menu_id);
@@ -2062,6 +2101,39 @@ mod tests {
         rt.frame(0.0);
     }
 
+    #[test]
+    fn team_roster_scrolls_inside_the_card_and_keeps_the_following_personal_rows() {
+        let mut s = State::default();
+        crate::fixtures::chat(&mut s);
+        s.bots.extend((0..300).map(|i| {
+            json!({
+                "id":format!("shared-{i}"), "name":format!("Shared {i}"),
+                "team":{"department":if i < 150 {""} else {"ops"}, "department_name":"Ops"}
+            })
+        }));
+        let mut rt = Runtime::new(s, view, (1280., 800.), Env::new(false, 1.));
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        assert!(rt.find("bot-shared-0").is_some());
+        assert!(rt.find("bot-shared-299").is_none());
+        tap(&mut rt, "group-team");
+        assert!(rt.find("bot-shared-0").is_none());
+        assert!(rt.find("bot-fixture-work").is_some());
+        tap(&mut rt, "group-team");
+        rt.update(|_, tx| tx.scroll_to_bottom_instant("bot-scroll"));
+        for _ in 0..4 {
+            rt.frame(0.);
+            rt.settle_all();
+        }
+        assert!(rt.find("bot-fixture-work").is_some());
+        assert!(rt.find("bot-shared-0").is_none());
+        tap(&mut rt, "bot-shared-299");
+        assert_eq!(rt.state.selected.as_deref(), Some("shared-299"));
+        tap(&mut rt, "bot-fixture-work");
+        assert_eq!(rt.state.selected.as_deref(), Some("fixture-work"));
+    }
+
     fn waiting_state() -> State {
         let mut s = State {
             fixture: true,
@@ -2106,6 +2178,32 @@ mod tests {
             }
         ]));
         s
+    }
+
+    #[test]
+    fn bot_status_opens_the_visible_task_thread_or_the_remembered_tab() {
+        let mut s = waiting_state();
+        s.thread_of.insert("beta".into(), "previous".into());
+        select_status_bot(&mut s, "beta");
+        assert_eq!(s.thread.as_deref(), Some("thread-42"));
+        s.waiting[1]["can_decide"] = false.into();
+        s.select_thread(Some("other".into()));
+        select_status_bot(&mut s, "beta");
+        assert_eq!(s.thread.as_deref(), Some("other"));
+        s.waiting[1]["can_decide"] = true.into();
+        s.waiting[1]["author"] = json!({"user":"another-member"});
+        s.bots[1]["team"] = json!({"role":"member","private":true});
+        select_status_bot(&mut s, "beta");
+        assert_eq!(s.thread.as_deref(), Some("other"));
+        s.bots[1]["pending_actions"] = 0.into();
+        s.bots[1]["unread_failed"] = true.into();
+        s.bots[1]["unread_tab"] = "failed-tab".into();
+        select_status_bot(&mut s, "beta");
+        assert_eq!(s.thread.as_deref(), Some("failed-tab"));
+        s.bots[1]["working"] = true.into();
+        s.select_thread(Some("active".into()));
+        select_status_bot(&mut s, "beta");
+        assert_eq!(s.thread.as_deref(), Some("active"));
     }
 
     #[test]

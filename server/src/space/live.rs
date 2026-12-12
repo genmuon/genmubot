@@ -1139,14 +1139,14 @@ pub fn viewer(client: &str, name: &str) -> Result<(String, String), ApiError> {
 /// Where a change landed, as a caret for the one who made it: in a page, around the words that
 /// changed; in a table, the first cell that did.
 fn written_at(kind: Kind, before: &str, doc: &collab::yrs::Doc) -> Value {
-    let after = collab::text(doc, kind);
     if kind == Kind::Table {
-        let (Ok(old), Ok(new)) = (collab::table::parse(before), collab::table::parse(&after))
-        else {
+        let Ok(old) = collab::table::parse(before) else {
             return Value::Null;
         };
+        let by_id: HashMap<_, _> = old.rows.iter().map(|r| (r.id.as_str(), r)).collect();
+        let new = collab::table::read(doc);
         for row in &new.rows {
-            let was = old.rows.iter().find(|r| r.id == row.id);
+            let was = by_id.get(row.id.as_str()).copied();
             if was.is_some_and(|w| w.cells == row.cells) {
                 continue;
             }
@@ -1159,6 +1159,7 @@ fn written_at(kind: Kind, before: &str, doc: &collab::yrs::Doc) -> Value {
         }
         return Value::Null;
     }
+    let after = collab::text(doc, kind);
     let start = before
         .char_indices()
         .zip(after.chars())
@@ -1203,6 +1204,22 @@ pub fn end_now(session: &Session) {
 mod property_tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn table_caret_follows_row_ids_after_reordering() {
+        let before = r#"{"fields":[{"id":"f"}],"rows":[{"id":"a","f":"a"},{"id":"b","f":"b"}]}"#;
+        let doc = collab::load(Kind::Table, before).unwrap();
+        let mut table = collab::table::read(&doc);
+        table.rows.reverse();
+        collab::table::write(&doc, &table);
+        assert_eq!(written_at(Kind::Table, before, &doc), Value::Null);
+        table.rows[1].cells.insert("f".into(), json!("edited"));
+        collab::table::write(&doc, &table);
+        assert_eq!(
+            written_at(Kind::Table, before, &doc),
+            json!({"row":"a", "field":"f"})
+        );
+    }
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(32))]

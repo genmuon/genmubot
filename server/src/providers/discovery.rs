@@ -405,23 +405,12 @@ pub(super) fn parse_claude(init: &Value) -> Vec<Value> {
             } else {
                 json!([])
             };
-            if m["value"] == "default" {
-                model(
-                    Value::Null,
-                    &json!("默认"),
-                    &m["description"],
-                    efforts,
-                    speeds,
-                )
+            let (id, name) = if m["value"] == "default" {
+                (Value::Null, "默认".into())
             } else {
-                model(
-                    m["value"].clone(),
-                    &claude_model_name(m),
-                    &m["description"],
-                    efforts,
-                    speeds,
-                )
-            }
+                (m["value"].clone(), claude_model_name(m))
+            };
+            model(id, name, m["description"].clone(), efforts, speeds)
         })
         .collect()
 }
@@ -621,27 +610,22 @@ fn account_email(value: &Value, keys: &[&str]) -> Option<String> {
             .map(str::to_owned)
     })
 }
+fn simple_model(id: Value, name: &str) -> Value {
+    model(id, name.into(), "".into(), json!([]), json!([]))
+}
 /// A CLI that lists models also runs with none chosen.
-fn with_default(models: Vec<Value>) -> Vec<Value> {
-    if models.is_empty() {
-        return models;
+fn with_default(mut models: Vec<Value>) -> Vec<Value> {
+    if !models.is_empty() {
+        models.insert(0, simple_model(Value::Null, "默认"));
     }
-    let default = model(
-        Value::Null,
-        &json!("默认"),
-        &json!(""),
-        json!([]),
-        json!([]),
-    );
-    [vec![default], models].concat()
+    models
 }
 /// `agent models` prints one `id - Name` line each, and no JSON form is documented.
 pub(super) fn parse_cursor(text: &str) -> Vec<Value> {
     let listed = text.lines().filter_map(|line| {
         let (id, name) = line.trim().split_once(" - ")?;
         let name = name.split(" (").next()?.trim();
-        bot_config::valid_choice(id)
-            .then(|| model(json!(id), &json!(name), &json!(""), json!([]), json!([])))
+        bot_config::valid_choice(id).then(|| simple_model(id.into(), name))
     });
     with_default(listed.collect())
 }
@@ -652,8 +636,6 @@ pub(super) async fn cursor_models(a: &crate::App) -> Vec<Value> {
         _ => Vec::new(),
     }
 }
-/// The efforts `agy --effort` takes, in order.
-const ANTIGRAVITY_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 /// `agy models` lists the available models (`id<TAB>name`), each once per effort
 /// (`gemini-4-neon-high<TAB>Gemini 4 Neon (High)`). Those become one model with its efforts, which
 /// `--model gemini-4-neon --effort high` runs. A successful nonempty listing demonstrates CLI
@@ -674,30 +656,24 @@ pub(super) fn parse_antigravity(text: &str) -> Vec<Value> {
             .and_then(|(base, effort)| {
                 let effort = effort.to_ascii_lowercase();
                 let base_id = id.strip_suffix(&format!("-{effort}"))?;
-                ANTIGRAVITY_EFFORTS
+                LEVELS
                     .contains(&effort.as_str())
                     .then_some((base_id, base, effort))
             });
         let Some((base_id, base, effort)) = split else {
-            models.push(model(
-                json!(id),
-                &json!(name),
-                &json!(""),
-                json!([]),
-                json!([]),
-            ));
+            models.push(simple_model(id.into(), name));
             continue;
         };
         match models.iter_mut().find(|m| m["id"] == base_id) {
             Some(listed) => {
                 let efforts = listed["efforts"].as_array_mut().expect("efforts");
                 efforts.push(json!(effort));
-                efforts.sort_by_key(|e| ANTIGRAVITY_EFFORTS.iter().position(|known| e == known));
+                efforts.sort_by_key(|e| LEVELS.iter().position(|known| e == known));
             }
             None => models.push(model(
-                json!(base_id),
-                &json!(base),
-                &json!(""),
+                base_id.into(),
+                base.into(),
+                "".into(),
                 json!([effort]),
                 json!([]),
             )),
@@ -726,7 +702,7 @@ pub(super) fn parse_opencode(text: &str) -> Vec<Value> {
         .lines()
         .map(str::trim)
         .filter(|id| id.contains('/') && bot_config::valid_choice(id))
-        .map(|id| model(json!(id), &json!(id), &json!(""), json!([]), json!([])));
+        .map(|id| simple_model(id.into(), id));
     with_default(listed.collect())
 }
 /// Some of OpenCode's free models train on what they're sent; a fresh install starts on one whose
@@ -790,12 +766,9 @@ pub async fn windows_opencode_ready(a: &App, executable: &std::path::Path) -> bo
 pub(super) async fn opencode_models(a: &App) -> Vec<Value> {
     if let Some(path) = readiness::windows_opencode() {
         if windows_opencode_ready(a, &path).await {
-            return vec![model(
-                json!(WINDOWS_OPENCODE_MODEL),
-                &json!("DeepSeek V4.1 Flash Free"),
-                &json!(""),
-                json!([]),
-                json!([]),
+            return vec![simple_model(
+                WINDOWS_OPENCODE_MODEL.into(),
+                "DeepSeek V4.1 Flash Free",
             )];
         }
     }
@@ -1006,8 +979,8 @@ pub(super) fn parse_codex(cache: &Value, config: &str) -> Vec<Value> {
         .map(|m| {
             model(
                 Value::Null,
-                &json!("默认"),
-                &m["display_name"],
+                "默认".into(),
+                m["display_name"].clone(),
                 efforts(m),
                 speeds(m),
             )
@@ -1016,8 +989,8 @@ pub(super) fn parse_codex(cache: &Value, config: &str) -> Vec<Value> {
         .chain(listed.iter().map(|m| {
             model(
                 m["slug"].clone(),
-                &m["display_name"],
-                &m["description"],
+                m["display_name"].clone(),
+                m["description"].clone(),
                 efforts(m),
                 speeds(m),
             )

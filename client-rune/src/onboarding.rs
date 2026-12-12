@@ -447,9 +447,9 @@ pub struct Onboarding {
     /// Waiting on the server list of an account with no primary and no teams: an empty one
     /// skips the server step.
     first_server: bool,
-    /// The free model's install finished: once the list shows it connected, go on as its
-    /// "Continue" would.
-    free_installed: bool,
+    /// Only advance after the refreshed catalogue confirms every selected CLI is ready.
+    setup_finished: bool,
+    customize: bool,
     /// A move of the primary to this computer: what the backend last said.
     moving: Value,
     /// The owner chose to replace the offline primary: the ways to do it are open.
@@ -891,7 +891,7 @@ impl Onboarding {
         self.finish_with(true);
     }
 
-    /// Completes first-run onboarding (`Phase::Look` / `Phase::Bot`) and signals the controller to
+    /// Completes first-run onboarding and signals the controller to
     /// carry the language, appearance, and developer mode choices into the initial preferences.
     fn finish_new_setup(&mut self) {
         self.finish_with(false);
@@ -1193,7 +1193,7 @@ impl Onboarding {
                 .filter_map(|id| self.providers.iter().find(|item| item["id"] == *id))
         };
         picked()
-            .find(|item| item["installed"] != true || item["signed_in"] != true)
+            .find(|item| !connected_cli(item))
             .or_else(|| picked().next())
     }
 
@@ -1217,7 +1217,7 @@ impl Onboarding {
             .providers
             .iter()
             .filter(|item| item["id"] != "opencode")
-            .filter(|item| item["installed"] == true && item["signed_in"] == true)
+            .filter(|item| connected_cli(item))
             .filter_map(|item| item["id"].as_str().map(str::to_owned))
             .collect();
         if self.picked.is_empty() {
@@ -1255,7 +1255,7 @@ impl Onboarding {
         self.clear_vendor_draft();
         self.provider = Some(provider.clone());
         self.vendor = None;
-        if item["installed"] == true && item["signed_in"] == true {
+        if connected_cli(&item) {
             let model = (self.platform == "windows" && provider == "opencode")
                 .then(|| item["models"][0]["id"].as_str().map(str::to_owned))
                 .flatten();
@@ -1265,7 +1265,7 @@ impl Onboarding {
                     .as_deref()
                     .is_none_or(|model| self.main["model"] == model)
             {
-                self.look_step();
+                self.models_done();
             } else if let Some(bot) = self.main["id"].as_str() {
                 self.call(Call::SetProvider {
                     bot: bot.to_owned(),
@@ -1380,8 +1380,27 @@ impl Onboarding {
         })
     }
 
+    fn needs_file_consent(&self) -> bool {
+        self.requires_full && self.main["access"] != "full"
+    }
+
+    fn models_done(&mut self) {
+        if self.customize {
+            self.look_step();
+        } else if self.needs_file_consent() {
+            // Skip decoration, never the explicit Windows file-access choice.
+            self.bot_step();
+            self.stage = BotStage::Details;
+        } else {
+            self.vendor_open = false;
+            self.clear_vendor_draft();
+            self.finish_new_setup();
+        }
+    }
+
     fn look_step(&mut self) {
         self.phase = Phase::Look;
+        self.customize = true;
         self.vendor_open = false;
         self.clear_vendor_draft();
         self.info = None;
@@ -1406,7 +1425,7 @@ impl Onboarding {
             && name.chars().count() <= 40
             && self.look.valid()
             // Windows only runs Full access bots (server runner.rs), so the box is required there.
-            && (!self.requires_full || self.main["access"] == "full" || self.allow_full)
+            && (!self.needs_file_consent() || self.allow_full)
     }
 
     fn save_bot(&mut self) {
@@ -1463,6 +1482,9 @@ impl Onboarding {
                 if matches!(kind, Kind::BrowserStatus | Kind::BrowserCancel) {
                     self.browser = None;
                     self.phase = Phase::Login;
+                }
+                if matches!(kind, Kind::Providers) {
+                    self.setup_finished = false;
                 }
                 if matches!(kind, Kind::Start) {
                     self.phase = Phase::Login;
@@ -1716,6 +1738,8 @@ impl Onboarding {
                 self.requires_full = value["requires_full"] == true;
                 self.platform = value["platform"].as_str().unwrap_or("").into();
                 self.phase = Phase::Models;
+                self.setup_finished = false;
+                self.customize = false;
                 self.provider = None;
                 self.vendor = None;
                 self.own_models = None;
@@ -1764,6 +1788,13 @@ impl Onboarding {
                         .and_then(|item| item["id"].as_str().map(str::to_owned));
                 }
                 let providers = &self.providers;
+                let selection_ready = std::mem::take(&mut self.setup_finished)
+                    && !self.picked.is_empty()
+                    && self.picked.iter().all(|id| {
+                        providers
+                            .iter()
+                            .any(|item| item["id"] == *id && connected_cli(item))
+                    });
                 self.picked
                     .retain(|id| providers.iter().any(|item| item["id"] == *id));
                 if self.picked.is_empty() {
@@ -1776,13 +1807,7 @@ impl Onboarding {
                             .map(str::to_owned),
                     );
                 }
-                if std::mem::take(&mut self.free_installed)
-                    && self.next_model().is_some_and(|item| {
-                        item["id"] == "opencode"
-                            && item["installed"] == true
-                            && item["signed_in"] == true
-                    })
-                {
+                if selection_ready {
                     self.model_action();
                 }
             }
@@ -1859,7 +1884,7 @@ impl Onboarding {
             Kind::SetProvider => {
                 self.main["provider"] = json!(self.provider);
                 self.main["vendor"] = json!(self.vendor);
-                self.look_step();
+                self.models_done();
             }
             Kind::Setup => {
                 self.job = value["job"].as_str().map(str::to_owned);
@@ -1881,10 +1906,7 @@ impl Onboarding {
             }
             Kind::Job { .. } => match value["stage"].as_str() {
                 None | Some("done" | "failed") => {
-                    self.free_installed = value["stage"] == "done"
-                        && value["error"].is_null()
-                        && self.own_models == Some(true)
-                        && self.provider.as_deref() == Some("opencode");
+                    self.setup_finished = value["stage"] == "done" && value["error"].is_null();
                     self.job = None;
                     self.cli_code = TextEdit::default().secure();
                     self.cli_submission = None;
@@ -1911,6 +1933,10 @@ impl Onboarding {
             Kind::SaveBot => self.finish_new_setup(),
         }
     }
+}
+
+fn connected_cli(item: &Value) -> bool {
+    item["installed"] == true && item["signed_in"] == true
 }
 
 /// The server's RFC 3339 resend time, as an instant on this machine's clock.
@@ -2033,28 +2059,21 @@ fn safe_area() -> [f32; 4] {
     [0.0; 4]
 }
 
-fn step_of(phase: &Phase) -> usize {
-    match phase {
-        Phase::Servers => 1,
-        Phase::Models => 2,
-        Phase::Look => 3,
-        Phase::Bot => 4,
-        _ => 0,
-    }
-}
-
 fn header(s: &State, k: &Kit, phase: &Phase) -> El {
-    let (total, step) = if s.onboarding.local_only {
-        (
-            3,
-            match phase {
-                Phase::Look => 1,
-                Phase::Bot => 2,
-                _ => 0,
-            },
-        )
+    let o = &s.onboarding;
+    let model_step = if o.local_only { 0 } else { 2 };
+    let extra = if o.customize || *phase == Phase::Look {
+        2
     } else {
-        (5, step_of(phase))
+        usize::from(o.needs_file_consent())
+    };
+    let total = model_step + 1 + extra;
+    let step = match phase {
+        Phase::Servers => 1,
+        Phase::Models => model_step,
+        Phase::Look => model_step + 1,
+        Phase::Bot => total - 1,
+        _ => 0,
     };
     let dots = row()
         .gap(5.0)
@@ -2192,7 +2211,7 @@ fn when(ready: bool, submit: fn(&mut State)) -> Option<fn(&mut State)> {
     ready.then_some(submit)
 }
 
-fn sub_heading(k: &Kit, value: impl Into<String>) -> El {
+fn sub_heading(k: &Kit, value: impl rune::el::IntoTextStr) -> El {
     text(value)
         .font(crate::theme::font(k, 16.0, 600.0).lh(22.0))
         .color(k.c.text_base)
@@ -2800,7 +2819,7 @@ fn model_row(k: &Kit, item: &Value, platform: &str, selected: bool, busy: bool) 
     } else {
         tr("已连接")
     };
-    let connected = item["installed"] == true && item["signed_in"] == true;
+    let connected = connected_cli(item);
     let mut row = row()
         .key(format!("onboarding-provider-{id}"))
         .role("checkbox")
@@ -2961,7 +2980,7 @@ fn bot_view(s: &State, k: &Kit, frame: El, notes: Vec<El>) -> El {
                 0.04,
             )),
     );
-    if o.requires_full && o.main["access"] != "full" {
+    if o.needs_file_consent() {
         let full_label = if o.local_only {
             "允许此 Bot 读写这台电脑上的文件"
         } else {
@@ -3007,6 +3026,9 @@ fn bot_view(s: &State, k: &Kit, frame: El, notes: Vec<El>) -> El {
         ),
         0.10,
     ));
+    if o.needs_file_consent() && !o.customize {
+        card = card.child(models_back(k, busy));
+    }
     let card = frame.child(card);
     col()
         .w_full()
@@ -3030,6 +3052,16 @@ fn bot_view(s: &State, k: &Kit, frame: El, notes: Vec<El>) -> El {
                 )
                 .enter_delay(0.1),
         )
+}
+
+fn models_back(k: &Kit, busy: bool) -> El {
+    actions([button(
+        k,
+        "onboarding-appearance-back",
+        &tr("返回模型设置"),
+        busy,
+        back_to_models,
+    )])
 }
 
 fn back_to_models(s: &mut State) {
@@ -3289,7 +3321,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
     let back = || {
         if o.local_only {
             button(k, "onboarding-skip-models", &tr("跳过"), busy, |s| {
-                s.onboarding.look_step();
+                s.onboarding.models_done();
             })
         } else {
             button(
@@ -3300,6 +3332,14 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
                 |s| s.onboarding.show_servers(),
             )
         }
+    };
+    let customize = || {
+        Checkbox::new(o.customize)
+            .label(tr("自定义外观和主 Bot"))
+            .disabled(busy)
+            .on_toggle(|s: &mut State| s.onboarding.customize = !s.onboarding.customize)
+            .build(k)
+            .key("onboarding-customize")
     };
     match o.phase {
         Phase::Starting => {
@@ -3757,7 +3797,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
                     "onboarding-skip-models",
                     &tr("稍后配置"),
                     busy,
-                    |s| s.onboarding.look_step(),
+                    |s| s.onboarding.models_done(),
                 ));
             }
             card = card
@@ -3782,6 +3822,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
                     |s| s.onboarding.choose_own(),
                 ))
                 .children(vendor_quick_entry(k, o, busy))
+                .child(customize())
                 .child(actions(footer));
         }
         Phase::Models => {
@@ -3796,12 +3837,14 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
                 let selected = o.picked.iter().any(|id| item["id"] == *id);
                 form = form.children(model_row(k, item, &o.platform, selected, busy));
             }
-            card = card.child(form);
+            card = card.child(form).child(customize());
             if let Some(provider) = o.next_model() {
                 let installed = provider["installed"] == true;
-                let connected = installed && provider["signed_in"] == true;
+                let connected = connected_cli(provider);
                 let name = provider["name"].as_str().unwrap_or("");
-                let action = if connected {
+                let action = if connected && !o.customize && !o.needs_file_consent() {
+                    tr("完成")
+                } else if connected {
                     tr("继续")
                 } else if !installed {
                     genmubot_client_core::i18n::t("安装并连接 {0}", &[name])
@@ -3840,7 +3883,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
                     "onboarding-skip-models",
                     &tr("稍后配置"),
                     busy,
-                    |s| s.onboarding.look_step(),
+                    |s| s.onboarding.models_done(),
                 ));
             }
             card = card.child(actions(footer));
@@ -3872,13 +3915,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
                         s.onboarding.bot_step();
                     },
                 ))
-                .child(actions([button(
-                    k,
-                    "onboarding-appearance-back",
-                    &tr("返回模型设置"),
-                    busy,
-                    back_to_models,
-                )]));
+                .child(models_back(k, busy));
         }
         Phase::Bot => {}
         Phase::Inactive => {}
@@ -5001,6 +5038,97 @@ mod tests {
     }
 
     #[test]
+    fn ready_models_skip_optional_steps_but_never_file_consent() {
+        for (requires_full, granted, customize) in [
+            (false, false, false),
+            (true, true, false),
+            (true, false, false),
+            (true, false, true),
+        ] {
+            let mut flow = Onboarding::fixture("models");
+            flow.session = Some(7);
+            flow.requires_full = requires_full;
+            flow.main["access"] = json!(if granted { "full" } else { "workspace" });
+            flow.customize = customize;
+            flow.model_action();
+            if customize {
+                assert!(flow.phase == Phase::Look);
+                assert!(flow.take_request().is_none());
+            } else if requires_full && !granted {
+                assert!(flow.phase == Phase::Bot && flow.stage == BotStage::Details);
+                assert!(!flow.allow_full && !flow.bot_ready());
+                flow.save_bot();
+                assert!(flow.take_request().is_none());
+            } else {
+                assert!(matches!(
+                    flow.take_request(),
+                    Some(Request::Complete { session: 7, bot, preserve_navigation: false }) if bot == "fixture-main"
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn signed_in_member_keeps_configured_team_workbench() {
+        let mut flow = Onboarding {
+            phase: Phase::Team,
+            session: Some(7),
+            account: Some("member".into()),
+            ..Default::default()
+        };
+        flow.reply(
+            Kind::TeamResume,
+            Ok(json!({"bots":[{"id":"work","main":true}]})),
+        );
+        assert!(matches!(
+            flow.take_request(),
+            Some(Request::Complete { session: 7, bot, preserve_navigation: true }) if bot == "work"
+        ));
+    }
+
+    #[test]
+    fn successful_setup_waits_for_all_selected_clis_before_opening_chat() {
+        for (present, signed_in) in [(true, true), (true, false), (false, false)] {
+            let mut flow = Onboarding::fixture("models");
+            flow.session = Some(7);
+            flow.job = Some("job-a".into());
+            flow.reply(
+                Kind::Job {
+                    job: "job-a".into(),
+                    session: Some(7),
+                },
+                Ok(json!({"id":"job-a","stage":"done"})),
+            );
+            assert!(matches!(
+                flow.take_request(),
+                Some(Request::Call {
+                    call: Call::Providers,
+                    ..
+                })
+            ));
+            let mut providers = vec![flow.providers[0].clone()];
+            if present {
+                providers.push(
+                    json!({"id":"claude", "enabled":true, "installed":true, "signed_in":signed_in}),
+                );
+            }
+            flow.reply(Kind::Providers, Ok(json!({"providers":providers})));
+            if signed_in {
+                assert!(matches!(
+                    flow.take_request(),
+                    Some(Request::Complete {
+                        preserve_navigation: false,
+                        ..
+                    })
+                ));
+            } else {
+                assert!(flow.phase == Phase::Models);
+                assert!(flow.take_request().is_none());
+            }
+        }
+    }
+
+    #[test]
     fn the_free_model_goes_on_by_itself_once_it_is_installed() {
         let mut o = Onboarding::fixture("models-choice");
         o.session = Some(7);
@@ -5025,12 +5153,18 @@ mod tests {
             Kind::Providers,
             Ok(json!({"providers":[{"id":"opencode","enabled":true,"installed":true,"signed_in":true}]})),
         );
-        let went_on = o.phase == Phase::Look
-            || matches!(
-                o.take_request(),
-                Some(Request::Call { call: Call::SetProvider { provider, .. }, .. }) if provider == "opencode"
-            );
-        assert!(went_on, "no second Continue click");
+        assert!(matches!(
+            o.take_request(),
+            Some(Request::Call { call: Call::SetProvider { provider, .. }, .. }) if provider == "opencode"
+        ));
+        o.reply(Kind::SetProvider, Ok(json!({})));
+        assert!(matches!(
+            o.take_request(),
+            Some(Request::Complete {
+                preserve_navigation: false,
+                ..
+            })
+        ));
 
         // A failed install, or one still not connected, waits for the owner.
         let mut o = Onboarding::fixture("models-choice");
@@ -5810,6 +5944,7 @@ mod tests {
             session: Some(7),
             phase: Phase::Models,
             main: json!({"id":"main","name":"Genmubot","provider":"codex","vendor":null,"main":true}),
+            account: Some("owner".into()),
             ..Onboarding::default()
         };
         // Only opencode-console present -> quick API key toggle stays hidden.
@@ -5952,14 +6087,15 @@ mod tests {
                 && model.as_deref() == Some("claude-sonnet-4-6")
         ));
 
-        // SetProvider finishes model step without any CLI install/login and enters appearance setup.
+        // A saved vendor can open the workbench directly, without another write to the Bot.
         rt.state.onboarding.reply(Kind::SetProvider, Ok(json!({})));
         assert_eq!(rt.state.onboarding.main["provider"], "claude");
         assert_eq!(rt.state.onboarding.main["vendor"], "anthropic");
-        assert!(rt.state.onboarding.phase == Phase::Look);
-        redraw(&mut rt);
-        press(&mut rt, "onboarding-appearance-next");
-        assert!(rt.state.onboarding.phase == Phase::Bot);
+        assert!(matches!(
+            rt.state.onboarding.take_request(),
+            Some(Request::Complete { session: 7, bot, preserve_navigation: false }) if bot == "main"
+        ));
+        assert!(rt.state.onboarding.vendor_key.text.is_empty());
     }
 
     #[test]
@@ -6233,6 +6369,7 @@ mod tests {
         );
         assert!(rt.find("onboarding-vendor-error").is_some());
 
+        press(&mut rt, "onboarding-customize");
         // Switching to LM Studio clears vendor_error, hides API Key UI, and connects with empty key.
         press(&mut rt, "onboarding-vendor-preset-lmstudio");
         assert_eq!(
@@ -6373,7 +6510,7 @@ mod tests {
         onboarding.reply(Kind::Providers, Ok(json!({"providers": [], "presets": []})));
 
         // Skipping models on OSS still completes cleanly into the workbench.
-        onboarding.finish();
+        onboarding.models_done();
         assert!(matches!(
             onboarding.take_request(),
             Some(Request::Complete {

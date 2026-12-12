@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use genmubot_client_core::collab::sheet::{self, Align, Book, Edit, Sheet, VAlign};
-use rune::{Color, El, GrowthSpec, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, row, text};
+use rune::{Color, El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, row, text};
 use rune_kit::{Kit, TextInput};
 use serde_json::Value;
 
@@ -465,7 +465,7 @@ fn go(s: &mut State, key: &str, to: (u32, u32), keep_anchor: bool, tx: &mut Tx) 
             doc.anchor = to;
         }
     }
-    tx.scroll_into_view(cell_key(to));
+    tx.scroll_into_view(format!("{}/{}", row_key(to.0), cell_key(to)));
 }
 
 fn range(doc: &Doc) -> (u32, u32, u32, u32) {
@@ -633,6 +633,10 @@ fn cleared(doc: &Doc, sheet: &Sheet) -> Vec<((u32, u32), String)> {
         .collect()
 }
 
+fn row_key(row: u32) -> String {
+    format!("sheet-row-{row}")
+}
+
 fn cell_key((r, c): (u32, u32)) -> String {
     format!("sheet-cell-{r}-{c}")
 }
@@ -736,14 +740,13 @@ pub(crate) fn view(s: &State, k: &Kit, key: &str, writable: bool) -> El {
         .scroll_margin(HEAD + 4.0)
         .child(top)
         .child(
-            col()
+            crate::view::virtual_column()
                 .key("sheet-rows")
                 .w(width)
-                .growth(GrowthSpec::default())
                 .virtual_rows(
                     count,
                     row_height,
-                    move |_: &State, i| Cow::Owned(format!("sheet-row-{}", keyed[i])),
+                    move |_: &State, i| Cow::Owned(row_key(keyed[i])),
                     move |_: &State, i| strip(&data2, Some(built[i])),
                 ),
         );
@@ -941,20 +944,22 @@ fn strip(d: &Data, r: Option<u32>) -> El {
     let h = r.map_or(HEAD, |r| sheet.height_of(r)).max(1.0);
     let lead_text = r.map_or_else(String::new, |r| (r + 1).to_string());
     let on = r.is_some_and(|r| (d.range.0..=d.range.2).contains(&r));
-    let mut left = row().h(h).fill(d.paper).sticky_left(0.0).child(
-        row()
-            .w(LEAD)
-            .h_full()
-            .center()
-            .fill(header_fill(d, on))
-            .child(
-                text(lead_text)
-                    .font(crate::theme::tnum(font(k, 12.0, 400.0)))
-                    .color(k.c.text_weak)
-                    .max_lines(1),
-            )
-            .child(lines(d, None, None)),
-    );
+    let lead = row()
+        .w(LEAD)
+        .h_full()
+        .center()
+        .fill(header_fill(d, on))
+        .child(
+            text(lead_text)
+                .font(crate::theme::tnum(font(k, 12.0, 400.0)))
+                .color(k.c.text_weak)
+                .max_lines(1),
+        );
+    let mut left = row()
+        .h(h)
+        .fill(d.paper)
+        .sticky_left(0.0)
+        .child(lines(lead, d, None, true));
     let mut rest = Vec::new();
     for (i, &c) in d.cols.iter().enumerate() {
         let one = match r {
@@ -968,7 +973,7 @@ fn strip(d: &Data, r: Option<u32>) -> El {
         }
     }
     row()
-        .key(r.map_or_else(|| "sheet-letters".to_owned(), |r| format!("sheet-line-{r}")))
+        .key(r.map_or_else(|| "sheet-letters".to_owned(), row_key))
         .w(d.width)
         .h(h)
         .child(left)
@@ -987,7 +992,7 @@ fn header_fill(d: &Data, on: bool) -> Color {
 fn letter(d: &Data, c: u32) -> El {
     let k = &d.kit;
     let on = (d.range.1..=d.range.3).contains(&c);
-    row()
+    let heading = row()
         .w(d.sheet().width_of(c))
         .h_full()
         .center()
@@ -997,50 +1002,49 @@ fn letter(d: &Data, c: u32) -> El {
                 .font(font(k, 12.0, 500.0))
                 .color(k.c.text_weak)
                 .max_lines(1),
-        )
-        .child(lines(d, None, None))
+        );
+    lines(heading, d, None, true)
 }
 
 /// A cell's right and bottom lines, its own borders where the file draws them.
-fn lines(d: &Data, borders: Option<[Option<u32>; 4]>, keep: Option<(bool, bool)>) -> El {
+fn lines(mut cell: El, d: &Data, borders: Option<[Option<u32>; 4]>, bottom: bool) -> El {
     let ink = |i: usize| {
         borders
             .and_then(|b| b[i])
             .and_then(|rgb| crate::theme::parse(&format!("#{rgb:06x}")))
     };
-    let (right, bottom) = keep.unwrap_or((true, true));
-    let mut lines = el()
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .a11y_hidden();
-    if right {
-        lines = lines.child(
-            el().pin(None, Some(0.0), Some(0.0), Some(0.0))
-                .w(1.0)
-                .fill(ink(1).unwrap_or(d.edge)),
-        );
-    }
+    let edge = || el().a11y_hidden();
+    cell = cell.child(
+        edge()
+            .pin(None, Some(0.0), Some(0.0), Some(0.0))
+            .w(1.0)
+            .fill(ink(1).unwrap_or(d.edge)),
+    );
     if bottom {
-        lines = lines.child(
-            el().pin(Some(0.0), None, Some(0.0), Some(0.0))
+        cell = cell.child(
+            edge()
+                .pin(Some(0.0), None, Some(0.0), Some(0.0))
                 .h(1.0)
                 .fill(ink(3).unwrap_or(d.edge)),
         );
     }
     if let Some(left) = ink(0) {
-        lines = lines.child(
-            el().pin(Some(0.0), Some(0.0), None, Some(0.0))
+        cell = cell.child(
+            edge()
+                .pin(Some(0.0), Some(0.0), None, Some(0.0))
                 .w(1.0)
                 .fill(left),
         );
     }
     if let Some(top) = ink(2) {
-        lines = lines.child(
-            el().pin(Some(0.0), Some(0.0), Some(0.0), None)
+        cell = cell.child(
+            edge()
+                .pin(Some(0.0), Some(0.0), Some(0.0), None)
                 .h(1.0)
                 .fill(top),
         );
     }
-    lines
+    cell
 }
 
 /// One cell, or for a merged block the block's part of this row; `None` for a column a block
@@ -1058,76 +1062,82 @@ fn cell(d: &Data, r: u32, c: u32) -> Option<El> {
     let found = sheet.cells.get(&origin);
     let style = found.and_then(|cell| d.book.styles.get(cell.style));
     let here = d.cursor == origin;
-    let typed = here.then(|| d.typing.clone()).flatten();
-    let typed = typed.or_else(|| d.typed.get(&origin).cloned());
-    let words = match (&typed, found) {
-        _ if !first => String::new(),
-        (Some(typed), _) => typed.clone(),
-        (None, Some(cell)) => cell.text.clone(),
-        (None, None) => String::new(),
+    let typed = d
+        .typing
+        .as_ref()
+        .filter(|_| here)
+        .or_else(|| d.typed.get(&origin));
+    let words = if first {
+        typed
+            .or_else(|| found.map(|cell| &cell.text))
+            .map_or("", String::as_str)
+    } else {
+        ""
     };
     let fill = style
         .and_then(|style| style.fill)
         .and_then(|rgb| crate::theme::parse(&format!("#{rgb:06x}")));
-    let ink = style
-        .and_then(|style| style.color)
-        .and_then(|rgb| crate::theme::parse(&format!("#{rgb:06x}")));
-    // A dark sheet keeps the file's fills; ink written for white paper reads as the theme's.
-    let ink = match (ink, fill) {
-        (Some(ink), None) if k.dark && ink.luminance() < 0.05 => k.c.text_base,
-        (Some(ink), _) => ink,
-        (None, Some(_)) => crate::theme::parse("#1d1d1f").unwrap_or(Color::BLACK),
-        (None, None) => k.c.text_base,
-    };
-    let mut face = font(
-        k,
-        style.and_then(|s| s.size).unwrap_or(11.0).clamp(6.0, 36.0) * 4.0 / 3.0 * 0.9,
-        if style.is_some_and(|s| s.bold) {
-            600.0
-        } else {
-            400.0
-        },
-    );
-    face.italic = style.is_some_and(|s| s.italic);
-    let number = typed.is_none() && found.is_some_and(|cell| cell.number);
-    let align = style.map_or(Align::General, |s| s.align);
-    let mut words_el = text(words.clone())
-        .font(if number {
-            crate::theme::tnum(face)
-        } else {
-            face
-        })
-        .color(ink)
-        .min_w(0.0);
-    if style.is_some_and(|s| s.strike) && !words.is_empty() {
-        words_el = words_el.strike(0, words.len(), None);
-    }
-    words_el = if style.is_some_and(|s| s.wrap) {
-        // Held to the cell's width, or the line runs on under the next cell.
-        words_el.wrap_anywhere().grow(1.0)
-    } else {
-        words_el.max_lines(1)
-    };
     let mut cell = row()
         .key(cell_key((r, c)))
         .role("gridcell")
-        .label(words.clone())
+        .label(words)
         .w(w)
         .h_full()
         .px(4.0)
-        .clip_rounded(0.0)
-        .child(words_el);
-    cell = match align {
-        Align::Center => cell.justify_center(),
-        Align::Right => cell.justify_end(),
-        Align::General if number => cell.justify_end(),
-        _ => cell,
-    };
-    cell = match style.map_or(VAlign::Bottom, |s| s.valign) {
-        VAlign::Top => cell.items_start(),
-        VAlign::Middle => cell.center_y(),
-        VAlign::Bottom => cell.items_end().pb(2.0),
-    };
+        .clip_rounded(0.0);
+    if !words.is_empty() {
+        let ink = style
+            .and_then(|style| style.color)
+            .and_then(|rgb| crate::theme::parse(&format!("#{rgb:06x}")));
+        // A dark sheet keeps the file's fills; ink written for white paper reads as the theme's.
+        let ink = match (ink, fill) {
+            (Some(ink), None) if k.dark && ink.luminance() < 0.05 => k.c.text_base,
+            (Some(ink), _) => ink,
+            (None, Some(_)) => crate::theme::parse("#1d1d1f").unwrap_or(Color::BLACK),
+            (None, None) => k.c.text_base,
+        };
+        let mut face = font(
+            k,
+            style.and_then(|s| s.size).unwrap_or(11.0).clamp(6.0, 36.0) * 4.0 / 3.0 * 0.9,
+            if style.is_some_and(|s| s.bold) {
+                600.0
+            } else {
+                400.0
+            },
+        );
+        face.italic = style.is_some_and(|s| s.italic);
+        let number = typed.is_none() && found.is_some_and(|cell| cell.number);
+        let align = style.map_or(Align::General, |s| s.align);
+        let mut words_el = text(words)
+            .font(if number {
+                crate::theme::tnum(face)
+            } else {
+                face
+            })
+            .color(ink)
+            .min_w(0.0);
+        if style.is_some_and(|s| s.strike) {
+            words_el = words_el.strike(0, words.len(), None);
+        }
+        words_el = if style.is_some_and(|s| s.wrap) {
+            // Held to the cell's width, or the line runs on under the next cell.
+            words_el.wrap_anywhere().grow(1.0)
+        } else {
+            words_el.max_lines(1)
+        };
+        cell = cell.child(words_el);
+        cell = match align {
+            Align::Center => cell.justify_center(),
+            Align::Right => cell.justify_end(),
+            Align::General if number => cell.justify_end(),
+            _ => cell,
+        };
+        cell = match style.map_or(VAlign::Bottom, |s| s.valign) {
+            VAlign::Top => cell.items_start(),
+            VAlign::Middle => cell.center_y(),
+            VAlign::Bottom => cell.items_end().pb(2.0),
+        };
+    }
     if let Some(fill) = fill {
         cell = cell.fill(fill);
     }
@@ -1140,7 +1150,7 @@ fn cell(d: &Data, r: u32, c: u32) -> Option<El> {
                 .a11y_hidden(),
         );
     }
-    cell = cell.child(lines(d, style.map(|s| s.borders), Some((true, r == r1))));
+    cell = lines(cell, d, style.map(|s| s.borders), r == r1);
     if here {
         cell = cell.outline(
             if d.typing.is_some() { 2.0 } else { 1.5 },
@@ -1271,6 +1281,32 @@ mod tests {
         (sheet.rows, sheet.cols, sheet.width, sheet.height) = (rows, cols, 64.0, 20.0);
         sheet.merges = vec![(1, 1, 2, 2)];
         sheet
+    }
+
+    #[test]
+    fn moving_the_cursor_mounts_the_target_sheet_row_in_both_directions() {
+        let mut s = State::default();
+        scene(&mut s);
+        let (path, doc) = s.space.sheets.iter_mut().next().unwrap();
+        let path = path.clone();
+        Rc::make_mut(doc.book.as_mut().unwrap().as_mut().unwrap()).sheets[0].rows = 200;
+        let mut rt = rune::Runtime::new(
+            s,
+            crate::fixtures::window,
+            (1180., 800.),
+            rune::Env::new(false, 1.),
+        );
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        for to in [(195, 0), (3, 2)] {
+            assert!(rt.find(&cell_key(to)).is_none());
+            rt.update(|s, tx| go(s, &path, to, false, tx));
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            assert!(rt.find(&cell_key(to)).is_some());
+        }
     }
 
     #[test]

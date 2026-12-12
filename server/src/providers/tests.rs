@@ -307,28 +307,77 @@ async fn stale_run_outcomes_do_not_overwrite_a_rotated_vendor_key() {
     };
     key_outcome(&a, &id, run_v1.version, &Err(runner::KEY_REFUSED.into()));
     assert!(err().is_null());
-    // Rotate to a rejected key (v3); late successes from v1/v2 must not clear v3's error.
-    let _ = update_vendor(
-        State(a.clone()),
-        Path(id.clone()),
-        Json(VendorForm {
-            name: "Relay".into(),
-            engine: "codex".into(),
-            base_url: bad_url,
-            api_key: "sk-v3".into(),
-        }),
-    )
-    .await
-    .unwrap();
-    let run_v3 = launch_vendor(&a, &id).await.unwrap();
-    assert_eq!(err(), "这个 API Key 被拒绝了");
+    // A rejected candidate must not replace the key, address, models or run version.
+    for (url, reason) in [
+        (bad_url, KEY_REJECTED),
+        (
+            region("503 Service Unavailable", "{}").await,
+            "这个地址返回了 503",
+        ),
+        (
+            region("200 OK", r#"{"error":"bad"}"#).await,
+            "这个地址返回的不是模型列表",
+        ),
+    ] {
+        let rejected = update_vendor(
+            State(a.clone()),
+            Path(id.clone()),
+            Json(VendorForm {
+                name: "New relay".into(),
+                engine: "claude".into(),
+                base_url: url,
+                api_key: "fixture-replacement".into(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(rejected.1, reason);
+        let active = launch_vendor(&a, &id).await.unwrap();
+        assert_eq!(active.version, run_v2.version);
+        assert_eq!(active.base_url, run_v2.base_url);
+        assert!(active.key == run_v2.key);
+        let row = &vendor_rows(&a, &a.db()).unwrap()[0];
+        assert_eq!(row["engine"], "codex");
+        assert_eq!(row["name"], "Relay");
+        assert_eq!(row["models"][0]["id"], "m1");
+        assert!(err().is_null());
+    }
+    key_outcome(&a, &id, run_v2.version, &Err(runner::KEY_REFUSED.into()));
+    assert!(sync_candidates(&a, std::slice::from_ref(&id)).is_err());
     key_outcome(&a, &id, run_v1.version, &Ok(()));
+    assert_eq!(err(), KEY_REJECTED);
     key_outcome(&a, &id, run_v2.version, &Ok(()));
-    assert_eq!(err(), "这个 API Key 被拒绝了");
-    // Only a run launched on v3 itself can clear v3's error.
-    key_outcome(&a, &id, run_v3.version, &Ok(()));
     assert!(err().is_null());
+    assert!(sync_candidates(&a, &[id]).is_ok());
 }
+#[tokio::test]
+async fn rejected_vendor_credentials_do_not_create_a_connection() {
+    let (a, _dir) = crate::tests::with_bot();
+    let url = region("403 Forbidden", "{}").await;
+    let rejected = create_vendor(State(a.clone()), Json(form(&url)))
+        .await
+        .unwrap_err();
+    assert_eq!(rejected.1, KEY_REJECTED);
+    assert!(vendor_rows(&a, &a.db()).unwrap().is_empty());
+    assert!(a.connectors.store.ids("vendor:").is_empty());
+}
+
+#[test]
+fn company_policy_accepts_custom_identifiers_without_enabling_local_vendors_or_clis() {
+    let valid = |id: &str| {
+        hooks::ModelRef {
+            vendor: id.into(),
+            model: "fixture".into(),
+        }
+        .valid()
+    };
+    assert!(valid(&Uuid::new_v4().to_string()));
+    assert!(valid("openai"));
+    for id in ["codex", OLLAMA, LMSTUDIO, "own-proxy", ""] {
+        assert!(!valid(id));
+    }
+}
+
 #[tokio::test]
 async fn a_vendor_is_tried_on_save_and_its_key_never_comes_back() {
     let (a, _dir) = crate::tests::with_bot();
@@ -383,6 +432,7 @@ async fn a_failed_check_is_kept_and_a_blank_key_keeps_the_old_one() {
     assert_eq!(saved["error"], "连不上这个地址");
     assert_eq!(saved["models"], json!([]));
     let id = saved["id"].as_str().unwrap().to_owned();
+    assert!(sync_candidates(&a, std::slice::from_ref(&id)).is_err());
     a.db.lock()
         .unwrap()
         .execute("UPDATE model_vendors SET models='[{\"id\":\"m1\"}]'", [])
@@ -536,7 +586,7 @@ fn presets_only_send_keys_over_https_to_the_vendors_own_hosts() {
                 assert!(base.starts_with("https://") && list.starts_with("https://"));
             }
             assert_eq!(host(base), host(list), "{base}");
-            assert_eq!(clean_url(base).unwrap(), *base);
+            assert_eq!(clean_url_for(base, &[crate::port()]).unwrap(), *base);
         }
     }
 }
@@ -766,7 +816,10 @@ fn keys_only_go_to_https_or_this_machine() {
         "http://localhost:11434/v1",
         "http://127.0.0.1:8080",
     ] {
-        assert_eq!(clean_url(&format!(" {good}/ ")).unwrap(), good);
+        assert_eq!(
+            clean_url_for(&format!(" {good}/ "), &[crate::port()]).unwrap(),
+            good
+        );
     }
     for bad in [
         "",
@@ -778,7 +831,7 @@ fn keys_only_go_to_https_or_this_machine() {
         "https://user:pass@x.test",
         "https://x.test/?key=1",
     ] {
-        assert!(clean_url(bad).is_err(), "{bad}");
+        assert!(clean_url_for(bad, &[crate::port()]).is_err(), "{bad}");
     }
 }
 #[test]
@@ -823,6 +876,17 @@ fn antigravity_legacy_grouped_model_and_preferred_reconcile_without_conflicting_
     let (a, _dir) = crate::tests::with_bot();
     let models = parse_antigravity(
         "gemini-4-neon-high\tGemini 4 Neon (High)\ngemini-4-neon-low\tGemini 4 Neon (Low)\n",
+    );
+    assert!(in_catalogue("antigravity", &models, "gemini-4-neon-high", false).is_ok());
+    assert!(in_catalogue("antigravity", &models, "gemini-4-neon-max", false).is_err());
+    assert!(in_catalogue("codex", &models, "gemini-4-neon-high", false).is_err());
+    assert!(in_catalogue("gemini", &models, "models/gemini-4-neon", false).is_ok());
+    let exact = json!({"id":"gemini-4-neon-high"});
+    let mut both = models.clone();
+    both.push(exact.clone());
+    assert_eq!(
+        catalogue_entry(&both, Some("gemini-4-neon-high"), true),
+        Some((&exact, None))
     );
     a.probes
         .heard
@@ -1177,14 +1241,35 @@ async fn replacing_a_company_key_without_choices_resets_the_model_options() {
 }
 
 #[test]
+fn cat_and_failover_agree_on_preferred_hidden_and_manual_models() {
+    let listed = [json!({"id":"a"}), json!({"id":"a"}), json!({"id":"b"})];
+    for (preferred, hidden, expected) in [
+        ("a", vec!["a"], "a"),
+        ("manual", vec!["a", "b"], "manual"),
+        ("gone", vec!["a"], "b"),
+        ("gone", vec!["a", "b", "manual"], "a"),
+    ] {
+        let choices = json!({"preferred":preferred,"hidden":hidden,"added":["b","manual"]});
+        for allow_unlisted in [false, true] {
+            assert_eq!(
+                preferred_vendor_model(&listed, Some(&choices), allow_unlisted).as_deref(),
+                Some(expected)
+            );
+        }
+    }
+    let saved = json!({"preferred":"saved"});
+    assert_eq!(preferred_vendor_model(&[], Some(&saved), false), None);
+    assert_eq!(
+        preferred_vendor_model(&[], Some(&saved), true).as_deref(),
+        Some("saved")
+    );
+}
+
+#[test]
 fn a_cli_that_lists_nothing_keeps_the_models_its_owner_hid() {
-    let saved = BTreeMap::from([(
-        "opencode".to_string(),
-        json!({"preferred":null,"hidden":["a","b"],"added":["mine"]}),
-    )]);
-    let like = json!({"efforts":[],"speeds":[]});
+    let saved = json!({"preferred":null,"hidden":["a","b","b"],"added":["mine","mine"]});
     let mut row = json!({"id":"opencode","models":[]});
-    add_choices(&mut row, like.clone(), &saved);
+    add_choices(&mut row, Some(&saved));
     let ids: Vec<&Value> = row["models"]
         .as_array()
         .unwrap()
@@ -1199,7 +1284,7 @@ fn a_cli_that_lists_nothing_keeps_the_models_its_owner_hid() {
         .all(|model| model["listed"] == false));
     // A list that did arrive says what there is.
     let mut row = json!({"id":"opencode","models":[{"id":"c"},{"id":"mine"}]});
-    add_choices(&mut row, like, &saved);
+    add_choices(&mut row, Some(&saved));
     assert_eq!(row["models"].as_array().unwrap().len(), 2);
     assert_eq!(row["models"][1], json!({"id":"mine"}));
 }

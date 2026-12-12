@@ -1,7 +1,8 @@
 //! The unified Cmd+K search dialog.
+use super::super::sidebar::{bot_status, select_status_bot};
 use super::super::{connector_widget, font, icon_button, icons, island_dock, quota, space, tabs};
 use super::*;
-use crate::model::{MemorySearchHit, SearchHit, SearchScope, SpaceSearchHit};
+use crate::model::{BotStatus, MemorySearchHit, SearchHit, SearchScope, SpaceSearchHit};
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -17,6 +18,7 @@ struct ResolvedWidget {
     subtitle: Option<String>,
 }
 
+#[derive(Clone)]
 enum SearchItem {
     Bot { id: String, key: String },
     Widget { widget: ResolvedWidget, key: String },
@@ -41,9 +43,7 @@ impl SearchItem {
             Self::Bot { id, .. } => {
                 super::close(s);
                 s.error = None;
-                if s.selected.as_deref() != Some(id.as_str()) {
-                    s.select_bot(id.clone());
-                }
+                select_status_bot(s, id);
             }
             Self::Widget { widget, .. } => {
                 super::close(s);
@@ -88,14 +88,17 @@ fn names(s: &State) -> impl Iterator<Item = &Value> {
     let needle = s.search.input.text.trim().to_lowercase();
     s.bots.iter().filter(move |bot| {
         bot["id"].is_string()
+            && s.search
+                .bot_status
+                .is_none_or(|status| bot_status(bot) == Some(status))
             && bot["name"]
                 .as_str()
-                .is_some_and(|name| name.to_lowercase().contains(&needle))
+                .is_some_and(|name| needle.is_empty() || name.to_lowercase().contains(&needle))
     })
 }
 
 fn hits(s: &State) -> impl Iterator<Item = (&SearchHit, &Value)> {
-    let current = current_query(s);
+    let current = s.search.bot_status.is_none() && current_query(s);
     s.search
         .hits
         .iter()
@@ -577,7 +580,12 @@ pub(in crate::view) fn height(s: &State, _k: &Kit, _width: f32) -> f32 {
         }
     }
     // 10pt top + 32pt field + 6pt gap + scope tabs + 6pt gap + 12pt bottom.
-    66.0 + SCOPE_TABS_H + content.max(36.0)
+    let extra = if show_status_filter(s) {
+        SCOPE_TABS_H + 6.0
+    } else {
+        0.0
+    };
+    66.0 + SCOPE_TABS_H + extra + content.max(36.0)
 }
 
 pub(super) fn panel(s: &State, k: &Kit) -> El {
@@ -674,7 +682,6 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
     } else {
         s.search.selected_index.min(total_items - 1)
     };
-    let show_headers = !sections.is_empty();
 
     let mut results = col()
         .key("search-results")
@@ -687,14 +694,32 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
         });
 
     let mut flat_index = 0usize;
-    for section in sections {
-        if show_headers {
-            results = results.child(section_header(&section.title, k));
-        }
-        for item in section.items {
-            let is_selected = flat_index == selected;
-            results = results.child(render_item(s, k, item, is_selected));
-            flat_index += 1;
+    for (index, section) in sections.into_iter().enumerate() {
+        results = results.child(section_header(&section.title, k));
+        let start = flat_index;
+        flat_index += section.items.len();
+        if section.items.len() > 32 {
+            // Keep the same result keys so arrow navigation can reveal unmounted rows.
+            let items = std::rc::Rc::new(section.items);
+            let keys = items.clone();
+            let kit = k.clone();
+            results = results.child(
+                crate::view::virtual_column()
+                    .key(format!("search-section-{index}"))
+                    .w_full()
+                    .virtual_rows(
+                        items.len(),
+                        44.0,
+                        move |_: &State, i| keys[i].key().to_owned().into(),
+                        move |s: &State, i| {
+                            render_item(s, &kit, items[i].clone(), start + i == selected)
+                        },
+                    ),
+            );
+        } else {
+            for (i, item) in section.items.into_iter().enumerate() {
+                results = results.child(render_item(s, k, item, start + i == selected));
+            }
         }
     }
 
@@ -730,7 +755,45 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
         .gap(6.0)
         .child(header)
         .child(filter_bar)
+        .children(show_status_filter(s).then(|| status_filter(s, k)))
         .child(crate::view::parts::scrollbar(k, results))
+}
+
+fn show_status_filter(s: &State) -> bool {
+    s.search.scope == SearchScope::Chat
+        && (s.search.bot_status.is_some() || s.bots.iter().any(|bot| bot_status(bot).is_some()))
+}
+
+fn status_filter(s: &State, k: &Kit) -> El {
+    let mut strip = tabs::choices(k, "search-bot-status", "状态").self_start();
+    for (status, key, title) in [
+        (None, "search-status-all", tr("全部")),
+        (
+            Some(BotStatus::Waiting),
+            "search-status-waiting",
+            tr("等你处理"),
+        ),
+        (
+            Some(BotStatus::Working),
+            "search-status-working",
+            tr("工作中"),
+        ),
+        (Some(BotStatus::Failed), "search-status-failed", tr("失败")),
+    ] {
+        strip = strip.child(tabs::choice(
+            k,
+            key,
+            &title,
+            s.search.bot_status == status,
+            false,
+            move |s| {
+                s.search.bot_status = status;
+                s.search.selected_index = 0;
+                s.search.input.focused = true;
+            },
+        ));
+    }
+    strip
 }
 
 fn scope_tabs(s: &State, k: &Kit, counts: ScopeCounts) -> El {
@@ -751,6 +814,7 @@ fn scope_tabs(s: &State, k: &Kit, counts: ScopeCounts) -> El {
             false,
             move |s: &mut State| {
                 s.search.scope = scope;
+                s.search.bot_status = None;
                 s.search.selected_index = 0;
                 s.search.input.focused = true;
             },
@@ -782,9 +846,7 @@ fn render_item(s: &State, k: &Kit, item: SearchItem, selected: bool) -> El {
             bot_row(s, bot, key, hidden.as_deref(), selected, k, move |s| {
                 super::close(s);
                 s.error = None;
-                if s.selected.as_deref() != Some(&id) {
-                    s.select_bot(id.clone());
-                }
+                select_status_bot(s, &id);
             })
         }
         SearchItem::Widget { widget, key } => widget_row(widget, key, selected, k),
@@ -1155,6 +1217,57 @@ mod tests {
         tap(&mut rt, "search-bot-hidden");
         assert_eq!(rt.state.selected.as_deref(), Some("hidden"));
         assert!(rt.state.panel.is_none());
+    }
+
+    #[test]
+    fn search_can_wrap_to_and_activate_an_offscreen_result() {
+        let mut s = unified_state();
+        s.islands.clear();
+        s.bots.extend(
+            (0..500).map(|i| json!({"id": format!("b{i}"), "name": format!("Result {i}")})),
+        );
+        s.open_search();
+        let mut rt = Runtime::new(s, crate::view::view, (1180.0, 800.0), Env::new(false, 1.0));
+        rt.settle_all();
+        rt.frame(0.);
+        assert!(rt.find("search-bot-visible").is_some());
+        assert!(rt.find("search-bot-b499").is_none());
+        press_key(&mut rt, Key::Up);
+        rt.settle_all();
+        rt.frame(0.);
+        assert!(rt.find("search-bot-b499").is_some());
+        press_key(&mut rt, Key::Enter);
+        assert_eq!(rt.state.selected.as_deref(), Some("b499"));
+    }
+
+    #[test]
+    fn chat_status_filter_combines_with_names_and_resets_on_scope_switch() {
+        let mut state = unified_state();
+        seed_results(&mut state, "东京");
+        let bot = state
+            .bots
+            .iter_mut()
+            .find(|bot| bot["id"] == "hidden")
+            .unwrap();
+        bot["working"] = true.into();
+        let mut rt = Runtime::new(
+            state,
+            crate::view::view,
+            (1180.0, 800.0),
+            Env::new(false, 1.0),
+        );
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(rt.find("search-bot-status").is_none());
+        tap(&mut rt, "search-scope-chat");
+        tap(&mut rt, "search-status-working");
+        assert!(rt.find("search-bot-hidden").is_some());
+        assert!(rt.find("search-hit-42").is_none());
+        tap(&mut rt, "search-status-waiting");
+        assert!(rt.find("search-bot-hidden").is_none());
+        tap(&mut rt, "search-scope-all");
+        assert!(rt.state.search.bot_status.is_none());
+        assert!(rt.find("search-hit-42").is_some());
     }
 
     #[test]

@@ -164,33 +164,7 @@ pub fn key_refused(text: &str) -> bool {
     let text = text.to_ascii_lowercase();
     KEY_REFUSED_MARKERS.iter().any(|said| text.contains(said))
 }
-fn has_http_status_indicator(lower: &str, code: &str) -> bool {
-    const PREFIXES: &[&str] = &[
-        "api error: ",
-        "http ",
-        "status ",
-        "status: ",
-        "status=",
-        "error ",
-        "error: ",
-    ];
-    let bytes = lower.as_bytes();
-    for prefix in PREFIXES {
-        let needle = format!("{prefix}{code}");
-        let mut start = 0;
-        while let Some(pos) = lower[start..].find(&needle) {
-            let abs = start + pos;
-            let before_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
-            let after_idx = abs + needle.len();
-            let after_ok = after_idx == bytes.len() || !bytes[after_idx].is_ascii_digit();
-            if before_ok && after_ok {
-                return true;
-            }
-            start = abs + 1;
-        }
-    }
-    false
-}
+
 /// Transient upstream/overload/network/timeout failures eligible for automatic failover.
 /// Strictly excludes auth/client 4xx, key refusal, sandbox restrictions, context limits, and
 /// safety/refusal stops.
@@ -213,7 +187,7 @@ pub(super) fn upstream_error_hit(text: &str) -> bool {
     if PERMANENT_MARKERS.iter().any(|m| lower.contains(m))
         || ["400", "401", "403", "404"]
             .iter()
-            .any(|code| has_http_status_indicator(&lower, code))
+            .any(|code| crate::has_http_status_indicator(&lower, code))
     {
         return false;
     }
@@ -229,7 +203,7 @@ pub(super) fn upstream_error_hit(text: &str) -> bool {
     UPSTREAM_MARKERS.iter().any(|m| lower.contains(m))
         || ["500", "502", "503", "504", "529"]
             .iter()
-            .any(|code| has_http_status_indicator(&lower, code))
+            .any(|code| crate::has_http_status_indicator(&lower, code))
 }
 impl StreamSummary {
     pub(super) fn observe(&mut self, provider: &str, v: &Value) {

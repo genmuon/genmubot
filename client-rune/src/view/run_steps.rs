@@ -393,11 +393,39 @@ fn step_detail(s: &State, k: &Kit, key: &str, steps_path: &str, step_id: &str, l
     box_
 }
 
-pub(super) fn count(steps: &[Value]) -> String {
-    let failed = steps
+pub(super) fn can_identify_retry(text: &str) -> bool {
+    !text.trim().is_empty()
+        && !text.contains('…')
+        && !text.ends_with("...")
+        && !text.contains("[redacted]")
+}
+
+/// Only an exact later success can resolve a failed step. Keep every attempt in the details.
+fn unresolved_failures(steps: &[Value], completed: bool) -> usize {
+    let failures = steps
         .iter()
         .filter(|step| step["status"] == "failed")
         .count();
+    if !completed || failures == 0 {
+        return failures;
+    }
+    let mut succeeded = std::collections::HashSet::new();
+    let mut failed = 0;
+    for step in steps.iter().rev() {
+        let kind = step["kind"].as_str().unwrap_or("");
+        let text = step["text"].as_str().unwrap_or("");
+        let retryable = matches!(kind, "command" | "read") && can_identify_retry(text);
+        if retryable && step["status"] == "done" {
+            succeeded.insert((kind, text));
+        } else if step["status"] == "failed" && !succeeded.contains(&(kind, text)) {
+            failed += 1;
+        }
+    }
+    failed
+}
+
+pub(super) fn count(steps: &[Value], completed: bool) -> String {
+    let failed = unresolved_failures(steps, completed);
     let mut count = vec![t("{0} 步", &[&steps.len().to_string()])];
     if failed > 0 {
         count.push(t("{0} 步失败", &[&failed.to_string()]));
@@ -714,5 +742,23 @@ mod tests {
         rt.frame(1.0);
         assert!(rt.state.chat_side);
         assert_eq!(rt.state.chat_side_tab, crate::model::ChatSideTab::Browser);
+    }
+}
+
+#[test]
+fn collapsed_summary_only_quiets_confirmed_retries_after_completion() {
+    use serde_json::json;
+    let failed = json!({"status":"failed","kind":"command","text":"cargo test"});
+    let retry = json!({"status":"done","kind":"command","text":"cargo test"});
+    let steps = [failed.clone(), retry.clone()];
+    assert_eq!(unresolved_failures(&steps, false), 1);
+    assert_eq!(unresolved_failures(&steps, true), 0);
+    assert_eq!(unresolved_failures(&[retry, failed.clone()], true), 1);
+    for other in [
+        json!({"status":"done","kind":"command","text":"cargo check"}),
+        json!({"status":"done","kind":"read","text":"cargo test"}),
+        json!({"status":"running","kind":"command","text":"cargo test"}),
+    ] {
+        assert_eq!(unresolved_failures(&[failed.clone(), other], true), 1);
     }
 }
