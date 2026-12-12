@@ -827,6 +827,17 @@ fn antigravity_legacy_grouped_model_and_preferred_reconcile_without_conflicting_
     let models = parse_antigravity(
         "gemini-4-neon-high\tGemini 4 Neon (High)\ngemini-4-neon-low\tGemini 4 Neon (Low)\n",
     );
+    assert!(in_catalogue("antigravity", &models, "gemini-4-neon-high", false).is_ok());
+    assert!(in_catalogue("antigravity", &models, "gemini-4-neon-max", false).is_err());
+    assert!(in_catalogue("codex", &models, "gemini-4-neon-high", false).is_err());
+    assert!(in_catalogue("gemini", &models, "models/gemini-4-neon", false).is_ok());
+    let exact = json!({"id":"gemini-4-neon-high"});
+    let mut both = models.clone();
+    both.push(exact.clone());
+    assert_eq!(
+        catalogue_entry(&both, Some("gemini-4-neon-high"), true),
+        Some((&exact, None))
+    );
     a.probes
         .heard
         .lock()

@@ -14,6 +14,54 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct LaunchEnvelope {
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_token: Option<String>,
+}
+
+impl Drop for LaunchEnvelope {
+    fn drop(&mut self) {
+        if let Some(cred) = self.credential.as_mut() {
+            zeroize_string(cred);
+        }
+        if let Some(tok) = self.lease_token.as_mut() {
+            zeroize_string(tok);
+        }
+    }
+}
+
+impl LaunchEnvelope {
+    pub(crate) fn encode(&self, prefix: &str, runtime: &str) -> Result<String, String> {
+        let mut encoded = Vec::with_capacity(prefix.len() + self.prompt.len() + 128);
+        encoded.extend_from_slice(prefix.as_bytes());
+        let error = || format!("Cannot encode {runtime} launch payload");
+        serde_json::to_writer(&mut encoded, self).map_err(|_| error())?;
+        String::from_utf8(encoded).map_err(|_| error())
+    }
+
+    pub(crate) fn decode(mut raw: String, prefix: &str, runtime: &str) -> Result<Self, String> {
+        if let Some(body) = raw.strip_prefix(prefix) {
+            let parsed =
+                serde_json::from_str(body).map_err(|_| format!("Invalid {runtime} launch payload"));
+            zeroize_string(&mut raw);
+            parsed
+        } else {
+            Ok(Self {
+                prompt: raw,
+                credential: None,
+                lease_endpoint: None,
+                lease_token: None,
+            })
+        }
+    }
+}
+
 /// Prompt marker emitted by `bot_workbench::messages::compose_prompt` right before the JSON
 /// array of user attachments.
 pub const ATTACHMENT_MARKER: &str =
@@ -615,6 +663,69 @@ pub const SUBAGENT_MAX_PROMPT_BYTES: usize = 4 * 1024;
 pub const SUBAGENT_MAX_CALLS_PER_TURN: usize = 1;
 pub const SUBAGENT_MAX_CALLS_PER_RUN: usize = 4;
 pub const SUBAGENT_MAX_TASKS_PER_RUN: usize = 16;
+
+pub(crate) const COMPACT_SUMMARY_MAX_BYTES: usize = 12 * 1024;
+pub(crate) const COMPACT_SUMMARY_PREFIX: &str =
+    "[Earlier conversation summary — compacted to stay within context window]\n";
+pub(crate) const COMPACT_STEP_SUMMARY_PREFIX: &str =
+    "[Prior tool steps summary — compacted to stay within context window]\n";
+pub(crate) const COMPACT_STEPS_CONTINUE: &str =
+    "[Context compacted: continue fulfilling the user's request above using the prior tool steps summary.]";
+const SUMMARY_ACK: &str = "Acknowledged earlier conversation context summary.";
+
+pub(crate) fn remember_tool_name<'a>(names: &mut Vec<&'a str>, name: &'a str) {
+    if names.len() < 8 && !names.contains(&name) {
+        names.push(name);
+    }
+}
+
+pub(crate) fn start_summary(prefix: &str, previous: Option<&str>) -> String {
+    let mut summary = prefix.trim_end().to_owned();
+    if let Some(prev) = previous {
+        let body = prev.strip_prefix(prefix).unwrap_or(prev).trim();
+        if !body.is_empty() {
+            summary.push('\n');
+            summary.push_str(body);
+        }
+    }
+    summary
+}
+
+pub(crate) fn finish_summary(summary: String, prefix: &str, cap: usize) -> String {
+    if summary.len() <= cap {
+        return summary;
+    }
+    let body = compact_tool_output(
+        summary.strip_prefix(prefix).unwrap_or(&summary),
+        cap.saturating_sub(prefix.len()),
+    );
+    format!("{prefix}{body}")
+}
+
+pub(crate) fn start_conversation_summary(
+    user: Option<&str>,
+    assistant: Option<&str>,
+) -> (String, String) {
+    let assistant = assistant
+        .map(str::trim)
+        .filter(|&text| text != SUMMARY_ACK)
+        .unwrap_or_default();
+    (
+        start_summary(COMPACT_SUMMARY_PREFIX, user),
+        assistant.to_owned(),
+    )
+}
+
+pub(crate) fn finish_conversation_summary(user: String, mut assistant: String) -> (String, String) {
+    let cap = COMPACT_SUMMARY_MAX_BYTES / 2;
+    if assistant.is_empty() {
+        assistant.push_str(SUMMARY_ACK);
+    }
+    (
+        finish_summary(user, COMPACT_SUMMARY_PREFIX, cap),
+        finish_summary(assistant, "", cap),
+    )
+}
 
 /// Returns the longest valid UTF-8 prefix of `text` whose byte length is `<= max_bytes`.
 pub fn utf8_prefix(text: &str, max_bytes: usize) -> &str {

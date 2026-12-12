@@ -1605,25 +1605,36 @@ pub fn preferred_on(c: &Connection, computer: &str, id: &str) -> Option<String> 
     .ok()
     .flatten()
 }
+/// Match exact model IDs first. Antigravity also lists individual effort variants
+/// as `<base>-<effort>`, which run with separate model and effort flags.
+fn catalogue_entry<'a>(
+    models: &'a [Value],
+    model: Option<&str>,
+    grouped: bool,
+) -> Option<(&'a Value, Option<&'a str>)> {
+    if let Some(entry) = models.iter().find(|entry| entry["id"].as_str() == model) {
+        return Some((entry, None));
+    }
+    if !grouped {
+        return None;
+    }
+    let (base, effort) = model?.rsplit_once('-')?;
+    models
+        .iter()
+        .filter(|entry| !base.is_empty() && entry["id"] == base)
+        .find_map(|entry| {
+            let level = entry["efforts"]
+                .as_array()?
+                .iter()
+                .find(|level| *level == effort)?;
+            Some((entry, level.as_str()))
+        })
+}
+
 /// A level or speed the model about to run doesn't list (kept from another model, or dropped since
 /// by its CLI or vendor) is left out, so the model runs at its own rather than being refused.
 /// Nothing changes where nothing says what the model offers: no list heard yet, or a model the
 /// owner added by hand.
-/// Matches a legacy Antigravity `<base>-<effort>` model ID saved before efforts were grouped.
-fn grouped_antigravity<'a>(
-    models: &'a [Value],
-    model: &'a str,
-) -> Option<(&'a Value, &'a str, &'a str)> {
-    models.iter().find_map(|entry| {
-        let base = entry["id"].as_str().filter(|id| !id.is_empty())?;
-        let effort = model.strip_prefix(base)?.strip_prefix('-')?;
-        entry["efforts"]
-            .as_array()
-            .is_some_and(|e| e.iter().any(|v| v.as_str() == Some(effort)))
-            .then_some((entry, base, effort))
-    })
-}
-
 pub fn fit_choice(a: &App, c: &Connection, provider: &str, choice: &mut bot_config::ModelChoice) {
     let grouped = provider == "antigravity" && choice.vendor.is_none();
     if !grouped && choice.effort.is_none() && choice.speed.is_none() {
@@ -1656,23 +1667,13 @@ pub fn fit_choice(a: &App, c: &Connection, provider: &str, choice: &mut bot_conf
 }
 
 fn fit_listed(listed: &[Value], grouped: bool, choice: &mut bot_config::ModelChoice) {
-    if let Some(row) = listed
-        .iter()
-        .find(|m| m["id"].as_str() == choice.model.as_deref())
-    {
-        fit_model(row, choice);
+    let Some((entry, effort)) = catalogue_entry(listed, choice.model.as_deref(), grouped) else {
         return;
-    }
-    if grouped {
-        if let Some(model) = choice.model.clone() {
-            if let Some((row, base, saved_effort)) = grouped_antigravity(listed, &model) {
-                choice.model = Some(base.to_owned());
-                fit_model(row, choice);
-                if choice.effort.is_none() {
-                    choice.effort = Some(saved_effort.to_owned());
-                }
-            }
-        }
+    };
+    fit_model(entry, choice);
+    if let Some(effort) = effort {
+        choice.model = entry["id"].as_str().map(str::to_owned);
+        choice.effort.get_or_insert_with(|| effort.to_owned());
     }
 }
 
@@ -1819,16 +1820,12 @@ pub async fn validate_choice(
 /// answer. A CLI's own list that came back empty was not read (its command timed out, say), so
 /// the turn goes on and the CLI refuses a model it doesn't have.
 fn in_catalogue(provider: &str, models: &[Value], model: &str, live: bool) -> Result<(), String> {
-    let normalized =
-        (provider == "gemini").then(|| crate::gemini_bridge::normalize_model_id(model));
     if (live && models.is_empty())
-        || models.iter().any(|entry| {
-            entry["id"] == *model
-                || normalized
-                    .as_deref()
-                    .is_some_and(|clean| entry["id"] == clean)
+        || catalogue_entry(models, Some(model), provider == "antigravity").is_some()
+        || (provider == "gemini" && {
+            let clean = crate::gemini_bridge::normalize_model_id(model);
+            clean != model && catalogue_entry(models, Some(&clean), false).is_some()
         })
-        || (provider == "antigravity" && grouped_antigravity(models, model).is_some())
     {
         Ok(())
     } else {
