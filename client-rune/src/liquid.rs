@@ -365,7 +365,7 @@ impl Compositor<State> for Liquid {
                 .map(|i| surface_id(mark_of(i)))
                 .collect();
         f.rt.state.motion.retain_glass(&mounted);
-        let kit = crate::theme::with_system(&f.rt.state, f.rt.env.system_dark);
+        let kit = crate::theme::with_system(&f.rt.state, f.rt.env().system_dark);
         let raw_instances = paint::css_shadows(&f.rt.instances, &f.rt.marks);
         let (device, queue, size) = (f.device, f.queue, f.size);
         let clear = f.rt.clear_color();
@@ -399,7 +399,7 @@ impl Compositor<State> for Liquid {
             match f.rt.state.theme_mode.as_str() {
                 "dark" => true,
                 "light" => false,
-                _ => f.rt.env.system_dark,
+                _ => f.rt.env().system_dark,
             }
         };
         let tint = (f.rt.state.glass_tint / 100.0).clamp(0.0, 1.0);

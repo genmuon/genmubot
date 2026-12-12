@@ -1399,16 +1399,9 @@ fn face(s: &State, bot: &Value, size: f32, k: &Kit) -> El {
 
 /// A working Bot's dance for a `face` of `size`, wherever that face is drawn.
 pub(crate) fn dance(face: El, size: f32) -> El {
-    let step =
-        |period: f64, from: [f32; 2], to: [f32; 2], easing: &'static [[f32; 2]]| rune::LoopSpec {
-            period,
-            delay: 0.0,
-            kind: rune::LoopKind::SlideEased {
-                from,
-                to,
-                easing: rune::Easing::Piecewise(easing),
-            },
-        };
+    let step = |period, from, to, easing| {
+        rune::LoopSpec::slide(period, from, to).easing(rune::Easing::Piecewise(easing))
+    };
     let (hop, sway) = (size * 0.2, size * 0.14);
     el().key("bot-dancing")
         .child(

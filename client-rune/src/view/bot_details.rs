@@ -377,7 +377,7 @@ pub(super) fn label(tab: Tab) -> &'static str {
         Tab::Library => "资料空间",
     }
 }
-fn muted(value: impl Into<String>, k: &Kit) -> El {
+fn muted(value: impl rune::el::IntoTextStr, k: &Kit) -> El {
     copy(value, k).color(k.c.text_muted)
 }
 /// `.ui-card`: the raised block a section sits on, 10pt in.
@@ -423,7 +423,7 @@ fn heading(value: &str, k: &Kit) -> El {
 }
 fn button(
     k: &Kit,
-    key: impl Into<String>,
+    key: impl rune::memo::IntoMemoKey,
     caption: impl Into<String>,
     disabled: bool,
     press: impl Fn(&mut State) + 'static,

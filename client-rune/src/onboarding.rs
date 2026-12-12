@@ -2192,7 +2192,7 @@ fn when(ready: bool, submit: fn(&mut State)) -> Option<fn(&mut State)> {
     ready.then_some(submit)
 }
 
-fn sub_heading(k: &Kit, value: impl Into<String>) -> El {
+fn sub_heading(k: &Kit, value: impl rune::el::IntoTextStr) -> El {
     text(value)
         .font(crate::theme::font(k, 16.0, 600.0).lh(22.0))
         .color(k.c.text_base)

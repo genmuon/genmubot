@@ -1102,7 +1102,7 @@ fn disclosure(
 }
 
 /// A disclosure's words: 13/500 ink.
-fn summary(words: impl Into<String>, k: &Kit) -> El {
+fn summary(words: impl rune::el::IntoTextStr, k: &Kit) -> El {
     text(words)
         .font(font(k, 13.0, 500.0))
         .color(k.c.text_base)
@@ -1110,7 +1110,7 @@ fn summary(words: impl Into<String>, k: &Kit) -> El {
 }
 
 /// Words inside a disclosure: 13pt ink-2 at 1.6.
-fn body_text(words: impl Into<String>, k: &Kit) -> El {
+fn body_text(words: impl rune::el::IntoTextStr, k: &Kit) -> El {
     text(words)
         .font(font(k, 13.0, 400.0).lh(crate::theme::line(k, 20.8)))
         .color(k.c.text_weak)
@@ -1118,7 +1118,13 @@ fn body_text(words: impl Into<String>, k: &Kit) -> El {
 }
 
 /// ListRow size="sm" in a disclosure: 32pt, ink-2 title, the value at the end in ink-3.
-fn small_row(key: impl Into<String>, lead: Option<El>, title: &str, value: String, k: &Kit) -> El {
+fn small_row(
+    key: impl rune::memo::IntoMemoKey,
+    lead: Option<El>,
+    title: &str,
+    value: String,
+    k: &Kit,
+) -> El {
     let mut line = row()
         .key(key)
         .w_full()
@@ -1149,7 +1155,7 @@ fn small_row(key: impl Into<String>, lead: Option<El>, title: &str, value: Strin
 /// A web Button in any variant and size, an icon before its words, as wide as its row when `block`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn web_button(
-    key: impl Into<String>,
+    key: impl rune::memo::IntoMemoKey,
     label: String,
     variant: ButtonVariant,
     size: ControlSize,
@@ -1204,7 +1210,7 @@ impl Sheet {
 }
 
 /// A form's name: 15/600 ink over its fields.
-fn heading(words: impl Into<String>, k: &Kit) -> El {
+fn heading(words: impl rune::el::IntoTextStr, k: &Kit) -> El {
     text(words)
         .role("heading")
         .font(font(k, 15.0, 600.0).lh(crate::theme::line(k, 21.0)))
@@ -1213,7 +1219,7 @@ fn heading(words: impl Into<String>, k: &Kit) -> El {
 }
 
 /// Terms and cautions: a line on `--gm-tint` with a mark before it, never bare on the pane.
-fn advice(words: impl Into<String>, k: &Kit) -> El {
+fn advice(words: impl rune::el::IntoTextStr, k: &Kit) -> El {
     row()
         .w_full()
         .gap(6.0)
@@ -1307,7 +1313,7 @@ fn read_error(key: &str, error: &str, k: &Kit, retry: impl Fn(&mut State) + 'sta
 }
 
 fn small_button(
-    key: impl Into<String>,
+    key: impl rune::memo::IntoMemoKey,
     label: String,
     k: &Kit,
     press: impl Fn(&mut State) + 'static,
@@ -1323,7 +1329,7 @@ fn empty(label: &str, k: &Kit) -> El {
     super::empty_note(k, label)
 }
 
-fn paragraph(value: impl Into<String>, k: &Kit) -> El {
+fn paragraph(value: impl rune::el::IntoTextStr, k: &Kit) -> El {
     text(value)
         .font(font(k, 13.0, 400.0))
         .color(k.c.text_base)
