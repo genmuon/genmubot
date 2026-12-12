@@ -668,6 +668,13 @@ impl Onboarding {
         o.picked = vec!["codex".into(), "claude".into()];
         o.provider = Some("codex".into());
         o.own_models = (step != "models-choice").then_some(false);
+        if step == "verify" {
+            o.email = TextEdit::new("owner@example.test");
+            o.info = Some(genmubot_client_core::i18n::t(
+                "验证码已发到 {0}。",
+                &["owner@example.test"],
+            ));
+        }
         if step == "servers" {
             o.hosts = vec![
                 json!({"id":"mini","name":"Mac mini","online":true}),
@@ -1570,7 +1577,10 @@ impl Onboarding {
                 self.consent_attempt = None;
                 self.restart_email_attempt = false;
                 self.code = TextEdit::default();
-                self.info = None;
+                self.info = Some(genmubot_client_core::i18n::t(
+                    "验证码已发到 {0}。",
+                    &[self.email.text.trim()],
+                ));
                 self.retry_at = retry_at(&value);
                 self.policies = value["policies"]
                     .as_array()
@@ -2588,12 +2598,8 @@ fn choice_card(
                                 .truncate(),
                         )
                         .children(below.map(|below| {
-                            text(below)
-                                .font(note)
-                                .color(muted)
-                                .max_lines(1)
-                                .min_w(0.0)
-                                .truncate()
+                            // Two lines at most, the second ending in "…" if it still overflows.
+                            text(below).font(note).color(muted).max_lines(2).min_w(0.0)
                         })),
                 )
                 .children(state.map(|(color, state)| text(state).font(note).color(color)))
@@ -2605,6 +2611,8 @@ fn choice_card(
         .w_full()
         .min_h(60.0)
         .px(12.0)
+        // A two-line note under the name still clears the edges.
+        .py(6.0)
         .radius(crate::theme::radius::LG)
 }
 
@@ -2882,6 +2890,7 @@ fn bot_view(s: &State, k: &Kit, frame: El, notes: Vec<El>) -> El {
                 .color(k.c.text_base)
                 .role("heading")
                 .wrap_anywhere()
+                .align(rune::Align::Center)
                 .key("onboarding-hello")
                 .matched("onboarding-hello")
                 .focusable(o.stage == BotStage::Hello)
@@ -2981,6 +2990,9 @@ fn bot_view(s: &State, k: &Kit, frame: El, notes: Vec<El>) -> El {
     card = card.child(arrive(
         Checkbox::new(s.developer)
             .label(tr("开启开发者模式"))
+            .description(tr(
+                "平时的界面简单清爽；代码和仓库工具收在开发者模式里，用得上再打开。",
+            ))
             .on_toggle(|s: &mut State| s.developer = !s.developer)
             .build(k)
             .key("onboarding-developer"),
@@ -3007,6 +3019,7 @@ fn bot_view(s: &State, k: &Kit, frame: El, notes: Vec<El>) -> El {
                     .color(k.c.text_base)
                     .role("heading")
                     .wrap_anywhere()
+                    .align(rune::Align::Center)
                     .key("onboarding-hello-top")
                     .matched("onboarding-hello"),
             ),
@@ -3136,7 +3149,7 @@ fn avatar_dialog(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
             panels::primary(
                 k,
                 "onboarding-look-done",
-                "下一步",
+                "继续",
                 o.busy || !o.look.valid(),
                 |s| {
                     s.onboarding.look.finish_edit();
@@ -3397,13 +3410,13 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
                     |s| s.onboarding.submit_email(),
                 ))
                 // A sub-account's company agreed to the terms; its page has no tick.
-                .child(pill_button(
+                .child(actions([button(
                     k,
                     "onboarding-team",
                     &tr("团队登录"),
                     busy,
                     |s| s.onboarding.open_team(None),
-                ))
+                )]))
                 .child(or_line(k))
                 .child(
                     row().w_full().gap(8.0).children(
@@ -3600,12 +3613,13 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
                 // An account has one primary: once it has one, this computer cannot be another.
                 // A machine registered without becoming primary does not count.
                 if o.primary.is_none() {
-                    list = list.child(choice(
+                    list = list.child(choice_card(
                         k,
                         "onboarding-local",
                         &crate::view::icons::MONITOR_BOLD,
                         tr("使用本设备"),
                         None,
+                        Some(tr("这台电脑成为主服务器，你的 Bot 在这里运行")),
                         busy || o.moving["state"] == "working",
                         |s| s.onboarding.select(None),
                     ));
@@ -3928,7 +3942,12 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
                 .flatten()
         })
         // The primary's own row already says it is offline.
-        .filter(|error| !(o.phase == Phase::Servers && error.as_str() == "主服务器离线"))
+        // Server errors arrive already translated, so compare in the reader's language.
+        .filter(|error| {
+            !(o.phase == Phase::Servers
+                && genmubot_client_core::i18n::t_server(error)
+                    == genmubot_client_core::i18n::t_server("主服务器离线"))
+        })
     {
         notes.push(
             text(genmubot_client_core::i18n::t_server(error))
@@ -4418,6 +4437,9 @@ mod tests {
         onboarding.reply(Kind::Hosts, Ok(hosts.clone()));
         let mut rt = team_runtime(onboarding);
         assert!(rt.find("onboarding-team-create").is_none());
+        // A greyed Connect says why in the row, not only in a tooltip.
+        assert!(shown(&rt, "未连接服务器") && shown(&rt, "团队服务器不在线"));
+        assert!(!shown(&rt, "在线"));
         for id in ["unbound", "offline"] {
             assert!(rt.find(&format!("owned-team-settings-{id}")).is_none());
             press(&mut rt, &format!("owned-team-open-{id}"));
@@ -4858,6 +4880,8 @@ mod tests {
         redraw(&mut runtime);
         assert!(runtime.find("bot-avatar-dialog").is_some());
         assert!(runtime.find("bot-avatar-angle").is_none());
+        // Setup picks an avatar rather than changing one.
+        assert!(shown(&runtime, "选择 Bot 头像") && !shown(&runtime, "更改 Bot 头像"));
         press(&mut runtime, "bot-avatar-shape_09");
         press(&mut runtime, "onboarding-look-done");
         assert!(runtime.find("bot-avatar-dialog").is_none());
@@ -5425,6 +5449,13 @@ mod tests {
             Ok(json!({"policies":[{"title":"terms","body":"hidden"}]})),
         );
         assert!(state.phase == Phase::Verify && !state.terms);
+        // The code card says where the code went, so a mistyped address shows.
+        assert!(
+            state
+                .info
+                .as_deref()
+                .is_some_and(|info| info.contains("owner@example.test"))
+        );
         state.code = TextEdit::new("123456");
         state.verify();
         assert!(matches!(
@@ -5587,6 +5618,36 @@ mod tests {
         rt.frame(0.0);
         rt.settle_all();
         rt.frame(0.0);
+    }
+
+    #[test]
+    fn a_long_line_under_a_choice_wraps_instead_of_cutting_off() {
+        const BELOW: &str = "Codex, Claude Code, Grok Build or Antigravity, and one more";
+        let mut rt = rune::Runtime::new(
+            State::default(),
+            |_, _| {
+                let k = crate::theme::kit(false);
+                col().w(260.0).child(choice_card(
+                    &k,
+                    "choice",
+                    &crate::view::icons::MONITOR_BOLD,
+                    "Name".into(),
+                    None,
+                    Some(BELOW.into()),
+                    false,
+                    |_| {},
+                ))
+            },
+            (400.0, 300.0),
+            rune::Env::new(false, 1.0),
+        );
+        redraw(&mut rt);
+        let below = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.text.as_deref() == Some(BELOW))
+            .expect("the line under the name");
+        assert!(below.rect[3] > 24.0, "{:?}", below.rect);
     }
 
     fn state_runtime(state: State, size: (f32, f32)) -> rune::Runtime<State> {
@@ -6470,6 +6531,35 @@ mod tests {
 
     mod localization_tests {
         use super::*;
+
+        #[test]
+        #[ignore = "switches the whole process's language; run alone: cargo test --lib localization_tests -- --ignored --test-threads=1"]
+        fn a_translated_offline_error_is_not_repeated_under_the_primary_row() {
+            genmubot_client_core::i18n::set_language("en");
+            let offline = genmubot_client_core::i18n::t_server("主服务器离线");
+            let rt = state_runtime(
+                State {
+                    fixture: true,
+                    onboarding: Onboarding {
+                        session: Some(1),
+                        account: Some("me".into()),
+                        phase: Phase::Servers,
+                        primary: Some("mac".into()),
+                        hosts: vec![json!({"id":"mac","name":"Genmubot","online":false})],
+                        // Server errors arrive already translated.
+                        error: Some(offline.clone()),
+                        quiet: false,
+                        ..Onboarding::desktop()
+                    },
+                    ..State::default()
+                },
+                (1280.0, 860.0),
+            );
+            let repeated = shown(&rt, &offline);
+            genmubot_client_core::i18n::set_language("zh");
+            assert_ne!(offline, "主服务器离线");
+            assert!(!repeated);
+        }
 
         #[test]
         #[ignore = "switches the whole process's language; run alone: cargo test --lib localization_tests -- --ignored --test-threads=1"]

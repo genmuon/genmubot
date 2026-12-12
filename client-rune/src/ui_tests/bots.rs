@@ -1039,8 +1039,8 @@ fn the_selection_bar_follows_its_words_as_the_chat_scrolls() {
     assert!((bar[1] + bar[3] - (top - 6.0)).abs() < 1.0, "{bar:?} {top}");
 }
 
-#[test]
-fn the_new_bot_dialog_fits_its_fields_without_scrolling() {
+/// How the new-bot dialog at text `size` misses hugging its fields: cut off, or too much room.
+fn new_bot_misfit(size: f32) -> Option<String> {
     let rect = |rt: &Runtime<State>, key: &str| {
         rt.elements()
             .into_iter()
@@ -1048,19 +1048,40 @@ fn the_new_bot_dialog_fits_its_fields_without_scrolling() {
             .unwrap_or_else(|| panic!("missing {key}"))
             .rect
     };
+    let mut s = state();
+    s.panel = Some("new-bot".into());
+    s.font_size = size;
+    let rt = runtime(s, (1180.0, 900.0));
+    let (shown, body) = (
+        rect(&rt, "settings-page-scroll")[3],
+        rect(&rt, "panel-body")[3],
+    );
+    (body > shown || shown - body >= 24.0).then(|| format!("text {size}: {body} in {shown}"))
+}
+
+#[test]
+fn the_new_bot_dialog_fits_its_fields_without_scrolling() {
     for size in [12.0, 14.0, 17.0, 20.0] {
-        let mut s = state();
-        s.panel = Some("new-bot".into());
-        s.font_size = size;
-        let rt = runtime(s, (1180.0, 900.0));
-        let (shown, body) = (
-            rect(&rt, "settings-page-scroll")[3],
-            rect(&rt, "panel-body")[3],
-        );
-        assert!(
-            body <= shown && shown - body < 24.0,
-            "text {size}: {body} in {shown}"
-        );
+        assert_eq!(new_bot_misfit(size), None);
+    }
+}
+
+mod localization_tests {
+    use super::*;
+
+    /// Long preset labels wrap the chips to more rows than Chinese does.
+    #[test]
+    #[ignore = "switches the whole process's language; run alone: cargo test --lib localization_tests -- --ignored --test-threads=1"]
+    fn the_new_bot_dialog_fits_its_fields_in_long_label_languages() {
+        let mut misfits = Vec::new();
+        for lang in ["en", "de", "fr", "es", "ru", "pt", "it"] {
+            genmubot_client_core::i18n::set_language(lang);
+            for size in [14.0, 20.0] {
+                misfits.extend(new_bot_misfit(size).map(|m| format!("{lang} {m}")));
+            }
+        }
+        genmubot_client_core::i18n::set_language("zh");
+        assert!(misfits.is_empty(), "{misfits:?}");
     }
 }
 
