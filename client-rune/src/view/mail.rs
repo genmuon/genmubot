@@ -1032,13 +1032,15 @@ fn microsoft_wait(s: &View<'_>, wait: &MicrosoftWait, k: &Kit) -> El {
             .label(waiting)
             .child(super::parts::spinner(k, 14.0)),
         )
+        .child(note(tr("请在浏览器完成授权，然后返回这里。"), k))
         .child(
             row()
                 .gap(6.0)
+                .flex_wrap()
                 .child(btn(
                     s,
                     "mail-microsoft-open",
-                    "打开浏览器",
+                    "重新打开浏览器",
                     false,
                     k,
                     |s| {
@@ -1172,7 +1174,7 @@ fn sign_in(s: &View<'_>, k: &Kit) -> El {
         input(
             &f.address,
             tr("邮箱地址"),
-            Some(tr("例如 me@gmail.com…")),
+            (p.id == "gmail").then(|| tr("例如 me@gmail.com…")),
             false,
             "mail-login-address",
             |s| &mut s.mail.login.address,
@@ -1398,8 +1400,7 @@ fn compose(s: &View<'_>, k: &Kit) -> El {
             .iter()
             .enumerate()
             .map(|(index, file)| {
-                list_line(
-                    k,
+                list_line_static(
                     32.0,
                     Some(file_mark(&file.name, k)),
                     row_title(file.name.clone(), k, false),
@@ -1435,6 +1436,7 @@ fn compose(s: &View<'_>, k: &Kit) -> El {
     body = body.child(
         crate::view::parts::Textarea::new(&d.text)
             .label(tr("正文"))
+            .placeholder(tr("正文"))
             .rows(16)
             .disabled(blocked || keep_formatting)
             .on_edit(s.edit(move |s: &mut State| {
@@ -1852,10 +1854,13 @@ fn folder_icon(role: Option<&str>) -> &'static rune::Icon {
     }
 }
 
+/// The everyday folders that can stand as tabs; drafts and junk always wait in the menu.
+const TAB_ROLES: [&str; 4] = ["inbox", "sent", "trash", "archive"];
+
 /// The folders that stand as tabs: the everyday four the owner kept, then the ones pinned.
 fn tab_folders(b: &Mailbox) -> Vec<&Folder> {
     let pins = b.status.as_ref().map_or(&[][..], |status| &status.pins);
-    let everyday = ["inbox", "sent", "trash", "archive"]
+    let everyday = TAB_ROLES
         .iter()
         .filter(|role| b.setting_roles.iter().any(|kept| kept == *role))
         .filter_map(|role| b.folders.iter().find(|f| f.role.as_deref() == Some(*role)));
@@ -2336,7 +2341,7 @@ fn list(s: &View<'_>, k: &Kit) -> El {
                     s,
                     "mail-select-to-chat",
                     "引用摘要到聊天",
-                    &super::icons::PAPERCLIP,
+                    &super::icons::QUOTE_TEXT,
                     none,
                     k,
                     |s| {
@@ -2354,7 +2359,7 @@ fn list(s: &View<'_>, k: &Kit) -> El {
                 .w_full()
                 .gap(6.0)
                 .child(header)
-                .child(actions.scroll_x())
+                .child(actions.flex_wrap())
         } else {
             const STRIP: &str = "mail-filters";
             let pane_w = if super::island_dock::narrow(s) {
@@ -2383,7 +2388,7 @@ fn list(s: &View<'_>, k: &Kit) -> El {
             let iconic = pane_w < 270.0 + (s.font_size - 14.0).max(0.0) * 10.0;
             let mut filters = super::tabs::choices(k, STRIP, "筛选");
             for (filter, label, glyph) in [
-                (Filter::All, "全部", &super::icons::INBOX),
+                (Filter::All, "全部", &super::icons::GRID2_X2),
                 (Filter::Unread, "未读", &super::panels::icons::MAIL),
                 (Filter::Read, "已读", &super::icons::CHECK),
                 (Filter::Starred, "星标", &super::icons::STAR),
@@ -3297,7 +3302,11 @@ fn when(raw: Option<&str>, language: &str, full: bool) -> String {
     let at = at.with_timezone(&chrono::Local);
     let today = at.date_naive() == chrono::Local::now().date_naive();
     if full {
-        at.format("%Y-%m-%d %H:%M").to_string()
+        format!(
+            "{} {}",
+            super::written_day(at.date_naive(), language, true),
+            at.format("%H:%M")
+        )
     } else if today {
         at.format("%H:%M").to_string()
     } else {
@@ -3417,8 +3426,7 @@ fn letter(s: &View<'_>, k: &Kit) -> El {
             .enumerate()
             .map(|(index, part)| {
                 let id = l.id.clone();
-                let mut line = list_line(
-                    k,
+                let mut line = list_line_static(
                     32.0,
                     Some(file_mark(&part.name, k)),
                     row_title(part.name.clone(), k, false),
@@ -3458,8 +3466,8 @@ fn letter(s: &View<'_>, k: &Kit) -> El {
                 line.child(tool(
                     s,
                     format!("mail-save-part-{index}"),
-                    "存到运行 Genmubot 的电脑",
-                    &super::action_card::MONITOR,
+                    "存到主服务器",
+                    &super::panels::icons::SERVER,
                     blocked,
                     k,
                     move |s| {
@@ -3480,7 +3488,7 @@ fn settings(s: &View<'_>, k: &Kit) -> El {
     let name_id = id.clone();
     let signature_id = id.clone();
     let blocked = s.mail.busy || !s.ready || s.mail.session.is_none();
-    let mut body = group(k).child(copy(tr("邮箱设置"), k));
+    let mut body = col().w_full().gap(8.0);
     if let Some(name) = s
         .islands
         .iter()
@@ -3535,9 +3543,20 @@ fn settings(s: &View<'_>, k: &Kit) -> El {
                 .build(k)
                 .key("mail-signature"),
         ));
+    // Under the two fields it saves: the folder boxes and the switch below save themselves.
+    let dirty = !mail_settings_changes(b).is_empty();
+    body = body.child(btn(
+        s,
+        "mail-save-settings",
+        "保存邮箱设置",
+        blocked || !dirty,
+        k,
+        save_mail_settings,
+    ));
     if !b.pop() {
         let mut roles = row().gap(5.0).flex_wrap();
-        for role in &ROLES[1..] {
+        // Only the roles that can become tabs: a box for any other would change nothing.
+        for role in &TAB_ROLES[1..] {
             let role = role.to_string();
             let key = format!("mail-role-{role}");
             let selected = b.setting_roles.contains(&role);
@@ -3584,15 +3603,6 @@ fn settings(s: &View<'_>, k: &Kit) -> El {
                 .key("mail-unread-only"),
         );
     }
-    let dirty = !mail_settings_changes(b).is_empty();
-    body = body.child(btn(
-        s,
-        "mail-save-settings",
-        "保存邮箱设置",
-        blocked || !dirty,
-        k,
-        save_mail_settings,
-    ));
     body = body.child(mailbox_grants(s, k, blocked));
     body.child(
         row()
@@ -3725,7 +3735,7 @@ fn mailbox_grants(s: &View<'_>, k: &Kit, blocked: bool) -> El {
                 .child(super::divided(k, rows).px(10.0)),
         )
         .child(el().px(10.0).py(8.0).child(note(
-            tr("授权不取消原有审批。Bot 发信、移动、删除仍按服务端规则等待批准。"),
+            tr("授权不取消原有审批。Bot 发信、移动、删除仍按审批规则等待批准。"),
             k,
         )))
 }
@@ -4838,7 +4848,7 @@ mod tests {
         let tabs = tab_folders(b);
         assert_eq!(
             tabs.iter().map(|f| folder_title(f)).collect::<Vec<_>>(),
-            ["收件箱", "垃圾箱", "sent-box"]
+            ["收件箱", "回收站", "sent-box"]
         );
         assert_eq!(other_folders(b, &tabs).len(), 2);
     }
@@ -5229,5 +5239,64 @@ mod tests {
             before,
             "static mail-head must not gain a hover fill under the pointer"
         );
+    }
+
+    #[test]
+    fn settings_offer_only_folders_that_can_become_tabs() {
+        let mut s = fixture();
+        s.mail.ui.settings_page = true;
+        let rt = runtime(s);
+        for role in ["sent", "trash", "archive"] {
+            assert!(rt.find(&format!("mail-role-{role}")).is_some(), "{role}");
+        }
+        // Drafts and junk never become tabs, so a box for them would change nothing.
+        for role in ["drafts", "junk"] {
+            assert!(rt.find(&format!("mail-role-{role}")).is_none(), "{role}");
+        }
+        // Save sits under the name and signature it saves, above the boxes that save themselves.
+        let save = rt.presented("mail-save-settings").unwrap().0;
+        let sent = rt.presented("mail-role-sent").unwrap().0;
+        assert!(
+            save[1] < sent[1],
+            "save {save:?} below the folder boxes {sent:?}"
+        );
+    }
+
+    #[test]
+    fn bulk_actions_wrap_inside_a_narrow_widget() {
+        const WIDE: f32 = 244.0;
+        fn narrow(s: &State, _: &mut Cx<State>) -> El {
+            let k = Kit::neutral(false);
+            let id = s.mail.current.clone().unwrap_or_default();
+            el().size(1200.0, 2000.0)
+                .child(widget(s, &k, &id).w(WIDE).h(2000.0))
+        }
+        let mut s = docked_inbox();
+        let b = s.mail.mailbox_mut().unwrap();
+        b.selecting = true;
+        b.selected.insert("1".into());
+        let mut rt = Runtime::new(s, narrow, (1200.0, 2000.0), Env::new(false, 1.0));
+        for _ in 0..4 {
+            rt.frame(0.0);
+        }
+        rt.settle_all();
+        rt.frame(0.0);
+        for key in ["mail-delete", "mail-select-to-chat"] {
+            let rect = rt
+                .presented(key)
+                .unwrap_or_else(|| panic!("missing {key}"))
+                .0;
+            assert!(
+                rect[0] + rect[2] <= WIDE + 0.5,
+                "{key} runs past the widget: {rect:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_letter_date_is_written_in_the_owner_language() {
+        let full = |language| when(Some("2026-11-09T12:00:00Z"), language, true);
+        assert!(full("zh").starts_with("2026年11月"), "{}", full("zh"));
+        assert!(full("en").starts_with("November "), "{}", full("en"));
     }
 }

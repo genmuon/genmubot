@@ -386,7 +386,7 @@ pub fn execute(t: &impl MailTransport, action: MailAction) -> Result<Outcome, St
             let now_permanent =
                 status.protocol == "pop" || trash.is_none_or(|f| f.name == intent.scope.folder);
             if now_permanent && !intent.permanent {
-                return Err("垃圾箱位置已变化，此操作现在会彻底删除，请重新读取并确认。".into());
+                return Err("回收站位置已变化，此操作现在会彻底删除，请重新读取并确认。".into());
             }
             if intent.permanent && !intent.confirmed {
                 return Err("彻底删除需要当前邮件列表的明确确认。".into());

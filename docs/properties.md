@@ -86,6 +86,8 @@ Run any test by name with `cargo test <name>`.
 | genmuon/genmubot#6 | After any number of failed starts in a row, a restart asked for (the startup card's Retry) starts the backend again; a backend with nothing to start keeps its reason | Exhaustive for 3 failures in a row at the supervisor, plus the worker's two cases (nothing to start, failed start) | `a_restart_asked_for_after_it_failed_starts_again`, `retry_starts_a_failed_backend_again` |
 | genmuon/genmubot#4 | On the owner's own computer a new Bot folder becomes an empty `main` repository whether or not Git can run there (a Mac without the developer tools, a Linux machine without Git), and a folder that already holds a repository is never written over | Exhaustive; Git either runs or it does not, and both are checked against real Git | `a_bot_folder_becomes_a_repository_on_a_computer_without_git` |
 | genmuon/genmubot#5 | On the last setup step, whenever Done is off only because the full-access box is unticked (a Windows primary), the reason is on screen; once the box is ticked the line goes away | Exhaustive; the box is ticked or it is not | `main_bot_step_saves_name_and_role_and_grants_full_access_only_when_checked` |
+| genmuon/genmubot (mail settings) | Every folder box under "Show on the widget" names a folder that can become a tab | Proof: `TAB_ROLES` is the one list read by both `tab_folders` and the settings | `settings_offer_only_folders_that_can_become_tabs` |
+| genmuon/genmubot (mail multi-select) | Every bulk action key in multi-select sits inside the widget, even a narrow docked one | Checked at the 244pt docked width: the action row wraps instead of scrolling sideways | `bulk_actions_wrap_inside_a_narrow_widget` |
 
 ## Counterexamples found and fixed
 

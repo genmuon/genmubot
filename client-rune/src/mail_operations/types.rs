@@ -15,7 +15,7 @@ fn next_compose_revision() -> u64 {
 pub const ROLES: [&str; 6] = ["inbox", "sent", "drafts", "junk", "archive", "trash"];
 pub const FILE_LIMIT: usize = 25 * 1024 * 1024;
 const MAX_SEARCH_PAGES: usize = 4;
-pub const ATTACHMENTS_NEED_UPDATE: &str = "运行 Genmubot 的电脑版本太旧，发不了附件，请先更新它。";
+pub const ATTACHMENTS_NEED_UPDATE: &str = "主服务器版本太旧，发不了附件，请先更新它。";
 pub const RICH_DRAFT_REQUIRES_UPDATE: &str =
     "当前主服务器不支持富文本邮件。草稿已保留，更新主服务器后再发送或保存。";
 
@@ -172,7 +172,7 @@ pub fn role_name(role: &str) -> &str {
         "drafts" => "草稿箱",
         "junk" => "垃圾邮件",
         "archive" => "归档",
-        "trash" => "垃圾箱",
+        "trash" => "回收站",
         other => other,
     }
 }
