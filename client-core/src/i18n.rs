@@ -529,8 +529,9 @@ fn fill(line: &str, values: &[&str]) -> String {
     out
 }
 
-// Native update errors have fixed safe captions; only the HTTP status varies.
-fn update_error(text: &str) -> Option<(&'static str, Option<&str>)> {
+// Native update errors have fixed safe captions. An HTTP status means nothing to most people,
+// so it stays in the updater log and every status gets the same plain caption.
+fn update_error(text: &str) -> Option<&'static str> {
     if !matches!(
         text.as_bytes().first(),
         Some(b'C' | b'G' | b'I' | b'M' | b'N' | b'T' | b'U' | b'W')
@@ -589,19 +590,18 @@ fn update_error(text: &str) -> Option<(&'static str, Option<&str>)> {
         | "Windows could not verify the update installer" => "Windows 无法验证更新安装包",
         _ => {
             let status = text.strip_prefix("Update server returned HTTP ")?;
-            return (status.len() == 3 && status.bytes().all(|byte| byte.is_ascii_digit()))
-                .then_some(("更新服务器返回 HTTP {0}", Some(status)));
+            if status.len() != 3 || !status.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            "暂时拿不到更新，稍后再试"
         }
     };
-    Some((key, None))
+    Some(key)
 }
 
 pub fn t(text: &str, values: &[&str]) -> String {
-    if let Some((key, status)) = update_error(text) {
-        return match status {
-            Some(status) => t(key, &[status]),
-            None => t(key, values),
-        };
+    if let Some(key) = update_error(text) {
+        return t(key, values);
     }
     let localization = LOCALIZATION.read().unwrap();
     let line = localization.words.as_ref().and_then(|words| words.ui(text));
@@ -922,40 +922,22 @@ mod tests {
     }
 
     #[test]
-    fn native_update_error_translation_keeps_only_the_http_status_parameter() {
-        for (message, key, status) in [
-            ("Update request timed out", "更新请求超时", None),
+    fn native_update_error_translation_has_fixed_captions() {
+        for (message, key) in [
+            ("Update request timed out", "更新请求超时"),
             (
                 "Could not connect to the update server",
                 "无法连接更新服务器",
-                None,
             ),
-            ("Update request failed", "更新请求失败", None),
+            ("Update request failed", "更新请求失败"),
             (
                 "Update configuration is missing or invalid",
                 "更新配置缺失或无效",
-                None,
-            ),
-            (
-                "Update server returned HTTP 404",
-                "更新服务器返回 HTTP {0}",
-                Some("404"),
-            ),
-            (
-                "Update server returned HTTP 503",
-                "更新服务器返回 HTTP {0}",
-                Some("503"),
             ),
         ] {
-            assert_eq!(update_error(message), Some((key, status)));
-            let values: Vec<_> = status.into_iter().collect();
-            assert!(!fill(key, &values).contains("{0}"));
-            assert_eq!(fill(&dictionary("en", "ui")[key], &values), message);
-            let japanese = fill(&dictionary("ja", "ui")[key], &values);
-            assert_ne!(japanese, message);
-            if let Some(status) = status {
-                assert!(japanese.contains(status));
-            }
+            assert_eq!(update_error(message), Some(key));
+            assert_eq!(dictionary("en", "ui")[key], message);
+            assert_ne!(dictionary("ja", "ui")[key], message);
         }
         for other in [
             "Update request failed: private detail",
@@ -965,6 +947,19 @@ mod tests {
             "unrelated error",
         ] {
             assert_eq!(update_error(other), None);
+        }
+    }
+
+    #[test]
+    fn an_update_server_http_status_shows_a_plain_caption_without_the_code() {
+        let (en, ja) = (dictionary("en", "ui"), dictionary("ja", "ui"));
+        for status in ["401", "404", "500", "503"] {
+            let message = format!("Update server returned HTTP {status}");
+            let key = update_error(&message).unwrap();
+            assert_eq!(key, "暂时拿不到更新，稍后再试");
+            for caption in [key, en[key].as_str(), ja[key].as_str()] {
+                assert!(!caption.contains(status) && !caption.contains("HTTP"));
+            }
         }
     }
 
@@ -997,7 +992,7 @@ mod tests {
             "Could not read Windows installer verification",
             "Windows could not verify the update installer",
         ] {
-            let Some((key, None)) = update_error(message) else {
+            let Some(key) = update_error(message) else {
                 panic!("no caption: {message}");
             };
             assert!(en.contains_key(key) && ja.contains_key(key), "{key}");
@@ -1433,11 +1428,11 @@ mod tests {
         // update_error fast-path still covers 'G' and 'T' prefixes
         assert_eq!(
             update_error("Genmubot must run from its app bundle to update"),
-            Some(("Genmubot 需要从应用程序包运行才能更新", None))
+            Some("Genmubot 需要从应用程序包运行才能更新")
         );
         assert_eq!(
             update_error("The update could not be installed"),
-            Some(("更新没能装上", None))
+            Some("更新没能装上")
         );
         assert_eq!(update_error("发送"), None);
 

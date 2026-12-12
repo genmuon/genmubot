@@ -346,7 +346,8 @@ pub(super) fn content(s: &State, k: &Kit, width: f32) -> Option<El> {
                 .color(k.c.text_muted)
                 .selectable(true)
                 .wrap_anywhere()
-                .max_lines(2),
+                // The startup gate is narrow; a third line keeps long translations whole.
+                .max_lines(if s.startup_update { 3 } else { 2 }),
         );
     }
     // The startup gate draws its own bar.
@@ -935,6 +936,22 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("startup-update").is_none());
         assert!(rt.find("onboarding-viewport").is_some());
+    }
+
+    #[test]
+    fn the_narrow_startup_gate_gives_a_long_failure_reason_a_third_line() {
+        let long = "Update gerade nicht abrufbar. Versuch es später. ".repeat(4);
+        let height = |rt: &Runtime<State>| {
+            let elements = rt.elements();
+            let detail = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("desktop-update-detail"))
+                .unwrap();
+            detail.rect[3]
+        };
+        let gate = startup_window(Some(UpdateNotice::Failed(long.clone())), 390.0);
+        let card = window(Some(UpdateNotice::Failed(long)), 390.0);
+        assert!(height(&gate) > height(&card) * 1.4);
     }
 
     #[test]
