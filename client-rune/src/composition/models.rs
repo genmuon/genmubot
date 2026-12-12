@@ -209,8 +209,7 @@ fn cli_group(bot: &Value, cli: &Value) -> Value {
     let mut visible = vec![lead];
     visible.extend(rows.into_iter().enumerate().filter_map(|(at, item)| {
         let _ = item["id"].as_str()?;
-        ((Some(at) == mine_row) || (Some(at) != preferred_row && !hidden(cli, &item["id"])))
-            .then_some(item)
+        ((Some(at) == mine_row) || !hidden(cli, &item["id"])).then_some(item)
     }));
     json!({"key":cli["id"],"name":text(&cli["name"]).unwrap_or_else(||cli["id"].as_str().unwrap_or("")),"provider":cli["id"],"vendor":null,"rows":visible})
 }
@@ -281,6 +280,21 @@ fn all_hidden(source: &Value) -> bool {
     named.peek().is_some() && named.all(|item| hidden(source, &item["id"]))
 }
 
+/// The active CLI can stay visible after sign-out, but cannot supply new choices.
+pub(super) fn cli_unavailable(cli: &Value) -> Option<&str> {
+    if let Some(reason) = text(&cli["bots_unavailable"]).filter(|r| !r.is_empty()) {
+        Some(reason)
+    } else if cli["installed"] == false {
+        Some("未安装")
+    } else if cli["enabled"] == false {
+        Some("已停用")
+    } else if cli["signed_in"] == false {
+        Some("未登录")
+    } else {
+        None
+    }
+}
+
 /// CLI groups retain their API order, followed by vendor groups in API order.
 /// The Bot's current CLI source can be shown while its status is unknown.
 pub fn groups(bot: &Value, providers: &[Value], vendors: &[Value]) -> Vec<Value> {
@@ -305,8 +319,7 @@ fn groups_with_cli(
     for cli in providers {
         if cli["id"].as_str().is_some_and(provider) && available(cli) && !all_hidden(cli) {
             let mut group = cli_group(bot, cli);
-            // Installed and signed in on the machine, but not for this Bot: shown greyed out.
-            if let Some(reason) = text(&cli["bots_unavailable"]).filter(|r| !r.is_empty()) {
+            if let Some(reason) = cli_unavailable(cli) {
                 group["unavailable"] = reason.into();
             }
             result.push(group);
@@ -358,16 +371,16 @@ fn vendor_groups(
         let active = bot.filter(|bot| bot["vendor"] == id);
         let key_optional_errored = is_key_optional_vendor(vendor)
             && vendor["error"].as_str().is_some_and(|e| !e.is_empty());
-        if !all_hidden(vendor)
-            && (active.is_some()
-                || (!key_optional_errored
-                    && visible
-                    && (engine == "gemini" || engine_runs(engine))))
-        {
-            result.push(vendor_group(
-                vendor,
-                active.and_then(|bot| nullable(&bot["model"])),
-            ));
+        let ready = !key_optional_errored
+            && vendor_has_credentials(vendor)
+            && visible
+            && (engine == "gemini" || engine_runs(engine));
+        if !all_hidden(vendor) && (active.is_some() || ready) {
+            let mut group = vendor_group(vendor, active.and_then(|bot| nullable(&bot["model"])));
+            if !ready {
+                group["unavailable"] = "不可用".into();
+            }
+            result.push(group);
         }
     }
     result
@@ -386,7 +399,10 @@ pub fn same_source(bot: &Value, group: &Value) -> bool {
 pub fn current(bot: &Value, groups: &[Value]) -> Value {
     let group = groups.iter().find(|group| same_source(bot, group));
     let selected = nullable(&bot["model"]);
-    if let Some(rows) = group.and_then(|group| group["rows"].as_array()) {
+    if let Some(rows) = group
+        .filter(|group| group["unavailable"].is_null())
+        .and_then(|group| group["rows"].as_array())
+    {
         let gemini = group.is_some_and(is_gemini_source);
         if let Some(raw) = rows.iter().find(|item| {
             let item_id = nullable(&item["id"]);
@@ -422,7 +438,8 @@ pub fn current(bot: &Value, groups: &[Value]) -> Value {
         item["id"] = json!(model);
         item["name"] = json!(model);
     }
-    item["unavailable"] = json!(selected.is_some() && group.is_some());
+    item["unavailable"] =
+        json!(group.is_some_and(|group| selected.is_some() || !group["unavailable"].is_null()));
     item
 }
 
@@ -430,6 +447,9 @@ pub fn current(bot: &Value, groups: &[Value]) -> Value {
 /// is resolved by id against the displayed group, so its arbitrary fields/capabilities
 /// cannot be copied into a request. The server remains the authority for availability.
 pub fn pick(bot: &Value, group: &Value, selected: &Value) -> Result<Value, String> {
+    if !group["unavailable"].is_null() {
+        return Err("模型已不可用，请重新选择。".into());
+    }
     let next_provider = group["provider"]
         .as_str()
         .filter(|value| provider(value))

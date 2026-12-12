@@ -239,21 +239,24 @@ pub(super) async fn save(a: &App, node: &NodeContext, id: String, form: VendorFo
             listed
         }
         None => probe_custom(&engine, &base_url, &api_key).await,
-    };
+    }
+    .and_then(|models| checked_models(models, &api_key));
     let (models, error) = match discovered {
-        Ok(mut models) => {
-            remove_secret_models(&mut models, &api_key);
-            (models, None)
-        }
+        Ok(models) => (models, None),
         Err(error) => {
-            let models = previous
-                .as_ref()
-                .filter(|v| {
-                    v.vendor.engine == engine
-                        && v.vendor.base_url == base_url
-                        && v.vendor.api_key == api_key
+            let unchanged = previous.as_ref().filter(|v| {
+                v.vendor.engine == engine
+                    && (preset.is_some() || v.vendor.base_url == base_url)
+                    && v.vendor.api_key == api_key
+            });
+            if unchanged.is_none() && (previous.is_some() || error == KEY_REJECTED) {
+                return Err(conflict(&error));
+            }
+            let models = unchanged
+                .map(|v| {
+                    base_url = v.vendor.base_url.clone();
+                    v.vendor.models.clone()
                 })
-                .map(|v| v.vendor.models.clone())
                 .unwrap_or_default();
             (models, Some(error))
         }
@@ -449,14 +452,25 @@ pub fn sync_candidates(a: &App, ids: &[String]) -> Result<Vec<SyncVendor>, ApiEr
     let c = a.db();
     ids.iter()
         .map(|id| {
-            let (name, engine, base_url, models): (String, String, String, String) = c
+            let (name, engine, base_url, models, error) = c
                 .query_row(
-                    "SELECT name,engine,base_url,models FROM model_vendors WHERE id=?1",
+                    "SELECT name,engine,base_url,models,error FROM model_vendors WHERE id=?1",
                     [id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, Option<String>>(4)?,
+                        ))
+                    },
                 )
                 .optional()?
                 .ok_or_else(missing)?;
+            if let Some(reason) = error {
+                return Err(conflict(&reason));
+            }
             let api_key = stored_key(a, id).ok_or_else(|| bad("API Key 无效"))?;
             let models =
                 normalize_vendor_models(id, serde_json::from_str(&models).unwrap_or_default());

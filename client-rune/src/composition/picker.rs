@@ -192,12 +192,14 @@ fn strings(value: &Value) -> impl Iterator<Item = &str> {
 }
 fn source<'a>(context: &'a MentionContext<'_>) -> Option<&'a Value> {
     if let Some(vendor) = context.bot["vendor"].as_str() {
-        context.vendors.iter().find(|item| item["id"] == vendor)
-    } else {
         context
-            .providers
+            .vendors
             .iter()
-            .find(|item| item["id"] == context.bot["provider"])
+            .find(|item| item["id"] == vendor && models::vendor_has_credentials(item))
+    } else {
+        context.providers.iter().find(|item| {
+            item["id"] == context.bot["provider"] && models::cli_unavailable(item).is_none()
+        })
     }
 }
 pub fn files_available(context: &MentionContext<'_>) -> bool {
@@ -341,7 +343,7 @@ pub fn choices(
                 });
             }
         } else {
-            if crate::model::chat_only(context.bot) {
+            if !crate::model::chat_only(context.bot) {
                 if context.company_models {
                     for group in models::company_groups(context.vendors) {
                         let provider = group["provider"].as_str().unwrap_or_default();
@@ -366,29 +368,29 @@ pub fn choices(
                             }
                         }
                     }
-                }
-            } else if let Some(source) = source(context) {
-                for option in source["models"].as_array().into_iter().flatten() {
-                    let Some(id) = option["id"].as_str().filter(|id| !id.is_empty()) else {
-                        continue;
-                    };
-                    let name = option["name"].as_str().unwrap_or(id);
-                    if (strings(&source["hidden"]).any(|hidden| hidden == id)
-                        && context.bot["model"] != id)
-                        || !matches(query, &[name, id, &t("模型"), "models"])
-                    {
-                        continue;
+                } else if let Some(source) = source(context) {
+                    for option in source["models"].as_array().into_iter().flatten() {
+                        let Some(id) = option["id"].as_str().filter(|id| !id.is_empty()) else {
+                            continue;
+                        };
+                        let name = option["name"].as_str().unwrap_or(id);
+                        if (strings(&source["hidden"]).any(|hidden| hidden == id)
+                            && context.bot["model"] != id)
+                            || !matches(query, &[name, id, &t("模型"), "models"])
+                        {
+                            continue;
+                        }
+                        rows.push(Choice {
+                            id: format!("model:{id}"),
+                            title: name.into(),
+                            source: t("模型"),
+                            kind: ChoiceKind::Model(ModelMention {
+                                provider: context.bot["provider"].as_str().unwrap_or("").into(),
+                                vendor: context.bot["vendor"].as_str().map(str::to_owned),
+                                model: id.into(),
+                            }),
+                        });
                     }
-                    rows.push(Choice {
-                        id: format!("model:{id}"),
-                        title: name.into(),
-                        source: t("模型"),
-                        kind: ChoiceKind::Model(ModelMention {
-                            provider: context.bot["provider"].as_str().unwrap_or("").into(),
-                            vendor: context.bot["vendor"].as_str().map(str::to_owned),
-                            model: id.into(),
-                        }),
-                    });
                 }
             }
             for plugin in context.connectors {

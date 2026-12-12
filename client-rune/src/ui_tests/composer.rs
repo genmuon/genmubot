@@ -860,6 +860,160 @@ fn shared_team_bots_and_rooms_keep_their_existing_approval_boundaries() {
 }
 
 #[test]
+fn the_model_picker_distinguishes_following_a_preference_from_pinning_it() {
+    let mut rt = open_rt((1120.0, 780.0), |s| {
+        s.bots[0]["provider"] = json!("codex");
+        s.bots[0]["model"] = json!("pinned");
+        s.put(
+            "/providers",
+            json!({"providers":[{
+                "id":"codex", "installed":true, "enabled":true, "preferred":"pinned",
+                "models":[{"id":"pinned","name":"Selected"}]
+            }]}),
+        );
+    });
+    rt.tap_key("composer-model");
+    rt.shown(&["model-codex-default", "model-codex-pinned"]);
+    assert!(rt.has_text("跟随首选 · Selected"));
+    assert!(rt.no("field-chat-model-search"));
+    rt.tap_key("model-codex-default");
+    assert!(has_action(
+        &rt,
+        |a| matches!(a, Action::ChooseModel {body, ..}
+        if body.get("model").is_some_and(Value::is_null))
+    ));
+    rt.upd(|s| s.bots[0]["model"] = Value::Null);
+    rt.tap_key("model-codex-pinned");
+    assert!(has_action(
+        &rt,
+        |a| matches!(a, Action::ChooseModel {body, ..}
+        if body["model"] == "pinned")
+    ));
+}
+
+#[test]
+fn long_model_picker_reveals_the_current_row_and_filters_across_sources() {
+    for size in [(1120.0, 780.0), (380.0, 700.0)] {
+        let mut rt = open_rt(size, |s| {
+            s.bots[0]["provider"] = "codex".into();
+            s.bots[0]["vendor"] = "openrouter".into();
+            s.bots[0]["model"] = "m-36".into();
+            let models: Vec<_> = (1..=40)
+                .map(|id| json!({"id":format!("m-{id}"), "name":format!("Model {id}")}))
+                .collect();
+            s.put("/providers",json!({"providers":[],"vendors":[
+                {"id":"anthropic","name":"Anthropic","engine":"claude","models":[{"id":"other"}]},
+                {"id":"openrouter","name":"OpenRouter","engine":"codex","models":models}
+            ]}));
+        });
+        if rt.no("composer-model") {
+            rt.tap_key("composer-options");
+        }
+        rt.tap_key("composer-model");
+        let menu = rect(&rt, "workbench-menu");
+        let selected = rect(&rt, "model-vendor-openrouter-m-36");
+        let source = rect(&rt, "model-source-openrouter");
+        let search = rect(&rt, "field-chat-model-search");
+        assert!(source[1] >= search[1] + search[3] && source[1] + source[3] <= selected[1]);
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|item| item.focused && item.path.contains("field-chat-model-search"))
+        );
+        assert!(menu[0] >= 0.0 && menu[0] + menu[2] <= size.0);
+        assert!(
+            selected[1] >= menu[1] && selected[1] + selected[3] <= menu[1] + menu[3] + 0.5,
+            "selected {selected:?} outside {menu:?}"
+        );
+        rt.tap_key("field-chat-model-search");
+        commit_ime(&mut rt, "anTHropIC");
+        settle_rt(&mut rt);
+        rt.shown(&["model-vendor-anthropic-other"]);
+        rt.hidden(&["model-source-openrouter"]);
+        set_ed(&mut rt, "chat-model-search", "model 27");
+        rt.shown(&["model-vendor-openrouter-m-27"]);
+        rt.hidden(&["model-vendor-openrouter-m-26", "model-source-anthropic"]);
+        set_ed(&mut rt, "chat-model-search", "no-match");
+        assert!(rt.has("model-search-empty"));
+    }
+}
+
+#[test]
+fn cached_model_choices_stay_read_only_after_refresh_fails_until_retry_succeeds() {
+    let mut rt = open_rt((1120.0, 780.0), |s| {
+        s.bots[0]["provider"] = "codex".into();
+        s.put("/providers", fixtures::providers());
+    });
+    rt.tap_key("composer-model");
+    rt.upd(|s| {
+        s.actions.clear();
+        s.chat_model_reads.insert(
+            "/providers".into(),
+            crate::model::CatalogueRead::Failed("offline".into()),
+        );
+    });
+    rt.shown(&[
+        "model-node-read-error",
+        "load-models",
+        "model-codex-gpt-5.5",
+    ]);
+    let selectable = |rt: &Runtime<State>| {
+        rt.elements()
+            .iter()
+            .find(|item| item.key.as_deref() == Some("model-codex-gpt-5.5"))
+            .expect("cached row remains visible")
+            .focusable
+    };
+    assert!(!selectable(&rt));
+    rt.tap_key("load-models");
+    assert!(!selectable(&rt));
+    assert!(has_action(
+        &rt,
+        |a| matches!(a,Action::ReadChatModels{path,..} if path == "/providers")
+    ));
+    assert!(!has_action(&rt, |a| matches!(
+        a,
+        Action::ChooseModel { .. }
+    )));
+    rt.upd(|s| {
+        s.chat_model_reads.clear();
+    });
+    rt.hidden(&["model-node-read-error", "load-models"]);
+    assert!(selectable(&rt));
+    rt.tap_key("model-codex-gpt-5.5");
+    assert!(has_action(
+        &rt,
+        |a| matches!(a,Action::ChooseModel{body,..} if body["model"] == "gpt-5.5")
+    ));
+}
+
+#[test]
+fn empty_team_model_catalogue_has_no_phantom_default_or_member_setup() {
+    for admin in [false, true] {
+        let mut rt = open_rt((1120.0, 780.0), |s| {
+            s.fixture = false;
+            s.boot["team"] = json!({"admin":admin});
+            if admin {
+                s.bots[0]["team"] = json!({"role":"admin"});
+            }
+            s.put(
+                s.providers_path(Some("alpha")),
+                json!({"company":true, "providers":[], "vendors":[], "default_model":null}),
+            );
+        });
+        rt.tap_key("composer-model");
+        rt.upd(|s| s.chat_model_reads.clear());
+        rt.shown(&["model-company-empty", "load-models"]);
+        rt.hidden(&[
+            "model-inherit-bot",
+            "model-follow-company",
+            "model-set-bot-default",
+        ]);
+        assert_eq!(rt.has("model-manage"), admin);
+    }
+}
+
+#[test]
 fn a_members_model_menu_has_only_the_company_models_left_showing() {
     let mut s = state();
     s.boot["team"] = json!({"user":"tanaka","admin":false});
@@ -901,7 +1055,7 @@ fn a_company_model_pick_targets_the_conversation_and_can_be_made_the_bot_default
     s.boot["team"] = json!({"user":"tanaka","admin":false});
     let id = s.bots[0]["id"].as_str().unwrap().to_owned();
     let picked = |model: &str, follows: bool| {
-        json!({"bot":id,"thread":"","available":true,
+        json!({"bot":id,"thread":"","available":true,"overridden":!follows,
         "follows_team":follows,"provider":"codex","vendor":"openai","model":model})
     };
     s.bots[0]["company_model"] = picked("first", true);
@@ -919,7 +1073,8 @@ fn a_company_model_pick_targets_the_conversation_and_can_be_made_the_bot_default
     );
     let mut rt = runtime(s, (1120.0, 780.0));
     rt.tap_key("composer-model");
-    rt.shown(&["model-follow-company", "model-effort"]);
+    rt.shown(&["model-follow-company", "model-inherit-bot", "model-effort"]);
+    assert!(rt.no("model-set-bot-default"));
     rt.tap_key("model-vendor-openai-second");
     assert!(has_action(&rt, |action| matches!(action,
         Action::ChooseCompanyModel { id: bot, body } if bot == &id
@@ -932,6 +1087,14 @@ fn a_company_model_pick_targets_the_conversation_and_can_be_made_the_bot_default
     rt.tap_key("model-follow-company");
     assert!(has_action(&rt, |action| matches!(action,
         Action::ChooseCompanyModel { body,.. } if body["thread"] == "" && body["model"].is_null())));
+    rt.tap_key("model-inherit-bot");
+    assert!(has_action(
+        &rt,
+        |action| matches!(action,Action::ChooseCompanyModel {body,..}
+        if body["thread"] == "" && body["inherit"] == true)
+    ));
+    rt.upd(|s| s.bots[0]["company_model"] = picked("second", false));
+    assert!(rt.no("model-set-bot-default"));
 }
 
 #[test]

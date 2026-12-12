@@ -307,28 +307,77 @@ async fn stale_run_outcomes_do_not_overwrite_a_rotated_vendor_key() {
     };
     key_outcome(&a, &id, run_v1.version, &Err(runner::KEY_REFUSED.into()));
     assert!(err().is_null());
-    // Rotate to a rejected key (v3); late successes from v1/v2 must not clear v3's error.
-    let _ = update_vendor(
-        State(a.clone()),
-        Path(id.clone()),
-        Json(VendorForm {
-            name: "Relay".into(),
-            engine: "codex".into(),
-            base_url: bad_url,
-            api_key: "sk-v3".into(),
-        }),
-    )
-    .await
-    .unwrap();
-    let run_v3 = launch_vendor(&a, &id).await.unwrap();
-    assert_eq!(err(), "这个 API Key 被拒绝了");
+    // A rejected candidate must not replace the key, address, models or run version.
+    for (url, reason) in [
+        (bad_url, KEY_REJECTED),
+        (
+            region("503 Service Unavailable", "{}").await,
+            "这个地址返回了 503",
+        ),
+        (
+            region("200 OK", r#"{"error":"bad"}"#).await,
+            "这个地址返回的不是模型列表",
+        ),
+    ] {
+        let rejected = update_vendor(
+            State(a.clone()),
+            Path(id.clone()),
+            Json(VendorForm {
+                name: "New relay".into(),
+                engine: "claude".into(),
+                base_url: url,
+                api_key: "fixture-replacement".into(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(rejected.1, reason);
+        let active = launch_vendor(&a, &id).await.unwrap();
+        assert_eq!(active.version, run_v2.version);
+        assert_eq!(active.base_url, run_v2.base_url);
+        assert!(active.key == run_v2.key);
+        let row = &vendor_rows(&a, &a.db()).unwrap()[0];
+        assert_eq!(row["engine"], "codex");
+        assert_eq!(row["name"], "Relay");
+        assert_eq!(row["models"][0]["id"], "m1");
+        assert!(err().is_null());
+    }
+    key_outcome(&a, &id, run_v2.version, &Err(runner::KEY_REFUSED.into()));
+    assert!(sync_candidates(&a, std::slice::from_ref(&id)).is_err());
     key_outcome(&a, &id, run_v1.version, &Ok(()));
+    assert_eq!(err(), KEY_REJECTED);
     key_outcome(&a, &id, run_v2.version, &Ok(()));
-    assert_eq!(err(), "这个 API Key 被拒绝了");
-    // Only a run launched on v3 itself can clear v3's error.
-    key_outcome(&a, &id, run_v3.version, &Ok(()));
     assert!(err().is_null());
+    assert!(sync_candidates(&a, &[id]).is_ok());
 }
+#[tokio::test]
+async fn rejected_vendor_credentials_do_not_create_a_connection() {
+    let (a, _dir) = crate::tests::with_bot();
+    let url = region("403 Forbidden", "{}").await;
+    let rejected = create_vendor(State(a.clone()), Json(form(&url)))
+        .await
+        .unwrap_err();
+    assert_eq!(rejected.1, KEY_REJECTED);
+    assert!(vendor_rows(&a, &a.db()).unwrap().is_empty());
+    assert!(a.connectors.store.ids("vendor:").is_empty());
+}
+
+#[test]
+fn company_policy_accepts_custom_identifiers_without_enabling_local_vendors_or_clis() {
+    let valid = |id: &str| {
+        hooks::ModelRef {
+            vendor: id.into(),
+            model: "fixture".into(),
+        }
+        .valid()
+    };
+    assert!(valid(&Uuid::new_v4().to_string()));
+    assert!(valid("openai"));
+    for id in ["codex", OLLAMA, LMSTUDIO, "own-proxy", ""] {
+        assert!(!valid(id));
+    }
+}
+
 #[tokio::test]
 async fn a_vendor_is_tried_on_save_and_its_key_never_comes_back() {
     let (a, _dir) = crate::tests::with_bot();
@@ -383,6 +432,7 @@ async fn a_failed_check_is_kept_and_a_blank_key_keeps_the_old_one() {
     assert_eq!(saved["error"], "连不上这个地址");
     assert_eq!(saved["models"], json!([]));
     let id = saved["id"].as_str().unwrap().to_owned();
+    assert!(sync_candidates(&a, std::slice::from_ref(&id)).is_err());
     a.db.lock()
         .unwrap()
         .execute("UPDATE model_vendors SET models='[{\"id\":\"m1\"}]'", [])

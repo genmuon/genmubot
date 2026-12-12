@@ -566,7 +566,8 @@ pub struct ModelRef {
 
 impl ModelRef {
     pub fn valid(&self) -> bool {
-        providers::presets().any(|(id, _)| id == self.vendor)
+        (providers::presets().any(|(id, _)| id == self.vendor)
+            || providers::company_custom_id(&self.vendor))
             && bot_config::valid_choice(&self.model)
     }
 }

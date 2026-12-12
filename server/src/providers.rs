@@ -868,11 +868,18 @@ impl CompanyCatalogue {
         self.policy
             .as_ref()
             .and_then(|policy| policy.default.clone())
+            .filter(|model| self.vendor(&model.vendor).is_some())
     }
 
     fn vendor(&self, id: &str) -> Option<&Value> {
         self.vendors.iter().find(|vendor| vendor["id"] == id)
     }
+}
+
+/// The entry assigns canonical UUIDs to custom vendors. A CLI or local service ID is
+/// never a custom vendor, even if a workbench has a row by that name.
+pub(crate) fn company_custom_id(id: &str) -> bool {
+    Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id)
 }
 
 pub fn company_catalogue(a: &App, c: &Connection) -> rusqlite::Result<CompanyCatalogue> {
@@ -888,9 +895,16 @@ pub fn company_catalogue(a: &App, c: &Connection) -> rusqlite::Result<CompanyCat
         if (id == OPENCODE_CONSOLE && a.hooks.execution().team_opencode(a).is_none())
             || is_local_vendor(&id)
             || company_key(a, &id).is_none()
-            || !PRESETS
-                .iter()
-                .any(|p| id == p.id && vendor["engine"] == p.engine)
+            || !match PRESETS.iter().find(|p| id == p.id) {
+                Some(preset) => vendor["engine"] == preset.engine,
+                None => {
+                    company_custom_id(&id)
+                        && matches!(vendor["engine"].as_str(), Some("codex" | "claude"))
+                        && vendor["base_url"]
+                            .as_str()
+                            .is_some_and(|url| clean_url_for(url, &own_loopback_ports(a)).is_ok())
+                }
+            }
         {
             continue;
         }
@@ -1272,7 +1286,7 @@ async fn listed(a: &App, on: On, owner: Option<String>, own_cli: bool) -> ApiRes
         mark_copies(a, &mut vendors);
     } else {
         vendors.retain(|vendor| {
-            !vendor["id"].as_str().is_some_and(|id| team_preset(a, id)) || vendor["has_key"] == true
+            !vendor["id"].as_str().is_some_and(|id| team_vendor(a, id)) || vendor["has_key"] == true
         });
         for vendor in &mut vendors {
             let choices = vendor["id"].as_str().and_then(|id| saved.get(id));
@@ -1569,7 +1583,7 @@ pub fn cat_vendor_candidates(a: &App, c: &Connection) -> Vec<(String, String, Op
         if engine == "opencode" && !opencode_installed && id != OPENCODE_CONSOLE {
             continue;
         }
-        let key = if team_preset(a, &id) {
+        let key = if team_vendor(a, &id) {
             company_key(a, &id)
         } else {
             stored_key(a, &id)
@@ -1748,7 +1762,7 @@ pub async fn validate_choice(
     if a.hooks.policy().company_models(a) {
         return company_choice(a, &a.db.lock().unwrap(), provider, &mut choice.clone());
     }
-    require_company_preset_key(a, choice)?;
+    require_company_vendor_key(a, choice)?;
     let Some(model) = &choice.model else {
         return Ok(());
     };
