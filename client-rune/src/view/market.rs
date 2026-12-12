@@ -834,20 +834,8 @@ fn owned(s: &State, account: &Value, k: &Kit, wide: bool) -> El {
             .map(|(i, license)| {
                 let subtitle = str_at(license, "seller").to_owned();
                 let listing = str_at(license, "listing").to_owned();
-                let mut lead = emoji(s, &license["manifest"], 32.0, k);
-                if listing_id(&listing) {
-                    lead = el()
-                        .key(format!("market-license-detail-{i}"))
-                        .role("button")
-                        .label(t("{0} 的详情和评价", &[str_at(license, "name")]))
-                        .focusable(true)
-                        .focus_halo(k, crate::theme::radius::MD)
-                        .child(lead)
-                        .on_press(move |s: &mut State| {
-                            s.market.select(&listing);
-                        });
-                }
-                if license["blocked"] == true {
+                let lead = emoji(s, &license["manifest"], 32.0, k);
+                let line = if license["blocked"] == true {
                     super::list_row(
                         k,
                         format!("market-license-{i}"),
@@ -908,7 +896,20 @@ fn owned(s: &State, account: &Value, k: &Kit, wide: bool) -> El {
                         Some(subtitle),
                         Some(purchase::license_action(s, license, k)),
                     )
+                };
+                // The whole row opens the Bot's details and reviews, as a selling row opens its
+                // page; the buttons in it keep their own press.
+                if !listing_id(&listing) {
+                    return line;
                 }
+                super::list_row::states(
+                    k,
+                    line.role("button")
+                        .label(t("{0} 的详情和评价", &[str_at(license, "name")]))
+                        .focusable(true),
+                    false,
+                )
+                .on_press(move |s: &mut State| s.market.select(&listing))
             })
             .collect();
         body = body.child(crate::theme::card(k).child(super::divided(k, rows).px(10.0)));
@@ -950,17 +951,7 @@ fn selling(s: &State, account: &Value, k: &Kit) -> El {
         k,
     )];
     for item in array(account, "listings") {
-        let (status, tone) = if item["status"] == "blocked" {
-            ("已被下架", Tone::Danger)
-        } else if item["review"] == "rejected" {
-            ("未通过", Tone::Danger)
-        } else if item["review"] == "pending" {
-            ("审核中", Tone::Warning)
-        } else if item["status"] == "live" {
-            ("已上架", Tone::Success)
-        } else {
-            ("已下架", Tone::Plain)
-        };
+        let (status, tone) = listing_state(item);
         let description = item["reason"]
             .as_str()
             .map(str::to_owned)
@@ -985,6 +976,21 @@ fn selling(s: &State, account: &Value, k: &Kit) -> El {
         page = page.child(row().child(badge(tr("仅本设备可见"), Tone::Plain, k)));
     }
     page.child(crate::theme::card(k).child(super::divided(k, rows).px(10.0)))
+}
+
+/// One's own listing: the word and tone of its state, on its row and on its page.
+fn listing_state(item: &Value) -> (&'static str, Tone) {
+    if item["status"] == "blocked" {
+        ("已被下架", Tone::Danger)
+    } else if item["review"] == "rejected" {
+        ("未通过", Tone::Danger)
+    } else if item["review"] == "pending" {
+        ("审核中", Tone::Warning)
+    } else if item["status"] == "live" {
+        ("已上架", Tone::Success)
+    } else {
+        ("已下架", Tone::Plain)
+    }
 }
 
 fn safe_link(value: &str, allowed: &[&str]) -> Option<String> {
@@ -1703,6 +1709,63 @@ pub(super) mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn owned_row_opens_the_bots_details_and_its_install_key_keeps_its_own_press() {
+        let build = || {
+            let mut state = State {
+                fixture: true,
+                ready: true,
+                backend_session: Some(12),
+                ..State::default()
+            };
+            sheet::open(&mut state, sheet::ASSISTANTS);
+            state.stage.reading = true;
+            state.market.begin(Some(12));
+            state.market.connected = Some(true);
+            state.market.tab = Tab::Owned;
+            state.market.account = json!({
+                "account": {"name": "合成用户"},
+                "licenses": [{
+                    "id": "lic-1",
+                    "listing": "lst-1",
+                    "bot": null,
+                    "name": "合成助手",
+                    "seller": "Author",
+                    "update": false,
+                    "blocked": false,
+                    "manifest": {"emoji": "🤖"}
+                }],
+                "listings": []
+            });
+            let mut rt = Runtime::new(
+                state,
+                crate::view::view,
+                (1180.0, 800.0),
+                Env::new(false, 1.0),
+            );
+            for _ in 0..4 {
+                rt.frame(0.0);
+            }
+            rt
+        };
+        // The middle of the row, between its name and its button, opens the details.
+        let mut rt = build();
+        let row = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("market-license-0"))
+            .unwrap();
+        assert_eq!(row.role, "button");
+        assert!(row.focusable);
+        tap(&mut rt, "market-license-0");
+        assert_eq!(rt.state.market.selected.as_deref(), Some("lst-1"));
+        // The install key inside the row opens the install form, not the details.
+        let mut rt = build();
+        tap(&mut rt, "market-license-install-lic-1");
+        assert!(purchase::editing(&rt.state));
+        assert!(rt.state.market.selected.is_none());
     }
 
     fn listing() -> Value {
