@@ -343,51 +343,61 @@ pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
             } else {
                 "立即重试"
             };
-            item = item.child(
-                row()
+            // The message gets the full card width; the buttons wrap below it instead of
+            // squeezing it into a column a few characters wide.
+            let mut block = col().w_full().gap(6.0).px(10.0).pb(8.0).child(
+                copy(warning, k)
+                    .color(crate::theme::danger(k))
                     .w_full()
-                    .gap(6.0)
-                    .px(10.0)
-                    .pb(8.0)
-                    .items_start()
-                    .flex_wrap()
-                    .child(
-                        copy(format!("{warning} {last_error}"), k)
-                            .color(crate::theme::danger(k))
-                            .grow(1.0)
-                            .min_w(0.0),
-                    )
-                    .child(super::super::panels::small_action(
-                        k,
-                        &format!("bot-routine-retry-{rid}"),
-                        retry_label,
-                        locked(s) || bot_sleeping,
-                        move |s| {
-                            queue(
-                                s,
-                                BotAction::RetryRoutine {
-                                    bot: retry_bot.clone(),
-                                    routine: retry_rid.clone(),
-                                },
-                            );
-                        },
-                    ))
-                    .child(super::super::panels::small_action(
-                        k,
-                        &format!("bot-routine-ai-fix-{rid}"),
-                        "让 AI 修复",
-                        !s.ready,
-                        move |s| {
-                            super::super::panels::routines::handoff_ai_fix(
-                                s,
-                                &fix_bot,
-                                &fix_name,
-                                &fix_schedule,
-                                &fix_prompt,
-                                &fix_error,
-                            );
-                        },
-                    )),
+                    .min_w(0.0),
+            );
+            if !last_error.is_empty() {
+                block = block.child(
+                    copy(last_error, k)
+                        .color(crate::theme::danger(k))
+                        .w_full()
+                        .min_w(0.0),
+                );
+            }
+            item = item.child(
+                block.child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .justify_end()
+                        .flex_wrap()
+                        .child(super::super::panels::small_action(
+                            k,
+                            &format!("bot-routine-retry-{rid}"),
+                            retry_label,
+                            locked(s) || bot_sleeping,
+                            move |s| {
+                                queue(
+                                    s,
+                                    BotAction::RetryRoutine {
+                                        bot: retry_bot.clone(),
+                                        routine: retry_rid.clone(),
+                                    },
+                                );
+                            },
+                        ))
+                        .child(super::super::panels::small_action(
+                            k,
+                            &format!("bot-routine-ai-fix-{rid}"),
+                            "让 AI 修复",
+                            !s.ready,
+                            move |s| {
+                                super::super::panels::routines::handoff_ai_fix(
+                                    s,
+                                    &fix_bot,
+                                    &fix_name,
+                                    &fix_schedule,
+                                    &fix_prompt,
+                                    &fix_error,
+                                );
+                            },
+                        )),
+                ),
             );
         }
         let target = id.clone();

@@ -703,9 +703,15 @@ fn runtime_selects(
             ));
         }
         if slots > 0 {
+            // Describe what happens now: with no backup picked, nothing switches yet.
+            let hint = if backups.is_empty() {
+                tr("选好备用引擎后，额度用完或服务临时异常时会自动切换。")
+            } else {
+                tr("额度用完或服务临时异常时，按顺序自动切换。")
+            };
             rows.push(
                 col().w_full().min_w(0.0).padding(8.0).child(
-                    muted(tr("主通道额度用完或服务临时异常时，按顺序自动切换。"), k)
+                    muted(hint, k)
                         .key("bot-backup-hint")
                         .w_full()
                         .min_w(0.0)
