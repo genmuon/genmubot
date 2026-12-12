@@ -1224,6 +1224,7 @@ pub fn about_history(s: &mut State) {
 pub fn update_downloading(s: &mut State) {
     chat(s);
     s.update_notice = Some(UpdateNotice::Downloading("0.3.4".into()));
+    s.update_percent = 40;
 }
 
 pub fn update_failed(s: &mut State) {

@@ -2387,7 +2387,13 @@ mod tests {
                 } else {
                     "island-bookmark-one"
                 };
-                let (x, y) = rt.find(source).unwrap();
+                // A header is held by its title; at a larger UI size its keys cover its middle.
+                let (x, y) = if header {
+                    let ([left, top, _, height], _) = rt.presented(source).unwrap();
+                    (left + 24.0, top + height / 2.0)
+                } else {
+                    rt.find(source).unwrap()
+                };
                 let ([left, top, width, height], _) = rt.presented("chat-surface").unwrap();
                 let to = (left + width * 0.8, top + height * 0.4);
                 rt.pointer_down(x, y);

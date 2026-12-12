@@ -349,6 +349,15 @@ pub(super) fn content(s: &State, k: &Kit, width: f32) -> Option<El> {
                 .max_lines(2),
         );
     }
+    // The startup gate draws its own bar.
+    if !s.startup_update && matches!(status, UpdateNotice::Downloading(_)) {
+        words = words.child(super::parts::progress(
+            k,
+            f32::from(s.update_percent.min(100)) / 100.0,
+            k.c.bg_accent,
+            tr("软件更新"),
+        ));
+    }
     let mut content = row()
         .w(width)
         .min_h(52.0)
@@ -379,8 +388,11 @@ pub(super) fn content(s: &State, k: &Kit, width: f32) -> Option<El> {
                 .key("desktop-update-action"),
         );
     }
-    let dismissible =
-        !s.startup_update && matches!(status, UpdateNotice::Ready(_) | UpdateNotice::Failed(_));
+    let dismissible = !s.startup_update
+        && matches!(
+            status,
+            UpdateNotice::Downloading(_) | UpdateNotice::Ready(_) | UpdateNotice::Failed(_)
+        );
     if dismissible {
         content = content.child(super::icon_button_off(
             "desktop-update-dismiss",
@@ -955,6 +967,14 @@ mod tests {
         let mut rt = window(Some(UpdateNotice::Downloading("0.3.3".into())), 1180.0);
         assert!(rt.find("desktop-update-notice").is_some());
         assert!(rt.find("desktop-update-action").is_none());
+        // The download shows how far it is and can be put away like the other notices.
+        let bars = rt
+            .elements()
+            .iter()
+            .filter(|e| e.role == "progressbar")
+            .count();
+        assert_eq!(bars, 1);
+        assert!(rt.find("desktop-update-dismiss").is_some());
 
         let draft = "继续对话";
         let (x, y) = rt.find("composer-input/scroll/input").unwrap();

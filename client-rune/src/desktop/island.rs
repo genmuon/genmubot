@@ -43,10 +43,10 @@ const NEWS: f32 = 36.0;
 const ROW: f32 = 32.0;
 const LIST_FOOTER: f32 = 34.0;
 const GAP: f32 = 6.0;
-/// The switcher's list across (320 was too wide), and while a row asks
-/// whether to delete, when the question needs the room.
-const LIST: f32 = 216.0;
-const ASKING: f32 = 256.0;
+/// The switcher's list across (320 was too wide; 256 fits the longest footer, French), and the
+/// island's full width while a row asks whether to delete, so the whole question fits.
+const LIST: f32 = 256.0;
+const ASKING: f32 = WIDTH;
 /// Magnetic snap radius back to top-center when dragging the island near its default home.
 const SNAP_CENTER: f32 = 18.0;
 /// From the screen's top to the window: on a Mac, the pill then sits under even a notched
@@ -1818,6 +1818,8 @@ fn list_footer(k: &rune_kit::Kit, can_new_thread: bool) -> El {
             .h(24.0)
             .px(8.0)
             .gap(5.0)
+            .min_w(0.0)
+            .shrink()
             .center_y()
             .radius(crate::theme::radius::MD)
             .hover(crate::theme::hover_fill(k))
@@ -1827,7 +1829,10 @@ fn list_footer(k: &rune_kit::Kit, can_new_thread: bool) -> El {
                 text(label)
                     .font(font(k, 12.0, 500.0))
                     .color(k.c.text_weak)
-                    .max_lines(1),
+                    .max_lines(1)
+                    .min_w(0.0)
+                    .shrink()
+                    .truncate(),
             )
     };
     row()
@@ -1972,11 +1977,6 @@ fn ask_row(k: &rune_kit::Kit, row: El, id: String) -> El {
     };
     row.gap(6.0)
         .fill(danger.fill.alpha(0.1))
-        .child(
-            rune::icon(&icons::TRASH_2, 14.0)
-                .color(danger.text)
-                .a11y_hidden(),
-        )
         .child(
             text(tr("删除这个对话？"))
                 .font(font(k, 13.0, 600.0))
@@ -3687,5 +3687,64 @@ mod tests {
         rt.frame(0.0);
         assert_eq!(clipboard.text().as_deref().map(String::as_str), Some(URL));
         assert!(rt.state.feedback.is_some());
+    }
+
+    mod localization_tests {
+        use super::*;
+
+        struct LanguageGuard;
+        impl Drop for LanguageGuard {
+            fn drop(&mut self) {
+                genmubot_client_core::i18n::set_language("zh");
+            }
+        }
+
+        #[test]
+        #[ignore = "switches the whole process's language; run alone: cargo test --lib localization_tests -- --ignored --test-threads=1"]
+        fn the_switcher_list_and_its_delete_question_fit_in_every_language() {
+            let _guard = LanguageGuard;
+            let size = (WIN_W, 300.0);
+            let mut misfits = Vec::new();
+            for &(lang, _) in &genmubot_client_core::i18n::LANGUAGES {
+                genmubot_client_core::i18n::set_language(lang);
+                let app = App::new(crate::app_spec::workbench(|_, _, _| false));
+                let mut island = Island::new(app.handle(), size, PathBuf::new());
+                let mut s = state();
+                s.screen_island = true;
+                island.apply_shown(wanted(&s).unwrap());
+                let mut rt = rune::Runtime::new(island, view, size, rune::Env::new(false, 1.0));
+                for asking in [None, Some("t1")] {
+                    rt.update(move |island, _| {
+                        island.set_open(true);
+                        island.asking = asking.map(str::to_owned);
+                    });
+                    rt.frame(0.0);
+                    rt.settle_all();
+                    rt.frame(0.0);
+                    let elements = rt.elements();
+                    assert_eq!(
+                        elements
+                            .iter()
+                            .any(|e| e.key.as_deref() == Some("screen-island-ask-delete")),
+                        asking.is_some(),
+                        "[{lang}] ask row with asking={asking:?}"
+                    );
+                    let list = elements
+                        .iter()
+                        .find(|e| e.key.as_deref() == Some("screen-island-list"))
+                        .expect("list open");
+                    let right = list.rect[0] + list.rect[2];
+                    for e in elements.iter().filter(|e| e.rect[1] >= list.rect[1]) {
+                        let Some(words) = e.text.as_deref() else {
+                            continue;
+                        };
+                        if e.text_cut || e.rect[0] + e.rect[2] > right + 0.5 {
+                            misfits.push(format!("[{lang}] {words:?} asking={asking:?}"));
+                        }
+                    }
+                }
+            }
+            assert!(misfits.is_empty(), "{}", misfits.join("\n"));
+        }
     }
 }

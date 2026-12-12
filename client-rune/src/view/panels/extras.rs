@@ -51,7 +51,7 @@ pub(super) fn about(s: &State, k: &Kit) -> El {
         .gap(5.0)
         .child(super::list(k, rows))
         .child(
-            text("Fonts: SIL OFL 1.1 · Icons: Solar Icons (CC-BY-4.0)")
+            text(tr("字体：SIL OFL 1.1 · 图标：Solar Icons（CC-BY-4.0）"))
                 .font(crate::theme::font(k, 12.0, 400.0))
                 .color(k.c.text_muted)
                 .px(10.0)

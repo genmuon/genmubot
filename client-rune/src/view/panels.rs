@@ -1449,7 +1449,7 @@ fn settings_nav(s: &State, current: &str, k: &Kit, mobile: bool) -> El {
                 text(tr("工作台"))
                     .font(crate::theme::font(k, 12.0, 500.0))
                     .color(k.c.text_muted)
-                    .px(12.0)
+                    .px(8.0)
                     .pt(10.0)
                     .pb(2.0),
             );
