@@ -962,6 +962,7 @@
     "卸载 CLI": "CLI'yi kaldır",
     "卸载失败（{0}）": "Kaldırma başarısız ({0})",
     "历史": "Geçmiş",
+    "历史 · {0}": "Geçmiş · {0}",
     "历史对话": "Past conversation",
     "历史版本": "Geçmiş",
     "历年决算": "Yıllık mali tablolar",
