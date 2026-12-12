@@ -470,14 +470,7 @@ fn file_target(a: &App, id: &str, peer: Option<&crate::hooks::Peer>) -> Result<(
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Button {
-    #[default]
-    Left,
-    Right,
-    Middle,
-}
+pub use crate::virtual_browser::types::SurfaceButton as Button;
 
 /// Positions are fractions of the screen, so they hold at whatever size the picture was shown.
 #[derive(Debug, Deserialize, Serialize)]
@@ -666,7 +659,7 @@ pub async fn input(
         routes::ensure_personal_bot_exists(&a, bot_id)?;
         a.virtual_browser.touch_owner(bot_id);
         let reply =
-            crate::virtual_browser::bridge::handle_input(&a.virtual_browser, bot_id, json!(r))
+            crate::virtual_browser::bridge::handle_screen_input(&a.virtual_browser, bot_id, r)
                 .await
                 .map_err(|msg| {
                     if msg.contains("takeover") || msg.contains("held") {

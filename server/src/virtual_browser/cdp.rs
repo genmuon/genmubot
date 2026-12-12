@@ -951,8 +951,7 @@ impl CdpSession {
         Ok(())
     }
 
-    async fn page_info_from_history(&self) -> Result<PageInfo, CdpError> {
-        let res = self.send("Page.getNavigationHistory", json!({})).await?;
+    fn history(res: &Value) -> Result<(usize, &[Value]), CdpError> {
         let idx = res
             .get("currentIndex")
             .and_then(Value::as_i64)
@@ -966,21 +965,23 @@ impl CdpSession {
                 "navigation currentIndex out of range".into(),
             ));
         }
-        let current = &entries[idx as usize];
-        Ok(PageInfo {
-            url: current
-                .get("url")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-            title: current
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
+        Ok((idx as usize, entries))
+    }
+
+    fn page_at(entries: &[Value], idx: usize) -> PageInfo {
+        let current = &entries[idx];
+        PageInfo {
+            url: current["url"].as_str().unwrap_or_default().to_owned(),
+            title: current["title"].as_str().unwrap_or_default().to_owned(),
             can_go_back: idx > 0,
-            can_go_forward: (idx as usize + 1) < entries.len(),
-        })
+            can_go_forward: idx + 1 < entries.len(),
+        }
+    }
+
+    async fn page_info_from_history(&self) -> Result<PageInfo, CdpError> {
+        let res = self.send("Page.getNavigationHistory", json!({})).await?;
+        let (idx, entries) = Self::history(&res)?;
+        Ok(Self::page_at(entries, idx))
     }
 
     async fn page_info_from_runtime(&self) -> Result<PageInfo, CdpError> {
@@ -1054,54 +1055,25 @@ impl CdpSession {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty());
 
-        if let Ok(info) = self.page_info_from_history().await {
-            let final_url = if !info.url.is_empty()
-                && !(info.url == "about:blank" && url.trim() != "about:blank")
-            {
-                info.url
-            } else {
-                res_url.unwrap_or(url).to_owned()
-            };
-            self.ensure_allowed_current_url(&final_url).await?;
-            let title = if !info.title.is_empty() {
-                Some(info.title)
-            } else {
-                res_title.map(str::to_owned)
-            };
-            return Ok(NavigateResult {
-                url: final_url,
-                title,
-                can_go_back: info.can_go_back,
-                can_go_forward: info.can_go_forward,
-            });
-        }
-
-        if res_url.is_some() || res_title.is_some() {
-            let final_url = res_url.unwrap_or(url).to_owned();
-            self.ensure_allowed_current_url(&final_url).await?;
-            return Ok(NavigateResult {
-                url: final_url,
-                title: res_title.map(str::to_owned),
-                can_go_back: false,
-                can_go_forward: false,
-            });
-        }
-
-        let info = self.page_info_from_runtime().await.unwrap_or(PageInfo {
-            url: url.to_owned(),
-            title: String::new(),
-            can_go_back: false,
-            can_go_forward: false,
-        });
-        let final_url = if info.url.is_empty() {
-            url.to_owned()
-        } else {
-            info.url
+        let mut info = match self.page_info_from_history().await {
+            Ok(mut page) => {
+                if page.url == "about:blank" && url.trim() != "about:blank" {
+                    page.url.clear();
+                }
+                page
+            }
+            Err(_) if res_url.is_some() || res_title.is_some() => PageInfo::default(),
+            Err(_) => self.page_info_from_runtime().await.unwrap_or_default(),
         };
-        self.ensure_allowed_current_url(&final_url).await?;
+        if info.url.is_empty() {
+            info.url = res_url.unwrap_or(url).to_owned();
+        }
+        self.ensure_allowed_current_url(&info.url).await?;
         Ok(NavigateResult {
-            url: final_url,
-            title: (!info.title.is_empty()).then_some(info.title),
+            url: info.url,
+            title: (!info.title.is_empty())
+                .then_some(info.title)
+                .or_else(|| res_title.map(str::to_owned)),
             can_go_back: info.can_go_back,
             can_go_forward: info.can_go_forward,
         })
@@ -1109,40 +1081,12 @@ impl CdpSession {
 
     async fn navigate_history(&self, delta: isize) -> Result<PageInfo, CdpError> {
         let res = self.send("Page.getNavigationHistory", json!({})).await?;
-        let idx = res
-            .get("currentIndex")
-            .and_then(Value::as_i64)
-            .ok_or_else(|| CdpError::InvalidResponse("missing currentIndex".into()))?;
-        let entries = res
-            .get("entries")
-            .and_then(Value::as_array)
-            .ok_or_else(|| CdpError::InvalidResponse("missing navigation entries".into()))?;
-        if idx < 0 || (idx as usize) >= entries.len() {
-            return Err(CdpError::InvalidResponse(
-                "navigation currentIndex out of range".into(),
-            ));
-        }
-        let target_idx = idx + delta as i64;
-        if target_idx < 0 || (target_idx as usize) >= entries.len() {
-            let current = &entries[idx as usize];
-            let info = PageInfo {
-                url: current
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
-                title: current
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
-                can_go_back: idx > 0,
-                can_go_forward: (idx as usize + 1) < entries.len(),
-            };
+        let (idx, entries) = Self::history(&res)?;
+        let Some(target) = idx.checked_add_signed(delta).and_then(|i| entries.get(i)) else {
+            let info = Self::page_at(entries, idx);
             self.ensure_allowed_current_url(&info.url).await?;
             return Ok(info);
-        }
-        let target = &entries[target_idx as usize];
+        };
         let target_url = target
             .get("url")
             .and_then(Value::as_str)
@@ -1194,7 +1138,7 @@ impl CdpSession {
     ) -> Result<ScreenshotResult, CdpError> {
         let page_info = self.page_info().await?;
         self.ensure_allowed_current_url(&page_info.url).await?;
-        let res = self
+        let mut res = self
             .send(
                 "Page.captureScreenshot",
                 json!({
@@ -1203,17 +1147,12 @@ impl CdpSession {
                 }),
             )
             .await?;
-        let data = res
-            .get("data")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| CdpError::InvalidResponse("missing screenshot data".into()))?;
-        let mark = compute_screenshot_mark(data);
-        let jpeg_base64 = if seen_mark == Some(mark.as_str()) {
-            None
-        } else {
-            Some(data.to_owned())
+        let data = match res.get_mut("data").map(Value::take) {
+            Some(Value::String(data)) if !data.is_empty() => data,
+            _ => return Err(CdpError::InvalidResponse("missing screenshot data".into())),
         };
+        let mark = compute_screenshot_mark(&data);
+        let jpeg_base64 = (seen_mark != Some(mark.as_str())).then_some(data);
         Ok(ScreenshotResult {
             mark,
             jpeg_base64,

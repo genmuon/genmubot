@@ -2,8 +2,11 @@
 //! (`/control`, `/screen`, `/input`) and `bot_tools` MCP browser tool schemas & execution.
 
 use super::cdp::{validate_surface_input, CdpError};
-use super::types::{SurfaceButton, SurfaceCmd, SurfaceInput, SurfaceReplyPayload};
+#[cfg(test)]
+use super::types::SurfaceButton;
+use super::types::{SurfaceCmd, SurfaceInput, SurfaceReplyPayload};
 use super::{SurfaceError, SurfaceProvider, VirtualBrowserStatus, VirtualSurfaceManager};
+use crate::computer::ScreenInput;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -113,51 +116,36 @@ pub async fn handle_screen(
         }));
     };
     surfaces.touch_owner(bot_id);
-    if watching {
-        return Ok(json!({
-            "active": true,
-            "mark": seen_mark.unwrap_or_default(),
-            "url": st.url,
-            "title": st.title,
-            "held": st.held,
-            "can_go_back": st.can_go_back,
-            "can_go_forward": st.can_go_forward,
-        }));
-    }
-    let surface_id = surface_id_for(bot_id);
-    let reply = match surfaces
-        .execute_owner_command(bot_id, &surface_id, SurfaceCmd::Screenshot { seen_mark })
-        .await
-    {
-        Ok(reply) => reply,
-        Err(SurfaceError::NotFound(_)) => {
-            return Ok(json!({
-                "active": false,
-                "mark": "",
-            }));
-        }
-        Err(err) => return Err(err.to_string()),
-    };
-    match reply {
-        SurfaceReplyPayload::Screenshot { mark, jpeg_base64 } => {
-            let latest = surfaces.status_for(bot_id).unwrap_or(st);
-            let mut out = json!({
-                "active": true,
-                "mark": mark,
-                "url": latest.url,
-                "title": latest.title,
-                "held": latest.held,
-                "can_go_back": latest.can_go_back,
-                "can_go_forward": latest.can_go_forward,
-            });
-            if let Some(image) = jpeg_base64 {
-                out["image"] = json!(image);
+    let (st, mark, image) = if watching {
+        (st, seen_mark.unwrap_or_default(), None)
+    } else {
+        let surface_id = surface_id_for(bot_id);
+        match surfaces
+            .execute_owner_command(bot_id, &surface_id, SurfaceCmd::Screenshot { seen_mark })
+            .await
+        {
+            Ok(SurfaceReplyPayload::Screenshot { mark, jpeg_base64 }) => {
+                (surfaces.status_for(bot_id).unwrap_or(st), mark, jpeg_base64)
             }
-            Ok(out)
+            Err(SurfaceError::NotFound(_)) => return Ok(json!({"active": false,"mark": ""})),
+            Err(err) => return Err(err.to_string()),
+            Ok(SurfaceReplyPayload::Error { message }) => return Err(message),
+            Ok(other) => return Err(format!("unexpected surface screenshot reply: {other:?}")),
         }
-        SurfaceReplyPayload::Error { message } => Err(message),
-        other => Err(format!("unexpected surface screenshot reply: {other:?}")),
+    };
+    let mut out = json!({
+        "active": true,
+        "mark": mark,
+        "url": st.url,
+        "title": st.title,
+        "held": st.held,
+        "can_go_back": st.can_go_back,
+        "can_go_forward": st.can_go_forward,
+    });
+    if let Some(image) = image {
+        out["image"] = Value::String(image);
     }
+    Ok(out)
 }
 
 /// Handles owner browser-control actions (`navigate`, `back`, `forward`, `reload`, `close`,
@@ -169,151 +157,71 @@ pub async fn handle_browser(
     url: Option<&str>,
 ) -> Result<Value, SurfaceError> {
     let surface_id = surface_id_for(bot_id);
-    match action {
+    let command = match action {
         "status" => {
-            let st = surfaces.status_for(bot_id);
-            Ok(browser_action_reply(bot_id, st.as_ref()))
+            return Ok(browser_action_reply(
+                bot_id,
+                surfaces.status_for(bot_id).as_ref(),
+            ))
         }
         "close" => {
             surfaces
                 .execute_owner_command(bot_id, &surface_id, SurfaceCmd::Close)
                 .await?;
-            Ok(browser_action_reply(bot_id, None))
+            return Ok(browser_action_reply(bot_id, None));
         }
-        "navigate" => {
-            let target = url
+        "navigate" => SurfaceCmd::Navigate {
+            url: url
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
                     SurfaceError::Cdp(CdpError::InvalidInput("navigate requires a url".into()))
                 })?
-                .to_owned();
-            surfaces.touch_owner(bot_id);
-            let reply = surfaces
-                .execute_owner_command(bot_id, &surface_id, SurfaceCmd::Navigate { url: target })
-                .await?;
-            if let SurfaceReplyPayload::Error { message } = reply {
-                return Err(SurfaceError::Cdp(CdpError::Navigation(message)));
-            }
-            let st = surfaces.status_for(bot_id);
-            Ok(browser_action_reply(bot_id, st.as_ref()))
+                .to_owned(),
+        },
+        "back" => SurfaceCmd::Back,
+        "forward" => SurfaceCmd::Forward,
+        "reload" => SurfaceCmd::Reload,
+        other => {
+            return Err(SurfaceError::Cdp(CdpError::InvalidInput(format!(
+                "unsupported browser action: {other}"
+            ))))
         }
-        "back" | "forward" | "reload" => {
-            surfaces.touch_owner(bot_id);
-            let cmd = match action {
-                "back" => SurfaceCmd::Back,
-                "forward" => SurfaceCmd::Forward,
-                "reload" => SurfaceCmd::Reload,
-                _ => unreachable!(),
-            };
-            let reply = surfaces
-                .execute_owner_command(bot_id, &surface_id, cmd)
-                .await?;
-            if let SurfaceReplyPayload::Error { message } = reply {
-                return Err(SurfaceError::Cdp(CdpError::Navigation(message)));
-            }
-            let st = surfaces.status_for(bot_id);
-            Ok(browser_action_reply(bot_id, st.as_ref()))
-        }
-        other => Err(SurfaceError::Cdp(CdpError::InvalidInput(format!(
-            "unsupported browser action: {other}"
-        )))),
+    };
+    surfaces.touch_owner(bot_id);
+    let reply = surfaces
+        .execute_owner_command(bot_id, &surface_id, command)
+        .await?;
+    if let SurfaceReplyPayload::Error { message } = reply {
+        return Err(SurfaceError::Cdp(CdpError::Navigation(message)));
     }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, tag = "kind", rename_all = "snake_case")]
-enum WireSurfaceInput {
-    Click {
-        x: f64,
-        y: f64,
-        #[serde(default)]
-        right: bool,
-        #[serde(default)]
-        button: Option<SurfaceButton>,
-        #[serde(default = "default_click_count")]
-        count: u8,
-        #[serde(default)]
-        #[allow(dead_code)]
-        display: Option<String>,
-    },
-    Move {
-        x: f64,
-        y: f64,
-        #[serde(default)]
-        #[allow(dead_code)]
-        display: Option<String>,
-    },
-    MouseDown {
-        x: f64,
-        y: f64,
-        #[serde(default)]
-        button: SurfaceButton,
-        #[serde(default = "default_click_count")]
-        count: u8,
-        #[serde(default)]
-        modifiers: Vec<String>,
-        #[serde(default)]
-        #[allow(dead_code)]
-        display: Option<String>,
-    },
-    MouseUp {
-        x: f64,
-        y: f64,
-        #[serde(default)]
-        button: SurfaceButton,
-        #[serde(default)]
-        modifiers: Vec<String>,
-        #[serde(default)]
-        #[allow(dead_code)]
-        display: Option<String>,
-    },
-    Drag {
-        x: f64,
-        y: f64,
-        to_x: f64,
-        to_y: f64,
-        #[serde(default)]
-        #[allow(dead_code)]
-        display: Option<String>,
-    },
-    Scroll {
-        x: f64,
-        y: f64,
-        dx: f64,
-        dy: f64,
-        #[serde(default)]
-        smooth: bool,
-        #[serde(default)]
-        modifiers: Vec<String>,
-        #[serde(default)]
-        #[allow(dead_code)]
-        display: Option<String>,
-    },
-    Text {
-        text: String,
-    },
-    Key {
-        key: String,
-    },
-    KeyDown {
-        key: String,
-    },
-    KeyUp {
-        key: String,
-    },
-}
-
-fn default_click_count() -> u8 {
-    1
+    Ok(browser_action_reply(
+        bot_id,
+        surfaces.status_for(bot_id).as_ref(),
+    ))
 }
 
 /// Parses and validates an incoming Remote Screen input JSON payload into a [`SurfaceInput`].
 pub fn parse_surface_input(input_json: &Value) -> Result<SurfaceInput, String> {
-    let parsed: WireSurfaceInput = serde_json::from_value(input_json.clone())
-        .map_err(|err| format!("invalid surface input: {err}"))?;
+    let invalid = |err| format!("invalid surface input: {err}");
+    // The bridge accepts string display IDs. The screen endpoint also normalizes numeric IDs.
+    if let Some(display) = input_json.get("display") {
+        if !display.is_null()
+            && !display.is_string()
+            && matches!(
+                input_json["kind"].as_str(),
+                Some("click" | "move" | "mouse_down" | "mouse_up" | "drag" | "scroll")
+            )
+        {
+            String::deserialize(display).map_err(invalid)?;
+        }
+    }
+    surface_input(ScreenInput::deserialize(input_json).map_err(invalid)?)
+}
+
+fn surface_input(parsed: ScreenInput) -> Result<SurfaceInput, String> {
     let input = match parsed {
-        WireSurfaceInput::Click {
+        ScreenInput::Click {
             x,
             y,
             right,
@@ -327,8 +235,8 @@ pub fn parse_surface_input(input_json: &Value) -> Result<SurfaceInput, String> {
             button,
             count,
         },
-        WireSurfaceInput::Move { x, y, .. } => SurfaceInput::Move { x, y },
-        WireSurfaceInput::MouseDown {
+        ScreenInput::Move { x, y, .. } => SurfaceInput::Move { x, y },
+        ScreenInput::MouseDown {
             x,
             y,
             button,
@@ -342,7 +250,7 @@ pub fn parse_surface_input(input_json: &Value) -> Result<SurfaceInput, String> {
             count,
             modifiers,
         },
-        WireSurfaceInput::MouseUp {
+        ScreenInput::MouseUp {
             x,
             y,
             button,
@@ -354,10 +262,10 @@ pub fn parse_surface_input(input_json: &Value) -> Result<SurfaceInput, String> {
             button,
             modifiers,
         },
-        WireSurfaceInput::Drag {
+        ScreenInput::Drag {
             x, y, to_x, to_y, ..
         } => SurfaceInput::Drag { x, y, to_x, to_y },
-        WireSurfaceInput::Scroll {
+        ScreenInput::Scroll {
             x,
             y,
             dx,
@@ -373,10 +281,10 @@ pub fn parse_surface_input(input_json: &Value) -> Result<SurfaceInput, String> {
             smooth,
             modifiers,
         },
-        WireSurfaceInput::Text { text } => SurfaceInput::Text { text },
-        WireSurfaceInput::Key { key } => SurfaceInput::Key { key },
-        WireSurfaceInput::KeyDown { key } => SurfaceInput::KeyDown { key },
-        WireSurfaceInput::KeyUp { key } => SurfaceInput::KeyUp { key },
+        ScreenInput::Text { text } => SurfaceInput::Text { text },
+        ScreenInput::Key { key } => SurfaceInput::Key { key },
+        ScreenInput::KeyDown { key } => SurfaceInput::KeyDown { key },
+        ScreenInput::KeyUp { key } => SurfaceInput::KeyUp { key },
     };
     validate_surface_input(&input).map_err(|err| err.to_string())?;
     Ok(input)
@@ -388,7 +296,23 @@ pub async fn handle_input(
     bot_id: &str,
     input_json: Value,
 ) -> Result<Value, String> {
-    let input = parse_surface_input(&input_json)?;
+    send_owner_input(surfaces, bot_id, parse_surface_input(&input_json)?).await
+}
+
+/// The HTTP route already validated the display and refreshed the owner's lease.
+pub(crate) async fn handle_screen_input(
+    surfaces: &VirtualSurfaceManager,
+    bot_id: &str,
+    input: ScreenInput,
+) -> Result<Value, String> {
+    send_owner_input(surfaces, bot_id, surface_input(input)?).await
+}
+
+async fn send_owner_input(
+    surfaces: &VirtualSurfaceManager,
+    bot_id: &str,
+    input: SurfaceInput,
+) -> Result<Value, String> {
     surfaces.touch_owner(bot_id);
     let surface_id = surface_id_for(bot_id);
     let reply = surfaces
@@ -519,7 +443,19 @@ pub async fn execute_browser_tool(
     tool_name: &str,
     args: Value,
 ) -> Result<Value, String> {
-    let surface_id = surface_id_for(bot_id);
+    let surface_id = &surface_id_for(bot_id);
+
+    let send_input = |input| async move {
+        validate_surface_input(&input).map_err(|e| e.to_string())?;
+        let reply = surfaces
+            .execute_bot_command(bot_id, surface_id, SurfaceCmd::Input { input })
+            .await
+            .map_err(|e| e.to_string())?;
+        match reply {
+            SurfaceReplyPayload::Error { message } => Err(message),
+            _ => Ok(()),
+        }
+    };
 
     match tool_name {
         "browser_navigate" => {
@@ -530,7 +466,7 @@ pub async fn execute_browser_tool(
                 .ok_or_else(|| "browser_navigate requires a non-empty 'url'".to_string())?
                 .to_string();
             let reply = surfaces
-                .execute_bot_command(bot_id, &surface_id, SurfaceCmd::Navigate { url })
+                .execute_bot_command(bot_id, surface_id, SurfaceCmd::Navigate { url })
                 .await
                 .map_err(|e| e.to_string())?;
             match reply {
@@ -551,7 +487,7 @@ pub async fn execute_browser_tool(
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
             let reply = surfaces
-                .execute_bot_command(bot_id, &surface_id, SurfaceCmd::Screenshot { seen_mark })
+                .execute_bot_command(bot_id, surface_id, SurfaceCmd::Screenshot { seen_mark })
                 .await
                 .map_err(|e| e.to_string())?;
             match reply {
@@ -564,14 +500,14 @@ pub async fn execute_browser_tool(
                         }).to_string(),
                     })];
                     if let Some(data) = jpeg_base64 {
-                        content.push(json!({
-                            "type": "image",
-                            "data": data,
-                            "mimeType": "image/jpeg",
-                        }));
+                        let mut image = json!({"type": "image", "mimeType": "image/jpeg"});
+                        image["data"] = Value::String(data);
+                        content.push(image);
                     }
                     // Returned via `mcp_content` so screenshots bypass SQLite event persistence.
-                    Ok(json!({ "mcp_content": content }))
+                    let mut reply = json!({});
+                    reply["mcp_content"] = Value::Array(content);
+                    Ok(reply)
                 }
                 SurfaceReplyPayload::Error { message } => Err(message),
                 other => Err(format!("unexpected screenshot reply: {other:?}")),
@@ -580,7 +516,7 @@ pub async fn execute_browser_tool(
 
         "browser_read" => {
             let dom = surfaces
-                .get_dom_summary(bot_id, &surface_id)
+                .get_dom_summary(bot_id, surface_id)
                 .await
                 .map_err(|e| e.to_string())?;
             serde_json::to_value(dom).map_err(|e| e.to_string())
@@ -605,15 +541,8 @@ pub async fn execute_browser_tool(
                 button: None,
                 count,
             };
-            validate_surface_input(&input).map_err(|e| e.to_string())?;
-            let reply = surfaces
-                .execute_bot_command(bot_id, &surface_id, SurfaceCmd::Input { input })
-                .await
-                .map_err(|e| e.to_string())?;
-            match reply {
-                SurfaceReplyPayload::Error { message } => Err(message),
-                _ => Ok(json!({ "ok": true })),
-            }
+            send_input(input).await?;
+            Ok(json!({ "ok": true }))
         }
 
         "browser_type" => {
@@ -629,26 +558,10 @@ pub async fn execute_browser_tool(
                 return Err("browser_type requires 'text' or 'key'".to_string());
             }
             if let Some(text) = text {
-                let input = SurfaceInput::Text { text };
-                validate_surface_input(&input).map_err(|e| e.to_string())?;
-                let reply = surfaces
-                    .execute_bot_command(bot_id, &surface_id, SurfaceCmd::Input { input })
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if let SurfaceReplyPayload::Error { message } = reply {
-                    return Err(message);
-                }
+                send_input(SurfaceInput::Text { text }).await?;
             }
             if let Some(key) = key {
-                let input = SurfaceInput::Key { key };
-                validate_surface_input(&input).map_err(|e| e.to_string())?;
-                let reply = surfaces
-                    .execute_bot_command(bot_id, &surface_id, SurfaceCmd::Input { input })
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if let SurfaceReplyPayload::Error { message } = reply {
-                    return Err(message);
-                }
+                send_input(SurfaceInput::Key { key }).await?;
             }
             Ok(json!({ "ok": true }))
         }
@@ -715,6 +628,14 @@ mod tests {
             "unexpected": true,
         }))
         .is_err());
+
+        let move_event = json!({"kind":"move", "x":0.4, "y":0.6, "display":2});
+        assert!(parse_surface_input(&move_event).is_err());
+        let screen = ScreenInput::deserialize(&move_event).unwrap();
+        assert_eq!(
+            surface_input(screen).unwrap(),
+            SurfaceInput::Move { x: 0.4, y: 0.6 }
+        );
 
         // Extended pointer/scroll/key variants matching computer::screen::Input.
         assert_eq!(

@@ -364,39 +364,22 @@ fn text(bytes: &[u8]) -> Option<&str> {
     (!text.contains('\0')).then_some(text)
 }
 
-fn diff_counts(old: &str, new: &str, until: Instant) -> Option<(usize, usize)> {
-    let now = Instant::now();
-    if now >= until {
-        return None;
-    }
-    let deadline = (now + FILE_TIME).min(until);
-    let diff = similar::TextDiff::configure()
-        .deadline(deadline)
-        .diff_lines(old, new);
-    // similar can return approximate edits after its deadline.
-    if Instant::now() >= deadline {
-        return None;
-    }
-    let (mut added, mut removed) = (0, 0);
-    for change in diff.iter_all_changes() {
-        match change.tag() {
-            similar::ChangeTag::Insert => added += 1,
-            similar::ChangeTag::Delete => removed += 1,
-            similar::ChangeTag::Equal => {}
-        }
-    }
-    (Instant::now() < deadline).then_some((added, removed))
-}
-
-fn diff_details(
-    old: &str,
-    new: &str,
-    redact: &[String],
+/// The live counter and final patch use the same edit script. Count changed ranges
+/// directly, so a one-line edit does not require visiting every unchanged line.
+fn describe_change(
+    file: &mut Value,
+    old: &[u8],
+    new: &[u8],
     until: Instant,
-) -> Option<(usize, usize, String)> {
+    details: Option<(&[String], &mut usize)>,
+) {
+    let (Some(old), Some(new)) = (text(old), text(new)) else {
+        file["binary"] = json!(true);
+        return;
+    };
     let now = Instant::now();
     if now >= until {
-        return None;
+        return;
     }
     let deadline = (now + FILE_TIME).min(until);
     let diff = similar::TextDiff::configure()
@@ -404,27 +387,37 @@ fn diff_details(
         .diff_lines(old, new);
     // similar can return approximate edits after its deadline.
     if Instant::now() >= deadline {
-        return None;
+        return;
     }
     let (mut added, mut removed) = (0, 0);
-    for change in diff.iter_all_changes() {
-        match change.tag() {
-            similar::ChangeTag::Insert => added += 1,
-            similar::ChangeTag::Delete => removed += 1,
-            similar::ChangeTag::Equal => {}
+    for op in diff.ops() {
+        let (tag, before, after) = op.as_tag_tuple();
+        if tag != similar::DiffTag::Equal {
+            added += after.len();
+            removed += before.len();
         }
     }
     if Instant::now() >= deadline {
-        return None;
+        return;
     }
-    let mut shown = diff.unified_diff().context_radius(3).to_string();
-    for secret in redact.iter().filter(|secret| !secret.is_empty()) {
-        if Instant::now() >= deadline {
-            return None;
+    if let Some((redact, room)) = details {
+        let mut shown = diff.unified_diff().context_radius(3).to_string();
+        for secret in redact.iter().filter(|secret| !secret.is_empty()) {
+            if Instant::now() >= deadline {
+                return;
+            }
+            shown = shown.replace(secret.as_str(), "[REDACTED]");
         }
-        shown = shown.replace(secret.as_str(), "[REDACTED]");
+        if Instant::now() >= deadline {
+            return;
+        }
+        if shown.len() <= DIFF_FILE.min(*room) {
+            *room -= shown.len();
+            file["diff"] = Value::String(shown);
+        }
     }
-    (Instant::now() < deadline).then_some((added, removed, shown))
+    file["added"] = json!(added);
+    file["removed"] = json!(removed);
 }
 
 /// What changed between two snapshots, for the chat: each file with lines added and removed and
@@ -454,6 +447,35 @@ fn changes_until(
     redact: &[String],
     until: Instant,
 ) -> Option<Value> {
+    let files = changed_files(store, before, after, until, redact, None);
+    // The folder these were taken in, as it really was: putting back goes nowhere else.
+    let root = if workspace_fs::shared_fs() {
+        workspace_fs::PinnedPath::directory(root).ok()?;
+        root.to_owned()
+    } else {
+        root.canonicalize().ok()?
+    };
+    (!files.is_empty()).then(|| {
+        let mut report = json!({"root":root});
+        report["files"] = Value::Array(files);
+        report
+    })
+}
+
+/// A live scan supplies changed bytes directly. Only a saved checkpoint touches
+/// the object store's retention times, records modes and builds redacted patches.
+fn changed_files(
+    store: &Path,
+    before: &Snapshot,
+    after: &Snapshot,
+    until: Instant,
+    redact: &[String],
+    mut live: Option<BTreeMap<String, Vec<u8>>>,
+) -> Vec<Value> {
+    let read = |hash: Option<&str>| {
+        hash.and_then(|hash| std::fs::read(object(store, hash)).ok())
+            .unwrap_or_default()
+    };
     let paths: BTreeSet<&String> = before.files.keys().chain(after.files.keys()).collect();
     let closed = closed_paths(before, after);
     let mut room = DIFF_TOTAL;
@@ -470,54 +492,32 @@ fn changes_until(
         {
             continue;
         }
-        let was = before.files.get(path).map(|kept| kept.hash.as_str());
-        let is = after.files.get(path).map(|kept| kept.hash.as_str());
+        let previous = before.files.get(path);
+        let current = after.files.get(path);
+        let was = previous.map(|kept| kept.hash.as_str());
+        let is = current.map(|kept| kept.hash.as_str());
         if was == is {
             continue;
         }
-        let read = |hash: Option<&str>| {
-            hash.map_or(Some(Vec::new()), |hash| {
-                std::fs::read(object(store, hash)).ok()
-            })
-        };
-        // What the turn could go back to is kept [`KEEP`] from this turn, however old it is.
-        if let Some(was) = was {
-            let _ = std::fs::File::options()
-                .append(true)
-                .open(object(store, was))
-                .and_then(|file| file.set_modified(SystemTime::now()));
-        }
-        let (old, new) = (read(was).unwrap_or_default(), read(is).unwrap_or_default());
         let mut file = json!({"path":path,"before":was,"after":is});
-        if let Some(kept) = before.files.get(path) {
-            file["mode"] = json!(kept.mode);
-        }
-        if let Some(kept) = after.files.get(path) {
-            file["after_mode"] = json!(kept.mode);
-        }
-        match (text(&old), text(&new)) {
-            (Some(old), Some(new)) => {
-                if let Some((added, removed, shown)) = diff_details(old, new, redact, until) {
-                    file["added"] = json!(added);
-                    file["removed"] = json!(removed);
-                    if shown.len() <= DIFF_FILE.min(room) {
-                        room -= shown.len();
-                        file["diff"] = json!(shown);
-                    }
-                }
+        if live.is_none() {
+            touch_object(store, was);
+            if let Some(kept) = previous {
+                file["mode"] = json!(kept.mode);
             }
-            _ => file["binary"] = json!(true),
+            if let Some(kept) = current {
+                file["after_mode"] = json!(kept.mode);
+            }
         }
+        let old = read(was);
+        let (new, details) = match &mut live {
+            Some(bytes) => (bytes.remove(path).unwrap_or_default(), None),
+            None => (read(is), Some((redact, &mut room))),
+        };
+        describe_change(&mut file, &old, &new, until, details);
         files.push(file);
     }
-    // The folder these were taken in, as it really was: putting back goes nowhere else.
-    let root = if workspace_fs::shared_fs() {
-        workspace_fs::PinnedPath::directory(root).ok()?;
-        root.to_owned()
-    } else {
-        root.canonicalize().ok()?
-    };
-    (!files.is_empty()).then(|| json!({ "files": files, "root": root }))
+    files
 }
 
 /// Include the names a closed directory had in the other scan.
@@ -657,78 +657,45 @@ pub fn revert(store: &Path, root: &Path, changes: &Value) -> (Vec<String>, Vec<S
     revert_selected(store, root, changes, None)
 }
 
-fn revert_selected(
-    store: &Path,
-    root: &Path,
-    changes: &Value,
-    only: Option<&BTreeSet<String>>,
-) -> (Vec<String>, Vec<String>) {
-    let (mut done, mut left) = (Vec::new(), Vec::new());
-    let mut files: Vec<&Value> = changes["files"]
+type PathLists = (Vec<String>, Vec<String>);
+
+fn selected_files<'a>(changes: &'a Value, only: Option<&BTreeSet<String>>) -> Vec<&'a Value> {
+    changes["files"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|file| {
             only.is_none_or(|set| file["path"].as_str().is_some_and(|p| set.contains(p)))
         })
-        .collect();
+        .collect()
+}
+
+fn revert_selected(
+    store: &Path,
+    root: &Path,
+    changes: &Value,
+    only: Option<&BTreeSet<String>>,
+) -> PathLists {
+    let files = selected_files(changes, only);
     let Some(root) = verified_root(root, changes) else {
         let paths = files.iter().filter_map(|file| file["path"].as_str());
-        return (done, paths.map(str::to_owned).collect());
+        return (Vec::new(), paths.map(str::to_owned).collect());
     };
-    let root = root.as_path();
-    // Files the run added go first, deepest first: a file it turned into a folder comes back
-    // once that folder is empty again.
+    apply_files(store, &root, files, "after", "before")
+}
+
+// Remove deeper entries first so an emptied directory can become a file again.
+fn order_changes(files: &mut [&Value], desired: &str) {
     files.sort_by_key(|file| {
         let depth = file["path"]
             .as_str()
             .unwrap_or_default()
             .matches('/')
             .count();
-        (!file["before"].is_null(), std::cmp::Reverse(depth))
+        (!file[desired].is_null(), std::cmp::Reverse(depth))
     });
-    for file in files {
-        let path = file["path"].as_str().unwrap_or_default().to_owned();
-        let put = (|| {
-            let target = inside(root, &path)?;
-            #[cfg(target_os = "linux")]
-            if workspace_fs::shared_fs() {
-                return revert_shared(store, file, &target);
-            }
-            if file["after"].is_null()
-                && target.symlink_metadata().is_ok_and(|meta| meta.is_dir())
-                && only_folders(&target)
-            {
-                std::fs::remove_dir_all(&target).ok()?;
-            }
-            let now = match std::fs::read(&target) {
-                Ok(bytes) => Some(hex(&Sha256::digest(&bytes))),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(_) => return None,
-            };
-            if now.as_deref() != file["after"].as_str() {
-                return None;
-            }
-            match file["before"].as_str() {
-                None => std::fs::remove_file(&target).ok(),
-                Some(hash) => {
-                    let bytes = std::fs::read(object(store, hash)).ok()?;
-                    let mode = file["mode"].as_u64().unwrap_or(0) as u32;
-                    write_atomic(&target, &bytes, mode).ok()
-                }
-            }
-        })();
-        if put.is_some() {
-            touch_object(store, file["after"].as_str());
-            done.push(path);
-        } else {
-            left.push(path);
-        }
-    }
-    (done, left)
 }
 
-#[derive(Clone, PartialEq, Eq)]
 enum SimState {
     Absent,
     File(String),
@@ -736,37 +703,49 @@ enum SimState {
     Invalid,
 }
 
-fn read_sim_state(root: &Path, path: &str) -> SimState {
-    let Some(target) = inside(root, path) else {
-        return SimState::Invalid;
-    };
-    #[cfg(target_os = "linux")]
-    if workspace_fs::shared_fs() {
-        let Ok(pinned) = workspace_fs::PinnedPath::entry(&target) else {
-            return SimState::Invalid;
-        };
-        let entry = pinned.as_path();
-        if entry.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-            return if only_folders(&target) {
-                SimState::Dir
-            } else {
-                SimState::Invalid
-            };
+impl SimState {
+    fn matches(&self, expected: &Value, root: &Path, path: &str) -> bool {
+        match (self, expected.as_str()) {
+            (Self::File(hash), Some(expected)) => hash == expected,
+            (Self::Absent, None) => true,
+            (Self::Dir, None) => inside(root, path).is_some_and(|t| only_folders(&t)),
+            _ => false,
         }
-        return match workspace_fs::read_pinned_bytes(entry, MAX_FILE) {
-            Ok(bytes) => SimState::File(hex(&Sha256::digest(&bytes))),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => SimState::Absent,
-            Err(_) => SimState::Invalid,
-        };
     }
-    if target.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-        return SimState::Dir;
-    }
-    match std::fs::read(&target) {
+}
+
+fn read_entry(entry: &Path) -> SimState {
+    #[cfg(target_os = "linux")]
+    let bytes = if workspace_fs::shared_fs() {
+        workspace_fs::read_pinned_bytes(entry, MAX_FILE)
+    } else {
+        std::fs::read(entry)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let bytes = std::fs::read(entry);
+    match bytes {
         Ok(bytes) => SimState::File(hex(&Sha256::digest(&bytes))),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => SimState::Absent,
         Err(_) => SimState::Invalid,
     }
+}
+
+fn read_sim_state(root: &Path, path: &str) -> SimState {
+    let Some(target) = inside(root, path) else {
+        return SimState::Invalid;
+    };
+    let Ok(pinned) = workspace_fs::PinnedPath::entry(&target) else {
+        return SimState::Invalid;
+    };
+    let entry = pinned.as_path();
+    if entry.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        #[cfg(target_os = "linux")]
+        if workspace_fs::shared_fs() && !only_folders(&target) {
+            return SimState::Invalid;
+        }
+        return SimState::Dir;
+    }
+    read_entry(entry)
 }
 
 /// Pure in-memory simulation of reversing `plan` (ordered newest-to-oldest) without touching disk.
@@ -784,35 +763,14 @@ fn simulate_rollback(
             changed.extend(selected.iter().cloned());
             continue;
         };
-        let mut files: Vec<&Value> = turn.changes["files"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|file| file["path"].as_str().is_some_and(|p| selected.contains(p)))
-            .collect();
-        files.sort_by_key(|file| {
-            let depth = file["path"]
-                .as_str()
-                .unwrap_or_default()
-                .matches('/')
-                .count();
-            (!file["before"].is_null(), std::cmp::Reverse(depth))
-        });
+        let mut files = selected_files(&turn.changes, Some(selected));
+        order_changes(&mut files, "before");
         for file in files {
             let path = file["path"].as_str().unwrap_or_default();
             let current = state
                 .entry(path.to_owned())
-                .or_insert_with(|| read_sim_state(&real_root, path))
-                .clone();
-            let matches_after = match file["after"].as_str() {
-                Some(expected) => matches!(&current, SimState::File(h) if h == expected),
-                None => match current {
-                    SimState::Absent => true,
-                    SimState::Dir => inside(&real_root, path).is_some_and(|t| only_folders(&t)),
-                    _ => false,
-                },
-            };
-            if !matches_after {
+                .or_insert_with(|| read_sim_state(&real_root, path));
+            if !current.matches(&file["after"], &real_root, path) {
                 changed.insert(path.to_owned());
                 continue;
             }
@@ -821,16 +779,14 @@ fn simulate_rollback(
                     missing.insert(path.to_owned());
                     continue;
                 }
-                state.insert(path.to_owned(), SimState::File(before_hash.to_owned()));
+                *current = SimState::File(before_hash.to_owned());
             } else {
-                state.insert(path.to_owned(), SimState::Absent);
+                *current = SimState::Absent;
             }
         }
     }
     (changed.into_iter().collect(), missing.into_iter().collect())
 }
-
-type PathLists = (Vec<String>, Vec<String>);
 
 fn reapply_selected(
     store: &Path,
@@ -838,12 +794,7 @@ fn reapply_selected(
     changes: &Value,
     only: &BTreeSet<String>,
 ) -> Result<PathLists, PathLists> {
-    let mut files: Vec<&Value> = changes["files"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|file| file["path"].as_str().is_some_and(|p| only.contains(p)))
-        .collect();
+    let files = selected_files(changes, Some(only));
     let Some(real_root) = verified_root(root, changes) else {
         let changed = files
             .iter()
@@ -858,16 +809,7 @@ fn reapply_selected(
     let mut missing = BTreeSet::new();
     for file in &files {
         let path = file["path"].as_str().unwrap_or_default();
-        let current = read_sim_state(root, path);
-        let matches_before = match file["before"].as_str() {
-            Some(expected) => matches!(&current, SimState::File(h) if h == expected),
-            None => match current {
-                SimState::Absent => true,
-                SimState::Dir => inside(root, path).is_some_and(|t| only_folders(&t)),
-                _ => false,
-            },
-        };
-        if !matches_before {
+        if !read_sim_state(root, path).matches(&file["before"], root, path) {
             changed.insert(path.to_owned());
             continue;
         }
@@ -881,151 +823,84 @@ fn reapply_selected(
         return Err((changed.into_iter().collect(), missing.into_iter().collect()));
     }
 
-    // Deletions first (deepest first), then writes so file<->folder transitions work cleanly.
-    files.sort_by_key(|file| {
-        let depth = file["path"]
-            .as_str()
-            .unwrap_or_default()
-            .matches('/')
-            .count();
-        (!file["after"].is_null(), std::cmp::Reverse(depth))
-    });
-    let mut done = Vec::new();
-    let mut failed = Vec::new();
-    for file in files {
-        let path = file["path"].as_str().unwrap_or_default().to_owned();
-        let applied = (|| {
-            let target = inside(root, &path)?;
-            #[cfg(target_os = "linux")]
-            if workspace_fs::shared_fs() {
-                return reapply_shared(store, file, &target);
-            }
-            if file["before"].is_null()
-                && target.symlink_metadata().is_ok_and(|meta| meta.is_dir())
-                && only_folders(&target)
-            {
-                std::fs::remove_dir_all(&target).ok()?;
-            }
-            let now = match std::fs::read(&target) {
-                Ok(bytes) => Some(hex(&Sha256::digest(&bytes))),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(_) => return None,
-            };
-            if now.as_deref() != file["before"].as_str() {
-                return None;
-            }
-            match file["after"].as_str() {
-                None => std::fs::remove_file(&target).ok(),
-                Some(hash) => {
-                    let bytes = std::fs::read(object(store, hash)).ok()?;
-                    let mode = file["after_mode"]
-                        .as_u64()
-                        .or_else(|| file["mode"].as_u64())
-                        .unwrap_or(0) as u32;
-                    write_atomic(&target, &bytes, mode).ok()
-                }
-            }
-        })();
-        if applied.is_some() {
-            touch_object(store, file["before"].as_str());
-            done.push(path);
-        } else {
-            failed.push(path);
-        }
-    }
+    let (done, failed) = apply_files(store, root, files, "before", "after");
     if !failed.is_empty() && done.is_empty() {
         return Err((failed, Vec::new()));
     }
     Ok((done, failed))
 }
 
-#[cfg(target_os = "linux")]
-fn revert_shared(store: &Path, file: &Value, target: &Path) -> Option<()> {
-    let parent = target.parent()?;
-    if file["after"].is_null() && file["before"].is_string() {
-        workspace_fs::create_dir_no_follow(parent).ok()?;
-    }
-    let pinned = workspace_fs::PinnedPath::entry(target).ok()?;
-    let entry = pinned.as_path();
-    if file["after"].is_null() && entry.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-        // Only remove an empty tree; every recursive directory is opened without following links.
-        if !only_folders(target) {
-            return None;
-        }
-        std::fs::remove_dir_all(entry).ok()?;
-    }
-    let now = match workspace_fs::read_pinned_bytes(entry, MAX_FILE) {
-        Ok(bytes) => Some(hex(&Sha256::digest(&bytes))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => return None,
-    };
-    if now.as_deref() != file["after"].as_str() {
-        return None;
-    }
-    match file["before"].as_str() {
-        None => std::fs::remove_file(entry).ok(),
-        Some(hash) => {
-            let bytes = std::fs::read(object(store, hash)).ok()?;
-            let mode = file["mode"].as_u64().unwrap_or(0) as u32;
-            // The entry's parent is still held. Use an exclusive temp name and never reopen it.
-            use std::io::Write;
-            use std::os::unix::fs::PermissionsExt;
-            let mut temp = tempfile::NamedTempFile::new_in(entry.parent()?).ok()?;
-            temp.write_all(&bytes).ok()?;
-            if mode != 0 {
-                temp.as_file()
-                    .set_permissions(std::fs::Permissions::from_mode(mode))
-                    .ok()?;
+fn apply_files(
+    store: &Path,
+    root: &Path,
+    mut files: Vec<&Value>,
+    expected: &str,
+    desired: &str,
+) -> PathLists {
+    order_changes(&mut files, desired);
+    let (mut done, mut failed) = (Vec::new(), Vec::new());
+    for file in files {
+        let path = file["path"].as_str().unwrap_or_default();
+        let applied = (|| {
+            let target = inside(root, path)?;
+            #[cfg(target_os = "linux")]
+            if workspace_fs::shared_fs() && file[expected].is_null() && file[desired].is_string() {
+                workspace_fs::create_dir_no_follow(target.parent()?).ok()?;
             }
-            temp.persist(entry).ok()?;
-            Some(())
+            // Keep the parent open through the final check and the write or removal.
+            let pinned = workspace_fs::PinnedPath::entry(&target).ok()?;
+            let entry = pinned.as_path();
+            if file[expected].is_null() && entry.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                if !only_folders(&target) {
+                    return None;
+                }
+                std::fs::remove_dir_all(entry).ok()?;
+            }
+            // A file may have changed since preflight.
+            if !read_entry(entry).matches(&file[expected], root, path) {
+                return None;
+            }
+            let Some(hash) = file[desired].as_str() else {
+                return std::fs::remove_file(entry).ok();
+            };
+            let bytes = std::fs::read(object(store, hash)).ok()?;
+            let mode = match desired {
+                "after" => file["after_mode"]
+                    .as_u64()
+                    .or_else(|| file["mode"].as_u64()),
+                _ => file["mode"].as_u64(),
+            }
+            .unwrap_or(0) as u32;
+            #[cfg(target_os = "linux")]
+            if workspace_fs::shared_fs() {
+                return write_pinned(entry, &bytes, mode);
+            }
+            write_atomic(entry, &bytes, mode).ok()
+        })();
+        if applied.is_some() {
+            touch_object(store, file[expected].as_str());
+            done.push(path.to_owned());
+        } else {
+            failed.push(path.to_owned());
         }
     }
+    (done, failed)
 }
 
 #[cfg(target_os = "linux")]
-fn reapply_shared(store: &Path, file: &Value, target: &Path) -> Option<()> {
-    let parent = target.parent()?;
-    if file["before"].is_null() && file["after"].is_string() {
-        workspace_fs::create_dir_no_follow(parent).ok()?;
+fn write_pinned(entry: &Path, bytes: &[u8], mode: u32) -> Option<()> {
+    // Use an exclusive temp name and never reopen it.
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let mut temp = tempfile::NamedTempFile::new_in(entry.parent()?).ok()?;
+    temp.write_all(bytes).ok()?;
+    if mode != 0 {
+        temp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(mode))
+            .ok()?;
     }
-    let pinned = workspace_fs::PinnedPath::entry(target).ok()?;
-    let entry = pinned.as_path();
-    if file["before"].is_null() && entry.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-        if !only_folders(target) {
-            return None;
-        }
-        std::fs::remove_dir_all(entry).ok()?;
-    }
-    let now = match workspace_fs::read_pinned_bytes(entry, MAX_FILE) {
-        Ok(bytes) => Some(hex(&Sha256::digest(&bytes))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => return None,
-    };
-    if now.as_deref() != file["before"].as_str() {
-        return None;
-    }
-    match file["after"].as_str() {
-        None => std::fs::remove_file(entry).ok(),
-        Some(hash) => {
-            let bytes = std::fs::read(object(store, hash)).ok()?;
-            let mode = file["after_mode"]
-                .as_u64()
-                .or_else(|| file["mode"].as_u64())
-                .unwrap_or(0) as u32;
-            use std::io::Write;
-            use std::os::unix::fs::PermissionsExt;
-            let mut temp = tempfile::NamedTempFile::new_in(entry.parent()?).ok()?;
-            temp.write_all(&bytes).ok()?;
-            if mode != 0 {
-                temp.as_file()
-                    .set_permissions(std::fs::Permissions::from_mode(mode))
-                    .ok()?;
-            }
-            temp.persist(entry).ok()?;
-            Some(())
-        }
-    }
+    temp.persist(entry).ok()?;
+    Some(())
 }
 
 fn load_turn_checkpoint(
@@ -1702,7 +1577,9 @@ pub fn team_evidence(report: &Value) -> Option<Value> {
         .collect();
     let count = report["file_count"].as_u64().unwrap_or(files.len() as u64);
     (!shown.is_empty()).then(|| {
-        json!({"files":shown,"file_count":count.clamp(shown.len() as u64, MAX_FILES as u64),"view_only":true})
+        let mut evidence = json!({"file_count":count.clamp(shown.len() as u64, MAX_FILES as u64),"view_only":true});
+        evidence["files"] = Value::Array(shown);
+        evidence
     })
 }
 
@@ -1743,43 +1620,15 @@ fn live_changes(store: &Path, root: &Path, before: &Snapshot) -> Option<Option<V
         |dir| std::fs::read_dir(dir),
         Some(&mut changed_bytes),
     )?;
-    let until = Instant::now() + DIFF_TIME;
-    let paths: BTreeSet<&String> = before.files.keys().chain(after.files.keys()).collect();
-    let closed = closed_paths(before, &after);
-    let mut files = Vec::new();
-    for path in paths {
-        if before.skipped.contains(path) || after.skipped.contains(path) {
-            continue;
-        }
-        if !closed.is_empty()
-            && path
-                .match_indices('/')
-                .any(|(slash, _)| closed.contains(&path[..=slash]))
-        {
-            continue;
-        }
-        let was = before.files.get(path).map(|kept| kept.hash.as_str());
-        let is = after.files.get(path).map(|kept| kept.hash.as_str());
-        if was == is {
-            continue;
-        }
-        let old = was
-            .and_then(|hash| std::fs::read(object(store, hash)).ok())
-            .unwrap_or_default();
-        let new = changed_bytes.remove(path).unwrap_or_default();
-        let mut file = json!({"path":path,"before":was,"after":is});
-        match (text(&old), text(&new)) {
-            (Some(old), Some(new)) => {
-                if let Some((added, removed)) = diff_counts(old, new, until) {
-                    file["added"] = json!(added);
-                    file["removed"] = json!(removed);
-                }
-            }
-            _ => file["binary"] = json!(true),
-        }
-        files.push(file);
-    }
-    Some((!files.is_empty()).then(|| json!(files)))
+    let files = changed_files(
+        store,
+        before,
+        &after,
+        Instant::now() + DIFF_TIME,
+        &[],
+        Some(changed_bytes),
+    );
+    Some((!files.is_empty()).then_some(Value::Array(files)))
 }
 
 /// Looks at one run's workspace again and again until [`Watch::stop`]. Its count stays up until
@@ -2014,9 +1863,19 @@ mod tests {
         std::fs::remove_file(root.join("mine.txt")).unwrap();
         std::fs::write(root.join("node_modules/x/i.js"), "bigger").unwrap();
         std::fs::write(root.join(".env"), "TOKEN=other").unwrap();
+        let live = live_changes(&store, root, &before).unwrap().unwrap();
         let after = take(&store, root).unwrap();
         let shown = changes(&store, root, &before, &after, &["four".into()]).unwrap();
         let files = shown["files"].as_array().unwrap();
+        assert_eq!(live.as_array().unwrap().len(), files.len());
+        for (summary, file) in live.as_array().unwrap().iter().zip(files) {
+            for field in ["path", "before", "after", "added", "removed"] {
+                assert_eq!(summary[field], file[field]);
+            }
+            for field in ["diff", "mode", "after_mode"] {
+                assert!(summary.get(field).is_none());
+            }
+        }
         let paths: Vec<&str> = files.iter().map(|f| f["path"].as_str().unwrap()).collect();
         assert_eq!(paths, ["a.rs", "mine.txt", "src/new.rs"]);
         assert_eq!(
@@ -2510,11 +2369,23 @@ mod tests {
             std::fs::read_to_string(root.join("big.log")).unwrap(),
             "small\n"
         );
-        let mode = std::fs::metadata(root.join("run.sh"))
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o750);
+        let script_mode = || {
+            std::fs::metadata(root.join("run.sh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        assert_eq!(script_mode(), 0o750);
+        let selection = BTreeSet::from(["run.sh".to_owned()]);
+        let (applied, failed) = reapply_selected(&store, root, &shown, &selection).unwrap();
+        assert_eq!(applied, ["run.sh"]);
+        assert!(failed.is_empty());
+        assert_eq!(script_mode(), 0o644);
+        assert_eq!(
+            std::fs::read_to_string(root.join("run.sh")).unwrap(),
+            "echo two\n"
+        );
     }
 
     #[tokio::test]

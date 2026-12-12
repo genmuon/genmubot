@@ -273,32 +273,20 @@ impl TakeoverGuard {
     /// Grants exclusive control to the human owner and immediately wakes all subscribers so any
     /// in-flight bot action cancels.
     pub fn acquire(&self) -> bool {
-        let mut changed = false;
-        self.held.send_if_modified(|val| {
-            if !*val {
-                *val = true;
-                changed = true;
-                true
-            } else {
-                false
-            }
-        });
-        changed
+        self.set_held(true)
     }
 
     /// Releases human takeover and returns control to the bot.
     pub fn release(&self) -> bool {
-        let mut changed = false;
-        self.held.send_if_modified(|val| {
-            if *val {
-                *val = false;
-                changed = true;
-                true
-            } else {
-                false
-            }
-        });
-        changed
+        self.set_held(false)
+    }
+
+    fn set_held(&self, held: bool) -> bool {
+        self.held.send_if_modified(|current| {
+            let changed = *current != held;
+            *current = held;
+            changed
+        })
     }
 
     /// Executes a bot-initiated surface action. Immediately fails if takeover is active and
@@ -518,6 +506,48 @@ impl SurfaceEntry {
 
     fn update_page(&self, info: PageInfo) {
         *self.page.lock().unwrap_or_else(|e| e.into_inner()) = info;
+    }
+
+    /// Callers retain their distinct takeover rules. Only successful page operations
+    /// update the cached URL, title and history controls.
+    async fn execute(&self, command: SurfaceCmd) -> Result<SurfaceReplyPayload, SurfaceError> {
+        let info = match command {
+            SurfaceCmd::Navigate { url } => {
+                let nav = self.session.navigate(&url).await?;
+                PageInfo {
+                    url: nav.url,
+                    title: nav.title.unwrap_or_default(),
+                    can_go_back: nav.can_go_back,
+                    can_go_forward: nav.can_go_forward,
+                }
+            }
+            SurfaceCmd::Back => self.session.go_back().await?,
+            SurfaceCmd::Forward => self.session.go_forward().await?,
+            SurfaceCmd::Reload => self.session.reload().await?,
+            SurfaceCmd::Screenshot { seen_mark } => {
+                let shot = self.session.screenshot_jpeg(seen_mark.as_deref()).await?;
+                self.update_page(shot.page_info);
+                return Ok(SurfaceReplyPayload::Screenshot {
+                    mark: shot.mark,
+                    jpeg_base64: shot.jpeg_base64,
+                });
+            }
+            SurfaceCmd::Input { input } => {
+                self.session.dispatch_input(&input).await?;
+                return Ok(SurfaceReplyPayload::Ack {
+                    url: None,
+                    title: None,
+                });
+            }
+            SurfaceCmd::AcquireTakeover | SurfaceCmd::ReleaseTakeover | SurfaceCmd::Close => {
+                unreachable!("lifecycle commands are handled by the surface manager")
+            }
+        };
+        self.update_page(info.clone());
+        Ok(SurfaceReplyPayload::Ack {
+            url: Some(info.url),
+            title: (!info.title.is_empty()).then_some(info.title),
+        })
     }
 
     fn update_url_title(&self, url: String, title: String) {
@@ -1177,72 +1207,7 @@ impl SurfaceProvider for VirtualSurfaceManager {
                 .inner
                 .ensure_surface_entry(&bot_id, &surface_id)
                 .await?;
-            let entry_for_op = entry.clone();
-            entry
-                .guard
-                .run_bot_action(async move {
-                    match command {
-                        SurfaceCmd::Navigate { url } => {
-                            let nav = entry_for_op.session.navigate(&url).await?;
-                            entry_for_op.update_page(PageInfo {
-                                url: nav.url.clone(),
-                                title: nav.title.clone().unwrap_or_default(),
-                                can_go_back: nav.can_go_back,
-                                can_go_forward: nav.can_go_forward,
-                            });
-                            Ok(SurfaceReplyPayload::Ack {
-                                url: Some(nav.url),
-                                title: nav.title,
-                            })
-                        }
-                        SurfaceCmd::Back => {
-                            let info = entry_for_op.session.go_back().await?;
-                            entry_for_op.update_page(info.clone());
-                            Ok(SurfaceReplyPayload::Ack {
-                                url: Some(info.url),
-                                title: (!info.title.is_empty()).then_some(info.title),
-                            })
-                        }
-                        SurfaceCmd::Forward => {
-                            let info = entry_for_op.session.go_forward().await?;
-                            entry_for_op.update_page(info.clone());
-                            Ok(SurfaceReplyPayload::Ack {
-                                url: Some(info.url),
-                                title: (!info.title.is_empty()).then_some(info.title),
-                            })
-                        }
-                        SurfaceCmd::Reload => {
-                            let info = entry_for_op.session.reload().await?;
-                            entry_for_op.update_page(info.clone());
-                            Ok(SurfaceReplyPayload::Ack {
-                                url: Some(info.url),
-                                title: (!info.title.is_empty()).then_some(info.title),
-                            })
-                        }
-                        SurfaceCmd::Screenshot { seen_mark } => {
-                            let shot = entry_for_op
-                                .session
-                                .screenshot_jpeg(seen_mark.as_deref())
-                                .await?;
-                            entry_for_op.update_page(shot.page_info);
-                            Ok(SurfaceReplyPayload::Screenshot {
-                                mark: shot.mark,
-                                jpeg_base64: shot.jpeg_base64,
-                            })
-                        }
-                        SurfaceCmd::Input { input } => {
-                            entry_for_op.session.dispatch_input(&input).await?;
-                            Ok(SurfaceReplyPayload::Ack {
-                                url: None,
-                                title: None,
-                            })
-                        }
-                        SurfaceCmd::AcquireTakeover
-                        | SurfaceCmd::ReleaseTakeover
-                        | SurfaceCmd::Close => unreachable!(),
-                    }
-                })
-                .await
+            entry.guard.run_bot_action(entry.execute(command)).await
         })
     }
 
@@ -1261,10 +1226,18 @@ impl SurfaceProvider for VirtualSurfaceManager {
                     self.inner
                         .close_surface_entry(&surface_id, Some(&bot_id), false)
                         .await?;
-                    return Ok(SurfaceReplyPayload::Ack {
+                    Ok(SurfaceReplyPayload::Ack {
                         url: None,
                         title: None,
-                    });
+                    })
+                }
+                SurfaceCmd::AcquireTakeover => {
+                    let entry = self
+                        .inner
+                        .ensure_surface_entry(&bot_id, &surface_id)
+                        .await?;
+                    entry.acquire_takeover();
+                    Ok(SurfaceReplyPayload::TakeoverState { held: true })
                 }
                 SurfaceCmd::ReleaseTakeover => {
                     let Some(entry) = self.inner.existing_surface_entry(&bot_id, &surface_id)?
@@ -1279,22 +1252,17 @@ impl SurfaceProvider for VirtualSurfaceManager {
                     )
                     .await;
                     entry.release_if_acquire_gen(acquire_gen);
-                    return Ok(SurfaceReplyPayload::TakeoverState {
+                    Ok(SurfaceReplyPayload::TakeoverState {
                         held: entry.guard.is_held(),
-                    });
+                    })
                 }
-                SurfaceCmd::Screenshot { seen_mark } => {
+                SurfaceCmd::Screenshot { .. } => {
                     let Some(entry) = self.inner.existing_surface_entry(&bot_id, &surface_id)?
                     else {
                         return Err(SurfaceError::NotFound(surface_id));
                     };
                     entry.touch_owner();
-                    let shot = entry.session.screenshot_jpeg(seen_mark.as_deref()).await?;
-                    entry.update_page(shot.page_info);
-                    return Ok(SurfaceReplyPayload::Screenshot {
-                        mark: shot.mark,
-                        jpeg_base64: shot.jpeg_base64,
-                    });
+                    entry.execute(command).await
                 }
                 SurfaceCmd::Input { .. }
                 | SurfaceCmd::Navigate { .. }
@@ -1306,73 +1274,8 @@ impl SurfaceProvider for VirtualSurfaceManager {
                         return Err(SurfaceError::TakeoverRequired);
                     };
                     entry.touch_owner();
-                    let entry_for_op = entry.clone();
-                    return entry
-                        .guard
-                        .run_owner_input(async move {
-                            match command {
-                                SurfaceCmd::Input { input } => {
-                                    entry_for_op.session.dispatch_input(&input).await?;
-                                    Ok(SurfaceReplyPayload::Ack {
-                                        url: None,
-                                        title: None,
-                                    })
-                                }
-                                SurfaceCmd::Navigate { url } => {
-                                    let nav = entry_for_op.session.navigate(&url).await?;
-                                    entry_for_op.update_page(PageInfo {
-                                        url: nav.url.clone(),
-                                        title: nav.title.clone().unwrap_or_default(),
-                                        can_go_back: nav.can_go_back,
-                                        can_go_forward: nav.can_go_forward,
-                                    });
-                                    Ok(SurfaceReplyPayload::Ack {
-                                        url: Some(nav.url),
-                                        title: nav.title,
-                                    })
-                                }
-                                SurfaceCmd::Back => {
-                                    let info = entry_for_op.session.go_back().await?;
-                                    entry_for_op.update_page(info.clone());
-                                    Ok(SurfaceReplyPayload::Ack {
-                                        url: Some(info.url),
-                                        title: (!info.title.is_empty()).then_some(info.title),
-                                    })
-                                }
-                                SurfaceCmd::Forward => {
-                                    let info = entry_for_op.session.go_forward().await?;
-                                    entry_for_op.update_page(info.clone());
-                                    Ok(SurfaceReplyPayload::Ack {
-                                        url: Some(info.url),
-                                        title: (!info.title.is_empty()).then_some(info.title),
-                                    })
-                                }
-                                SurfaceCmd::Reload => {
-                                    let info = entry_for_op.session.reload().await?;
-                                    entry_for_op.update_page(info.clone());
-                                    Ok(SurfaceReplyPayload::Ack {
-                                        url: Some(info.url),
-                                        title: (!info.title.is_empty()).then_some(info.title),
-                                    })
-                                }
-                                _ => unreachable!(),
-                            }
-                        })
-                        .await;
+                    entry.guard.run_owner_input(entry.execute(command)).await
                 }
-                SurfaceCmd::AcquireTakeover => {}
-            }
-
-            let entry = self
-                .inner
-                .ensure_surface_entry(&bot_id, &surface_id)
-                .await?;
-            match command {
-                SurfaceCmd::AcquireTakeover => {
-                    entry.acquire_takeover();
-                    Ok(SurfaceReplyPayload::TakeoverState { held: true })
-                }
-                _ => unreachable!(),
             }
         })
     }
@@ -1390,12 +1293,11 @@ impl SurfaceProvider for VirtualSurfaceManager {
                 .inner
                 .ensure_surface_entry(&bot_id, &surface_id)
                 .await?;
-            let entry_for_op = entry.clone();
             entry
                 .guard
-                .run_bot_action(async move {
-                    let summary = entry_for_op.session.get_dom_summary().await?;
-                    entry_for_op.update_url_title(summary.url.clone(), summary.title.clone());
+                .run_bot_action(async {
+                    let summary = entry.session.get_dom_summary().await?;
+                    entry.update_url_title(summary.url.clone(), summary.title.clone());
                     Ok(summary)
                 })
                 .await
@@ -2561,6 +2463,9 @@ pub mod tests {
         assert!(st2.can_go_back);
         assert!(!st2.can_go_forward);
         assert!(st2.held);
+
+        // The denied navigation never reaches CDP. Each permitted navigation reaches it once.
+        assert_eq!(server.state.navigated.lock().unwrap().len(), 2);
 
         // Go back -> returns to /one with can_go_forward = true.
         let back = manager
