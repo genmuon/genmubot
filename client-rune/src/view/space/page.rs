@@ -1515,17 +1515,35 @@ fn changes(k: &Kit, old: &str, new: &str) -> El {
                 ChangeTag::Insert => ("+ ", k.c.success.fg),
                 ChangeTag::Equal => ("  ", k.c.text_muted),
             };
-            let words = change.value().trim_end_matches('\n');
-            lines = lines.child(
-                text(format!("{mark}{words}"))
-                    .font(font(k, 13.0, 400.0))
-                    .color(ink)
-                    .wrap_anywhere()
-                    .w_full(),
-            );
+            let words = bulleted(change.value().trim_end_matches('\n'));
+            let mut line = text(format!("{mark}{words}"))
+                .font(font(k, 13.0, 400.0))
+                .color(ink)
+                .wrap_anywhere()
+                .w_full();
+            if change.tag() == ChangeTag::Delete {
+                line = line.strike(mark.len(), mark.len() + words.len(), None);
+            }
+            lines = lines.child(line);
         }
     }
     lines
+}
+
+/// A diff line as read: a plain list item's `-`, `*` or `+` shows as a bullet, so it is not
+/// taken for the line's own mark. Task boxes and headings stay as written.
+fn bulleted(words: &str) -> std::borrow::Cow<'_, str> {
+    let item = words.trim_start();
+    let indent = &words[..words.len() - item.len()];
+    match item
+        .strip_prefix(['-', '*', '+'])
+        .and_then(|rest| rest.strip_prefix(' '))
+    {
+        Some(rest) if !["[ ]", "[x]", "[X]"].iter().any(|b| rest.starts_with(b)) => {
+            format!("{indent}• {rest}").into()
+        }
+        _ => words.into(),
+    }
 }
 
 pub(crate) fn changed_note(s: &State, k: &Kit, path: &str) -> Option<El> {
@@ -1539,7 +1557,7 @@ pub(crate) fn changed_note(s: &State, k: &Kit, path: &str) -> Option<El> {
         .flatten()
         .filter_map(Value::as_str)
         .collect();
-    let said = genmubot_client_core::i18n::t("上次看过之后，{0} 改过", &[&who.join("、")]);
+    let said = t("上次看过之后，{0} 改过", &[&who.join(&tr("、"))]);
     let baseline = ReadBaseline::of(replica);
     drop(shared);
     let earlier = s
@@ -2160,6 +2178,27 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
         }
         line
     };
+    // A press below the last block, or on an empty page's Start writing…, writes at the end.
+    let composing = typing.is_some_and(|ed| ed.block.preedit().is_some());
+    let start = {
+        let path = path.to_owned();
+        move |s: &mut State| {
+            if s.pages
+                .get(&path)
+                .is_some_and(|ed| ed.block.preedit().is_some())
+            {
+                return;
+            }
+            if s.pages.get(&path).is_some_and(|ed| ed.block.focused) {
+                with(s, &path, sync);
+            }
+            if let Some(ed) = s.pages.get_mut(&path) {
+                mirror(ed);
+                let span = span_at(&ed.edit.text, ed.edit.text.len());
+                enter(ed, span);
+            }
+        }
+    };
     let memory_cards_mode = mem_scope.as_ref().is_some_and(|scope| !scope.persona)
         && all
             .iter()
@@ -2309,44 +2348,27 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
             below = after;
             paper = paper.child(render_block(i, span));
         }
+        // An empty page's Start writing… sits on the paper, where the words will go.
+        if all.is_empty() && writable {
+            paper = paper.child(
+                text(tr("开始写…"))
+                    .key("page-start")
+                    .font(font(k, BODY, 400.0).lh(line(k, BODY_LINE)))
+                    .color(k.c.text_faint)
+                    .w_full()
+                    // Where a block's words start once writing: past its rail, gap and padding.
+                    .pl(16.5)
+                    .py(4.0)
+                    .preserve_focus_on_press(!composing)
+                    .on_press(start.clone()),
+            );
+        }
         paper
     };
-    // Below the last block: a press there writes at the end, and an empty page starts here,
-    // its Start writing… too.
+    // Below the last block: a press there writes at the end.
     let mut rest = col().key("page-end").w_full().grow(1.0).min_h(120.0);
     if writable {
-        let path = path.to_owned();
-        let composing = typing.is_some_and(|ed| ed.block.preedit().is_some());
-        rest = rest
-            .preserve_focus_on_press(!composing)
-            .on_press(move |s: &mut State| {
-                if s.pages
-                    .get(&path)
-                    .is_some_and(|ed| ed.block.preedit().is_some())
-                {
-                    return;
-                }
-                if s.pages.get(&path).is_some_and(|ed| ed.block.focused) {
-                    with(s, &path, sync);
-                }
-                if let Some(ed) = s.pages.get_mut(&path) {
-                    mirror(ed);
-                    let span = span_at(&ed.edit.text, ed.edit.text.len());
-                    enter(ed, span);
-                }
-            });
-    }
-    if all.is_empty() && writable {
-        rest = rest.child(
-            text(tr("开始写…"))
-                .font(font(k, BODY, 400.0).lh(line(k, BODY_LINE)))
-                .color(k.c.text_faint)
-                .w_full()
-                .max_w(COLUMN)
-                .self_center()
-                .pl(36.0)
-                .pr(24.0),
-        );
+        rest = rest.preserve_focus_on_press(!composing).on_press(start);
     }
     let min = rune::memo::layout_size("page-scroll").map_or(0.0, |size| size[1]);
     let document_scroll = scroll(

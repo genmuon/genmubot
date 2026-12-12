@@ -985,7 +985,7 @@ fn rollback_preview_card(
                 card = card.child(
                     text(genmubot_client_core::i18n::t(
                         "以下文件有后续修改冲突：{0}",
-                        &[&conflicts.join("、")],
+                        &[&conflicts.join(&tr("、"))],
                     ))
                     .font(font(k, 12.0, 400.0))
                     .color(k.c.warning.fg)
@@ -1087,7 +1087,7 @@ fn list_with(s: &State, m: &Value, k: &Kit, prefix: &str) -> El {
         list = list.child(
             text(genmubot_client_core::i18n::t(
                 "之后又改过，没有撤回：{0}",
-                &[&names.join("、")],
+                &[&names.join(&tr("、"))],
             ))
             .font(font(k, 12.0, 400.0))
             .color(k.c.text_muted)

@@ -778,3 +778,15 @@ fn memory_page_groups_h2_sections_into_editable_cards_while_regular_docs_stay_pa
     assert!(doc_rt.find("page-block-0").is_some());
     assert!(doc_rt.find("page-toc").is_some());
 }
+
+#[test]
+fn a_diff_line_shows_a_list_dash_as_a_bullet_and_keeps_task_boxes_and_headings() {
+    assert_eq!(bulleted("- 登录页改版上线"), "• 登录页改版上线");
+    assert_eq!(bulleted("  * nested"), "  • nested");
+    assert_eq!(bulleted("+ plus"), "• plus");
+    assert_eq!(bulleted("- [ ] open task"), "- [ ] open task");
+    assert_eq!(bulleted("- [x] done task"), "- [x] done task");
+    assert_eq!(bulleted("## 标题"), "## 标题");
+    assert_eq!(bulleted("**bold** words"), "**bold** words");
+    assert_eq!(bulleted("---"), "---");
+}

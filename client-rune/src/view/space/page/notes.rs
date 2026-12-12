@@ -18,6 +18,8 @@ pub(crate) struct Notes {
     /// Who else sees the page and may be named: the company's members, on a company page.
     pub(crate) people: Vec<String>,
     pub(crate) edit: TextEdit,
+    /// The name Return or Tab picks while the `@` list is open; Up and Down move it.
+    pub(crate) active: usize,
     pub(crate) quote: Option<String>,
     pub(crate) resolved: bool,
     /// When `list` was read: read again while the comments are open, for others' new ones.
@@ -67,6 +69,62 @@ fn named(s: &State, path: &str, notes: &Notes) -> Vec<(String, Option<String>)> 
             ))
         })
         .collect()
+}
+
+/// Who the `@` being typed may name, at most six: each name, its Bot's id, and its label.
+fn mentions(s: &State, path: &str, notes: &Notes) -> Vec<(String, Option<String>, String)> {
+    let Some((_, query)) =
+        typing(&notes.edit.text, notes.edit.range().0).filter(|_| notes.edit.focused)
+    else {
+        return Vec::new();
+    };
+    let query = query.to_lowercase();
+    let choices = named(s, path, notes);
+    choices
+        .iter()
+        .filter(|(name, _)| name.to_lowercase().contains(&query))
+        .take(6)
+        .map(|(name, bot)| {
+            let label = match bot {
+                Some(id) if choices.iter().filter(|(n, _)| n == name).count() > 1 => {
+                    format!("@{name} ({id})")
+                }
+                _ => format!("@{name}"),
+            };
+            (name.clone(), bot.clone(), label)
+        })
+        .collect()
+}
+
+/// Up, Down, Return and Tab while the `@` list is open: move through it or pick the name.
+fn choose_key(s: &mut State, path: &str, key: &rune::Key) -> bool {
+    let Some(notes) = s.pages.get(path).map(|ed| &ed.notes) else {
+        return false;
+    };
+    let found = mentions(s, path, notes);
+    if found.is_empty() {
+        return false;
+    }
+    let n = found.len();
+    let at = notes.active.min(n - 1);
+    match key {
+        rune::Key::Enter | rune::Key::Tab => {
+            let (name, bot, _) = &found[at];
+            pick(s, path, name, bot.as_deref());
+        }
+        rune::Key::Down | rune::Key::Up => {
+            let next = if *key == rune::Key::Down {
+                (at + 1) % n
+            } else {
+                (at + n - 1) % n
+            };
+            if let Some(ed) = s.pages.get_mut(path) {
+                ed.notes.active = next;
+            }
+        }
+        _ => return false,
+    }
+    true
 }
 
 /// The `@` being typed just before byte `caret`: where it is and what follows it.
@@ -396,7 +454,8 @@ pub(super) fn card(s: &State, k: &Kit, path: &str, notes: &Notes) -> El {
                 )),
         );
     }
-    let (edit_path, submit_path, key_path, go_path) = (
+    let (edit_path, change_path, submit_path, key_path, go_path) = (
+        path.to_owned(),
         path.to_owned(),
         path.to_owned(),
         path.to_owned(),
@@ -418,15 +477,28 @@ pub(super) fn card(s: &State, k: &Kit, path: &str, notes: &Notes) -> El {
             .on_edit(move |s: &mut State| {
                 &mut s.pages.entry(edit_path.clone()).or_default().notes.edit
             })
+            .on_change(move |s: &mut State, _| {
+                if let Some(ed) = s.pages.get_mut(&change_path) {
+                    ed.notes.active = 0;
+                }
+            })
             .on_submit(move |s: &mut State, _| send(s, &submit_path))
             .on_key(move |s: &mut State, event, _| {
+                let composing = s
+                    .pages
+                    .get(&key_path)
+                    .is_some_and(|ed| ed.notes.edit.preedit().is_some());
+                let m = event.mods;
+                if !composing
+                    && !(m.cmd || m.ctrl || m.alt || m.shift)
+                    && choose_key(s, &key_path, &event.key)
+                {
+                    return true;
+                }
                 if event.key != rune::Key::Escape {
                     return false;
                 }
-                if s.pages
-                    .get(&key_path)
-                    .is_some_and(|ed| ed.notes.edit.preedit().is_some())
-                {
+                if composing {
                     return true;
                 }
                 if let Some(ed) = s.pages.get_mut(&key_path) {
@@ -450,29 +522,22 @@ pub(super) fn card(s: &State, k: &Kit, path: &str, notes: &Notes) -> El {
         .key("page-notes-send");
     card = card.child(row().w_full().gap(8.0).center_y().child(input).child(go));
     // Who the `@` being typed may name.
-    if let Some((_, query)) =
-        typing(&notes.edit.text, notes.edit.range().0).filter(|_| notes.edit.focused)
-    {
-        let query = query.to_lowercase();
-        let choices = named(s, path, notes);
-        let mut list = col().key("page-notes-names").w_full().gap(2.0);
-        let matches = choices
-            .iter()
-            .filter(|(name, _)| name.to_lowercase().contains(&query))
-            .take(6);
-        let mut has_matches = false;
-        for (i, (name, bot)) in matches.enumerate() {
-            let (at, picked, id) = (path.to_owned(), name.clone(), bot.clone());
-            let label = match bot {
-                Some(id) if choices.iter().filter(|(n, _)| n == name).count() > 1 => {
-                    format!("@{name} ({id})")
-                }
-                _ => format!("@{name}"),
-            };
+    let found = mentions(s, path, notes);
+    if !found.is_empty() {
+        let active = notes.active.min(found.len() - 1);
+        let mut list = col()
+            .key("page-notes-names")
+            .role("listbox")
+            .w_full()
+            .gap(2.0);
+        for (i, (name, bot, label)) in found.into_iter().enumerate() {
+            let is_bot = bot.is_some();
+            let at = path.to_owned();
             let mut line = row()
                 .key(format!("page-notes-name-{i}"))
-                .role("button")
+                .role("option")
                 .label(label.clone())
+                .checked(i == active)
                 .focusable(true)
                 .w_full()
                 .min_h(28.0)
@@ -490,8 +555,11 @@ pub(super) fn card(s: &State, k: &Kit, path: &str, notes: &Notes) -> El {
                         .grow(1.0)
                         .min_w(0.0),
                 )
-                .on_press(move |s: &mut State| pick(s, &at, &picked, id.as_deref()));
-            if bot.is_some() {
+                .on_press(move |s: &mut State| pick(s, &at, &name, bot.as_deref()));
+            if i == active {
+                line = line.fill(crate::theme::hover_fill(k));
+            }
+            if is_bot {
                 line = line.child(crate::view::badge::badge(
                     tr("Bot"),
                     crate::view::badge::Tone::Plain,
@@ -499,11 +567,8 @@ pub(super) fn card(s: &State, k: &Kit, path: &str, notes: &Notes) -> El {
                 ));
             }
             list = list.child(line);
-            has_matches = true;
         }
-        if has_matches {
-            card = card.child(list);
-        }
+        card = card.child(list);
     }
     card
 }
@@ -530,6 +595,7 @@ pub(crate) fn scene(
         list: Some(Ok(comments)),
         people: people.iter().map(|p| (*p).to_owned()).collect(),
         edit,
+        active: 0,
         quote: Some(quote.to_owned()),
         resolved: true,
         read_at: Some(std::time::Instant::now()),

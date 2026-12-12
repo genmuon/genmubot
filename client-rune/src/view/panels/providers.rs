@@ -1260,7 +1260,7 @@ fn upgrade_of(s: &State, source: &Value) -> Option<(String, bool)> {
         .flatten()
         .filter_map(|cli| cli["name"].as_str())
         .collect::<Vec<_>>()
-        .join("、");
+        .join(&tr("、"));
     if s.fixture || (!upgrading && names.is_empty()) {
         return None;
     }
