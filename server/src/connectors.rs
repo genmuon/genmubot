@@ -1,0 +1,1365 @@
+//! Bots reach the owner's accounts only through this table: fixed hosts, credentials kept here.
+use crate::credentials::Store;
+use serde_json::{json, Map, Value};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+mod catalog;
+mod oauth;
+mod requests;
+#[cfg(test)]
+mod tests;
+
+pub use catalog::{added, known};
+use catalog::{builtin, register, register_stdio, steps, Auth, Connector, ADDED, CONNECTORS};
+#[cfg(any(unix, test))]
+pub use oauth::TEAM_BOTS_STATE;
+use oauth::{github_scope_error, Flow, GITHUB_TEAM_APP_FIELD};
+pub use oauth::{s256, MCP_CALLBACK};
+use requests::preview;
+pub use requests::GitHubGrant;
+pub use requests::{capped, Request};
+
+// The installation list, concurrent installation pages, and concurrent PR queries
+// have up to three of these HTTP time budgets before the clients time out at 15s.
+pub const PROJECT_UPDATES_TIMEOUT: Duration = Duration::from_secs(4);
+
+const FIELD_LIMIT: usize = 16 * 1024;
+/// How many servers an owner may add by address.
+pub const ADDED_LIMIT: usize = 50;
+/// The vault field that marks an added server as the company's, not the member's own.
+const COMPANY: &str = "company";
+
+const STDIO_MAX_NAME_CHARS: usize = 60;
+const STDIO_MAX_COMMAND_CHARS: usize = 512;
+const STDIO_MAX_ARGS: usize = 32;
+const STDIO_MAX_ARG_CHARS: usize = 1024;
+const STDIO_MAX_ENV_ENTRIES: usize = 32;
+const STDIO_MAX_ENV_VALUE_CHARS: usize = 4096;
+const MCP_IMPORT_MAX_RAW_BYTES: usize = 256 * 1024;
+const MCP_IMPORT_MAX_ENTRIES: usize = 20;
+const MCP_IMPORT_ENTRY_TIMEOUT: Duration = Duration::from_secs(12);
+const MCP_IMPORT_BATCH_TIMEOUT: Duration = Duration::from_secs(45);
+const MCP_IMPORT_CONCURRENCY: usize = 4;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImportedMcpTransport {
+    Stdio {
+        command: String,
+        args: Vec<String>,
+        env: BTreeMap<String, String>,
+    },
+    Http {
+        url: String,
+        api_key: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportedMcpSpec {
+    pub name: String,
+    pub transport: ImportedMcpTransport,
+}
+
+fn valid_env_key(key: &str) -> bool {
+    let mut bytes = key.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    key.len() <= 128
+        && (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+pub fn validate_stdio(
+    name: &str,
+    command: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+) -> Result<(String, String), String> {
+    let name = name.trim();
+    if name.is_empty()
+        || name.chars().count() > STDIO_MAX_NAME_CHARS
+        || name.chars().any(char::is_control)
+    {
+        return Err("Name must be 1 to 60 characters without control characters".into());
+    }
+    let command = command.trim();
+    if command.is_empty()
+        || command.chars().count() > STDIO_MAX_COMMAND_CHARS
+        || command.chars().any(char::is_control)
+    {
+        return Err("Command must be 1 to 512 characters without control characters".into());
+    }
+    if args.len() > STDIO_MAX_ARGS {
+        return Err(format!("At most {STDIO_MAX_ARGS} arguments are allowed"));
+    }
+    for arg in args {
+        if arg.chars().count() > STDIO_MAX_ARG_CHARS || arg.chars().any(char::is_control) {
+            return Err(
+                "Each argument must be at most 1024 characters without control characters".into(),
+            );
+        }
+    }
+    if env.len() > STDIO_MAX_ENV_ENTRIES {
+        return Err(format!(
+            "At most {STDIO_MAX_ENV_ENTRIES} environment variables are allowed"
+        ));
+    }
+    for (k, v) in env {
+        if !valid_env_key(k) {
+            return Err(format!("Invalid environment variable name: {k}"));
+        }
+        if v.chars().count() > STDIO_MAX_ENV_VALUE_CHARS || v.chars().any(char::is_control) {
+            return Err(format!(
+                "Environment variable {k} value must be at most 4096 characters without control characters"
+            ));
+        }
+    }
+    Ok((name.to_owned(), command.to_owned()))
+}
+
+fn extract_bearer_from_headers(entry: &Map<String, Value>) -> Option<String> {
+    let headers = entry.get("headers")?.as_object()?;
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("authorization") {
+            let raw = v.as_str()?.trim();
+            if raw.len() > 7 && raw[..7].eq_ignore_ascii_case("bearer ") {
+                let token = raw[7..].trim();
+                if !token.is_empty() {
+                    return Some(token.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_mcp_json_entry(name: &str, value: &Value) -> Result<ImportedMcpSpec, String> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "Server entry must be a JSON object".to_owned())?;
+    let trimmed_name = name.trim();
+    let url = obj
+        .get("url")
+        .or_else(|| obj.get("serverUrl"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let command = obj
+        .get("command")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let transport = obj
+        .get("transport")
+        .or_else(|| obj.get("type"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let is_stdio = transport == Some("stdio")
+        || (transport.is_none() && !command.is_empty() && url.is_empty());
+    if is_stdio {
+        let args = match obj.get("args") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(items)) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let s = item
+                        .as_str()
+                        .ok_or_else(|| "args entries must be strings".to_owned())?;
+                    out.push(s.to_owned());
+                }
+                out
+            }
+            Some(_) => return Err("args must be an array of strings".into()),
+        };
+        let env = match obj.get("env") {
+            None | Some(Value::Null) => BTreeMap::new(),
+            Some(Value::Object(map)) => {
+                let mut out = BTreeMap::new();
+                for (k, v) in map {
+                    let s = v
+                        .as_str()
+                        .ok_or_else(|| format!("env.{k} must be a string"))?;
+                    out.insert(k.clone(), s.to_owned());
+                }
+                out
+            }
+            Some(_) => return Err("env must be an object of string values".into()),
+        };
+        let (clean_name, clean_cmd) = validate_stdio(trimmed_name, command, &args, &env)?;
+        return Ok(ImportedMcpSpec {
+            name: clean_name,
+            transport: ImportedMcpTransport::Stdio {
+                command: clean_cmd,
+                args,
+                env,
+            },
+        });
+    }
+
+    if url.is_empty() {
+        return Err("Server entry must specify either command or https:// url".into());
+    }
+    named(trimmed_name, url)?;
+    let api_key = obj
+        .get("api_key")
+        .or_else(|| obj.get("apiKey"))
+        .or_else(|| obj.get("key"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| extract_bearer_from_headers(obj))
+        .unwrap_or_default();
+    if api_key.len() > FIELD_LIMIT || api_key.chars().any(char::is_control) {
+        return Err("Unknown or oversized credential field".into());
+    }
+    Ok(ImportedMcpSpec {
+        name: trimmed_name.to_owned(),
+        transport: ImportedMcpTransport::Http {
+            url: url.to_owned(),
+            api_key,
+        },
+    })
+}
+
+struct ParsedMcpImport {
+    specs: Vec<ImportedMcpSpec>,
+    skipped: Vec<(String, String)>,
+}
+
+fn parse_mcp_json_config_with_skips(raw: &str) -> Result<ParsedMcpImport, String> {
+    if raw.len() > MCP_IMPORT_MAX_RAW_BYTES {
+        return Err("Config JSON exceeds 256 KiB limit".into());
+    }
+    let root: Value =
+        serde_json::from_str(raw.trim()).map_err(|_| "Invalid MCP JSON config".to_owned())?;
+    let root_obj = root
+        .as_object()
+        .ok_or_else(|| "MCP config must be a JSON object".to_owned())?;
+    let servers = if let Some(wrapped) = root_obj.get("mcpServers") {
+        wrapped
+            .as_object()
+            .ok_or_else(|| "mcpServers must be a JSON object".to_owned())?
+    } else {
+        root_obj
+    };
+    if servers.is_empty() {
+        return Err("No MCP servers found in config".into());
+    }
+    if servers.len() > MCP_IMPORT_MAX_ENTRIES {
+        return Err(format!(
+            "At most {MCP_IMPORT_MAX_ENTRIES} MCP servers can be imported at once"
+        ));
+    }
+    let mut specs = Vec::new();
+    let mut skipped = Vec::new();
+    for (name, value) in servers {
+        match parse_mcp_json_entry(name, value) {
+            Ok(spec) => specs.push(spec),
+            Err(reason) => skipped.push((name.clone(), reason)),
+        }
+    }
+    Ok(ParsedMcpImport { specs, skipped })
+}
+
+#[allow(dead_code)]
+pub fn parse_mcp_json_config(raw: &str) -> Result<Vec<ImportedMcpSpec>, String> {
+    let ParsedMcpImport { specs, skipped } = parse_mcp_json_config_with_skips(raw)?;
+    if specs.is_empty() {
+        if let Some((_, reason)) = skipped.into_iter().next() {
+            return Err(reason);
+        }
+    }
+    Ok(specs)
+}
+
+/// Only explicit selections grant custom services to a shared Team Bot.
+pub fn allowed_by_selection(a: &crate::App, allowed: Option<&[String]>, id: &str) -> bool {
+    allowed.map_or_else(
+        || !(a.hooks.policy().shared(a) && added(id)),
+        |ids| ids.iter().any(|selected| selected == id),
+    )
+}
+
+/// What an added server's name and address must be, here and at a company's entry.
+pub fn named(name: &str, url: &str) -> Result<(), String> {
+    if name.is_empty() || name.chars().count() > 40 || name.chars().any(char::is_control) {
+        return Err("名字要 1 到 40 个字".into());
+    }
+    let address = reqwest::Url::parse(url).ok().filter(|address| {
+        address.scheme() == "https"
+            && address.host_str().is_some()
+            && address.username().is_empty()
+            && address.password().is_none()
+            && address.fragment().is_none()
+    });
+    if address.is_none() || url.len() > 2000 {
+        return Err("地址要以 https:// 开头".into());
+    }
+    Ok(())
+}
+
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+/// Whether a saved sign-in exists. `connected` still needs a real answer from `verify`.
+fn linked(c: &Connector, saved: &crate::credentials::Entry) -> bool {
+    let filled = |key: &str| saved.fields.get(key).is_some_and(|v| !v.is_empty());
+    match c.auth {
+        // A server the owner added may run on a pasted key, or ask for nothing at all.
+        Auth::Mcp => mcp_linked(saved),
+        Auth::GitHub | Auth::Google => filled("access_token"),
+        Auth::Apple | Auth::Token => c.fields.iter().all(|f| f.optional || filled(f.key)),
+        // The desktop app holds that session, so only this mark is saved here.
+        Auth::OnePassword => filled("service_account_token") || filled("desktop"),
+    }
+}
+
+fn isolated_google(c: &Connector) -> bool {
+    c.auth == Auth::Google && c.id == c.vault
+}
+
+fn google_scope_error(c: &Connector, saved: &crate::credentials::Entry) -> Option<String> {
+    if c.auth != Auth::Google {
+        return None;
+    }
+    let granted = saved
+        .fields
+        .get("scope")
+        .map_or(!isolated_google(c), |scope| {
+            scope.split_ascii_whitespace().any(|value| value == c.scope)
+        });
+    (!granted).then(|| format!("授权时没有勾选 {} 的权限，重新连接时勾上。", c.name))
+}
+
+fn android_package(name: &str) -> bool {
+    name.contains('.')
+        && name.split('.').all(|part| {
+            let mut bytes = part.bytes();
+            bytes
+                .next()
+                .is_some_and(|first| first.is_ascii_alphabetic())
+                && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+}
+
+fn connector_scope_error(
+    team: bool,
+    c: &Connector,
+    saved: &crate::credentials::Entry,
+) -> Option<String> {
+    github_scope_error(team, c, saved)
+        .map(str::to_owned)
+        .or_else(|| {
+            if isolated_google(c) {
+                google_scope_error(c, saved)
+            } else {
+                None
+            }
+        })
+}
+
+fn needs_oauth_setup(c: &Connector, saved: &crate::credentials::Entry) -> bool {
+    (c.auth == Auth::Google || c.registered_mcp_client())
+        && c.fields.iter().any(|field| {
+            !field.optional
+                && (isolated_google(c) || field.key == "client_id")
+                && saved.fields.get(field.key).is_none_or(String::is_empty)
+        })
+}
+
+fn mcp_linked(saved: &crate::credentials::Entry) -> bool {
+    ["access_token", "api_token", "open"].iter().any(|key| {
+        saved
+            .fields
+            .get(*key)
+            .is_some_and(|value| !value.is_empty())
+    })
+}
+
+fn verified(status: &crate::credentials::Entry) -> bool {
+    status.verified_at.is_some() && status.error.is_none()
+}
+
+/// App IDs and labels for an administrator setting one person's connector limits.
+#[cfg(unix)]
+pub fn builtin_name(id: &str) -> Option<&'static str> {
+    if id == crate::mail::CONNECTOR {
+        return Some("邮箱");
+    }
+    builtin(id).ok().map(|c| c.name)
+}
+
+#[cfg(unix)]
+pub fn member_catalog(store: &Store) -> Vec<Value> {
+    let mut rows: Vec<Value> = CONNECTORS
+        .iter()
+        .filter(|c| {
+            store.with_entry(c.id, |status| status.is_some_and(verified))
+                && store.with_entry(c.vault, |saved| {
+                    saved.is_some_and(|saved| {
+                        linked(c, saved) && connector_scope_error(false, c, saved).is_none()
+                    })
+                })
+        })
+        .map(|c| json!({"id": c.id, "name": c.name}))
+        .collect();
+    rows.extend(store.ids(ADDED).into_iter().filter_map(|id| {
+        store.with_entry(&id, |saved| {
+            let saved = saved.filter(|saved| verified(saved) && mcp_linked(saved))?;
+            let name = saved.fields.get("name")?;
+            saved.fields.get("url")?;
+            Some(json!({"id": id, "name": name}))
+        })
+    }));
+    if !crate::mail::accounts(store).is_empty() {
+        rows.push(json!({"id": crate::mail::CONNECTOR, "name": "邮箱"}));
+    }
+    rows
+}
+
+pub struct Hub {
+    pub store: Store,
+    // Known limit: one lock for every vendor, per-vault locks if refreshes ever queue up.
+    refreshing: tokio::sync::Mutex<()>,
+    /// Local company changes are ordered; remote probes never hold up a later removal.
+    reconciling: tokio::sync::Mutex<()>,
+    flows: Mutex<HashMap<String, (Flow, Instant)>>,
+    /// Failed desktop attempts, keyed by their existing OAuth state until the flow timeout.
+    /// A late result must only end the desktop wait that started that exact attempt.
+    failed: Mutex<HashMap<String, (&'static str, Instant)>>,
+    tools: Mutex<HashMap<&'static str, (Vec<Value>, Instant)>>,
+    /// The servers this owner added, from this hub's vault only.
+    added: std::sync::RwLock<Vec<&'static Connector>>,
+    /// One install of the 1Password CLI at a time.
+    op_install: tokio::sync::Mutex<()>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub test_base: Mutex<Option<String>>,
+    /// Ports on this machine standing in for Microsoft's IMAP and SMTP servers.
+    #[cfg(any(test, feature = "test-support"))]
+    test_mail: Mutex<Option<(u16, u16)>>,
+    /// A folder of bare repositories standing in for github.com's git.
+    #[cfg(any(test, feature = "test-support"))]
+    pub test_git: Mutex<Option<String>>,
+}
+impl Hub {
+    pub fn new(store: Store) -> Self {
+        let added = store
+            .ids(ADDED)
+            .into_iter()
+            .filter_map(|id| {
+                let saved = store.get(&id).unwrap_or_default();
+                let name = saved.fields.get("name")?;
+                if saved.fields.get("transport").map(String::as_str) == Some("stdio") {
+                    saved.fields.get("command").filter(|c| !c.is_empty())?;
+                    return Some(register_stdio(&id, name));
+                }
+                let url = saved.fields.get("url")?;
+                Some(register(&id, name, url))
+            })
+            .collect();
+        Self {
+            store,
+            refreshing: Default::default(),
+            reconciling: Default::default(),
+            flows: Default::default(),
+            failed: Default::default(),
+            tools: Default::default(),
+            added: std::sync::RwLock::new(added),
+            op_install: Default::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            test_base: Default::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            test_mail: Default::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            test_git: Default::default(),
+        }
+    }
+    /// Shared pooled HTTPS/no-redirect client for connector calls (lazy; avoids eager TLS init).
+    fn http_client(&self) -> &'static reqwest::Client {
+        if cfg!(any(test, feature = "test-support")) {
+            crate::http_client::no_redirect()
+        } else {
+            crate::http_client::https_no_redirect()
+        }
+    }
+    fn http(&self, method: reqwest::Method, url: impl reqwest::IntoUrl) -> reqwest::RequestBuilder {
+        self.http_client()
+            .request(method, url)
+            .timeout(Duration::from_secs(60))
+            .header(reqwest::header::USER_AGENT, "genmubot/0.1")
+    }
+    fn http_get(&self, url: impl reqwest::IntoUrl) -> reqwest::RequestBuilder {
+        self.http(reqwest::Method::GET, url)
+    }
+    fn http_post(&self, url: impl reqwest::IntoUrl) -> reqwest::RequestBuilder {
+        self.http(reqwest::Method::POST, url)
+    }
+    /// Where git reaches a GitHub repository.
+    pub fn github_remote(&self, repo: &str) -> String {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(base) = self.test_git.lock().unwrap().clone() {
+            return format!("{base}/{repo}.git");
+        }
+        format!("https://github.com/{repo}.git")
+    }
+    /// A built-in service or a server this owner added.
+    fn connector(&self, id: &str) -> Result<&'static Connector, String> {
+        builtin(id).or_else(|error| {
+            let added = self.added.read().unwrap();
+            added.iter().copied().find(|c| c.id == id).ok_or(error)
+        })
+    }
+    pub fn exists(&self, id: &str) -> bool {
+        id == crate::mail::CONNECTOR || self.connector(id).is_ok()
+    }
+    pub fn display_name(&self, id: &str) -> Option<&'static str> {
+        self.connector(id).ok().map(|connector| connector.name)
+    }
+    fn register(&self, id: &str, name: &str, url: &str) -> &'static Connector {
+        let added = register(id, name, url);
+        let mut all = self.added.write().unwrap();
+        all.retain(|c| c.id != id);
+        all.push(added);
+        added
+    }
+    fn register_stdio(&self, id: &str, name: &str) -> &'static Connector {
+        let added = register_stdio(id, name);
+        let mut all = self.added.write().unwrap();
+        all.retain(|c| c.id != id);
+        all.push(added);
+        added
+    }
+    fn is_stdio(&self, c: &Connector) -> bool {
+        c.id.starts_with(ADDED)
+            && self.store.get(c.vault).is_some_and(|saved| {
+                saved.fields.get("transport").map(String::as_str) == Some("stdio")
+            })
+    }
+    fn forget(&self, id: &str) {
+        self.added.write().unwrap().retain(|c| c.id != id);
+    }
+    fn base(&self, c: &Connector) -> String {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(base) = self.test_base.lock().unwrap().clone() {
+            return base;
+        }
+        c.base.to_owned()
+    }
+    /// The built-in services, then the servers this owner added.
+    fn all(&self) -> Vec<&'static Connector> {
+        let added = self.store.ids(ADDED);
+        CONNECTORS
+            .iter()
+            .chain(added.iter().filter_map(|id| self.connector(id).ok()))
+            .collect()
+    }
+    /// Field values never leave; clients see only whether each one is filled.
+    pub fn catalog(&self, a: &crate::App) -> Value {
+        Value::Array(self.all().into_iter().map(|c| self.entry(a, c)).collect())
+    }
+    pub fn status(&self, a: &crate::App, id: &str) -> Result<Value, String> {
+        Ok(self.entry(a, self.connector(id)?))
+    }
+    fn entry(&self, a: &crate::App, c: &Connector) -> Value {
+        let saved = self.store.get(c.vault).unwrap_or_default();
+        let filled = |key: &str| saved.fields.get(key).is_some_and(|v| !v.is_empty());
+        let mut status = self.store.get(c.id).unwrap_or_default();
+        let linked = linked(c, &saved);
+        let scope_error = connector_scope_error(a.hooks.policy().shared(a), c, &saved);
+        if let Some(error) = scope_error.as_ref().filter(|_| linked) {
+            status.account = None;
+            status.verified_at = None;
+            status.error = Some(error.clone());
+        }
+        let auth = match c.auth {
+            Auth::Mcp if c.pasted_mcp_token() => "token",
+            Auth::Mcp => "mcp",
+            Auth::GitHub => "github",
+            Auth::Google => "google",
+            Auth::Apple => "apple",
+            Auth::OnePassword => "1password",
+            Auth::Token => "token",
+        };
+        json!({
+            "id": c.id,
+            "name": c.name,
+            "category": c.category,
+            "auth": auth,
+            "vault": c.vault,
+            "status": if !linked || scope_error.is_some() {
+                "disconnected"
+            } else if verified(&status) {
+                "connected"
+            } else {
+                "configured_unverified"
+            },
+            "account": status.account,
+            "verified_at": status.verified_at,
+            "error": status.error,
+            // 1Password runs through its CLI; without one the page offers to install it.
+            "cli_missing": c.auth == Auth::OnePassword && crate::credentials::op_missing(a),
+            // Only the host for HTTPS servers; for stdio servers, expose transport, command, args,
+            // and env key names (NEVER env values!).
+            "custom": if c.id.starts_with(ADDED) {
+                if saved.fields.get("transport").map(String::as_str) == Some("stdio") {
+                    let command = saved.fields.get("command").cloned().unwrap_or_default();
+                    let args: Vec<String> = saved
+                        .fields
+                        .get("args")
+                        .and_then(|raw| serde_json::from_str(raw).ok())
+                        .unwrap_or_default();
+                    let env_keys: Vec<String> = saved
+                        .fields
+                        .get("env")
+                        .and_then(|raw| serde_json::from_str::<BTreeMap<String, String>>(raw).ok())
+                        .map(|m| m.into_keys().collect())
+                        .unwrap_or_default();
+                    json!({
+                        "transport": "stdio",
+                        "command": command,
+                        "args": args,
+                        "env_keys": env_keys,
+                    })
+                } else {
+                    json!(reqwest::Url::parse(c.base)
+                        .ok()
+                        .and_then(|url| url.host_str().map(str::to_owned)))
+                }
+            } else {
+                Value::Null
+            },
+            "company": c.id.starts_with(ADDED) && saved.fields.contains_key(COMPANY),
+            // What a member's company holds this one to, so the client can say why a Bot
+            // does not get it or asks every time.
+            "policy": match a.hooks.policy().connector_gate(a, c.id) {
+                Some(crate::hooks::Gate::Off) => Some("closed"),
+                Some(crate::hooks::Gate::Ask) => Some("ask"),
+                None => None,
+            },
+            "authorization_failed": self.failed.lock().unwrap().iter()
+                .filter(|(_, (id, until))| *id == c.id && Instant::now() < *until)
+                .map(|(state, _)| state).collect::<Vec<_>>(),
+            "help": c.help,
+            "steps": steps(c.id),
+            "needs_setup": needs_oauth_setup(c, &saved),
+            "repositories": saved.fields.get("slug").filter(|_| c.auth == Auth::GitHub && scope_error.is_none())
+                .map(|slug| format!("https://github.com/apps/{slug}/installations/new")),
+            "fields": c.fields.iter().map(|f| {
+                let mut field = json!({
+                    "key": f.key,
+                    "label": f.label,
+                    "multiline": f.multiline,
+                    "optional": f.optional,
+                    "filled": filled(f.key)
+                });
+                if f.public {
+                    field["public"] = true.into();
+                }
+                field
+            }).collect::<Vec<_>>()
+        })
+    }
+    pub fn save(&self, id: &str, values: &Map<String, Value>) -> Result<(), String> {
+        let c = self.connector(id)?;
+        let mut clean = Vec::new();
+        for (key, value) in values {
+            let value = value
+                .as_str()
+                .ok_or("Credential fields must be text")?
+                .trim();
+            if !c.fields.iter().any(|f| f.key == key) || value.len() > FIELD_LIMIT {
+                return Err("Unknown or oversized credential field".into());
+            }
+            if !value.is_empty() {
+                if c.id == "google_play" && key == "package_name" && !android_package(value) {
+                    return Err("Android 应用包名格式无效，例如 com.example.app。".into());
+                }
+                clean.push((key.clone(), value.to_owned()));
+            }
+        }
+        let replace_apple_key = c.auth == Auth::Apple
+            && ["key_id", "private_key"]
+                .iter()
+                .all(|required| clean.iter().any(|(key, _)| key == required));
+        let keep_play_session =
+            c.id == "google_play" && clean.iter().all(|(key, _)| key == "package_name");
+        // A new client or key invalidates whatever came from the old one.
+        self.store.update(c.vault, |e| {
+            if replace_apple_key {
+                // A full Apple key replacement with no issuer switches to an individual key.
+                e.fields.remove("issuer_id");
+            }
+            e.fields.extend(clean);
+            if !keep_play_session {
+                e.fields.remove("access_token");
+                e.fields.remove("refresh_token");
+            }
+        })?;
+        self.forget_proof(c)
+    }
+    fn forget_proof(&self, c: &Connector) -> Result<(), String> {
+        for member in self.all().into_iter().filter(|m| m.vault == c.vault) {
+            self.store.update(member.id, |e| {
+                e.account = None;
+                e.verified_at = None;
+                e.error = None;
+            })?;
+        }
+        self.tools.lock().unwrap().remove(c.id);
+        Ok(())
+    }
+    /// The service turned the saved sign-in away: stop showing it as connected. Verify again or
+    /// signing in again clears this, and only on a fresh answer: tools listed while the sign-in
+    /// still worked prove nothing now.
+    fn lost(&self, c: &Connector, error: &str, expected: Option<&BTreeMap<String, String>>) {
+        let members: Vec<_> = self
+            .all()
+            .into_iter()
+            .filter(|m| m.vault == c.vault)
+            .collect();
+        let mut tools = self.tools.lock().unwrap();
+        let changed = self.store.update_entries(c.vault, |entries| {
+            if expected
+                .is_some_and(|fields| !entries.get(c.vault).is_some_and(|e| e.fields == *fields))
+            {
+                return Ok(false);
+            }
+            for member in &members {
+                if let Some(e) = entries.get_mut(member.id) {
+                    e.verified_at = None;
+                    e.error = Some(error.to_owned());
+                }
+            }
+            Ok(true)
+        });
+        if matches!(changed, Ok(true)) {
+            for member in members {
+                tools.remove(member.id);
+            }
+        }
+    }
+    /// Makes the next `token` trade the refresh token, where there is one to trade.
+    fn expire(&self, c: &Connector, expected_token: Option<&str>) -> bool {
+        self.store
+            .update_existing(c.vault, |e| {
+                if !e
+                    .fields
+                    .get("refresh_token")
+                    .is_some_and(|token| !token.is_empty())
+                    || expected_token.is_some_and(|token| {
+                        e.fields
+                            .get("access_token")
+                            .is_none_or(|saved| saved != token)
+                    })
+                {
+                    return Ok(false);
+                }
+                e.fields.insert("expires_at".into(), "1".into());
+                Ok(true)
+            })
+            .is_ok_and(|updated| updated)
+    }
+    /// An MCP server by its address. One that asks for nothing is connected at once, one with a
+    /// key as soon as the key works; any other waits for a sign-in, as the built-in ones do.
+    pub async fn add(
+        &self,
+        a: &crate::App,
+        name: &str,
+        url: &str,
+        key: &str,
+    ) -> Result<Value, String> {
+        let (name, url, key) = (name.trim(), url.trim(), key.trim());
+        named(name, url)?;
+        if key.len() > FIELD_LIMIT || key.chars().any(char::is_control) {
+            return Err("Unknown or oversized credential field".into());
+        }
+        if self.store.ids(ADDED).len() >= ADDED_LIMIT {
+            return Err("最多添加 50 个".into());
+        }
+        let id = format!(
+            "{ADDED}{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        );
+        Ok(self.entry(a, self.install(a, &id, name, url, key, false).await?))
+    }
+    /// Saves and registers a local stdio MCP server before probing it.
+    fn keep_stdio(
+        &self,
+        id: &str,
+        name: &str,
+        command: &str,
+        args: &[String],
+        env: &BTreeMap<String, String>,
+    ) -> Result<&'static Connector, String> {
+        let (name, command) = validate_stdio(name, command, args, env)?;
+        let args_json =
+            serde_json::to_string(args).map_err(|_| "Failed to serialize args".to_owned())?;
+        let env_json =
+            serde_json::to_string(env).map_err(|_| "Failed to serialize env".to_owned())?;
+        self.store.update(id, |e| {
+            e.fields.insert("transport".into(), "stdio".into());
+            e.fields.insert("name".into(), name.clone());
+            e.fields.insert("command".into(), command.clone());
+            e.fields.insert("args".into(), args_json);
+            e.fields.insert("env".into(), env_json);
+            e.fields.insert("open".into(), "1".into());
+        })?;
+        Ok(self.register_stdio(id, &name))
+    }
+    fn mark_import_timeout(&self, a: &crate::App, id: &str) -> Result<Value, String> {
+        let c = self.connector(id)?;
+        let message = format!("{}: verification timed out", c.name);
+        self.store.update(c.id, |e| {
+            e.account = None;
+            e.verified_at = None;
+            e.error = Some(message);
+        })?;
+        Ok(self.entry(a, c))
+    }
+    /// A local stdio MCP server (personal mode only).
+    pub async fn add_stdio(
+        &self,
+        a: &crate::App,
+        name: &str,
+        command: &str,
+        args: &[String],
+        env: &BTreeMap<String, String>,
+    ) -> Result<Value, String> {
+        if a.hooks.policy().shared(a) || a.hooks.policy().member(a).is_some() {
+            return Err("团队里的连接器由管理员在权限页添加".into());
+        }
+        let (name, command) = validate_stdio(name, command, args, env)?;
+        if self.store.ids(ADDED).len() >= ADDED_LIMIT {
+            return Err("最多添加 50 个".into());
+        }
+        let id = format!(
+            "{ADDED}{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        );
+        self.keep_stdio(&id, &name, &command, args, env)?;
+        self.verify(a, &id).await
+    }
+    /// Batch-imports MCP servers from a Claude Desktop-style JSON config (personal mode only).
+    pub async fn import_mcp_json(&self, a: &crate::App, raw: &str) -> Result<Value, String> {
+        use futures_util::stream::{FuturesUnordered, StreamExt};
+
+        if a.hooks.policy().shared(a) || a.hooks.policy().member(a).is_some() {
+            return Err("团队里的连接器由管理员在权限页添加".into());
+        }
+        let ParsedMcpImport {
+            specs,
+            skipped: skipped_parse,
+        } = parse_mcp_json_config_with_skips(raw)?;
+        let mut existing_names: std::collections::HashSet<String> = self
+            .store
+            .ids(ADDED)
+            .into_iter()
+            .filter_map(|id| {
+                self.store
+                    .get(&id)
+                    .and_then(|e| e.fields.get("name").cloned())
+                    .map(|n| n.trim().to_ascii_lowercase())
+            })
+            .collect();
+        let mut added = Vec::new();
+        let mut skipped: Vec<Value> = skipped_parse
+            .into_iter()
+            .map(|(name, reason)| json!({"name": name, "reason": reason}))
+            .collect();
+
+        let mut prepared: Vec<(usize, String, String, bool)> = Vec::new();
+        let mut remaining_slots = ADDED_LIMIT.saturating_sub(self.store.ids(ADDED).len());
+        for spec in specs {
+            let norm = spec.name.trim().to_ascii_lowercase();
+            if existing_names.contains(&norm) {
+                skipped.push(json!({
+                    "name": spec.name,
+                    "reason": "Duplicate connector name",
+                }));
+                continue;
+            }
+            if remaining_slots == 0 {
+                skipped.push(json!({
+                    "name": spec.name,
+                    "reason": "最多添加 50 个",
+                }));
+                continue;
+            }
+            let id = format!(
+                "{ADDED}{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..12]
+            );
+            let save_result = match &spec.transport {
+                ImportedMcpTransport::Stdio { command, args, env } => self
+                    .keep_stdio(&id, &spec.name, command, args, env)
+                    .map(|_| false),
+                ImportedMcpTransport::Http { url, api_key } => self
+                    .keep(&id, &spec.name, url, api_key, false)
+                    .map(|_| api_key.is_empty()),
+            };
+            match save_result {
+                Ok(is_http_open) => {
+                    existing_names.insert(norm);
+                    remaining_slots -= 1;
+                    prepared.push((prepared.len(), id, spec.name, is_http_open));
+                }
+                Err(reason) => {
+                    skipped.push(json!({
+                        "name": spec.name,
+                        "reason": reason,
+                    }));
+                }
+            }
+        }
+
+        let prepared_len = prepared.len();
+        let semaphore = tokio::sync::Semaphore::new(MCP_IMPORT_CONCURRENCY);
+        let batch_deadline = tokio::time::Instant::now() + MCP_IMPORT_BATCH_TIMEOUT;
+        let mut jobs = FuturesUnordered::new();
+
+        for (index, id, name, is_http_open) in prepared {
+            let sem = &semaphore;
+            jobs.push(async move {
+                let remaining =
+                    batch_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return (index, name, self.mark_import_timeout(a, &id));
+                }
+                let Ok(Ok(_permit)) = tokio::time::timeout(remaining, sem.acquire()).await else {
+                    return (index, name, self.mark_import_timeout(a, &id));
+                };
+                let remaining =
+                    batch_deadline.saturating_duration_since(tokio::time::Instant::now());
+                let budget = remaining.min(MCP_IMPORT_ENTRY_TIMEOUT);
+                if budget.is_zero() {
+                    return (index, name, self.mark_import_timeout(a, &id));
+                }
+                let row = match tokio::time::timeout(budget, self.verify(a, &id)).await {
+                    Ok(Ok(entry)) => {
+                        if is_http_open
+                            && entry["error"]
+                                .as_str()
+                                .is_some_and(|error| error.ends_with(" answered HTTP 401"))
+                        {
+                            if let Ok(c) = self.connector(&id) {
+                                let _ = self.store.update(&id, |e| {
+                                    e.fields.remove("open");
+                                });
+                                let _ = self.forget_proof(c);
+                                return (index, name, Ok(self.entry(a, c)));
+                            }
+                        }
+                        Ok(entry)
+                    }
+                    Ok(Err(err)) => Err(err),
+                    Err(_) => self.mark_import_timeout(a, &id),
+                };
+                (index, name, row)
+            });
+        }
+
+        let mut results: Vec<(usize, String, Result<Value, String>)> =
+            Vec::with_capacity(prepared_len);
+        while let Some(item) = jobs.next().await {
+            results.push(item);
+        }
+        results.sort_by_key(|(index, _, _)| *index);
+        for (_, name, outcome) in results {
+            match outcome {
+                Ok(row) => added.push(row),
+                Err(reason) => skipped.push(json!({
+                    "name": name,
+                    "reason": reason,
+                })),
+            }
+        }
+
+        Ok(json!({
+            "added": added,
+            "skipped": skipped,
+        }))
+    }
+    /// Saves and registers an added server before any network request.
+    fn keep(
+        &self,
+        id: &str,
+        name: &str,
+        url: &str,
+        key: &str,
+        company: bool,
+    ) -> Result<&'static Connector, String> {
+        // Without a key it is tried bare first: plenty of public servers ask for nothing.
+        let (held, value) = if key.is_empty() {
+            ("open", "1")
+        } else {
+            ("api_token", key)
+        };
+        self.store.update(id, |e| {
+            e.fields.insert("name".into(), name.into());
+            e.fields.insert("url".into(), url.into());
+            e.fields.insert(held.into(), value.into());
+            if company {
+                e.fields.insert(COMPANY.into(), "1".into());
+            }
+        })?;
+        Ok(self.register(id, name, url))
+    }
+    /// Keeps an added server and tries it. `company` marks one the company's entry sent.
+    async fn install(
+        &self,
+        a: &crate::App,
+        id: &str,
+        name: &str,
+        url: &str,
+        key: &str,
+        company: bool,
+    ) -> Result<&'static Connector, String> {
+        let c = self.keep(id, name, url, key, company)?;
+        let tried = self.verify(a, id).await?;
+        // Being asked who you are is no fault: it is a server still to sign in to. Any other
+        // failure may pass, so the server stays one to try again just as it is. The name is the
+        // owner's to choose, hence the ending.
+        if key.is_empty()
+            && tried["error"]
+                .as_str()
+                .is_some_and(|error| error.ends_with(" answered HTTP 401"))
+        {
+            self.store.update(id, |e| {
+                e.fields.remove("open");
+            })?;
+            self.forget_proof(c)?;
+        }
+        Ok(c)
+    }
+    /// Tests: `company` waits for as long as this is held. Only the team entry's tests (Unix) use it.
+    #[cfg(all(unix, any(test, feature = "test-support")))]
+    pub async fn hold_company(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.reconciling.lock().await
+    }
+    /// The servers the company added, as its entry lists them now (`id`, name, address). A new
+    /// one arrives like one added without a key, for this member to sign in to; one the entry
+    /// no longer lists goes with whatever was kept for it. Answers the ids that went.
+    pub async fn company(
+        self: &Arc<Self>,
+        a: &crate::App,
+        listed: &[(String, String, String)],
+        mut cleanup: impl FnMut(&str) -> Result<(), String>,
+    ) -> Result<Vec<String>, String> {
+        let _turn = self.reconciling.lock().await;
+        let mut gone = Vec::new();
+        for id in self.store.ids(ADDED) {
+            let ours = self
+                .store
+                .get(&id)
+                .is_some_and(|saved| saved.fields.contains_key(COMPANY));
+            if ours && !listed.iter().any(|(kept, ..)| *kept == id) {
+                // Keep the company marker until every local cleanup succeeds, so a failed
+                // push can retry the same removal, including partially completed cleanup.
+                cleanup(&id)?;
+                self.store.remove(&[&id])?;
+                self.tools.lock().unwrap().remove(id.as_str());
+                self.forget(&id);
+                gone.push(id);
+            }
+        }
+        for (id, name, url) in listed {
+            if self.store.get(id).is_none() {
+                let c = self.keep(id, name, url, "", true)?;
+                let saved = self.store.get(id).unwrap();
+                let hub = self.clone();
+                let a = a.clone();
+                tokio::spawn(async move {
+                    if hub.probe_company(&a, c, saved).await.is_err() {
+                        eprintln!("could not save company connector probe");
+                    }
+                });
+            }
+        }
+        Ok(gone)
+    }
+    async fn probe_company(
+        &self,
+        a: &crate::App,
+        c: &'static Connector,
+        saved: crate::credentials::Entry,
+    ) -> Result<(), String> {
+        // A first probe is anonymous and has no credential/cache side effects. A member may
+        // sign in, verify, or remove this server while the remote endpoint is still answering.
+        let outcome = self.fetch_tools(a, c, true).await;
+        let _turn = self.reconciling.lock().await;
+        if !self
+            .connector(c.id)
+            .is_ok_and(|current| std::ptr::eq(current, c))
+        {
+            return Ok(());
+        }
+        self.store.update_existing(c.id, |current| {
+            if current.fields != saved.fields
+                || current.account != saved.account
+                || current.verified_at != saved.verified_at
+                || current.error != saved.error
+            {
+                return Ok(false);
+            }
+            match outcome {
+                Ok(tools) => {
+                    current.account = Some(format!("{} 个工具", tools.len()));
+                    current.verified_at = Some(crate::time_util::rfc3339(crate::approvals::now()));
+                    current.error = None;
+                }
+                Err(error) if error.ends_with(" answered HTTP 401") => {
+                    current.fields.remove("open");
+                }
+                Err(error) => current.error = Some(error),
+            }
+            Ok(true)
+        })?;
+        Ok(())
+    }
+    pub fn disconnect(&self, id: &str) -> Result<(), String> {
+        let c = self.connector(id)?;
+        let saved = self.store.get(c.vault).unwrap_or_default();
+        if c.id.starts_with(ADDED) && saved.fields.contains_key(COMPANY) {
+            // The company's server stays listed: only this member's sign-in or key goes. One
+            // that asks for nothing keeps working that way, and Verify again tries it again.
+            self.store.update(c.vault, |e| {
+                e.fields
+                    .retain(|key, _| ["name", "url", "open", COMPANY].contains(&key.as_str()))
+            })?;
+            return self.forget_proof(c);
+        }
+        if c.id.starts_with(ADDED) {
+            // Nothing of an added server outlives it: its address goes with its sign-in.
+            self.store.remove(&[c.vault])?;
+            self.tools.lock().unwrap().remove(c.id);
+            self.forget(c.id);
+            return Ok(());
+        }
+        match c.auth {
+            // The app registration outlives a sign-in, so connecting again is one click.
+            Auth::Mcp if c.registered_mcp_client() => self.store.update(c.vault, |entry| {
+                entry.fields.retain(|key, _| key == "client_id");
+            })?,
+            Auth::Google | Auth::GitHub => self.store.update(c.vault, |e| {
+                e.fields.retain(|key, _| {
+                    ["client_id", "client_secret", "slug", GITHUB_TEAM_APP_FIELD]
+                        .contains(&key.as_str())
+                        || c.id == "google_play" && key == "package_name"
+                })
+            })?,
+            _ => self.store.remove(&[c.vault])?,
+        }
+        self.forget_proof(c)
+    }
+    pub async fn install_cli(&self, a: &crate::App, id: &str) -> Result<Value, String> {
+        let c = self.connector(id)?;
+        if !a.hooks.policy().connector_allowed(a, c.id) {
+            return Err(format!("{} is disabled by team policy", c.name));
+        }
+        if c.auth != Auth::OnePassword {
+            return Err(format!("{} has nothing to install", c.name));
+        }
+        crate::credentials::install_op(a, &self.op_install).await?;
+        // What the last try said about the missing CLI no longer holds.
+        self.store.update(c.id, |e| e.error = None)?;
+        Ok(self.entry(a, c))
+    }
+    /// Saving proves nothing: `connected` is set only here, after a real API answer.
+    pub async fn verify(&self, a: &crate::App, id: &str) -> Result<Value, String> {
+        let c = self.connector(id)?;
+        for member in self.all().into_iter().filter(|m| m.vault == c.vault) {
+            let outcome = self.probe(a, member).await;
+            self.store.update(member.id, |e| match outcome {
+                Ok(account) => {
+                    e.account = Some(account).filter(|a| !a.is_empty());
+                    e.verified_at = Some(crate::time_util::rfc3339(crate::approvals::now()));
+                    e.error = None;
+                }
+                Err(message) => {
+                    e.account = None;
+                    e.verified_at = None;
+                    e.error = Some(message);
+                }
+            })?;
+        }
+        Ok(self.entry(a, c))
+    }
+    async fn probe(&self, a: &crate::App, c: &'static Connector) -> Result<String, String> {
+        if c.auth == Auth::OnePassword {
+            let vaults = self
+                .request(
+                    a,
+                    &Request {
+                        connector: c.id.into(),
+                        method: "GET".into(),
+                        path: "/vaults".into(),
+                        query: BTreeMap::new(),
+                        body: None,
+                    },
+                )
+                .await?;
+            let count = vaults["data"].as_array().map_or(0, Vec::len);
+            return Ok(format!("{count} 个保险库"));
+        }
+        if c.auth == Auth::Mcp {
+            let tools = self.list_tools(a, c).await?;
+            let account_tool = match c.id {
+                "x_ads" => Some("list_ads_accounts"),
+                "meta_ads" => Some("ads_get_ad_accounts"),
+                _ => None,
+            };
+            if let Some(name) = account_tool {
+                let denied = "无法读取广告账户，请检查广告账户和应用权限。";
+                if !tools.iter().any(|tool| tool["name"] == name) {
+                    return Err(denied.into());
+                }
+                let accounts = self
+                    .mcp(a, c, "tools/call", json!({"name": name, "arguments": {}}))
+                    .await?;
+                if accounts["isError"] == true
+                    || !(accounts["content"].is_array()
+                        || accounts["structuredContent"].is_object())
+                {
+                    return Err(denied.into());
+                }
+            }
+            return Ok(format!("{} 个工具", tools.len()));
+        }
+        if c.auth == Auth::Google {
+            let saved = self.store.get(c.vault).unwrap_or_default();
+            if let Some(error) = google_scope_error(c, &saved) {
+                return Err(error);
+            }
+            if c.id == "google_play" {
+                return self.probe_play(a, c, &saved).await;
+            }
+        }
+        let query = c
+            .probe_query
+            .iter()
+            .map(|(k, v)| (k.to_string(), json!(v)))
+            .collect();
+        let result = self
+            .request(
+                a,
+                &Request {
+                    connector: c.id.into(),
+                    method: "GET".into(),
+                    path: c.probe.to_owned(),
+                    query,
+                    body: None,
+                },
+            )
+            .await?;
+        if !result["status"]
+            .as_u64()
+            .is_some_and(|s| (200..300).contains(&s))
+        {
+            return Err(format!(
+                "HTTP {}：{}",
+                result["status"],
+                preview(&result["data"])
+            ));
+        }
+        // Slack answers every call with HTTP 200 and says no in the body.
+        if result["data"]["ok"] == false {
+            return Err(preview(&result["data"]));
+        }
+        if c.id == "google_ads"
+            && !result["data"]["resourceNames"]
+                .as_array()
+                .is_some_and(|accounts| !accounts.is_empty())
+        {
+            return Err(
+                "Google Ads 未返回可访问的账号，请在 Google Ads 中授予登录账号访问权限。".into(),
+            );
+        }
+        Ok(result["data"]
+            .pointer(c.account)
+            .and_then(Value::as_str)
+            .unwrap_or(c.name)
+            .to_owned())
+    }
+    /// Checking a real package catches a valid Google sign-in without Play Console access.
+    /// Read-only probes leave release edits and reviews untouched.
+    async fn probe_play(
+        &self,
+        a: &crate::App,
+        c: &Connector,
+        saved: &crate::credentials::Entry,
+    ) -> Result<String, String> {
+        let package = saved
+            .fields
+            .get("package_name")
+            .filter(|name| android_package(name))
+            .ok_or("请在 Google Play 连接器里填写 Android 应用包名。")?;
+        let mut request = Request {
+            connector: c.id.into(),
+            method: "GET".into(),
+            path: format!("/applications/{package}/tracks/production/releases"),
+            query: BTreeMap::new(),
+            body: None,
+        };
+        let mut answer = self.request(a, &request).await?;
+        // A support account can have review access without access to the release track.
+        if matches!(answer["status"].as_u64(), Some(403 | 404)) {
+            request.path = format!("/applications/{package}/reviews");
+            request.query.insert("maxResults".into(), json!(1));
+            answer = self.request(a, &request).await?;
+        }
+        match answer["status"].as_u64() {
+            Some(200..300) if answer["data"].is_object() => Ok(package.clone()),
+            Some(200..300) => Err("Google Play 返回了无法验证的响应。".into()),
+            Some(status) => Err(format!(
+                "Google Play 无法读取应用 {package}（HTTP {status}）。请检查应用包名、Google Play Console 权限和 Google Play Developer API 是否已启用。"
+            )),
+            _ => Err("Google Play 返回了无法验证的响应。".into()),
+        }
+    }
+
+    /// What a bot is told it can reach. Hints only, never credentials.
+    pub fn for_bot(&self, a: &crate::App, allowed: Option<&[String]>) -> Vec<Value> {
+        let mut all: Vec<Value> = self
+            .all()
+            .into_iter()
+            .filter(|c| allowed_by_selection(a, allowed, c.id))
+            .filter(|c| a.hooks.policy().connector_allowed(a, c.id))
+            .filter_map(|c| {
+                let state = self.entry(a, c);
+                if state["status"] != "connected" {
+                    return None;
+                }
+                let hint = if c.auth == Auth::GitHub {
+                    r#"用 connector_list({"connector":"github"}) 查看本任务可访问的仓库，再用 connector_request 读取对应仓库。"#
+                } else {
+                    c.hint
+                };
+                let mut entry = json!({"id": c.id, "name": c.name, "how_to_call": hint});
+                if c.id == "google_play" {
+                    entry["verified_package"] = state["account"].clone();
+                }
+                Some(entry)
+            })
+            .collect();
+        // The owner's mailboxes come with the islands, not with each bot's list.
+        if !crate::mail::accounts(&self.store).is_empty()
+            && a.hooks
+                .policy()
+                .connector_allowed(a, crate::mail::CONNECTOR)
+        {
+            all.push(json!({"id": crate::mail::CONNECTOR, "name": "邮箱", "how_to_call": crate::mail::HINT}));
+        }
+        all
+    }
+}

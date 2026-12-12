@@ -1,0 +1,515 @@
+//! Track 1 end-to-end stress, performance, IME preedit, HiDPI, and resize regression tests.
+use super::*;
+use crate::model::State;
+use rune::{Env, Key, KeyEvent, Mods, Runtime, TextEdit};
+use serde_json::json;
+
+fn large_chat_state(count: usize) -> State {
+    let mut messages = Vec::with_capacity(count);
+    for i in 0..count {
+        let role = if i % 2 == 0 { "user" } else { "assistant" };
+        let text = if i % 10 == 1 {
+            format!(
+                "第 {i} 条带代码回复：\n\n```rust\n{}\n```",
+                (0..30)
+                    .map(|l| format!("let v_{l} = {i} + {l};"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )
+        } else {
+            format!("第 {i} 条对话消息：验证 500 条消息虚拟滚动与缓存稳定性。")
+        };
+        messages.push(json!({
+            "entry": (i + 1) as i64,
+            "role": role,
+            "task_id": format!("t-{}", i / 2),
+            "text": text,
+        }));
+    }
+    State {
+        fixture: true,
+        ready: true,
+        backend_session: Some(1),
+        bots: vec![json!({"id": "b1", "name": "助手", "main": true})],
+        selected: Some("b1".into()),
+        messages,
+        message_keys_revision: 1,
+        ..State::default()
+    }
+}
+
+#[test]
+fn long_conversation_typing_reuses_cached_timeline_index_and_streaming_preserves_segment_cache() {
+    timeline::reset_timeline_index_cache_for_test();
+    let mut rt = Runtime::new(
+        large_chat_state(500),
+        view,
+        (1280.0, 820.0),
+        Env::new(false, 2.0),
+    );
+    rt.frame(0.0);
+    let builds_after_first = timeline::timeline_index_build_count();
+    assert_eq!(
+        builds_after_first, 1,
+        "initial render should build TimelineIndex exactly once"
+    );
+
+    // 40 composer keystrokes must NOT rebuild the 500-message TimelineIndex.
+    for step in 0..40 {
+        rt.update(|s, _| {
+            s.composer.text.push(if step % 2 == 0 { 'a' } else { '字' });
+        });
+        rt.frame(0.0);
+    }
+    assert_eq!(
+        timeline::timeline_index_build_count(),
+        1,
+        "composer edits must reuse cached TimelineIndex instead of O(N) rebuilds per frame"
+    );
+
+    // Seed a settled message into the Markdown segments cache, then stream 300 chunks.
+    let settled = "这是一条已经完成的旧消息，包含 `inline` 和段落。";
+    let k = crate::theme::kit(false);
+    let _ = markdown::document(&rt.state, settled, &k);
+    assert!(markdown::segments_cache_contains(settled));
+
+    let mut streaming_text = String::from("正在流式输出：");
+    for chunk in 0..300 {
+        streaming_text.push_str(&format!(" token-{chunk}"));
+        rt.update(|s, _| {
+            if let Some(last) = s.messages.last_mut() {
+                last["streaming"] = json!(true);
+                last["text"] = json!(streaming_text.clone());
+            }
+        });
+        rt.frame(0.0);
+    }
+    assert!(
+        markdown::segments_cache_contains(settled),
+        "streaming token chunks must not evict settled messages from SEGMENTS_CACHE"
+    );
+}
+
+#[test]
+fn ime_preedit_blocks_escape_clear_and_global_shortcuts() {
+    // 1. theme::escape_clears must never wipe text while IME preedit is active.
+    let mut edit = TextEdit::new("搜索关键词");
+    edit.focused = true;
+    edit.ime(&rune::Ime::Preedit(
+        "sousuo".into(),
+        Some((0, 6)),
+        Vec::new(),
+    ));
+    let esc = KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    };
+    assert!(
+        crate::theme::escape_clears(&mut edit, &esc),
+        "escape_clears must consume Escape while preedit is active without clearing text"
+    );
+    assert_eq!(edit.text, "搜索关键词");
+    assert!(edit.preedit().is_some());
+
+    // Once preedit finishes, Escape clears normally.
+    edit.cancel_composition();
+    assert!(crate::theme::escape_clears(&mut edit, &esc));
+    assert!(edit.text.is_empty());
+
+    // 2. Global Cmd+K search shortcut must not trigger while active IME preedit is present.
+    let mut s = State {
+        fixture: true,
+        ready: true,
+        bots: vec![json!({"id": "b1", "name": "助手", "main": true})],
+        selected: Some("b1".into()),
+        ..State::default()
+    };
+    s.composer.ime(&rune::Ime::Preedit(
+        "nihao".into(),
+        Some((0, 5)),
+        Vec::new(),
+    ));
+    let mut rt = Runtime::new(s, view, (1180.0, 800.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    rt.key(KeyEvent {
+        key: Key::Command('k'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(0.0);
+    assert_ne!(
+        rt.state.panel.as_deref(),
+        Some("search"),
+        "global search shortcut must stay suppressed during active IME preedit"
+    );
+}
+
+#[test]
+fn space_page_parse_cache_respects_byte_budget() {
+    // Repeatedly parse distinct ~300 KB Markdown docs; TLS cache must stay bounded <= 4 MB.
+    let k = crate::theme::kit(false);
+    let s = State::default();
+    let filler = "这是一段用于测试内存上限的长文档正文内容。\n\n".repeat(4500);
+    for rev in 0..25 {
+        let doc = format!("# 文档修订 {rev}\n\n{filler}\n\n[ref]: https://example.com/{rev}\n");
+        assert!(space::page::cached_spans_len_for_test(&doc) > 100);
+        let sample = &doc[..doc.floor_char_boundary(128)];
+        let _ = markdown::document(&s, sample, &k);
+    }
+    let bytes = space::page::page_parse_cache_bytes();
+    assert!(bytes > 0, "PageParseCache should be populated");
+    assert!(
+        bytes <= 4 * 1024 * 1024,
+        "PageParseCache exceeded 4 MB byte budget: {bytes}"
+    );
+}
+
+#[test]
+fn viewport_resize_zoom_font_size_and_hidpi_matrix_settles_cleanly() {
+    let matrix = [
+        ((390.0, 844.0), 2.0, 100.0, 14.0),
+        ((780.0, 700.0), 1.0, 130.0, 18.0),
+        ((1440.0, 900.0), 2.0, 100.0, 20.0),
+        ((2560.0, 1440.0), 2.0, 80.0, 12.0),
+    ];
+    for ((w, h), scale, ui_size, font_size) in matrix {
+        let mut s = large_chat_state(24);
+        s.composer = TextEdit::new("一行用于验证缩放与字号的输入文本");
+        s.ui_size = ui_size;
+        s.font_size = font_size;
+        let mut rt = Runtime::new(s, view, (w, h), Env::new(false, scale));
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert!(
+            rt.find("composer-input").is_some(),
+            "composer missing at {w}x{h} @{scale}x ui={ui_size}% font={font_size}pt"
+        );
+    }
+
+    // At 20pt font size, code block pills must expand to fit 17pt glyphs without clipping at 20pt height.
+    let mut code_rt = Runtime::new(
+        State {
+            font_size: 20.0,
+            ..State::default()
+        },
+        |s, _| {
+            let k = crate::theme::with_system(s, false);
+            code_block::CodeBlock::new("0", "fn main() {}\n".repeat(25))
+                .language("rust")
+                .collapsible(true, true)
+                .build(&k)
+        },
+        (600.0, 400.0),
+        Env::new(false, 2.0),
+    );
+    code_rt.frame(0.0);
+    let k = crate::theme::with_system(&code_rt.state, false);
+    let copy_rect = code_rt.presented("code-copy-0").expect("code-copy-0").0;
+    assert!(
+        copy_rect[3] >= crate::theme::font(&k, 12.0, 600.0).size,
+        "code-copy pill height ({}) must accommodate 20pt scaled text",
+        copy_rect[3]
+    );
+}
+
+fn click_key(rt: &mut Runtime<State>, key: &str) {
+    rt.frame(0.0);
+    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+}
+
+#[test]
+fn space_page_clicking_another_block_during_ime_preedit_preserves_block_spans() {
+    let mut s = State {
+        fixture: true,
+        ready: true,
+        bots: vec![json!({"id": "b1", "name": "助手", "main": true})],
+        selected: Some("b1".into()),
+        ..State::default()
+    };
+    let path = "notes.md";
+    space::page::scene(&mut s, path, "第一段\n\n第二段", &[]);
+    space::page::scene_typing(&mut s, path, "第一段");
+    {
+        let ed = s.pages.get_mut(path).expect("page editor");
+        ed.block.insert("新增");
+    }
+    space::page::poll(&mut s);
+    {
+        let ed = s.pages.get_mut(path).expect("page editor");
+        ed.block.ime(&rune::Ime::Preedit(
+            "pinyin".into(),
+            Some((0, 6)),
+            Vec::new(),
+        ));
+    }
+
+    let mut rt = Runtime::new(s, view, (1280.0, 820.0), Env::new(false, 2.0));
+    rt.frame(0.0);
+    assert!(
+        rt.find("page-block-1").is_some(),
+        "second block should be mounted"
+    );
+
+    // 1. Clicking block 2 while block 1 has active IME preedit confirms the composition into
+    //    block 1 (matching AppKit/Chrome click-away semantics), clears preedit cleanly, and
+    //    enters block 2 on its clean span without slicing across `\n\n`.
+    click_key(&mut rt, "page-block-1");
+    {
+        let ed = rt.state.pages.get(path).expect("page editor");
+        assert!(
+            ed.block.preedit().is_none(),
+            "clicking another block during active preedit must blur and clear preedit cleanly"
+        );
+        assert_eq!(
+            ed.edit.text, "第一段新增pinyin\n\n第二段",
+            "confirmed composition must stay inside block 1's span"
+        );
+        assert_eq!(
+            ed.block.text, "第二段",
+            "target block text must not be corrupted across `\\n\\n`"
+        );
+    }
+
+    // 2. Even if block 1 has an unsynced length-changing edit when clicking block 2
+    //    (so the closure's captured `(from, to)` is stale), `on_press` syncs to CRDT
+    //    and recomputes block 2's span after mirroring.
+    rt.update(|s, _| {
+        space::page::scene_typing(s, path, "第一段新增pinyin");
+    });
+    rt.frame(0.0);
+    rt.update(|s, _| {
+        let ed = s.pages.get_mut(path).expect("page editor");
+        ed.block.insert("追加内容");
+    });
+    // Click block 2 without re-rendering first so `page-block-1` still holds pre-insert `(from, to)`.
+    let (x, y) = rt.find("page-block-1").expect("page-block-1");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    let ed = rt.state.pages.get(path).expect("page editor");
+    assert_eq!(ed.edit.text, "第一段新增pinyin追加内容\n\n第二段");
+    assert_eq!(ed.block.text, "第二段");
+    assert_eq!(
+        space::page::spans(&ed.edit.text),
+        vec![
+            (0, "第一段新增pinyin追加内容".len()),
+            (
+                "第一段新增pinyin追加内容\n\n".len(),
+                "第一段新增pinyin追加内容\n\n第二段".len()
+            ),
+        ]
+    );
+    let replica_text = rt
+        .state
+        .documents
+        .get(path)
+        .expect("document link")
+        .shared
+        .lock()
+        .unwrap()
+        .replica
+        .as_ref()
+        .expect("replica")
+        .text();
+    assert_eq!(
+        replica_text, "第一段新增pinyin追加内容\n\n第二段",
+        "on_press must sync unsynced block edits to the CRDT replica"
+    );
+}
+
+#[test]
+fn timeline_index_cache_invalidates_on_non_last_message_and_reaction_mutations() {
+    timeline::reset_timeline_index_cache_for_test();
+    let mut s = State {
+        fixture: true,
+        ready: true,
+        bots: vec![json!({
+            "id": "b1",
+            "name": "助手",
+            "main": true,
+            "team": {"me": "u1"},
+        })],
+        selected: Some("b1".into()),
+        messages: vec![
+            json!({"entry": 1, "role": "user", "task_id": "t1", "text": "q1"}),
+            json!({"entry": 2, "role": "assistant", "task_id": "t1", "text": "a1-first"}),
+            json!({"entry": 3, "role": "assistant", "task_id": "t1", "text": "a1-second"}),
+            json!({
+                "entry": 4,
+                "role": "user",
+                "task_id": "t2",
+                "text": "q2",
+                "author": {"user": "u1", "name": "Me"},
+            }),
+            json!({"entry": 5, "role": "assistant", "task_id": "t2", "text": "a2"}),
+        ],
+        reactions: vec![
+            json!({"entry": 2, "emoji": "👍", "count": 1}),
+            json!({"entry": 5, "emoji": "🎉", "count": 1}),
+        ],
+        message_keys_revision: 1,
+        ..State::default()
+    };
+    let snapshot = crate::composition::SendSnapshot::capture(
+        crate::composition::Scope::new(1, "b1", None),
+        "q2",
+        &[],
+        crate::composition::References::default(),
+        crate::composition::ReferenceVersion::default(),
+    )
+    .expect("valid send snapshot");
+    s.retry_sources.insert("t2".into(), snapshot);
+
+    let idx1 = timeline::TimelineIndex::cached(&s);
+    assert_eq!(timeline::timeline_index_build_count(), 1);
+    assert_eq!(
+        idx1.host(&s, &json!("t1"))
+            .and_then(|m| m["entry"].as_i64()),
+        Some(3),
+        "when neither assistant message is rich, the later one hosts t1"
+    );
+
+    // 1. Mutate a non-last message's `activity` -> must invalidate cache and switch host to entry 2.
+    s.messages[1]["activity"] = json!({"steps": []});
+    let idx2 = timeline::TimelineIndex::cached(&s);
+    assert_eq!(timeline::timeline_index_build_count(), 2);
+    assert_eq!(
+        idx2.host(&s, &json!("t1"))
+            .and_then(|m| m["entry"].as_i64()),
+        Some(2),
+        "non-last activity mutation must invalidate cached TimelineIndex"
+    );
+
+    // 2. Mutate a non-last message's `notice` -> must invalidate cache and drop entry 2 as host.
+    s.messages[1]["notice"] = json!(true);
+    let idx3 = timeline::TimelineIndex::cached(&s);
+    assert_eq!(timeline::timeline_index_build_count(), 3);
+    assert_eq!(
+        idx3.host(&s, &json!("t1"))
+            .and_then(|m| m["entry"].as_i64()),
+        Some(3),
+        "non-last notice mutation must invalidate cached TimelineIndex"
+    );
+
+    // 3. Mutate a non-last user message's `author` -> must invalidate cache.
+    s.messages[3]["author"] = json!({"user": "u2", "name": "Other"});
+    let _idx4 = timeline::TimelineIndex::cached(&s);
+    assert_eq!(
+        timeline::timeline_index_build_count(),
+        4,
+        "non-last author mutation must invalidate cached TimelineIndex"
+    );
+
+    // 4. Mutate a non-last reaction's `entry` -> must invalidate cache.
+    s.reactions[0]["entry"] = json!(99);
+    let _idx5 = timeline::TimelineIndex::cached(&s);
+    assert_eq!(
+        timeline::timeline_index_build_count(),
+        5,
+        "non-last reaction mutation must invalidate cached TimelineIndex"
+    );
+
+    // 5. clear_render_caches() must also clear TimelineIndex TLS cache.
+    crate::view::clear_render_caches();
+    let _idx6 = timeline::TimelineIndex::cached(&s);
+    assert_eq!(
+        timeline::timeline_index_build_count(),
+        6,
+        "clear_render_caches() must clear TimelineIndex TLS cache"
+    );
+}
+
+#[test]
+fn escape_during_ime_preedit_keeps_enclosing_modal_open() {
+    let esc = KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    };
+
+    // 1. Search modal sheet: Escape while search input has preedit must not clear or close modal.
+    let mut s = State {
+        fixture: true,
+        ready: true,
+        bots: vec![json!({"id": "b1", "name": "助手", "main": true})],
+        selected: Some("b1".into()),
+        panel: Some("search".into()),
+        ..State::default()
+    };
+    s.search.input = TextEdit::new("历史消息");
+    s.search.input.focused = true;
+    s.search.input.ime(&rune::Ime::Preedit(
+        "lishi".into(),
+        Some((0, 5)),
+        Vec::new(),
+    ));
+    let mut rt = Runtime::new(s, view, (1280.0, 820.0), Env::new(false, 2.0));
+    rt.frame(0.0);
+    rt.key(esc.clone());
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.panel.as_deref(),
+        Some("search"),
+        "Escape during IME preedit must keep search modal open"
+    );
+    assert_eq!(rt.state.search.input.text, "历史消息");
+    assert!(rt.state.search.input.preedit().is_some());
+
+    // After preedit finishes, Escape clears the search query or closes the modal cleanly.
+    rt.update(|s, _| {
+        s.search.input.cancel_composition();
+    });
+    rt.frame(0.0);
+    rt.key(esc.clone());
+    rt.frame(0.0);
+    assert!(
+        rt.state.search.input.text.is_empty() || rt.state.panel.is_none(),
+        "Escape after preedit finishes should clear query or dismiss modal"
+    );
+
+    // 2. Menu-layer modal (`bot-menu` with active group_name preedit): Escape during IME preedit
+    //    must keep the menu-layer modal open without dismissing it.
+    let mut s2 = State {
+        fixture: true,
+        ready: true,
+        bots: vec![json!({"id": "b1", "name": "助手", "main": true})],
+        selected: Some("b1".into()),
+        panel: Some("bot-menu".into()),
+        ..State::default()
+    };
+    s2.bot_menu.bot = Some("b1".into());
+    s2.bot_menu.group_name = TextEdit::new("分组");
+    s2.bot_menu.group_name.focused = true;
+    s2.bot_menu.group_name.ime(&rune::Ime::Preedit(
+        "fenzu".into(),
+        Some((0, 5)),
+        Vec::new(),
+    ));
+    let mut rt2 = Runtime::new(s2, view, (1280.0, 820.0), Env::new(false, 2.0));
+    rt2.frame(0.0);
+    rt2.key(esc.clone());
+    rt2.frame(0.0);
+    assert_eq!(
+        rt2.state.panel.as_deref(),
+        Some("bot-menu"),
+        "Escape during IME preedit must keep menu-layer modal open"
+    );
+    assert_eq!(rt2.state.bot_menu.group_name.text, "分组");
+    assert!(rt2.state.bot_menu.group_name.preedit().is_some());
+
+    // Once preedit finishes, Escape dismisses the menu cleanly.
+    rt2.update(|s, _| {
+        s.bot_menu.group_name.cancel_composition();
+    });
+    rt2.frame(0.0);
+    rt2.key(esc);
+    rt2.frame(0.0);
+    assert!(
+        rt2.state.panel.is_none(),
+        "Escape after preedit finishes should dismiss menu-layer modal"
+    );
+}

@@ -1,0 +1,2189 @@
+//! Extension hook traits for `App`.
+//!
+//! OSS uses `NoopServerHooks`; commercial builds register `EnterpriseServerHooks` once at app
+//! construction so core server modules stay pure OSS.
+use crate::{
+    bot_config, bot_workbench, credentials, providers, runner, tool_proxy::Executor, ApiError,
+    ApiResult, App,
+};
+use axum::{
+    body::{Body, Bytes},
+    extract::Request,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    Json, Router,
+};
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    any::Any,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    ffi::{OsStr, OsString},
+    future::Future,
+    io,
+    path::{Path as FsPath, PathBuf},
+    pin::Pin,
+    process::Command,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::sync::{mpsc, watch};
+use uuid::Uuid;
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+pub const AUTH_ATTEMPT_EXPIRED: &str = "验证码会话已失效，请重新发送。";
+pub const VAULT_VALUE_LIMIT: usize = 64 * 1024;
+pub const WORK_ELSEWHERE: &str = "computer-folders";
+pub const WORK_COPYING: &str = "正在复制 Bot 文件夹，请稍后再试。";
+pub const WORK_PURGING: &str = "正在删除 Bot 文件，请稍后再试。";
+pub const SERVER_WORKSPACE_REQUIRED: &str = "首次导入 SSH 密钥需要在团队主服务器发起。";
+
+pub const TEAM_CONTEXT: &str = "team_context";
+pub const TEAM_USER_HEADER: &str = "x-genmubot-team-user";
+pub const TEAM_OWNER: &str = "owner";
+pub const TEAM_ADMIN_HEADER: &str = "x-genmubot-team-admin";
+pub const TEAM_OWN_COMPUTER_OFF: &str = "团队管理员关闭了 Bot 使用你自己电脑上的命令和文件。";
+pub const TEAM_MOVE_PERSONAL_BOTS_HEADER: &str = "x-genmubot-team-move-personal-bots";
+pub const TEAM_FILES: &str = "/files";
+pub const TEAM_POLICY_MISSING: &str = "公司权限尚未同步，请稍后再试";
+pub const TEAM_POLICY_CHANGED: &str = "公司权限已更新或过期，请重新运行";
+
+pub const CENTRAL_BOT_HEADER: &str = "x-genmubot-team-bot";
+pub const CENTRAL_PRIVATE_HEADER: &str = "x-genmubot-team-private";
+pub const CENTRAL_APPROVER_HEADER: &str = "x-genmubot-team-approver";
+pub const CENTRAL_MAIN_HEADER: &str = "x-genmubot-team-main";
+pub const CENTRAL_SHARED_THREAD: &str = ":shared";
+pub const CENTRAL_ORIGINAL_MAIN: &str = "team-main-original";
+pub const CENTRAL_WORKBENCH: &str = "dept-bots";
+
+pub const TEAM_RUN_READS: [u32; 1] = [1];
+pub const TEAM_RUN_PROGRAM: &str = "/opt/genmubot/genmubot";
+pub const TEAM_RUN_IN: &str = "in";
+pub const TEAM_RUN_VAULT: &str = "vault";
+pub const TEAM_RUN_VAULT_ENV: &str = "GENMUBOT_VAULT_DIR";
+pub const TEAM_RUN_LEASE: &str = "lease.json";
+pub const TEAM_RUN_TOOLS: &str = "tools.sock";
+pub const TEAM_WORKLOAD_ATTACH: &str = "GENMUBOT_ATTACH";
+pub const TEAM_WORKLOAD_ATTACH_ENV: [&str; 3] = [
+    TEAM_WORKLOAD_ATTACH,
+    "GENMUBOT_TEAM_TENANTS",
+    "GENMUBOT_TEAM_RUN",
+];
+pub const TEAM_OPENCODE_BINARY: &str = "/opt/genmubot-opencode/opencode";
+
+/// `dir/name` as a Unix socket's address, which holds about 100 bytes: a run's `in/` with a long
+/// host folder and name is longer. On Linux it goes through `dir` held open, kept alive by the
+/// returned file until the bind or connect is done.
+#[cfg(unix)]
+pub fn socket_at(dir: &FsPath, name: &str) -> io::Result<(Option<std::fs::File>, PathBuf)> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let held = std::fs::File::open(dir)?;
+        let path = PathBuf::from(format!("/proc/self/fd/{}/{name}", held.as_raw_fd()));
+        Ok((Some(held), path))
+    }
+    #[cfg(not(target_os = "linux"))]
+    Ok((None, dir.join(name)))
+}
+
+/// Drop guard holding a team turn concurrency slot.
+pub struct Slot(#[allow(dead_code)] Option<Box<dyn Any + Send>>);
+
+#[allow(dead_code)]
+impl Slot {
+    pub fn new<T: Send + 'static>(inner: T) -> Self {
+        Self(Some(Box::new(inner)))
+    }
+}
+
+/// Drop guard holding a resumed team turn concurrency slot.
+pub struct Held(#[allow(dead_code)] Option<Box<dyn Any + Send>>);
+
+#[allow(dead_code)]
+impl Held {
+    pub fn new<T: Send + 'static>(inner: T) -> Self {
+        Self(Some(Box::new(inner)))
+    }
+}
+
+/// Sandbox job launcher for a team member's home directory (used by usage scans).
+#[allow(dead_code)]
+pub trait HomeJobRunner: Send + Sync {
+    fn home_job(&self, home: &FsPath, program: &OsStr) -> io::Result<Command>;
+}
+
+/// Handle to a team member's sandbox job runner stored inside `Usage`.
+#[derive(Clone)]
+#[allow(dead_code)]
+pub struct TeamWorker(Arc<dyn HomeJobRunner>);
+
+#[allow(dead_code)]
+impl TeamWorker {
+    pub fn new<T: HomeJobRunner + 'static>(inner: T) -> Self {
+        Self(Arc::new(inner))
+    }
+
+    pub fn home_job(&self, home: &FsPath, program: impl AsRef<OsStr>) -> io::Result<Command> {
+        self.0.home_job(home, program.as_ref())
+    }
+}
+
+/// Target workspace for reading an SSH import key from a sandboxed team container.
+#[cfg(unix)]
+#[derive(Deserialize, Serialize)]
+pub enum SshImportWorkspace {
+    Bot(String),
+    Work(String),
+}
+
+/// A connector the company does not leave open: every write asked one at a time, or closed.
+/// `Off` is the stricter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Gate {
+    Ask,
+    Off,
+}
+
+/// Personal models or the explicit company plan issued by the team entry.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Models {
+    #[default]
+    Personal,
+    Company(ModelPolicy),
+}
+
+impl PartialEq for Models {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Personal, Self::Personal) => true,
+            // A revision that only refreshes candidates does not change a running Bot's policy.
+            (Self::Company(left), Self::Company(right)) => {
+                left.allowed == right.allowed && left.default == right.default
+            }
+            _ => false,
+        }
+    }
+}
+
+/// What the entry holds this workbench's Bots to.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Caps {
+    /// The most of the member's files a Bot may touch; `None` is no limit.
+    pub access: Option<runner::Access>,
+    /// The connectors not left open.
+    pub connectors: BTreeMap<String, Gate>,
+    /// Company folders (top-level names under `/files`) Bots may read.
+    pub folders: Vec<String>,
+    pub models: Models,
+    /// Whether a team member may run personal Bots on their own execution node.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub move_personal_bots: bool,
+    /// Whether the member's Bots may run commands and use files on the member's own computers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_computer: bool,
+    /// Whether the entry authorizes this workbench to run in sudo mode.
+    pub sudo: bool,
+}
+
+#[allow(dead_code)]
+impl Caps {
+    pub fn company_models(&self) -> bool {
+        matches!(self.models, Models::Company(_))
+    }
+
+    pub fn allows_model(&self, vendor: &str, model: &str) -> bool {
+        match &self.models {
+            Models::Personal => true,
+            Models::Company(policy) => policy
+                .allowed
+                .iter()
+                .any(|allowed| allowed.vendor == vendor && allowed.model == model),
+        }
+    }
+}
+
+/// Authenticated remote device public key attached to tunneled HTTP requests.
+#[derive(Clone, Debug)]
+pub struct Peer(pub String);
+
+/// Side marker attached to requests forwarded to a work computer (`?shared=1` vs own).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct WorkSide(pub &'static str);
+
+/// Classification of an interactive ask sent to a work computer.
+#[derive(Clone, Copy)]
+pub enum AskKind {
+    Desktop,
+    NodeVendor,
+    ReturnCopy,
+    Device,
+    DeviceStop,
+}
+
+/// Drop guard held while a Bot's workspace is being purged or moved.
+pub struct MoveGuard(#[allow(dead_code)] Option<Box<dyn Any + Send>>);
+
+impl MoveGuard {
+    pub fn noop() -> Self {
+        Self(None)
+    }
+
+    #[allow(dead_code)]
+    pub fn new<T: Send + 'static>(inner: T) -> Self {
+        Self(Some(Box::new(inner)))
+    }
+}
+
+/// Opaque team-entry node poll admission handle attached as an Axum extension.
+#[derive(Clone)]
+pub struct NodePoll(Arc<dyn Any + Send + Sync>);
+
+impl NodePoll {
+    #[allow(dead_code)]
+    pub fn new<T: Send + Sync + 'static>(inner: T) -> Self {
+        Self(Arc::new(inner))
+    }
+
+    #[allow(dead_code)]
+    pub fn downcast_ref<T: 'static>(&self) -> Option<&T> {
+        self.0.downcast_ref()
+    }
+}
+
+/// Opaque team-entry provider requester session passed across provider asks.
+#[derive(Clone)]
+pub struct ProviderRequester(Arc<dyn Any + Send + Sync>);
+
+impl ProviderRequester {
+    #[allow(dead_code)]
+    pub fn new<T: Send + Sync + 'static>(inner: T) -> Self {
+        Self(Arc::new(inner))
+    }
+
+    #[allow(dead_code)]
+    pub fn downcast_ref<T: 'static>(&self) -> Option<&T> {
+        self.0.downcast_ref()
+    }
+}
+
+/// Operations exposed by a team GitHub OAuth launch session attached as an Axum extension.
+#[allow(dead_code)]
+pub trait GithubSessionOps: Send + Sync {
+    fn device(&self) -> &str;
+    fn check(&self) -> Result<(), String>;
+    fn proof<'a>(&'a self, state: String, origin: &'a str)
+        -> BoxFuture<'a, Result<String, String>>;
+}
+
+/// Team GitHub OAuth launch session handle attached by the enterprise team entry.
+#[derive(Clone)]
+pub struct GithubSession(Arc<dyn GithubSessionOps>);
+
+#[allow(dead_code)]
+impl GithubSession {
+    pub fn new<T: GithubSessionOps + 'static>(inner: T) -> Self {
+        Self(Arc::new(inner))
+    }
+
+    pub fn device(&self) -> &str {
+        self.0.device()
+    }
+
+    pub fn check(&self) -> Result<(), String> {
+        self.0.check()
+    }
+
+    pub async fn proof(&self, state: String, origin: &str) -> Result<String, String> {
+        self.0.proof(state, origin).await
+    }
+}
+
+/// Shared SSH / SFTP deployment approval wire types (serialized in `connector_actions`).
+pub mod ssh_deploy {
+    use serde::{Deserialize, Serialize};
+
+    fn ssh_port() -> u16 {
+        22
+    }
+
+    #[derive(Clone, Debug, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct SshImportRequest {
+        pub workspace: String,
+        pub target: String,
+        pub host: String,
+        #[serde(default = "ssh_port")]
+        pub port: u16,
+        pub user: String,
+        pub host_fingerprint: String,
+    }
+
+    #[derive(Clone, Debug, Deserialize, Serialize)]
+    pub struct SshImportApproval {
+        #[serde(flatten)]
+        pub request: SshImportRequest,
+        pub file_sha256: String,
+    }
+
+    #[derive(Clone, Debug, Deserialize, Serialize)]
+    pub struct SshApproval {
+        pub target: String,
+        pub host: String,
+        pub port: u16,
+        pub user: String,
+        pub grant: uuid::Uuid,
+        #[serde(default, skip_serializing_if = "crate::vault::is_false")]
+        pub production: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub production_permission_grant: Option<String>,
+        pub request: RemoteOp,
+        pub file_sha256: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub node: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub node_owner: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub node_ownership_revision: Option<i64>,
+    }
+
+    #[derive(Clone, Debug, Deserialize, Serialize)]
+    #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum RemoteOp {
+        List {
+            remote: String,
+        },
+        Download {
+            remote: String,
+            workspace: String,
+        },
+        Upload {
+            remote: String,
+            workspace: String,
+            replace: Option<String>,
+        },
+        Command {
+            command: String,
+        },
+    }
+
+    #[allow(dead_code)]
+    impl RemoteOp {
+        pub fn name(&self) -> &'static str {
+            match self {
+                Self::List { .. } => "list",
+                Self::Download { .. } => "download",
+                Self::Upload { .. } => "upload",
+                Self::Command { .. } => "command",
+            }
+        }
+
+        pub fn needs_shell(&self) -> bool {
+            matches!(self, Self::Command { .. })
+        }
+
+        pub fn requires_approval(&self) -> bool {
+            matches!(self, Self::Upload { .. } | Self::Command { .. })
+        }
+
+        pub fn source_path(&self) -> Option<&str> {
+            match self {
+                Self::Upload { workspace, .. } => Some(workspace.as_str()),
+                _ => None,
+            }
+        }
+
+        pub fn download_path(&self) -> Option<&str> {
+            match self {
+                Self::Download { workspace, .. } => Some(workspace.as_str()),
+                _ => None,
+            }
+        }
+    }
+}
+
+/// Only this process supplies the browser callback origin. The tunnel binds it to its
+/// authenticated owner, primary and existing target token; browsers cannot supply these headers.
+#[derive(Clone)]
+pub struct OAuthScope {
+    pub origin: String,
+    pub mcp_callback: bool,
+    pub owner: String,
+    pub primary: String,
+    pub session: String,
+    pub forwarded: bool,
+}
+
+impl OAuthScope {
+    #[allow(dead_code)]
+    pub fn new(
+        origin: String,
+        mcp_callback: bool,
+        owner: String,
+        primary: String,
+        session: String,
+        forwarded: bool,
+    ) -> Self {
+        Self {
+            origin,
+            mcp_callback,
+            owner,
+            primary,
+            session,
+            forwarded,
+        }
+    }
+
+    pub fn oss_local(a: &App) -> Option<Self> {
+        let origin = a.desktop_origin.as_ref()?.clone();
+        Some(Self {
+            origin,
+            mcp_callback: true,
+            owner: "local".into(),
+            primary: "local".into(),
+            session: a.csrf.clone(),
+            forwarded: false,
+        })
+    }
+
+    pub fn parts(&self) -> (&str, &str, &str) {
+        (&self.owner, &self.primary, &self.session)
+    }
+
+    pub fn current(&self, a: &App) -> bool {
+        a.hooks.lifecycle().oauth_scope_current(a, self)
+    }
+}
+
+/// Opaque handle to a selected remote desktop target (attached as an Axum extension).
+#[derive(Clone)]
+pub struct RemoteTarget {
+    #[allow(dead_code)]
+    pub id: Uuid,
+    pub owner: String,
+    pub csrf: String,
+    pub local: bool,
+    own: bool,
+    team_own: bool,
+    provider_scope: String,
+    inner: Arc<dyn Any + Send + Sync>,
+}
+
+#[allow(dead_code)]
+impl RemoteTarget {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new<T: Send + Sync + 'static>(
+        id: Uuid,
+        owner: String,
+        csrf: String,
+        local: bool,
+        own: bool,
+        team_own: bool,
+        provider_scope: String,
+        inner: Arc<T>,
+    ) -> Self {
+        Self {
+            id,
+            owner,
+            csrf,
+            local,
+            own,
+            team_own,
+            provider_scope,
+            inner,
+        }
+    }
+
+    pub fn own(&self) -> bool {
+        self.own
+    }
+
+    pub fn team_own(&self) -> bool {
+        self.team_own
+    }
+
+    pub fn provider_scope(&self) -> &str {
+        &self.provider_scope
+    }
+
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    pub fn downcast_ref<T: 'static>(&self) -> Option<&T> {
+        self.inner.downcast_ref()
+    }
+
+    pub fn downcast_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        Arc::downcast::<T>(self.inner.clone()).ok()
+    }
+}
+
+/// Opaque reusable HTTP/2 tunnel line for long-running remote polling loops.
+pub struct RemoteLine(Box<dyn Any + Send>);
+
+#[allow(dead_code)]
+impl RemoteLine {
+    pub fn empty() -> Self {
+        Self(Box::new(()))
+    }
+
+    pub fn new<T: Send + 'static>(inner: T) -> Self {
+        Self(Box::new(inner))
+    }
+
+    pub fn downcast_mut<T: 'static>(&mut self) -> Option<&mut T> {
+        self.0.downcast_mut()
+    }
+}
+
+/// Parameters for executing a turn on a remote work computer.
+pub struct RemoteTurn<'a> {
+    pub task: &'a str,
+    pub bot: &'a str,
+    pub computer: &'a str,
+    pub owner: Option<&'a str>,
+    pub team_author: Option<&'a str>,
+    pub launch: runner::Launch<'a>,
+    pub folder: &'a FsPath,
+    pub tools: Value,
+    pub language: &'a str,
+    pub execute: Executor,
+    pub stop: watch::Receiver<bool>,
+    pub sink: mpsc::Sender<(String, Value)>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelRef {
+    pub vendor: String,
+    pub model: String,
+}
+
+impl ModelRef {
+    pub fn valid(&self) -> bool {
+        providers::presets().any(|(id, _)| id == self.vendor)
+            && bot_config::valid_choice(&self.model)
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelPolicy {
+    pub revision: Uuid,
+    pub allowed: BTreeSet<ModelRef>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub default: Option<ModelRef>,
+}
+
+impl ModelPolicy {
+    pub fn valid(&self) -> bool {
+        self.allowed.iter().all(ModelRef::valid)
+            && self
+                .default
+                .as_ref()
+                .is_none_or(|model| self.allowed.contains(model))
+    }
+
+    #[cfg(unix)]
+    pub fn remove_vendor(&mut self, vendor: &str, revision: Uuid) {
+        self.allowed.retain(|model| model.vendor != vendor);
+        if self
+            .default
+            .as_ref()
+            .is_some_and(|model| model.vendor == vendor)
+        {
+            self.default = None;
+        }
+        self.revision = revision;
+    }
+}
+
+/// Opaque batch handle returned by `EnrichmentHooks::load_model_batch`.
+pub struct ModelBatch(Arc<dyn Any + Send + Sync>);
+
+impl ModelBatch {
+    #[allow(dead_code)]
+    pub fn new<T: Send + Sync + 'static>(inner: T) -> Self {
+        Self(Arc::new(inner))
+    }
+
+    #[allow(dead_code)]
+    pub fn downcast_ref<T: 'static>(&self) -> Option<&T> {
+        self.0.downcast_ref()
+    }
+}
+
+pub trait ServerHooks: Send + Sync + 'static {
+    fn lifecycle(&self) -> &dyn LifecycleHooks;
+    fn enrichment(&self) -> &dyn EnrichmentHooks;
+    fn policy(&self) -> &dyn PolicyHooks;
+    fn execution(&self) -> &dyn ExecutionHooks;
+    fn vault(&self) -> &dyn VaultHooks;
+    #[allow(dead_code)]
+    fn as_any(&self) -> &(dyn Any + Send + Sync);
+    fn fork_fresh(&self) -> Arc<dyn ServerHooks>;
+}
+
+pub trait LifecycleHooks: Send + Sync {
+    fn decode_peer_public_key(&self, _encoded: &str) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn decode_peer_device_id(&self, _encoded: &str) -> Option<(String, Vec<u8>)> {
+        None
+    }
+
+    fn personal_vault_owner(&self, _a: &App) -> Result<String, ApiError> {
+        Ok("local".into())
+    }
+
+    fn space_kept_here(&self, a: &App) -> bool {
+        a.desktop
+    }
+
+    fn mode_label(&self, _a: &App) -> &'static str {
+        "个人本机"
+    }
+
+    fn default_oauth_scope(&self, a: &App) -> Option<OAuthScope> {
+        if a.desktop {
+            OAuthScope::oss_local(a)
+        } else {
+            None
+        }
+    }
+
+    fn oauth_scope_current(&self, a: &App, scope: &OAuthScope) -> bool {
+        a.desktop && a.csrf == scope.session
+    }
+
+    fn local_oauth_scope(&self, a: &App, _target: &RemoteTarget) -> Result<OAuthScope, ApiError> {
+        OAuthScope::oss_local(a)
+            .ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "请在 Genmubot 客户端里连接".into()))
+    }
+
+    fn selected_remote_target(&self, _a: &App) -> Option<RemoteTarget> {
+        None
+    }
+
+    fn own_remote_target(&self, _a: &App) -> Option<RemoteTarget> {
+        None
+    }
+
+    fn is_remote_target_current(&self, _a: &App, _target: &RemoteTarget) -> bool {
+        false
+    }
+
+    fn remote_target_is_team_admin(&self, _target: &RemoteTarget) -> bool {
+        false
+    }
+
+    fn with_current_remote_target(
+        &self,
+        _a: &App,
+        _target: &RemoteTarget,
+        _f: &mut dyn FnMut(),
+    ) -> bool {
+        false
+    }
+
+    fn clear_remote_target(&self, _a: &App) {}
+
+    fn is_team_github_browser(&self, _request: &Request) -> bool {
+        false
+    }
+
+    fn is_workbench_path(&self, _path: &str) -> bool {
+        false
+    }
+
+    fn forward_remote<'a>(
+        &'a self,
+        _a: &'a App,
+        _target: RemoteTarget,
+        _request: Request,
+    ) -> BoxFuture<'a, Response> {
+        Box::pin(async { StatusCode::NOT_FOUND.into_response() })
+    }
+
+    fn remote_primary_id<'a>(
+        &'a self,
+        _a: &'a App,
+    ) -> BoxFuture<'a, Result<Option<Uuid>, ApiError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn remote_designate<'a>(
+        &'a self,
+        _a: &'a App,
+        _host: Uuid,
+    ) -> BoxFuture<'a, Result<Uuid, ApiError>> {
+        Box::pin(async { Err(ApiError(StatusCode::NOT_FOUND, "没有找到".into())) })
+    }
+
+    fn set_local_remote_target(
+        &self,
+        _a: &App,
+        _owner: String,
+        _id: Uuid,
+        _token: &str,
+    ) -> Result<(), ApiError> {
+        Ok(())
+    }
+
+    fn remote_device_public_key(&self, _a: &App) -> Option<String> {
+        None
+    }
+
+    fn new_remote_line(&self) -> RemoteLine {
+        RemoteLine::empty()
+    }
+
+    fn remote_post<'a>(
+        &'a self,
+        _a: &'a App,
+        _target: &'a RemoteTarget,
+        _line: &'a mut RemoteLine,
+        _path: &'a str,
+        _body: Value,
+    ) -> BoxFuture<'a, Option<Value>> {
+        Box::pin(async { None })
+    }
+
+    fn remote_fetch<'a>(
+        &'a self,
+        _a: &'a App,
+        _target: &'a RemoteTarget,
+        _line: &'a mut RemoteLine,
+        _path: &'a str,
+    ) -> BoxFuture<'a, Option<Value>> {
+        Box::pin(async { None })
+    }
+
+    fn remote_post_stream<'a>(
+        &'a self,
+        _a: &'a App,
+        _target: &'a RemoteTarget,
+        _path: &'a str,
+        _body: Body,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Err("unavailable".into()) })
+    }
+
+    fn should_persist_language(&self, _a: &App, has_remote: bool) -> bool {
+        !has_remote
+    }
+
+    fn desktop_session<'a>(&'a self, a: &'a App) -> BoxFuture<'a, ApiResult> {
+        Box::pin(async move {
+            Ok(Json(json!({
+                "local_only": true,
+                "configured": false,
+                "signed_in": false,
+                "csrf_token": a.csrf,
+            })))
+        })
+    }
+
+    fn desktop_bootstrap<'a>(
+        &'a self,
+        a: &'a App,
+        _headers: HeaderMap,
+    ) -> BoxFuture<'a, ApiResult> {
+        Box::pin(async move {
+            let mut value = crate::bootstrap(axum::extract::State(a.clone())).await?.0;
+            value["csrf_token"] = json!(a.csrf);
+            if let Some(origin) = &a.desktop_origin {
+                value["redirect_uris"] = json!([format!("{origin}/api/oauth/callback")]);
+            }
+            value["owner"] = json!("local");
+            value["primary"] = json!("local");
+            Ok(Json(value))
+        })
+    }
+
+    fn desktop_local_routes(&self) -> Router<App> {
+        Router::new()
+    }
+
+    fn extra_workbench_routes(&self) -> Router<App> {
+        Router::new()
+    }
+
+    fn extra_business_routes(&self) -> Router<App> {
+        Router::new()
+    }
+
+    fn host_router(&self, a: App) -> Router {
+        crate::business_router(&a, Router::new()).with_state(a)
+    }
+
+    fn apply_desktop_gate(&self, _a: &App, workbench: Router) -> Router {
+        workbench
+    }
+
+    fn authorize_workbench_routes(&self, _a: &App, routes: Router<App>) -> Router<App> {
+        routes
+    }
+
+    fn should_open_embedded_market(&self, _a: &App) -> bool {
+        true
+    }
+
+    fn is_business_mode(&self, _a: &App) -> bool {
+        true
+    }
+
+    fn skip_db_on_shutdown(&self, _a: &App) -> bool {
+        false
+    }
+
+    fn primary_replacement_default(&self) -> bool {
+        false
+    }
+
+    fn init_db(&self, _c: &Connection) -> rusqlite::Result<()> {
+        Ok(())
+    }
+
+    fn configure_remote_host(&self, _a: &mut App) {}
+
+    fn recover_primary_move<'a>(&'a self, _a: &'a App, _data: &'a FsPath) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn verify_desktop_primary<'a>(&'a self, _a: &'a mut App) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn ensure_main_bot_on_start<'a>(&'a self, a: &'a App) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            if let Err(error) = bot_config::ensure_main(a).await {
+                eprintln!("Could not create the main bot: {}", error.1);
+            }
+            #[cfg(target_os = "macos")]
+            if a.desktop {
+                crate::settings::spawn_stay_online(a.clone());
+            }
+            Ok(())
+        })
+    }
+
+    fn is_replaced_headless<'a>(&'a self, _a: &'a App) -> BoxFuture<'a, bool> {
+        Box::pin(async { false })
+    }
+
+    fn start_background_tasks(&self, _a: &App, _replaced: bool) -> rusqlite::Result<()> {
+        Ok(())
+    }
+
+    fn is_remote_host_bound(&self, _a: &App) -> bool {
+        false
+    }
+
+    fn setup_finish(&self) -> crate::setup::Finish {
+        Box::new(|_a| {
+            Box::pin(async move { Err(ApiError(StatusCode::NOT_FOUND, "没有找到".into())) })
+        })
+    }
+
+    fn stop_remote_host<'a>(&'a self, _a: &'a App) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn remote_session_check(&self, _a: &App) -> Box<dyn Fn() -> bool + Send + Sync + 'static> {
+        Box::new(|| false)
+    }
+
+    fn primary_move_status(&self, _a: &App) -> Value {
+        json!({"state": "idle"})
+    }
+
+    fn primary_move_progress<'a>(&'a self, a: &'a App) -> BoxFuture<'a, ApiResult> {
+        Box::pin(async move {
+            let here = if !a.desktop {
+                Value::Null
+            } else {
+                json!(a.desktop_primary.is_some())
+            };
+            Ok(Json(json!({
+                "state": "idle",
+                "here": here,
+                "supports_replace": false,
+            })))
+        })
+    }
+
+    fn primary_move_start<'a>(
+        &'a self,
+        _a: &'a App,
+        _headers: HeaderMap,
+        _body: Value,
+    ) -> BoxFuture<'a, ApiResult> {
+        Box::pin(async { Err(ApiError(StatusCode::NOT_FOUND, "没有找到".into())) })
+    }
+
+    fn primary_move_take_place<'a>(
+        &'a self,
+        _a: &'a App,
+        _body: Value,
+    ) -> BoxFuture<'a, Result<tokio::task::JoinHandle<Result<(), ApiError>>, ApiError>> {
+        Box::pin(async { Err(ApiError(StatusCode::NOT_FOUND, "没有找到".into())) })
+    }
+
+    fn genmu_access<'a>(&'a self, _a: &'a App) -> BoxFuture<'a, Result<Option<String>, ApiError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn genmu_account_access<'a>(
+        &'a self,
+        _a: &'a App,
+    ) -> BoxFuture<'a, Result<Option<(String, String)>, ApiError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn genmu_signed_in_id(&self, _store: &credentials::Store) -> Option<String> {
+        None
+    }
+
+    fn genmu_account_for_access(
+        &self,
+        _store: &credentials::Store,
+        _token: &str,
+    ) -> Option<String> {
+        None
+    }
+
+    fn remote_host_local_id(&self, _a: &App, _owner: &str) -> Result<Option<Uuid>, ApiError> {
+        Ok(None)
+    }
+
+    fn remote_host_bind_local<'a>(
+        &'a self,
+        _a: &'a App,
+        _headers: &'a HeaderMap,
+    ) -> BoxFuture<'a, Result<Uuid, ApiError>> {
+        Box::pin(async {
+            Err(ApiError(
+                StatusCode::NOT_FOUND,
+                "没有配置 Genmu 账号".into(),
+            ))
+        })
+    }
+
+    fn setup_genmu_start<'a>(&'a self, _a: &'a App, _body: Value) -> BoxFuture<'a, ApiResult> {
+        Box::pin(async {
+            Err(ApiError(
+                StatusCode::NOT_FOUND,
+                "没有配置 Genmu 账号".into(),
+            ))
+        })
+    }
+
+    fn setup_genmu_resend<'a>(&'a self, _a: &'a App, _body: Value) -> BoxFuture<'a, ApiResult> {
+        Box::pin(async {
+            Err(ApiError(
+                StatusCode::NOT_FOUND,
+                "没有配置 Genmu 账号".into(),
+            ))
+        })
+    }
+
+    fn setup_genmu_verify<'a>(&'a self, _a: &'a App, _body: Value) -> BoxFuture<'a, ApiResult> {
+        Box::pin(async {
+            Err(ApiError(
+                StatusCode::NOT_FOUND,
+                "没有配置 Genmu 账号".into(),
+            ))
+        })
+    }
+
+    fn work_computer_runs_here(&self, _provider: &str) -> bool {
+        false
+    }
+
+    fn try_cli(&self, _args: &[String]) -> Option<Result<(), Box<dyn std::error::Error>>> {
+        None
+    }
+
+    fn cli_usage(&self) -> &'static str {
+        "Usage: genmubot [--desktop | check | mcp-proxy --lease PATH]"
+    }
+}
+
+impl dyn LifecycleHooks + '_ {
+    pub fn with_current_target<T>(
+        &self,
+        a: &App,
+        target: &RemoteTarget,
+        f: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let mut f = Some(f);
+        let mut out = None;
+        if self.with_current_remote_target(a, target, &mut || {
+            if let Some(f) = f.take() {
+                out = Some(f());
+            }
+        }) {
+            out
+        } else {
+            None
+        }
+    }
+}
+
+pub trait EnrichmentHooks: Send + Sync {
+    fn load_model_batch(&self, _a: &App, _c: &Connection) -> rusqlite::Result<Option<ModelBatch>> {
+        Ok(None)
+    }
+
+    fn enrich_bot_model(
+        &self,
+        _a: &App,
+        _c: &Connection,
+        _bot: &mut Value,
+        _catalogue: Option<&providers::CompanyCatalogue>,
+        _chosen_computer: Option<Option<&str>>,
+        _batch: Option<&ModelBatch>,
+    ) -> rusqlite::Result<()> {
+        Ok(())
+    }
+
+    fn bot_model_view(
+        &self,
+        _a: &App,
+        _c: &Connection,
+        _bot: &Value,
+        _thread: Option<&str>,
+    ) -> rusqlite::Result<Value> {
+        Ok(Value::Null)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub trait PolicyHooks: Send + Sync {
+    fn company_model_applies(&self, _a: &App, _c: &Connection, _bot: &Value) -> bool {
+        false
+    }
+
+    fn company_model_applies_with_chosen(
+        &self,
+        _a: &App,
+        _bot: &Value,
+        _chosen_computer: Option<&str>,
+    ) -> bool {
+        false
+    }
+
+    fn resolve_company_model(
+        &self,
+        _a: &App,
+        _c: &Connection,
+        _bot: &str,
+        _thread: Option<&str>,
+        _mentions: Option<&bot_workbench::mentions::Mentions>,
+    ) -> Result<(String, bot_config::ModelChoice), String> {
+        Err("没有找到".into())
+    }
+
+    fn in_team(&self, _a: &App) -> bool {
+        false
+    }
+
+    fn member<'a>(&self, _a: &'a App) -> Option<&'a str> {
+        None
+    }
+
+    fn team_user<'a>(&self, _a: &'a App) -> Option<&'a str> {
+        None
+    }
+
+    fn shared(&self, _a: &App) -> bool {
+        false
+    }
+
+    fn own_computer(&self, _a: &App) -> bool {
+        true
+    }
+
+    fn own_computer_off<'a>(&'a self, _a: &'a App) -> BoxFuture<'a, ()> {
+        Box::pin(std::future::pending())
+    }
+
+    fn author(&self, _a: &App, _headers: &HeaderMap) -> Option<(String, String)> {
+        None
+    }
+
+    fn not_someone_elses(
+        &self,
+        _a: &App,
+        _c: &Connection,
+        _headers: &HeaderMap,
+        _task: &str,
+        _refusal: &str,
+    ) -> Result<(), ApiError> {
+        Ok(())
+    }
+
+    fn someone_elses(&self, _c: &Connection, _task: &str, _user: &str) -> rusqlite::Result<bool> {
+        Ok(false)
+    }
+
+    fn author_of(&self, _c: &Connection, _task: &str) -> rusqlite::Result<Option<String>> {
+        Ok(None)
+    }
+
+    fn account(&self, _a: &App) -> Option<String> {
+        None
+    }
+
+    fn account_of(&self, _member: Option<&str>, _store: &credentials::Store) -> Option<String> {
+        None
+    }
+
+    fn has_team_session(&self, _store: &credentials::Store) -> bool {
+        false
+    }
+
+    fn admin(&self, _headers: &HeaderMap) -> bool {
+        false
+    }
+
+    fn moves_bots(&self, _a: &App, _headers: &HeaderMap) -> bool {
+        false
+    }
+
+    fn guest(&self, _a: &App, _headers: &HeaderMap) -> bool {
+        false
+    }
+
+    fn workbench_guest(&self, _a: &App, _headers: &HeaderMap) -> Option<bool> {
+        None
+    }
+
+    fn workbench_guest_for_task(
+        &self,
+        _c: &Connection,
+        _task: &str,
+    ) -> rusqlite::Result<Option<bool>> {
+        Ok(None)
+    }
+
+    fn folders(&self, _a: &App) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn caps(&self, _a: &App) -> Option<Arc<Caps>> {
+        None
+    }
+
+    fn company_models(&self, _a: &App) -> bool {
+        false
+    }
+
+    fn model_policy(&self, _a: &App) -> Option<ModelPolicy> {
+        None
+    }
+
+    fn ready(&self, _a: &App) -> bool {
+        true
+    }
+
+    fn require_admission(&self, a: &App) -> Result<(), ApiError> {
+        if a.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(ApiError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "工作台正在重新载入，请稍后再试".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn accepting_work(&self, a: &App) -> bool {
+        !a.shutting_down.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn admit_unqueued(&self, a: &App) -> Result<(), ApiError> {
+        self.require_admission(a)
+    }
+
+    fn require_policy(&self, _a: &App) -> Result<(), ApiError> {
+        Ok(())
+    }
+
+    fn launch_policy(&self, _a: &App) -> Result<Option<Arc<Caps>>, &'static str> {
+        Ok(None)
+    }
+
+    fn with_policy_fn(
+        &self,
+        _a: &App,
+        _expected: Option<&Arc<Caps>>,
+        work: &mut dyn FnMut(),
+    ) -> bool {
+        work();
+        true
+    }
+
+    fn policy_changed<'a>(
+        &'a self,
+        _a: &'a App,
+        _expected: Option<Arc<Caps>>,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(std::future::pending())
+    }
+
+    fn resumed_policy<'a>(
+        &'a self,
+        _a: &'a App,
+        _started: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Option<Arc<Caps>>, &'static str>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn started_policy(&self, _a: &App) -> Option<String> {
+        None
+    }
+
+    fn capped(&self, _a: &App, access: runner::Access) -> runner::Access {
+        access
+    }
+
+    fn read_only(&self, _a: &App) -> bool {
+        false
+    }
+
+    fn connector_gate(&self, _a: &App, _connector: &str) -> Option<Gate> {
+        None
+    }
+
+    fn connector_allowed(&self, _a: &App, _connector: &str) -> bool {
+        true
+    }
+
+    fn always_asks(&self, _a: &App, _connector: &str) -> bool {
+        false
+    }
+
+    fn central_named_main(&self, _thread: &str) -> bool {
+        false
+    }
+
+    fn central_private_development_thread(&self, _thread: &str) -> bool {
+        false
+    }
+
+    fn central_archived_main(&self, _thread: &str, _main: &str) -> bool {
+        false
+    }
+
+    fn central_approval_thread(
+        &self,
+        _thread: &str,
+        _main: &str,
+        _private: bool,
+        _admin: bool,
+    ) -> bool {
+        false
+    }
+
+    fn central_private_enabled(&self, _headers: &HeaderMap) -> bool {
+        false
+    }
+
+    fn central_bot_header<'a>(&self, _headers: &'a HeaderMap) -> Option<&'a str> {
+        None
+    }
+
+    fn central_bot_allowed(&self, _headers: &HeaderMap, _bot: &str) -> bool {
+        true
+    }
+
+    fn central_main_header<'a>(&self, _headers: &'a HeaderMap) -> &'a str {
+        ""
+    }
+
+    fn central_main_thread(&self, _a: &App, _bot: &str) -> rusqlite::Result<String> {
+        Ok(String::new())
+    }
+
+    fn central_task_thread(&self, _c: &Connection, _task: &str) -> rusqlite::Result<String> {
+        Ok(String::new())
+    }
+
+    fn central_approver(&self, _headers: &HeaderMap) -> bool {
+        false
+    }
+
+    fn central_own(&self, _a: &App, _headers: &HeaderMap) -> Option<String> {
+        None
+    }
+
+    fn central_can_see_thread(&self, _a: &App, _headers: &HeaderMap, _thread: &str) -> bool {
+        true
+    }
+
+    fn central_reserved(&self, _a: &App, _thread: &str) -> bool {
+        false
+    }
+
+    fn central_private_thread(&self, _user: &str, _bot: &str) -> String {
+        String::new()
+    }
+
+    fn central_owns_private_thread(&self, _user: &str, _bot: &str, _thread: &str) -> bool {
+        false
+    }
+
+    fn central_private_thread_owner<'a>(&self, _bot: &str, _thread: &'a str) -> Option<&'a str> {
+        None
+    }
+
+    fn central_member_thread_visible(
+        &self,
+        _user: &str,
+        _bot: &str,
+        _main: &str,
+        _private: bool,
+        _thread: &str,
+    ) -> bool {
+        true
+    }
+
+    fn central_watch_only(
+        &self,
+        _a: &App,
+        _caller: (Option<&str>, bool),
+        _bot: &str,
+        _thread: &str,
+    ) -> Result<(), ApiError> {
+        Ok(())
+    }
+
+    fn central_private_tabs(
+        &self,
+        _c: &Connection,
+        _bot: &str,
+        _user: &str,
+    ) -> rusqlite::Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    fn central_member_turn(&self, _a: &App, _c: &Connection, _task: &str) -> bool {
+        false
+    }
+
+    fn central_limited_turn(
+        &self,
+        _a: &App,
+        _c: &Connection,
+        _task: &str,
+    ) -> rusqlite::Result<bool> {
+        Ok(false)
+    }
+
+    fn central_external_turn(&self, _c: &Connection, _task: &str) -> rusqlite::Result<bool> {
+        Ok(false)
+    }
+
+    fn central_admin_tool(&self, _name: &str) -> bool {
+        false
+    }
+
+    fn central_same_bot(
+        &self,
+        _c: &Connection,
+        _headers: &HeaderMap,
+        _task: &str,
+    ) -> Result<(), ApiError> {
+        Ok(())
+    }
+
+    fn central_task_visible(
+        &self,
+        _c: &Connection,
+        _headers: &HeaderMap,
+        _task: &str,
+    ) -> Result<(), ApiError> {
+        Ok(())
+    }
+
+    fn central_read<'a>(
+        &'a self,
+        _a: &'a App,
+        _bot: String,
+        _headers: HeaderMap,
+        _body: Bytes,
+    ) -> BoxFuture<'a, ApiResult> {
+        Box::pin(async { Err(ApiError(StatusCode::NOT_FOUND, "没有找到".into())) })
+    }
+
+    fn central_unread_cursors(
+        &self,
+        _c: &Connection,
+        _bot: &str,
+        _reader: &str,
+        _main: &str,
+        _tabs: &[&str],
+        _loaded: Option<i64>,
+    ) -> rusqlite::Result<[i64; 3]> {
+        Ok([0, 0, 0])
+    }
+
+    fn central_marked_unread(
+        &self,
+        _c: &Connection,
+        _bot: &str,
+        _reader: &str,
+    ) -> rusqlite::Result<bool> {
+        Ok(false)
+    }
+
+    fn central_needs_read(
+        &self,
+        _c: &Connection,
+        _bot: &str,
+        _reader: &str,
+        _main: &str,
+        _tab: &str,
+        _cursor: i64,
+    ) -> rusqlite::Result<bool> {
+        Ok(false)
+    }
+}
+
+impl dyn PolicyHooks + '_ {
+    pub fn with_policy<T>(
+        &self,
+        a: &App,
+        expected: Option<&Arc<Caps>>,
+        work: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let mut work = Some(work);
+        let mut out = None;
+        if self.with_policy_fn(a, expected, &mut || {
+            if let Some(f) = work.take() {
+                out = Some(f());
+            }
+        }) {
+            out
+        } else {
+            None
+        }
+    }
+}
+
+/// Execution-layer hooks covering remote work computers and team workbench bridges.
+#[allow(clippy::too_many_arguments)]
+pub trait ExecutionHooks: Send + Sync {
+    fn chosen(&self, _a: &App, _c: &Connection, _bot: &str) -> Option<String> {
+        None
+    }
+
+    fn chosen_all(&self, _a: &App, _c: &Connection) -> rusqlite::Result<HashMap<String, String>> {
+        Ok(HashMap::new())
+    }
+
+    fn moving(&self, _a: &App, _bot: &str) -> bool {
+        false
+    }
+
+    fn moving_all(&self, _a: &App) -> HashSet<String> {
+        HashSet::new()
+    }
+
+    fn purging(&self, _a: &App, _bot: &str) -> bool {
+        false
+    }
+
+    fn returning(&self, _a: &App, _c: &Connection, _bot: &str) -> rusqlite::Result<bool> {
+        Ok(false)
+    }
+
+    fn move_status(
+        &self,
+        _a: &App,
+        _c: &Connection,
+        _bot: &str,
+    ) -> rusqlite::Result<Option<Value>> {
+        Ok(None)
+    }
+
+    fn move_statuses_all(
+        &self,
+        _c: &Connection,
+        _moving_bots: &HashSet<String>,
+    ) -> rusqlite::Result<HashMap<String, Value>> {
+        Ok(HashMap::new())
+    }
+
+    fn wait_for_move<'a>(&'a self, _a: &'a App, _bot: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn hold_purge(&self, _a: &App, _bot: &str) -> Result<MoveGuard, ApiError> {
+        Ok(MoveGuard::noop())
+    }
+
+    fn has_incomplete_move(&self, _c: &Connection, _bot: &str) -> rusqlite::Result<bool> {
+        Ok(false)
+    }
+
+    fn delete_bot_records(&self, _tx: &Connection, _bot: &str) -> rusqlite::Result<()> {
+        Ok(())
+    }
+
+    fn check_previous_workspace(&self, _project: &FsPath, _bot: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn remove_previous_workspace(&self, _project: &FsPath, _bot: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn remove_workspaces<'a>(
+        &'a self,
+        _a: &'a App,
+        _bot: &'a str,
+    ) -> BoxFuture<'a, Result<(), ApiError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn turn_owner(
+        &self,
+        _a: &App,
+        _c: &Connection,
+        _computer: &str,
+        _task: &str,
+    ) -> Option<String> {
+        None
+    }
+
+    fn team_node(
+        &self,
+        _a: &App,
+        _computer: &str,
+        _bot: &str,
+        _author: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn active_team_node(&self, _a: &App, _task: &str) -> Result<String, String> {
+        Err("not available".into())
+    }
+
+    fn desktop_owner_if_fn(
+        &self,
+        _a: &App,
+        _computer: &str,
+        _allowed: &mut dyn FnMut(&str, bool) -> bool,
+    ) -> Option<String> {
+        None
+    }
+
+    fn git_install<'a>(
+        &'a self,
+        _a: &'a App,
+        _task: &'a str,
+        _name: &'a str,
+        _branch: &'a str,
+        _base: &'a str,
+        _bundle: &'a FsPath,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Err("not available".into()) })
+    }
+
+    fn git_export<'a>(
+        &'a self,
+        _a: &'a App,
+        _task: &'a str,
+        _name: &'a str,
+        _branch: &'a str,
+        _bundle: &'a FsPath,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Err("not available".into()) })
+    }
+
+    fn ask<'a>(
+        &'a self,
+        _a: &'a App,
+        _computer: &'a str,
+        _request: Value,
+    ) -> BoxFuture<'a, Result<(u16, Value), ApiError>> {
+        Box::pin(async { Err(ApiError(StatusCode::NOT_FOUND, "没有找到".into())) })
+    }
+
+    fn ask_within<'a>(
+        &'a self,
+        _a: &'a App,
+        _computer: &'a str,
+        _request: Value,
+        _wait: Duration,
+    ) -> BoxFuture<'a, Result<(u16, Value), ApiError>> {
+        Box::pin(async { Err(ApiError(StatusCode::NOT_FOUND, "没有找到".into())) })
+    }
+
+    fn provider_ask<'a>(
+        &'a self,
+        _a: &'a App,
+        _computer: &'a str,
+        _owner: Option<String>,
+        _request: Value,
+        #[cfg(unix)] _requester: Option<ProviderRequester>,
+    ) -> BoxFuture<'a, Result<(u16, Value), ApiError>> {
+        Box::pin(async { Err(ApiError(StatusCode::NOT_FOUND, "没有找到".into())) })
+    }
+
+    fn ask_owned<'a>(
+        &'a self,
+        _a: &'a App,
+        _computer: &'a str,
+        _owner: Option<String>,
+        _request: Value,
+        _wait: Duration,
+        #[cfg(unix)] _requester: Option<ProviderRequester>,
+    ) -> BoxFuture<'a, Result<(u16, Value), ApiError>> {
+        Box::pin(async { Err(ApiError(StatusCode::NOT_FOUND, "没有找到".into())) })
+    }
+
+    fn ask_for<'a>(
+        &'a self,
+        _a: &'a App,
+        _computer: &'a str,
+        _owner: Option<String>,
+        _kind: AskKind,
+        _request: Value,
+        _wait: Duration,
+        #[cfg(unix)] _requester: Option<ProviderRequester>,
+    ) -> BoxFuture<'a, Result<(u16, Value), ApiError>> {
+        Box::pin(async { Err(ApiError(StatusCode::NOT_FOUND, "没有找到".into())) })
+    }
+
+    fn forward<'a>(
+        &'a self,
+        _a: &'a App,
+        _computer: &'a str,
+        _request: Value,
+    ) -> BoxFuture<'a, Response> {
+        Box::pin(async { StatusCode::NOT_FOUND.into_response() })
+    }
+
+    fn run_remote_turn<'a>(
+        &'a self,
+        _a: &'a App,
+        _turn: RemoteTurn<'a>,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Err("not available".into()) })
+    }
+
+    fn resume(&self, _a: &App) {}
+
+    fn spawn_desktop(&self, _a: App) {}
+
+    fn spawn_backups(&self, _a: App) {}
+
+    fn saved_batch(&self, _a: &App, _job: &str, _batch: u64) {}
+
+    #[cfg(unix)]
+    fn claim_node_poll(
+        &self,
+        _poll: Option<&NodePoll>,
+        _returning: bool,
+        take: &mut dyn FnMut(),
+    ) -> Result<(), ApiError> {
+        take();
+        Ok(())
+    }
+
+    // Team workbench bridge (personal workbenches & team bots).
+
+    fn has_personal_workbenches(&self, _a: &App) -> bool {
+        false
+    }
+
+    fn cancel_disabled_node_writes(
+        &self,
+        _a: &App,
+        _workbench: &Connection,
+    ) -> rusqlite::Result<()> {
+        Ok(())
+    }
+
+    fn approved_company_space(
+        &self,
+        _a: &App,
+        _bot: &str,
+        _task: &str,
+        _action: &str,
+    ) -> Option<ApiResult> {
+        None
+    }
+
+    fn personal_workbench(&self, _a: &App, _bot: &str, _task: &str) -> Result<App, String> {
+        Err("现在连不上个人工作台。".into())
+    }
+
+    fn author_workbench(
+        &self,
+        _a: &App,
+        _bot: &str,
+        _task: &str,
+    ) -> Option<Result<(String, App), String>> {
+        None
+    }
+
+    fn turn_file_access(
+        &self,
+        _a: &App,
+        _bot: &str,
+        _task: &str,
+    ) -> Option<Result<runner::Access, ApiError>> {
+        None
+    }
+
+    fn author_access(
+        &self,
+        _a: &App,
+        _bot: &str,
+        _author: &str,
+    ) -> Option<Result<(runner::Access, bool), ApiError>> {
+        None
+    }
+
+    fn private_author(&self, _a: &App, _bot: &str, _task: &str) -> Option<Result<String, String>> {
+        None
+    }
+
+    fn check_private_actor(
+        &self,
+        _a: &App,
+        _bot: &str,
+        _author: &str,
+        _thread: &str,
+    ) -> Option<Result<runner::Access, String>> {
+        None
+    }
+
+    fn loaded_personal_workbench(&self, _a: &App, _user: &str) -> Result<App, String> {
+        Err("not available".into())
+    }
+
+    fn has_team_bots(&self, _a: &App) -> bool {
+        false
+    }
+
+    fn team_bots_central(&self, _a: &App) -> Option<Result<App, String>> {
+        None
+    }
+
+    fn team_bots_private_bots(&self, _a: &App, _user: &str) -> Option<Result<Vec<String>, String>> {
+        None
+    }
+
+    fn team_bots_name(&self, _a: &App, user: &str) -> String {
+        user.to_owned()
+    }
+
+    // Team workload, sandbox runs, SSH import keys, and turn concurrency slots.
+
+    fn cli_home<'a>(&self, _a: &'a App) -> Option<&'a FsPath> {
+        None
+    }
+
+    fn cli_path(&self, _a: &App) -> Option<OsString> {
+        crate::service::resolved_path()
+    }
+
+    fn team_opencode(&self, _a: &App) -> Option<PathBuf> {
+        None
+    }
+
+    fn workload_command_os(
+        &self,
+        _a: &App,
+        program: &OsStr,
+        _project: Option<&FsPath>,
+    ) -> io::Result<Command> {
+        Ok(crate::service::command(program))
+    }
+
+    fn run_command_os(
+        &self,
+        _a: &App,
+        program: &OsStr,
+        _project: Option<&FsPath>,
+    ) -> io::Result<Command> {
+        Ok(crate::service::command(program))
+    }
+
+    #[cfg(unix)]
+    fn turn_command_os(
+        &self,
+        _a: &App,
+        _run: &str,
+        _program: &OsStr,
+        _project: &FsPath,
+        _access: runner::Access,
+        _review: bool,
+    ) -> io::Result<(Command, bool, bool)> {
+        Err(io::Error::other("not available"))
+    }
+
+    fn tab_home_name(&self, _tab: &str) -> String {
+        String::new()
+    }
+
+    fn tab_home_alias(&self, _tab: &str) -> Option<String> {
+        None
+    }
+
+    fn task_home_name(
+        &self,
+        _db: &Connection,
+        _bot: &str,
+        _task: &str,
+    ) -> rusqlite::Result<String> {
+        Ok(String::new())
+    }
+
+    fn turn_home(
+        &self,
+        _a: &App,
+        _run: &str,
+        _bot: &str,
+        _access: runner::Access,
+        _review: bool,
+    ) -> io::Result<(bool, Option<PathBuf>)> {
+        Ok((false, None))
+    }
+
+    fn follow_command(&self, _a: &App, _run: &str) -> io::Result<Command> {
+        Err(io::Error::other("not available"))
+    }
+
+    fn stage_vault(
+        &self,
+        _a: &App,
+        _project: &FsPath,
+        _run: &str,
+        _review: bool,
+        _personal_keys: &BTreeMap<String, String>,
+    ) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    #[cfg(unix)]
+    fn home_job_os(&self, _a: &App, _home: &FsPath, _program: &OsStr) -> io::Result<Command> {
+        Err(io::Error::other("not available"))
+    }
+
+    fn bot_of(&self, _a: &App, _project: &FsPath) -> io::Result<String> {
+        Err(io::Error::other("not available"))
+    }
+
+    fn workload_child(&self, _root: &FsPath, _path: &FsPath, _is_dir: bool) -> io::Result<PathBuf> {
+        Err(io::Error::other("not available"))
+    }
+
+    fn workload_readable(&self, _a: &App, _path: &FsPath) -> bool {
+        false
+    }
+
+    fn workload_readable_for_bot(&self, _a: &App, _path: &FsPath, _workspace: PathBuf) -> bool {
+        false
+    }
+
+    #[cfg(unix)]
+    fn read_ssh_import_key<'a>(
+        &'a self,
+        _workspace: SshImportWorkspace,
+        _name: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<u8>, ApiError>> {
+        Box::pin(async { Err(ApiError(StatusCode::NOT_FOUND, "没有找到".into())) })
+    }
+
+    fn run_dir(&self, _a: &App, _run: &str) -> Option<PathBuf> {
+        None
+    }
+
+    fn vault_redactions(&self, _input: &FsPath) -> io::Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    fn vault_tokens(&self, _keys: &BTreeMap<String, String>) -> Vec<String> {
+        Vec::new()
+    }
+
+    #[cfg(unix)]
+    fn stop_run<'a>(&'a self, _run: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    #[cfg(unix)]
+    fn end_run<'a>(&'a self, _a: &'a App, _run: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn hold_turn_slot(&self, _a: &App, _node: &str, _author: Option<&str>) -> Option<Held> {
+        None
+    }
+
+    #[cfg(unix)]
+    #[allow(dead_code)]
+    fn try_take_server_slot(&self, _a: &App, _person_key: &str) -> Option<Slot> {
+        None
+    }
+
+    fn take_turn_slot<'a>(
+        &'a self,
+        _a: &'a App,
+        _node: &'a str,
+        _author: Option<&'a str>,
+        _said: mpsc::Sender<(String, Value)>,
+    ) -> BoxFuture<'a, Option<Slot>> {
+        Box::pin(async { None })
+    }
+}
+
+impl dyn ExecutionHooks + '_ {
+    pub fn desktop_owner_if(
+        &self,
+        a: &App,
+        computer: &str,
+        allowed: impl FnOnce(&str, bool) -> bool,
+    ) -> Option<String> {
+        let mut allowed = Some(allowed);
+        self.desktop_owner_if_fn(a, computer, &mut |owner, isolated| {
+            allowed.take().is_some_and(|f| f(owner, isolated))
+        })
+    }
+
+    #[cfg(unix)]
+    pub fn claim_poll<T>(
+        &self,
+        poll: Option<&NodePoll>,
+        returning: bool,
+        take: impl FnOnce() -> T,
+    ) -> Result<T, ApiError> {
+        let mut take = Some(take);
+        let mut out = None;
+        self.claim_node_poll(poll, returning, &mut || {
+            if let Some(f) = take.take() {
+                out = Some(f());
+            }
+        })?;
+        Ok(out.expect("claim_node_poll invoked closure on Ok"))
+    }
+
+    pub fn workload_command(
+        &self,
+        a: &App,
+        program: impl AsRef<OsStr>,
+        project: Option<&FsPath>,
+    ) -> io::Result<Command> {
+        self.workload_command_os(a, program.as_ref(), project)
+    }
+
+    pub fn run_command(
+        &self,
+        a: &App,
+        program: impl AsRef<OsStr>,
+        project: Option<&FsPath>,
+    ) -> io::Result<Command> {
+        self.run_command_os(a, program.as_ref(), project)
+    }
+
+    #[cfg(unix)]
+    pub fn turn_command(
+        &self,
+        a: &App,
+        run: &str,
+        program: impl AsRef<OsStr>,
+        project: &FsPath,
+        access: runner::Access,
+        review: bool,
+    ) -> io::Result<(Command, bool, bool)> {
+        self.turn_command_os(a, run, program.as_ref(), project, access, review)
+    }
+
+    #[cfg(unix)]
+    #[allow(dead_code)]
+    pub fn home_job(
+        &self,
+        a: &App,
+        home: &FsPath,
+        program: impl AsRef<OsStr>,
+    ) -> io::Result<Command> {
+        self.home_job_os(a, home, program.as_ref())
+    }
+}
+
+pub type SshApprovalResult = Result<(ssh_deploy::SshApproval, Option<Vec<u8>>), String>;
+pub type SshUseResult = Result<(Value, Option<Vec<u8>>), String>;
+
+/// Team run-vault hooks (SSH/SFTP deployments and admin key cards).
+#[allow(clippy::too_many_arguments)]
+pub trait VaultHooks: Send + Sync {
+    fn has_run_vault(&self, _a: &App) -> bool {
+        false
+    }
+
+    fn card_author_is_admin(&self, _a: &App, _author: &str) -> bool {
+        false
+    }
+
+    fn save_key_from_card(
+        &self,
+        _a: &App,
+        _bot: &str,
+        _author: &str,
+        _raw_id: &str,
+        _name: &str,
+        _value: &str,
+    ) -> Result<bool, ApiError> {
+        Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "团队保险箱暂不可用".into(),
+        ))
+    }
+
+    fn remove_saved_key_from_card(
+        &self,
+        _a: &App,
+        _bot: &str,
+        _raw_id: &str,
+    ) -> Result<(), ApiError> {
+        Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "团队保险箱暂不可用".into(),
+        ))
+    }
+
+    fn store_ssh_artifact(
+        &self,
+        _a: &App,
+        _task: &str,
+        _digest: &str,
+        _bytes: &[u8],
+    ) -> Result<(), ApiError> {
+        Err(ApiError(StatusCode::NOT_FOUND, "没有找到".into()))
+    }
+
+    fn sweep_ssh_artifacts(&self, _a: &App, _c: &Connection) -> rusqlite::Result<()> {
+        Ok(())
+    }
+
+    fn ssh_names(&self, _a: &App, _bot: &str) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn deployment_origins(&self, _a: &App, _bot: &str) -> Option<Result<Vec<String>, String>> {
+        None
+    }
+
+    #[cfg(unix)]
+    fn approval_node_guard<'a>(
+        &self,
+        _a: &'a App,
+        _workbench: &Connection,
+        _task: &str,
+        _bot: &str,
+        _id: &str,
+        _approved: &ssh_deploy::SshApproval,
+    ) -> Result<Option<std::sync::MutexGuard<'a, Connection>>, ApiError> {
+        Err(crate::conflict("保存的 SSH 操作已失效，请重新提交。"))
+    }
+
+    fn ssh_approval_on<'a>(
+        &'a self,
+        _a: &'a App,
+        _bot: &'a str,
+        _task: &'a str,
+        _name: &'a str,
+        _request: ssh_deploy::RemoteOp,
+        _node: Option<&'a str>,
+    ) -> BoxFuture<'a, SshApprovalResult> {
+        Box::pin(async { Err("这个 Bot 没有 SSH / SFTP 连接。".into()) })
+    }
+
+    fn ssh_import_approval<'a>(
+        &'a self,
+        _a: &'a App,
+        _bot: &'a str,
+        _task: &'a str,
+        _request: ssh_deploy::SshImportRequest,
+    ) -> BoxFuture<'a, Result<ssh_deploy::SshImportApproval, String>> {
+        Box::pin(async { Err("这个 Bot 没有团队 SSH 部署设置。".into()) })
+    }
+
+    fn import_ssh<'a>(
+        &'a self,
+        _a: &'a App,
+        _bot: &'a str,
+        _task: &'a str,
+        _approval_id: &'a str,
+        _import: &'a ssh_deploy::SshImportApproval,
+        _allow_ssh_command: bool,
+    ) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async { Err("这个 Bot 没有 SSH / SFTP 连接。".into()) })
+    }
+
+    fn use_ssh_on<'a>(
+        &'a self,
+        _a: &'a App,
+        _bot: &'a str,
+        _task: &'a str,
+        _target_name: &'a str,
+        _request: &'a ssh_deploy::RemoteOp,
+        _approval: Option<(&'a str, &'a ssh_deploy::SshApproval)>,
+        _node: Option<&'a str>,
+    ) -> BoxFuture<'a, SshUseResult> {
+        Box::pin(async { Err("这个 Bot 没有 SSH / SFTP 连接。".into()) })
+    }
+}
+
+/// Default OSS hook implementation with zero-cost no-op behavior.
+#[allow(dead_code)]
+pub struct NoopServerHooks;
+
+impl LifecycleHooks for NoopServerHooks {}
+impl EnrichmentHooks for NoopServerHooks {}
+impl PolicyHooks for NoopServerHooks {}
+impl ExecutionHooks for NoopServerHooks {}
+impl VaultHooks for NoopServerHooks {}
+
+impl ServerHooks for NoopServerHooks {
+    fn lifecycle(&self) -> &dyn LifecycleHooks {
+        self
+    }
+
+    fn enrichment(&self) -> &dyn EnrichmentHooks {
+        self
+    }
+
+    fn policy(&self) -> &dyn PolicyHooks {
+        self
+    }
+
+    fn execution(&self) -> &dyn ExecutionHooks {
+        self
+    }
+
+    fn vault(&self) -> &dyn VaultHooks {
+        self
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn fork_fresh(&self) -> Arc<dyn ServerHooks> {
+        Arc::new(NoopServerHooks)
+    }
+}

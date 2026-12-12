@@ -1,0 +1,1142 @@
+//! Persistent bot chat over task executions. Each bot has one queue and runs one task at a time.
+use super::*;
+use rusqlite::OptionalExtension;
+use std::collections::BTreeSet;
+
+pub mod bookmarks;
+mod execution;
+pub mod export;
+pub mod mentions;
+mod messages;
+pub mod preview;
+pub mod receipts;
+pub mod threads;
+
+#[cfg(unix)]
+pub use execution::ephemeral_cli;
+pub use execution::personal_chat;
+pub use execution::plan_start;
+pub use execution::plan_without_cli_session;
+pub use execution::{clip, drain, handoff, last_reply, resume_waiting};
+pub use messages::{
+    cancel_queued, edit_queued, enqueue, enqueue_approval_result, enqueue_greeting, enqueue_in,
+    freeze_queued_prompt, go_first, insert_from, insert_from_as, insert_from_room, remark,
+    room_turn, room_turn_told, send, send_route, steer_as, supplement_target,
+};
+pub use messages::{enqueue_mail_watch, turn_compact_mode, turn_plan_mode, PLAN_MODE_PROMPT};
+pub use receipts::ReadRequest;
+pub use threads::{
+    choice as thread_choice, close as close_thread, compact_thread, fork_thread, handoff_thread,
+    pick as pick_thread_model, thread_of,
+};
+pub use threads::{
+    fallback_compact_summary, of as thread_sql, shown_sql, validate as validate_thread,
+};
+
+pub fn init(c: &Connection) -> rusqlite::Result<()> {
+    c.execute_batch("CREATE TABLE IF NOT EXISTS bot_messages(id TEXT PRIMARY KEY,bot_id TEXT NOT NULL REFERENCES bots(id),request_id TEXT NOT NULL,task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),payload TEXT NOT NULL,continuation TEXT NOT NULL,continuation_reason TEXT NOT NULL,origin TEXT NOT NULL DEFAULT 'user',created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),author TEXT,author_name TEXT,UNIQUE(bot_id,request_id));
+CREATE INDEX IF NOT EXISTS idx_bot_messages_bot_origin_created ON bot_messages(bot_id, origin, created_at);
+CREATE TABLE IF NOT EXISTS bot_chat_entries(id INTEGER PRIMARY KEY AUTOINCREMENT,bot_id TEXT NOT NULL REFERENCES bots(id),task_id TEXT NOT NULL REFERENCES tasks(id),source_key TEXT NOT NULL UNIQUE,kind TEXT NOT NULL,content TEXT,event_id INTEGER UNIQUE REFERENCES events(id),created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS task_execution_prompts(task_id TEXT PRIMARY KEY REFERENCES tasks(id),prompt TEXT NOT NULL);
+CREATE TRIGGER IF NOT EXISTS immutable_execution_prompt BEFORE UPDATE ON task_execution_prompts BEGIN SELECT RAISE(ABORT,'Execution prompt is immutable'); END;
+CREATE INDEX IF NOT EXISTS bot_chat_cursor ON bot_chat_entries(bot_id,id);
+CREATE INDEX IF NOT EXISTS bot_chat_task ON bot_chat_entries(task_id);
+CREATE TABLE IF NOT EXISTS forgotten_turns(task_id TEXT PRIMARY KEY REFERENCES tasks(id),bot_id TEXT NOT NULL);
+")?;
+    threads::init(c)?;
+    bookmarks::init(c)?;
+    receipts::init(c)?;
+    crate::search::init(c)?;
+    Ok(())
+}
+/// A completed run's reply is in its final messages, so the deltas that streamed it are only
+/// weight: thousands of rows per run for every later page load. A stopped run and the
+/// attempts before a fallback keep them, because they may contain the only copy of that
+/// model's last words. `task` is the run just finished, found by
+/// its own events; without one, the last week's runs, for a trim that failed or never came
+/// (the server stopped right after a run) — never all of history again at every start.
+pub fn drop_deltas(c: &Connection, task: Option<&str>) -> rusqlite::Result<usize> {
+    let runs = match task {
+        Some(_) => "SELECT id FROM tasks WHERE id=?1 AND status='completed'",
+        None => {
+            "SELECT id FROM tasks WHERE status='completed' AND updated_at>=strftime('%Y-%m-%dT%H:%M:%fZ','now','-7 days')"
+        }
+    };
+    let deltas = format!(
+        "SELECT e.id FROM events e LEFT JOIN (
+             SELECT task_id, max(id) AS last FROM events
+             WHERE task_id IN ({runs}) AND kind='fallback' GROUP BY task_id
+         ) f ON f.task_id=e.task_id
+         WHERE e.task_id IN ({runs}) AND e.id>coalesce(f.last,0)
+         AND e.kind='output' AND json_extract(e.data,'$.type')='stream_event'"
+    );
+    let task = || rusqlite::params_from_iter(task);
+    c.execute(
+        &format!("DELETE FROM bot_chat_entries WHERE event_id IN ({deltas})"),
+        task(),
+    )?;
+    c.execute(
+        &format!("DELETE FROM events WHERE id IN ({deltas})"),
+        task(),
+    )
+}
+pub fn record(c: &Connection, task_id: &str, event_id: i64) -> rusqlite::Result<()> {
+    let is_stream_delta: bool = c
+        .prepare_cached(
+            "SELECT COALESCE(kind='output' AND json_extract(data,'$.type') IS 'stream_event', 0) FROM events WHERE id=?1",
+        )?
+        .query_row([event_id], |r| r.get(0))
+        .optional()?
+        .unwrap_or(false);
+    let entry_id = record_event(c, task_id, event_id, is_stream_delta)?;
+    if is_stream_delta {
+        if let Some(id) = entry_id {
+            crate::search::advance_entry_watermark(c, id, id)?;
+        }
+    }
+    Ok(())
+}
+
+/// Inserts the chat entry for `event_id`. When `is_stream_delta` is true (`kind == "output"` and
+/// `data["type"] == "stream_event"`), FTS5 indexing is skipped completely because streaming deltas
+/// are never searchable and are pruned by `drop_deltas`; callers in a batch should advance the
+/// search watermark once at batch end via `search::advance_entry_watermark`.
+pub fn record_event(
+    c: &Connection,
+    task_id: &str,
+    event_id: i64,
+    is_stream_delta: bool,
+) -> rusqlite::Result<Option<i64>> {
+    // Explicitly queued text first enters chat once its turn starts (or fails to start).
+    let prompt_inserted = c.prepare_cached("INSERT OR IGNORE INTO bot_chat_entries(bot_id,task_id,source_key,kind,content,created_at)
+        SELECT t.bot_id,t.id,'prompt:'||t.id,'user_message',t.prompt,t.created_at FROM tasks t
+        WHERE t.id=?1 AND t.id NOT IN (SELECT task_id FROM room_runs) AND t.id NOT IN (SELECT task_id FROM forgotten_turns)
+        AND (t.status<>'queued' OR NOT EXISTS (SELECT 1 FROM bot_messages m WHERE m.task_id=t.id AND json_extract(m.payload,'$.queue')=1))")?
+        .execute([task_id])?;
+    if prompt_inserted > 0 {
+        crate::search::index_entry(c, c.last_insert_rowid())?;
+    }
+    let event_inserted = c.prepare_cached("INSERT OR IGNORE INTO bot_chat_entries(bot_id,task_id,source_key,kind,event_id,created_at)
+        SELECT COALESCE(r.room_id,t.bot_id),e.task_id,'event:'||e.id,'task_event',e.id,e.created_at
+        FROM events e JOIN tasks t ON t.id=e.task_id LEFT JOIN room_runs r ON r.task_id=t.id
+        WHERE e.id=?1 AND e.task_id NOT IN (SELECT task_id FROM forgotten_turns)
+        AND (t.status<>'queued' OR NOT EXISTS (SELECT 1 FROM bot_messages m WHERE m.task_id=t.id AND json_extract(m.payload,'$.queue')=1))")?
+        .execute([event_id])?;
+    if event_inserted > 0 {
+        let entry_id = c.last_insert_rowid();
+        if !is_stream_delta {
+            crate::search::index_entry(c, entry_id)?;
+        }
+        return Ok(Some(entry_id));
+    }
+    Ok(None)
+}
+fn bot_row(r: &rusqlite::Row) -> rusqlite::Result<Value> {
+    Ok(
+        json!({"id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?,"provider":r.get::<_,String>(2)?,"project":r.get::<_,String>(3)?,"created_at":r.get::<_,String>(4)?}),
+    )
+}
+pub fn bot(a: &crate::App, c: &Connection, id: &str) -> Result<Value, ApiError> {
+    let main = a
+        .hooks
+        .policy()
+        .shared(a)
+        .then(|| a.hooks.policy().central_main_thread(a, id))
+        .transpose()?;
+    bot_with_main(a, c, id, main.as_deref())
+}
+
+pub fn bot_with_main(
+    a: &crate::App,
+    c: &Connection,
+    id: &str,
+    main: Option<&str>,
+) -> Result<Value, ApiError> {
+    if a.hooks.execution().purging(a, id) {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            crate::hooks::WORK_PURGING.into(),
+        ));
+    }
+    let sql = format!(
+        "SELECT b.id,b.name,b.provider,b.project,b.created_at,{} FROM bots b LEFT JOIN bot_metadata m ON m.bot_id=b.id WHERE b.id=?1 AND m.deleted_at IS NULL",
+        bot_config::BotMeta::JOINED_COLUMNS
+    );
+    let (value, meta) = c
+        .query_row(&sql, [id], |r| {
+            Ok((bot_row(r)?, bot_config::BotMeta::from_joined_row(r, 5)?))
+        })
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => {
+                ApiError(StatusCode::NOT_FOUND, "找不到这个 Bot".into())
+            }
+            other => other.into(),
+        })?;
+    let (mut bot, _) = bot_config::enrich_batched(a, c, value, main, Some(meta), None, false)?;
+    quota_view(&mut bot, &quota::sleeping(a, c)?);
+    Ok(bot)
+}
+
+fn quota_view(bot: &mut Value, sleeping: &[String]) {
+    let asleep = bot["id"]
+        .as_str()
+        .is_some_and(|id| sleeping.iter().any(|item| item == id));
+    bot["sleeping"] = json!(asleep);
+    if asleep {
+        bot["last_preview"] = json!("");
+    }
+}
+
+pub fn all(a: &crate::App, c: &Connection) -> rusqlite::Result<Vec<Value>> {
+    let batch = bot_config::BatchData::load(a, c)?;
+    all_inner(a, c, &batch, false).map(|rows| rows.into_iter().map(|(bot, _)| bot).collect())
+}
+
+fn all_inner(
+    a: &crate::App,
+    c: &Connection,
+    batch: &bot_config::BatchData,
+    compute_latest_msg: bool,
+) -> rusqlite::Result<Vec<(Value, Option<String>)>> {
+    let sql = format!(
+        "SELECT b.id,b.name,b.provider,b.project,b.created_at,{} FROM bots b LEFT JOIN bot_metadata m ON m.bot_id=b.id WHERE m.deleted_at IS NULL ORDER BY b.created_at,b.rowid",
+        bot_config::BotMeta::JOINED_COLUMNS
+    );
+    let mut q = c.prepare_cached(&sql)?;
+    let sleeping = quota::sleeping(a, c)?;
+    let shared = a.hooks.policy().shared(a);
+    let rows = q
+        .query_map([], |r| {
+            Ok((bot_row(r)?, bot_config::BotMeta::from_joined_row(r, 5)?))
+        })?
+        .map(|r| {
+            let (value, meta) = r?;
+            let main = shared
+                .then(|| {
+                    a.hooks
+                        .policy()
+                        .central_main_thread(a, value["id"].as_str().unwrap())
+                })
+                .transpose()?;
+            let (mut bot, latest_msg) = bot_config::enrich_batched(
+                a,
+                c,
+                value,
+                main.as_deref(),
+                Some(meta),
+                Some(batch),
+                compute_latest_msg,
+            )?;
+            quota_view(&mut bot, &sleeping);
+            Ok((bot, latest_msg))
+        })
+        .collect();
+    rows
+}
+#[derive(Deserialize)]
+pub struct ListQuery {
+    /// In the team Bots' workbench, whom the entry reads the list for: their own unread.
+    reader: Option<String>,
+    /// The team entry requests a scoped preview and supplies the reader's role.
+    reader_admin: Option<bool>,
+}
+pub async fn listed(State(a): State<App>, Query(q): Query<ListQuery>) -> ApiResult {
+    list_for(a, q.reader, q.reader_admin).await
+}
+pub async fn list(State(a): State<App>) -> ApiResult {
+    list_for(a, None, None).await
+}
+/// Whether `bot` has a visible queued or running task in `thread` (or any thread when `None`),
+/// ignoring hidden and forgotten turns.
+fn visible_working(c: &Connection, bot: &str, threads: Option<&[&str]>) -> rusqlite::Result<bool> {
+    let sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM tasks t
+         JOIN bot_messages m ON m.task_id=t.id
+         WHERE t.bot_id=?1 AND t.status IN ('queued','running')
+           AND json_extract(m.payload,'$.hidden') IS NULL
+           AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id=t.id)
+           AND (?2 IS NULL OR {} IN (SELECT value FROM json_each(?2))))",
+        threads::of("t.id")
+    );
+    let mut stmt = c.prepare_cached(&sql)?;
+    stmt.query_row(
+        params![bot, threads.map(|tabs| json!(tabs).to_string())],
+        |r| r.get(0),
+    )
+}
+
+/// Batched `visible_working(c, bot, None)` across all bots in one query.
+fn visible_working_bots(c: &Connection) -> rusqlite::Result<std::collections::HashSet<String>> {
+    let mut stmt = c.prepare_cached(
+        "SELECT DISTINCT t.bot_id FROM tasks t
+         JOIN bot_messages m ON m.task_id=t.id
+         WHERE t.status IN ('queued','running')
+           AND json_extract(m.payload,'$.hidden') IS NULL
+           AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id=t.id)",
+    )?;
+    let mut set = std::collections::HashSet::new();
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        set.insert(r.get::<_, String>(0)?);
+    }
+    Ok(set)
+}
+
+async fn list_for(a: App, reader: Option<String>, reader_admin: Option<bool>) -> ApiResult {
+    // The first look finds the cat among them. The list is still owed if it can't come.
+    if let Err(error) = cat::welcome(&a).await {
+        eprintln!("The cat could not come: {}", error.1);
+    }
+    if let Err(error) = bot_config::welcome_main(&a).await {
+        eprintln!("The main bot could not greet: {}", error.1);
+    }
+    let c = a.read_db();
+    // Only the entry's own read names a reader; a person's request never reaches this list.
+    let shared = a.hooks.policy().shared(&a);
+    let reader = reader.filter(|_| shared);
+    let compute_latest_msg = !shared && !a.live_previews.has_updates();
+    let batch = bot_config::BatchData::load(&a, &c)?;
+    let mut rows = all_inner(&a, &c, &batch, compute_latest_msg)?;
+    let mut fallback_previews = if !shared {
+        let missing: Vec<&str> = rows
+            .iter()
+            .filter_map(|(bot, latest_msg)| {
+                if latest_msg.is_none() {
+                    bot["id"].as_str()
+                } else {
+                    None
+                }
+            })
+            .collect();
+        preview::latest_messages_personal(&c, &a.live_previews, &missing)?
+    } else {
+        HashMap::new()
+    };
+    let mut previews = a.live_previews.by_bot(&a, &c)?;
+    let working_bots = visible_working_bots(&c)?;
+    // What its widgets' schedules have to tell the owner, for a desktop client's notifications.
+    let reminders = a.reminders.fresh(approvals::now());
+    let catalogue = rows
+        .iter()
+        .any(|(bot, _)| {
+            a.hooks.policy().company_model_applies_with_chosen(
+                &a,
+                bot,
+                batch.chosen_computer(bot["id"].as_str().unwrap_or_default()),
+            )
+        })
+        .then(|| providers::company_catalogue(&a, &c))
+        .transpose()?;
+    let mut bots = Vec::with_capacity(rows.len());
+    for (mut bot, latest_msg) in rows.drain(..) {
+        task_context::enrich_from(&a, &c, &mut bot, catalogue.as_ref(), Some(&batch))?;
+        let id = bot["id"].as_str().unwrap_or_default().to_owned();
+        let main = a.hooks.policy().central_main_thread(&a, &id)?;
+        let own = reader
+            .as_ref()
+            .map(|reader| a.hooks.policy().central_private_tabs(&c, &id, reader))
+            .transpose()?
+            .unwrap_or_default();
+        let own: Vec<&str> = own.iter().map(String::as_str).collect();
+        if let Some(id) = bot["id"].as_str().map(str::to_owned) {
+            if !shared {
+                bot["last_message_preview"] = match latest_msg {
+                    Some(msg) => msg.into(),
+                    None => fallback_previews.remove(&id).unwrap_or_default().into(),
+                };
+            } else if let (Some(reader), Some(admin)) = (&reader, reader_admin) {
+                bot["last_message_preview"] =
+                    preview::latest_message(&c, &a.live_previews, &id, Some(&[&main]), None)?
+                        .into();
+                bot["reader_private_preview"] = preview::latest_message(
+                    &c,
+                    &a.live_previews,
+                    &id,
+                    Some(&own),
+                    admin.then_some(reader.as_str()),
+                )?
+                .into();
+            }
+        }
+        let awake = bot["sleeping"] != true;
+        if awake && (!shared || reader_admin == Some(true)) {
+            if let Some(preview) = bot["id"].as_str().and_then(|id| previews.remove(id)) {
+                bot["work_preview"] = json!(preview);
+            }
+        }
+        if let Some(id) = bot["id"].as_str().map(str::to_owned) {
+            let any_working = awake && working_bots.contains(&id);
+            if shared {
+                let main_working = any_working && visible_working(&c, &id, Some(&[&main]))?;
+                let admin_working = any_working;
+                let private_working =
+                    any_working && reader.is_some() && visible_working(&c, &id, Some(&own))?;
+                bot["main_working"] = main_working.into();
+                bot["private_working"] = private_working.into();
+                bot["admin_working"] = admin_working.into();
+                bot["working"] = (main_working || private_working).into();
+            } else {
+                bot["working"] = any_working.into();
+            }
+        }
+        if let (Some(reader), Some(id)) = (&reader, bot["id"].as_str()) {
+            let [main_cursor, private, all] = a
+                .hooks
+                .policy()
+                .central_unread_cursors(&c, id, reader, &main, &own, None)?;
+            let mut notices = serde_json::Map::new();
+            for cursor in [main_cursor, private, all]
+                .into_iter()
+                .filter(|cursor| *cursor > 0)
+            {
+                if let serde_json::map::Entry::Vacant(entry) = notices.entry(cursor.to_string()) {
+                    entry.insert(receipts::notice(&c, cursor)?);
+                }
+            }
+            let pending = approvals::team_pending_counts(&c, id, reader, &main)?;
+            bot["reader_unread"] = json!({
+                "main":main_cursor, "private":private, "all":all, "notices":notices,
+                "marked":a.hooks.policy().central_marked_unread(&c, id, reader)?,
+            });
+            bot["reader_pending"] = pending;
+        }
+        if shared && reader_admin == Some(false) {
+            bot["thread_grants"] = json!([]);
+        }
+        let told: Vec<&Value> = reminders.iter().filter(|r| r["bot"] == bot["id"]).collect();
+        if !told.is_empty() {
+            bot["reminders"] = json!(told);
+        }
+        bots.push(bot);
+    }
+    Ok(Json(json!({"bots":bots})))
+}
+pub async fn detail(State(a): State<App>, Path(id): Path<String>, headers: HeaderMap) -> ApiResult {
+    let c = a.read_db();
+    let mut bot = bot(&a, &c, &id)?;
+    task_context::enrich(&a, &c, &mut bot)?;
+    if let Some((member, _)) = a
+        .hooks
+        .policy()
+        .author(&a, &headers)
+        .filter(|_| !a.hooks.policy().admin(&headers))
+    {
+        computer::retain_member_grants(&mut bot["computer_grants"], &member);
+        bot["thread_grants"] = json!([]);
+    }
+    Ok(Json(json!({"bot":bot})))
+}
+#[derive(Deserialize)]
+pub struct ChatQuery {
+    #[serde(default)]
+    after: i64,
+    /// The newest page only: a long chat is not read from its first message.
+    #[serde(default)]
+    latest: bool,
+    /// The page before this entry, for reading further back.
+    before: Option<i64>,
+    /// Which tab; none is the bot's first conversation.
+    #[serde(default)]
+    thread: String,
+}
+
+const PAGE: i64 = 250;
+
+#[cfg(test)]
+pub async fn chat(
+    State(a): State<App>,
+    Path(id): Path<String>,
+    Query(q): Query<ChatQuery>,
+) -> ApiResult {
+    chat_for(a, id, q, None).await
+}
+
+pub async fn chat_route(
+    State(a): State<App>,
+    Path(id): Path<String>,
+    Query(q): Query<ChatQuery>,
+    headers: HeaderMap,
+) -> ApiResult {
+    let author = a.hooks.policy().author(&a, &headers);
+    let reader = author.as_ref().map(|(user, _)| approvals::TeamReader {
+        user,
+        admin: a.hooks.policy().admin(&headers),
+        head: a.hooks.policy().central_approver(&headers),
+    });
+    chat_for(a, id, q, reader).await
+}
+
+async fn chat_for(
+    a: App,
+    id: String,
+    q: ChatQuery,
+    reader: Option<approvals::TeamReader<'_>>,
+) -> ApiResult {
+    let c = a.read_db();
+    let viewer = reader.map(|reader| reader.user);
+    quota::execution(&a, &c, &id, None)?;
+    let mut bot = bot(&a, &c, &id)?;
+    let main = a.hooks.policy().central_main_thread(&a, &id)?;
+    let company_model = a
+        .hooks
+        .enrichment()
+        .bot_model_view(&a, &c, &bot, Some(&q.thread))?;
+    task_context::enrich(&a, &c, &mut bot)?;
+    if let Some(reader) = reader.filter(|reader| !reader.admin) {
+        computer::retain_member_grants(&mut bot["computer_grants"], reader.user);
+        bot["thread_grants"] = json!([]);
+    }
+    let read_point = |cursor| -> rusqlite::Result<Value> {
+        let needed = if a.hooks.policy().shared(&a) {
+            match viewer {
+                Some(reader) => a
+                    .hooks
+                    .policy()
+                    .central_needs_read(&c, &id, reader, &main, &q.thread, cursor)?,
+                None => false,
+            }
+        } else {
+            bot["unread"] == true && receipts::needs_read(&c, &id, &q.thread, cursor)?
+        };
+        Ok(json!({"tab":q.thread,"cursor":cursor,"needed":needed}))
+    };
+    let visible = q.thread.is_empty() || threads::owned_open(&c, &id, &q.thread)? == Some(true);
+    if !visible {
+        // An unopened private tab still belongs to the team member. Its empty page can acknowledge a manual mark.
+        let private_draft = viewer.is_some_and(|reader| {
+            a.hooks
+                .policy()
+                .central_owns_private_thread(reader, &id, &q.thread)
+        }) && threads::owned_open(&c, &id, &q.thread)?.is_none();
+        let point = if private_draft || q.thread == main {
+            read_point(0)?
+        } else {
+            json!({"tab":q.thread,"cursor":0,"needed":false})
+        };
+        let (threads_list, main_pending_approvals) =
+            threads::list_with_main_pending(&a, &c, &id, &main, reader)?;
+        let mut out = json!({
+            "bot":bot,"entries":[],"tasks":[],"threads":threads_list,
+            "main_pending_approvals":main_pending_approvals,
+            "actions":[],"reactions":[],"memory_receipts":{},"next_cursor":q.after,"has_more":false,
+            "older":false,"forgotten":forgotten(&c,&id)?,"team_read":point,"company_model":company_model
+        });
+        if !a.hooks.policy().in_team(&a) {
+            if let Some(st) = a.virtual_browser.status_for(&id) {
+                out["virtual_browser"] =
+                    crate::virtual_browser::bridge::status_json(&id, Some(&st));
+            }
+        }
+        return Ok(Json(out));
+    }
+    let back = q.latest || q.before.is_some();
+    let (after, before, order) = if back {
+        (0, q.before.unwrap_or(i64::MAX), "DESC")
+    } else {
+        (q.after, i64::MAX, "ASC")
+    };
+    // What `remark` says has no message above it; the empty one would be drawn as a bubble.
+    // A `hidden` message is only for the bot, like where an answered key was saved.
+    // Older versions stored Claude's thinking token counters as chat entries. Skip them here so
+    // they do not take up the page or obscure the actual messages when opening an existing chat.
+    let mut query=c.prepare_cached(&format!("SELECT ce.id,ce.task_id,ce.kind,ce.content,ce.created_at,e.id,e.kind,e.data,e.created_at,bm.id,bm.continuation,bm.continuation_reason,bm.origin,bm.payload,bm.author,bm.author_name
+        FROM bot_chat_entries ce LEFT JOIN events e ON e.id=ce.event_id JOIN bot_messages bm ON bm.task_id=ce.task_id
+        WHERE ce.bot_id=?1 AND ce.id>?2 AND ce.id<?3 AND {}=?4
+        AND (ce.kind<>'user_message' OR ((bm.origin<>'notice' OR ce.content<>'') AND json_extract(bm.payload,'$.hidden') IS NULL))
+        AND (e.kind IS NOT 'output' OR json_extract(e.data,'$.type') IS NOT 'system' OR json_extract(e.data,'$.subtype') IS NOT 'thinking_tokens')
+        ORDER BY ce.id {order} LIMIT ?5",threads::entry_shown("ce.task_id","ce.bot_id")))?;
+    let mut entries=query.query_map(params![id,after,before,q.thread,PAGE+1],|r|{
+   let kind:String=r.get(2)?;let data=r.get::<_,Option<String>>(7)?.and_then(|s|serde_json::from_str::<Value>(&s).ok());let event_kind:Option<String>=r.get(6)?;
+   let content=r.get::<_,Option<String>>(3)?;
+   let payload=r.get::<_,Option<String>>(13)?.and_then(|s|serde_json::from_str::<Value>(&s).ok()).unwrap_or_default();
+   let mut entry=json!({"id":r.get::<_,i64>(0)?,"cursor":r.get::<_,i64>(0)?,"task_id":r.get::<_,String>(1)?,"kind":kind,"content":content,"created_at":r.get::<_,String>(4)?,"message_id":r.get::<_,Option<String>>(9)?,"continuation":r.get::<_,Option<String>>(10)?,"continuation_reason":r.get::<_,Option<String>>(11)?,"origin":r.get::<_,String>(12)?,"reply":payload.get("reply"),"from":payload.get("from"),"mentions":payload.get("mentions"),"event":r.get::<_,Option<i64>>(5)?.map(|event_id|json!({"id":event_id,"task_id":r.get::<_,String>(1).unwrap_or_default(),"kind":event_kind,"data":data,"created_at":r.get::<_,Option<String>>(8).unwrap_or_default()}))});
+   if kind == "user_message" {
+       if let Some(display) = payload.get("display_content") {
+           entry["display_content"] = display.clone();
+       }
+       if payload.get("mode").and_then(Value::as_str) == Some("plan") {
+           entry["mode"] = json!("plan");
+       }
+       if payload.get("retry_mentions").is_some() {
+           entry["widgets_removed"] = json!(true);
+       }
+       if let Some(user) = r.get::<_, Option<String>>(14)? {
+           entry["author"] = json!({"user": user, "name": r.get::<_, Option<String>>(15)?});
+       }
+   }
+   Ok(entry)
+ })?.collect::<Result<Vec<_>,_>>()?;
+    let more = entries.len() > PAGE as usize;
+    entries.truncate(PAGE as usize);
+    if back {
+        entries.reverse();
+    }
+    let user_msg_task_ids: Vec<&str> = entries
+        .iter()
+        .filter(|e| e["kind"] == "user_message" && e["event"].is_null())
+        .filter_map(|e| e["task_id"].as_str())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let task_attachments = attachments::for_tasks(&c, &user_msg_task_ids)?;
+    for entry in &mut entries {
+        if entry["event"]["kind"] == "output" {
+            let data = entry["event"]["data"].take();
+            entry["event"]["data"] = slim_output(data);
+        }
+        if entry["kind"] == "user_message" && entry["event"].is_null() {
+            let tid = entry["task_id"].as_str().unwrap();
+            entry["attachments"] =
+                json!(task_attachments.get(tid).map(Vec::as_slice).unwrap_or(&[]));
+        }
+    }
+    let next_cursor = entries
+        .last()
+        .and_then(|v| v["cursor"].as_i64())
+        .unwrap_or(q.after);
+    let latest_task: Option<String> = c
+        .prepare_cached(&format!(
+            "SELECT t.id FROM tasks t WHERE t.bot_id=?1 AND t.status<>'usage' AND {}=?2
+             AND NOT EXISTS (SELECT 1 FROM bot_messages m WHERE m.task_id=t.id
+                     AND t.status='queued' AND json_extract(m.payload,'$.queue')=1)
+             AND NOT EXISTS (SELECT 1 FROM forgotten_turns f WHERE f.task_id=t.id)
+             AND NOT EXISTS(
+                 SELECT 1 FROM room_runs r WHERE r.task_id=t.id AND r.room_id IN (SELECT value FROM json_each(?3))
+             ) ORDER BY t.created_at DESC,t.rowid DESC LIMIT 1",
+            threads::of("t.id")
+        ))?
+        .query_row(
+            params![id, q.thread, json!(quota::sleeping(&a, &c)?).to_string()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let room = bot["provider"] == rooms::PROVIDER;
+    let active = if room {
+        rooms::active(&c, &id)?
+    } else {
+        Vec::new()
+    };
+    let mut ids = entries
+        .iter()
+        .filter_map(|v| v["task_id"].as_str())
+        .chain(active.iter().map(String::as_str))
+        .collect::<BTreeSet<_>>();
+    // Cleanup and capability changes need not append an event. Refresh the latest
+    // selected-bot task even when this cursor page contains no new entries.
+    if let Some(ref latest) = latest_task {
+        ids.insert(latest.as_str());
+    }
+    let id_list: Vec<&str> = ids.into_iter().collect();
+    let mut tasks = tasks_batch(&c, &id_list)?;
+    let task_threads = threads::threads_of_batch(&c, &id_list)?;
+    for task in &mut tasks {
+        if room {
+            task["room"] = json!(id);
+        }
+        // Which tab it runs in, so another tab doesn't show it as going.
+        let tid = task["id"].as_str().unwrap_or_default();
+        task["thread"] = json!(task_threads.get(tid).map(String::as_str).unwrap_or(""));
+    }
+    let memory_receipts = crate::memory::turn_receipts(&c, &id_list)?;
+    attach_memory_receipts(&c, &mut entries, &memory_receipts)?;
+    // A card waiting in another tab is answered there.
+    let mut actions = approvals::in_thread(&a, &c, &id, &q.thread)?;
+    if let Some(reader) = reader {
+        let archived = a.hooks.policy().central_archived_main(&q.thread, &main);
+        actions = actions
+            .iter()
+            .filter(|action| !archived || action["status"] != "pending")
+            .filter_map(|action| reader.card(action, true))
+            .collect();
+        for entry in &mut entries {
+            let event = &mut entry["event"];
+            if !matches!(
+                event["kind"].as_str(),
+                Some("connector_action" | "connector_action_started" | "connector_action_finished")
+            ) || event["data"]["automatic"] == true
+            {
+                continue;
+            }
+            match actions
+                .iter()
+                .find(|a| a["id"] == event["data"]["action_id"])
+            {
+                Some(action) if action.get("approval_notice").is_some() => {
+                    event["data"] = json!({"action_id":action["id"],"status":action["status"]});
+                }
+                Some(_) => {}
+                None => *event = Value::Null,
+            }
+        }
+    }
+    let queued = messages::queued_in(&c, &id, &q.thread, viewer)?;
+    let background = fleet::background::going(&c, &id, &q.thread, viewer)?;
+    let supplement_task = if room {
+        rooms::supplement_target(&c, &id, viewer)?
+    } else {
+        messages::supplement_target(&c, &id, &q.thread, viewer)?
+    };
+    let (threads_list, main_pending_approvals) =
+        threads::list_with_main_pending(&a, &c, &id, &main, reader)?;
+    let mut out = json!({"bot":bot,"entries":entries,"tasks":tasks,"threads":threads_list,"main_pending_approvals":main_pending_approvals,"actions":actions,"reactions":reactions::for_bot(&c,&id,a.hooks.policy().shared(&a).then_some(q.thread.as_str()))?,"memory_receipts":memory_receipts,"next_cursor":next_cursor,"has_more":!back && more,"older":back && more,"forgotten":forgotten(&c,&id)?,"team_read":read_point(next_cursor)?,"company_model":company_model,"queued":queued,"background":background,"supplement_task":supplement_task});
+    if !a.hooks.policy().in_team(&a) {
+        if let Some(st) = a.virtual_browser.status_for(&id) {
+            out["virtual_browser"] = crate::virtual_browser::bridge::status_json(&id, Some(&st));
+        }
+    }
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BotMessage {
+    content: String,
+    request_id: String,
+    /// A short label for the timeline. Content still carries the full message for execution.
+    #[serde(default)]
+    display_content: Option<String>,
+    #[serde(default)]
+    attachment_ids: Vec<String>,
+    #[serde(default)]
+    reply: Option<Reply>,
+    /// The tab it was sent in.
+    #[serde(default)]
+    thread: String,
+    #[serde(default)]
+    mentions: Option<mentions::Mentions>,
+    #[serde(default)]
+    retry_of: Option<String>,
+    #[serde(default)]
+    queue: bool,
+    #[serde(default)]
+    supplement: Option<String>,
+    /// Per-turn execution mode: `"execute"` (default) or `"plan"` (read-only planning).
+    #[serde(default)]
+    pub mode: Option<String>,
+}
+/// The message this one answers, as the owner read it.
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct Reply {
+    entry: i64,
+    from: String,
+    text: String,
+    /// Which bot, in a room.
+    #[serde(default)]
+    name: Option<String>,
+}
+
+/// Takes a turn out of the chat and its search: the message and what the run said back. Output
+/// still on its way stays out too. The bot forgets it: later handoffs leave it out, a session
+/// holding it is not resumed (`execution::plan`), and what it put in shared memory goes.
+pub async fn forget(
+    State(a): State<App>,
+    Path((bot, task)): Path<(String, String)>,
+    headers: axum::http::HeaderMap,
+) -> ApiResult {
+    let c = a.db.lock().unwrap();
+    let shown: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bot_chat_entries WHERE task_id=?1 AND bot_id=?2)",
+        params![task, bot],
+        |r| r.get(0),
+    )?;
+    if !shown {
+        return Err(unknown("找不到这条消息"));
+    }
+    if a.hooks.policy().shared(&a) {
+        let user = a.hooks.policy().author(&a, &headers).map(|(user, _)| user);
+        let thread = a.hooks.policy().central_task_thread(&c, &task)?;
+        a.hooks.policy().central_watch_only(
+            &a,
+            (user.as_deref(), a.hooks.policy().admin(&headers)),
+            &bot,
+            &thread,
+        )?;
+    }
+    let busy: bool = c.query_row(
+        "SELECT status IN ('queued','running') FROM tasks WHERE id=?1",
+        [&task],
+        |r| r.get(0),
+    )?;
+    if busy {
+        return Err(conflict("请等这条回复结束后再删除"));
+    }
+    let tx = c.unchecked_transaction()?;
+    leave_chat(&tx, &bot, &task)?;
+    crate::memory::unshare(&tx, &task)?;
+    tx.commit()?;
+    a.sync.bump_chat(&bot);
+    a.sync.bump_bots();
+    Ok(Json(json!({ "task_id": task })))
+}
+/// Out of the chat and its search, for a turn deleted or sent again (`messages::retried`).
+fn leave_chat(c: &Connection, bot: &str, task: &str) -> rusqlite::Result<()> {
+    c.execute(
+        "INSERT OR IGNORE INTO forgotten_turns(task_id,bot_id) VALUES(?1,?2)",
+        params![task, bot],
+    )?;
+    c.execute(
+        "DELETE FROM message_reactions WHERE entry_id IN (SELECT id FROM bot_chat_entries WHERE task_id=?1)",
+        [task],
+    )?;
+    c.execute(
+        "DELETE FROM message_bookmarks WHERE entry_id IN (SELECT id FROM bot_chat_entries WHERE task_id=?1)",
+        [task],
+    )?;
+    crate::search::delete_task(c, task)?;
+    c.execute("DELETE FROM bot_chat_entries WHERE task_id=?1", [task])?;
+    c.execute("DELETE FROM turn_memory_receipts WHERE task_id=?1", [task])?;
+    c.execute("DELETE FROM turn_memory_baselines WHERE task_id=?1", [task])?;
+    Ok(())
+}
+
+fn attach_memory_receipts(
+    c: &Connection,
+    entries: &mut [Value],
+    receipts: &HashMap<String, Value>,
+) -> rusqlite::Result<()> {
+    if receipts.is_empty() || entries.is_empty() {
+        return Ok(());
+    }
+    let receipt_task_ids: Vec<&str> = entries
+        .iter()
+        .filter_map(|e| e["task_id"].as_str())
+        .filter(|tid| receipts.contains_key(*tid))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if receipt_task_ids.is_empty() {
+        return Ok(());
+    }
+    let mut max_stmt = c.prepare_cached(
+        "SELECT task_id, MAX(id) FROM bot_chat_entries
+         WHERE kind='task_event' AND task_id IN (SELECT value FROM json_each(?1))
+         GROUP BY task_id",
+    )?;
+    let mut latest_cursors: std::collections::HashMap<String, i64> =
+        std::collections::HashMap::new();
+    for row in max_stmt.query_map([json!(receipt_task_ids).to_string()], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+    })? {
+        let (task_id, max_id) = row?;
+        latest_cursors.insert(task_id, max_id);
+    }
+
+    let mut page_max_cursor: std::collections::HashMap<String, i64> =
+        std::collections::HashMap::new();
+    let mut target: std::collections::HashMap<String, (u8, usize)> =
+        std::collections::HashMap::new();
+    for (idx, entry) in entries.iter().enumerate() {
+        let Some(task_id) = entry["task_id"].as_str() else {
+            continue;
+        };
+        if !receipts.contains_key(task_id) || entry["kind"] != "task_event" {
+            continue;
+        }
+        if let Some(cursor) = entry["cursor"].as_i64() {
+            page_max_cursor
+                .entry(task_id.to_owned())
+                .and_modify(|max| *max = (*max).max(cursor))
+                .or_insert(cursor);
+        }
+        let rank = assistant_receipt_rank(entry);
+        target
+            .entry(task_id.to_owned())
+            .and_modify(|(best_rank, best_idx)| {
+                if rank >= *best_rank {
+                    *best_rank = rank;
+                    *best_idx = idx;
+                }
+            })
+            .or_insert((rank, idx));
+    }
+    for (task_id, (_, idx)) in target {
+        if page_max_cursor
+            .get(&task_id)
+            .zip(latest_cursors.get(&task_id))
+            .is_some_and(|(&page_max, &db_max)| page_max < db_max)
+        {
+            continue;
+        }
+        if let Some(receipt) = receipts.get(&task_id) {
+            entries[idx]["memory_receipt"] = receipt.clone();
+        }
+    }
+    Ok(())
+}
+
+fn assistant_receipt_rank(entry: &Value) -> u8 {
+    if entry["event"]["kind"] != "output" {
+        return 1;
+    }
+    let data = &entry["event"]["data"];
+    match data["type"].as_str() {
+        Some("assistant") => {
+            let content = &data["message"]["content"];
+            let has_text = content.is_string()
+                || content
+                    .as_array()
+                    .is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "text"));
+            if has_text {
+                3
+            } else {
+                1
+            }
+        }
+        Some("item.completed" | "item.updated" | "item.started")
+            if data["item"]["type"] == "agent_message" =>
+        {
+            3
+        }
+        Some("result")
+            if !output_failed(data)
+                && (data["subtype"] == "success" || data["subtype"].is_null()) =>
+        {
+            2
+        }
+        _ => 1,
+    }
+}
+/// So a chat open in another tab drops them too.
+// Known limit: every deleted turn on every read; send only newer ones if a bot ever has thousands.
+fn forgotten(c: &Connection, bot: &str) -> rusqlite::Result<Vec<String>> {
+    c.prepare("SELECT task_id FROM forgotten_turns WHERE bot_id=?1")?
+        .query_map([bot], |r| r.get(0))?
+        .collect()
+}
+/// What the next run should pick up from. Decided when it leaves the queue, not when sent.
+#[derive(Default)]
+pub struct RunPlan {
+    pub resume_id: Option<String>,
+    pub handoff: Option<String>,
+}
+
+pub mod run_results;
+#[cfg(test)]
+mod tests;
+
+fn plan_steps(list: &Value) -> Value {
+    list.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|step| {
+            let (key, text) = ["text", "content"]
+                .into_iter()
+                .find_map(|key| step[key].as_str().map(|text| (key, text)))?;
+            if text.trim().is_empty() {
+                return None;
+            }
+            let mut shown = serde_json::Map::new();
+            shown.insert(key.into(), json!(text));
+            if let Some(status @ ("pending" | "in_progress" | "completed")) =
+                step["status"].as_str()
+            {
+                shown.insert("status".into(), json!(status));
+            }
+            if let Some(completed) = step["completed"].as_bool() {
+                shown.insert("completed".into(), json!(completed));
+            }
+            Some(Value::Object(shown))
+        })
+        .collect()
+}
+
+fn output_failed(data: &Value) -> bool {
+    ["is_error", "error", "errors"].iter().any(|key| {
+        data.get(*key).is_some_and(|v| {
+            !v.is_null() && v != false && v.as_array().is_none_or(|a| !a.is_empty())
+        })
+    })
+}
+
+/// An engine's raw output, cut down to what the chat shows: what kind it is, whether it
+/// failed, the words of a reply and narrowly scoped result metadata. Tool lists, input, terminal
+/// output and usage go: they were most of every page. A tool call keeps one clipped line of what
+/// it works on, and a failed one why, for the step list. The stored event stays whole.
+fn slim_output(data: Value) -> Value {
+    let failed = output_failed(&data);
+    let Value::Object(all) = data else {
+        return data;
+    };
+    let kind = all
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    // A failed result is shown as it is, to say what went wrong.
+    if kind == "result" && (failed || all.get("subtype").and_then(Value::as_str) != Some("success"))
+    {
+        return Value::Object(all);
+    }
+    let mut out = serde_json::Map::new();
+    for key in ["type", "subtype", "is_error", "error", "errors", "status"] {
+        if let Some(v) = all.get(key) {
+            out.insert(key.into(), v.clone());
+        }
+    }
+    let text = |v: &Value| v.as_str().map(|s| json!(s));
+    let pick = |v: &Value, keys: &[&str]| -> Value {
+        Value::Object(
+            keys.iter()
+                .filter_map(|k| v.get(*k).map(|x| (k.to_string(), x.clone())))
+                .collect(),
+        )
+    };
+    let words = |v: &Value| -> Value {
+        // Only text is read; thinking keeps its type. A tool call also keeps its name, and a
+        // connector call which connector, for the progress line beside a working Bot.
+        // A task list also keeps the title and completion state of each visible step.
+        let mut block = pick(v, &["type", "id"]);
+        match (v.get("type").and_then(Value::as_str), v.get("text")) {
+            (Some("text" | "agent_message"), Some(t)) => block["text"] = t.clone(),
+            (Some("todo_list"), _) => block["items"] = plan_steps(&v["items"]),
+            (Some("tool_use" | "server_tool_use" | "mcp_tool_call"), _) => {
+                if let Some(command) = run_results::shell_call(v) {
+                    block["result_check"] = json!(command);
+                }
+                let mut plan = false;
+                for key in ["name", "tool"] {
+                    if let Some(name) = v.get(key).and_then(Value::as_str) {
+                        block[key] = json!(name);
+                        plan |= matches!(name.rsplit("__").next(), Some("task_plan" | "TodoWrite"));
+                    }
+                }
+                for key in ["input", "arguments"] {
+                    let given = match v.get(key) {
+                        Some(Value::String(text)) => serde_json::from_str(text).ok(),
+                        other => other.cloned(),
+                    };
+                    let Some(given) = given else { continue };
+                    if plan {
+                        block[key] = Value::Object(
+                            ["steps", "todos"]
+                                .into_iter()
+                                .filter_map(|list| {
+                                    given
+                                        .get(list)
+                                        .map(|steps| (list.into(), plan_steps(steps)))
+                                })
+                                .collect(),
+                        );
+                    } else if let Some(id) = given["connector"].as_str() {
+                        block[key] = json!({ "connector": id });
+                    }
+                }
+            }
+            _ => {}
+        }
+        // A short line of what it works on, for the step list under the reply.
+        if let Some(brief) = run_results::step_brief(v) {
+            block["brief"] = json!(brief);
+        }
+        block
+    };
+    match kind.as_str() {
+        "assistant" => {
+            if let Some(m) = all.get("message") {
+                out.insert(
+                    "message".into(),
+                    match m {
+                        Value::Object(_) => {
+                            let mut kept = pick(m, &["id", "role"]);
+                            match m.get("content") {
+                                Some(Value::Array(blocks)) => {
+                                    kept["content"] = blocks.iter().map(words).collect()
+                                }
+                                Some(c @ Value::String(_)) => kept["content"] = c.clone(),
+                                _ => {}
+                            }
+                            kept
+                        }
+                        other => other.clone(),
+                    },
+                );
+            }
+        }
+        "stream_event" => {
+            if let Some(f) = all.get("event") {
+                let mut frame = pick(f, &["type", "index", "error"]);
+                if let Some(id) = f.pointer("/message/id") {
+                    frame["message"] = json!({ "id": id });
+                }
+                if let Some(b) = f.get("content_block") {
+                    frame["content_block"] = words(b);
+                }
+                if let Some(d) = f.get("delta") {
+                    let mut delta = pick(d, &["type"]);
+                    if let Some(t) = d.get("text") {
+                        delta["text"] = t.clone();
+                    }
+                    frame["delta"] = delta;
+                }
+                out.insert("event".into(), frame);
+            }
+        }
+        "result" => {
+            if let Some(r) = all.get("result").and_then(text) {
+                out.insert("result".into(), r);
+            }
+        }
+        k if k.starts_with("item.") => {
+            if let Some(i) = all.get("item") {
+                let mut item = words(i);
+                if k == "item.completed" && i["type"] == "command_execution" {
+                    if let Some(result) = run_results::command_result(i) {
+                        item["result_evidence"] = result;
+                    }
+                }
+                let exit = i["exit_code"].as_i64().unwrap_or(0);
+                if k == "item.completed"
+                    && (matches!(i["status"].as_str(), Some("failed" | "declined")) || exit != 0)
+                {
+                    item["failed"] = json!(true);
+                    let why = if i["error"].is_object() {
+                        &i["error"]
+                    } else {
+                        &i["aggregated_output"]
+                    };
+                    if let Some(why) = run_results::failure(why) {
+                        item["failure"] = json!(why);
+                    }
+                }
+                out.insert("item".into(), item);
+            }
+        }
+        "user" => {
+            if let Some(Value::Array(blocks)) = all.get("message").and_then(|m| m.get("content")) {
+                let kinds: Vec<Value> = blocks
+                    .iter()
+                    .map(|block| {
+                        if block["type"] == "tool_result"
+                            && block["tool_use_id"].is_string()
+                            && block["is_error"].is_boolean()
+                        {
+                            let mut kept = pick(block, &["type", "tool_use_id", "is_error"]);
+                            // A failure says why in one short line.
+                            if block["is_error"] == true {
+                                if let Some(why) = run_results::failure(&block["content"]) {
+                                    kept["failure"] = json!(why);
+                                }
+                            }
+                            kept
+                        } else {
+                            pick(block, &["type"])
+                        }
+                    })
+                    .collect();
+                out.insert("message".into(), json!({ "content": kinds }));
+            }
+        }
+        _ => {
+            // An error says why in its message; a line that was not JSON is kept short.
+            if let Some(m) = all.get("message").and_then(text) {
+                out.insert("message".into(), m);
+            }
+            if let Some(t) = all.get("text").and_then(Value::as_str) {
+                let short: String = t.chars().take(2000).collect();
+                out.insert("text".into(), json!(short));
+            }
+        }
+    }
+    Value::Object(out)
+}

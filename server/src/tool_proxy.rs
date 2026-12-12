@@ -1,0 +1,1151 @@
+//! Per-run tool capability. Separate loopback-only listener, never a browser API exception.
+use axum::{
+    extract::{Request, State},
+    http::StatusCode,
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::post,
+    Json, Router,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{
+    future::Future,
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::{watch, Semaphore};
+
+const CALL_LIMIT: usize = 500;
+const CALL_SECONDS: u64 = 120;
+/// How long one call may take: a permission card waits for a person to answer it.
+fn limit(name: &str) -> Duration {
+    if name == crate::approvals::permission::TOOL {
+        crate::approvals::permission::WAIT + Duration::from_secs(30)
+    } else if name == crate::computer::RUN_COMMAND {
+        // A command on another computer may run as long as its own timeout says; no longer than
+        // a permission card waits, which `reply_limit` covers.
+        crate::computer::COMMAND_WAIT + Duration::from_secs(15)
+    } else {
+        Duration::from_secs(CALL_SECONDS)
+    }
+}
+/// What the proxy waits for an answer: the longest call, and a little more.
+fn reply_limit() -> Duration {
+    limit(crate::approvals::permission::TOOL) + Duration::from_secs(5)
+}
+const BODY_LIMIT: usize = 1024 * 1024;
+
+pub type ToolFuture = Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>;
+pub type Executor = Arc<dyn Fn(String, Value) -> ToolFuture + Send + Sync>;
+// Deliberately no Debug: capability tokens must never enter logs.
+#[derive(Clone)]
+pub struct ProxyConfig {
+    pub endpoint: String,
+    pub token: String,
+}
+#[derive(Clone)]
+struct Capability {
+    token: String,
+    host: String,
+    tools: Arc<Value>,
+    expires: Instant,
+    revoked: watch::Receiver<bool>,
+    calls: Arc<AtomicUsize>,
+    busy: Arc<Semaphore>,
+    execute: Executor,
+    /// A sandboxed run's `calls/`.
+    kept: Option<Arc<PathBuf>>,
+}
+async fn serve<L: axum::serve::Listener>(
+    listener: L,
+    app: Router,
+    mut revoked: watch::Receiver<bool>,
+) where
+    L::Addr: std::fmt::Debug,
+{
+    let _ = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = revoked.changed().await;
+        })
+        .await;
+}
+pub struct ToolLease {
+    config: ProxyConfig,
+    revoke: watch::Sender<bool>,
+    file: Option<PathBuf>,
+    /// A sandboxed run's lease outlives this service, which takes the run back with it after a
+    /// restart: its file goes with the run's folder, never with this.
+    kept: bool,
+    has_permission_prompt: bool,
+}
+/// Where a team run's tools listen: `runs/<run>/in/tools.sock`, reachable from its sandbox,
+/// with the lease beside it. The same path and token after a restart, so the run's proxy finds it
+/// again; `calls/` keeps each call's outcome so a repeated call is never run twice.
+pub const UNIX: &str = "unix:";
+#[cfg(unix)]
+pub struct Sandboxed<'a> {
+    pub dir: &'a Path,
+    pub token: Option<String>,
+}
+impl ToolLease {
+    pub async fn start(
+        tools: Value,
+        execute: Executor,
+        file: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|_| "Cannot bind tool capability listener")?;
+        let host = listener
+            .local_addr()
+            .map_err(|_| "Cannot inspect tool capability listener")?
+            .to_string();
+        let endpoint = format!("http://{host}");
+        let (lease, app, revoked) = Self::new(tools, execute, host, endpoint, None, None);
+        tokio::spawn(serve(listener, app, revoked));
+        lease.write(file, 0o600)
+    }
+
+    #[cfg(unix)]
+    pub async fn start_sandboxed(
+        tools: Value,
+        execute: Executor,
+        at: Sandboxed<'_>,
+    ) -> Result<Self, String> {
+        use std::os::unix::fs::PermissionsExt;
+        let input = at.dir.join(crate::hooks::TEAM_RUN_IN);
+        let socket = input.join(crate::hooks::TEAM_RUN_TOOLS);
+        let _ = std::fs::remove_file(&socket);
+        let listener = crate::hooks::socket_at(&input, crate::hooks::TEAM_RUN_TOOLS)
+            .and_then(|(_held, at)| tokio::net::UnixListener::bind(at))
+            .map_err(|_| "Cannot bind tool capability listener")?;
+        // The run's own account reaches it through the service's group.
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o660))
+            .map_err(|_| "Cannot share tool capability listener")?;
+        let calls = at.dir.join("calls");
+        crate::service::private_dir(std::fs::DirBuilder::new().recursive(true))
+            .create(&calls)
+            .map_err(|_| "Cannot keep tool calls")?;
+        let endpoint = format!("{UNIX}{}", socket.display());
+        let (lease, app, revoked) = Self::new(
+            tools,
+            execute,
+            "tools".into(),
+            endpoint,
+            at.token,
+            Some(calls),
+        );
+        tokio::spawn(serve(listener, app, revoked));
+        let mut lease = lease.write(Some(input.join(crate::hooks::TEAM_RUN_LEASE)), 0o640)?;
+        lease.kept = true;
+        Ok(lease)
+    }
+
+    fn new(
+        tools: Value,
+        execute: Executor,
+        host: String,
+        endpoint: String,
+        token: Option<String>,
+        calls: Option<PathBuf>,
+    ) -> (Self, Router, watch::Receiver<bool>) {
+        let token = token.unwrap_or_else(|| {
+            format!(
+                "{}{}",
+                uuid::Uuid::new_v4().simple(),
+                uuid::Uuid::new_v4().simple()
+            )
+        });
+        let (revoke, revoked) = watch::channel(false);
+        let has_permission_prompt = crate::approvals::permission::in_tools(&tools);
+        let state = Capability {
+            token: token.clone(),
+            host,
+            tools: Arc::new(tools),
+            // As long as a run may go on: a run that waited hours on a permission card still
+            // has its tools. The lease is revoked when the run ends either way.
+            expires: Instant::now() + crate::runner::RUN_LIMIT + Duration::from_secs(3600),
+            revoked: revoked.clone(),
+            calls: Arc::new(AtomicUsize::new(0)),
+            busy: Arc::new(Semaphore::new(1)),
+            execute,
+            kept: calls.map(Arc::new),
+        };
+        let app = Router::new()
+            .route("/list", post(list))
+            .route("/call", post(call))
+            .fallback(|| async { StatusCode::NOT_FOUND })
+            .layer(axum::extract::DefaultBodyLimit::max(BODY_LIMIT))
+            .layer(middleware::from_fn_with_state(state.clone(), guard))
+            .with_state(state);
+        let lease = Self {
+            config: ProxyConfig { endpoint, token },
+            revoke,
+            file: None,
+            kept: false,
+            has_permission_prompt,
+        };
+        (lease, app, revoked)
+    }
+
+    fn write(mut self, file: Option<PathBuf>, mode: u32) -> Result<Self, String> {
+        if let Some(path) = &file {
+            write_lease(path, &self.config, mode)?;
+        }
+        self.file = file;
+        Ok(self)
+    }
+
+    pub fn config(&self) -> &ProxyConfig {
+        &self.config
+    }
+    pub fn file(&self) -> Option<&Path> {
+        self.file.as_deref()
+    }
+    pub fn has_permission_prompt(&self) -> bool {
+        self.has_permission_prompt
+    }
+    /// Revoke on stop immediately, rather than waiting for CLI process/output cleanup.
+    pub fn revoke_on_stop(&self, mut stop: watch::Receiver<bool>) {
+        let revoke = self.revoke.clone();
+        let mut ended = self.revoke.subscribe();
+        tokio::spawn(async move {
+            if *stop.borrow() {
+                let _ = revoke.send(true);
+                return;
+            }
+            tokio::select! {
+                _ = stop.changed() => { let _ = revoke.send(true); },
+                _ = ended.changed() => {},
+            }
+        });
+    }
+}
+impl Drop for ToolLease {
+    fn drop(&mut self) {
+        let _ = self.revoke.send(true);
+        if let Some(path) = self.file.as_ref().filter(|_| !self.kept) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+struct ActiveTurn {
+    tools: Arc<Value>,
+    execute: Executor,
+    revoked: watch::Receiver<bool>,
+    expires: Instant,
+    calls: Arc<AtomicUsize>,
+    busy: Arc<Semaphore>,
+}
+
+impl ActiveTurn {
+    fn is_active(&self) -> bool {
+        !*self.revoked.borrow() && Instant::now() < self.expires
+    }
+}
+
+#[derive(Clone)]
+struct WarmCapability {
+    token: String,
+    host: String,
+    shutdown: watch::Receiver<bool>,
+    active: Arc<std::sync::RwLock<Option<Arc<ActiveTurn>>>>,
+}
+
+impl WarmCapability {
+    fn active_turn(&self) -> Option<Arc<ActiveTurn>> {
+        if *self.shutdown.borrow() {
+            return None;
+        }
+        let turn = self.active.read().unwrap().clone()?;
+        turn.is_active().then_some(turn)
+    }
+}
+
+fn clear_if_matching(active: &std::sync::RwLock<Option<Arc<ActiveTurn>>>, turn: &Arc<ActiveTurn>) {
+    let mut slot = active.write().unwrap();
+    if slot
+        .as_ref()
+        .is_some_and(|current| Arc::ptr_eq(current, turn))
+    {
+        *slot = None;
+    }
+}
+
+/// Persistent loopback tool listener for a warm `codex app-server` slot.
+/// Fails closed (`403 Forbidden`) whenever no turn is armed via [`TurnGuard`].
+pub struct WarmToolLease {
+    config: ProxyConfig,
+    shutdown: watch::Sender<bool>,
+    file: PathBuf,
+    active: Arc<std::sync::RwLock<Option<Arc<ActiveTurn>>>>,
+}
+
+/// RAII guard that arms a [`WarmToolLease`] for one turn and disarms it immediately on drop.
+pub struct TurnGuard<'a> {
+    lease: &'a WarmToolLease,
+    revoke: watch::Sender<bool>,
+    turn: Arc<ActiveTurn>,
+}
+
+impl Drop for TurnGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.revoke.send(true);
+        clear_if_matching(&self.lease.active, &self.turn);
+    }
+}
+
+impl WarmToolLease {
+    pub async fn start(leases_dir: &Path) -> Result<Self, String> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|_| "Cannot bind tool capability listener")?;
+        let host = listener
+            .local_addr()
+            .map_err(|_| "Cannot inspect tool capability listener")?
+            .to_string();
+        let endpoint = format!("http://{host}");
+        let token = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let config = ProxyConfig {
+            endpoint,
+            token: token.clone(),
+        };
+        let file = leases_dir.join(format!("warm-{}.json", uuid::Uuid::new_v4()));
+        write_lease(&file, &config, 0o600)?;
+
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let active: Arc<std::sync::RwLock<Option<Arc<ActiveTurn>>>> =
+            Arc::new(std::sync::RwLock::new(None));
+        let state = WarmCapability {
+            token,
+            host,
+            shutdown: shutdown_rx.clone(),
+            active: active.clone(),
+        };
+        let app = Router::new()
+            .route("/list", post(warm_list))
+            .route("/call", post(warm_call))
+            .fallback(|| async { StatusCode::NOT_FOUND })
+            .layer(axum::extract::DefaultBodyLimit::max(BODY_LIMIT))
+            .layer(middleware::from_fn_with_state(state.clone(), warm_guard))
+            .with_state(state);
+        tokio::spawn(serve(listener, app, shutdown_rx));
+        Ok(Self {
+            config,
+            shutdown,
+            file,
+            active,
+        })
+    }
+
+    pub fn token(&self) -> &str {
+        &self.config.token
+    }
+
+    pub fn lease_path(&self) -> &Path {
+        &self.file
+    }
+
+    pub fn arm(
+        &self,
+        tools: Value,
+        execute: Executor,
+        mut stop: watch::Receiver<bool>,
+    ) -> TurnGuard<'_> {
+        let (revoke, revoked) = watch::channel(false);
+        let turn = Arc::new(ActiveTurn {
+            tools: Arc::new(tools),
+            execute,
+            revoked,
+            expires: Instant::now() + crate::runner::RUN_LIMIT + Duration::from_secs(3600),
+            calls: Arc::new(AtomicUsize::new(0)),
+            busy: Arc::new(Semaphore::new(1)),
+        });
+        if *stop.borrow() || *self.shutdown.borrow() {
+            let _ = revoke.send(true);
+            *self.active.write().unwrap() = None;
+            return TurnGuard {
+                lease: self,
+                revoke,
+                turn,
+            };
+        }
+        *self.active.write().unwrap() = Some(turn.clone());
+        let active = self.active.clone();
+        let watched = Arc::downgrade(&turn);
+        let stop_revoke = revoke.clone();
+        let mut ended = revoke.subscribe();
+        tokio::spawn(async move {
+            if *stop.borrow() {
+                let _ = stop_revoke.send(true);
+                if let Some(expected) = watched.upgrade() {
+                    clear_if_matching(&active, &expected);
+                }
+                return;
+            }
+            tokio::select! {
+                _ = stop.changed() => {
+                    let _ = stop_revoke.send(true);
+                    if let Some(expected) = watched.upgrade() {
+                        clear_if_matching(&active, &expected);
+                    }
+                }
+                _ = ended.changed() => {}
+            }
+        });
+        TurnGuard {
+            lease: self,
+            revoke,
+            turn,
+        }
+    }
+
+    fn active_turn(&self) -> Option<Arc<ActiveTurn>> {
+        if *self.shutdown.borrow() {
+            return None;
+        }
+        let turn = self.active.read().unwrap().clone()?;
+        turn.is_active().then_some(turn)
+    }
+
+    /// Execute a tool directly in-process against the currently armed turn.
+    pub async fn execute(&self, name: &str, arguments: Value) -> Result<Value, String> {
+        let Some(turn) = self.active_turn() else {
+            return Err("Tool capability denied".into());
+        };
+        let shutdown = self.shutdown.subscribe();
+        let fut = async move {
+            let _permit = if name == crate::approvals::permission::TOOL {
+                None
+            } else {
+                match turn.busy.clone().acquire_owned().await {
+                    Ok(permit) => Some(permit),
+                    Err(_) => return Err("Tool capability unavailable".into()),
+                }
+            };
+            if !turn.is_active() || *shutdown.borrow() {
+                return Err("Tool capability denied".into());
+            }
+            if !turn
+                .tools
+                .as_array()
+                .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == name))
+            {
+                return Err("This tool was not granted to this run".into());
+            }
+            if turn.calls.fetch_add(1, Ordering::Relaxed) >= CALL_LIMIT {
+                return Err("Tool call limit reached for this run".into());
+            }
+            let mut revoked = turn.revoked.clone();
+            let mut shutdown_rx = shutdown.clone();
+            let result = tokio::select! {
+                biased;
+                _ = revoked.changed() => Err("revoked".into()),
+                _ = shutdown_rx.changed() => Err("revoked".into()),
+                _ = tokio::time::sleep(turn.expires.saturating_duration_since(Instant::now())) => Err("expired".into()),
+                result = (turn.execute)(name.to_owned(), arguments) => result,
+            };
+            if !turn.is_active() || *shutdown.borrow() {
+                return Err("Tool capability denied".into());
+            }
+            result
+        };
+        tokio::time::timeout(limit(name), fut)
+            .await
+            .map_err(|_| "Tool request timed out".to_string())?
+    }
+
+    /// Put an approval card through the currently armed turn's executor.
+    pub async fn ask_permission(&self, tool_name: &str, input: Value) -> bool {
+        self.execute(
+            crate::approvals::permission::TOOL,
+            json!({"tool_name": tool_name, "input": input}),
+        )
+        .await
+        .is_ok_and(|answer| answer["behavior"] == "allow")
+    }
+}
+
+impl Drop for WarmToolLease {
+    fn drop(&mut self) {
+        let _ = self.shutdown.send(true);
+        *self.active.write().unwrap() = None;
+        let _ = std::fs::remove_file(&self.file);
+    }
+}
+
+async fn warm_guard(State(state): State<WarmCapability>, request: Request, next: Next) -> Response {
+    let headers = request.headers();
+    if state.active_turn().is_none()
+        || headers.contains_key("origin")
+        || headers.contains_key("sec-fetch-site")
+        || headers.get("host").and_then(|h| h.to_str().ok()) != Some(state.host.as_str())
+        || headers.get("authorization").and_then(|h| h.to_str().ok())
+            != Some(format!("Bearer {}", state.token).as_str())
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":"Tool capability denied"})),
+        )
+            .into_response();
+    }
+    let mut response = next.run(request).await;
+    response
+        .headers_mut()
+        .insert("cache-control", "no-store".parse().unwrap());
+    response
+}
+
+async fn warm_list(State(state): State<WarmCapability>) -> Response {
+    let Some(turn) = state.active_turn() else {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":"Tool capability denied"})),
+        )
+            .into_response();
+    };
+    Json(json!({"tools": *turn.tools})).into_response()
+}
+
+async fn warm_call(
+    State(state): State<WarmCapability>,
+    Json(request): Json<CallRequest>,
+) -> Response {
+    match tokio::time::timeout(limit(&request.name), warm_call_within(state, request)).await {
+        Ok(response) => response,
+        Err(_) => StatusCode::REQUEST_TIMEOUT.into_response(),
+    }
+}
+
+async fn warm_call_within(state: WarmCapability, request: CallRequest) -> Response {
+    let Some(turn) = state.active_turn() else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let _permit = if request.name == crate::approvals::permission::TOOL {
+        None
+    } else {
+        match turn.busy.clone().acquire_owned().await {
+            Ok(permit) => Some(permit),
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    };
+    if !turn.is_active()
+        || !state
+            .active_turn()
+            .is_some_and(|live| Arc::ptr_eq(&live, &turn))
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if !turn
+        .tools
+        .as_array()
+        .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == request.name))
+    {
+        return Json(json!({"ok":false,"error":"This tool was not granted to this run"}))
+            .into_response();
+    }
+    if turn.calls.fetch_add(1, Ordering::Relaxed) >= CALL_LIMIT {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"error":"Tool call limit reached for this run"})),
+        )
+            .into_response();
+    }
+    let mut revoked = turn.revoked.clone();
+    let mut shutdown = state.shutdown.clone();
+    let result = tokio::select! {
+        biased;
+        _ = revoked.changed() => Err("revoked".into()),
+        _ = shutdown.changed() => Err("revoked".into()),
+        _ = tokio::time::sleep(turn.expires.saturating_duration_since(Instant::now())) => Err("expired".into()),
+        result = (turn.execute)(request.name, request.arguments) => result,
+    };
+    let reply = match result {
+        _ if !turn.is_active() || *state.shutdown.borrow() => {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        Ok(value) => json!({"ok":true,"result":value}),
+        Err(message) => json!({"ok":false,"error":message}),
+    };
+    Json(reply).into_response()
+}
+fn write_lease(path: &Path, config: &ProxyConfig, mode: u32) -> Result<(), String> {
+    use std::io::Write;
+    let dir = path.parent().ok_or("Lease path has no directory")?;
+    std::fs::create_dir_all(dir).map_err(|_| "Cannot create lease directory")?;
+    // NamedTempFile is 0600, so the capability is never briefly world-readable.
+    let mut file =
+        tempfile::NamedTempFile::new_in(dir).map_err(|_| "Cannot create capability lease")?;
+    file.write_all(
+        json!({"endpoint":config.endpoint,"token":config.token})
+            .to_string()
+            .as_bytes(),
+    )
+    .map_err(|_| "Cannot write capability lease")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(mode))
+            .map_err(|_| "Cannot write capability lease")?;
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    file.persist(path)
+        .map_err(|_| "Cannot save capability lease")?;
+    Ok(())
+}
+fn active(state: &Capability) -> bool {
+    !*state.revoked.borrow() && Instant::now() < state.expires
+}
+async fn guard(State(state): State<Capability>, request: Request, next: Next) -> Response {
+    let headers = request.headers();
+    // No browser requests, forwarded host, CORS, cookie authentication or proxy inheritance.
+    if !active(&state)
+        || headers.contains_key("origin")
+        || headers.contains_key("sec-fetch-site")
+        || headers.get("host").and_then(|h| h.to_str().ok()) != Some(state.host.as_str())
+        || headers.get("authorization").and_then(|h| h.to_str().ok())
+            != Some(format!("Bearer {}", state.token).as_str())
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":"Tool capability denied"})),
+        )
+            .into_response();
+    }
+    let mut response = next.run(request).await;
+    response
+        .headers_mut()
+        .insert("cache-control", "no-store".parse().unwrap());
+    response
+}
+async fn list(State(state): State<Capability>) -> Json<Value> {
+    Json(json!({"tools":*state.tools}))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CallRequest {
+    name: String,
+    #[serde(default)]
+    arguments: Value,
+    /// The proxy's own number for the call, the same when it asks again after a restart.
+    #[serde(default)]
+    id: Option<String>,
+}
+/// What a sandboxed run's call came to, kept as `calls/<id>`: empty while it runs.
+fn kept_call(state: &Capability, id: Option<&str>) -> Result<Option<PathBuf>, StatusCode> {
+    let Some(dir) = &state.kept else {
+        return Ok(None);
+    };
+    match id.filter(|id| uuid::Uuid::parse_str(id).is_ok()) {
+        Some(id) => Ok(Some(dir.join(id))),
+        None => Err(StatusCode::BAD_REQUEST),
+    }
+}
+async fn call(State(state): State<Capability>, Json(request): Json<CallRequest>) -> Response {
+    match tokio::time::timeout(limit(&request.name), call_within(state, request)).await {
+        Ok(response) => response,
+        Err(_) => StatusCode::REQUEST_TIMEOUT.into_response(),
+    }
+}
+async fn call_within(state: Capability, request: CallRequest) -> Response {
+    if !active(&state) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    // A card waiting on a person holds up none of the run's other calls.
+    let _permit = if request.name == crate::approvals::permission::TOOL {
+        None
+    } else {
+        match state.busy.clone().acquire_owned().await {
+            Ok(permit) => Some(permit),
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    };
+    if !active(&state) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if !state
+        .tools
+        .as_array()
+        .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == request.name))
+    {
+        return Json(json!({"ok":false,"error":"This tool was not granted to this run"}))
+            .into_response();
+    }
+    let kept = match kept_call(&state, request.id.as_deref()) {
+        Ok(kept) => kept,
+        Err(refused) => return refused.into_response(),
+    };
+    if let Some(path) = &kept {
+        match std::fs::read(path) {
+            Ok(done) if !done.is_empty() => {
+                return ([("content-type", "application/json")], done).into_response()
+            }
+            // Started before a restart and never answered: it may or may not have happened.
+            Ok(_) => {
+                return Json(json!({"ok":false,"error":"运行结果未知，请到外部系统确认后再继续"}))
+                    .into_response()
+            }
+            Err(_) => {
+                if std::fs::write(path, b"").is_err() {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+            }
+        }
+    }
+    if state.calls.fetch_add(1, Ordering::Relaxed) >= CALL_LIMIT {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"error":"Tool call limit reached for this run"})),
+        )
+            .into_response();
+    }
+    let mut revoked = state.revoked.clone();
+    let result = tokio::select! {
+        biased;
+        _ = revoked.changed() => Err("revoked".into()),
+        _ = tokio::time::sleep(state.expires.saturating_duration_since(Instant::now())) => Err("expired".into()),
+        result = (state.execute)(request.name, request.arguments) => result,
+    };
+    let reply = match result {
+        _ if !active(&state) => return StatusCode::FORBIDDEN.into_response(),
+        Ok(value) => json!({"ok":true,"result":value}),
+        // Tools write their own messages and redact upstream text, so the bot can act on them.
+        Err(message) => json!({"ok":false,"error":message}),
+    };
+    if let Some(path) = &kept {
+        let _ = std::fs::write(path, reply.to_string());
+    }
+    Json(reply).into_response()
+}
+/// Proxy mode has no credential lookup; accepts only a numeric loopback endpoint generated above.
+fn validate_endpoint(endpoint: &str) -> Result<(), String> {
+    if let Some(socket) = endpoint.strip_prefix(UNIX) {
+        let socket = Path::new(socket);
+        return (socket.is_absolute()
+            && socket.file_name() == Some(std::ffi::OsStr::new(crate::hooks::TEAM_RUN_TOOLS)))
+        .then_some(())
+        .ok_or_else(|| "Invalid tool endpoint".into());
+    }
+    let url = reqwest::Url::parse(endpoint).map_err(|_| "Invalid tool endpoint")?;
+    if url.scheme() != "http"
+        || url.host_str() != Some("127.0.0.1")
+        || url.port().is_none()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err("Invalid tool endpoint".into());
+    }
+    Ok(())
+}
+impl ProxyConfig {
+    pub fn from_lease(path: &Path) -> Result<Self, String> {
+        let bytes = std::fs::read(path).map_err(|_| "Cannot read tool lease")?;
+        let lease: Value = serde_json::from_slice(&bytes).map_err(|_| "Invalid tool lease")?;
+        let endpoint = lease["endpoint"].as_str().ok_or("Invalid tool lease")?;
+        validate_endpoint(endpoint)?;
+        let token = lease["token"].as_str().ok_or("Invalid tool lease")?;
+        if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("Invalid tool capability".into());
+        }
+        Ok(Self {
+            endpoint: endpoint.into(),
+            token: token.into(),
+        })
+    }
+    async fn post(&self, path: &str, body: Value) -> Result<Value, String> {
+        validate_endpoint(&self.endpoint)?;
+        #[cfg(unix)]
+        if let Some(socket) = self.endpoint.strip_prefix(UNIX) {
+            return self.post_unix(Path::new(socket), path, body).await;
+        }
+        let response = crate::http_client::no_proxy_no_redirect()
+            .post(format!("{}{path}", self.endpoint))
+            .timeout(reply_limit())
+            .bearer_auth(&self.token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|_| "Tool capability unavailable")?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "Tool request refused ({})",
+                response.status().as_u16()
+            ));
+        }
+        response
+            .json()
+            .await
+            .map_err(|_| "Invalid tool response".into())
+    }
+    /// A sandboxed run's service may be restarting: it waits up to 5 minutes for it to be back.
+    #[cfg(unix)]
+    async fn post_unix(&self, socket: &Path, path: &str, body: Value) -> Result<Value, String> {
+        use http_body_util::BodyExt;
+        let body = body.to_string();
+        let until = Instant::now() + Duration::from_secs(300);
+        loop {
+            let sent = async {
+                let (dir, name) = (socket.parent()?, socket.file_name()?.to_str()?);
+                let (_held, at) = crate::hooks::socket_at(dir, name).ok()?;
+                let stream = tokio::net::UnixStream::connect(at).await.ok()?;
+                let (mut send, connection) =
+                    hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+                        .await
+                        .ok()?;
+                tokio::spawn(connection);
+                let request = hyper::Request::post(path)
+                    .header("host", "tools")
+                    .header("authorization", format!("Bearer {}", self.token))
+                    .header("content-type", "application/json")
+                    .body(http_body_util::Full::new(axum::body::Bytes::from(
+                        body.clone(),
+                    )))
+                    .ok()?;
+                let reply = tokio::time::timeout(reply_limit(), send.send_request(request))
+                    .await
+                    .ok()?
+                    .ok()?;
+                let status = reply.status();
+                let bytes = http_body_util::Limited::new(reply.into_body(), 16 * BODY_LIMIT)
+                    .collect()
+                    .await
+                    .ok()?
+                    .to_bytes();
+                Some((status, bytes))
+            }
+            .await;
+            match sent {
+                Some((status, bytes)) if status.is_success() => {
+                    return serde_json::from_slice(&bytes)
+                        .map_err(|_| "Invalid tool response".into())
+                }
+                // Refused while the service comes back: its lease is not up yet.
+                Some((status, _)) if status != StatusCode::FORBIDDEN || Instant::now() > until => {
+                    return Err(format!("Tool request refused ({})", status.as_u16()))
+                }
+                None if Instant::now() > until => return Err("Tool capability unavailable".into()),
+                _ => tokio::time::sleep(Duration::from_secs(2)).await,
+            }
+        }
+    }
+    pub async fn list(&self) -> Result<Value, String> {
+        Ok(self.post("/list", json!({})).await?["tools"].take())
+    }
+    pub async fn call(&self, name: &str, arguments: Value) -> Result<Value, String> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut reply = self
+            .post("/call", json!({"name":name,"arguments":arguments,"id":id}))
+            .await?;
+        if reply["ok"] == true {
+            Ok(reply["result"].take())
+        } else {
+            Err(reply["error"].as_str().unwrap_or("Tool failed").to_owned())
+        }
+    }
+}
+
+#[cfg(test)]
+pub async fn fixture_lease(file: Option<PathBuf>) -> ToolLease {
+    let execute: Executor = Arc::new(|name, arguments| {
+        Box::pin(async move {
+            if name == "fail" {
+                return Err("readable failure".into());
+            }
+            if name == "shot" {
+                return Ok(
+                    json!({"mcp_content":[{"type":"image","data":"eA==","mimeType":"image/jpeg"}]}),
+                );
+            }
+            Ok(json!({"tool":name,"arguments":arguments}))
+        })
+    });
+    ToolLease::start(
+        json!([{"name":"echo"},{"name":"fail"},{"name":"shot"}]),
+        execute,
+        file,
+    )
+    .await
+    .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// The service stopping drops its side of a sandboxed run's lease; the run, its folder and
+    /// the lease it is taken back with stay.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_sandboxed_lease_file_outlives_the_service() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join(crate::hooks::TEAM_RUN_IN)).unwrap();
+        let execute: Executor = Arc::new(|_, _| Box::pin(async { Ok(json!({})) }));
+        let lease = ToolLease::start_sandboxed(
+            json!([{"name":"echo"}]),
+            execute,
+            Sandboxed {
+                dir: d.path(),
+                token: None,
+            },
+        )
+        .await
+        .unwrap();
+        let file = lease.file().unwrap().to_owned();
+        drop(lease);
+        assert!(ProxyConfig::from_lease(&file).is_ok());
+    }
+    fn slow() -> Executor {
+        Arc::new(|_, _| {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                Ok(json!({"late":true}))
+            })
+        })
+    }
+    #[tokio::test]
+    async fn loopback_scope_denial_and_revocation() {
+        let execute: Executor = Arc::new(|_, _| Box::pin(async { Ok(json!({"id":"fixture"})) }));
+        let lease = ToolLease::start(json!([{"name":"echo"}]), execute, None)
+            .await
+            .unwrap();
+        let config = lease.config().clone();
+        assert_eq!(config.list().await.unwrap()[0]["name"], "echo");
+        assert_eq!(
+            config
+                .call("echo", json!({"connector":"github"}))
+                .await
+                .unwrap()["id"],
+            "fixture"
+        );
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for (token, origin) in [("wrong", false), (config.token.as_str(), true)] {
+            let mut request = client
+                .post(format!("{}/list", config.endpoint))
+                .bearer_auth(token)
+                .json(&json!({}));
+            if origin {
+                request = request.header("Origin", "http://127.0.0.1:4317");
+            }
+            assert_eq!(
+                request.send().await.unwrap().status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        drop(lease);
+        assert!(config.list().await.is_err());
+    }
+    #[tokio::test]
+    async fn lease_file_is_private_and_removed_with_the_lease() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("leases").join("bot.json");
+        let lease = fixture_lease(Some(path.clone())).await;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let config = ProxyConfig::from_lease(&path).unwrap();
+        assert_eq!(config.token, lease.config().token);
+        assert_eq!(config.list().await.unwrap()[0]["name"], "echo");
+        drop(lease);
+        assert!(!path.exists());
+    }
+    #[tokio::test]
+    async fn tool_errors_reach_the_bot_as_readable_text() {
+        let lease = fixture_lease(None).await;
+        let config = lease.config();
+        assert_eq!(
+            config.call("fail", json!({})).await.unwrap_err(),
+            "readable failure"
+        );
+        assert_eq!(
+            config.call("echo", json!({"a":1})).await.unwrap()["arguments"]["a"],
+            1
+        );
+    }
+    #[tokio::test]
+    async fn revocation_cancels_inflight_call() {
+        let lease = ToolLease::start(json!([{"name":"x"}]), slow(), None)
+            .await
+            .unwrap();
+        let config = lease.config().clone();
+        let operation = tokio::spawn(async move { config.call("x", json!({})).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(lease);
+        assert!(tokio::time::timeout(Duration::from_secs(2), operation)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err());
+    }
+    #[tokio::test]
+    async fn a_tool_not_granted_to_the_run_never_reaches_the_executor() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let execute: Executor = Arc::new(move |_, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(json!({})) })
+        });
+        let lease = ToolLease::start(json!([]), execute, None).await.unwrap();
+        assert!(lease
+            .config()
+            .call("routine_create", json!({}))
+            .await
+            .is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+    #[tokio::test]
+    async fn stop_signal_revokes_before_lease_drop() {
+        let lease = fixture_lease(None).await;
+        let (tx, stop) = watch::channel(false);
+        lease.revoke_on_stop(stop);
+        tx.send(true).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(lease.config().list().await.is_err());
+    }
+    #[test]
+    fn endpoints_are_narrow() {
+        for url in [
+            "https://evil.test",
+            "http://localhost:123",
+            "http://127.0.0.1:123/?q=x",
+            "http://127.0.0.1:123/other",
+            "http://u:p@127.0.0.1:123",
+        ] {
+            assert!(validate_endpoint(url).is_err());
+        }
+        assert!(validate_endpoint("http://127.0.0.1:123").is_ok());
+    }
+    #[test]
+    fn leases_must_match_the_generated_shape() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("l.json");
+        for lease in [
+            json!({"endpoint":"https://evil.test","token":"a".repeat(64)}),
+            json!({"endpoint":"http://127.0.0.1:1","token":"short"}),
+            json!({"token":"a".repeat(64)}),
+        ] {
+            std::fs::write(&path, lease.to_string()).unwrap();
+            assert!(ProxyConfig::from_lease(&path).is_err());
+        }
+        assert!(ProxyConfig::from_lease(&d.path().join("missing")).is_err());
+    }
+
+    #[tokio::test]
+    async fn warm_tool_lease_fails_closed_when_unarmed_and_disarms_on_guard_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let leases = dir.path().join("leases");
+        let lease = WarmToolLease::start(&leases).await.unwrap();
+        let lease_path = lease.lease_path().to_owned();
+        assert!(lease_path.exists());
+        assert!(lease_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("warm-") && n.ends_with(".json")));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&lease_path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let config = ProxyConfig::from_lease(&lease_path).unwrap();
+        assert_eq!(config.token, lease.token());
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let post_status = |path: &str, body: Value| {
+            let client = client.clone();
+            let url = format!("{}{path}", config.endpoint);
+            let token = config.token.clone();
+            async move {
+                client
+                    .post(url)
+                    .bearer_auth(token)
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
+
+        // Unarmed: /list and /call both fail closed with 403 Forbidden.
+        assert_eq!(post_status("/list", json!({})).await, StatusCode::FORBIDDEN);
+        assert_eq!(
+            post_status("/call", json!({"name":"echo","arguments":{}})).await,
+            StatusCode::FORBIDDEN
+        );
+        assert!(lease.execute("echo", json!({})).await.is_err());
+
+        // Armed via TurnGuard: /list, /call, in-process execute, and ask_permission all succeed.
+        let execute: Executor = Arc::new(|name, args| {
+            Box::pin(async move {
+                if name == crate::approvals::permission::TOOL {
+                    return Ok(
+                        json!({"behavior": if args["tool_name"] == "Bash" { "allow" } else { "deny" }}),
+                    );
+                }
+                Ok(json!({"tool": name, "args": args}))
+            })
+        });
+        let tools = json!([
+            {"name": "echo"},
+            {"name": crate::approvals::permission::TOOL}
+        ]);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        {
+            let _guard = lease.arm(tools.clone(), execute.clone(), stop_rx.clone());
+            assert_eq!(config.list().await.unwrap()[0]["name"], "echo");
+            assert_eq!(
+                config.call("echo", json!({"v": 1})).await.unwrap()["args"]["v"],
+                1
+            );
+            assert_eq!(
+                lease.execute("echo", json!({"v": 2})).await.unwrap()["args"]["v"],
+                2
+            );
+            assert!(lease.ask_permission("Bash", json!({"command": "ls"})).await);
+            assert!(!lease.ask_permission("Files", json!({})).await);
+        }
+
+        // Immediately after TurnGuard drops: /list & /call return 403 Forbidden again.
+        assert_eq!(post_status("/list", json!({})).await, StatusCode::FORBIDDEN);
+        assert_eq!(
+            post_status("/call", json!({"name":"echo","arguments":{}})).await,
+            StatusCode::FORBIDDEN
+        );
+        assert!(lease.execute("echo", json!({})).await.is_err());
+
+        // Stop signal revokes an armed turn immediately before TurnGuard drops.
+        {
+            let _guard = lease.arm(tools, execute, stop_rx);
+            assert_eq!(config.list().await.unwrap()[0]["name"], "echo");
+            stop_tx.send(true).unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert_eq!(post_status("/list", json!({})).await, StatusCode::FORBIDDEN);
+            assert_eq!(
+                post_status("/call", json!({"name":"echo","arguments":{}})).await,
+                StatusCode::FORBIDDEN
+            );
+        }
+
+        // Dropping WarmToolLease removes the warm lease file cleanly.
+        drop(lease);
+        assert!(!lease_path.exists());
+    }
+}

@@ -1,0 +1,2657 @@
+//! Workbench sheets. Only connected actions are offered.
+use super::{copy, vault};
+use crate::model::{Action, State};
+use crate::theme::{FocusHalo as _, tr};
+use genmubot_client_core::i18n::t;
+use rune::{El, ScrollSpec, TextEdit, col, el, row, text};
+use rune_kit::{ButtonVariant, ControlSize, Kit, TextInput};
+use serde_json::Value;
+
+pub mod appearance;
+pub mod connections;
+pub mod extras;
+pub mod general;
+pub mod icons;
+pub mod providers;
+pub(super) use providers::cli_upgrade_button;
+pub mod routines;
+pub mod screen;
+mod search;
+pub mod storage;
+pub mod usage;
+use appearance::appearance;
+pub(crate) use extras::{
+    ModelMenuState, chat_model_node_changed, composer_catalogue_paths, portrait_model,
+};
+use extras::{about, composer_tools};
+pub(super) use extras::{begin as begin_reply_models, model_anchor, model_menu, reply_model};
+pub(super) use extras::{composer_speed, composer_speed_menu, model_chips};
+pub use extras::{heading, heading_with};
+use general::general;
+pub(crate) use providers::provider_mark;
+use providers::providers;
+pub(super) use search::height as search_height;
+pub(super) use usage::hover as usage_hover;
+
+pub fn active_page(s: &State) -> Option<&str> {
+    s.panel
+        .as_deref()
+        .or_else(|| s.hooks.navigation().company_management_page(s))
+}
+
+pub(super) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
+    let page = active_page(s);
+    let mut layer = Vec::new();
+    s.hooks.navigation().company_overlays(s, k, &mut layer);
+    if page == Some("providers") {
+        layer = providers::overlays(s, k, view);
+    } else if page == Some(screen::PAGE) {
+        layer = screen::overlays(s, k, view);
+    } else if page == Some(routines::PAGE) {
+        layer = routines::overlays(s, k, view);
+    }
+    if !layer.is_empty() {
+        return layer;
+    }
+    if super::bot_details::showing(s) {
+        super::bot_details::overlays(s, k, view)
+    } else if s.panel.as_deref() == Some("settings") {
+        let mut layer = Vec::new();
+        general::language_select(s, k, Some(&mut layer));
+        layer
+    } else if s.panel.as_deref() == Some("appearance") {
+        let mut layers = appearance::colour_card(s, k);
+        layers.extend(general::avatar_dialog(s, k, view));
+        general::ask_select(s, k, Some(&mut layers));
+        layers
+    } else if s.panel.as_deref() == Some("account") {
+        s.hooks.navigation().account_reward_dialog(s, k, view)
+    } else if s.panel.as_deref() == Some("new-bot") {
+        let mut layer = Vec::new();
+        if team_bot(s) {
+            let _ = team_scope(s, k, Some(&mut layer));
+        } else {
+            let _ = new_bot_group(s, k, Some(&mut layer));
+            let _ = new_bot_approval(s, k, Some(&mut layer));
+            if new_bot_provider_choices(s).len() > 1 {
+                let _ = new_bot_provider(s, k, Some(&mut layer));
+            }
+        }
+        if s.new_bot_look.editing() {
+            let disabled = s.busy || s.local_chats.locked();
+            let cancel = |s: &mut State| s.new_bot_look.cancel_edit();
+            layer.extend(
+                super::bot_avatar::Dialog {
+                    look: &s.new_bot_look,
+                    choices: super::bot_avatar::Choices::Full("🤖"),
+                    disabled,
+                    edit: |s| &mut s.new_bot_look,
+                    use_robot: |_| {},
+                    close: cancel,
+                    buttons: [
+                        action(k, "bot-avatar-cancel", "取消", disabled, cancel),
+                        primary(
+                            k,
+                            "new-bot-avatar-done",
+                            "确定",
+                            disabled || !s.new_bot_look.valid(),
+                            |s| s.new_bot_look.finish_edit(),
+                        ),
+                    ],
+                    error: s.error.as_deref(),
+                }
+                .build(s, k, view),
+            );
+        }
+        layer
+    } else {
+        usage::peek(s, k)
+            .into_iter()
+            .chain(super::bot_pulls::peek(s, k, view))
+            .chain(s.hooks.navigation().company_peek_overlay(s, k, view))
+            .collect()
+    }
+}
+
+pub fn note(line: &str, k: &Kit) -> El {
+    text(tr(line))
+        .font(crate::theme::font(k, 12.0, 400.0).lh(crate::theme::line(k, 16.8)))
+        .color(k.c.text_muted)
+        .wrap_anywhere()
+}
+
+/// `.account-form`: a settings card holding a form, 10pt in.
+pub fn card(k: &Kit) -> El {
+    crate::theme::card(k).gap(8.0).padding(10.0)
+}
+
+/// A settings card of `List divided` rows.
+pub fn list(k: &Kit, rows: Vec<El>) -> El {
+    let mut card = crate::theme::card(k);
+    for (index, line) in rows.into_iter().enumerate() {
+        if index > 0 {
+            card = card.child(crate::theme::hairline(k));
+        }
+        card = card.child(line);
+    }
+    card
+}
+
+/// `.settings-row`: a 32pt ListRow, its title on the left and its control at the end.
+pub fn settings_row(label: &str, trailing: El, k: &Kit) -> El {
+    row()
+        .w_full()
+        .min_h(32.0)
+        .px(10.0)
+        .py(3.0)
+        .gap(12.0)
+        .center_y()
+        .child(general::label(label, k))
+        .child(row().grow(1.0).min_w(0.0).justify_end().child(trailing))
+}
+
+pub fn action(
+    k: &Kit,
+    key: &str,
+    label: &str,
+    disabled: bool,
+    f: impl Fn(&mut State) + 'static,
+) -> El {
+    button(
+        k,
+        key,
+        label,
+        ButtonVariant::Neutral,
+        ControlSize::Regular,
+        disabled,
+        f,
+    )
+}
+
+/// A row's own button: Button size="sm".
+pub fn small_action(
+    k: &Kit,
+    key: &str,
+    label: &str,
+    disabled: bool,
+    f: impl Fn(&mut State) + 'static,
+) -> El {
+    button(
+        k,
+        key,
+        label,
+        ButtonVariant::Neutral,
+        ControlSize::Small,
+        disabled,
+        f,
+    )
+}
+
+pub fn small_primary(
+    k: &Kit,
+    key: &str,
+    label: &str,
+    disabled: bool,
+    f: impl Fn(&mut State) + 'static,
+) -> El {
+    button(
+        k,
+        key,
+        label,
+        ButtonVariant::Submit,
+        ControlSize::Small,
+        disabled,
+        f,
+    )
+}
+
+/// A page's action key, drawn as the stage's close key is: a glyph on a rounded square, its
+/// name said on hover and to readers. The rest of a page's keys are [`quiet_action`]s.
+pub fn primary_key(
+    k: &Kit,
+    key: &str,
+    label: &str,
+    glyph: &'static rune::Icon,
+    disabled: bool,
+    f: impl Fn(&mut State) + 'static,
+) -> El {
+    let look = super::icon_key::Look::accent().disabled(disabled);
+    super::icon_key::icon_key(key, tr(label), glyph, KEY, k, look, f).help(tr(label))
+}
+
+/// A key that saves something out (a PDF, a file): the download glyph in the close key's ink,
+/// its name on hover. No page writes Export on a key.
+pub fn export_key(
+    k: &Kit,
+    key: &str,
+    label: &str,
+    disabled: bool,
+    f: impl Fn(&mut State, &mut rune::Tx) + 'static,
+) -> El {
+    let look = super::icon_key::Look::default().disabled(disabled);
+    let e = super::icon_key::icon_key(
+        key,
+        tr(label),
+        &super::icons::DOWNLOAD,
+        KEY,
+        k,
+        look,
+        |_| {},
+    )
+    .help(tr(label));
+    if disabled { e } else { e.on_press(f) }
+}
+
+/// [`primary_key`] for a press that needs the frame's [`rune::Tx`], such as a file picker.
+pub fn primary_key_tx(
+    k: &Kit,
+    key: &str,
+    label: &str,
+    glyph: &'static rune::Icon,
+    disabled: bool,
+    f: impl Fn(&mut State, &mut rune::Tx) + 'static,
+) -> El {
+    let e = primary_key(k, key, label, glyph, disabled, |_| {});
+    if disabled { e } else { e.on_press(f) }
+}
+
+/// A toolbar key beside the page's coloured one: its words, no colour of its own.
+pub fn quiet_action(
+    k: &Kit,
+    key: &str,
+    label: &str,
+    disabled: bool,
+    f: impl Fn(&mut State) + 'static,
+) -> El {
+    button(
+        k,
+        key,
+        label,
+        ButtonVariant::Ghost,
+        ControlSize::Small,
+        disabled,
+        f,
+    )
+}
+
+/// An icon key's one size, the stage's close key's: a page's action keys stand beside it.
+/// Liquid Glass UI's compact row: every key of a panel row is 32pt tall.
+pub const KEY: f32 = 32.0;
+
+/// A page toolbar's one height, the icon keys' own: its search and what rides in it line up
+/// with the keys beside them.
+pub(in crate::view) const TOOLBAR: f32 = KEY;
+
+/// A search `field` carrying at its end, behind a hairline, what narrows the same list.
+pub(in crate::view) fn filter_well(k: &Kit, field: El, focused: bool, trailing: Vec<El>) -> El {
+    let divided = !trailing.is_empty();
+    crate::theme::well(
+        k,
+        row()
+            .h(TOOLBAR)
+            .pr(2.0)
+            .gap(2.0)
+            .center_y()
+            .child(field.grow(1.0).min_w(0.0))
+            .children(divided.then(|| rune::el().w(0.5).h(16.0).fill(crate::theme::separator(k))))
+            .children(trailing),
+        focused,
+    )
+}
+
+/// [`input_well`] as a search: the magnifier first and `trailing` at its end ([`filter_well`]).
+pub fn search_well(s: &State, k: &Kit, key: &str, name: &str, trailing: Vec<El>) -> El {
+    search_well_with(s, k, key, name, trailing, |input| input)
+}
+
+/// [`search_well`], the field set up further: what Enter does, say.
+pub fn search_well_with(
+    s: &State,
+    k: &Kit,
+    key: &str,
+    name: &str,
+    trailing: Vec<El>,
+    configure: impl FnOnce(TextInput) -> TextInput,
+) -> El {
+    let current = s
+        .edits
+        .get(key)
+        .cloned()
+        .unwrap_or_else(|| TextEdit::new(""));
+    let edited = key.to_owned();
+    let field = configure(TextInput::new(&current))
+        .label(tr(name))
+        .placeholder(tr(name))
+        .width(None)
+        .height(TOOLBAR)
+        .leading_icon(&super::icons::SEARCH)
+        .on_edit(move |s: &mut State| {
+            s.edits
+                .entry(edited.clone())
+                .or_insert_with(|| TextEdit::new(""))
+        })
+        .plain()
+        .build(k);
+    // A phone has no right click: a long press opens cut, copy, paste, as [`input_well`]'s does.
+    #[cfg(target_os = "android")]
+    let field = {
+        let held = key.to_owned();
+        field.on_secondary_press(move |s: &mut State, at, _| {
+            s.edits
+                .entry(held.clone())
+                .or_insert_with(|| TextEdit::new(""));
+            super::context_menu::open(s, super::context_menu::Target::Field(held.clone()), at)
+        })
+    };
+    filter_well(k, field, current.focused, trailing).key(format!("field-{key}"))
+}
+
+pub fn primary(
+    k: &Kit,
+    key: &str,
+    label: &str,
+    disabled: bool,
+    f: impl Fn(&mut State) + 'static,
+) -> El {
+    button(
+        k,
+        key,
+        label,
+        ButtonVariant::Submit,
+        ControlSize::Regular,
+        disabled,
+        f,
+    )
+}
+
+fn button(
+    k: &Kit,
+    key: &str,
+    label: &str,
+    variant: ButtonVariant,
+    size: ControlSize,
+    disabled: bool,
+    f: impl Fn(&mut State) + 'static,
+) -> El {
+    plain(k, key, label, variant, size, disabled, f, false)
+}
+
+/// `primary` that Return presses too, from any box of its form.
+pub fn submit(
+    k: &Kit,
+    key: &str,
+    label: &str,
+    disabled: bool,
+    f: impl Fn(&mut State) + 'static,
+) -> El {
+    plain(
+        k,
+        key,
+        label,
+        ButtonVariant::Submit,
+        ControlSize::Regular,
+        disabled,
+        f,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plain(
+    k: &Kit,
+    key: &str,
+    label: &str,
+    variant: ButtonVariant,
+    size: ControlSize,
+    disabled: bool,
+    f: impl Fn(&mut State) + 'static,
+    default: bool,
+) -> El {
+    let key_el = crate::theme::Button::new(tr(label))
+        .variant(variant)
+        .control_size(size)
+        .disabled(disabled)
+        .on_press(f)
+        .build(k)
+        .key(key);
+    // A row of its own, so a column does not stretch it.
+    row().child(if default {
+        key_el.default_button()
+    } else {
+        key_el
+    })
+}
+
+pub fn field(s: &State, k: &Kit, key: &str, name: &str, initial: &str) -> El {
+    field_with(s, k, key, name, initial, |input| input)
+}
+
+/// Return in a company form submits that form, while the chat beside it can keep taking input.
+pub fn on_submit(
+    enabled: bool,
+    f: impl Fn(&mut State) + 'static,
+) -> impl Fn(&mut State, &mut rune::Tx) {
+    move |s, tx| {
+        if enabled && !tx.key_repeat() {
+            f(s);
+        }
+    }
+}
+
+pub fn field_with(
+    s: &State,
+    k: &Kit,
+    key: &str,
+    name: &str,
+    initial: &str,
+    configure: impl FnOnce(TextInput) -> TextInput,
+) -> El {
+    col()
+        .w_full()
+        .gap(4.0)
+        .child(
+            text(tr(name))
+                .font(crate::theme::font(k, 12.0, 500.0))
+                .color(k.c.text_weak),
+        )
+        .child(input_well(s, k, key, name, initial, configure))
+}
+
+pub fn input_well(
+    s: &State,
+    k: &Kit,
+    key: &str,
+    name: &str,
+    initial: &str,
+    configure: impl FnOnce(TextInput) -> TextInput,
+) -> El {
+    let current = s
+        .edits
+        .get(key)
+        .cloned()
+        .unwrap_or_else(|| TextEdit::new(initial));
+    let initial = initial.to_string();
+    let field_key = format!("field-{key}");
+    let key = key.to_owned();
+    #[cfg(target_os = "android")]
+    let (held_key, held_initial) = (key.clone(), initial.clone());
+    let input = TextInput::new(&current)
+        .label(tr(name))
+        .width(None)
+        .height(32.0)
+        .on_edit(move |s: &mut State| {
+            s.edits
+                .entry(key.to_owned())
+                .or_insert_with(|| TextEdit::new(&initial))
+        });
+    let field =
+        crate::theme::well(k, configure(input).plain().build(k), current.focused).key(field_key);
+    #[cfg(target_os = "android")]
+    let field = field.on_secondary_press(move |s: &mut State, at, _| {
+        s.edits
+            .entry(held_key.clone())
+            .or_insert_with(|| TextEdit::new(&held_initial));
+        super::context_menu::open(s, super::context_menu::Target::Field(held_key.clone()), at)
+    });
+    field
+}
+
+pub fn value(s: &State, key: &str, fallback: &str) -> String {
+    s.edits
+        .get(key)
+        .map(|edit| edit.text.clone())
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
+/// Opens the native OS folder dialog on desktop platforms and passes the chosen folder to `apply`.
+pub fn pick_folder(
+    s: &mut State,
+    tx: &mut rune::Tx,
+    title: &str,
+    apply: impl FnOnce(&mut State, std::path::PathBuf) + 'static,
+) {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    if !s.fixture && s.file_picker.is_none() {
+        let future = rfd::AsyncFileDialog::new()
+            .set_title(tr(title))
+            .pick_folder();
+        crate::view::composer_attachments::native_picker(
+            s,
+            tx,
+            async move { future.await.map(|folder| vec![folder.path().to_path_buf()]) },
+            move |s, folders| {
+                if let Some(folder) = folders.into_iter().next() {
+                    apply(s, folder);
+                }
+            },
+        );
+    }
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    let _ = (s, tx, title, apply);
+}
+
+pub(super) fn tools_menu(s: &State) -> super::menu::Menu {
+    composer_tools(s)
+}
+
+/// Escape inside the sheet: first puts away a question or card the page asked, then the sheet.
+pub fn step_back(s: &mut State) -> bool {
+    if vault::dismiss_personal_form(s) {
+        return true;
+    }
+    if s.panel.as_deref() == Some("bot-menu") && s.bot_menu.moving {
+        s.bot_menu.moving = false;
+        s.bot_menu.confirm_delete_group = None;
+        return true;
+    }
+    if s.panel.as_deref() == Some(routines::PAGE) && routines::step_back(s) {
+        return true;
+    }
+    if s.panel.as_deref() == Some(storage::PAGE) && {
+        let hooks = std::sync::Arc::clone(&s.hooks);
+        hooks.navigation().primary_server_step_back(s)
+    } {
+        return true;
+    }
+    let before = s.edits.len();
+    let had_confirm = s.backup_delete_confirm.take().is_some();
+    let had_budget_edit = std::mem::take(&mut s.usage.budget_editing);
+    if had_budget_edit {
+        s.usage.budget_error = None;
+    }
+    appearance::close_colour_card(s);
+    {
+        let hooks = std::sync::Arc::clone(&s.hooks);
+        hooks.navigation().team_put_away_questions(s);
+    }
+    s.edits.remove(storage::PICKED);
+    s.edits.remove(super::SELECT_OPEN);
+    connections::put_away_questions(s) || had_confirm || had_budget_edit || s.edits.len() != before
+}
+
+pub fn close(s: &mut State) {
+    match s.panel.as_deref() {
+        Some("emoji-picker") => return super::emoji_picker::close(s),
+        Some("room") => return super::room::close(s),
+        Some("repository-picker") => return super::repositories::reset(s),
+        Some("composer-model") => s.model_menu = Default::default(),
+        Some("mail") => s.mail.hide(),
+        Some(super::mail::CARD) => return super::mail::close_card(s),
+        Some(super::space::CARD) => return super::space::close_card(s),
+        Some("content") => return super::content::close(s),
+        Some(super::connector_widget::pull::CARD) => {
+            return super::connector_widget::pull::close(s);
+        }
+        Some(super::connector_widget::notion::CARD) => {
+            return super::connector_widget::notion::close(s);
+        }
+        Some(super::connector_widget::calendar::CARD) => {
+            return super::connector_widget::calendar::close(s);
+        }
+        Some("account" | "appearance") => {
+            let hooks = std::sync::Arc::clone(&s.hooks);
+            hooks.session().account_reset(s);
+        }
+        Some(OWNED_TEAMS_PAGE) => {
+            let hooks = std::sync::Arc::clone(&s.hooks);
+            hooks.navigation().team_cards_put_away(s);
+            choose_owned_team_settings(s, None);
+        }
+        Some("providers") => providers::clear_node_edits(s),
+        Some(vault::PERSONAL_PAGE) => vault::discard_personal(s),
+        Some(routines::PAGE) => routines::close(s),
+        Some("search") => s.close_search(),
+        Some("bot-menu") => {
+            s.bot_menu.moving = false;
+            s.bot_menu.confirm_delete_group = None;
+        }
+        Some("message-tools") => s.message_menu = None,
+        Some(super::conversation::SEND_MENU) => s.menu_at = None,
+        Some(super::conversation::THREAD_MENU) => s.thread_rename = None,
+        Some(super::island_dock::MENU) => {
+            s.menu_at = None;
+            super::island_dock::close_popup(s);
+        }
+        Some(super::connector_widget::pull::BOT_MENU) => {
+            return super::connector_widget::pull::close_bot_menu(s);
+        }
+        Some(super::context_menu::PANEL) => {
+            s.context_menu = None;
+            s.menu_at = None;
+            s.panel = s.menu_over.take();
+            return;
+        }
+        Some(super::conversation::CLOSE_THREAD_PANEL) => {
+            if s.busy {
+                return;
+            }
+            s.closing_thread = None;
+        }
+        Some("new-bot") => {
+            if s.local_chats.locked() {
+                return;
+            }
+            s.local_chats.close();
+            s.new_bot_look = Default::default();
+            s.edits.retain(|key, _| !key.starts_with("new-bot-"));
+            s.edits.remove(super::SELECT_OPEN);
+        }
+        _ => {}
+    }
+    // A question left open goes with the sheet, so Escape never has a hidden one to put away.
+    {
+        let hooks = std::sync::Arc::clone(&s.hooks);
+        hooks.navigation().primary_server_clear(s);
+    }
+    step_back(s);
+    s.panel = None;
+    s.edits.remove("settings-mobile-reading");
+}
+
+pub fn open_account(s: &mut State) {
+    let status = s.hooks.session().account_status_path();
+    open(s, "account", status);
+}
+
+pub const BILLING_PAGE: &str = "billing";
+pub const OWNED_TEAMS_PAGE: &str = "owned-teams";
+pub const OWNED_TEAMS: &str = "/desktop-setup/teams";
+
+pub fn owned_team_nodes_path(id: &str) -> String {
+    format!("{OWNED_TEAMS}/{}/nodes", crate::composition::encode(id))
+}
+
+pub fn reads_owned_team_nodes(path: &str) -> bool {
+    path.strip_prefix(OWNED_TEAMS)
+        .and_then(|tail| tail.strip_prefix('/'))
+        .and_then(|tail| tail.strip_suffix("/nodes"))
+        .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+}
+
+pub fn remove_owned_team_from_directory(directory: &mut Value, id: &str) {
+    if let Some(teams) = directory["teams"].as_array_mut() {
+        teams.retain(|team| team["id"] != id);
+    }
+    if directory["current"] == id {
+        directory["current"] = Value::Null;
+    }
+}
+
+pub fn manages_owned_teams(s: &State) -> bool {
+    s.team()
+        .is_none_or(|team| team["user"] == "owner" && team["guest"] != true)
+}
+
+pub(super) fn shows_owned_team_management(s: &State) -> bool {
+    s.hooks.navigation().shows_owned_team_management()
+        && (s
+            .panel_cache
+            .get(OWNED_TEAMS)
+            .and_then(|directory| directory["teams"].as_array())
+            .is_some_and(|teams| !teams.is_empty())
+            || s.hooks.navigation().has_team_billing(s))
+}
+
+pub fn open_owned_teams(s: &mut State) {
+    super::stage::close(s);
+    s.panel_cache.remove(OWNED_TEAMS);
+    open(s, OWNED_TEAMS_PAGE, Some(OWNED_TEAMS));
+}
+
+pub fn choose_owned_team_settings(s: &mut State, id: Option<String>) {
+    let hooks = std::sync::Arc::clone(&s.hooks);
+    hooks.navigation().set_owned_team_settings(s, id);
+}
+
+/// The first-run server chooser opens available teams and lets the owner resume a reserved deletion.
+pub(crate) fn owned_team_rows(
+    k: &Kit,
+    directory: &Value,
+    busy: bool,
+    select: fn(&mut State, Option<String>),
+    retry_deletion: fn(&mut State, String, bool),
+) -> El {
+    let mut rows = Vec::new();
+    for team in directory["teams"].as_array().into_iter().flatten() {
+        let (Some(id), Some(name)) = (team["id"].as_str(), team["name"].as_str()) else {
+            continue;
+        };
+        let online = team["host"]["online"] == true;
+        let deleting = team["deleting"] == true;
+        let action = if deleting {
+            let key = format!("owned-team-retry-deletion-{id}");
+            let id = id.to_owned();
+            // The relay reserves the team only after the initial deletion was confirmed.
+            (!super::quota::PHONE).then(|| {
+                small_action(k, &key, "删除团队", busy, move |s| {
+                    retry_deletion(s, id.clone(), online)
+                })
+            })
+        } else {
+            let id = id.to_owned();
+            let connect = small_action(
+                k,
+                &format!("owned-team-open-{id}"),
+                "连接",
+                busy || !online,
+                move |s| select(s, Some(id.clone())),
+            );
+            // A greyed key says why when the pointer rests on it.
+            Some(if online {
+                connect
+            } else {
+                row()
+                    .help(tr(owned_team_server_status(team)))
+                    .child(connect)
+            })
+        };
+        rows.push(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .padding(8.0)
+                .child(super::copy(name, k).grow(1.0).min_w(0.0))
+                .children(action),
+        );
+    }
+    list(k, rows)
+}
+
+pub(crate) fn confirm_offline_team_removal(
+    s: &State,
+    k: &Kit,
+    name: &str,
+    cancel: impl Fn(&mut State) + 'static,
+    accept: impl Fn(&mut State) + 'static,
+) -> El {
+    use super::confirm_dialog::{Confirm, consequence};
+    let title = t("删除「{0}」？", &[name]);
+    let details = tr(
+        "团队服务器现在连不上，上面的资料不会被清空，需要你自己到那台机器上删除。这个团队会从账号里删除，无法恢复。",
+    );
+    Confirm {
+        title: &title,
+        body: consequence(k, details),
+        confirm: &tr("删除团队"),
+        danger: true,
+        busy: false,
+        blocked: false,
+        cancel_key: "onboarding-team-delete-cancel",
+        confirm_key: "onboarding-team-delete-confirm",
+    }
+    .build(s, k, cancel, accept)
+    .role("alertdialog")
+    .label(title)
+}
+
+pub fn owned_team_server_status(team: &Value) -> &'static str {
+    if team["host"].is_null() {
+        "未连接服务器"
+    } else if team["host"]["online"] == true {
+        "在线"
+    } else {
+        "团队服务器不在线"
+    }
+}
+
+pub(crate) fn owned_team_server_settings(
+    s: &State,
+    k: &Kit,
+    directory: &Value,
+    busy: bool,
+    refresh: fn(&mut State),
+) -> Option<El> {
+    let id = s.hooks.navigation().owned_team_settings(s)?;
+    let team = directory["teams"]
+        .as_array()?
+        .iter()
+        .find(|team| team["id"] == id && team["deleting"] != true)?;
+    let name = team["name"].as_str().unwrap_or_default();
+    let host = &team["host"];
+    let replace = !host.is_null();
+    let back = small_action(k, "owned-team-settings-back", "返回", false, |s| {
+        choose_owned_team_settings(s, None);
+    });
+    let refresh = small_action(k, "owned-team-server-refresh", "刷新", busy, refresh);
+    Some(
+        col()
+            .w_full()
+            .gap(10.0)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.0)
+                    .child(back)
+                    .child(super::copy(name, k).grow(1.0).min_w(0.0))
+                    .child(refresh),
+            )
+            .child(settings_row(
+                "团队服务器",
+                row()
+                    .center_y()
+                    .flex_wrap()
+                    .gap(6.0)
+                    .children(host["name"].as_str().map(|name| super::copy(name, k)))
+                    .child(text(tr(owned_team_server_status(team))).color(k.c.text_muted)),
+                k,
+            ))
+            .child(owned_team_server_binding(s, k, id, replace)),
+    )
+}
+
+pub fn owned_team_server_binding(s: &State, k: &Kit, id: &str, replace: bool) -> El {
+    use super::copy_field::copy_field;
+    let explanation = |message| super::copy(tr(message), k).color(k.c.text_muted);
+    col()
+        .w_full()
+        .gap(10.0)
+        .child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(general::label("团队 ID", k))
+                .child(copy_field(
+                    s,
+                    k,
+                    &format!("owned-team-id-{id}"),
+                    "团队 ID",
+                    id,
+                )),
+        )
+        .child(heading(
+            k,
+            if replace {
+                "更换服务器"
+            } else {
+                "绑定服务器"
+            },
+            None,
+        ))
+        .children(replace.then(|| {
+            explanation("先备份并停止旧服务器，再在新服务器恢复该团队的数据。团队 ID 保持不变。")
+        }))
+        .child(explanation("在新服务器的部署目录中，把下方配置填入 .env。"))
+        .child(copy_field(
+            s,
+            k,
+            "owned-team-server-config",
+            "服务器配置",
+            &format!("GENMUBOT_TEAM_COMPANY={id}"),
+        ))
+        .child(explanation(
+            "使用团队所有者的 GenmuID 登录，然后启动服务。服务上线后点刷新。",
+        ))
+        .children(
+            replace.then(|| explanation("如果已从备份恢复原入口的登录信息，可以直接启动服务。")),
+        )
+        .child(copy_field(
+            s,
+            k,
+            "owned-team-server-login",
+            "登录命令",
+            "docker compose run --rm --no-deps entry team login",
+        ))
+        .child(copy_field(
+            s,
+            k,
+            "owned-team-server-start",
+            "启动命令",
+            "docker compose up -d",
+        ))
+}
+
+pub fn open_personal_vault(s: &mut State) {
+    if vault::personal_available(s) {
+        open(s, vault::PERSONAL_PAGE, Some(vault::PERSONAL_PATH));
+    }
+}
+
+pub fn open(s: &mut State, panel: &str, path: Option<&str>) {
+    if panel == vault::PERSONAL_PAGE && super::stage::shows(s, super::stage::COMPANY) {
+        super::stage::close(s);
+    }
+    if s.panel.as_deref() == Some(vault::PERSONAL_PAGE) && panel != vault::PERSONAL_PAGE {
+        vault::discard_personal(s);
+    }
+    if s.panel.as_deref() == Some(routines::PAGE) && panel != routines::PAGE {
+        routines::close(s);
+    }
+    if panel == "providers" {
+        let hooks = std::sync::Arc::clone(&s.hooks);
+        if hooks.navigation().open_company_providers(s) {
+            return;
+        }
+    }
+    s.edits.remove(super::sidebar::SIGN_OUT_CONFIRM);
+    s.mail.cancel_assistant();
+    {
+        let hooks = std::sync::Arc::clone(&s.hooks);
+        hooks.navigation().account_leave_team(s);
+    }
+    if panel != "providers" {
+        s.edits.remove(providers::OPENCODE_KEY);
+    }
+    {
+        let hooks = std::sync::Arc::clone(&s.hooks);
+        if hooks.session().account_active(s) != (panel == "account")
+            || (s.panel.as_deref() == Some("appearance")) != (panel == "appearance")
+        {
+            hooks.session().account_reset(s);
+        }
+    }
+    if matches!(s.panel.as_deref(), Some("mail" | "mail-card")) && s.panel.as_deref() != Some(panel)
+    {
+        s.mail.hide();
+    }
+    if panel == "mail" {
+        super::mail::open_settings(s);
+    }
+    if panel == storage::PAGE {
+        s.panel_cache.remove(storage::PATH);
+        s.dispatch(Action::ReadPanel("/settings".into()));
+        if s.team().is_none() {
+            s.dispatch(Action::ReadPanel(storage::BACKUPS.into()));
+        }
+    }
+    if panel == storage::PAGE && storage::personal_desktop(s) {
+        let hooks = std::sync::Arc::clone(&s.hooks);
+        hooks.navigation().on_storage_panel_opened(s);
+    } else if panel != storage::PAGE {
+        let hooks = std::sync::Arc::clone(&s.hooks);
+        hooks.navigation().primary_server_clear(s);
+    }
+    {
+        let hooks = std::sync::Arc::clone(&s.hooks);
+        hooks.navigation().team_cards_put_away(s);
+    }
+    choose_owned_team_settings(s, None);
+    super::bot_pulls::dismiss(s);
+    s.panel = Some(panel.to_string());
+    s.panel_data = Value::Null;
+    // What went wrong on the last page is not this one's to show.
+    s.error = None;
+    s.edits
+        .insert("settings-mobile-reading".into(), TextEdit::new("on"));
+    if panel == BILLING_PAGE {
+        let hooks = std::sync::Arc::clone(&s.hooks);
+        hooks.navigation().billing_read(s);
+    } else if let Some(path) = path {
+        s.dispatch(Action::ReadPanel(path.to_string()));
+        if panel == "providers"
+            && cfg!(any(target_os = "macos", target_os = "windows"))
+            && !s.panel_cache.contains_key(crate::model::USAGE_LIMITS)
+        {
+            s.dispatch(Action::ReadPanel(crate::model::USAGE_LIMITS.into()));
+        }
+    } else if panel == "appearance" {
+        let hooks = std::sync::Arc::clone(&s.hooks);
+        hooks.navigation().on_appearance_panel_opened(s);
+    }
+}
+
+fn title(panel: &str) -> &str {
+    match panel {
+        "account" => "订阅",
+        OWNED_TEAMS_PAGE => "管理团队",
+        "appearance" => "外观",
+        "providers" => "模型供应商",
+        vault::PERSONAL_PAGE => "保险箱",
+        "usage" => "用量",
+        routines::PAGE => "自动化中心",
+        super::conversation::READINESS_PANEL => "检查开发环境",
+        super::conversation::COMPUTER_GRANTS_PANEL => super::conversation::COMPUTER_GRANTS_TITLE,
+        "mail" => "邮箱",
+        "about" => "关于",
+        storage::PAGE => "存放位置",
+        BILLING_PAGE => "账单",
+        screen::PAGE => "远程屏幕",
+        _ => "通用",
+    }
+}
+
+pub(super) fn is_settings_page(page: &str) -> bool {
+    matches!(
+        page,
+        "settings"
+            | "appearance"
+            | "providers"
+            | vault::PERSONAL_PAGE
+            | "mail"
+            | "account"
+            | "about"
+            | storage::PAGE
+            | BILLING_PAGE
+            | OWNED_TEAMS_PAGE
+    )
+}
+
+type BackAction = (&'static str, fn(&mut State));
+
+pub fn subpage_back(s: &State, page: &str, _narrow: bool) -> Option<BackAction> {
+    let (key, back): (_, fn(&mut State)) = match page {
+        "account" => (s.hooks.navigation().account_back_key(s), |s: &mut State| {
+            let hooks = std::sync::Arc::clone(&s.hooks);
+            hooks.navigation().account_back(s);
+        }),
+        routines::PAGE => (routines::back_key(s), routines::close_form),
+        "providers" => (providers::back_key(s), |s| {
+            providers::close_more_menu(s);
+            s.edits.remove("providers-open");
+        }),
+        _ => return s.hooks.navigation().management_subpage_back(s, page),
+    };
+    key.map(|key| (key, back))
+}
+
+/// Above the scroll view, so an error stays visible when the form is far down the page.
+pub fn page_alert(s: &State, k: &Kit, padding: f32) -> Option<El> {
+    s.error.as_ref().map(|error| {
+        el().w_full()
+            .px(padding)
+            .pb(8.0)
+            .child(super::notice::danger(k, error))
+    })
+}
+
+/// The sheet occupies the modal's own size; its content alone scrolls.
+pub fn panel(s: &State, k: &Kit, width: f32) -> El {
+    let page = s.panel.as_deref().unwrap_or("settings");
+    if page == "search" {
+        return search::panel(s, k);
+    }
+    if page == "emoji-picker" {
+        return super::emoji_picker::panel(s, k, width);
+    }
+    if page == super::conversation::CLOSE_THREAD_PANEL {
+        return super::conversation::close_thread_panel(s, k);
+    }
+    if page == "message-tools" {
+        return super::timeline::tools_panel(s, k);
+    }
+    if page == "bot-settings" {
+        return super::bot_details::panel(s, k);
+    }
+    if page == "bot-menu" {
+        return super::bot_menu::panel(s, k);
+    }
+    if page == "room" {
+        return super::room::panel(s, k);
+    }
+    if page == super::quota::KEEP {
+        return super::quota::keep_panel(s, k);
+    }
+    if page == "repository-picker" {
+        return super::repositories::panel(s, k);
+    }
+    if page == "new-bot" {
+        return new_bot(s, k);
+    }
+    let mobile = width <= 760.0;
+    let viewport = width / crate::theme::zoom(s);
+    // The desktop shows Manage teams on its own, also when a narrow window opens it from
+    // settings. Phones keep it inside settings.
+    let desktop_teams =
+        page == OWNED_TEAMS_PAGE && !cfg!(any(target_os = "ios", target_os = "android"));
+    let settings = is_settings_page(page)
+        && !desktop_teams
+        && (mobile || !matches!(page, "account" | OWNED_TEAMS_PAGE));
+    let pane_width = if mobile {
+        viewport
+    } else {
+        760.0_f32.min(viewport - 40.0) - if settings { 176.5 } else { 0.0 }
+    };
+    let mut header = row()
+        .key("settings-page-header")
+        .w_full()
+        .h(44.0)
+        .pr(8.0)
+        .gap(4.0)
+        .center_y();
+    // A page under the account page goes back one page; the phone's list is the top one.
+    let under = subpage_back(s, page, mobile);
+    header = header.pl(if mobile || under.is_some() { 8.0 } else { 20.0 });
+    if under.is_some() || (mobile && settings) {
+        header = header.child(super::icon_button(
+            under.map_or("settings-back", |(key, _)| key),
+            tr(if under.is_some() {
+                "返回"
+            } else {
+                "设置页面列表"
+            }),
+            &super::icons::ARROW_LEFT,
+            28.0,
+            k,
+            move |s: &mut State| {
+                if let Some((_, back)) = under {
+                    return back(s);
+                }
+                if s.panel.as_deref() == Some("mail") {
+                    s.mail.hide();
+                }
+                if s.panel.as_deref() == Some(vault::PERSONAL_PAGE) {
+                    vault::discard_personal(s);
+                }
+                if s.panel.as_deref() == Some(OWNED_TEAMS_PAGE) {
+                    let hooks = std::sync::Arc::clone(&s.hooks);
+                    hooks.navigation().team_cards_put_away(s);
+                    choose_owned_team_settings(s, None);
+                }
+                {
+                    let hooks = std::sync::Arc::clone(&s.hooks);
+                    if hooks.navigation().account_plan_page(s) {
+                        hooks.session().account_reset(s);
+                    }
+                }
+                s.edits.remove(providers::OPENCODE_KEY);
+                s.edits.remove("settings-mobile-reading");
+            },
+        ));
+    }
+    let page_title = if page == "providers" {
+        providers::header_title(s).unwrap_or_else(|| tr(title(page)))
+    } else {
+        tr(
+            match s
+                .hooks
+                .navigation()
+                .account_header_title(s)
+                .filter(|_| page == "account")
+            {
+                Some(account_title) => account_title,
+                None if page == screen::PAGE && screen::for_bot(s) => "终端",
+                None if page == screen::PAGE && screen::for_virtual(s) => "虚拟浏览器",
+                None => title(page),
+            },
+        )
+    };
+    header = header.child(
+        text(page_title)
+            .font(crate::theme::title_font(s, k))
+            .color(k.c.text_base)
+            .grow(1.0),
+    );
+    if page == "usage"
+        && let Some(status) = usage::scan_status(s, k)
+    {
+        header = header.child(status);
+    }
+    // A window with room past the narrow sheet can widen it; a phone's is the screen already.
+    if page == "usage" && !mobile && width / crate::theme::zoom(s) - 40.0 > usage::SHEET + 40.0 {
+        let (label, glyph) = usage::wide_key(s);
+        header = header.child(super::icon_button(
+            "usage-wide",
+            label,
+            glyph,
+            28.0,
+            k,
+            usage::toggle_wide::<State>,
+        ));
+    }
+    if page == vault::PERSONAL_PAGE && vault::personal_available(s) {
+        header = header.child(vault::personal_tools(s, k, pane_width < 520.0));
+    }
+    if page == "providers" {
+        header = header.children(providers::computer_select(s, k));
+    }
+    if page == screen::PAGE && !mobile {
+        header = header.child(super::full_key(s, k));
+    }
+    if page == routines::PAGE {
+        header = header.child(routines::header_actions(s, k));
+    }
+    header = header.child(super::icon_button(
+        "panel-close",
+        tr(if settings {
+            "关闭设置"
+        } else {
+            "关闭面板"
+        }),
+        &super::icons::X,
+        28.0,
+        k,
+        close,
+    ));
+    let content = match page {
+        "account" => s.hooks.navigation().account_page(s, k),
+        OWNED_TEAMS_PAGE => s.hooks.navigation().team_cards_page(s, k, mobile),
+        "appearance" => appearance(s, k, width <= 1040.0, !mobile),
+        "providers" => providers(s, k, mobile),
+        vault::PERSONAL_PAGE => vault::personal_page(s, k),
+        "usage" => {
+            let viewport = width / crate::theme::zoom(s);
+            let dialog = if mobile {
+                viewport
+            } else {
+                (viewport - 40.0).min(usage::sheet(s))
+            };
+            // Less .panel-body's padding on both sides.
+            usage::panel(s, k, (dialog - if mobile { 24.0 } else { 40.0 }).max(1.0))
+        }
+        "about" => about(s, k),
+        super::conversation::READINESS_PANEL => s
+            .bots
+            .iter()
+            .find(|bot| bot["id"].as_str() == s.selected.as_deref() && crate::model::chat_only(bot))
+            .and_then(|bot| super::bot_details::development_readiness(s, k, bot))
+            .unwrap_or_else(|| note("暂无记录", k)),
+        super::conversation::COMPUTER_GRANTS_PANEL => {
+            super::bot_details::team_computer_grants(s, k)
+        }
+        storage::PAGE => storage::page(s, k),
+        BILLING_PAGE => s.hooks.navigation().billing_page(s, k),
+        screen::PAGE => screen::page(s, k),
+        routines::PAGE => routines::page(s, k),
+        "mail" => super::mail::settings_panel(s, k),
+        _ => general(s, k),
+    };
+    let page_content = col()
+        .key("settings-page")
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .child(header)
+        .children(
+            (page != "usage" || s.usage.error.as_deref() != s.error.as_deref())
+                .then(|| page_alert(s, k, if mobile { 12.0 } else { 20.0 }))
+                .flatten(),
+        );
+    let page_content = if page == "usage" {
+        page_content.child(usage::ranges(s, k))
+    } else {
+        page_content
+    };
+    // The Stripe page is a native view over its slot: it fills the page and scrolls by itself.
+    let paying = (page == "account")
+        .then(|| s.hooks.navigation().account_pay_page(s, k, mobile))
+        .flatten();
+    let page_content = page_content.child(paying.unwrap_or_else(|| {
+        super::parts::scrollbar(
+            k,
+            col()
+                .key("settings-page-scroll")
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(
+                    col()
+                        .key("panel-body")
+                        .w_full()
+                        .pt(if mobile { 4.0 } else { 2.0 })
+                        .px(if mobile { 12.0 } else { 20.0 })
+                        .pb(if mobile { 16.0 } else { 20.0 })
+                        .gap(16.0)
+                        .child(content),
+                ),
+        )
+    }));
+    // Small print at the card's lower right, under whatever the page scrolls.
+    let page_content = page_content.children(
+        (page == "account")
+            .then(|| s.hooks.navigation().account_legal(s, k))
+            .flatten(),
+    );
+    let page_content = super::motion::settings_page(s, page, page_content, settings && !mobile);
+    if !settings {
+        return page_content.key("settings-sheet");
+    }
+    if mobile {
+        if s.edits
+            .get("settings-mobile-reading")
+            .is_some_and(|e| e.text == "on")
+        {
+            page_content.key("settings-sheet")
+        } else {
+            settings_nav(s, page, k, true).key("settings-sheet")
+        }
+    } else {
+        row()
+            .key("settings-sheet")
+            .min_h(0.0)
+            .child(settings_nav(s, page, k, false))
+            // .settings-nav's border-right.
+            .child(el().w(0.5).h_full().fill(crate::theme::separator(k)))
+            .child(page_content)
+    }
+}
+
+type NavEntry = (
+    &'static str,
+    &'static str,
+    Option<&'static str>,
+    &'static rune::Icon,
+);
+
+fn settings_entries(s: &State, mobile: bool) -> Vec<NavEntry> {
+    let mut personal: Vec<NavEntry> = Vec::new();
+    // On a desktop the Genmu account opens from the avatar's menu; a team member has none.
+    if s.hooks.navigation().shows_account_entry() && mobile && s.team().is_none() {
+        personal.push(("account", "订阅", Some("/genmu"), &super::icons::CARD));
+    }
+    let handheld = cfg!(any(target_os = "ios", target_os = "android"));
+    if s.hooks.navigation().shows_owned_team_management()
+        && mobile
+        && (handheld || super::island_dock::narrow(s))
+        && manages_owned_teams(s)
+        && (s.team().is_some() || shows_owned_team_management(s))
+    {
+        personal.push((
+            OWNED_TEAMS_PAGE,
+            "管理团队",
+            Some(OWNED_TEAMS),
+            &icons::USERS_GROUP,
+        ));
+    }
+    personal.push((
+        "settings",
+        "通用",
+        Some("/settings"),
+        &super::icons::SLIDERS_HORIZONTAL,
+    ));
+    personal.push(("appearance", "外观", None, &icons::PALETTE));
+    if s.hooks.navigation().billing_available(s) {
+        personal.push((BILLING_PAGE, "账单", None, &icons::FILE_TEXT));
+    }
+    if s.team().is_none() {
+        personal.push(("providers", "模型供应商", Some("/providers"), &icons::BOXES));
+    }
+    if vault::personal_available(s) {
+        personal.push((
+            vault::PERSONAL_PAGE,
+            "保险箱",
+            Some(vault::PERSONAL_PATH),
+            &icons::SHIELD_CHECK,
+        ));
+    }
+    personal.push(("mail", "邮箱", None, &icons::MAIL));
+    // Downloads and the primary's own folder: a desktop's.
+    if cfg!(not(any(target_os = "ios", target_os = "android"))) {
+        personal.push((storage::PAGE, "存放位置", None, &super::icons::ARCHIVE));
+    }
+    personal.push(("about", "关于", Some("/settings"), &icons::BOT));
+    personal
+}
+
+fn settings_nav(s: &State, current: &str, k: &Kit, mobile: bool) -> El {
+    let mut nav = if mobile {
+        col().w_full().h_full().gap(1.0)
+    } else {
+        col().w(176.0).h_full().gap(1.0)
+    }
+    .key("settings-navigation")
+    .role("navigation")
+    .label(tr("设置页面"))
+    .padding(if mobile { 12.0 } else { 8.0 })
+    .pt(if mobile { 8.0 } else { 10.0 })
+    .fill(if mobile {
+        rune::Color::TRANSPARENT
+    } else {
+        crate::theme::tint(k)
+    });
+    let heading = text(tr("设置"))
+        .font(crate::theme::title_font(s, k).lh(crate::theme::line(k, 23.8)))
+        .color(k.c.text_base)
+        .pl(8.0)
+        .pt(if mobile { 17.0 } else { 5.0 })
+        .pb(11.0);
+    nav = nav.child(if mobile {
+        row()
+            .w_full()
+            .gap(8.0)
+            .items_start()
+            .child(heading.grow(1.0))
+            .child(
+                super::icon_button(
+                    "panel-close",
+                    tr("关闭设置"),
+                    &super::icons::X,
+                    28.0,
+                    k,
+                    close,
+                )
+                .mt(8.0),
+            )
+    } else {
+        heading
+    });
+
+    let mut deferred_about = None;
+    for (page, name, path, glyph) in settings_entries(s, mobile) {
+        if mobile && page == "about" {
+            deferred_about = Some((page, name, path, glyph));
+            continue;
+        }
+        nav = nav.child(
+            super::nav_row(
+                k,
+                format!("settings-{page}"),
+                &tr(name),
+                glyph,
+                current == page && !mobile,
+                if mobile { MOBILE_ROW } else { 32.0 },
+            )
+            .role("button")
+            .on_press(move |s: &mut State| open(s, page, path)),
+        );
+    }
+    if mobile {
+        let mobile_entries: Vec<_> = super::sidebar::ENTRIES
+            .iter()
+            .filter(|entry| {
+                super::sidebar::has_entry(s, entry.0) && !matches!(entry.0, "account" | "settings")
+            })
+            .collect();
+        if !mobile_entries.is_empty() {
+            nav = nav.child(
+                text(tr("工作台"))
+                    .font(crate::theme::font(k, 12.0, 500.0))
+                    .color(k.c.text_muted)
+                    .px(12.0)
+                    .pt(10.0)
+                    .pb(2.0),
+            );
+        }
+        // What the desktop's avatar menu holds besides these pages: a phone, or a narrow desktop
+        // window, has no such menu.
+        for &&(id, name, _) in &mobile_entries {
+            nav = nav.child(
+                super::nav_row(
+                    k,
+                    format!("settings-{id}"),
+                    &tr(name),
+                    super::sidebar::entry_icon(id),
+                    false,
+                    MOBILE_ROW,
+                )
+                .role("button")
+                .disabled(super::sidebar::entry_off(s, id))
+                .on_press(move |s: &mut State| super::sidebar::open_entry(s, id)),
+            );
+            if id == "usage" {
+                nav = nav.child(
+                    super::nav_row(
+                        k,
+                        "settings-routines",
+                        &tr("自动化中心"),
+                        &icons::CALENDAR_CLOCK,
+                        false,
+                        MOBILE_ROW,
+                    )
+                    .role("button")
+                    .disabled(!s.ready)
+                    .on_press(routines::open),
+                );
+            }
+        }
+        let has_tail = deferred_about.is_some()
+            || providers::cli_upgrade(s).is_some()
+            || super::sidebar::can_sign_out(s);
+        if !mobile_entries.is_empty() && has_tail {
+            nav = nav.child(col().w_full().py(6.0).child(crate::theme::hairline(k)));
+        }
+        if let Some((page, name, path, glyph)) = deferred_about {
+            nav = nav.child(
+                super::nav_row(
+                    k,
+                    format!("settings-{page}"),
+                    &tr(name),
+                    glyph,
+                    false,
+                    MOBILE_ROW,
+                )
+                .role("button")
+                .on_press(move |s: &mut State| open(s, page, path)),
+            );
+        }
+        if let Some((title, ready)) = providers::cli_upgrade(s) {
+            nav = nav.child(
+                super::nav_row(
+                    k,
+                    "settings-cli-upgrade",
+                    &title,
+                    &super::icons::DOWNLOAD,
+                    false,
+                    MOBILE_ROW,
+                )
+                .role("button")
+                .disabled(!ready)
+                .on_press(providers::start_cli_upgrade),
+            );
+        }
+        // And what the avatar's menu ends with.
+        if super::sidebar::can_sign_out(s) {
+            nav = nav.child(
+                super::nav_row(
+                    k,
+                    "settings-signout",
+                    &super::sidebar::sign_out_name(s),
+                    &super::icons::LOG_OUT,
+                    false,
+                    MOBILE_ROW,
+                )
+                .role("button")
+                .disabled(!s.ready || s.busy)
+                .on_press(super::sidebar::sign_out),
+            );
+        }
+    }
+    // A team admin's list runs past a short screen or window: it scrolls.
+    super::parts::bare_scrollbar(
+        k,
+        nav.min_h(0.0).scroll(ScrollSpec {
+            stick_bottom: false,
+        }),
+    )
+}
+
+/// A phone's settings rows are a finger tall.
+pub const MOBILE_ROW: f32 = 40.0;
+
+/// The new-bot dialog: a small dialog, the avatar key beside the name, the group, a link to
+/// start from local chats, and Cancel / Create on the footer shelf.
+fn new_bot(s: &State, k: &Kit) -> El {
+    let name = value(s, "new-bot-name", "");
+    let locked = s.busy || s.local_chats.locked();
+    let mut face = crate::theme::raise_on(
+        k,
+        el().key("new-bot-avatar")
+            .role("button")
+            .label(tr("选择 Bot 头像"))
+            .focusable(!locked)
+            .disabled(locked)
+            .expanded(s.new_bot_look.editing())
+            .size(32.0, 32.0)
+            .radius(crate::theme::radius::MD),
+        crate::theme::lifted_fill(k),
+    )
+    .center()
+    .focus_halo(k, crate::theme::radius::MD)
+    .child(crate::art::avatar(
+        s,
+        &s.new_bot_look.preview("🤖"),
+        24.0,
+        k.dark,
+    ))
+    .on_press(|s: &mut State| s.new_bot_look.begin_edit());
+    if locked {
+        face = face.opacity(0.45);
+    }
+    let current = s
+        .edits
+        .get("new-bot-name")
+        .cloned()
+        .unwrap_or_else(|| TextEdit::new(""));
+    let name_field = crate::theme::well(
+        k,
+        TextInput::new(&current)
+            .label(tr("Bot 名称"))
+            .placeholder(tr("名称"))
+            .width(None)
+            .height(32.0)
+            .on_edit(|s: &mut State| {
+                s.edits
+                    .entry("new-bot-name".to_owned())
+                    .or_insert_with(|| TextEdit::new(""))
+            })
+            .plain()
+            .build(k),
+        current.focused,
+    )
+    .key("field-new-bot-name")
+    .grow(1.0)
+    .disabled(locked);
+    let purpose = s.edits.get(PURPOSE).cloned().unwrap_or_default();
+    let presets = row()
+        .key("new-bot-presets")
+        .w_full()
+        .gap(6.0)
+        .flex_wrap()
+        .children(
+            NEW_BOT_PRESETS
+                .iter()
+                .enumerate()
+                .map(|(index, (title, prompt))| {
+                    let title = tr(title);
+                    let prompt = tr(prompt);
+                    let fill_title = title.clone();
+                    let fill_prompt = prompt.clone();
+                    row()
+                        .key(format!("new-bot-preset-{index}"))
+                        .role("button")
+                        .label(title.clone())
+                        .focusable(!locked)
+                        .disabled(locked)
+                        .min_h(24.0)
+                        .px(8.0)
+                        .py(2.0)
+                        .center()
+                        .radius(crate::theme::radius::PILL)
+                        .fill(crate::theme::well_fill(k))
+                        .hover(crate::theme::hover_fill(k))
+                        .press(k.c.pressed)
+                        .focus_halo(k, crate::theme::radius::PILL)
+                        .child(
+                            text(title)
+                                .font(crate::theme::font(k, 12.0, 500.0))
+                                .color(k.c.text_base),
+                        )
+                        .on_press(move |s: &mut State| {
+                            s.edits
+                                .insert(PURPOSE.to_owned(), TextEdit::new(&fill_prompt));
+                            let current_name = value(s, "new-bot-name", "");
+                            let trimmed = current_name.trim();
+                            let matches_preset = NEW_BOT_PRESETS
+                                .iter()
+                                .any(|(preset, _)| tr(preset) == trimmed);
+                            if trimmed.is_empty() || matches_preset {
+                                s.edits
+                                    .insert("new-bot-name".to_owned(), TextEdit::new(&fill_title));
+                            }
+                        })
+                }),
+        );
+    let purpose_field = col()
+        .w_full()
+        .gap(4.0)
+        .child(field_label(k, "这个 Bot 要帮你做什么？"))
+        .child(presets)
+        .child(
+            rune_kit::TextArea::new(&purpose)
+                .label(tr("这个 Bot 要帮你做什么？"))
+                .placeholder(tr("例如：每天整理收件箱，提醒我回复重要的邮件"))
+                .width(None)
+                .auto_grow(3, 6)
+                .disabled(locked)
+                .on_edit(|s: &mut State| s.edits.entry(PURPOSE.to_owned()).or_default())
+                // Return is a new line in what it is for.
+                .on_key(|s: &mut State, event, _| {
+                    if event.key != rune::Key::Enter || event.mods.cmd || event.mods.ctrl {
+                        return false;
+                    }
+                    s.edits.entry(PURPOSE.to_owned()).or_default().insert("\n");
+                    true
+                })
+                .build(k)
+                .w_full()
+                .key("field-new-bot-purpose"),
+        )
+        .children(
+            (purpose.text.chars().count() > 4000)
+                .then(|| super::field::field_error(k, tr("内容不能超过 4000 字"))),
+        );
+    let mut body = col()
+        .w_full()
+        .gap(10.0)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(face)
+                .child(name_field),
+        )
+        .child(purpose_field);
+    let team = team_bot(s);
+    if team {
+        let private = !s.edits.contains_key(SHUT);
+        let start_private = s.edits.contains_key(START_PRIVATE);
+        let hinted_row = |title: &str, hint: &str, trailing: El| {
+            row()
+                .w_full()
+                .min_h(36.0)
+                .px(10.0)
+                .py(5.0)
+                .gap(8.0)
+                .center_y()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(tr(title))
+                                .font(crate::theme::font(k, 13.0, 400.0))
+                                .color(k.c.text_base),
+                        )
+                        .child(
+                            text(tr(hint))
+                                .font(crate::theme::font(k, 12.0, 400.0))
+                                .color(k.c.text_muted)
+                                .wrap_anywhere(),
+                        ),
+                )
+                .child(trailing)
+        };
+        let rows = vec![
+            hinted_row(
+                "允许私密聊天",
+                "成员可与该 Bot 发起仅自己可见的私密对话",
+                general::switch(
+                    k,
+                    "new-team-bot-private",
+                    "允许私密聊天",
+                    private,
+                    locked,
+                    |s| {
+                        if s.edits.remove(SHUT).is_none() {
+                            s.edits.insert(SHUT.into(), TextEdit::new("on"));
+                        }
+                    },
+                ),
+            ),
+            hinted_row(
+                "从私密聊天开始",
+                "创建后先在仅管理员可见的私密对话中调试",
+                general::switch(
+                    k,
+                    "new-team-bot-start-private",
+                    "从私密聊天开始",
+                    start_private,
+                    locked,
+                    |s| {
+                        if s.edits.remove(START_PRIVATE).is_none() {
+                            s.edits.insert(START_PRIVATE.into(), TextEdit::new("on"));
+                        }
+                    },
+                ),
+            ),
+        ];
+        body = body.child(team_scope(s, k, None)).child(list(k, rows));
+    }
+    let half = |label: &str, select: El| {
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(4.0)
+            .child(field_label(k, label))
+            .child(select)
+    };
+    body = body
+        .children((!team).then(|| {
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(10.0)
+                        .child(half("分组", new_bot_group(s, k, None)))
+                        .child(half("批准方式", new_bot_approval(s, k, None))),
+                )
+                .children((value(s, "new-bot-group-id", "") == NEW_GROUP).then(|| {
+                    let name = s
+                        .edits
+                        .get("new-bot-group-name")
+                        .cloned()
+                        .unwrap_or_else(|| TextEdit::new(""));
+                    crate::theme::well(
+                        k,
+                        TextInput::new(&name)
+                            .label(tr("新分组名称"))
+                            .placeholder(tr("新分组"))
+                            .width(None)
+                            .height(32.0)
+                            .disabled(locked)
+                            .on_edit(|s: &mut State| {
+                                s.edits
+                                    .entry("new-bot-group-name".to_owned())
+                                    .or_insert_with(|| TextEdit::new(""))
+                            })
+                            .plain()
+                            .build(k),
+                        name.focused,
+                    )
+                    .key("new-bot-group-name")
+                }))
+                .children((new_bot_provider_choices(s).len() > 1).then(|| {
+                    col()
+                        .w_full()
+                        .gap(4.0)
+                        .child(field_label(k, "引擎"))
+                        .child(new_bot_provider(s, k, None))
+                }))
+        }))
+        .children(
+            (!team && crate::capabilities::local_chat_import(s))
+                .then(|| super::local_chats::picker(s, k)),
+        );
+    let create = submit(
+        k,
+        "create-bot",
+        "创建",
+        locked
+            || !s.ready
+            || !s.new_bot_look.valid()
+            || (!s.local_chats.has_picks() && name.trim().is_empty())
+            || (value(s, "new-bot-group-id", "") == NEW_GROUP
+                && value(s, "new-bot-group-name", "").trim().is_empty())
+            || !s.local_chats.ready_to_create(picked_provider(s).as_deref())
+            || value(s, PURPOSE, "").chars().count() > 4000,
+        |s| {
+            let name = value(s, "new-bot-name", "").trim().to_owned();
+            let purpose = value(s, PURPOSE, "").trim().to_owned();
+            let emoji = "🤖".to_owned();
+            if team_bot(s) {
+                if !name.is_empty() {
+                    let mut body = Value::Object(s.new_bot_look.changes(&Value::Null));
+                    body["name"] = name.into();
+                    body["avatar_emoji"] = emoji.into();
+                    body["department"] = scope_of(s).map_or(Value::Null, Value::from);
+                    if !purpose.is_empty() {
+                        body["purpose"] = purpose.into();
+                    }
+                    body["private"] = (!s.edits.contains_key(SHUT)).into();
+                    if s.edits.contains_key(START_PRIVATE) {
+                        body["start_private"] = true.into();
+                    }
+                    let hooks = std::sync::Arc::clone(&s.hooks);
+                    hooks.navigation().create_team_bot(s, body);
+                }
+                return;
+            }
+            let group = value(s, "new-bot-group-id", "");
+            let group = if group == NEW_GROUP {
+                // The field takes at most 20 characters.
+                let name = value(s, "new-bot-group-name", "");
+                Some(crate::model::GroupPick::New(
+                    name.trim().chars().take(20).collect(),
+                ))
+            } else {
+                s.groups
+                    .iter()
+                    .any(|item| item["id"].as_str() == Some(group.as_str()))
+                    .then_some(crate::model::GroupPick::Id(group))
+            };
+            if s.local_chats.has_picks() {
+                super::local_chats::submit(s, name, emoji, group, purpose);
+            } else if !name.is_empty() {
+                let appearance = s.new_bot_look.changes(&Value::Null);
+                s.dispatch(Action::CreateBot {
+                    name,
+                    emoji,
+                    appearance,
+                    group,
+                    approval: picked_approval(s),
+                    purpose,
+                    provider: picked_provider(s),
+                });
+            }
+        },
+    );
+    dialog_sheet(
+        s,
+        k,
+        "new-bot-dialog",
+        &tr(if team {
+            "创建团队 Bot"
+        } else {
+            "创建新 Bot"
+        }),
+        body,
+        vec![action(k, "new-bot-cancel", "取消", locked, close), create],
+        close,
+    )
+}
+
+/// A dialog: the title and × on top, the body scrolling under them, buttons on a well shelf.
+pub(in crate::view) fn dialog_sheet(
+    s: &State,
+    k: &Kit,
+    key: &str,
+    title: &str,
+    body: El,
+    buttons: Vec<El>,
+    close: fn(&mut State),
+) -> El {
+    let empty = buttons.is_empty();
+    let footer = row()
+        .key(format!("{key}-footer"))
+        .w_full()
+        .min_h(44.0)
+        .px(8.0)
+        .py(6.0)
+        .gap(6.0)
+        .center_y()
+        .justify_end()
+        .fill(crate::theme::well_fill(k))
+        .children(buttons);
+    let header = row()
+        .key("settings-page-header")
+        .w_full()
+        .pt(6.0)
+        .pl(12.0)
+        .pr(6.0)
+        .gap(4.0)
+        .center_y()
+        .child(
+            text(title)
+                .font(crate::theme::title_font(s, k).lh(crate::theme::line(k, 23.8)))
+                .color(k.c.text_base)
+                .grow(1.0),
+        )
+        .child(super::icon_button(
+            "panel-close",
+            tr("关闭面板"),
+            &super::icons::X,
+            28.0,
+            k,
+            close,
+        ));
+    col()
+        .key(key)
+        .w_full()
+        .h_full()
+        .child(header)
+        .children(page_alert(s, k, 12.0))
+        .child(super::parts::scrollbar(
+            k,
+            col()
+                .key("settings-page-scroll")
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(
+                    col()
+                        .key("panel-body")
+                        .w_full()
+                        .pt(6.0)
+                        .px(12.0)
+                        .pb(12.0)
+                        .child(body),
+                ),
+        ))
+        .children(
+            (!empty)
+                .then(|| [crate::theme::hairline(k), footer])
+                .into_iter()
+                .flatten(),
+        )
+}
+
+/// A small Dialog over the open one.
+pub fn stacked(
+    s: &State,
+    k: &Kit,
+    sheet: El,
+    height: f32,
+    view: [f32; 2],
+    close: fn(&mut State),
+) -> El {
+    stacked_w(s, k, sheet, 400.0, height, view, close)
+}
+
+/// A stacked Dialog `width` wide.
+pub(in crate::view) fn stacked_w(
+    s: &State,
+    k: &Kit,
+    sheet: El,
+    width: f32,
+    height: f32,
+    view: [f32; 2],
+    close: fn(&mut State),
+) -> El {
+    let w = width.min(view[0] - 40.0);
+    let h = height.min(760.0).min(view[1] - 32.0);
+    el().key("stacked-dialog-layer")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .fill(crate::theme::scrim(s, k))
+        .backdrop_blur(4.0)
+        .child(
+            crate::theme::surface(
+                super::clip_inside(sheet, [crate::theme::glass_radius(s); 4]),
+                s,
+                k,
+                13,
+            )
+            .role("dialog")
+            .size(w, h)
+            .modal(true, close),
+        )
+}
+
+/// The new-bot dialog's height: it hugs its content.
+pub(super) fn new_bot_height(s: &State) -> f32 {
+    let mut height = if team_bot(s) {
+        398.0
+    } else if crate::capabilities::local_chat_import(s) {
+        329.0
+    } else {
+        292.0
+    };
+    // Starter preset chips above the purpose input.
+    height += 36.0;
+    if !team_bot(s) && new_bot_provider_choices(s).len() > 1 {
+        height += 62.0;
+    }
+    // Larger text makes the title and the fields a little taller; team Bot hints also shrink
+    // slightly down to the 12pt minimum font size so the dialog still hugs its content.
+    height += if team_bot(s) {
+        (s.font_size - 14.0).max(-2.0) * 7.5
+    } else {
+        (s.font_size - 14.0).max(0.0) * 4.0
+    };
+    if !team_bot(s) && crate::capabilities::local_chat_import(s) && s.local_chats.expanded() {
+        height += 276.0;
+    }
+    height
+}
+
+pub const TEAM_BOT: &str = "new-bot-team";
+/// Its chats are not private: everyone it is shared with talks only in its first conversation.
+const SHUT: &str = "new-bot-team-shut";
+/// The admin's first chat with it is a tab of their own, which members never see, private or not.
+pub(in crate::view) const START_PRIVATE: &str = "new-bot-team-start-private";
+/// Who it is shared with: a department, `""` the whole company, else nobody but the admins.
+const SCOPE: &str = "new-bot-team-scope";
+pub(super) const NOBODY: &str = "\u{0}nobody";
+
+fn team_bot(s: &State) -> bool {
+    s.edits.contains_key(TEAM_BOT)
+}
+
+fn scope_of(s: &State) -> Option<String> {
+    Some(value(s, SCOPE, "")).filter(|scope| scope != NOBODY)
+}
+
+pub(super) fn team_scope_choices(s: &State) -> Vec<(String, String)> {
+    let mut choices = vec![(String::new(), tr("全公司"))];
+    let departments = s
+        .hooks
+        .navigation()
+        .team_org_path()
+        .and_then(|path| s.panel_cache.get(path))
+        .and_then(|org| org["departments"].as_array());
+    choices.extend(
+        departments
+            .into_iter()
+            .flatten()
+            .filter_map(|d| Some((d["id"].as_str()?.to_owned(), d["name"].as_str()?.to_owned()))),
+    );
+    choices.push((NOBODY.to_owned(), tr("不共享")));
+    choices
+}
+
+fn team_scope(s: &State, k: &Kit, layer: Option<&mut Vec<El>>) -> El {
+    let choices = team_scope_choices(s);
+    let labels: Vec<_> = choices.iter().map(|(_, label)| label.clone()).collect();
+    let chosen = value(s, SCOPE, "");
+    let current = choices
+        .iter()
+        .position(|(id, _)| *id == chosen)
+        .unwrap_or(0);
+    let shown = labels[current].clone();
+    let key = "new-bot-team-scope";
+    let open = super::select_open(s, key);
+    if let Some(layer) = layer {
+        if open && !s.busy {
+            layer.extend(super::select_menu(
+                s,
+                k,
+                key,
+                &tr("共享给"),
+                &labels,
+                Some(current),
+                HALF,
+                move |s, index, _| {
+                    if let Some((id, _)) = choices.get(index) {
+                        s.edits.insert(SCOPE.into(), TextEdit::new(id));
+                    }
+                },
+            ));
+        }
+        return el();
+    }
+    let field = super::select_field(
+        k,
+        "new-bot-team-scope-trigger",
+        &tr("共享给"),
+        &shown,
+        open,
+        s.busy,
+        move |s| super::toggle_select(s, key),
+    );
+    col()
+        .w_full()
+        .gap(4.0)
+        .child(
+            text(tr("共享给"))
+                .font(crate::theme::font(k, 12.0, 500.0))
+                .color(k.c.text_weak),
+        )
+        .child(field)
+}
+
+/// The group choice that makes a new group by the name typed under it.
+const NEW_GROUP: &str = "\u{0}new";
+pub(super) const PURPOSE: &str = "new-bot-purpose";
+
+const NEW_BOT_PRESETS: [(&str, &str); 4] = [
+    (
+        "通用助手",
+        "帮我处理日常事务、整理资料、拆解任务并给出清晰可执行建议",
+    ),
+    (
+        "代码开发",
+        "帮我编写、审查、调试代码，排查问题并给出可靠的工程实现方案",
+    ),
+    (
+        "调研写作",
+        "帮我查资料、对比信息、提炼要点，并起草结构清晰的文档和文章",
+    ),
+    (
+        "日程邮件管家",
+        "帮我整理邮件和日程，提炼重点待办，并起草简洁得体的回复",
+    ),
+];
+
+fn new_bot_provider_choices(s: &State) -> Vec<(String, String)> {
+    let mut choices = vec![(String::new(), tr("自动"))];
+    let data = s.catalogue(None);
+    if data["company"] == true {
+        return choices;
+    }
+    let list = data["providers"]
+        .as_array()
+        .or_else(|| s.boot["providers"].as_array());
+    for provider in list.into_iter().flatten() {
+        let Some(id) = provider["id"].as_str().filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        let available = provider["installed"] != false
+            && provider["enabled"] != false
+            && provider["signed_in"] == true;
+        if !available || choices.iter().any(|(existing, _)| existing == id) {
+            continue;
+        }
+        let name = provider["name"]
+            .as_str()
+            .filter(|n| !n.is_empty())
+            .unwrap_or(id);
+        choices.push((id.to_owned(), name.to_owned()));
+    }
+    choices
+}
+
+pub(super) fn picked_provider(s: &State) -> Option<String> {
+    let chosen = value(s, "new-bot-provider", "");
+    (!chosen.is_empty()
+        && new_bot_provider_choices(s)
+            .iter()
+            .any(|(id, _)| id == &chosen))
+    .then_some(chosen)
+}
+
+fn new_bot_provider(s: &State, k: &Kit, layer: Option<&mut Vec<El>>) -> El {
+    let choices = new_bot_provider_choices(s);
+    let labels: Vec<_> = choices.iter().map(|(_, label)| label.clone()).collect();
+    let chosen = value(s, "new-bot-provider", "");
+    let current = choices
+        .iter()
+        .position(|(id, _)| *id == chosen)
+        .unwrap_or(0);
+    let shown = labels[current].clone();
+    let key = "new-bot-provider";
+    let open = super::select_open(s, key);
+    let disabled = s.busy || s.local_chats.locked();
+    if let Some(layer) = layer {
+        if open && !disabled {
+            layer.extend(super::select_menu(
+                s,
+                k,
+                key,
+                &tr("引擎"),
+                &labels,
+                Some(current),
+                HALF,
+                move |s, index, _| {
+                    if let Some((id, _)) = choices.get(index) {
+                        s.edits.insert("new-bot-provider".into(), TextEdit::new(id));
+                    }
+                },
+            ));
+        }
+        return el();
+    }
+    super::select_field(
+        k,
+        "new-bot-provider-trigger",
+        &tr("引擎"),
+        &shown,
+        open,
+        disabled,
+        move |s| super::toggle_select(s, key),
+    )
+}
+
+/// A dialog field's name over it.
+fn field_label(k: &Kit, label: &str) -> El {
+    text(tr(label))
+        .font(crate::theme::font(k, 12.0, 500.0))
+        .color(k.c.text_weak)
+}
+
+const APPROVALS: [&str; 3] = ["ask", "auto", "never"];
+
+pub(super) fn picked_approval(s: &State) -> Option<String> {
+    let mode = value(s, "new-bot-approval", "ask");
+    (mode != "ask").then_some(mode)
+}
+
+fn new_bot_approval(s: &State, k: &Kit, layer: Option<&mut Vec<El>>) -> El {
+    let mode = value(s, "new-bot-approval", "ask");
+    let labels = vec![tr("每次都问"), tr("自动"), tr("不问")];
+    let shown = labels[APPROVALS.iter().position(|m| *m == mode).unwrap_or(0)].clone();
+    half_select(
+        s,
+        k,
+        "new-bot-approval-select",
+        "批准方式",
+        labels,
+        shown,
+        |s, index| {
+            s.edits
+                .insert("new-bot-approval".into(), TextEdit::new(APPROVALS[index]));
+        },
+        layer,
+    )
+}
+
+/// Minimum menu width for New Bot selects so menus size naturally and fit phone viewports.
+const HALF: f32 = 183.0;
+
+/// A select filling its half of the row; with `layer` only its open list, mounted there.
+#[allow(clippy::too_many_arguments)]
+fn half_select(
+    s: &State,
+    k: &Kit,
+    key: &str,
+    label: &str,
+    labels: Vec<String>,
+    shown: String,
+    choose: impl Fn(&mut State, usize) + Clone + 'static,
+    layer: Option<&mut Vec<El>>,
+) -> El {
+    let open = super::select_open(s, key);
+    let disabled = s.busy || s.local_chats.locked();
+    if let Some(layer) = layer {
+        if open && !disabled {
+            let current = labels.iter().position(|item| item == &shown);
+            layer.extend(super::select_menu(
+                s,
+                k,
+                key,
+                &tr(label),
+                &labels,
+                current,
+                HALF,
+                move |s, index, _| choose(s, index),
+            ));
+        }
+        return el();
+    }
+    let target = key.to_owned();
+    super::select_field(
+        k,
+        &format!("{key}-trigger"),
+        &tr(label),
+        &shown,
+        open,
+        disabled,
+        move |s| super::toggle_select(s, &target),
+    )
+}
+
+fn new_bot_group(s: &State, k: &Kit, layer: Option<&mut Vec<El>>) -> El {
+    let mut choices = vec![(String::new(), tr("未分组"))];
+    for group in &s.groups {
+        let (Some(id), Some(name)) = (group["id"].as_str(), group["name"].as_str()) else {
+            continue;
+        };
+        let label = if choices.iter().any(|(_, label)| label == name) {
+            format!("{name} · {id}")
+        } else {
+            name.to_owned()
+        };
+        choices.push((id.to_owned(), label));
+    }
+    choices.push((NEW_GROUP.to_owned(), tr("新建分组")));
+    let labels: Vec<_> = choices.iter().map(|(_, label)| label.clone()).collect();
+    let selected = value(s, "new-bot-group-id", "");
+    let shown = choices
+        .iter()
+        .find(|(id, _)| id == &selected)
+        .map_or_else(|| labels[0].clone(), |(_, label)| label.clone());
+    half_select(
+        s,
+        k,
+        "new-bot-group",
+        "分组",
+        labels,
+        shown,
+        move |s, index| {
+            let id = &choices[index].0;
+            s.edits.insert("new-bot-group-id".into(), TextEdit::new(id));
+            if id == NEW_GROUP {
+                let mut name = TextEdit::new("");
+                name.focused = true;
+                s.edits.insert("new-bot-group-name".into(), name);
+            }
+        },
+        layer,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Cx, Env, Runtime};
+
+    fn mobile(s: &State, _: &mut Cx<State>) -> El {
+        panel(s, &crate::theme::for_state(s), 390.0)
+            .w_full()
+            .h_full()
+    }
+
+    fn tap(rt: &mut Runtime<State>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+    }
+
+    #[test]
+    fn opening_mail_from_settings_selects_a_mailbox_and_closing_clears_the_password() {
+        let mut state = State {
+            panel: Some("settings".into()),
+            ready: true,
+            islands: vec![
+                serde_json::json!({"kind": "widget", "id": "other"}),
+                serde_json::json!({"kind": "mail", "id": "mail-1", "name": "合成邮箱"}),
+            ],
+            ..State::default()
+        };
+        state.mail.session = Some(7);
+        let mut rt = Runtime::new(state, mobile, (390.0, 700.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        tap(&mut rt, "settings-mail");
+        assert!(rt.find("mail-settings-page").is_some());
+        assert!(rt.find("mail-workbench").is_none());
+        assert_eq!(rt.state.mail.current.as_deref(), Some("mail-1"));
+        assert!(matches!(
+            rt.state.mail.actions.front(),
+            Some(crate::mail_operations::MailAction::ReadStatus(scope))
+                if scope.session == 7 && scope.island == "mail-1"
+        ));
+        rt.state.mail.login.password = TextEdit::new("synthetic-login-only").secure();
+        tap(&mut rt, "panel-close");
+        assert!(rt.state.panel.is_none());
+        assert!(rt.state.mail.login.password.text.is_empty());
+    }
+
+    #[test]
+    fn new_bot_presets_prefill_name_and_purpose_and_provider_picker_passes_engine() {
+        let mut state = State {
+            fixture: true,
+            ready: true,
+            panel: Some("new-bot".into()),
+            boot: serde_json::json!({
+                "providers": [
+                    {"id": "codex", "name": "Codex", "installed": true, "enabled": true, "signed_in": true},
+                    {"id": "claude", "name": "Claude Code", "installed": true, "enabled": true, "signed_in": true},
+                    {"id": "cursor", "name": "Cursor", "installed": true, "enabled": true, "signed_in": false}
+                ]
+            }),
+            ..State::default()
+        };
+        state.edits.insert("new-bot-name".into(), TextEdit::new(""));
+        let mut rt = Runtime::new(
+            state,
+            |s, _| {
+                let k = crate::theme::for_state(s);
+                el().w_full()
+                    .h_full()
+                    .child(new_bot(s, &k).w_full().h_full())
+                    .children(overlays(s, &k, [400.0, 560.0]))
+            },
+            (400.0, 560.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+
+        for i in 0..4 {
+            assert!(rt.find(&format!("new-bot-preset-{i}")).is_some());
+        }
+        assert!(rt.find("new-bot-provider-trigger").is_some());
+
+        // Clicking a preset fills both purpose and empty name.
+        tap(&mut rt, "new-bot-preset-1");
+        assert_eq!(value(&rt.state, "new-bot-name", ""), "代码开发");
+        assert!(!value(&rt.state, PURPOSE, "").is_empty());
+
+        // Switching to another preset replaces an untouched preset name.
+        tap(&mut rt, "new-bot-preset-0");
+        assert_eq!(
+            value(&rt.state, "new-bot-name", ""),
+            tr(NEW_BOT_PRESETS[0].0)
+        );
+
+        // Clicking another preset updates purpose without clobbering a custom name.
+        rt.state
+            .edits
+            .insert("new-bot-name".into(), TextEdit::new("我的研究员"));
+        rt.frame(0.0);
+        tap(&mut rt, "new-bot-preset-2");
+        assert_eq!(value(&rt.state, "new-bot-name", ""), "我的研究员");
+        assert!(value(&rt.state, PURPOSE, "").contains("文档"));
+
+        // Selecting Claude Code passes provider: Some("claude") in CreateBot.
+        tap(&mut rt, "new-bot-provider-trigger");
+        tap(&mut rt, "option2");
+        assert_eq!(picked_provider(&rt.state).as_deref(), Some("claude"));
+        tap(&mut rt, "create-bot");
+        assert!(
+            matches!(
+                rt.state.actions.last(),
+                Some(Action::CreateBot { name, provider: Some(p), .. })
+                    if name == "我的研究员" && p == "claude"
+            ),
+            "len={} name={:?} provider={:?} rect={:?}",
+            rt.state.actions.len(),
+            value(&rt.state, "new-bot-name", ""),
+            picked_provider(&rt.state),
+            rt.find("create-bot"),
+        );
+    }
+
+    #[test]
+    fn new_bot_dropdowns_use_select_menu_glass_without_rune_kit_select() {
+        let source = include_str!("panels.rs");
+        let code = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("panels.rs test boundary");
+        assert!(
+            !code.contains("Select::new"),
+            "panels.rs should not construct rune_kit::Select directly"
+        );
+
+        let mut state = State {
+            panel: Some("new-bot".into()),
+            ready: true,
+            groups: vec![serde_json::json!({"id": "g1", "name": "研发"})],
+            boot: serde_json::json!({
+                "providers": [
+                    {"id": "codex", "name": "Codex", "installed": true, "enabled": true, "signed_in": true},
+                    {"id": "claude", "name": "Claude Code", "installed": true, "enabled": true, "signed_in": true}
+                ]
+            }),
+            ..State::default()
+        };
+        state.panel_cache.insert(
+            "/team/org".into(),
+            serde_json::json!({"departments": [{"id": "eng", "name": "工程"}]}),
+        );
+        let mut rt = Runtime::new(
+            state,
+            |s, _| {
+                let k = crate::theme::for_state(s);
+                el().w_full()
+                    .h_full()
+                    .child(new_bot(s, &k).w_full().h_full())
+                    .children(overlays(s, &k, [400.0, 560.0]))
+            },
+            (400.0, 560.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+
+        for key in [
+            "new-bot-group",
+            "new-bot-approval-select",
+            "new-bot-provider",
+        ] {
+            tap(&mut rt, &format!("{key}-trigger"));
+            assert!(
+                crate::view::select_open(&rt.state, key),
+                "{key} should open via select_open"
+            );
+            assert!(
+                rt.find(&format!("{key}-content")).is_some(),
+                "{key} should render select_menu content"
+            );
+            assert!(
+                rt.find(&format!("{key}-scrim")).is_some(),
+                "{key} should render select_menu scrim"
+            );
+            tap(&mut rt, "option0");
+            assert!(!crate::view::select_open(&rt.state, key));
+        }
+    }
+
+    #[test]
+    fn closing_or_stepping_back_from_new_bot_clears_open_select_menu() {
+        let mut state = State {
+            panel: Some("new-bot".into()),
+            ready: true,
+            ..State::default()
+        };
+        crate::view::toggle_select(&mut state, "new-bot-provider");
+        assert!(crate::view::select_open(&state, "new-bot-provider"));
+        assert!(step_back(&mut state));
+        assert!(!crate::view::select_open(&state, "new-bot-provider"));
+        assert_eq!(state.panel.as_deref(), Some("new-bot"));
+
+        crate::view::toggle_select(&mut state, "new-bot-team-scope");
+        assert!(crate::view::select_open(&state, "new-bot-team-scope"));
+        close(&mut state);
+        assert!(state.panel.is_none());
+        assert!(!crate::view::select_open(&state, "new-bot-team-scope"));
+        assert!(!state.edits.contains_key(crate::view::SELECT_OPEN));
+    }
+
+    #[test]
+    fn settings_navigation_has_no_duplicate_icons() {
+        let mut state = State {
+            ready: true,
+            boot: serde_json::json!({
+                "account": {"email": "owner@example.com"},
+                "team_accounts": [{"id": "t1", "name": "研发"}],
+                "billing": {"available": true},
+                "vault": {"available": true},
+                "capabilities": {"remote_screen": true}
+            }),
+            ..State::default()
+        };
+        state.panel_cache.insert(
+            "/providers".into(),
+            serde_json::json!({
+                "cli_updates": {"available": true, "updates": [{"id": "codex"}]}
+            }),
+        );
+        for mobile in [false, true] {
+            let mut seen = std::collections::HashMap::<&'static str, String>::new();
+            for (page, name, _, glyph) in settings_entries(&state, mobile) {
+                if let Some(prev) = seen.insert(glyph.name, format!("{page}({name})")) {
+                    panic!(
+                        "duplicate settings icon {} in mobile={mobile}: {prev} and {page}({name})",
+                        glyph.name
+                    );
+                }
+            }
+            if mobile {
+                for &(id, name, _) in crate::view::sidebar::ENTRIES.iter().filter(|entry| {
+                    crate::view::sidebar::has_entry(&state, entry.0)
+                        && !matches!(entry.0, "account" | "settings")
+                }) {
+                    let glyph = crate::view::sidebar::entry_icon(id);
+                    if let Some(prev) = seen.insert(glyph.name, format!("{id}({name})")) {
+                        panic!(
+                            "duplicate mobile settings icon {}: {prev} and {id}({name})",
+                            glyph.name
+                        );
+                    }
+                    if id == "usage"
+                        && let Some(prev) =
+                            seen.insert(icons::CALENDAR_CLOCK.name, "routines(自动化中心)".into())
+                    {
+                        panic!(
+                            "duplicate mobile settings icon {}: {prev} and routines",
+                            icons::CALENDAR_CLOCK.name
+                        );
+                    }
+                }
+                if let Some(prev) =
+                    seen.insert(crate::view::icons::DOWNLOAD.name, "cli-upgrade".into())
+                {
+                    panic!(
+                        "duplicate mobile settings icon {}: {prev} and cli-upgrade",
+                        crate::view::icons::DOWNLOAD.name
+                    );
+                }
+                if let Some(prev) = seen.insert(crate::view::icons::LOG_OUT.name, "signout".into())
+                {
+                    panic!(
+                        "duplicate mobile settings icon {}: {prev} and signout",
+                        crate::view::icons::LOG_OUT.name
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn close_delegates_content_panel_and_team_new_bot_height_clamps_small_font() {
+        let mut s = State {
+            panel: Some("content".into()),
+            content_status: Some("loading".into()),
+            content_link: Some("https://example.com".into()),
+            ..State::default()
+        };
+        close(&mut s);
+        assert!(s.panel.is_none());
+        assert!(s.content_status.is_none());
+        assert!(s.content_link.is_none());
+
+        let mut below_min_font = State {
+            font_size: 8.0,
+            ..State::default()
+        };
+        below_min_font
+            .edits
+            .insert(TEAM_BOT.into(), TextEdit::new("on"));
+        let mut min_font = State {
+            font_size: 12.0,
+            ..State::default()
+        };
+        min_font.edits.insert(TEAM_BOT.into(), TextEdit::new("on"));
+        assert_eq!(new_bot_height(&below_min_font), new_bot_height(&min_font));
+    }
+}

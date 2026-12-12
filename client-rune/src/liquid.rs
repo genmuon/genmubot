@@ -1,0 +1,716 @@
+//! Liquid glass: rune-fx's lens at every glass slot. The whole face is one curved, frosted sheet
+//! that bends and blurs what lies behind it, so every glass piece reads as the same material; dark
+//! glass dims it so white text reads, light glass lays a thin milk under dark text. Solid glass
+//! keeps its near-opaque sheet. The web keeps its SVG filter (web/src/ui/liquid.ts).
+use crate::model::State;
+use rune::{
+    Compositor, El, Frame,
+    compose::DeviceKey,
+    render::{EffectPhase, Instance, KIND_EFFECT, KIND_RADIAL, KIND_RECT},
+};
+use rune_fx::{Fx, FxOptions, FxRenderer, FxSlot, LensParams, Shape};
+use std::collections::HashSet;
+
+#[path = "liquid/paint.rs"]
+mod paint;
+
+#[cfg(test)]
+#[path = "liquid/tests.rs"]
+mod tests;
+
+// Reserve the high bit for liquid slots and the low two bits for lens weight.
+const PREFIX: u32 = 0x8000_0000;
+const PAGE: u32 = u32::MAX;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Weight {
+    // Fixed panels are opaque; keep the old profile only for the refraction tests.
+    #[cfg(test)]
+    Panel,
+    Pill,
+    Sheet,
+    Composer,
+}
+
+/// IDs must be stable and unique among mounted/outgoing surfaces. The last ID is reserved
+/// for the page probe.
+fn mark(id: u32, weight: Weight) -> u32 {
+    assert!(id < surface_id(PAGE), "liquid surface id out of range");
+    PREFIX
+        | (id << 2)
+        | match weight {
+            #[cfg(test)]
+            Weight::Panel => 0,
+            Weight::Pill => 1,
+            Weight::Sheet => 2,
+            Weight::Composer => 3,
+        }
+}
+
+/// Points past a glass slot that its lens reads of the page: the frost blur's reach at full frost
+/// (an 18pt sigma, up to half again as wide where the pyramid crossfades levels), with room for
+/// the filters' edge taps. The lens itself only bends inwards. Each glass then copies that much
+/// of the frame instead of all of it, which on a 4K screen is a whole frame's pixels per glass.
+const BACKDROP_REACH: f32 = 96.0;
+
+/// An optical background slot. Add children afterwards; do not put an ordinary blur/fill
+/// in front of it. Negative radius follows the final element's top-right corner, as web does.
+pub fn slot(e: El, id: u32, weight: Weight, tint: f32) -> El {
+    let bezel = match weight {
+        #[cfg(test)]
+        Weight::Panel => 20.0,
+        Weight::Pill => 11.0,
+        Weight::Sheet => 14.0,
+        Weight::Composer => 12.0,
+    };
+    e.effect(mark(id, weight))
+        .effect_backdrop(true)
+        .effect_backdrop_reach(BACKDROP_REACH)
+        .effect_data([-1.0, bezel, 0.0, tint])
+}
+
+/// Marks where the page is complete: the slot draws nothing, but the backdrop it is handed
+/// becomes the page that glass still fading in (drawn in its own layer) refracts. One follows
+/// the wallpaper, so every frame has a page even when all its glass is fading in (the window
+/// after its start screen); a sheet adds one after its shade.
+pub fn page_probe() -> El {
+    rune::el()
+        .absolute(0.0, 0.0)
+        .size(1.0, 1.0)
+        .effect(PAGE)
+        .effect_backdrop(true)
+        // A new element fades in by default, and a faded slot is drawn in its own layer.
+        .transition(rune::Transition::none())
+        .a11y_hidden()
+}
+
+fn mark_of(i: &Instance) -> u32 {
+    (i.border[0] as u32) | ((i.border[1] as u32) << 16)
+}
+
+fn surface_id(mark: u32) -> u32 {
+    (mark & !PREFIX) >> 2
+}
+
+fn is_slot(i: &Instance) -> bool {
+    if i.params[1] != KIND_EFFECT {
+        return false;
+    }
+    let mark = mark_of(i);
+    mark & PREFIX != 0 && mark != PAGE
+}
+
+/// How much of the usual milk (light) or dimming (dark) clear glass keeps, and its frost.
+const CLEAR: f32 = 0.45;
+const CLEAR_FROST: f32 = 0.3;
+
+/// The deepest a clear lens bends, in pt: the composer's own (about 80pt tall).
+const MAX_DEPTH: f32 = 24.0;
+
+/// The lens for one slot of `size` pt. `tint` is the glass-tint setting (0..1); `clear` glass
+/// (`theme::clear`) blurs and dims less.
+fn lens(
+    weight: u32,
+    tint: f32,
+    solid: bool,
+    dark: bool,
+    clear: bool,
+    size: [f32; 2],
+) -> LensParams {
+    // Glass.css shadows are painted with the rest of the frame (paint::css_shadows), and the
+    // module under the pointer gets an accent edge (`overlay`), not a brighter rim.
+    if solid {
+        let bevel = match weight {
+            1 => 4.0,
+            2 => 5.0,
+            3 => 4.0,
+            _ => 7.0,
+        };
+        return LensParams {
+            bevel,
+            depth: bevel * 0.9,
+            magnification: 1.02,
+            dispersion: 0.0,
+            frost: 0.25 + 0.6 * tint,
+            shadow: 0.0,
+            rim: rim(dark),
+            ..Default::default()
+        };
+    }
+    // The bevel reaches the middle, so the whole face is curved, not a flat sheet with a bent
+    // edge (which reads as a ring). The vendored lens bends along a smoothed depth, so a long
+    // panel shows no fold where its edges meet.
+    let bevel = 0.5 * size[0].min(size[1]);
+    LensParams {
+        bevel,
+        // As deep as the composer's at most: a menu or card several times its height would
+        // otherwise bend as deep again, magnifying and splitting the text behind it.
+        depth: (bevel * 0.6).min(MAX_DEPTH),
+        magnification: 1.12,
+        // Frosted: it blurs what is behind and splits no colour, so text on it reads.
+        dispersion: 0.0,
+        frost: if clear { CLEAR_FROST } else { 0.7 },
+        shadow: 0.0,
+        rim: rim(dark),
+        // Light from the upper left, so only that corner and its opposite catch it.
+        light_angle: -2.36,
+        // Dark glass dims what it shows, as iOS's clear glass does, so white text needs no milk.
+        tint: rune_fx::rgb(0x4a5878),
+        tint_amount: if dark {
+            (0.55 + 0.55 * tint).min(1.0) * if clear { CLEAR } else { 1.0 }
+        } else {
+            0.0
+        },
+        ..Default::default()
+    }
+}
+
+/// How bright the light catching the glass's edge is. On dark glass the same white glints
+/// and pulls the eye off what the glass holds, so there it is only a hint of an edge.
+fn rim(dark: bool) -> f32 {
+    if dark { 0.3 } else { 1.0 }
+}
+
+/// The glass a held tab lifts into (`view::lens`): clear, no milk or frost, deep enough to
+/// magnify the tabs under it, and its edge splits light into a thin rainbow.
+fn drop(dark: bool, size: [f32; 2]) -> LensParams {
+    let bevel = 0.5 * size[0].min(size[1]);
+    LensParams {
+        bevel,
+        depth: (bevel * 0.5).min(MAX_DEPTH),
+        magnification: 1.08,
+        dispersion: 0.12,
+        frost: 0.0,
+        shadow: 0.0,
+        rim: rim(dark),
+        light_angle: -2.36,
+        ..Default::default()
+    }
+}
+
+/// Glass.css --liquid-fill over the lens. Dark glass has none (the lens dims instead); light
+/// glass keeps a thin milk under its dark text, following the glass-tint setting; solid glass is
+/// nearly opaque.
+fn milk(tint: f32, solid: bool, dark: bool) -> f32 {
+    if solid {
+        0.92
+    } else if dark {
+        0.0
+    } else {
+        0.2 + 0.6 * tint
+    }
+}
+
+/// What the frame paints over each glass slot, under its content.
+struct Paint {
+    neutral: rune::Color,
+    /// Opaque theme sheet used in solid mode or when a slot cannot sample a backdrop.
+    sheet: rune::Color,
+    srgb: bool,
+    tint: f32,
+    solid: bool,
+    dark: bool,
+    /// The flow colours (Glass.css --liquid-tint), none in solid or before any is chosen.
+    colors: Option<(rune::Color, rune::Color)>,
+    accent: rune::Color,
+}
+
+impl Paint {
+    fn premul(&self, color: rune::Color, alpha: f32) -> [f32; 4] {
+        if self.srgb {
+            color.premul_srgb(alpha)
+        } else {
+            color.premul(alpha)
+        }
+    }
+
+    /// The milk, the colour wash and, under the pointer, the accent edge, in paint order.
+    fn over(&self, slot: &Instance, edge: [f32; 2], opaque_fallback: bool) -> Vec<Instance> {
+        let k = slot.params[3].max(0.01);
+        let solid = self.solid || opaque_fallback;
+        let base = Instance {
+            border: [0.0; 4],
+            params: [0.0, KIND_RECT, 0.0, 1.0],
+            uv: [0.0; 4],
+            ..*slot
+        };
+        // The milk covers the whole sheet, bezel included, as iOS's material does: clearing
+        // the bezel showed the lens's refraction band as a ring around every panel.
+        let [x, _, w, h] = slot.rect;
+        let mut out = vec![Instance {
+            fill: self.premul(
+                if solid { self.sheet } else { self.neutral },
+                milk(self.tint, solid, self.dark)
+                    * if !solid && crate::theme::clear(surface_id(mark_of(slot))) {
+                        CLEAR
+                    } else {
+                        1.0
+                    },
+            ),
+            ..base
+        }];
+        let gradient = |fill: [f32; 4], uv: [f32; 4], t1: f32| Instance {
+            fill,
+            border: [0.0; 4],
+            params: [0.0, KIND_RADIAL, 0.0, t1],
+            uv,
+            ..base
+        };
+        if let Some((a, b)) = self.colors {
+            if self.dark {
+                // Light caught in two corners: spread over a dark sheet, a warm colour turns to mud.
+                out.push(gradient(
+                    self.premul(a, 0.16),
+                    [0.0, 0.0, w * 1.1, h * 0.8],
+                    0.62,
+                ));
+                out.push(gradient(
+                    self.premul(b, 0.12),
+                    [w, h, w * 1.1, h * 0.8],
+                    0.62,
+                ));
+            } else {
+                let d = std::f32::consts::FRAC_1_SQRT_2;
+                let span = (d * (w + h)).max(1e-3);
+                out.push(Instance {
+                    border: self.premul(b, 0.16),
+                    ..gradient(self.premul(a, 0.16), [d / span, d / span, 0.0, 0.0], 1.0)
+                });
+            }
+        }
+        // Glass.css: the module under the pointer draws a 1pt accent edge (0.35, solid 0.2)
+        // whose light runs left to right, one loop in six seconds.
+        let [phase, shown] = edge;
+        if shown > 0.0 {
+            let alpha = if self.solid { 0.2 } else { 0.35 } * shown;
+            let ring = |color: [f32; 4]| Instance {
+                fill: [0.0; 4],
+                border: color,
+                params: [k, KIND_RECT, 0.0, 1.0],
+                ..base
+            };
+            out.push(ring(self.premul(self.accent, alpha)));
+            let light = crate::theme::mix_oklab(self.accent, rune::Color::WHITE, 0.7);
+            let peak = x + (phase * 2.0 - 0.5) * w;
+            const STRIPS: usize = 8;
+            let step = 2.0 * w / STRIPS as f32;
+            for n in 0..STRIPS {
+                let from = peak - w + n as f32 * step;
+                let lit = 1.0 - ((from + step * 0.5 - peak).abs() / w).min(1.0);
+                let [cx0, cy0, cx1, cy1] = slot.clip;
+                let (x0, x1) = (from.max(cx0), (from + step).min(cx1));
+                if x1 <= x0 || lit <= 0.0 {
+                    continue;
+                }
+                out.push(Instance {
+                    clip: [x0, cy0, x1, cy1],
+                    fade: [0; 4],
+                    ..ring(self.premul(light, alpha * lit))
+                });
+            }
+        }
+        out
+    }
+}
+
+/// Whether Rune can snapshot `tex` into a backdrop texture for frosted glass.
+/// Targets lacking `COPY_SRC` (or `TEXTURE_BINDING` on Apple Metal's blit path) skip
+/// `EffectPhase::Backdrop`; running `FxRenderer::draw_layer_in` without a blurred backdrop
+/// samples its 1×1 transparent-black dummy texture and turns every frosted glass dark charcoal.
+fn target_supports_backdrop(tex: &wgpu::Texture) -> bool {
+    // Apple can also sample the target directly; elsewhere it must be copyable.
+    let readable = if cfg!(target_vendor = "apple") {
+        wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING
+    } else {
+        wgpu::TextureUsages::COPY_SRC
+    };
+    tex.usage().intersects(readable)
+}
+
+#[derive(Default)]
+pub struct Liquid {
+    device: Option<DeviceKey>,
+    fx: Option<FxRenderer>,
+    /// The last unlayered slot's backdrop: the page as the previous frame left it (around each
+    /// glass as that glass saw it, elsewhere as the page probe did; see `BACKDROP_REACH`).
+    page: Option<wgpu::TextureView>,
+    /// The frame as it stood under its first glass still fading in, in a texture of our own.
+    /// `page` is the renderer's one backdrop, which every later slot copies over: by the end
+    /// of the frame it shows the fading glass itself, and bending that again the next frame
+    /// deepens its colour with each one.
+    under: Option<wgpu::TextureView>,
+    /// `under` was written by the previous frame.
+    under_fresh: bool,
+    video: crate::video::Video,
+}
+
+impl Compositor<State> for Liquid {
+    fn render(&mut self, f: &mut Frame<'_, State>) {
+        let key = f.device_key();
+        if self.device != Some(key) {
+            self.fx = None;
+            self.page = None;
+            self.under = None;
+            self.video = Default::default();
+            self.device = Some(key);
+        }
+        let feed = crate::view::panels::screen::feed(&f.rt.state);
+        self.video.prepare(f.device, f.queue, feed.as_deref());
+        let video = &mut self.video;
+        let under_fresh = std::mem::take(&mut self.under_fresh);
+        let mounted: HashSet<u32> =
+            f.rt.instances
+                .iter()
+                .filter(|i| is_slot(i))
+                .map(|i| surface_id(mark_of(i)))
+                .collect();
+        f.rt.state.motion.retain_glass(&mounted);
+        let kit = crate::theme::with_system(&f.rt.state, f.rt.env.system_dark);
+        let raw_instances = paint::css_shadows(&f.rt.instances, &f.rt.marks);
+        let (device, queue, size) = (f.device, f.queue, f.size);
+        let clear = f.rt.clear_color();
+        // Nothing optical is allocated for a frame without a glass slot, but its page is still
+        // kept: the glass that mounts next (the window after its start screen) fades in, inside
+        // layers that see nothing of the page.
+        if mounted.is_empty() {
+            self.fx = None;
+            self.under = None;
+            f.ui.prepare(device, queue, &mut f.rt.text.atlas, &raw_instances, size);
+            std::mem::drop(raw_instances);
+            let page = &mut self.page;
+            f.ui.draw_with_backdrop(f.encoder, f.target, clear, &mut |phase, s| {
+                if s.mark == crate::video::MARK {
+                    if let EffectPhase::Draw(pass) = phase {
+                        video.draw(device, queue, pass, s);
+                    }
+                    return;
+                }
+                if s.mark == PAGE && matches!(phase, EffectPhase::Backdrop(_)) && !s.in_layer {
+                    *page = s.backdrop.cloned();
+                }
+            });
+            return;
+        }
+        let can_backdrop = target_supports_backdrop(f.target.texture());
+        let solid = f.rt.state.glass_mode == "solid";
+        let dark = if solid || !can_backdrop {
+            kit.dark
+        } else {
+            match f.rt.state.theme_mode.as_str() {
+                "dark" => true,
+                "light" => false,
+                _ => f.rt.env.system_dark,
+            }
+        };
+        let tint = (f.rt.state.glass_tint / 100.0).clamp(0.0, 1.0);
+        // The fill rides right after its slot, so the frame's content still paints over it.
+        let sheet = crate::theme::sheet(&f.rt.state, &kit);
+        let neutral = if solid {
+            sheet
+        } else {
+            crate::theme::sheet_base(dark)
+        };
+        let srgb = f.srgb_blend();
+        let paint = Paint {
+            neutral,
+            sheet,
+            srgb,
+            tint,
+            solid,
+            dark,
+            colors: (!solid && can_backdrop)
+                .then(|| {
+                    let colors = &f.rt.state.glass_colors;
+                    let first = colors.first().and_then(|v| crate::theme::parse(v))?;
+                    Some((
+                        first,
+                        colors
+                            .get(1)
+                            .and_then(|v| crate::theme::parse(v))
+                            .unwrap_or(first),
+                    ))
+                })
+                .flatten(),
+            accent: kit.c.bg_accent,
+        };
+        let mut instances = Vec::with_capacity(raw_instances.len() + mounted.len() * 12);
+        for &slot in raw_instances.iter() {
+            instances.push(slot);
+            if is_slot(&slot) && surface_id(mark_of(&slot)) != crate::view::lens::GLASS {
+                let edge = f.rt.state.motion.glass_edge(surface_id(mark_of(&slot)));
+                let opaque_fallback = !can_backdrop || slot.params[0] == 0.0;
+                instances.extend(paint.over(&slot, edge, opaque_fallback));
+            }
+        }
+        std::mem::drop(raw_instances);
+        if !can_backdrop {
+            self.under = None;
+            f.ui.prepare(device, queue, &mut f.rt.text.atlas, &instances, size);
+            f.ui.draw_with_backdrop(f.encoder, f.target, clear, &mut |phase, s| {
+                if s.mark == crate::video::MARK
+                    && let EffectPhase::Draw(pass) = phase
+                {
+                    video.draw(device, queue, pass, s);
+                }
+            });
+            return;
+        }
+        let slots: Vec<(u32, Instance)> = instances
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| is_slot(i))
+            .map(|(n, i)| (n as u32, *i))
+            .collect();
+        let layers: Vec<_> = slots
+            .iter()
+            .map(|(_, i)| {
+                let k = i.params[3];
+                let [x, y, w, h] = i.rect.map(|v| v / k);
+                let r = i.radii.iter().fold(0.0f32, |a, v| a.max(v.abs())) / k;
+                let mark = mark_of(i);
+                let clear = crate::theme::clear(surface_id(mark));
+                Fx::lens(if surface_id(mark) == crate::view::lens::GLASS {
+                    drop(dark, [w, h])
+                } else {
+                    lens(mark & 3, tint, solid, dark, clear, [w, h])
+                })
+                .on(Shape::rounded(x, y, w, h, r))
+                .at(1.0)
+            })
+            .collect();
+        let fx = self
+            .fx
+            .get_or_insert_with(|| FxRenderer::new(device, f.format, FxOptions::default()));
+        fx.set_srgb_blend(f.srgb_blend());
+        fx.add_format(device, wgpu::TextureFormat::Rgba16Float);
+        let placements: Vec<_> = slots
+            .iter()
+            .map(|(_, i)| FxSlot::default().scale(i.params[3]).clip(i.clip, i.fade))
+            .collect();
+        fx.prepare_with_slots(
+            device,
+            queue,
+            &rune_fx::FxFrame {
+                viewport: [size.0, size.1],
+                scale: 1.0,
+                layers: &layers,
+                backdrop: None,
+                sources: &[],
+            },
+            &placements,
+        );
+        f.ui.prepare(device, queue, &mut f.rt.text.atlas, &instances, size);
+        let page = &mut self.page;
+        let (under, wrote_under) = (&mut self.under, &mut self.under_fresh);
+        let target = f.target;
+        // Every place the frame stops for a backdrop, glass and page probes alike, in order.
+        let stops: Vec<u32> = instances
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.params[1] == KIND_EFFECT && mark_of(i) & PREFIX != 0)
+            .map(|(n, _)| n as u32)
+            .collect();
+        // The first glass drawn in a layer this frame; layers are encoded before the frame.
+        let mut layered: Option<u32> = None;
+        // Fail closed: only draw a slot's optical lens after `blur_backdrop` ran with a real
+        // backdrop texture for it this frame (never over `FxRenderer`'s transparent-black dummy).
+        let mut ready: HashSet<usize> = HashSet::new();
+        f.ui.draw_with_backdrop(f.encoder, f.target, clear, &mut |mut phase, s| {
+            if s.mark == crate::video::MARK {
+                if let EffectPhase::Draw(pass) = phase {
+                    video.draw(device, queue, pass, s);
+                }
+                return;
+            }
+            if let EffectPhase::Backdrop(enc) = &mut phase {
+                if s.in_layer {
+                    layered = Some(layered.map_or(s.index, |first| first.min(s.index)));
+                } else if let Some(like) = s.backdrop
+                    && layered.is_some_and(|first| {
+                        stops.iter().rev().find(|at| **at < first) == Some(&s.index)
+                    })
+                {
+                    let from = target.texture();
+                    if from.usage().contains(wgpu::TextureUsages::COPY_SRC) {
+                        // The last stop under the fading glass: what it bends next frame.
+                        let like = like.texture();
+                        let kept = under
+                            .take()
+                            .filter(|v| v.texture().size() == like.size())
+                            .unwrap_or_else(|| {
+                                device
+                                    .create_texture(&wgpu::TextureDescriptor {
+                                        label: Some("page under fading glass"),
+                                        size: like.size(),
+                                        mip_level_count: 1,
+                                        sample_count: 1,
+                                        dimension: wgpu::TextureDimension::D2,
+                                        format: like.format(),
+                                        usage: wgpu::TextureUsages::TEXTURE_BINDING
+                                            | wgpu::TextureUsages::COPY_DST,
+                                        view_formats: &[],
+                                    })
+                                    .create_view(&Default::default())
+                            });
+                        enc.copy_texture_to_texture(
+                            from.as_image_copy(),
+                            kept.texture().as_image_copy(),
+                            wgpu::Extent3d {
+                                width: from.width().min(like.width()),
+                                height: from.height().min(like.height()),
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                        *under = Some(kept);
+                        *wrote_under = true;
+                    }
+                }
+            }
+            if s.mark == PAGE {
+                if matches!(phase, EffectPhase::Backdrop(_)) && !s.in_layer {
+                    *page = s.backdrop.cloned();
+                }
+                return;
+            }
+            let Some(k) = slots.iter().position(|(at, _)| *at == s.index) else {
+                return;
+            };
+            match phase {
+                EffectPhase::Backdrop(enc) => {
+                    // A faded glass (a sheet or menu still springing in) is drawn inside an
+                    // isolated layer, whose backdrop holds only the layer: the lens bent
+                    // transparent black. Read the page the frame's last unlayered slot saw
+                    // instead (window coordinates, like a layer's copy); layers are encoded
+                    // before the frame, so that is the previous frame's page. A fade already
+                    // under way reads the copy kept from under it, which it is not part of.
+                    let seen = if under_fresh {
+                        under.clone()
+                    } else {
+                        page.clone()
+                    };
+                    let held = seen.filter(|v| {
+                        s.in_layer
+                            && s.backdrop
+                                .is_some_and(|b| b.texture().size() == v.texture().size())
+                    });
+                    // With no page of this size yet (the first frame, or the one after a
+                    // resize), the layer's own backdrop would bend transparent black: leave the
+                    // glass out for that frame rather than draw it dark.
+                    if s.in_layer && held.is_none() {
+                        ready.remove(&k);
+                        return;
+                    }
+                    if let Some(bd) = held.as_ref().or(s.backdrop) {
+                        fx.blur_backdrop(device, queue, enc, bd, k);
+                        ready.insert(k);
+                    } else {
+                        ready.remove(&k);
+                    }
+                    if !s.in_layer {
+                        *page = s.backdrop.cloned();
+                    }
+                }
+                EffectPhase::Draw(pass) if ready.contains(&k) => {
+                    fx.draw_layer_in(pass, s.format, s.origin, k);
+                }
+                EffectPhase::Draw(_) => {}
+            }
+        });
+        // Release the full-window offscreen backdrop texture as soon as no fading glass writes it.
+        if !self.under_fresh {
+            self.under = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+    use rune::{
+        Cx, Env, Runtime, el,
+        render::{Gpu, Offscreen, Renderer},
+    };
+
+    fn page_with_fading_glass(_: &State, _: &mut Cx<State>) -> El {
+        el().size(160.0, 110.0)
+            .fill(rune::Color::WHITE)
+            .child(page_probe())
+            .child(
+                slot(
+                    el().absolute(12.0, 12.0).size(100.0, 70.0).radius(10.0),
+                    2,
+                    Weight::Panel,
+                    1.0,
+                )
+                .opacity(0.5),
+            )
+    }
+
+    fn page_with_settled_glass(_: &State, _: &mut Cx<State>) -> El {
+        el().size(160.0, 110.0)
+            .fill(rune::Color::WHITE)
+            .child(page_probe())
+            .child(slot(
+                el().absolute(12.0, 12.0).size(100.0, 70.0).radius(10.0),
+                2,
+                Weight::Panel,
+                1.0,
+            ))
+    }
+
+    fn page_without_glass(_: &State, _: &mut Cx<State>) -> El {
+        el().size(160.0, 110.0).fill(rune::Color::WHITE)
+    }
+
+    fn render_once(gpu: &Gpu, liquid: &mut Liquid, view: fn(&State, &mut Cx<State>) -> El) {
+        let points = (160.0, 110.0);
+        let mut rt = Runtime::new(State::default(), view, points, Env::new(false, 1.0));
+        rt.set_srgb_blend(true);
+        rt.track_marks = true;
+        rt.frame(0.0);
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let size = (160, 110);
+        let target = Offscreen::with_format(&gpu.device, size.0, size.1, format);
+        let mut renderer = Renderer::new(&gpu.device, format);
+        renderer.set_srgb_blend(true);
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        liquid.render(&mut Frame {
+            device: &gpu.device,
+            queue: &gpu.queue,
+            encoder: &mut encoder,
+            target: &target.view,
+            format,
+            size,
+            dt: 0.0,
+            update_ms: 0.0,
+            rt: &mut rt,
+            ui: &mut renderer,
+        });
+        gpu.queue.submit([encoder.finish()]);
+    }
+
+    #[test]
+    fn liquid_releases_under_backdrop_texture_when_fade_finishes() {
+        let gpu = Gpu::headless();
+        let mut liquid = Liquid::default();
+
+        // While a glass slot is fading inside an isolated layer, `under` is kept.
+        render_once(&gpu, &mut liquid, page_with_fading_glass);
+        assert!(liquid.under.is_some(), "fading glass allocates `under`");
+        assert!(liquid.under_fresh);
+
+        // Once the glass settles (unlayered), `under` is released immediately.
+        render_once(&gpu, &mut liquid, page_with_settled_glass);
+        assert!(
+            liquid.under.is_none(),
+            "settled glass releases `under` offscreen texture"
+        );
+        assert!(!liquid.under_fresh);
+
+        // Also released when no glass slots are mounted at all.
+        render_once(&gpu, &mut liquid, page_with_fading_glass);
+        assert!(liquid.under.is_some());
+        render_once(&gpu, &mut liquid, page_without_glass);
+        assert!(liquid.under.is_none());
+    }
+}

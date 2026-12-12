@@ -1,0 +1,3285 @@
+use super::*;
+use axum::{
+    body::Body,
+    http::{HeaderMap, StatusCode},
+    response::IntoResponse,
+    routing::post,
+    Json, Router,
+};
+use proptest::prelude::*;
+use std::sync::{Arc, Mutex};
+
+proptest! {
+    #[test]
+    fn anthropic_messages_url_never_doubles_v1_and_handles_slashes(
+        host in "[a-z][a-z0-9-]{1,12}\\.(com|ai|cn)",
+        prefix in prop::option::of("[a-z0-9_-]{1,10}"),
+        suffix in prop_oneof![
+            Just(""),
+            Just("/"),
+            Just("///"),
+            Just("/v1"),
+            Just("/v1/"),
+            Just("/v1/messages"),
+            Just("/v1/messages/"),
+        ]
+    ) {
+        let base = match prefix {
+            Some(p) => format!("https://{host}/{p}{suffix}"),
+            None => format!("https://{host}{suffix}"),
+        };
+        let built = anthropic_messages_url(&base);
+        prop_assert!(built.ends_with("/v1/messages"), "built={built} from base={base}");
+        prop_assert!(!built.contains("/v1/v1"), "doubled v1 in built={built}");
+        prop_assert!(!built.ends_with("//v1/messages"), "double slash in built={built}");
+        prop_assert_eq!(anthropic_messages_url(&built), built);
+    }
+
+    #[test]
+    fn openai_chat_url_never_doubles_v1_or_completions(
+        host in "[a-z][a-z0-9-]{1,12}\\.(com|ai|io)",
+        suffix in prop_oneof![
+            Just(""),
+            Just("/"),
+            Just("///"),
+            Just("/v1"),
+            Just("/v1/"),
+            Just("/v1/chat/completions"),
+            Just("/v1/chat/completions/"),
+            Just("/custom/v2"),
+            Just("/custom/v2/"),
+            Just("/custom/v2/chat/completions"),
+        ]
+    ) {
+        let base = format!("https://{host}{suffix}");
+        let built = openai_chat_url(&base);
+        prop_assert!(built.ends_with("/chat/completions"), "built={built} from base={base}");
+        prop_assert!(!built.contains("/v1/v1"), "doubled v1 in built={built}");
+        prop_assert!(!built.contains("/chat/completions/chat/completions"), "doubled suffix in built={built}");
+        prop_assert_eq!(openai_chat_url(&built), built);
+    }
+
+    #[test]
+    fn resolve_tool_path_never_escapes_workspace_for_restricted_modes(
+        input in prop_oneof![
+            "[.]{2}([/\\\\][a-z0-9_.-]{1,8}){1,5}",
+            "[/\\\\](etc|tmp|var|Users|Windows)([/\\\\][a-z0-9_.-]{1,8}){0,3}",
+            "[A-Za-z]:[/\\\\][a-z0-9_.-]{1,8}",
+            "[a-z0-9_-]{1,6}([/\\\\][.]{2}){2,5}[/\\\\][a-z0-9_-]{1,6}",
+            "[a-z0-9_-]{1,6}([/\\\\][a-z0-9_.-]{1,6}){0,4}",
+        ],
+        read_only in any::<bool>()
+    ) {
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        let access = if read_only { Access::ReadOnly } else { Access::Workspace };
+        if let Ok(resolved) = resolve_tool_path(ws.path(), &input, access) {
+            prop_assert!(
+                resolved.starts_with(&root),
+                "escaped workspace: input={input:?} resolved={resolved:?} root={root:?}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn resolve_tool_path_blocks_escaping_and_dangling_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let ws = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("secret.txt"), "top-secret").unwrap();
+    symlink(outside.path(), ws.path().join("escape_dir")).unwrap();
+    symlink(
+        outside.path().join("secret.txt"),
+        ws.path().join("escape_file"),
+    )
+    .unwrap();
+    symlink(
+        outside.path().join("does_not_exist.txt"),
+        ws.path().join("dangling"),
+    )
+    .unwrap();
+    std::fs::create_dir(ws.path().join("real")).unwrap();
+    std::fs::write(ws.path().join("real/ok.txt"), "hello").unwrap();
+    symlink(ws.path().join("real"), ws.path().join("ok_link")).unwrap();
+
+    for access in [Access::ReadOnly, Access::Workspace] {
+        assert!(resolve_tool_path(ws.path(), "escape_dir/secret.txt", access).is_err());
+        assert!(resolve_tool_path(ws.path(), "escape_file", access).is_err());
+        assert!(resolve_tool_path(ws.path(), "dangling", access).is_err());
+        assert!(resolve_tool_path(ws.path(), "../secret.txt", access).is_err());
+        assert!(resolve_tool_path(ws.path(), r"..\..\etc\passwd", access).is_err());
+        assert!(resolve_tool_path(ws.path(), "/etc/passwd", access).is_err());
+        let ok = resolve_tool_path(ws.path(), "ok_link/ok.txt", access).unwrap();
+        assert!(ok.starts_with(ws.path().canonicalize().unwrap()));
+    }
+}
+
+#[test]
+fn sse_decoder_preserves_multibyte_utf8_split_across_chunks() {
+    let full = "event: content_block_delta\ndata: {\"text\":\"你好世界🚀\"}\n\n";
+    let bytes = full.as_bytes();
+    let mut dec = SseDecoder::default();
+    let mut out = Vec::new();
+    for chunk in bytes.chunks(3) {
+        out.extend(dec.push_chunk(chunk).unwrap());
+    }
+    out.extend(dec.finish().unwrap());
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].event, "content_block_delta");
+    assert_eq!(out[0].data, "{\"text\":\"你好世界🚀\"}");
+}
+
+async fn spawn_mock_server(app: Router) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), handle)
+}
+
+#[tokio::test]
+async fn anthropic_e2e_thinking_tools_mcp_resume_400_fallback_and_scrubbed_error() {
+    #[derive(Default)]
+    struct MockState {
+        requests: Vec<Value>,
+        headers: Vec<(Option<String>, Option<String>)>,
+    }
+    let state = Arc::new(Mutex::new(MockState::default()));
+
+    let handler = {
+        let state = state.clone();
+        move |headers: HeaderMap, Json(body): Json<Value>| {
+            let state = state.clone();
+            async move {
+                let mut st = state.lock().unwrap();
+                let call_idx = st.requests.len();
+                st.requests.push(body.clone());
+                st.headers.push((
+                    headers
+                        .get("x-api-key")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned),
+                    headers
+                        .get("anthropic-version")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned),
+                ));
+                drop(st);
+
+                match call_idx {
+                        // Call 0: reject `thinking` with HTTP 400 to test automatic retry.
+                        0 => {
+                            assert!(body.get("thinking").is_some());
+                            (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({"error":{"message":"thinking is not supported"}})),
+                            )
+                                .into_response()
+                        }
+                        // Call 1 (retry without thinking): return thinking+signature, text, workspace tool_use + MCP tool_use.
+                        1 => {
+                            assert!(body.get("thinking").is_none());
+                            let sse = concat!(
+                                "event: message_start\n",
+                                "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":20,\"cache_creation_input_tokens\":10}}}\n\n",
+                                "event: content_block_start\n",
+                                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+                                "event: content_block_delta\n",
+                                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Planning...\"}}\n\n",
+                                "event: content_block_delta\n",
+                                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_abc123\"}}\n\n",
+                                "event: content_block_stop\n",
+                                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                                "event: content_block_start\n",
+                                "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"write_file\",\"input\":{}}}\n\n",
+                                "event: content_block_delta\n",
+                                "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"note.txt\\\",\\\"content\\\":\\\"hello\\\"}\"}}\n\n",
+                                "event: content_block_stop\n",
+                                "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+                                "event: content_block_start\n",
+                                "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_2\",\"name\":\"echo\",\"input\":{}}}\n\n",
+                                "event: content_block_delta\n",
+                                "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"msg\\\":\\\"ping\\\"}\"}}\n\n",
+                                "event: content_block_stop\n",
+                                "data: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
+                                "event: message_delta\n",
+                                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":40}}\n\n",
+                                "event: message_stop\n",
+                                "data: {\"type\":\"message_stop\"}\n\n",
+                            );
+                            (
+                                StatusCode::OK,
+                                [("content-type", "text/event-stream")],
+                                Body::from(sse),
+                            )
+                                .into_response()
+                        }
+                        // Call 2: after tools execute, return final text.
+                        2 => {
+                            let sse = concat!(
+                                "event: message_start\n",
+                                "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":150,\"cache_read_input_tokens\":5,\"cache_creation_input_tokens\":0}}}\n\n",
+                                "event: content_block_start\n",
+                                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                                "event: content_block_delta\n",
+                                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"All done!\"}}\n\n",
+                                "event: content_block_stop\n",
+                                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                                "event: message_delta\n",
+                                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":25}}\n\n",
+                                "event: message_stop\n",
+                                "data: {\"type\":\"message_stop\"}\n\n",
+                            );
+                            (
+                                StatusCode::OK,
+                                [("content-type", "text/event-stream")],
+                                Body::from(sse),
+                            )
+                                .into_response()
+                        }
+                        // Call 3 (resumed turn): verify prior history including thinking signature was replayed.
+                        3 => {
+                            let sse = concat!(
+                                "event: message_start\n",
+                                "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":50,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0}}}\n\n",
+                                "event: content_block_start\n",
+                                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                                "event: content_block_delta\n",
+                                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Resumed ok\"}}\n\n",
+                                "event: content_block_stop\n",
+                                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                                "event: message_delta\n",
+                                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":10}}\n\n",
+                                "event: message_stop\n",
+                                "data: {\"type\":\"message_stop\"}\n\n",
+                            );
+                            (
+                                StatusCode::OK,
+                                [("content-type", "text/event-stream")],
+                                Body::from(sse),
+                            )
+                                .into_response()
+                        }
+                        // Call 4: HTTP 401 echoing secret key — must be scrubbed!
+                        _ => (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({"error":{"message":"invalid x-api-key sk-ant-super-secret-999"}})),
+                        )
+                            .into_response(),
+                    }
+            }
+        }
+    };
+
+    let app = Router::new().route("/v1/messages", post(handler));
+    let (base_url, server_handle) = spawn_mock_server(app).await;
+
+    let ws = tempfile::tempdir().unwrap();
+    let sessions_dir = tempfile::tempdir().unwrap();
+    let lease_file = ws.path().join("lease.json");
+    let _lease = crate::tool_proxy::fixture_lease(Some(lease_file.clone())).await;
+
+    let api_key = "sk-ant-super-secret-999";
+    let config = Config {
+        protocol: Protocol::Anthropic,
+        base_url: base_url.clone(),
+        model: "claude-sonnet-test".into(),
+        access: Access::Workspace,
+        offline_commands: false,
+        no_builtin_tools: false,
+        effort: Some("high".into()),
+        resume: None,
+        lease: Some(lease_file.clone()),
+        sessions_dir: Some(sessions_dir.path().to_path_buf()),
+        key_file: None,
+        blocked_loopback_ports: Vec::new(),
+    };
+
+    let client = crate::http_client::no_proxy_no_redirect();
+    let mut out = Vec::new();
+    execute_run(
+        &config,
+        ws.path(),
+        "Create note and echo",
+        api_key,
+        None,
+        client,
+        &mut out,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("note.txt")).unwrap(),
+        "hello"
+    );
+
+    let lines: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let session_id = lines[0]["session_id"].as_str().unwrap().to_owned();
+    let final_ev = lines.last().unwrap();
+    assert_eq!(final_ev["type"], "result");
+    assert_eq!(final_ev["subtype"], "success");
+    assert_eq!(final_ev["result"], "All done!");
+    assert_eq!(final_ev["usage"]["input_tokens"], 250);
+    assert_eq!(final_ev["usage"]["output_tokens"], 65);
+    assert_eq!(final_ev["usage"]["cache_read_input_tokens"], 25);
+    assert_eq!(final_ev["usage"]["cache_creation_input_tokens"], 10);
+    assert_eq!(final_ev["usage"]["api_bridge"], true);
+
+    // Verify session file exists with 0o600 permissions on Unix.
+    let session_path = sessions_dir.path().join(format!("{session_id}.json"));
+    assert!(session_path.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&session_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Turn 2: resume the saved session.
+    let resume_cfg = Config {
+        effort: None,
+        resume: Some(session_id.clone()),
+        ..config.clone()
+    };
+    let mut out2 = Vec::new();
+    execute_run(
+        &resume_cfg,
+        ws.path(),
+        "Follow up",
+        api_key,
+        None,
+        client,
+        &mut out2,
+    )
+    .await
+    .unwrap();
+    let lines2: Vec<Value> = String::from_utf8(out2)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines2.last().unwrap()["result"], "Resumed ok");
+
+    // Verify Call 3 received previous turn's thinking signature and MCP echo result!
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(
+            st.headers[0],
+            (Some(api_key.into()), Some(ANTHROPIC_VERSION.into()))
+        );
+        let req3 = &st.requests[3];
+        let req3_str = req3.to_string();
+        assert!(
+            req3_str.contains("sig_abc123"),
+            "thinking signature must be preserved"
+        );
+        assert!(
+            req3_str.contains("ping"),
+            "MCP echo result must be in history"
+        );
+        assert!(req3_str.contains("Follow up"));
+    }
+
+    // Turn 3: 401 error scrubs API key from stdout result and returned Err.
+    let mut out3 = Vec::new();
+    let err = execute_run(
+        &resume_cfg,
+        ws.path(),
+        "Trigger 401",
+        api_key,
+        None,
+        client,
+        &mut out3,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.starts_with("API Error: 401 "));
+    assert!(!err.contains(api_key));
+    let out3_str = String::from_utf8(out3).unwrap();
+    assert!(!out3_str.contains(api_key));
+    assert!(out3_str.contains("[REDACTED]"));
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn openai_e2e_reasoning_incremental_tools_usage_400_fallback_and_scrubbed_error() {
+    let requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let auth_headers: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let handler = {
+        let requests = requests.clone();
+        let auth_headers = auth_headers.clone();
+        move |headers: HeaderMap, Json(body): Json<Value>| {
+            let requests = requests.clone();
+            let auth_headers = auth_headers.clone();
+            async move {
+                let call_idx = {
+                    let mut r = requests.lock().unwrap();
+                    let idx = r.len();
+                    r.push(body.clone());
+                    idx
+                };
+                auth_headers.lock().unwrap().push(
+                    headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned),
+                );
+                match call_idx {
+                        // Call 0: 400 rejecting reasoning_effort.
+                        0 => {
+                            assert!(body.get("reasoning_effort").is_some());
+                            assert!(body.get("stream_options").is_some());
+                            (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({"error":{"message":"unsupported parameter: reasoning_effort"}})),
+                            )
+                                .into_response()
+                        }
+                        // Call 1: retry drops reasoning_effort while PRESERVING stream_options!
+                        1 => {
+                            assert!(body.get("reasoning_effort").is_none());
+                            assert_eq!(body["stream_options"]["include_usage"], true);
+                            let sse = concat!(
+                                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Let me check \"}}]}\n\n",
+                                "data: {\"choices\":[{\"delta\":{\"reasoning\":\"the file.\"}}]}\n\n",
+                                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n",
+                                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"hello.txt\\\"}\"}}]}}]}\n\n",
+                                "data: {\"usage\":{\"prompt_tokens\":80,\"completion_tokens\":30,\"prompt_tokens_details\":{\"cached_tokens\":20}}}\n\n",
+                                "data: [DONE]\n\n",
+                            );
+                            (
+                                StatusCode::OK,
+                                [("content-type", "text/event-stream")],
+                                Body::from(sse),
+                            )
+                                .into_response()
+                        }
+                        // Call 2: final answer after read_file tool result.
+                        2 => {
+                            let sse = concat!(
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"File says: \"}}]}\n\n",
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"world\"}}]}\n\n",
+                                "data: {\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":15,\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\n",
+                                "data: [DONE]\n\n",
+                            );
+                            (
+                                StatusCode::OK,
+                                [("content-type", "text/event-stream")],
+                                Body::from(sse),
+                            )
+                                .into_response()
+                        }
+                        // Call 3: 401 with leaked bearer token.
+                        _ => (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({"error":{"message":"Authentication failed for Bearer sk-openai-secret-777"}})),
+                        )
+                            .into_response(),
+                    }
+            }
+        }
+    };
+
+    let app = Router::new().route("/v1/chat/completions", post(handler));
+    let (base_url, server_handle) = spawn_mock_server(app).await;
+
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::write(ws.path().join("hello.txt"), "world").unwrap();
+
+    let api_key = "sk-openai-secret-777";
+    let config = Config {
+        protocol: Protocol::OpenAi,
+        base_url: format!("{base_url}/v1"),
+        model: "gpt-test".into(),
+        access: Access::ReadOnly,
+        offline_commands: false,
+        no_builtin_tools: false,
+        effort: Some("xhigh".into()),
+        resume: None,
+        lease: None,
+        sessions_dir: None,
+        key_file: None,
+        blocked_loopback_ports: Vec::new(),
+    };
+
+    let client = crate::http_client::no_proxy_no_redirect();
+    let mut out = Vec::new();
+    execute_run(
+        &config,
+        ws.path(),
+        "Read hello.txt",
+        api_key,
+        None,
+        client,
+        &mut out,
+    )
+    .await
+    .unwrap();
+
+    let lines: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let final_ev = lines.last().unwrap();
+    assert_eq!(final_ev["type"], "result");
+    assert_eq!(final_ev["subtype"], "success");
+    assert_eq!(final_ev["result"], "File says: world");
+    // Call 1: prompt=80, cached=20 => input=60, cache_read=20, output=30
+    // Call 2: prompt=120, cached=0 => input=120, cache_read=0, output=15
+    assert_eq!(final_ev["usage"]["input_tokens"], 180);
+    assert_eq!(final_ev["usage"]["cache_read_input_tokens"], 20);
+    assert_eq!(final_ev["usage"]["output_tokens"], 45);
+    assert_eq!(final_ev["usage"]["api_bridge"], true);
+
+    // Verify read_only mode did not expose write tools.
+    {
+        let reqs = requests.lock().unwrap();
+        let tool_names: Vec<&str> = reqs[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t.pointer("/function/name").and_then(Value::as_str))
+            .collect();
+        assert!(tool_names.contains(&"read_file"));
+        assert!(!tool_names.contains(&"write_file"));
+        assert!(!tool_names.contains(&"run_command"));
+        assert!(!tool_names.contains(&"fetch_url"));
+        assert!(!tool_names.contains(&"web_search"));
+        // Verify xhigh was mapped to "high" on initial request.
+        assert_eq!(reqs[0]["reasoning_effort"], "high");
+        // Verify tool result reached Call 2.
+        assert!(reqs[2]["messages"].to_string().contains("world"));
+        assert_eq!(
+            auth_headers.lock().unwrap()[0].as_deref(),
+            Some("Bearer sk-openai-secret-777")
+        );
+    }
+
+    // Verify 401 scrubs credential.
+    let mut out_err = Vec::new();
+    let err = execute_run(
+        &Config {
+            effort: None,
+            ..config
+        },
+        ws.path(),
+        "Trigger 401",
+        api_key,
+        None,
+        client,
+        &mut out_err,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.starts_with("API Error: 401 "));
+    assert!(!err.contains(api_key));
+    assert!(!String::from_utf8(out_err).unwrap().contains(api_key));
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn builtin_workspace_tools_respect_access_and_scrub_secrets() {
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(ws.path().join(".git")).unwrap();
+    std::fs::write(ws.path().join(".git/config"), "hidden-git-data").unwrap();
+    std::fs::write(
+        ws.path().join("sample.txt"),
+        "line1\nline2 target\nline3 target\nline4\n",
+    )
+    .unwrap();
+
+    let ro = ToolContext::init(
+        ws.path().to_path_buf(),
+        Access::ReadOnly,
+        false,
+        false,
+        "sk-secret-env".into(),
+        None,
+        None,
+    )
+    .await;
+    // Read-only allows read_file, list_files, grep_search and denies write/edit/run_command.
+    let (sliced, err) = ro
+        .execute(
+            "read_file",
+            &json!({"path":"sample.txt","offset":2,"limit":2}),
+        )
+        .await;
+    assert!(!err);
+    assert!(sliced.contains("2: line2 target"));
+    assert!(sliced.contains("3: line3 target"));
+    assert!(!sliced.contains("line1"));
+
+    let (listed, err) = ro.execute("list_files", &json!({})).await;
+    assert!(!err);
+    assert!(listed.contains("sample.txt"));
+    assert!(!listed.contains(".git"));
+
+    let (grepped, err) = ro
+        .execute(
+            "grep_search",
+            &json!({"pattern":"TARGET","case_insensitive":true}),
+        )
+        .await;
+    assert!(!err);
+    assert!(grepped.contains("sample.txt:2:"));
+    assert!(grepped.contains("sample.txt:3:"));
+    assert!(!grepped.contains("hidden-git-data"));
+
+    let (_, write_err) = ro
+        .execute("write_file", &json!({"path":"a.txt","content":"x"}))
+        .await;
+    assert!(write_err);
+    let (_, edit_err) = ro
+        .execute(
+            "edit_file",
+            &json!({"path":"sample.txt","old_string":"line1","new_string":"L1"}),
+        )
+        .await;
+    assert!(edit_err);
+    let (_, cmd_err) = ro
+        .execute("run_command", &json!({"command":"echo hi"}))
+        .await;
+    assert!(cmd_err);
+
+    // Workspace mode supports edit_file (unique vs replace_all) and run_command.
+    let rw = ToolContext::init(
+        ws.path().to_path_buf(),
+        Access::Workspace,
+        false,
+        false,
+        "sk-secret-env".into(),
+        None,
+        None,
+    )
+    .await;
+    let (_, dup_err) = rw
+        .execute(
+            "edit_file",
+            &json!({"path":"sample.txt","old_string":"target","new_string":"hit"}),
+        )
+        .await;
+    assert!(dup_err, "non-unique edit without replace_all must error");
+    let (_, ok_edit_err) = rw
+            .execute(
+                "edit_file",
+                &json!({"path":"sample.txt","old_string":"target","new_string":"hit","replace_all":true}),
+            )
+            .await;
+    assert!(!ok_edit_err);
+    assert!(std::fs::read_to_string(ws.path().join("sample.txt"))
+        .unwrap()
+        .contains("line2 hit\nline3 hit"));
+
+    let (cmd_out, cmd_err) = rw
+        .execute("run_command", &json!({"command":"echo sk-secret-env ok"}))
+        .await;
+    assert!(!cmd_err);
+    assert!(cmd_out.contains("[REDACTED]"));
+    assert!(!cmd_out.contains("sk-secret-env"));
+}
+
+#[test]
+fn session_persistence_trims_cleanly_to_max_saved_turns() {
+    let dir = tempfile::tempdir().unwrap();
+    let turns: Vec<Turn> = (0..100)
+        .map(|i| Turn {
+            user: format!("turn-{i}"),
+            attachments: Vec::new(),
+            steps: vec![Step {
+                assistant: vec![ContentBlock::Text {
+                    text: format!("reply-{i}"),
+                }],
+                tool_results: Vec::new(),
+            }],
+        })
+        .collect();
+    save_session(Some(dir.path()), "sess-trim", &turns).unwrap();
+    let loaded = load_session(Some(dir.path()), "sess-trim");
+    assert_eq!(loaded.len(), MAX_SAVED_TURNS);
+    assert_eq!(loaded.first().unwrap().user, "turn-20");
+    assert_eq!(loaded.last().unwrap().user, "turn-99");
+}
+
+#[test]
+fn launch_envelope_roundtrips_and_validates_base_url() {
+    let encoded = encode_launch_envelope(&LaunchEnvelope {
+        prompt: "hello".into(),
+        credential: Some("sk-secret-123".into()),
+        lease_endpoint: Some("http://127.0.0.1:9999".into()),
+        lease_token: Some("tok-abc".into()),
+    })
+    .unwrap();
+    assert!(encoded.starts_with(LAUNCH_ENVELOPE_PREFIX));
+    let decoded = decode_launch_stdin(&encoded).unwrap();
+    assert_eq!(decoded.prompt, "hello");
+    assert_eq!(decoded.credential.as_deref(), Some("sk-secret-123"));
+    assert_eq!(
+        decoded.lease_endpoint.as_deref(),
+        Some("http://127.0.0.1:9999")
+    );
+    assert_eq!(decoded.lease_token.as_deref(), Some("tok-abc"));
+
+    // Plain prompt fallback works when envelope prefix is absent.
+    let plain = decode_launch_stdin("plain prompt").unwrap();
+    assert_eq!(plain.prompt, "plain prompt");
+    assert!(plain.credential.is_none());
+
+    // --base-url validation: allows https and loopback http, rejects non-loopback http/userinfo/query/fragment.
+    assert!(is_localhost_name("localhost"));
+    assert!(is_localhost_name("localhost."));
+    assert!(is_localhost_name("LOCALHOST."));
+    assert!(!is_localhost_name("localhost.."));
+    assert!(validate_base_url("https://api.anthropic.com/v1").is_ok());
+    assert!(validate_base_url("http://127.0.0.1:8080/v1").is_ok());
+    assert!(validate_base_url("http://127.0.0.2:8080/v1").is_ok());
+    assert!(validate_base_url("http://localhost:11434/v1").is_ok());
+    assert!(validate_base_url("http://localhost.:11434/v1").is_ok());
+    assert!(validate_base_url("http://localhost..:11434/v1").is_err());
+    assert!(validate_base_url("http://[::1]:8000").is_ok());
+    assert!(validate_base_url("http://[::ffff:127.0.0.1]:8000").is_ok());
+    assert!(validate_base_url("http://api.example.com/v1").is_err());
+    assert!(validate_base_url("https://user:pass@api.example.com/v1").is_err());
+    assert!(validate_base_url("https://api.example.com/v1?key=1").is_err());
+    assert!(validate_base_url("https://api.example.com/v1#frag").is_err());
+    assert!(validate_base_url("file:///etc/passwd").is_err());
+}
+
+#[tokio::test]
+async fn keyless_openai_local_run_omits_auth_header_and_decodes_empty_envelope() {
+    // Keyless launch envelope (credential: None) roundtrips cleanly.
+    let encoded = encode_launch_envelope(&LaunchEnvelope {
+        prompt: "hi ollama".into(),
+        credential: None,
+        lease_endpoint: None,
+        lease_token: None,
+    })
+    .unwrap();
+    let decoded = decode_launch_stdin(&encoded).unwrap();
+    assert_eq!(decoded.prompt, "hi ollama");
+    assert!(decoded.credential.is_none());
+
+    let saw_auth = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let saw_auth_c = saw_auth.clone();
+    let handler = move |headers: HeaderMap, Json(_body): Json<Value>| {
+        let saw_auth = saw_auth_c.clone();
+        async move {
+            saw_auth.lock().unwrap().push(
+                headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned),
+            );
+            let sse = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"local ok\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n",
+                    "data: [DONE]\n\n"
+                );
+            (
+                StatusCode::OK,
+                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                Body::from(sse),
+            )
+                .into_response()
+        }
+    };
+    let app = Router::new().route("/v1/chat/completions", post(handler));
+    let (base_url, server_handle) = spawn_mock_server(app).await;
+    let ws = tempfile::tempdir().unwrap();
+    let config = Config {
+        protocol: Protocol::OpenAi,
+        base_url: format!("{base_url}/v1"),
+        model: "llama3.2:latest".into(),
+        access: Access::ReadOnly,
+        offline_commands: false,
+        no_builtin_tools: true,
+        effort: None,
+        resume: None,
+        lease: None,
+        sessions_dir: None,
+        key_file: None,
+        blocked_loopback_ports: Vec::new(),
+    };
+    let mut out = Vec::new();
+    execute_run(
+        &config,
+        ws.path(),
+        "hi ollama",
+        "",
+        None,
+        crate::http_client::no_proxy_no_redirect(),
+        &mut out,
+    )
+    .await
+    .unwrap();
+    server_handle.abort();
+    assert_eq!(saw_auth.lock().unwrap().as_slice(), &[None]);
+    let final_ev: Value = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .last()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .unwrap();
+    assert_eq!(final_ev["result"], "local ok");
+}
+
+#[tokio::test]
+async fn offline_commands_and_no_builtin_tools_block_execution() {
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::write(ws.path().join("a.txt"), "hello").unwrap();
+
+    let offline = ToolContext::init(
+        ws.path().to_path_buf(),
+        Access::Workspace,
+        true,
+        false,
+        String::new(),
+        None,
+        None,
+    )
+    .await;
+    assert!(offline.tools.iter().any(|t| t.name == "write_file"));
+    assert!(!offline.tools.iter().any(|t| t.name == "run_command"));
+    let (msg, is_err) = offline
+        .execute("run_command", &json!({"command": "echo hi"}))
+        .await;
+    assert!(is_err);
+    assert!(msg.contains("offline"));
+
+    let review = ToolContext::init(
+        ws.path().to_path_buf(),
+        Access::ReadOnly,
+        true,
+        true,
+        String::new(),
+        None,
+        None,
+    )
+    .await;
+    assert!(review.tools.is_empty());
+    let (msg, is_err) = review.execute("read_file", &json!({"path": "a.txt"})).await;
+    assert!(is_err);
+    assert!(msg.contains("disabled"));
+}
+
+#[test]
+fn scrub_text_preserves_large_tool_output_and_redacts_case_insensitive_bearer() {
+    let mut raw = "a".repeat(10_240);
+    raw.push_str(" bearer secret-lower-tok BEARER Secret-Upper-Tok Bearer MixedTok sk-my-key ");
+    raw.push_str(&"b".repeat(2048));
+    let scrubbed = scrub_text(&raw, "sk-my-key");
+    assert!(
+        scrubbed.len() > 12_000,
+        "10 KiB+ tool output must not be silently truncated: len={}",
+        scrubbed.len()
+    );
+    assert!(!scrubbed.contains("secret-lower-tok"));
+    assert!(!scrubbed.contains("Secret-Upper-Tok"));
+    assert!(!scrubbed.contains("MixedTok"));
+    assert!(!scrubbed.contains("sk-my-key"));
+    assert!(scrubbed.contains("bearer [REDACTED]"));
+    assert!(scrubbed.contains("BEARER [REDACTED]"));
+    assert!(scrubbed.contains("Bearer [REDACTED]"));
+}
+
+#[test]
+fn sse_decoder_enforces_line_and_event_data_caps() {
+    // Single huge newline-terminated line must not bypass MAX_SSE_LINE_BYTES.
+    let mut dec = SseDecoder::default();
+    let mut huge = vec![b'x'; MAX_SSE_LINE_BYTES + 16];
+    huge.push(b'\n');
+    assert!(dec.push_chunk(&huge).is_err());
+
+    // Multiple consecutive `data:` lines exceeding MAX_SSE_EVENT_DATA_BYTES must error.
+    let mut dec2 = SseDecoder::default();
+    let line = format!("data: {}\n", "y".repeat(1024 * 1024 - 1));
+    for _ in 0..4 {
+        assert!(dec2.push_chunk(line.as_bytes()).is_ok());
+    }
+    assert!(dec2.push_chunk(line.as_bytes()).is_err());
+}
+
+#[tokio::test]
+async fn edit_file_caps_size_and_grep_skips_heavy_dirs() {
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(ws.path().join("node_modules/pkg")).unwrap();
+    std::fs::create_dir_all(ws.path().join("target/debug")).unwrap();
+    std::fs::write(ws.path().join("node_modules/pkg/a.js"), "needle").unwrap();
+    std::fs::write(ws.path().join("target/debug/out.txt"), "needle").unwrap();
+    std::fs::write(ws.path().join("src.txt"), "needle").unwrap();
+    std::fs::write(
+        ws.path().join("huge.txt"),
+        vec![b'a'; (MAX_EDIT_FILE_BYTES as usize) + 64],
+    )
+    .unwrap();
+
+    let ctx = ToolContext::init(
+        ws.path().to_path_buf(),
+        Access::Workspace,
+        false,
+        false,
+        String::new(),
+        None,
+        None,
+    )
+    .await;
+    let (grepped, err) = ctx
+        .execute("grep_search", &json!({"pattern": "needle"}))
+        .await;
+    assert!(!err);
+    assert!(grepped.contains("src.txt:1:"));
+    assert!(!grepped.contains("node_modules"));
+    assert!(!grepped.contains("target"));
+
+    let (edit_msg, edit_err) = ctx
+        .execute(
+            "edit_file",
+            &json!({"path":"huge.txt","old_string":"a","new_string":"b"}),
+        )
+        .await;
+    assert!(edit_err);
+    assert!(edit_msg.contains("2 MiB"));
+}
+
+#[test]
+fn anthropic_messages_never_emit_consecutive_user_roles_after_unsigned_thinking() {
+    let turns = vec![
+        Turn {
+            user: "first question".into(),
+            attachments: Vec::new(),
+            steps: vec![Step {
+                assistant: vec![ContentBlock::Thinking {
+                    thinking: "unsigned thought".into(),
+                    signature: None,
+                }],
+                tool_results: Vec::new(),
+            }],
+        },
+        Turn {
+            user: "second question".into(),
+            attachments: Vec::new(),
+            steps: Vec::new(),
+        },
+    ];
+    let (messages, had_pdf) = build_anthropic_messages(&turns, &[], true);
+    assert!(!had_pdf);
+    for pair in messages.windows(2) {
+        assert_ne!(
+            pair[0]["role"], pair[1]["role"],
+            "consecutive identical roles in {messages:?}"
+        );
+    }
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["role"], "user");
+    let serialized = messages[0].to_string();
+    assert!(serialized.contains("first question"));
+    assert!(serialized.contains("second question"));
+}
+
+#[tokio::test]
+async fn openai_block_indices_do_not_collide_when_content_precedes_reasoning_and_invalid_json_errors(
+) {
+    let call_count = Arc::new(Mutex::new(0usize));
+    let received_reqs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let handler = {
+        let call_count = call_count.clone();
+        let received_reqs = received_reqs.clone();
+        move |Json(body): Json<Value>| {
+            let call_count = call_count.clone();
+            let received_reqs = received_reqs.clone();
+            async move {
+                received_reqs.lock().unwrap().push(body);
+                let idx = {
+                    let mut c = call_count.lock().unwrap();
+                    let cur = *c;
+                    *c += 1;
+                    cur
+                };
+                match idx {
+                    // Call 0: content arrives BEFORE reasoning_content, plus malformed tool JSON!
+                    0 => {
+                        let sse = concat!(
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"Checking...\"}}]}\n\n",
+                                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hmm\"}}]}\n\n",
+                                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_bad\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\": broken\"}}]}}]}\n\n",
+                                "data: [DONE]\n\n",
+                            );
+                        (
+                            StatusCode::OK,
+                            [("content-type", "text/event-stream")],
+                            Body::from(sse),
+                        )
+                            .into_response()
+                    }
+                    // Call 1: finish normally after receiving the JSON parse tool error.
+                    _ => {
+                        let sse = concat!(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"Recovered\"}}]}\n\n",
+                            "data: [DONE]\n\n",
+                        );
+                        (
+                            StatusCode::OK,
+                            [("content-type", "text/event-stream")],
+                            Body::from(sse),
+                        )
+                            .into_response()
+                    }
+                }
+            }
+        }
+    };
+    let app = Router::new().route("/v1/chat/completions", post(handler));
+    let (base_url, server_handle) = spawn_mock_server(app).await;
+    let ws = tempfile::tempdir().unwrap();
+    let config = Config {
+        protocol: Protocol::OpenAi,
+        base_url: format!("{base_url}/v1"),
+        model: "gpt-test".into(),
+        access: Access::ReadOnly,
+        offline_commands: false,
+        no_builtin_tools: false,
+        effort: None,
+        resume: None,
+        lease: None,
+        sessions_dir: None,
+        key_file: None,
+        blocked_loopback_ports: Vec::new(),
+    };
+    let client = crate::http_client::no_proxy_no_redirect();
+    let mut out = Vec::new();
+    execute_run(&config, ws.path(), "Test", "k", None, client, &mut out)
+        .await
+        .unwrap();
+
+    let events: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let starts: Vec<(u64, &str)> = events
+        .iter()
+        .filter(|e| e.pointer("/event/type") == Some(&json!("content_block_start")))
+        .map(|e| {
+            (
+                e["event"]["index"].as_u64().unwrap(),
+                e["event"]["content_block"]["type"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    // First step: text at index 0, thinking at index 1 (no collision on index 0!).
+    assert_eq!(starts[0], (0, "text"));
+    assert_eq!(starts[1], (1, "thinking"));
+
+    // Invalid tool JSON produced an error tool_result instead of silently executing `{}`.
+    let tool_res = events
+        .iter()
+        .find(|e| e["type"] == "user")
+        .expect("user tool_result event");
+    assert_eq!(tool_res["message"]["content"][0]["is_error"], true);
+    assert!(tool_res["message"]["content"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Invalid JSON arguments"));
+    assert_eq!(received_reqs.lock().unwrap().len(), 2);
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn non_sse_json_refusal_and_empty_eof_emit_error_instead_of_success() {
+    let mode = Arc::new(Mutex::new(0usize));
+    let handler = {
+        let mode = mode.clone();
+        move || {
+            let m = *mode.lock().unwrap();
+            async move {
+                match m {
+                        // 0: 200 OK JSON error body (non-SSE)
+                        0 => (
+                            StatusCode::OK,
+                            [("content-type", "application/json")],
+                            Json(json!({"error": {"message": "insufficient_quota"}})),
+                        )
+                            .into_response(),
+                        // 1: SSE stream ending with finish_reason: content_filter
+                        1 => (
+                            StatusCode::OK,
+                            [("content-type", "text/event-stream")],
+                            Body::from(
+                                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\ndata: [DONE]\n\n",
+                            ),
+                        )
+                            .into_response(),
+                        // 2: premature empty EOF
+                        _ => (
+                            StatusCode::OK,
+                            [("content-type", "text/event-stream")],
+                            Body::empty(),
+                        )
+                            .into_response(),
+                    }
+            }
+        }
+    };
+    let app = Router::new().route("/v1/chat/completions", post(handler));
+    let (base_url, server_handle) = spawn_mock_server(app).await;
+    let ws = tempfile::tempdir().unwrap();
+    let config = Config {
+        protocol: Protocol::OpenAi,
+        base_url: format!("{base_url}/v1"),
+        model: "gpt-test".into(),
+        access: Access::ReadOnly,
+        offline_commands: false,
+        no_builtin_tools: false,
+        effort: None,
+        resume: None,
+        lease: None,
+        sessions_dir: None,
+        key_file: None,
+        blocked_loopback_ports: Vec::new(),
+    };
+    let client = crate::http_client::no_proxy_no_redirect();
+
+    for (case, expected_substr) in [
+        (0, "insufficient_quota"),
+        (1, "content_filter"),
+        (2, "empty"),
+    ] {
+        *mode.lock().unwrap() = case;
+        let mut out = Vec::new();
+        let err = execute_run(&config, ws.path(), "Hi", "k", None, client, &mut out)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains(expected_substr),
+            "case={case} err={err:?} expected={expected_substr:?}"
+        );
+        let last: Value = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .last()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .unwrap();
+        assert_eq!(last["type"], "result");
+        assert_eq!(last["subtype"], "error_during_execution");
+        assert_eq!(last["is_error"], true);
+    }
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn openai_400_retry_falls_back_independently_for_reasoning_effort_then_stream_options() {
+    let requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let handler = {
+        let requests = requests.clone();
+        move |Json(body): Json<Value>| {
+            let requests = requests.clone();
+            async move {
+                let idx = {
+                    let mut r = requests.lock().unwrap();
+                    let idx = r.len();
+                    r.push(body.clone());
+                    idx
+                };
+                match idx {
+                    // Reject reasoning_effort on call 0.
+                    0 => (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error":{"message":"unknown field reasoning_effort"}})),
+                    )
+                        .into_response(),
+                    // Reject stream_options on call 1 (verifying stream_options was still kept!).
+                    1 => {
+                        assert!(body.get("reasoning_effort").is_none());
+                        assert!(body.get("stream_options").is_some());
+                        (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"error":{"message":"unknown field stream_options"}})),
+                        )
+                            .into_response()
+                    }
+                    // Call 2 succeeds with neither field.
+                    _ => {
+                        assert!(body.get("reasoning_effort").is_none());
+                        assert!(body.get("stream_options").is_none());
+                        (
+                                StatusCode::OK,
+                                [("content-type", "text/event-stream")],
+                                Body::from(
+                                    "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n",
+                                ),
+                            )
+                                .into_response()
+                    }
+                }
+            }
+        }
+    };
+    let app = Router::new().route("/v1/chat/completions", post(handler));
+    let (base_url, server_handle) = spawn_mock_server(app).await;
+    let ws = tempfile::tempdir().unwrap();
+    let config = Config {
+        protocol: Protocol::OpenAi,
+        base_url: format!("{base_url}/v1"),
+        model: "gpt-test".into(),
+        access: Access::ReadOnly,
+        offline_commands: false,
+        no_builtin_tools: false,
+        effort: Some("high".into()),
+        resume: None,
+        lease: None,
+        sessions_dir: None,
+        key_file: None,
+        blocked_loopback_ports: Vec::new(),
+    };
+    let client = crate::http_client::no_proxy_no_redirect();
+    let mut out = Vec::new();
+    execute_run(&config, ws.path(), "Hi", "k", None, client, &mut out)
+        .await
+        .unwrap();
+    assert_eq!(requests.lock().unwrap().len(), 3);
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn keyless_remote_https_and_blocked_loopback_ports_are_rejected() {
+    // Keyless requests are strictly limited to loopback hosts.
+    assert!(validate_credential_policy("https://api.openai.com/v1", "").is_err());
+    assert!(validate_credential_policy("https://api.anthropic.com/v1", "").is_err());
+    assert!(validate_credential_policy("https://api.openai.com/v1", "sk-test").is_ok());
+    assert!(validate_credential_policy("http://127.0.0.1:11434/v1", "").is_ok());
+    assert!(validate_credential_policy("http://127.0.0.2:11434/v1", "").is_ok());
+    assert!(validate_credential_policy("http://localhost:1234/v1", "").is_ok());
+    assert!(validate_credential_policy("http://localhost.:1234/v1", "").is_ok());
+    assert!(validate_credential_policy("http://localhost..:1234/v1", "").is_err());
+    assert!(validate_credential_policy("http://[::1]:11434/v1", "").is_ok());
+    assert!(validate_credential_policy("http://[::ffff:127.0.0.1]:11434/v1", "").is_ok());
+
+    // Self-SSRF: Genmubot's own loopback API port(s) are rejected in Config::parse & execute_run.
+    let own_port = crate::port();
+    let extra_port = if own_port == 49171 { 49172 } else { 49171 };
+    for blocked_url in [
+        format!("http://127.0.0.1:{own_port}/v1"),
+        format!("http://127.0.0.2:{own_port}/v1"),
+        format!("http://localhost:{own_port}/v1"),
+        format!("http://localhost.:{own_port}/v1"),
+        format!("http://[::1]:{own_port}/v1"),
+        format!("http://[::ffff:127.0.0.1]:{own_port}/v1"),
+        format!("http://127.0.0.1:{extra_port}/v1"),
+    ] {
+        let args = vec![
+            "--protocol".to_owned(),
+            "openai".to_owned(),
+            "--base-url".to_owned(),
+            blocked_url.clone(),
+            "--model".to_owned(),
+            "llama3.2:latest".to_owned(),
+            "--access".to_owned(),
+            "read_only".to_owned(),
+            "--blocked-loopback-ports".to_owned(),
+            format!("{own_port},{extra_port}"),
+        ];
+        assert!(
+            Config::parse(&args).is_err(),
+            "Config::parse must reject own loopback port: {blocked_url}"
+        );
+    }
+
+    // execute_run rejects keyless remote HTTPS immediately without making network requests.
+    let ws = tempfile::tempdir().unwrap();
+    let remote_cfg = Config {
+        protocol: Protocol::OpenAi,
+        base_url: "https://api.openai.com/v1".into(),
+        model: "gpt-4o".into(),
+        access: Access::ReadOnly,
+        offline_commands: false,
+        no_builtin_tools: true,
+        effort: None,
+        resume: None,
+        lease: None,
+        sessions_dir: None,
+        key_file: None,
+        blocked_loopback_ports: vec![own_port],
+    };
+    let mut out = Vec::new();
+    let err = execute_run(
+        &remote_cfg,
+        ws.path(),
+        "hello",
+        "",
+        None,
+        crate::http_client::no_redirect(),
+        &mut out,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("Missing API key"), "{err}");
+}
+
+#[test]
+fn anthropic_request_body_applies_and_disables_prompt_caching_cleanly() {
+    let turns = vec![Turn {
+        user: "Hello Claude".into(),
+        attachments: Vec::new(),
+        steps: Vec::new(),
+    }];
+    let tools = vec![
+        json!({"name": "read_file", "description": "r", "input_schema": {"type": "object"}}),
+        json!({"name": "web_search", "description": "s", "input_schema": {"type": "object"}}),
+    ];
+
+    let (body, meta) = build_anthropic_request_body(
+        "claude-sonnet-test",
+        "System instructions",
+        &turns,
+        &[],
+        &tools,
+        Some("medium"),
+        AnthropicCompat::default(),
+    );
+    assert!(!meta.had_pdf);
+    assert!(meta.had_cache_control);
+    // System block has ephemeral cache_control.
+    assert_eq!(
+        body["system"][0]["cache_control"],
+        json!({"type": "ephemeral"})
+    );
+    // Only the last tool gets cache_control.
+    assert!(body["tools"][0].get("cache_control").is_none());
+    assert_eq!(
+        body["tools"][1]["cache_control"],
+        json!({"type": "ephemeral"})
+    );
+    // Last user message converted to block array with cache_control.
+    assert_eq!(
+        body["messages"][0]["content"][0]["cache_control"],
+        json!({"type": "ephemeral"})
+    );
+    assert_eq!(body["messages"][0]["content"][0]["text"], "Hello Claude");
+
+    // Disabled cache_control produces plain string system and no cache_control anywhere.
+    let (plain, plain_meta) = build_anthropic_request_body(
+        "claude-sonnet-test",
+        "System instructions",
+        &turns,
+        &[],
+        &tools,
+        None,
+        AnthropicCompat {
+            thinking: false,
+            cache_control: false,
+            pdf_documents: false,
+        },
+    );
+    assert!(!plain_meta.had_cache_control);
+    assert_eq!(plain["system"], "System instructions");
+    assert!(!plain.to_string().contains("cache_control"));
+}
+
+#[tokio::test]
+async fn anthropic_multimodal_and_400_fallback_order_pdf_thinking_cache_control() {
+    let ws = tempfile::tempdir().unwrap();
+    let att_dir = ws.path().join(".genmubot/attachments");
+    std::fs::create_dir_all(&att_dir).unwrap();
+    std::fs::write(att_dir.join("pic.png"), b"\x89PNG\r\n\x1a\npngbytes").unwrap();
+    std::fs::write(att_dir.join("spec.pdf"), b"%PDF-1.7\npdfbytes").unwrap();
+
+    let prompt = format!(
+        "Check attachments\n\n{}\n{}",
+        crate::bridge_extras::ATTACHMENT_MARKER,
+        json!([
+            {"filename": "pic.png", "path": ".genmubot/attachments/pic.png", "size_bytes": 16},
+            {"filename": "spec.pdf", "path": ".genmubot/attachments/spec.pdf", "size_bytes": 17},
+        ])
+    );
+
+    let requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let handler = {
+        let requests = requests.clone();
+        move |Json(body): Json<Value>| {
+            let requests = requests.clone();
+            async move {
+                let idx = {
+                    let mut r = requests.lock().unwrap();
+                    let idx = r.len();
+                    r.push(body.clone());
+                    idx
+                };
+                match idx {
+                    // 0: had image + pdf + thinking + cache_control -> reject PDF with 400.
+                    0 => (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error": {"message": "document blocks unsupported"}})),
+                    )
+                        .into_response(),
+                    // 1: pdf dropped, thinking & cache_control still present -> reject thinking.
+                    1 => (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error": {"message": "thinking unsupported"}})),
+                    )
+                        .into_response(),
+                    // 2: thinking dropped, cache_control still present -> reject cache_control.
+                    2 => (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error": {"message": "cache_control unsupported"}})),
+                    )
+                        .into_response(),
+                    // 3: all 3 downgraded, image still attached -> succeed!
+                    _ => {
+                        let sse = concat!(
+                                "event: message_start\n",
+                                "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":20}}}\n\n",
+                                "event: content_block_start\n",
+                                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                                "event: content_block_delta\n",
+                                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Saw image!\"}}\n\n",
+                                "event: content_block_stop\n",
+                                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                                "event: message_delta\n",
+                                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n",
+                                "event: message_stop\n",
+                                "data: {\"type\":\"message_stop\"}\n\n",
+                            );
+                        (
+                            StatusCode::OK,
+                            [("content-type", "text/event-stream")],
+                            Body::from(sse),
+                        )
+                            .into_response()
+                    }
+                }
+            }
+        }
+    };
+
+    let app = Router::new().route("/v1/messages", post(handler));
+    let (base_url, server_handle) = spawn_mock_server(app).await;
+    let config = Config {
+        protocol: Protocol::Anthropic,
+        base_url,
+        model: "claude-sonnet-test".into(),
+        access: Access::ReadOnly,
+        offline_commands: false,
+        no_builtin_tools: false,
+        effort: Some("high".into()),
+        resume: None,
+        lease: None,
+        sessions_dir: None,
+        key_file: None,
+        blocked_loopback_ports: Vec::new(),
+    };
+    let client = crate::http_client::no_proxy_no_redirect();
+    let mut out = Vec::new();
+    execute_run(&config, ws.path(), &prompt, "k", None, client, &mut out)
+        .await
+        .unwrap();
+
+    let reqs = requests.lock().unwrap();
+    assert_eq!(reqs.len(), 4);
+    // Req 0: image + pdf document + thinking + cache_control
+    let r0_blocks = reqs[0]["messages"][0]["content"].as_array().unwrap();
+    assert!(r0_blocks.iter().any(|b| b["type"] == "image"));
+    assert!(r0_blocks.iter().any(|b| b["type"] == "document"));
+    assert!(reqs[0].get("thinking").is_some());
+    assert!(reqs[0].to_string().contains("cache_control"));
+
+    // Req 1: pdf dropped, image + thinking + cache_control still present
+    let r1_blocks = reqs[1]["messages"][0]["content"].as_array().unwrap();
+    assert!(r1_blocks.iter().any(|b| b["type"] == "image"));
+    assert!(!r1_blocks.iter().any(|b| b["type"] == "document"));
+    assert!(reqs[1].get("thinking").is_some());
+    assert!(reqs[1].to_string().contains("cache_control"));
+
+    // Req 2: thinking dropped, cache_control still present
+    assert!(reqs[2].get("thinking").is_none());
+    assert!(reqs[2].to_string().contains("cache_control"));
+
+    // Req 3: cache_control dropped, image still present
+    assert!(!reqs[3].to_string().contains("cache_control"));
+    assert!(reqs[3]["messages"][0]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|b| b["type"] == "image"));
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn openai_multimodal_attaches_image_and_pdf_and_falls_back_on_400_for_pdf() {
+    let ws = tempfile::tempdir().unwrap();
+    let att_dir = ws.path().join(".genmubot/attachments");
+    std::fs::create_dir_all(&att_dir).unwrap();
+    std::fs::write(att_dir.join("pic.png"), b"\x89PNG\r\n\x1a\npngbytes").unwrap();
+    std::fs::write(att_dir.join("doc.pdf"), b"%PDF-1.7\npdfbytes").unwrap();
+
+    let prompt = format!(
+        "Inspect files\n\n{}\n{}",
+        crate::bridge_extras::ATTACHMENT_MARKER,
+        json!([
+            {"filename": "pic.png", "path": ".genmubot/attachments/pic.png", "size_bytes": 16},
+            {"filename": "doc.pdf", "path": ".genmubot/attachments/doc.pdf", "size_bytes": 17},
+        ])
+    );
+
+    let requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let handler = {
+        let requests = requests.clone();
+        move |Json(body): Json<Value>| {
+            let requests = requests.clone();
+            async move {
+                let idx = {
+                    let mut r = requests.lock().unwrap();
+                    let idx = r.len();
+                    r.push(body.clone());
+                    idx
+                };
+                if idx == 0 {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error": {"message": "file part unsupported"}})),
+                    )
+                        .into_response()
+                } else {
+                    (
+                            StatusCode::OK,
+                            [("content-type", "text/event-stream")],
+                            Body::from(
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"Got image\"}}]}\n\ndata: [DONE]\n\n",
+                            ),
+                        )
+                            .into_response()
+                }
+            }
+        }
+    };
+
+    let app = Router::new().route("/v1/chat/completions", post(handler));
+    let (base_url, server_handle) = spawn_mock_server(app).await;
+    let config = Config {
+        protocol: Protocol::OpenAi,
+        base_url: format!("{base_url}/v1"),
+        model: "gpt-test".into(),
+        access: Access::ReadOnly,
+        offline_commands: false,
+        no_builtin_tools: false,
+        effort: None,
+        resume: None,
+        lease: None,
+        sessions_dir: None,
+        key_file: None,
+        blocked_loopback_ports: Vec::new(),
+    };
+    let client = crate::http_client::no_proxy_no_redirect();
+    let mut out = Vec::new();
+    execute_run(&config, ws.path(), &prompt, "k", None, client, &mut out)
+        .await
+        .unwrap();
+
+    let reqs = requests.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    let r0_parts = reqs[0]["messages"][1]["content"].as_array().unwrap();
+    assert!(r0_parts.iter().any(|p| p["type"] == "image_url"));
+    assert!(r0_parts.iter().any(|p| p["type"] == "file"));
+    let r1_parts = reqs[1]["messages"][1]["content"].as_array().unwrap();
+    assert!(r1_parts.iter().any(|p| p["type"] == "image_url"));
+    assert!(!r1_parts.iter().any(|p| p["type"] == "file"));
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn web_tools_respect_read_only_offline_and_no_builtin_tools_gates() {
+    let ws = tempfile::tempdir().unwrap();
+
+    // Online ReadOnly omits and rejects both fetch_url & web_search.
+    let ro_ctx = ToolContext::init(
+        ws.path().to_path_buf(),
+        Access::ReadOnly,
+        false,
+        false,
+        String::new(),
+        None,
+        None,
+    )
+    .await;
+    assert!(!ro_ctx.tools.iter().any(|t| t.name == "fetch_url"));
+    assert!(!ro_ctx.tools.iter().any(|t| t.name == "web_search"));
+    let (ro_msg1, ro_err1) = ro_ctx
+        .execute("fetch_url", &json!({"url": "https://example.com"}))
+        .await;
+    assert!(ro_err1 && ro_msg1.contains("read_only"));
+    let (ro_msg2, ro_err2) = ro_ctx
+        .execute("web_search", &json!({"query": "rust"}))
+        .await;
+    assert!(ro_err2 && ro_msg2.contains("read_only"));
+
+    // Online Workspace and Full expose fetch_url & web_search.
+    for access in [Access::Workspace, Access::Full] {
+        let online = builtin_tool_defs(access, false, false);
+        assert!(online.iter().any(|t| t.name == "fetch_url"));
+        assert!(online.iter().any(|t| t.name == "web_search"));
+    }
+
+    // Offline omits and blocks both fetch_url & web_search.
+    let offline_ctx = ToolContext::init(
+        ws.path().to_path_buf(),
+        Access::Workspace,
+        true,
+        false,
+        String::new(),
+        None,
+        None,
+    )
+    .await;
+    assert!(!offline_ctx.tools.iter().any(|t| t.name == "fetch_url"));
+    assert!(!offline_ctx.tools.iter().any(|t| t.name == "web_search"));
+    let (msg1, err1) = offline_ctx
+        .execute("fetch_url", &json!({"url": "https://example.com"}))
+        .await;
+    assert!(err1 && msg1.contains("offline"));
+    let (msg2, err2) = offline_ctx
+        .execute("web_search", &json!({"query": "rust"}))
+        .await;
+    assert!(err2 && msg2.contains("offline"));
+
+    // no_builtin_tools omits and blocks both fetch_url & web_search.
+    let no_builtin_ctx = ToolContext::init(
+        ws.path().to_path_buf(),
+        Access::Workspace,
+        false,
+        true,
+        String::new(),
+        None,
+        None,
+    )
+    .await;
+    assert!(no_builtin_ctx.tools.is_empty());
+    let (msg3, err3) = no_builtin_ctx
+        .execute("fetch_url", &json!({"url": "https://example.com"}))
+        .await;
+    assert!(err3 && msg3.contains("disabled"));
+    let (msg4, err4) = no_builtin_ctx
+        .execute("web_search", &json!({"query": "rust"}))
+        .await;
+    assert!(err4 && msg4.contains("disabled"));
+}
+
+#[tokio::test]
+async fn sensitive_env_stripping_and_scrubbing_cover_web_search_keys() {
+    for sensitive in [
+        "TAVILY_API_KEY",
+        "tavily_api_key",
+        "Tavily_Api_Key",
+        "BRAVE_API_KEY",
+        "brave_api_key",
+        "Brave_Api_Key",
+        "ANTHROPIC_API_KEY",
+        "genmubot_token",
+    ] {
+        assert!(
+            is_sensitive_env_key(sensitive),
+            "{sensitive} must be classified as sensitive"
+        );
+    }
+    assert!(!is_sensitive_env_key("PATH"));
+
+    let mut cmd = if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.args(["/C", "echo %TAVILY_API_KEY% %BRAVE_API_KEY%"]);
+        c
+    } else {
+        let mut c = Command::new("/bin/sh");
+        c.args([
+            "-c",
+            "printf '%s|%s' \"$TAVILY_API_KEY\" \"$BRAVE_API_KEY\"",
+        ]);
+        c
+    };
+    cmd.env("TAVILY_API_KEY", "tvly-secret-key-999")
+        .env("BRAVE_API_KEY", "BSA-secret-key-888");
+    strip_sensitive_env(&mut cmd);
+    let output = cmd.output().await.unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("tvly-secret-key-999"));
+    assert!(!stdout.contains("BSA-secret-key-888"));
+
+    let extras = vec![
+        "tvly-secret-key-999".to_owned(),
+        "BSA-secret-key-888".to_owned(),
+    ];
+    let scrubbed = scrub_text_with_secrets(
+        "leaked sk-main tvly-secret-key-999 and BSA-secret-key-888",
+        "sk-main",
+        &extras,
+    );
+    assert!(!scrubbed.contains("sk-main"));
+    assert!(!scrubbed.contains("tvly-secret-key-999"));
+    assert!(!scrubbed.contains("BSA-secret-key-888"));
+    assert_eq!(scrubbed.matches("[REDACTED]").count(), 3);
+}
+
+#[test]
+fn anthropic_cache_control_skips_empty_text_empty_tool_result_and_empty_system() {
+    // Case 1: two tool results where the last is empty (e.g., 0-byte __init__.py read).
+    // Must NOT attach cache_control to the empty tool_result; falls back to preceding non-empty block.
+    let turns_mixed = vec![Turn {
+        user: "Read files".into(),
+        attachments: Vec::new(),
+        steps: vec![Step {
+            assistant: vec![
+                ContentBlock::ToolUse {
+                    id: "tu_1".into(),
+                    name: "read_file".into(),
+                    input: json!({"path": "a.py"}),
+                },
+                ContentBlock::ToolUse {
+                    id: "tu_2".into(),
+                    name: "read_file".into(),
+                    input: json!({"path": "__init__.py"}),
+                },
+            ],
+            tool_results: vec![
+                ToolResultBlock {
+                    tool_use_id: "tu_1".into(),
+                    content: "print(1)".into(),
+                    is_error: false,
+                },
+                ToolResultBlock {
+                    tool_use_id: "tu_2".into(),
+                    content: String::new(),
+                    is_error: false,
+                },
+            ],
+        }],
+    }];
+    let (body, meta) = build_anthropic_request_body(
+        "claude-sonnet-test",
+        "System",
+        &turns_mixed,
+        &[],
+        &[],
+        None,
+        AnthropicCompat::default(),
+    );
+    assert!(meta.had_cache_control);
+    let last_user_blocks = body["messages"][2]["content"].as_array().unwrap();
+    assert_eq!(
+        last_user_blocks[0]["cache_control"],
+        json!({"type": "ephemeral"})
+    );
+    assert!(
+        last_user_blocks[1].get("cache_control").is_none(),
+        "empty tool_result must never receive cache_control"
+    );
+
+    // Case 2: only an empty tool_result in the last user message -> falls back to preceding user message.
+    let turns_only_empty_tool = vec![Turn {
+        user: "Inspect __init__.py".into(),
+        attachments: Vec::new(),
+        steps: vec![Step {
+            assistant: vec![ContentBlock::ToolUse {
+                id: "tu_empty".into(),
+                name: "read_file".into(),
+                input: json!({"path": "__init__.py"}),
+            }],
+            tool_results: vec![ToolResultBlock {
+                tool_use_id: "tu_empty".into(),
+                content: String::new(),
+                is_error: false,
+            }],
+        }],
+    }];
+    let (body2, _) = build_anthropic_request_body(
+        "claude-sonnet-test",
+        "",
+        &turns_only_empty_tool,
+        &[],
+        &[],
+        None,
+        AnthropicCompat::default(),
+    );
+    // Empty system must not get cache_control.
+    assert_eq!(body2["system"], json!(""));
+    // Last user message's empty tool_result must not get cache_control.
+    assert!(body2["messages"][2]["content"][0]
+        .get("cache_control")
+        .is_none());
+    // Preceding non-empty user message receives cache_control instead.
+    assert_eq!(
+        body2["messages"][0]["content"][0]["cache_control"],
+        json!({"type": "ephemeral"})
+    );
+
+    // Case 3: single empty user prompt + empty system -> zero cache_control anywhere.
+    let turns_all_empty = vec![Turn {
+        user: String::new(),
+        attachments: Vec::new(),
+        steps: Vec::new(),
+    }];
+    let (body3, meta3) = build_anthropic_request_body(
+        "claude-sonnet-test",
+        "",
+        &turns_all_empty,
+        &[],
+        &[],
+        None,
+        AnthropicCompat::default(),
+    );
+    assert!(!meta3.had_cache_control);
+    assert!(!body3.to_string().contains("cache_control"));
+
+    // Direct block eligibility check: never cache thinking, redacted_thinking, or empty blocks.
+    assert!(!is_cacheable_anthropic_block(
+        &json!({"type": "thinking", "thinking": "hmm"})
+    ));
+    assert!(!is_cacheable_anthropic_block(
+        &json!({"type": "redacted_thinking", "data": "abc"})
+    ));
+    assert!(!is_cacheable_anthropic_block(
+        &json!({"type": "text", "text": ""})
+    ));
+    assert!(!is_cacheable_anthropic_block(
+        &json!({"type": "tool_result", "tool_use_id": "t1", "content": ""})
+    ));
+    assert!(!is_cacheable_anthropic_block(
+        &json!({"type": "tool_result", "tool_use_id": "t1", "content": []})
+    ));
+    assert!(is_cacheable_anthropic_block(
+        &json!({"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "ok"}]})
+    ));
+    assert!(is_cacheable_anthropic_block(
+        &json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}})
+    ));
+    assert!(is_cacheable_anthropic_block(
+        &json!({"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "AA=="}})
+    ));
+}
+
+#[tokio::test]
+async fn multimodal_attachments_load_once_and_resume_does_not_reinline_prior_turns() {
+    let ws = tempfile::tempdir().unwrap();
+    let sessions_dir = tempfile::tempdir().unwrap();
+    let att_dir = ws.path().join(".genmubot/attachments");
+    std::fs::create_dir_all(&att_dir).unwrap();
+    std::fs::write(att_dir.join("turn1.png"), b"\x89PNG\r\n\x1a\nturn1-img").unwrap();
+    std::fs::write(att_dir.join("turn2.png"), b"\x89PNG\r\n\x1a\nturn2-img").unwrap();
+
+    let prompt1 = format!(
+        "First turn\n\n{}\n{}",
+        crate::bridge_extras::ATTACHMENT_MARKER,
+        json!([
+            {"filename": "turn1.png", "path": ".genmubot/attachments/turn1.png", "size_bytes": 17},
+        ])
+    );
+    let prompt2 = format!(
+        "Second turn\n\n{}\n{}",
+        crate::bridge_extras::ATTACHMENT_MARKER,
+        json!([
+            {"filename": "turn2.png", "path": ".genmubot/attachments/turn2.png", "size_bytes": 17},
+        ])
+    );
+
+    let att_to_delete = att_dir.join("turn1.png");
+    let requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let handler = {
+        let requests = requests.clone();
+        let att_to_delete = att_to_delete.clone();
+        move |Json(body): Json<Value>| {
+            let requests = requests.clone();
+            let att_to_delete = att_to_delete.clone();
+            async move {
+                let idx = {
+                    let mut r = requests.lock().unwrap();
+                    let idx = r.len();
+                    r.push(body);
+                    idx
+                };
+                match idx {
+                    // Turn 1, Step 0: delete turn1.png on disk and ask for a tool call.
+                    // Step 1 must still have turn1.png cached in memory without re-reading disk!
+                    0 => {
+                        let _ = std::fs::remove_file(&att_to_delete);
+                        let sse = concat!(
+                                "event: message_start\n",
+                                "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n",
+                                "event: content_block_start\n",
+                                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_list\",\"name\":\"list_files\",\"input\":{}}}\n\n",
+                                "event: content_block_stop\n",
+                                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                                "event: message_delta\n",
+                                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":5}}\n\n",
+                                "event: message_stop\n",
+                                "data: {\"type\":\"message_stop\"}\n\n",
+                            );
+                        (
+                            StatusCode::OK,
+                            [("content-type", "text/event-stream")],
+                            Body::from(sse),
+                        )
+                            .into_response()
+                    }
+                    // Turn 1, Step 1 & Turn 2, Step 0: return text reply.
+                    _ => {
+                        let sse = concat!(
+                                "event: message_start\n",
+                                "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n",
+                                "event: content_block_start\n",
+                                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                                "event: content_block_delta\n",
+                                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Done\"}}\n\n",
+                                "event: content_block_stop\n",
+                                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                                "event: message_delta\n",
+                                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\n",
+                                "event: message_stop\n",
+                                "data: {\"type\":\"message_stop\"}\n\n",
+                            );
+                        (
+                            StatusCode::OK,
+                            [("content-type", "text/event-stream")],
+                            Body::from(sse),
+                        )
+                            .into_response()
+                    }
+                }
+            }
+        }
+    };
+
+    let app = Router::new().route("/v1/messages", post(handler));
+    let (base_url, server_handle) = spawn_mock_server(app).await;
+    let config = Config {
+        protocol: Protocol::Anthropic,
+        base_url,
+        model: "claude-sonnet-test".into(),
+        access: Access::ReadOnly,
+        offline_commands: false,
+        no_builtin_tools: false,
+        effort: None,
+        resume: None,
+        lease: None,
+        sessions_dir: Some(sessions_dir.path().to_path_buf()),
+        key_file: None,
+        blocked_loopback_ports: Vec::new(),
+    };
+    let client = crate::http_client::no_proxy_no_redirect();
+
+    // Turn 1
+    let mut out1 = Vec::new();
+    execute_run(&config, ws.path(), &prompt1, "k", None, client, &mut out1)
+        .await
+        .unwrap();
+    let lines1: Vec<Value> = String::from_utf8(out1)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let session_id = lines1[0]["session_id"].as_str().unwrap().to_owned();
+
+    // Restore turn1.png on disk before Turn 2 to prove --resume STILL does not re-inline it!
+    std::fs::write(att_dir.join("turn1.png"), b"\x89PNG\r\n\x1a\nturn1-img").unwrap();
+
+    // Turn 2 (--resume)
+    let resume_cfg = Config {
+        resume: Some(session_id.clone()),
+        ..config
+    };
+    let mut out2 = Vec::new();
+    execute_run(
+        &resume_cfg,
+        ws.path(),
+        &prompt2,
+        "k",
+        None,
+        client,
+        &mut out2,
+    )
+    .await
+    .unwrap();
+
+    let reqs = requests.lock().unwrap();
+    assert_eq!(reqs.len(), 3);
+    // Step 0 and Step 1 of Turn 1 both carry turn1.png (loaded once, even after disk removal).
+    assert!(reqs[0]["messages"][0]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|b| b["type"] == "image"));
+    assert!(reqs[1]["messages"][0]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|b| b["type"] == "image"));
+
+    // Turn 2 (--resume): historical Turn 1 has NO inline image block, only lightweight text reference.
+    let hist_blocks = reqs[2]["messages"][0]["content"].as_array().unwrap();
+    assert!(
+        !hist_blocks.iter().any(|b| b["type"] == "image"),
+        "historical turn must not re-inline attachments on --resume"
+    );
+    assert!(hist_blocks
+        .iter()
+        .any(|b| b["text"] == "[Attachment: .genmubot/attachments/turn1.png]"));
+
+    // Turn 2 active user message DOES inline turn2.png!
+    let active_user = reqs[2]["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(active_user["role"], "user");
+    let active_images: Vec<&Value> = active_user["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|b| b["type"] == "image")
+        .collect();
+    assert_eq!(active_images.len(), 1);
+
+    // Also verify OpenAI multi-turn message builder never re-inlines historical turns.
+    let loaded_turn2 = crate::bridge_extras::load_inline_attachments(
+        ws.path(),
+        &[".genmubot/attachments/turn2.png".to_owned()],
+    );
+    let two_turns = vec![
+        Turn {
+            user: "Old turn".into(),
+            attachments: vec![".genmubot/attachments/turn1.png".to_owned()],
+            steps: vec![Step {
+                assistant: vec![ContentBlock::Text { text: "Ok".into() }],
+                tool_results: Vec::new(),
+            }],
+        },
+        Turn {
+            user: "New turn".into(),
+            attachments: vec![".genmubot/attachments/turn2.png".to_owned()],
+            steps: Vec::new(),
+        },
+    ];
+    let (oai_msgs, _) = build_openai_messages("sys", &two_turns, &loaded_turn2, true);
+    assert_eq!(
+        oai_msgs[1]["content"],
+        json!("Old turn\n[Attachment: .genmubot/attachments/turn1.png]")
+    );
+    assert_eq!(
+        oai_msgs[3]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["type"] == "image_url")
+            .count(),
+        1
+    );
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn anthropic_400_fallback_drops_cache_control_before_pdf_and_thinking() {
+    let ws = tempfile::tempdir().unwrap();
+    let att_dir = ws.path().join(".genmubot/attachments");
+    std::fs::create_dir_all(&att_dir).unwrap();
+    std::fs::write(att_dir.join("spec.pdf"), b"%PDF-1.7\npdfbytes").unwrap();
+
+    let prompt = format!(
+        "Summarize PDF\n\n{}\n{}",
+        crate::bridge_extras::ATTACHMENT_MARKER,
+        json!([
+            {"filename": "spec.pdf", "path": ".genmubot/attachments/spec.pdf", "size_bytes": 17},
+        ])
+    );
+
+    let requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let handler = {
+        let requests = requests.clone();
+        move |Json(body): Json<Value>| {
+            let requests = requests.clone();
+            async move {
+                let idx = {
+                    let mut r = requests.lock().unwrap();
+                    let idx = r.len();
+                    r.push(body);
+                    idx
+                };
+                if idx == 0 {
+                    // Opaque 400 from a relay that rejects cache_control without naming it.
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error": {"message": "invalid request body"}})),
+                    )
+                        .into_response()
+                } else {
+                    let sse = concat!(
+                            "event: message_start\n",
+                            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":15}}}\n\n",
+                            "event: content_block_start\n",
+                            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                            "event: content_block_delta\n",
+                            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"PDF summary\"}}\n\n",
+                            "event: content_block_stop\n",
+                            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                            "event: message_delta\n",
+                            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n",
+                            "event: message_stop\n",
+                            "data: {\"type\":\"message_stop\"}\n\n",
+                        );
+                    (
+                        StatusCode::OK,
+                        [("content-type", "text/event-stream")],
+                        Body::from(sse),
+                    )
+                        .into_response()
+                }
+            }
+        }
+    };
+
+    let app = Router::new().route("/v1/messages", post(handler));
+    let (base_url, server_handle) = spawn_mock_server(app).await;
+    let config = Config {
+        protocol: Protocol::Anthropic,
+        base_url,
+        model: "claude-sonnet-test".into(),
+        access: Access::ReadOnly,
+        offline_commands: false,
+        no_builtin_tools: false,
+        effort: Some("high".into()),
+        resume: None,
+        lease: None,
+        sessions_dir: None,
+        key_file: None,
+        blocked_loopback_ports: Vec::new(),
+    };
+    let client = crate::http_client::no_proxy_no_redirect();
+    let mut out = Vec::new();
+    execute_run(&config, ws.path(), &prompt, "k", None, client, &mut out)
+        .await
+        .unwrap();
+
+    let reqs = requests.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    // Retry 1 dropped cache_control FIRST while preserving BOTH PDF document and thinking!
+    assert!(!reqs[1].to_string().contains("cache_control"));
+    assert!(reqs[1].get("thinking").is_some());
+    assert!(reqs[1]["messages"][0]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|b| b["type"] == "document"));
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn no_builtin_tools_skips_prompt_attachment_reads() {
+    let ws = tempfile::tempdir().unwrap();
+    let att_dir = ws.path().join(".genmubot/attachments");
+    std::fs::create_dir_all(&att_dir).unwrap();
+    std::fs::write(att_dir.join("pic.png"), b"\x89PNG\r\n\x1a\nsecret-image").unwrap();
+
+    let prompt = format!(
+        "Review text only\n\n{}\n{}",
+        crate::bridge_extras::ATTACHMENT_MARKER,
+        json!([
+            {"filename": "pic.png", "path": ".genmubot/attachments/pic.png", "size_bytes": 20},
+        ])
+    );
+
+    let requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let handler = {
+        let requests = requests.clone();
+        move |Json(body): Json<Value>| {
+            let requests = requests.clone();
+            async move {
+                requests.lock().unwrap().push(body);
+                let sse = concat!(
+                        "event: message_start\n",
+                        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n",
+                        "event: content_block_start\n",
+                        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                        "event: content_block_delta\n",
+                        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Reviewed\"}}\n\n",
+                        "event: content_block_stop\n",
+                        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                        "event: message_delta\n",
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n",
+                        "event: message_stop\n",
+                        "data: {\"type\":\"message_stop\"}\n\n",
+                    );
+                (
+                    StatusCode::OK,
+                    [("content-type", "text/event-stream")],
+                    Body::from(sse),
+                )
+                    .into_response()
+            }
+        }
+    };
+
+    let app = Router::new().route("/v1/messages", post(handler));
+    let (base_url, server_handle) = spawn_mock_server(app).await;
+    let config = Config {
+        protocol: Protocol::Anthropic,
+        base_url,
+        model: "claude-sonnet-test".into(),
+        access: Access::ReadOnly,
+        offline_commands: true,
+        no_builtin_tools: true,
+        effort: None,
+        resume: None,
+        lease: None,
+        sessions_dir: None,
+        key_file: None,
+        blocked_loopback_ports: Vec::new(),
+    };
+    let client = crate::http_client::no_proxy_no_redirect();
+    let mut out = Vec::new();
+    execute_run(&config, ws.path(), &prompt, "k", None, client, &mut out)
+        .await
+        .unwrap();
+
+    let reqs = requests.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert!(
+        !reqs[0].to_string().contains("\"type\":\"image\""),
+        "no_builtin_tools mode must never read or inline workspace attachments"
+    );
+
+    server_handle.abort();
+}
+
+#[test]
+fn compact_turns_for_budget_pass1_and_pass2_preserve_protocol_invariants() {
+    let make_step = |id: &str, result_body: String, is_error: bool| Step {
+        assistant: vec![ContentBlock::ToolUse {
+            id: id.to_owned(),
+            name: "run_command".to_owned(),
+            input: json!({"command": "cargo test"}),
+        }],
+        tool_results: vec![ToolResultBlock {
+            tool_use_id: id.to_owned(),
+            content: result_body,
+            is_error,
+        }],
+    };
+
+    // Pass 1: Current turn has 4 steps with large tool outputs; older turn also has a large
+    // tool output. With a tight budget, Pass 1 compacts older turn + steps 0..2 of current turn
+    // while leaving the latest 2 steps verbatim and preserving every tool_use_id & is_error.
+    let mut turns = vec![
+        Turn {
+            user: "Earlier turn".into(),
+            attachments: Vec::new(),
+            steps: vec![make_step("tu_old", "OLD-".repeat(400), true)],
+        },
+        Turn {
+            user: "Active turn".into(),
+            attachments: Vec::new(),
+            steps: vec![
+                make_step("tu_cur_0", "STEP0-".repeat(400), false),
+                make_step("tu_cur_1", "STEP1-".repeat(400), true),
+                make_step("tu_cur_2", "STEP2-".repeat(400), false),
+                make_step("tu_cur_3", "STEP3-".repeat(400), false),
+            ],
+        },
+    ];
+
+    // Huge budget -> no compaction.
+    assert!(!compact_turns_for_budget(&mut turns, 100, &[], 100_000));
+    assert!(turns[0].steps[0].tool_results[0]
+        .content
+        .starts_with("OLD-OLD-"));
+
+    // Tight budget (2_000 tokens -> 75% = 1_500 tokens = ~4_500 bytes; current payload ~12 KiB).
+    assert!(compact_turns_for_budget(&mut turns, 100, &[], 2_000));
+    assert_eq!(turns.len(), 2, "Pass 2 must not fold when turns.len() <= 2");
+
+    // Older turn & first 2 steps of current turn compacted; tool_use_id & is_error preserved!
+    let r_old = &turns[0].steps[0].tool_results[0];
+    assert_eq!(r_old.tool_use_id, "tu_old");
+    assert!(r_old.is_error);
+    assert!(r_old
+        .content
+        .starts_with("[compacted earlier tool result ("));
+
+    let r0 = &turns[1].steps[0].tool_results[0];
+    assert_eq!(r0.tool_use_id, "tu_cur_0");
+    assert!(!r0.is_error);
+    assert!(r0.content.starts_with("[compacted earlier tool result ("));
+
+    let r1 = &turns[1].steps[1].tool_results[0];
+    assert_eq!(r1.tool_use_id, "tu_cur_1");
+    assert!(r1.is_error);
+    assert!(r1.content.starts_with("[compacted earlier tool result ("));
+
+    // Latest 2 steps of active turn MUST stay completely verbatim!
+    assert_eq!(
+        turns[1].steps[2].tool_results[0].content,
+        "STEP2-".repeat(400)
+    );
+    assert_eq!(
+        turns[1].steps[3].tool_results[0].content,
+        "STEP3-".repeat(400)
+    );
+
+    // Pass 2: 5 heavy turns that STILL exceed 80% even after Pass 1 -> fold turns[0..3]
+    // into a single bounded structured summary turn (<= 12 KiB), leaving last 2 turns intact.
+    let mut many_turns: Vec<Turn> = (0..5)
+        .map(|i| Turn {
+            user: format!("Turn {i}: {}", "U".repeat(1200)),
+            attachments: Vec::new(),
+            steps: vec![Step {
+                assistant: vec![ContentBlock::Text {
+                    text: format!("Reply {i}: {}", "A".repeat(1200)),
+                }],
+                tool_results: Vec::new(),
+            }],
+        })
+        .collect();
+
+    assert!(compact_turns_for_budget(&mut many_turns, 100, &[], 2_500));
+    assert_eq!(
+        many_turns.len(),
+        3,
+        "should fold 3 oldest turns into 1 + keep 2"
+    );
+    assert!(many_turns[0].user.starts_with(COMPACT_SUMMARY_PREFIX));
+    assert!(
+        estimate_turns_bytes(&many_turns[..1], 0, &[]) <= COMPACT_SUMMARY_TURN_MAX_BYTES,
+        "summary turn must be <= 12 KiB"
+    );
+    // Latest 2 turns untouched!
+    assert!(many_turns[1].user.starts_with("Turn 3:"));
+    assert!(many_turns[2].user.starts_with("Turn 4:"));
+
+    // Verify Anthropic role alternation & OpenAI message structure stay 100% valid!
+    let (anth_msgs, _) = build_anthropic_messages(&many_turns, &[], false);
+    assert_eq!(anth_msgs.len(), 6);
+    for (idx, msg) in anth_msgs.iter().enumerate() {
+        let expected = if idx % 2 == 0 { "user" } else { "assistant" };
+        assert_eq!(msg["role"], expected, "role mismatch at index {idx}");
+    }
+    let (oai_msgs, _) = build_openai_messages("sys", &many_turns, &[], false);
+    assert_eq!(oai_msgs[0]["role"], "system");
+    assert_eq!(oai_msgs[1]["role"], "user");
+    assert_eq!(oai_msgs[2]["role"], "assistant");
+}
+
+#[tokio::test]
+async fn tool_run_command_preserves_tail_error_summary_in_long_output() {
+    let ws = tempfile::tempdir().unwrap();
+    let ctx = ToolContext::init(
+        ws.path().to_path_buf(),
+        Access::Workspace,
+        false,
+        false,
+        "sk-secret-cmd".into(),
+        None,
+        None,
+    )
+    .await;
+    // Generate > 80 KiB of output with distinct head and tail markers.
+    let cmd = if cfg!(windows) {
+        "powershell -NoProfile -Command \"Write-Output 'BUILD-START-MARKER'; 1..2500 | ForEach-Object { Write-Output ('Compiling crate line ' + $_ + ' xxxxxxxxxxxxxxxxxxxxxxx') }; Write-Output 'FINAL-TAIL-ERROR: test_foo FAILED sk-secret-cmd'\""
+    } else {
+        "printf 'BUILD-START-MARKER\\n'; i=0; while [ $i -lt 2500 ]; do printf 'Compiling crate line %d xxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' \"$i\"; i=$((i+1)); done; printf 'FINAL-TAIL-ERROR: test_foo FAILED sk-secret-cmd\\n'"
+    };
+    let (out, is_err) = ctx.execute("run_command", &json!({"command": cmd})).await;
+    assert!(!is_err, "unexpected err: {out}");
+    assert!(out.len() <= MAX_CMD_OUTPUT_BYTES, "len={}", out.len());
+    assert!(out.contains("BUILD-START-MARKER"), "missing head: {out}");
+    assert!(out.contains("[... omitted "), "missing omission marker");
+    assert!(
+        out.contains("FINAL-TAIL-ERROR: test_foo FAILED"),
+        "missing tail error summary!"
+    );
+    assert!(
+        !out.contains("sk-secret-cmd"),
+        "secret must still be scrubbed!"
+    );
+}
+
+#[tokio::test]
+async fn spawn_subagent_anthropic_runs_concurrent_readonly_subagents_and_rolls_up_usage() {
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::write(ws.path().join("alpha.txt"), "ALPHA_SECRET_VALUE=42").unwrap();
+    std::fs::write(ws.path().join("beta.txt"), "BETA_SECRET_VALUE=99").unwrap();
+
+    let recorded_subagent_tools: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let parent_requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let handler = {
+        let recorded_subagent_tools = recorded_subagent_tools.clone();
+        let parent_requests = parent_requests.clone();
+        move |Json(body): Json<Value>| {
+            let recorded_subagent_tools = recorded_subagent_tools.clone();
+            let parent_requests = parent_requests.clone();
+            async move {
+                let tool_names: Vec<String> = body["tools"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|t| t["name"].as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let is_subagent = !tool_names.iter().any(|n| n == "spawn_subagent");
+
+                if is_subagent {
+                    recorded_subagent_tools.lock().unwrap().push(tool_names);
+                    let msgs = body["messages"].as_array().unwrap();
+                    let first_text = msgs[0]["content"].to_string();
+                    if msgs.len() == 1 {
+                        // Subagent step 1: read its assigned workspace file!
+                        let target = if first_text.contains("alpha.txt") {
+                            "alpha.txt"
+                        } else {
+                            "beta.txt"
+                        };
+                        let call_id = if target == "alpha.txt" {
+                            "tu_sub_alpha"
+                        } else {
+                            "tu_sub_beta"
+                        };
+                        let sse = format!(
+                                concat!(
+                                    "event: message_start\n",
+                                    "data: {{\"type\":\"message_start\",\"message\":{{\"usage\":{{\"input_tokens\":100}}}}}}\n\n",
+                                    "event: content_block_start\n",
+                                    "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{}\",\"name\":\"read_file\",\"input\":{{\"path\":\"{}\"}}}}}}\n\n",
+                                    "event: content_block_stop\n",
+                                    "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n",
+                                    "event: message_delta\n",
+                                    "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":20}}}}\n\n",
+                                    "event: message_stop\n",
+                                    "data: {{\"type\":\"message_stop\"}}\n\n"
+                                ),
+                                call_id, target
+                            );
+                        (
+                            StatusCode::OK,
+                            [("content-type", "text/event-stream")],
+                            Body::from(sse),
+                        )
+                            .into_response()
+                    } else {
+                        // Subagent step 2: return report citing file content + attempt to leak api_key (must be scrubbed!).
+                        let tool_res = msgs.last().unwrap()["content"].to_string();
+                        let reply = if tool_res.contains("ALPHA_SECRET_VALUE=42") {
+                            "Found ALPHA=42 (key sk-parent-secret)"
+                        } else if tool_res.contains("BETA_SECRET_VALUE=99") {
+                            "Found BETA=99"
+                        } else {
+                            "Unexpected file content"
+                        };
+                        let sse = format!(
+                                concat!(
+                                    "event: message_start\n",
+                                    "data: {{\"type\":\"message_start\",\"message\":{{\"usage\":{{\"input_tokens\":50}}}}}}\n\n",
+                                    "event: content_block_start\n",
+                                    "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n",
+                                    "event: content_block_delta\n",
+                                    "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"{}\"}}}}\n\n",
+                                    "event: content_block_stop\n",
+                                    "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n",
+                                    "event: message_delta\n",
+                                    "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"output_tokens\":10}}}}\n\n",
+                                    "event: message_stop\n",
+                                    "data: {{\"type\":\"message_stop\"}}\n\n"
+                                ),
+                                reply
+                            );
+                        (
+                            StatusCode::OK,
+                            [("content-type", "text/event-stream")],
+                            Body::from(sse),
+                        )
+                            .into_response()
+                    }
+                } else {
+                    let req_idx = {
+                        let mut guard = parent_requests.lock().unwrap();
+                        let idx = guard.len();
+                        guard.push(body);
+                        idx
+                    };
+                    if req_idx == 0 {
+                        let tool_input = json!({
+                            "tasks": [
+                                {"role": "Alpha Reader", "prompt": "Read alpha.txt"},
+                                {"role": "Beta Reader", "prompt": "Read beta.txt"}
+                            ]
+                        });
+                        let sse = format!(
+                                concat!(
+                                    "event: message_start\n",
+                                    "data: {{\"type\":\"message_start\",\"message\":{{\"usage\":{{\"input_tokens\":200}}}}}}\n\n",
+                                    "event: content_block_start\n",
+                                    "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"tu_spawn\",\"name\":\"spawn_subagent\",\"input\":{}}}}}\n\n",
+                                    "event: content_block_stop\n",
+                                    "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n",
+                                    "event: message_delta\n",
+                                    "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":30}}}}\n\n",
+                                    "event: message_stop\n",
+                                    "data: {{\"type\":\"message_stop\"}}\n\n"
+                                ),
+                                tool_input
+                            );
+                        (
+                            StatusCode::OK,
+                            [("content-type", "text/event-stream")],
+                            Body::from(sse),
+                        )
+                            .into_response()
+                    } else {
+                        let sse = concat!(
+                                "event: message_start\n",
+                                "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":250}}}\n\n",
+                                "event: content_block_start\n",
+                                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                                "event: content_block_delta\n",
+                                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Combined: 42 and 99\"}}\n\n",
+                                "event: content_block_stop\n",
+                                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                                "event: message_delta\n",
+                                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":15}}\n\n",
+                                "event: message_stop\n",
+                                "data: {\"type\":\"message_stop\"}\n\n",
+                            );
+                        (
+                            StatusCode::OK,
+                            [("content-type", "text/event-stream")],
+                            Body::from(sse),
+                        )
+                            .into_response()
+                    }
+                }
+            }
+        }
+    };
+
+    let app = Router::new().route("/v1/messages", post(handler));
+    let (base_url, server_handle) = spawn_mock_server(app).await;
+    let config = Config {
+        protocol: Protocol::Anthropic,
+        base_url,
+        model: "claude-sonnet-4-6".into(),
+        access: Access::Workspace,
+        offline_commands: false,
+        no_builtin_tools: false,
+        effort: None,
+        resume: None,
+        lease: None,
+        sessions_dir: None,
+        key_file: None,
+        blocked_loopback_ports: Vec::new(),
+    };
+    let client = crate::http_client::no_proxy_no_redirect();
+    let mut out = Vec::new();
+    execute_run(
+        &config,
+        ws.path(),
+        "Inspect alpha and beta in parallel",
+        "sk-parent-secret",
+        None,
+        client,
+        &mut out,
+    )
+    .await
+    .unwrap();
+
+    // Verify subagent tool lists were strictly local read-only and never included web/write/edit/cmd/subagent.
+    {
+        let sub_tools = recorded_subagent_tools.lock().unwrap();
+        assert_eq!(sub_tools.len(), 4, "2 subagents x 2 steps = 4 requests");
+        for tools in sub_tools.iter() {
+            assert!(tools.iter().any(|t| t == "read_file"));
+            assert!(tools.iter().any(|t| t == "list_files"));
+            assert!(tools.iter().any(|t| t == "grep_search"));
+            assert!(!tools.iter().any(|t| t == "fetch_url"));
+            assert!(!tools.iter().any(|t| t == "web_search"));
+            assert!(!tools.iter().any(|t| t == "spawn_subagent"));
+            assert!(!tools.iter().any(|t| t == "write_file"));
+            assert!(!tools.iter().any(|t| t == "edit_file"));
+            assert!(!tools.iter().any(|t| t == "run_command"));
+        }
+    }
+
+    // Verify parent's second request received aggregated subagent findings (with secret scrubbed!).
+    {
+        let preqs = parent_requests.lock().unwrap();
+        assert_eq!(preqs.len(), 2);
+        let tool_result_str = preqs[1]["messages"][2]["content"][0]["content"]
+            .as_str()
+            .unwrap();
+        assert!(tool_result_str.contains("### Subagent 1 (Alpha Reader) [ok]"));
+        assert!(tool_result_str.contains("Found ALPHA=42 (key [REDACTED])"));
+        assert!(!tool_result_str.contains("sk-parent-secret"));
+        assert!(tool_result_str.contains("### Subagent 2 (Beta Reader) [ok]"));
+        assert!(tool_result_str.contains("Found BETA=99"));
+    }
+
+    // Verify silent subagent streaming (zero subagent text leaked into parent stream) AND exact usage rollup!
+    let events: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let stream_deltas: String = events
+        .iter()
+        .filter_map(|e| e.pointer("/event/delta/text").and_then(Value::as_str))
+        .collect();
+    assert_eq!(stream_deltas, "Combined: 42 and 99");
+
+    let final_event = events.last().unwrap();
+    assert_eq!(final_event["type"], "result");
+    assert_eq!(final_event["result"], "Combined: 42 and 99");
+    // Parent: (200 + 250 = 450 in, 30 + 15 = 45 out)
+    // Subagent 1: (100 + 50 = 150 in, 20 + 10 = 30 out)
+    // Subagent 2: (100 + 50 = 150 in, 20 + 10 = 30 out)
+    // Total: 750 input, 105 output!
+    assert_eq!(final_event["usage"]["input_tokens"], 750);
+    assert_eq!(final_event["usage"]["output_tokens"], 105);
+
+    // ReadOnly subagent declarations omit fetch_url/web_search/spawn_subagent, and execution rejects them.
+    let sub_ro_defs = builtin_tool_defs_with_options(Access::ReadOnly, false, false, 1);
+    let sub_ro_names: Vec<&str> = sub_ro_defs.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(sub_ro_names, vec!["read_file", "list_files", "grep_search"]);
+    let sub_ctx = ToolContext::init_with_options(
+        ws.path().to_path_buf(),
+        Access::ReadOnly,
+        false,
+        false,
+        String::new(),
+        None,
+        None,
+        1,
+    )
+    .await;
+    let (sub_err_msg, sub_is_err) = sub_ctx
+        .execute("spawn_subagent", &json!({"prompt": "recurse"}))
+        .await;
+    assert!(sub_is_err && sub_err_msg.contains("not allowed inside a subagent"));
+    let (fetch_err, fetch_is_err) = sub_ctx
+        .execute("fetch_url", &json!({"url": "https://example.com"}))
+        .await;
+    assert!(fetch_is_err && fetch_err.contains("read_only"));
+    let (search_err, search_is_err) = sub_ctx
+        .execute("web_search", &json!({"query": "rust"}))
+        .await;
+    assert!(search_is_err && search_err.contains("read_only"));
+
+    server_handle.abort();
+}
+
+#[test]
+fn api_bridge_pass2_non_destructive_at_len_3_and_compacts_single_turn_inputs_thinking_attachments()
+{
+    // 1. At turns.len() == 3 with an already-compacted turns[0], Pass 2 MUST NOT
+    // re-fold or truncate turns[0] even when turns 1..2 still exceed 80% budget!
+    let mut turns_len3 = vec![
+        Turn {
+            user: format!(
+                "{COMPACT_SUMMARY_PREFIX}- Turn 1 user: original goal\n{}",
+                "H".repeat(500)
+            ),
+            attachments: Vec::new(),
+            steps: vec![Step {
+                assistant: vec![ContentBlock::Text {
+                    text: format!("- Turn 1 assistant: summary {}", "S".repeat(500)),
+                }],
+                tool_results: Vec::new(),
+            }],
+        },
+        Turn {
+            user: format!("Turn 2: {}", "U".repeat(2000)),
+            attachments: Vec::new(),
+            steps: vec![Step {
+                assistant: vec![ContentBlock::Text {
+                    text: format!("Reply 2: {}", "A".repeat(2000)),
+                }],
+                tool_results: Vec::new(),
+            }],
+        },
+        Turn {
+            user: format!("Turn 3: {}", "V".repeat(2000)),
+            attachments: Vec::new(),
+            steps: vec![Step {
+                assistant: vec![ContentBlock::Text {
+                    text: format!("Reply 3: {}", "B".repeat(2000)),
+                }],
+                tool_results: Vec::new(),
+            }],
+        },
+    ];
+    let snap_summary = turns_len3[0].clone();
+    assert!(
+        !compact_turns_for_budget(&mut turns_len3, 100, &[], 1_500),
+        "Pass 2 must not re-fold turns[0] when turns.len() == 3 and turns[0] is already a summary"
+    );
+    assert_eq!(turns_len3[0], snap_summary);
+
+    // Adding a 4th turn causes Turn 2 (a real turn!) to be absorbed cleanly into turns[0]
+    // without re-wrapping the prior summary in '- Turn 1 user: '.
+    turns_len3.push(Turn {
+        user: format!("Turn 4: {}", "W".repeat(2000)),
+        attachments: Vec::new(),
+        steps: vec![Step {
+            assistant: vec![ContentBlock::Text {
+                text: format!("Reply 4: {}", "C".repeat(2000)),
+            }],
+            tool_results: Vec::new(),
+        }],
+    });
+    assert!(compact_turns_for_budget(&mut turns_len3, 100, &[], 1_500));
+    assert_eq!(turns_len3.len(), 3);
+    assert!(turns_len3[0].user.starts_with(COMPACT_SUMMARY_PREFIX));
+    assert!(
+        !turns_len3[0]
+            .user
+            .contains("- Turn 1 user: [Earlier conversation summary"),
+        "existing summary must not be re-wrapped: {}",
+        turns_len3[0].user
+    );
+    assert!(turns_len3[0].user.contains("original goal"));
+    assert!(turns_len3[0].user.contains("Turn 2:"));
+
+    // 2. estimate_turns_bytes accounts for active_attachments base64 size.
+    let att = crate::bridge_extras::InlineAttachment {
+        filename: "diagram.png".into(),
+        path: ".genmubot/attachments/diagram.png".into(),
+        mime_type: "image/png",
+        base64_data: "A".repeat(12_000),
+        kind: crate::bridge_extras::AttachmentKind::Image,
+    };
+    let single_small = vec![Turn {
+        user: "Look at image".into(),
+        attachments: vec![att.path.clone()],
+        steps: Vec::new(),
+    }];
+    assert!(
+        estimate_turns_bytes(&single_small, 0, std::slice::from_ref(&att))
+            >= estimate_turns_bytes(&single_small, 0, &[]) + 12_000
+    );
+
+    // 3. Pass 1 compacts oversized old ToolUse.input (e.g. write_file) & drops old
+    // Thinking blocks while preserving the latest 2 steps verbatim, AND Pass 2 folds single-turn
+    // middle steps cleanly while keeping turns[0].user intact & 1-to-1 tool pairing valid!
+    let make_heavy_step = |idx: usize| Step {
+        assistant: vec![
+            ContentBlock::Thinking {
+                thinking: format!("Deep reasoning for step {idx} {}", "R".repeat(800)),
+                signature: Some(format!("sig_{idx}")),
+            },
+            ContentBlock::ToolUse {
+                id: format!("tu_{idx}"),
+                name: "write_file".into(),
+                input: json!({
+                    "path": format!("src/file_{idx}.rs"),
+                    "content": format!("// step {idx}\n{}", "X".repeat(2000)),
+                }),
+            },
+        ],
+        tool_results: vec![ToolResultBlock {
+            tool_use_id: format!("tu_{idx}"),
+            content: format!("Wrote file {idx} {}", "Y".repeat(900)),
+            is_error: false,
+        }],
+    };
+
+    // First test Pass 1 on 4 steps (stays in 1 turn, compacts steps 0..2, preserves 2..4 verbatim).
+    let mut p1_turns = vec![Turn {
+        user: "SINGLE_TURN_GOAL_PRESERVED".into(),
+        attachments: Vec::new(),
+        steps: (0..4).map(&make_heavy_step).collect(),
+    }];
+    assert!(compact_turns_for_budget(&mut p1_turns, 100, &[], 2_000));
+    assert_eq!(p1_turns.len(), 1);
+    // Step 0: Thinking dropped, ToolUse.input compacted (retaining path), tool_result compacted.
+    assert!(
+        !p1_turns[0].steps[0]
+            .assistant
+            .iter()
+            .any(|b| matches!(b, ContentBlock::Thinking { .. })),
+        "old step Thinking should be dropped in Pass 1"
+    );
+    match &p1_turns[0].steps[0].assistant[0] {
+        ContentBlock::ToolUse { id, input, .. } => {
+            assert_eq!(id, "tu_0");
+            assert_eq!(input["_compacted"], true);
+            assert_eq!(input["path"], "src/file_0.rs");
+        }
+        other => panic!("expected compacted ToolUse, got {other:?}"),
+    }
+    // Latest 2 steps (2 & 3) keep Thinking and full ToolUse.input verbatim!
+    assert!(p1_turns[0].steps[2]
+        .assistant
+        .iter()
+        .any(|b| matches!(b, ContentBlock::Thinking { .. })));
+    assert!(p1_turns[0].steps[3]
+        .assistant
+        .iter()
+        .any(|b| matches!(b, ContentBlock::Thinking { .. })));
+
+    // Now test Pass 2 single-turn middle step folding on 6 steps!
+    let mut single_turn = vec![Turn {
+        user: "SINGLE_TURN_GOAL_PRESERVED".into(),
+        attachments: Vec::new(),
+        steps: (0..6).map(&make_heavy_step).collect(),
+    }];
+    assert!(compact_turns_for_budget(&mut single_turn, 100, &[], 2_000));
+    assert_eq!(single_turn.len(), 2);
+    assert_eq!(single_turn[0].user, "SINGLE_TURN_GOAL_PRESERVED");
+    assert!(is_step_summary_step(&single_turn[0].steps[0]));
+    assert_eq!(single_turn[1].user, COMPACT_STEPS_CONTINUE);
+    assert_eq!(single_turn[1].steps.len(), 2);
+
+    // Verify valid Anthropic & OpenAI message alternation and 1-to-1 tool pairing!
+    let (anth, _) = build_anthropic_messages(&single_turn, &[], false);
+    for (i, m) in anth.iter().enumerate() {
+        let expected = if i % 2 == 0 { "user" } else { "assistant" };
+        assert_eq!(m["role"], expected, "anthropic role mismatch at {i}");
+    }
+    let (oai, _) = build_openai_messages("sys", &single_turn, &[], false);
+    assert_eq!(oai[0]["role"], "system");
+    assert_eq!(oai[1]["role"], "user");
+    assert_eq!(oai[2]["role"], "assistant");
+    assert_eq!(oai[3]["role"], "user");
+    assert_eq!(oai[4]["role"], "assistant");
+    assert_eq!(oai[5]["role"], "tool");
+    assert_eq!(oai[6]["role"], "assistant");
+    assert_eq!(oai[7]["role"], "tool");
+
+    // Adding 2 more steps and compacting again absorbs into turns[0].steps[0] without growing turns.len()!
+    single_turn[1].steps.push(make_heavy_step(6));
+    single_turn[1].steps.push(make_heavy_step(7));
+    assert!(compact_turns_for_budget(&mut single_turn, 100, &[], 2_000));
+    assert_eq!(single_turn.len(), 2);
+    assert_eq!(single_turn[0].user, "SINGLE_TURN_GOAL_PRESERVED");
+    assert_eq!(single_turn[1].steps.len(), 2);
+    // Immediate re-compaction with no new steps must be a no-op!
+    let snap = single_turn.clone();
+    assert!(!compact_turns_for_budget(&mut single_turn, 100, &[], 2_000));
+    assert_eq!(single_turn, snap);
+}
+
+#[tokio::test]
+async fn api_bridge_subagent_caps_usage_on_error_and_reactive_400_compaction() {
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::write(ws.path().join("big.txt"), "B".repeat(4000)).unwrap();
+
+    // Part A: Per-turn cap (max 1), per-run cap (max 4), and usage on HTTP 429 error_during_execution!
+    let parent_step: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
+    let sub_calls: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
+    let last_parent_req: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+
+    let handler = {
+        let parent_step = parent_step.clone();
+        let sub_calls = sub_calls.clone();
+        let last_parent_req = last_parent_req.clone();
+        move |Json(body): Json<Value>| {
+            let parent_step = parent_step.clone();
+            let sub_calls = sub_calls.clone();
+            let last_parent_req = last_parent_req.clone();
+            async move {
+                let tool_names: Vec<String> = body["tools"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|t| t["name"].as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !tool_names.iter().any(|n| n == "spawn_subagent") {
+                    *sub_calls.lock().unwrap() += 1;
+                    let sse = concat!(
+                            "event: message_start\n",
+                            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":30}}}\n\n",
+                            "event: content_block_start\n",
+                            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"sub ok\"}}\n\n",
+                            "event: content_block_stop\n",
+                            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                            "event: message_delta\n",
+                            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n",
+                            "event: message_stop\n",
+                            "data: {\"type\":\"message_stop\"}\n\n",
+                        );
+                    return (
+                        StatusCode::OK,
+                        [("content-type", "text/event-stream")],
+                        Body::from(sse),
+                    )
+                        .into_response();
+                }
+
+                *last_parent_req.lock().unwrap() = Some(body);
+                let step = {
+                    let mut g = parent_step.lock().unwrap();
+                    let s = *g;
+                    *g += 1;
+                    s
+                };
+                match step {
+                    0 => {
+                        // Two spawn_subagent calls in one assistant turn -> 2nd must be rejected!
+                        let sse = concat!(
+                                "event: message_start\n",
+                                "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100}}}\n\n",
+                                "event: content_block_start\n",
+                                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_s1\",\"name\":\"spawn_subagent\",\"input\":{\"prompt\":\"one\"}}}\n\n",
+                                "event: content_block_stop\n",
+                                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                                "event: content_block_start\n",
+                                "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_s2\",\"name\":\"spawn_subagent\",\"input\":{\"prompt\":\"two\"}}}\n\n",
+                                "event: content_block_stop\n",
+                                "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+                                "event: message_delta\n",
+                                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":10}}\n\n",
+                                "event: message_stop\n",
+                                "data: {\"type\":\"message_stop\"}\n\n",
+                            );
+                        (
+                            StatusCode::OK,
+                            [("content-type", "text/event-stream")],
+                            Body::from(sse),
+                        )
+                            .into_response()
+                    }
+                    1..=4 => {
+                        let sse = format!(
+                                concat!(
+                                    "event: message_start\n",
+                                    "data: {{\"type\":\"message_start\",\"message\":{{\"usage\":{{\"input_tokens\":50}}}}}}\n\n",
+                                    "event: content_block_start\n",
+                                    "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"tu_r{}\",\"name\":\"spawn_subagent\",\"input\":{{\"prompt\":\"run {}\"}}}}}}\n\n",
+                                    "event: content_block_stop\n",
+                                    "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n",
+                                    "event: message_delta\n",
+                                    "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":5}}}}\n\n",
+                                    "event: message_stop\n",
+                                    "data: {{\"type\":\"message_stop\"}}\n\n",
+                                ),
+                                step, step
+                            );
+                        (
+                            StatusCode::OK,
+                            [("content-type", "text/event-stream")],
+                            Body::from(sse),
+                        )
+                            .into_response()
+                    }
+                    _ => (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(json!({"error": {"message": "rate limit exceeded"}})),
+                    )
+                        .into_response(),
+                }
+            }
+        }
+    };
+
+    let app = Router::new().route("/v1/messages", post(handler));
+    let (base_url, handle) = spawn_mock_server(app).await;
+    let config = Config {
+        protocol: Protocol::Anthropic,
+        base_url,
+        model: "claude-sonnet-4-6".into(),
+        access: Access::Workspace,
+        offline_commands: false,
+        no_builtin_tools: false,
+        effort: None,
+        resume: None,
+        lease: None,
+        sessions_dir: None,
+        key_file: None,
+        blocked_loopback_ports: Vec::new(),
+    };
+    let client = crate::http_client::no_proxy_no_redirect();
+    let mut out = Vec::new();
+    let err = execute_run(
+        &config,
+        ws.path(),
+        "Test caps",
+        "sk-k",
+        None,
+        client,
+        &mut out,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("429"));
+    assert_eq!(*sub_calls.lock().unwrap(), 4);
+    let last_req_str = last_parent_req.lock().unwrap().clone().unwrap().to_string();
+    assert!(last_req_str.contains("Combine independent research tasks"));
+    assert!(last_req_str.contains("Per-run spawn_subagent limit reached"));
+
+    let events: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let final_ev = events.last().unwrap();
+    assert_eq!(final_ev["subtype"], "error_during_execution");
+    // Parent: 100 + 4*50 = 300 in, 10 + 4*5 = 30 out; 4 Subagents: 4*30 = 120 in, 4*5 = 20 out -> 420 in, 50 out!
+    assert_eq!(final_ev["usage"]["input_tokens"], 420);
+    assert_eq!(final_ev["usage"]["output_tokens"], 50);
+    handle.abort();
+
+    // Part B: Reactive HTTP 400 "prompt is too long" triggers emergency compaction ONCE without
+    // stripping cache_control/thinking, retries with smaller payload, and succeeds!
+    let reactive_reqs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let reactive_handler = {
+        let reactive_reqs = reactive_reqs.clone();
+        move |Json(body): Json<Value>| {
+            let reactive_reqs = reactive_reqs.clone();
+            async move {
+                let idx = {
+                    let mut g = reactive_reqs.lock().unwrap();
+                    let i = g.len();
+                    g.push(body);
+                    i
+                };
+                match idx {
+                        0 | 1 => {
+                            let sse = format!(
+                                concat!(
+                                    "event: message_start\n",
+                                    "data: {{\"type\":\"message_start\",\"message\":{{\"usage\":{{\"input_tokens\":50}}}}}}\n\n",
+                                    "event: content_block_start\n",
+                                    "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"tu_big_{}\",\"name\":\"read_file\",\"input\":{{\"path\":\"big.txt\"}}}}}}\n\n",
+                                    "event: content_block_stop\n",
+                                    "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n",
+                                    "event: message_delta\n",
+                                    "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":5}}}}\n\n",
+                                    "event: message_stop\n",
+                                    "data: {{\"type\":\"message_stop\"}}\n\n",
+                                ),
+                                idx
+                            );
+                            (
+                                StatusCode::OK,
+                                [("content-type", "text/event-stream")],
+                                Body::from(sse),
+                            )
+                                .into_response()
+                        }
+                        2 => (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"error": {"type": "invalid_request_error", "message": "prompt is too long: 210000 tokens > 200000 maximum"}})),
+                        )
+                            .into_response(),
+                        _ => {
+                            let sse = concat!(
+                                "event: message_start\n",
+                                "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":40}}}\n\n",
+                                "event: content_block_start\n",
+                                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"Recovered after 400\"}}\n\n",
+                                "event: content_block_stop\n",
+                                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                                "event: message_delta\n",
+                                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n",
+                                "event: message_stop\n",
+                                "data: {\"type\":\"message_stop\"}\n\n",
+                            );
+                            (
+                                StatusCode::OK,
+                                [("content-type", "text/event-stream")],
+                                Body::from(sse),
+                            )
+                                .into_response()
+                        }
+                    }
+            }
+        }
+    };
+
+    let app2 = Router::new().route("/v1/messages", post(reactive_handler));
+    let (base_url2, handle2) = spawn_mock_server(app2).await;
+    let config2 = Config {
+        protocol: Protocol::Anthropic,
+        base_url: base_url2,
+        model: "claude-sonnet-4-6".into(),
+        access: Access::Workspace,
+        offline_commands: false,
+        no_builtin_tools: false,
+        effort: Some("low".into()),
+        resume: None,
+        lease: None,
+        sessions_dir: None,
+        key_file: None,
+        blocked_loopback_ports: Vec::new(),
+    };
+    let mut out2 = Vec::new();
+    execute_run(
+        &config2,
+        ws.path(),
+        "KEEP_ANTHROPIC_GOAL",
+        "sk-k",
+        None,
+        client,
+        &mut out2,
+    )
+    .await
+    .unwrap();
+
+    {
+        let reqs2 = reactive_reqs.lock().unwrap();
+        assert_eq!(
+            reqs2.len(),
+            4,
+            "2 tool turns + 400 attempt + compacted retry"
+        );
+        assert!(
+            reqs2[3].to_string().len() < reqs2[2].to_string().len(),
+            "retry payload must be smaller after emergency compaction"
+        );
+        // Must NOT have stripped thinking or cache_control on context-length 400!
+        assert!(reqs2[3].get("thinking").is_some());
+        assert!(reqs2[3]["system"].to_string().contains("cache_control"));
+    }
+    handle2.abort();
+
+    // Part C: Verify tool_run_command scrubs a secret placed near the ~38 KiB
+    // compact_tool_output cut boundary BEFORE compaction so no partial fragment leaks!
+    let secret = "sk-boundary-secret-token-9876543210";
+    let ctx = ToolContext::init(
+        ws.path().to_path_buf(),
+        Access::Workspace,
+        false,
+        false,
+        secret.into(),
+        None,
+        None,
+    )
+    .await;
+    let boundary_file = ws.path().join("boundary_dump.txt");
+    let mut blob = "A".repeat(39_280);
+    blob.push_str(secret);
+    blob.push_str(&"B".repeat(50_000));
+    std::fs::write(&boundary_file, &blob).unwrap();
+    let cmd = if cfg!(windows) {
+        "type boundary_dump.txt"
+    } else {
+        "cat boundary_dump.txt"
+    };
+    let (cmd_out, cmd_err) = ctx.execute("run_command", &json!({"command": cmd})).await;
+    assert!(!cmd_err, "unexpected err: {cmd_out}");
+    assert!(!cmd_out.contains("sk-boundary-secret"));
+    assert!(!cmd_out.contains("9876543210"));
+}
+
+#[tokio::test]
+async fn read_file_extracts_office_and_pdf_documents_with_line_slicing() {
+    let ws = tempfile::tempdir().unwrap();
+    let docx = crate::bridge_extras::build_test_zip(&[(
+            "word/document.xml",
+            br#"<w:document><w:body><w:p><w:r><w:t>First Paragraph</w:t></w:r></w:p><w:p><w:r><w:t>Second Paragraph</w:t></w:r></w:p></w:body></w:document>"#,
+            true,
+        )]);
+    let xlsx = crate::bridge_extras::build_test_zip(&[
+            (
+                "xl/workbook.xml",
+                br#"<workbook><sheets><sheet name="Sales" sheetId="1"/></sheets></workbook>"#,
+                true,
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                br#"<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Item</t></is></c><c r="B1"><v>123</v></c></row></sheetData></worksheet>"#,
+                true,
+            ),
+        ]);
+    let pptx = crate::bridge_extras::build_test_zip(&[(
+        "ppt/slides/slide1.xml",
+        br#"<p:sld><a:p><a:r><a:t>Deck Title</a:t></a:r></a:p></p:sld>"#,
+        true,
+    )]);
+    let pdf = crate::bridge_extras::build_test_pdf(b"BT (PDF Hello) Tj ET", true);
+
+    std::fs::write(ws.path().join("doc.docx"), docx).unwrap();
+    std::fs::write(ws.path().join("sheet.xlsx"), xlsx).unwrap();
+    std::fs::write(ws.path().join("deck.pptx"), pptx).unwrap();
+    std::fs::write(ws.path().join("memo.pdf"), pdf).unwrap();
+    std::fs::write(ws.path().join("plain.txt"), "hello plain").unwrap();
+
+    let ctx = ToolContext::init(
+        ws.path().to_path_buf(),
+        Access::ReadOnly,
+        true,
+        false,
+        String::new(),
+        None,
+        None,
+    )
+    .await;
+
+    let docx_out = ctx.tool_read_file(&json!({"path": "doc.docx"})).unwrap();
+    assert!(docx_out.contains("First Paragraph"));
+    assert!(docx_out.contains("Second Paragraph"));
+
+    let docx_sliced = ctx
+        .tool_read_file(&json!({"path": "doc.docx", "offset": 2, "limit": 1}))
+        .unwrap();
+    assert_eq!(docx_sliced.trim(), "2: Second Paragraph");
+
+    let xlsx_out = ctx.tool_read_file(&json!({"path": "sheet.xlsx"})).unwrap();
+    assert!(xlsx_out.contains("## Sales\nItem\t123"));
+
+    let pptx_out = ctx.tool_read_file(&json!({"path": "deck.pptx"})).unwrap();
+    assert!(pptx_out.contains("## Slide 1\nDeck Title"));
+
+    let pdf_out = ctx.tool_read_file(&json!({"path": "memo.pdf"})).unwrap();
+    assert!(pdf_out.contains("PDF Hello"));
+
+    let plain_out = ctx.tool_read_file(&json!({"path": "plain.txt"})).unwrap();
+    assert_eq!(plain_out, "hello plain");
+
+    // Async execute() runs read_file via spawn_blocking cleanly.
+    let (exec_out, is_err) = ctx.execute("read_file", &json!({"path": "memo.pdf"})).await;
+    assert!(!is_err, "{exec_out}");
+    assert!(exec_out.contains("PDF Hello"), "{exec_out}");
+
+    // Sliced Office read past MAX_LINE_SCAN_BYTES must emit a truncation marker, not empty Ok("").
+    let giant = "Z".repeat(128 * 1024);
+    let shared_xml = format!("<sst><si><t>{giant}</t></si></sst>");
+    let mut sheet_xml = String::from("<worksheet><sheetData>");
+    for row in 1..=30 {
+        use std::fmt::Write as _;
+        let _ = write!(
+            &mut sheet_xml,
+            "<row r=\"{row}\"><c r=\"A{row}\" t=\"s\"><v>0</v></c></row>"
+        );
+    }
+    sheet_xml.push_str("</sheetData></worksheet>");
+    let big_xlsx = crate::bridge_extras::build_test_zip(&[
+        (
+            "xl/workbook.xml",
+            br#"<workbook><sheets><sheet name="Big" sheetId="1"/></sheets></workbook>"#,
+            true,
+        ),
+        ("xl/sharedStrings.xml", shared_xml.as_bytes(), true),
+        ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes(), true),
+    ]);
+    std::fs::write(ws.path().join("big.xlsx"), big_xlsx).unwrap();
+    let sliced_past_cap = ctx
+        .tool_read_file(&json!({"path": "big.xlsx", "offset": 500, "limit": 10}))
+        .unwrap();
+    assert!(
+        sliced_past_cap.contains("truncated"),
+        "expected truncation marker when sliced past cap, got: {sliced_past_cap:?}"
+    );
+}

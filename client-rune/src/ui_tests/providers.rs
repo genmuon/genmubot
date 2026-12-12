@@ -1,0 +1,1440 @@
+//! UI interaction tests: providers, CLIs, questions, and the bot list.
+use super::*;
+
+#[test]
+fn api_key_sync_is_explicit_and_remote_api_edits_stay_on_the_selected_node() {
+    let mut s = provider_state();
+    let source = s.panel_cache.get_mut("/providers").unwrap();
+    source["presets"] = json!([{"id":"openrouter","name":"OpenRouter","engine":"codex","keys_page":"https://openrouter.ai/keys"}]);
+    source["vendors"] = json!([{"id":"openrouter","name":"OpenRouter","engine":"codex","has_key":true,"models":[]}]);
+    let mut target = source.clone();
+    target["node_vendors"] = json!(true);
+    s.put("/providers?computer=studio", target);
+    s.put("/computers", json!({"computers":[{"id":"primary","name":"Primary"},{"id":"studio","name":"Studio","online":true},{"id":"offline","name":"Offline","online":false}]}));
+    s.ed("providers-open", "openrouter");
+    let mut rt = runtime(s, (1180.0, 800.0));
+
+    let (page, more) = (
+        rt.find("vendor-key-page-openrouter").unwrap(),
+        rt.find("provider-more-trigger").unwrap(),
+    );
+    assert!(more.0 > page.0 && (more.1 - page.1).abs() < 2.0);
+    rt.clicks(&["provider-more-trigger", "vendor-sync-openrouter"]);
+    assert!(rt.has("vendor-sync-dialog") && rt.no("vendor-sync-computer-offline"));
+    rt.tap_key("vendor-sync-computer-studio");
+    assert!(rt.state.actions.is_empty());
+    rt.tap_key("vendor-sync-confirm");
+    assert_eq!(
+        last_provider_op(&rt),
+        ("openrouter", "sync-key", Some("studio"), &json!({}))
+    );
+
+    rt.update(|s, _| {
+        s.actions.clear();
+        s.edits.insert(
+            "vendor-key-openrouter".into(),
+            TextEdit::new("fixture-primary").secure(),
+        );
+    });
+    pick_computer(&mut rt, "studio");
+    assert_eq!(rt.state.providers_computer.as_deref(), Some("studio"));
+    rt.hidden(&["providers-node-api-upgrade", "vendor-sync-openrouter"]);
+    assert!(
+        rt.state
+            .edits
+            .get("vendor-key-openrouter")
+            .is_none_or(|e| e.text.is_empty())
+    );
+    rt.upd(|s| {
+        s.edits.insert(
+            "vendor-key-openrouter".into(),
+            TextEdit::new("fixture-node").secure(),
+        );
+    });
+    assert!(!rt.shows("fixture-node"));
+    rt.tap_key("vendor-save-openrouter");
+    assert!(matches!(last_act(&rt),
+        Some(Action::SaveVendor { id: Some(id), computer: Some(c), body })
+        if id == "openrouter" && c == "studio" && body == &json!({"api_key":"fixture-node"})));
+}
+
+#[test]
+fn an_old_copy_of_the_primarys_vendor_says_so_on_its_computer_and_syncs_again_in_one_press() {
+    let mut s = provider_state();
+    let source = s.panel_cache.get_mut("/providers").unwrap();
+    source["presets"] = json!([{"id":"openrouter","name":"OpenRouter","engine":"codex"},{"id":"deepseek","name":"DeepSeek","engine":"codex"},{"id":"openai","name":"OpenAI","engine":"codex"}]);
+    source["vendors"] = json!([{"id":"openrouter","name":"OpenRouter","engine":"codex","has_key":true,"models":[]}]);
+    let mut target = source.clone();
+    target["node_vendors"] = json!(true);
+    // An old copy, a copy that is up to date, and a key saved for that computer alone.
+    target["vendors"] = json!([
+        {"id":"openrouter","name":"OpenRouter","engine":"codex","has_key":true,"models":[],"stale":true},
+        {"id":"deepseek","name":"DeepSeek","engine":"codex","has_key":true,"models":[],"stale":false},
+        {"id":"openai","name":"OpenAI","engine":"codex","has_key":true,"models":[]}
+    ]);
+    s.put("/providers?computer=studio", target);
+    s.put("/computers", json!({"computers":[{"id":"primary","name":"Primary"},{"id":"studio","name":"Studio","online":true}]}));
+    s.ed("providers-open", "openrouter");
+    let mut rt = runtime(s, (1180.0, 800.0));
+    // The primary's own vendor is never an old copy of itself.
+    rt.hidden(&["vendor-stale", "vendor-resync-openrouter"]);
+
+    pick_computer(&mut rt, "studio");
+    assert!(rt.has("vendor-stale"));
+    rt.clicks(&["provider-more-trigger", "vendor-resync-openrouter"]);
+    assert_eq!(
+        last_provider_op(&rt),
+        ("openrouter", "sync-key", Some("studio"), &json!({}))
+    );
+
+    rt.clear();
+    rt.tap_key("providers-back");
+    assert!(rt.has("vendor-stale-mark-openrouter"));
+    rt.hidden(&["vendor-stale-mark-deepseek", "vendor-stale-mark-openai"]);
+    for current in ["deepseek", "openai"] {
+        rt.tap_key(&format!("vendor-toggle-{current}"));
+        assert!(rt.no("vendor-stale"), "{current}");
+        assert!(rt.no(&format!("vendor-resync-{current}")), "{current}");
+        rt.tap_key("providers-back");
+    }
+}
+
+#[test]
+fn syncing_a_provider_to_a_members_node_requires_a_fresh_dedicated_key() {
+    let mut s = provider_state();
+    s.boot["team"] = json!({"admin":true});
+    let source = s.panel_cache.get_mut("/providers").unwrap();
+    source["presets"] = json!([{"id":"openrouter","name":"OpenRouter","engine":"codex"}]);
+    source["vendors"] = json!([{"id":"openrouter","name":"OpenRouter","engine":"codex","has_key":true,"models":[]}]);
+    s.put(
+        "/computers",
+        json!({"computers":[{"id":"primary"},{"id":"studio","name":"Studio","online":true}]}),
+    );
+    s.put(super::panels::providers::TEAM_SYNC_NODES, json!({"nodes":[{"id":"member-node","name":"Member","personal_provider_sync":true},{"id":"offline-node","name":"Offline","personal_provider_sync":false}]}));
+    s.ed("providers-open", "openrouter");
+    let mut rt = runtime(s, (1180.0, 800.0));
+    let fill_key = |s: &mut State| {
+        s.edits.insert(
+            "vendor-sync-node-key".into(),
+            TextEdit::new("fixture-member-key").secure(),
+        );
+    };
+
+    rt.clicks(&["provider-more-trigger", "vendor-sync-openrouter"]);
+    assert!(rt.no("vendor-sync-computer-offline-node"));
+    rt.tap_key("vendor-sync-computer-member-node");
+    assert!(rt.has("vendor-sync-node-key"));
+    rt.tap_key("vendor-sync-confirm");
+    assert!(rt.state.actions.is_empty());
+    rt.upd(fill_key);
+    assert!(!rt.shows("fixture-member-key"));
+    rt.tap_key("vendor-sync-computer-studio");
+    assert!(!rt.state.edits.contains_key("vendor-sync-node-key"));
+    rt.tap_key("vendor-sync-computer-member-node");
+    rt.update(|s, _| fill_key(s));
+    rt.tap_key("vendor-sync-cancel");
+    assert!(!rt.state.edits.contains_key("vendor-sync-node-key"));
+
+    rt.clicks(&[
+        "provider-more-trigger",
+        "vendor-sync-openrouter",
+        "vendor-sync-computer-member-node",
+    ]);
+    rt.update(|s, _| fill_key(s));
+    rt.tap_key("vendor-sync-confirm");
+    assert!(!rt.state.edits.contains_key("vendor-sync-node-key"));
+    assert_eq!(
+        last_provider_op(&rt),
+        (
+            "openrouter",
+            "sync-key",
+            Some("member-node"),
+            &json!({"api_key":"fixture-member-key"})
+        )
+    );
+}
+
+#[test]
+fn syncing_a_provider_respects_an_isolated_primarys_supported_presets() {
+    let mut s = provider_state();
+    s.boot["team"] = json!({"admin":true});
+    let source = s.panel_cache.get_mut("/providers").unwrap();
+    source["presets"] = json!([{"id":"deepseek","name":"DeepSeek","engine":"claude"},{"id":"openai","name":"OpenAI","engine":"codex"}]);
+    source["vendors"] = json!([
+        {"id":"deepseek","name":"DeepSeek","engine":"claude","has_key":true,"models":[]},
+        {"id":"openai","name":"OpenAI","engine":"codex","has_key":true,"models":[]}
+    ]);
+    s.put("/computers", json!({"computers":[{"id":"primary"},{"id":"studio","name":"Studio","work_online":true},{"id":"laptop","name":"Laptop","work_online":true}]}));
+    s.ed("providers-open", "deepseek");
+    let mut rt = runtime(s, (1180.0, 800.0));
+    rt.clicks(&[
+        "provider-more-trigger",
+        "vendor-sync-deepseek",
+        "vendor-sync-computer-studio",
+    ]);
+    assert!(rt.no("vendor-sync-node-restriction"));
+    rt.upd(|s| {
+        s.panel_cache.get_mut("/computers").unwrap()["computers"][1]["isolated_primary"] =
+            json!(true)
+    });
+    assert!(rt.has("vendor-sync-node-restriction"));
+    rt.tap_key("vendor-sync-confirm");
+    assert!(rt.state.actions.is_empty());
+
+    rt.clicks(&["vendor-sync-computer-laptop", "vendor-sync-computer-studio"]);
+    rt.tap_key("vendor-sync-confirm");
+    assert_provider_op(&rt, "deepseek", "sync-key", Some("laptop"));
+
+    rt.clear();
+    rt.clicks(&[
+        "providers-back",
+        "vendor-toggle-openai",
+        "provider-more-trigger",
+        "vendor-sync-openai",
+    ]);
+    assert!(rt.no("vendor-sync-node-restriction"));
+    rt.clicks(&["vendor-sync-computer-studio", "vendor-sync-confirm"]);
+    assert_provider_op(&rt, "openai", "sync-key", Some("studio"));
+}
+
+#[test]
+fn the_computer_select_reports_work_connections_even_without_a_computer_helper() {
+    let mut s = provider_state();
+    s.put("/computers", json!({"computers":[{"id":"mac","name":"Primary"},{"id":"studio","name":"Studio","online":false,"work_online":true},{"id":"laptop","name":"Laptop","online":true,"work_online":false},{"id":"legacy","name":"Legacy","online":true}]}));
+    let mut rt = runtime(s, (1180.0, 800.0));
+    // The computers stand in one select; its list names each, an offline one saying so.
+    rt.tap_key("providers-computer-trigger");
+    assert_texts(&rt, &["Studio", "Laptop · 离线", "Legacy"]);
+    rt.upd(|s| {
+        s.panel_cache.get_mut("/computers").unwrap()["computers"][2]["work_online"] = json!(true)
+    });
+    let shown = all_texts(&rt);
+    assert!(
+        shown.iter().any(|l| l == "Laptop") && !shown.iter().any(|l| l.ends_with("离线")),
+        "{shown:?}"
+    );
+}
+
+#[test]
+fn a_computer_still_loading_shows_none_of_another_s_providers() {
+    let mut s = provider_state();
+    s.put("/computers", json!({"computers":[{"id":"mac","name":"这台 Mac"},{"id":"mac-0123456789ab","name":"Studio","online":true}]}));
+    let mut rt = runtime(s, (1180.0, 800.0));
+    assert!(rt.has("provider-toggle-codex"));
+    pick_computer(&mut rt, "mac-0123456789ab");
+    assert!(rt.no("provider-toggle-codex"));
+}
+
+#[test]
+fn hiding_the_preferred_model_sends_a_complete_choice_payload_and_clears_preference() {
+    let mut rt = runtime(provider_state(), (1180.0, 800.0));
+    rt.clicks(&["provider-toggle-codex", "provider-visible-codex-gpt-test"]);
+    let (id, op, _, b) = last_provider_op(&rt);
+    assert_eq!(
+        (id, op, &b["preferred"], &b["hidden"], &b["added"]),
+        (
+            "codex",
+            "choices",
+            &Value::Null,
+            &json!(["gpt-test"]),
+            &json!([])
+        )
+    );
+}
+
+#[test]
+fn preferred_model_offers_only_models_and_shows_the_cli_default_while_none_is_saved() {
+    let mut s = provider_state();
+    s.put("/providers", json!({"providers":[{"id":"codex","name":"Codex","installed":true,"enabled":true,"signed_in":true,"preferred":null,"hidden":[],"added":[],"models":[
+        {"id":null,"name":"默认","description":"Beta"},
+        {"id":"gpt-a","name":"Alpha"},
+        {"id":"gpt-b","name":"Beta"}
+    ]}],"vendors":[],"presets":[]}));
+    let mut rt = runtime(s, (1180.0, 800.0));
+    let in_trigger = |rt: &Runtime<State>, word: &str| {
+        rt.elements().iter().any(|e| {
+            e.text.as_deref() == Some(word) && e.path.contains("provider-preferred-codex-trigger")
+        })
+    };
+    rt.tap_key("provider-toggle-codex");
+    assert!(in_trigger(&rt, "Beta") && !in_trigger(&rt, "默认"));
+    rt.tap_key("provider-preferred-codex-trigger");
+    assert!(rt.has("provider-preferred-codex-content"));
+    assert!(rt.has("option1") && rt.no("option2") && !rt.has_text("默认"));
+    rt.tap_key("option0");
+    let (_, op, _, b) = last_provider_op(&rt);
+    assert_eq!(
+        (op, &b["preferred"], &b["hidden"]),
+        ("choices", &json!("gpt-a"), &json!([]))
+    );
+}
+
+#[test]
+fn antigravity_legacy_grouped_preferred_displays_in_dropdown_and_clears_when_base_is_hidden() {
+    let mut s = provider_state();
+    s.put("/providers", json!({"providers":[{"id":"antigravity","name":"Antigravity","installed":true,"enabled":true,"signed_in":true,"preferred":"gemini-4-neon-high","hidden":[],"added":[],"models":[
+        {"id":null,"name":"默认","efforts":[],"speeds":[]},
+        {"id":"gemini-4-neon","name":"Gemini 4 Neon","efforts":["low","high"],"speeds":[]},
+        {"id":"gemini-3.8-flash","name":"Gemini 3.8 Flash","efforts":["low","high"],"speeds":[]}
+    ]}],"vendors":[],"presets":[]}));
+    let mut rt = runtime(s, (1180.0, 800.0));
+    rt.tap_key("provider-toggle-antigravity");
+    assert!(rt.has_text("Gemini 4 Neon · 高"));
+    // Hiding an unrelated model preserves the saved legacy preference.
+    rt.tap_key("provider-visible-antigravity-gemini-3.8-flash");
+    let (id, op, _, b) = last_provider_op(&rt);
+    assert_eq!(
+        (id, op, &b["preferred"], &b["hidden"]),
+        (
+            "antigravity",
+            "choices",
+            &json!("gemini-4-neon-high"),
+            &json!(["gemini-3.8-flash"])
+        )
+    );
+    // Hiding the grouped base model clears the legacy `<base>-<effort>` preference.
+    rt.clear();
+    rt.tap_key("provider-visible-antigravity-gemini-4-neon");
+    let (id, op, _, b) = last_provider_op(&rt);
+    assert_eq!(
+        (id, op, &b["preferred"], &b["hidden"]),
+        (
+            "antigravity",
+            "choices",
+            &Value::Null,
+            &json!(["gemini-4-neon"])
+        )
+    );
+}
+
+#[test]
+fn the_default_provider_offers_signed_in_clis_and_saves_the_pick() {
+    let mut s = provider_state();
+    let data = s.panel_cache.get_mut("/providers").unwrap();
+    data["default_provider"] = json!("codex");
+    data["providers"].as_array_mut().unwrap().extend([
+        json!({"id":"claude","name":"Claude Code","installed":true,"enabled":true,"signed_in":true,"models":[]}),
+        json!({"id":"cursor","name":"Cursor","installed":false,"enabled":true,"models":[]}),
+    ]);
+    let mut rt = runtime(s, (1180.0, 800.0));
+    // The default says so beside its name; only a CLI that is ready to run offers to take over.
+    assert!(rt.no("provider-default-codex") && rt.has_text("默认"));
+    rt.tap_key("provider-toggle-cursor");
+    assert!(rt.no("provider-default-cursor"));
+    rt.clicks(&[
+        "providers-back",
+        "provider-toggle-claude",
+        "provider-default-claude",
+    ]);
+    assert_provider_op(&rt, "claude", "default", None);
+}
+
+#[test]
+fn a_long_computer_name_is_cut_short_on_the_key_and_stays_on_the_screen() {
+    let named = || {
+        let mut s = provider_state();
+        s.put("/computers", json!({"computers":[{"id":"primary"},{"id":"studio","name":"长".repeat(33),"online":true}]}));
+        s
+    };
+    // A wide window has the room, and the key still keeps to its cap.
+    let rt = runtime(named(), (1180.0, 800.0));
+    let key = rect(&rt, "providers-computer-trigger");
+    assert!(key[2] <= 168.0, "{key:?}");
+
+    let mut s = named();
+    s.ed("settings-mobile-reading", "on");
+    let mut rt = runtime(s, (390.0, 780.0));
+    let key = rect(&rt, "providers-computer-trigger");
+    assert!(key[0] >= 0.0 && key[0] + key[2] <= 390.0, "{key:?}");
+    rt.tap_key("providers-computer-trigger");
+    let list = rect(&rt, "providers-computer-content");
+    assert!(list[0] >= 0.0 && list[0] + list[2] <= 390.0, "{list:?}");
+}
+
+#[test]
+fn the_three_most_used_vendors_stay_in_the_list_and_the_rest_wait_behind_the_plus() {
+    let mut s = provider_state();
+    s.panel_cache.get_mut("/providers").unwrap()["presets"] = json!([
+        {"id":"anthropic","name":"Anthropic","engine":"claude"},
+        {"id":"openai","name":"OpenAI","engine":"codex"},
+        {"id":"openrouter","name":"OpenRouter","engine":"claude"},
+        {"id":"deepseek","name":"DeepSeek","engine":"claude"},
+    ]);
+    let mut rt = runtime(s, (1180.0, 800.0));
+    for id in ["anthropic", "openai", "deepseek"] {
+        assert!(rt.has(&format!("vendor-toggle-{id}")), "{id}");
+    }
+    assert!(rt.no("vendor-toggle-openrouter"));
+    rt.tap_key("vendor-add-trigger");
+    assert!(rt.has("vendor-add-openrouter") && rt.no("vendor-add-openai"));
+}
+
+#[test]
+fn a_cli_with_nothing_to_set_shows_its_button_and_no_words_under_the_title() {
+    let mut s = provider_state();
+    s.panel_cache.get_mut("/providers").unwrap()["providers"] = json!([
+        {"id":"cursor","name":"Cursor","installed":false,"enabled":true,"installable":true,"models":[]}
+    ]);
+    let mut rt = runtime(s, (1180.0, 800.0));
+    rt.tap_key("provider-toggle-cursor");
+    assert!(rt.has("provider-install-cursor") && rt.no("provider-bare-cursor"));
+    assert!(!rt.has_text("安装后可以在这里登录和选择模型。"));
+}
+
+#[test]
+fn a_long_model_list_runs_two_across_on_a_wide_card_and_one_on_a_narrow_card_or_a_phone() {
+    let many = || {
+        let mut s = provider_state();
+        s.panel_cache.get_mut("/providers").unwrap()["providers"][0]["models"] =
+            (0..10).map(|i| json!({"id":format!("m{i}")})).collect();
+        s.ed("providers-open", "codex");
+        s
+    };
+    let top =
+        |rt: &Runtime<State>, id: &str| rt.find(&format!("provider-visible-codex-{id}")).unwrap().1;
+    // Full-width drill-down card has plenty of room for two columns on desktop.
+    let rt = runtime(many(), (1180.0, 800.0));
+    assert_eq!(top(&rt, "m0"), top(&rt, "m1"));
+    assert!(top(&rt, "m2") > top(&rt, "m0"));
+
+    // On a phone width it cleanly collapses to one column.
+    let mut s = many();
+    s.ed("settings-mobile-reading", "on");
+    let rt = runtime(s, (390.0, 780.0));
+    assert!(top(&rt, "m1") > top(&rt, "m0"));
+}
+
+#[test]
+fn a_team_primary_shows_the_default_provider_and_every_cli_as_it_is() {
+    // Whether Bots may run a CLI is the model menu's to say; this page only shows the CLI.
+    let mut s = provider_state();
+    s.boot["team"] = json!({"admin":true});
+    let data = s.panel_cache.get_mut("/providers").unwrap();
+    data["default_provider"] = json!("codex");
+    data["providers"].as_array_mut().unwrap().extend([
+        json!({
+            "id":"claude","name":"Claude Code","installed":true,"enabled":true,
+            "signed_in":true,"models":[]
+        }),
+        json!({
+            "id":"antigravity","name":"Antigravity","installed":true,"enabled":false,
+            "signed_in":null,"bots_unavailable":"这个 Windows 试用版不能在本设备上运行 CLI","models":[]
+        }),
+        json!({
+            "id":"cursor","name":"Cursor","installed":true,"enabled":true,
+            "signed_in":true,"bots_unavailable":"该服务商不支持团队 Bot","models":[]
+        }),
+        json!({
+            "id":"opencode","name":"OpenCode","installed":true,"enabled":true,
+            "signed_in":true,"team_console":true,"models":[]
+        }),
+    ]);
+    let mut rt = runtime(s, (1180.0, 800.0));
+    // Only claude may take over from codex: antigravity and cursor cannot run Bots here, and
+    // opencode is the team console's.
+    for id in ["antigravity", "cursor", "opencode"] {
+        rt.tap_key(&format!("provider-toggle-{id}"));
+        assert!(rt.no(&format!("provider-default-{id}")), "{id}");
+        rt.tap_key("providers-back");
+    }
+    rt.clicks(&["provider-toggle-claude", "provider-default-claude"]);
+    assert!(
+        matches!(last_act(&rt), Some(Action::ProviderOperation { id, operation, computer: None, .. }) if id == "claude" && operation == "default")
+    );
+    rt.clicks(&["providers-back", "provider-toggle-antigravity"]);
+    let texts: Vec<_> = rt
+        .elements()
+        .iter()
+        .filter_map(|e| e.text.clone())
+        .collect();
+    assert!(texts.iter().any(|t| t == "已安装"), "{texts:?}");
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t == "服务没有开放" || t.contains("Windows"))
+    );
+}
+
+#[test]
+fn preset_api_key_is_masked_and_submitted_without_fabricating_a_saved_vendor() {
+    let mut s = provider_state();
+    s.panel_cache.get_mut("/providers").unwrap()["presets"] = json!([{"id":"openrouter","name":"OpenRouter","engine":"codex","keys_page":"https://example.invalid/keys"}]);
+    s.ed("providers-open", "openrouter");
+    s.edits.insert(
+        "vendor-key-openrouter".into(),
+        TextEdit::new("synthetic-api-key").secure(),
+    );
+    let mut rt = runtime(s, (1180.0, 800.0));
+    assert!(!rt.shows("synthetic-api-key"));
+    rt.tap_key("vendor-save-openrouter");
+    assert!(
+        matches!(last_act(&rt),Some(Action::SaveVendor{id:Some(id),body,computer:None})if id=="openrouter"&&body==&json!({"api_key":"synthetic-api-key"}))
+    );
+    assert!(
+        rt.state.panel_cache["/providers"]["vendors"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_saved_vendor_key_is_an_input_placeholder_and_models_come_from_the_catalogue() {
+    let mut s = provider_state();
+    let data = s.panel_cache.get_mut("/providers").unwrap();
+    data["presets"] = json!([{"id":"openai","name":"OpenAI","engine":"codex"}]);
+    data["vendors"] = json!([{
+        "id":"openai", "name":"OpenAI", "engine":"codex", "has_key":true,
+        "preferred":null, "hidden":[], "added":["legacy","discovered"],
+        "models":[
+            {"id":"legacy","name":"Legacy model","listed":false},
+            {"id":"discovered","name":"Discovered model"}
+        ]
+    }]);
+    s.ed("providers-open", "openai");
+    let mut rt = runtime(s, (1180.0, 800.0));
+    fn password_placeholder(node: &Value) -> Option<&str> {
+        if node["role"] == "password-input" && node["name"] == "API Key" {
+            return node["placeholder"].as_str();
+        }
+        node["children"]
+            .as_array()?
+            .iter()
+            .find_map(password_placeholder)
+    }
+    assert_eq!(
+        password_placeholder(&rt.accessibility_json()),
+        Some("已保存")
+    );
+    assert!(!rt.has_text("已保存"));
+    rt.hidden(&["provider-add-openai", "provider-add-submit-openai"]);
+    assert!(rt.no("provider-visible-openai-legacy"));
+    assert!(rt.no("provider-remove-openai-discovered"));
+    assert!(rt.has("provider-visible-openai-discovered"));
+    rt.tap_key("provider-preferred-openai-trigger");
+    assert!(!rt.elements().iter().any(|e| {
+        e.text.as_deref() == Some("Legacy model") || e.label.as_deref() == Some("Legacy model")
+    }));
+    rt.clicks(&[
+        "provider-preferred-openai-trigger",
+        "vendor-key-openai/value/input",
+    ]);
+    rt.paste("synthetic-replacement");
+    rt.frame(0.0);
+    assert!(!rt.shows("synthetic-replacement"));
+    rt.tap_key("vendor-save-openai");
+    assert!(
+        matches!(last_act(&rt), Some(Action::SaveVendor { id: Some(id), body, computer: None })
+        if id == "openai" && body == &json!({"api_key":"synthetic-replacement"}))
+    );
+}
+
+#[test]
+fn opencode_console_key_is_masked_and_cleared_on_cancel_or_save() {
+    let mut s = provider_state();
+    s.fixture = false;
+    s.backend_session = Some(7);
+    s.panel_cache.get_mut("/providers").unwrap()["providers"] = json!([{
+        "id":"opencode","name":"OpenCode","enabled":true,"installed":true,
+        "signed_in":true,"account":null,"free":true,"models":[]
+    }]);
+    context_already_read(&mut s);
+    s.ed("providers-open", "opencode");
+    let mut rt = runtime(s, (1180.0, 800.0));
+    assert!(rt.has_text("未登录"));
+    rt.clicks(&[
+        "provider-login-opencode",
+        "provider-key-opencode/value/input",
+    ]);
+    rt.paste("synthetic-console-key");
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.edit("provider-key-opencode").text,
+        "synthetic-console-key"
+    );
+    assert!(!rt.shows("synthetic-console-key") && rt.state.actions.is_empty());
+    rt.tap_key("provider-key-cancel-opencode");
+    assert!(!rt.state.edits.contains_key("provider-key-opencode"));
+    assert!(rt.no("provider-key-opencode") && rt.state.actions.is_empty());
+
+    rt.clicks(&[
+        "provider-login-opencode",
+        "provider-key-opencode/value/input",
+    ]);
+    rt.paste("  synthetic-console-key  ");
+    rt.frame(0.0);
+    rt.tap_key("provider-key-save-opencode");
+    assert!(!rt.state.edits.contains_key("provider-key-opencode"));
+    assert!(rt.no("provider-key-opencode"));
+    assert!(matches!(rt.state.actions.as_slice(),
+        [Action::Scoped {session: 7, action}] if matches!(action.as_ref(),
+            Action::ProviderOperation { id, operation, body, .. }
+                if id == "opencode" && operation == "login-key"
+                    && body == &json!({"key":"synthetic-console-key"}))));
+}
+
+#[test]
+fn opencode_free_model_check_and_console_account_are_separate_on_windows() {
+    let mut s = provider_state();
+    s.boot = json!({
+        "platform":"windows",
+        "cli_jobs":[{"provider":"opencode","stage":"failed","error":"合成免费模型检查失败"}]
+    });
+    s.panel_cache.get_mut("/providers").unwrap()["providers"] = json!([{
+        "id":"opencode","name":"OpenCode","enabled":true,"installed":true,
+        "signed_in":false,"account":"OpenCode Console","free":false,"models":[]
+    }]);
+    s.ed("providers-open", "opencode");
+    let mut rt = runtime(s, (1180.0, 800.0));
+    // The account is the header's subtitle; the free-model check failure is its own line.
+    assert!(rt.has_text("已安装 · OpenCode Console") && rt.has_text("合成免费模型检查失败"));
+    assert!(rt.no("provider-login-opencode"));
+    rt.tap_key("provider-check-opencode");
+    assert!(matches!(rt.state.actions.as_slice(),
+        [Action::ProviderOperation { id, operation, body, .. }]
+            if id == "opencode" && operation == "login" && body == &json!({})));
+}
+
+#[test]
+fn deleting_a_vendor_requires_its_explicit_confirmation() {
+    let mut s = provider_state();
+    s.panel_cache.get_mut("/providers").unwrap()["providers"] = json!([]);
+    s.panel_cache.get_mut("/providers").unwrap()["vendors"] = json!([{"id":"vendor-test","name":"合成供应商","engine":"codex","models":[],"hidden":[],"added":[],"preferred":null,"base_url":"https://example.invalid/v1","has_key":true}]);
+    s.ed("providers-open", "vendor-test");
+    let mut rt = runtime(s, (1180.0, 800.0));
+    rt.clicks(&["provider-more-trigger", "vendor-delete-vendor-test"]);
+    assert!(rt.state.actions.is_empty() && rt.has("vendor-confirmation"));
+    rt.tap_key("vendor-delete-confirm");
+    assert!(
+        matches!(last_act(&rt),Some(Action::DeleteVendor { id, computer: None })if id=="vendor-test")
+    );
+}
+
+#[test]
+fn a_single_question_option_answers_immediately_with_the_displayed_hash() {
+    let mut s = state();
+    s.messages = vec![
+        json!({"id":"q-entry","role":"question","text":"","action":{"id":"q","payload_hash":"shown","status":"pending","request":{"body":{"questions":[{"question":"使用哪种语言？","options":["中文","English"],"multiple":false}]}}}}),
+    ];
+    let mut rt = runtime(s, (1120.0, 780.0));
+    rt.tap_key("question-option-q-0-0");
+    assert!(
+        matches!(last_act(&rt),Some(Action::Answer{id,payload_hash,answer,secret:None,skip:false,..}) if id=="q"&&payload_hash=="shown"&&answer=="中文")
+    );
+}
+
+#[test]
+fn multiple_questions_keep_order_and_combine_selections_with_typed_answers() {
+    let mut s = state();
+    s.messages = vec![
+        json!({"id":"q-entry","role":"question","text":"","action":{"id":"q","payload_hash":"shown","status":"pending","request":{"body":{"questions":[{"question":"包含哪些？","options":["聊天","附件"],"multiple":true},{"question":"还有什么？","options":[],"multiple":false}]}}}}),
+    ];
+    s.ed("answer-q-shown-1", "中文输入");
+    let mut rt = runtime(s, (1120.0, 780.0));
+    // One question at a time: the second waits until the first is done.
+    assert!(rt.no("question-choices-q-1"));
+    rt.clicks(&["question-option-q-0-0", "question-option-q-0-1"]);
+    assert!(rt.state.actions.is_empty() && rt.no("answer-submit-q"));
+    // Enter in a typed answer to an earlier question moves on instead of sending them all.
+    rt.clicks(&["question-direct-q-0", "question-answer-q-0"]);
+    key_press(&mut rt, Key::Enter);
+    assert!(rt.state.actions.is_empty() && rt.no("question-choices-q-0"));
+    assert!(rt.has("question-back-q"));
+    rt.clicks(&["question-direct-q-1", "question-answer-q-1"]);
+    key_press(&mut rt, Key::Enter);
+    assert!(
+        matches!(last_act(&rt),Some(Action::Answer{answer,secret:None,..}) if answer=="包含哪些？：聊天、附件\n还有什么？：中文输入")
+    );
+}
+
+#[test]
+fn question_answer_budget_keeps_multibyte_answers_at_the_limit() {
+    let first = "汉".repeat(10_663);
+    let mut rt = question_answer_budget_runtime(&first, "😊");
+    rt.tap_key("answer-submit-q");
+    let [Action::Answer { answer, .. }] = rt.state.actions.as_slice() else {
+        panic!("expected the complete numbered answer to be sent");
+    };
+    assert_eq!(answer.len(), 32_000, "submitted UTF-8 byte count");
+    assert!(answer == &format!("1. {first}\n2. 😊"));
+}
+
+#[test]
+fn question_answer_budget_can_omit_unanswered_lines_to_keep_all_input() {
+    let second = format!("{}a", "汉".repeat(10_665));
+    let mut rt = question_answer_budget_runtime("", &second);
+    rt.tap_key("answer-submit-q");
+    let [Action::Answer { answer, .. }] = rt.state.actions.as_slice() else {
+        panic!("expected the second answer to be sent with its original number");
+    };
+    assert_eq!(answer.len(), 31_999, "submitted UTF-8 byte count");
+    assert!(answer == &format!("2. {second}"));
+}
+
+#[test]
+fn question_answer_budget_rejects_overflow_and_keeps_both_drafts() {
+    let first = "汉".repeat(10_663);
+    let second = "😊说明文字";
+    let mut rt = question_answer_budget_runtime(&first, second);
+    rt.tap_key("answer-submit-q");
+    assert!(
+        rt.state.actions.is_empty(),
+        "submitted an answer over the server's byte limit"
+    );
+    assert!(rt.has("error-toast"));
+    assert!(
+        rt.elements().iter().any(
+            |element| element.text.as_deref() == Some("答复超过 32,000 字节，请缩短后再发送。")
+        )
+    );
+    assert!(rt.state.edit("answer-q-shown-0").text == first);
+    assert_eq!(rt.state.edit("answer-q-shown-1").text, second);
+}
+
+#[test]
+fn picking_one_option_moves_to_the_next_question_and_answered_questions_stay_readable() {
+    let mut s = state();
+    let questions = json!([{"question":"想看什么比赛？","options":["足球","篮球"],"multiple":false},{"question":"关注哪些队？","options":["主队","全部"],"multiple":false}]);
+    s.messages = vec![
+        json!({"id":"q-entry","role":"question","text":"","action":{"id":"q","payload_hash":"shown","status":"pending","request":{"body":{"questions":questions}}}}),
+    ];
+    let mut rt = runtime(s, (1120.0, 780.0));
+    // The Bot says it: in its own bubble beside its avatar, not a card of its own.
+    rt.shown(&["message-bot-avatar", "message-bubble"]);
+    rt.tap_key("question-option-q-0-1");
+    assert!(rt.has("question-choices-q-1"));
+    rt.clicks(&["question-option-q-1-0", "answer-submit-q"]);
+    assert!(
+        matches!(last_act(&rt),Some(Action::Answer{answer,..}) if answer=="想看什么比赛？：篮球\n关注哪些队？：主队")
+    );
+    rt.state.messages[0]["action"]["status"] = json!("answered");
+    rt.frame(0.0);
+    assert!(rt.no("asked-q-0"));
+    rt.tap_key("asked-q");
+    assert!(rt.has("asked-q-1"));
+}
+
+#[test]
+fn question_prompt_links_are_clickable_right_clickable_and_copyable() {
+    const URL: &str = "https://example.com/assets/release-notes-20261210.js";
+    let mut s = state();
+    s.messages = vec![json!({
+        "id": "q-entry",
+        "role": "question",
+        "text": "",
+        "action": {
+            "id": "q-url",
+            "payload_hash": "shown",
+            "status": "pending",
+            "request": {
+                "body": {
+                    "questions": [{
+                        "question": format!("打开 {URL} （刚上传的新文件）是什么结果？"),
+                        "options": ["能看到 JS 代码文本", "403", "404/其他"],
+                        "multiple": false
+                    }]
+                }
+            }
+        }
+    })];
+    let clipboard = rune::clipboard::memory();
+    let mut rt = runtime(s, (1120.0, 780.0));
+    rt.use_clipboard(&clipboard);
+
+    assert!(rt.has("question-prompt-q-url-0"));
+    assert!(rt.has("question-q-url-0-copy-link-0"));
+
+    // One-click Copy Link button copies the exact URL and shows copied feedback.
+    rt.tap_key("question-q-url-0-copy-link-0");
+    assert_eq!(clipboard.text().as_deref().map(String::as_str), Some(URL));
+    assert!(rt.state.copied("prompt-link:question-q-url-0:0"));
+
+    // Clicking the URL span opens it directly.
+    let (lx, ly) = rt
+        .find(URL)
+        .expect("question URL span must be hit-testable");
+    tap(&mut rt, lx, ly);
+    assert!(
+        matches!(last_act(&rt), Some(Action::OpenUrl(u)) if u == URL),
+        "clicking question link must dispatch Action::OpenUrl"
+    );
+
+    // Right-clicking the URL span opens the Link context menu (Open Link / Copy Link).
+    right_tap(&mut rt, lx, ly);
+    assert_eq!(
+        rt.state.context_menu,
+        Some(crate::view::context_menu::Target::Link(URL.into(), None))
+    );
+    key_press(&mut rt, Key::Escape);
+
+    // After answering, the expanded "view questions" disclosure also keeps links clickable and copyable.
+    rt.state.messages[0]["action"]["status"] = json!("answered");
+    rt.frame(0.0);
+    rt.tap_key("asked-q-url");
+    assert!(rt.has("asked-q-url-0"));
+    assert!(rt.has("asked-q-url-0-copy-link-0"));
+    clipboard.set_text("");
+    rt.tap_key("asked-q-url-0-copy-link-0");
+    assert_eq!(clipboard.text().as_deref().map(String::as_str), Some(URL));
+}
+
+#[test]
+fn question_prompt_without_links_omits_copy_link_button() {
+    let mut s = state();
+    s.messages = vec![json!({
+        "id": "q-entry",
+        "role": "question",
+        "text": "",
+        "action": {
+            "id": "q-plain",
+            "payload_hash": "shown",
+            "status": "pending",
+            "request": {
+                "body": {
+                    "questions": [{
+                        "question": "使用哪种语言？",
+                        "options": ["中文", "English"],
+                        "multiple": false
+                    }]
+                }
+            }
+        }
+    })];
+    let rt = runtime(s, (1120.0, 780.0));
+    assert!(rt.has("question-prompt-q-plain-0"));
+    assert!(rt.no("question-q-plain-0-copy-link-0"));
+}
+
+#[test]
+fn saved_bookmarks_require_confirmation_and_unsent_bookmarks_close_directly() {
+    let mut s = state();
+    s.threads.push(json!({"id":"saved","title":"已保存"}));
+    s.pending.insert("alpha".into(), vec!["unsent".into()]);
+    s.thread = Some("saved".into());
+    let mut rt = runtime(s, (1120.0, 780.0));
+    click_chat_action(&mut rt, "thread-close");
+    assert!(rt.has("thread-close-confirm") && rt.state.actions.is_empty());
+    key_press(&mut rt, Key::Escape);
+    assert!(rt.state.panel.is_none() && rt.state.closing_thread.is_none());
+    assert!(rt.state.actions.is_empty());
+
+    click_chat_action(&mut rt, "thread-close");
+    rt.tap_key("thread-close-confirm");
+    assert!(matches!(
+        rt.state.actions.pop(),
+        Some(Action::CloseThread { target, confirmed: true })
+            if target.bot == "alpha" && target.thread == "saved"
+    ));
+
+    rt.upd(|s| {
+        s.panel = None;
+        s.closing_thread = None;
+        s.thread = Some("unsent".into());
+    });
+    click_chat_action(&mut rt, "thread-close");
+    assert!(rt.state.panel.is_none());
+    assert!(matches!(
+        rt.state.actions.pop(),
+        Some(Action::CloseThread { target, confirmed: false })
+            if target.bot == "alpha" && target.thread == "unsent"
+    ));
+}
+
+#[test]
+fn leaving_mail_for_settings_search_or_another_chat_cancels_assistant_navigation() {
+    use crate::mail_operations::{MailAction, Mailbox};
+    for destination in ["settings", "search", "chat", "thread", "deselect", "usage"] {
+        let mut s = state();
+        s.backend_session = Some(7);
+        s.mail.session = Some(7);
+        s.mail.current = Some("mail-1".into());
+        s.mail.boxes.insert("mail-1".into(), Mailbox::default());
+        s.panel = Some("mail-card".into());
+        let scope = s.mail.scope().unwrap();
+        s.mail.enqueue(MailAction::ReadAssistant(scope));
+        s.mail.open_assistant = Some(1);
+        match destination {
+            "settings" => open_panel(&mut s, "settings", None),
+            "search" => s.open_search(),
+            "chat" => s.select_bot("beta".into()),
+            "thread" => s.select_thread(Some("other-thread".into())),
+            "usage" => s.open_usage(),
+            "deselect" => s.deselect_bot(),
+            _ => unreachable!(),
+        }
+        assert!(s.mail.open_assistant.is_none(), "{destination}");
+        assert!(s.mail.actions.is_empty(), "{destination}");
+        assert!(!s.mail.busy, "{destination}");
+    }
+}
+
+#[test]
+fn a_turn_waiting_for_a_sandbox_says_how_many_are_ahead() {
+    let mut s = state();
+    s.thinking = vec![("task-1".into(), "alpha".into(), "queued:2".into())];
+    let rt = runtime(s, (1180.0, 800.0));
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.label.as_deref() == Some("排队中（前面 2 个）"))
+    );
+}
+
+#[test]
+fn a_run_s_time_and_steps_are_one_line_open_while_it_runs_and_folded_once_done() {
+    for size in [(1180.0, 800.0), (375.0, 812.0)] {
+        let mut s = state();
+        s.developer = true;
+        s.task_clock_ms = 73_000;
+        s.thinking = vec![("task-1".into(), "alpha".into(), String::new())];
+        s.messages = vec![json!({
+            "id":"reply","role":"assistant","task_id":"task-1","streaming":true,
+            "activity":{"started_ms":1000},
+            "run_steps":[
+                {"kind":"read","text":"src/main.rs","status":"done"},
+                {"kind":"command","text":"cargo test","status":"failed","error":"1 failed"},
+                {"kind":"connector","text":"github GET /repos/a/b","status":"running"}
+            ]
+        })];
+        let mut rt = runtime(s, size);
+        let step = |rt: &Runtime<State>, i: usize| rt.find(&format!("run-steps-task-1-{i}"));
+        assert!(rt.shows("正在处理 · 用时 1 分 12 秒 · 3 步 · 1 步失败"));
+        // The dots and step stand by the model; the steps are open while it runs.
+        assert!(has_key_in(&rt, "message-working", "message-head/"));
+        let rows: Vec<f32> = (0..3).map(|i| step(&rt, i).expect("a step").1).collect();
+        assert!(rows[0] < rows[1] && rows[1] < rows[2]);
+        assert!(rt.shows("1 failed"));
+        rt.tap_key("plan-task-1");
+        assert!(step(&rt, 0).is_none());
+        rt.tap_key("plan-task-1");
+        assert!(step(&rt, 0).is_some());
+        // Done: the line folds by itself and opens again on a press.
+        rt.upd(|s| {
+            s.thinking.clear();
+            s.messages[0]["streaming"] = false.into();
+            s.messages[0]["activity"] = json!({"elapsed_secs":72,"finished":true});
+        });
+        assert!(rt.shows("用时 1 分 12 秒 · 3 步 · 1 步失败"));
+        assert!(step(&rt, 0).is_none());
+        rt.tap_key("plan-done-task-1");
+        assert!(step(&rt, 0).is_some() && step(&rt, 2).is_some());
+        assert!(rt.has("plan-done-task-1-card"));
+        rt.tap_key("plan-done-task-1");
+        assert!(step(&rt, 0).is_none());
+    }
+}
+
+#[test]
+fn non_developer_mode_folds_live_steps_and_humanizes_progress_with_dev_nudge() {
+    let mut s = state();
+    s.developer = false;
+    s.task_clock_ms = 73_000;
+    s.thinking = vec![("task-1".into(), "alpha".into(), String::new())];
+    s.messages = vec![json!({
+        "id":"reply","role":"assistant","task_id":"task-1","streaming":true,
+        "activity":{"started_ms":1000},
+        "run_steps":[
+            {"kind":"read","text":"src/main.rs","status":"done"},
+            {"kind":"command","text":"cargo test --all","status":"failed","error":"stderr stack trace"},
+            {"kind":"connector","text":"github GET /repos/a/b","status":"running"}
+        ]
+    })];
+    let mut rt = runtime(s, (1180.0, 800.0));
+    // Live steps stay folded by default in non-developer mode and show a friendly activity summary.
+    assert!(rt.find("run-steps-task-1-0").is_none());
+    assert!(rt.shows("正在处理 · 调用 github · 用时 1 分 12 秒 · 3 步 · 1 步失败"));
+    assert!(!rt.shows("cargo test --all"));
+    assert!(!rt.shows("stderr stack trace"));
+
+    // Expanding shows humanized labels + a one-click Developer Mode nudge instead of raw commands.
+    rt.tap_key("plan-task-1");
+    assert!(rt.find("run-steps-task-1-0").is_some());
+    assert!(rt.shows("查看 main.rs"));
+    assert!(rt.shows("运行脚本或命令"));
+    assert!(rt.shows("这一步执行未成功"));
+    assert!(!rt.shows("cargo test --all"));
+    assert!(rt.find("run-steps-enable-dev-task-1").is_some());
+
+    // Clicking the nudge enables Developer Mode and immediately reveals raw commands/errors.
+    rt.tap_key("run-steps-enable-dev-task-1");
+    assert!(rt.state.developer);
+    assert!(rt.shows("运行 cargo test --all"));
+    assert!(rt.shows("stderr stack trace"));
+}
+
+#[test]
+fn a_run_s_step_on_two_lines_stays_inside_its_bubble() {
+    for long in [
+        "补齐更新速报并在 Mac 验收发布",
+        "把上个月所有的账单按类别汇总进 Notion，再和十月、九月逐项对比，写清楚每一项多了还是少了",
+    ] {
+        let mut s = state();
+        s.messages = vec![json!({
+            "id":9,"role":"assistant","task_id":"t9","text":"已经完成",
+            "activity":{"elapsed_secs":60,"finished":true},
+            "run_steps":[
+                {"kind":"read","text":"核对仓库和待审分支","status":"done"},
+                {"kind":"command","text":long,"status":"done"}
+            ]
+        })];
+        s.edits
+            .insert("plan-done-t9".into(), rune::TextEdit::default());
+        let rt = runtime(s, (1180.0, 800.0));
+        let bottom = |key: &str| {
+            let [_, y, _, h] = rt.presented(key).unwrap_or_else(|| panic!("{key}")).0;
+            y + h
+        };
+        assert!(
+            bottom("run-steps-t9-1") <= bottom("plan-done-t9-card") + 0.5,
+            "{long}: the step leaves its card"
+        );
+        assert!(
+            bottom("plan-done-t9-card") <= bottom("message-bubble") + 0.5,
+            "{long}: the card leaves the bubble"
+        );
+    }
+}
+
+#[test]
+fn a_task_summary_stays_inside_the_reply_column() {
+    let mut s = state();
+    s.running = true;
+    // Give the reply enough text to produce a wide bubble across font configurations.
+    let reply = concat!(
+        "I finished reviewing the repository and confirmed the test environment is ready. ",
+        "I will now check the remaining changes, run the focused tests, and record the results ",
+        "before handing the branch back for review."
+    );
+    s.messages = vec![
+        json!({"id":"r","entry":1,"role":"assistant","streaming":true,"task_id":"task-1",
+        "text":reply}),
+    ];
+    s.thinking = vec![("task-1".into(), "alpha".into(), String::new())];
+    s.messages[0]["run_steps"] = json!([
+        {"kind":"read","text":"核对仓库权限","status":"done"},
+        {"kind":"command","text":"确认发版环境","status":"running"}
+    ]);
+    let rt = runtime(s, (1280.0, 860.0));
+    let [_, _, bubble, _] = rect(&rt, "message-bubble");
+    let [_, _, plan, _] = rect(&rt, "plan-task-1");
+    assert!(bubble > 500.0, "the words fill a wide bubble: {bubble}");
+    assert!(plan <= bubble + 0.5, "{bubble} {plan}");
+}
+
+#[test]
+fn a_replying_task_shows_a_thinking_row_and_a_file_right_click_opens_its_menu() {
+    let mut s = state();
+    s.messages.push(json!({"id":"f","role":"file","file":{"id":"doc-1","bot_id":"alpha","filename":"计划.txt"}}));
+    s.thinking = vec![("task-1".into(), "alpha".into(), String::new())];
+    let mut rt = runtime(s, (1180.0, 800.0));
+    assert!(
+        rt.has("thinking-task-1"),
+        "one thinking row per replying task"
+    );
+
+    let (x, y) = rt.find("file-card-doc-1").expect("the file card");
+    right_tap(&mut rt, x, y);
+    settle_rt(&mut rt);
+    assert_eq!(rt.panel(), Some(super::context_menu::PANEL));
+    rt.tap_key("context-item-1");
+    assert!(matches!(last_act(&rt), Some(Action::DownloadFile { id, .. }) if id == "doc-1"));
+    assert!(rt.state.context_menu.is_none() && rt.state.panel.is_none());
+}
+
+#[test]
+fn legacy_sleeping_bots_and_frozen_widgets_stay_active_on_personal_workbench() {
+    let mut s = state();
+    s.boot = json!({"entitlements":{
+        "unlimited":false,"can_choose":false,
+        "limits":{"bots":1,"groups":2,"islands":1},
+        "counts":{"bots":1,"groups":0,"islands":1},
+        "sleeping_bots":["beta"],"sleeping_groups":[],"frozen_islands":["ice"]}});
+    s.islands = vec![json!({"id":"ice","name":"冰封页","version":"v1"})];
+    let mut rt = runtime(s, (1180.0, 800.0));
+    assert!(rt.no("group-sleeping"));
+    rt.tap_key("bot-beta");
+    assert_eq!(rt.panel(), None);
+    assert_eq!(rt.state.selected.as_deref(), Some("beta"));
+    rt.tap_key("island-bookmark-ice");
+    assert!(rt.no("island-frozen") && rt.has("island-edit-ice"));
+    rt.tap_key("island-add");
+    assert!(rt.has("island-popup") && rt.has("island-add-mail"));
+    rt.tap_key("island-template-0");
+    assert_ne!(rt.panel(), Some("account"));
+}
+
+#[test]
+fn a_bot_row_updates_its_subtitle_while_working() {
+    let mut s = state();
+    s.bots.truncate(1);
+    let mut rt = runtime(s, (1180.0, 800.0));
+    let empty = tr("还没有消息");
+    assert!(rt.shows(&empty));
+    rt.upd(|s| s.bots[0]["can_change_provider"] = false.into());
+    assert!(rt.shows(&tr("工作中")) && !rt.shows(&empty));
+
+    for words in ["正在检查工作台", "找到两条需要更新的记录"] {
+        rt.upd(|s| s.bots[0]["work_preview"] = words.into());
+        assert!(rt.shows(words));
+    }
+    assert!(!rt.shows("正在检查工作台"));
+    rt.upd(|s| {
+        s.bots[0]["can_change_provider"] = true.into();
+        s.bots[0].as_object_mut().unwrap().remove("work_preview");
+        s.bots[0]["last_preview"] = "两条记录已更新".into();
+    });
+    assert!(rt.shows("两条记录已更新") && !rt.shows("找到两条需要更新的记录"));
+}
+
+#[test]
+fn the_bot_list_keeps_the_message_as_its_subtitle_during_a_run() {
+    let mut s = state();
+    s.bots.truncate(1);
+    s.bots[0]["last_message_preview"] = "最近发出的消息".into();
+    s.bots[0]["work_preview"] = "后台状态文字".into();
+    s.bots[0]["working"] = true.into();
+    s.bots[0]["last_failed"] = true.into();
+    let mut rt = runtime(s, (1180.0, 800.0));
+    let shows = |rt: &Runtime<State>, content| {
+        rt.elements()
+            .iter()
+            .any(|e| e.path.contains("/bot-alpha/") && e.text.as_deref() == Some(content))
+    };
+    assert!(shows(&rt, "最近发出的消息") && !shows(&rt, "后台状态文字"));
+    rt.upd(|s| s.bots[0]["last_message_preview"] = "".into());
+    assert!(shows(&rt, &tr("还没有消息")));
+}
+
+#[test]
+fn main_cat_and_team_bots_have_the_same_corner_badge_size() {
+    for pinned in [false, true] {
+        let mut s = state();
+        s.bots[0]["main"] = true.into();
+        s.bots[1]["special"] = "cat".into();
+        s.bots
+            .push(json!({"id":"team","name":"团队助手","team":{"department":"","role":"member"}}));
+        for bot in &mut s.bots {
+            bot["pinned"] = pinned.into();
+        }
+        let rt = runtime(s, (1180.0, 800.0));
+        for key in ["contact-main-mark", "cat-avatar-mark", "contact-team-mark"] {
+            let [_, _, w, h] = rt
+                .presented(key)
+                .unwrap_or_else(|| panic!("missing {key}"))
+                .0;
+            assert_eq!([w, h], [20.0, 20.0], "{key}, pinned={pinned}");
+        }
+    }
+}
+
+#[test]
+fn a_bot_on_another_computer_wears_a_screen_beside_its_team_mark_and_names_the_computer() {
+    for pinned in [false, true] {
+        let mut s = state();
+        s.bots.truncate(1);
+        s.bots[0]["team"] = json!({"department":"","role":"member"});
+        s.bots[0]["computer"] = json!("mac-studio");
+        s.bots[0]["pinned"] = pinned.into();
+        let mut rt = runtime(s, (1180.0, 800.0));
+        let face = rect(&rt, "contact-team-mark");
+        let [x, y, w, h] = rt
+            .presented("contact-node-mark")
+            .unwrap_or_else(|| panic!("pinned={pinned}"))
+            .0;
+        assert_eq!([w, h], [20.0, 20.0]);
+        // Top-left, while the team mark keeps the bottom-right.
+        assert!(x < face[0] && y < face[1], "{:?} {face:?}", [x, y]);
+        let label = |rt: &Runtime<State>| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("contact-node-mark"))
+                .and_then(|e| e.label)
+        };
+        assert_eq!(label(&rt).as_deref(), Some("运行在别的电脑上"));
+        rt.upd(|s| {
+            s.put(
+                crate::model::computers_for(&s.bots[0]),
+                json!({"computers":[{"id":"main"},{"id":"mac-studio","name":"Mac Studio"}]}),
+            );
+        });
+        assert_eq!(label(&rt).as_deref(), Some("运行在 Mac Studio"));
+        // Back on the main server: no screen.
+        rt.upd(|s| s.bots[0]["computer"] = Value::Null);
+        assert!(rt.no("contact-node-mark"));
+    }
+}
+
+#[test]
+fn a_group_folds_down_to_its_heading_and_says_so_when_it_hides_news() {
+    let mut s = state();
+    s.groups = vec![json!({"id":"work","name":"工作"})];
+    s.bots[1]["group_id"] = json!("work");
+    s.bots[1]["unread"] = json!(true);
+    let mut rt = runtime(s, (1180.0, 800.0));
+    assert!(rt.has("bot-beta"));
+    rt.tap_key("group-work");
+    assert!(rt.no("bot-beta"));
+    rt.shown(&["bot-alpha", "group-news-work"]);
+    // The chevron stops short of the edge the scrollbar's thumb runs down.
+    let (end, list) = (rect(&rt, "group-end-work"), rect(&rt, "bot-scroll"));
+    assert!(end[0] + end[2] <= list[0] + list[2] - 8.0);
+    rt.tap_key("group-work");
+    assert!(rt.has("bot-beta"));
+    // With every Bot ungrouped there is no heading, so nothing stays folded out of reach.
+    rt.upd(|s| {
+        s.groups.clear();
+        s.bots[1]["group_id"] = json!(null);
+        s.folded_groups.insert("none".into());
+    });
+    assert!(rt.has("bot-alpha") && rt.has("bot-beta"));
+}
+
+#[test]
+fn a_bot_dragged_onto_a_group_heading_moves_there_and_empty_groups_open_to_take_it() {
+    use crate::bot_operations::BotAction;
+    let mut s = state();
+    s.groups = vec![
+        json!({"id":"work","name":"工作"}),
+        json!({"id":"home","name":"生活"}),
+    ];
+    s.bots[1]["group_id"] = json!("work");
+    let mut rt = runtime(s, (1180.0, 800.0));
+    assert!(rt.no("group-home"));
+    let drag = |rt: &mut Runtime<State>, bot: &str, onto: &str| {
+        settle_rt(rt);
+        let (x, y) = rt.find(bot).unwrap_or_else(|| panic!("missing {bot}"));
+        rt.pointer_down(x, y);
+        rt.pointer_move(x + 4.0, y + 8.0);
+        rt.pointer_move(x + 4.0, y + 12.0);
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let (tx, ty) = rt.find(onto).unwrap_or_else(|| panic!("missing {onto}"));
+        rt.pointer_move(tx, ty);
+        rt.frame(0.0);
+        rt.pointer_up(tx, ty);
+        rt.frame(0.0);
+        rt.state.actions.drain(..).find_map(|action| match action {
+            Action::BotOperation(BotAction::MoveToGroup { bot, group }) => Some((bot, group)),
+            _ => None,
+        })
+    };
+    assert_eq!(
+        drag(&mut rt, "bot-alpha", "group-home"),
+        Some(("alpha".into(), Some("home".into())))
+    );
+    assert!(rt.state.bot_carried.is_none() && rt.no("group-home"));
+    assert_eq!(
+        drag(&mut rt, "bot-beta", "group-none"),
+        Some(("beta".into(), None))
+    );
+    // Back onto its own group: nothing to move.
+    assert_eq!(drag(&mut rt, "bot-beta", "group-work"), None);
+    // A press without a drag still opens the Bot.
+    rt.tap_key("bot-alpha");
+    assert_eq!(rt.state.selected.as_deref(), Some("alpha"));
+}
+
+#[test]
+fn a_heading_scrolled_out_of_the_bot_list_takes_no_drop_where_it_last_stood() {
+    let mut s = state();
+    s.groups = vec![json!({"id":"home","name":"生活"})];
+    s.bots[1]["group_id"] = json!("home");
+    s.bots
+        .extend((0..20).map(|n| json!({"id":format!("extra-{n}"),"name":format!("助手{n}")})));
+    let mut rt = runtime(s, (1180.0, 500.0));
+    settle_rt(&mut rt);
+    let (x, y) = rt.find("bot-alpha").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_move(x + 4.0, y + 12.0);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert!(!rt.state.bot_groups_shown.contains(&"home".to_owned()));
+    let row = rt.state.motion.anchor("bot-extra-3").unwrap();
+    rt.state.motion.record_anchor("group-home", row);
+    let (tx, ty) = rt.find("bot-extra-3").unwrap();
+    rt.pointer_move(tx, ty);
+    rt.frame(0.0);
+    rt.pointer_up(tx, ty);
+    rt.frame(0.0);
+    assert!(!has_action(&rt, |action| matches!(
+        action,
+        Action::BotOperation(crate::bot_operations::BotAction::MoveToGroup { .. })
+    )));
+}
+
+#[test]
+fn hidden_sleeping_bots_do_not_count_toward_the_ungrouped_heading() {
+    let mut s = state();
+    let gone = ["gone-1", "gone-2", "gone-3"];
+    s.bots.extend(gone.map(|id| json!({"id":id,"hidden":true})));
+    s.boot = json!({"entitlements":{
+        "sleeping_bots":gone,"sleeping_groups":[],"frozen_islands":[]}});
+    let rt = runtime(s, (1180.0, 800.0));
+    assert!(rt.has("bot-alpha"));
+    rt.hidden(&["group-none", "group-sleeping"]);
+}
+
+#[test]
+fn hidden_sleeping_bots_stay_out_of_the_sleeping_group() {
+    let mut s = state();
+    s.bots
+        .push(json!({"id":"gone","name":"藏起来的","hidden":true}));
+    s.boot = json!({"entitlements":{
+        "sleeping_bots":["beta","gone"],"sleeping_groups":[],"frozen_islands":[]}});
+    let rt = runtime(s, (1180.0, 800.0));
+    rt.shown(&["bot-beta"]);
+    assert!(rt.no("group-sleeping") && rt.no("bot-gone"));
+}
+
+#[test]
+fn an_open_menu_takes_focus_and_arrow_keys_move_and_wrap_through_its_rows() {
+    let mut rt = runtime(state(), (1120.0, 780.0));
+    let (x, y) = rt.find("bot-alpha").expect("bot row");
+    right_tap(&mut rt, x, y);
+    settle_rt(&mut rt);
+    assert_eq!(rt.panel(), Some("bot-menu"));
+    let focused = |rt: &Runtime<State>| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.focused)
+            .and_then(|e| e.key)
+    };
+    let first = focused(&rt).expect("the menu focuses its first row");
+    assert!(first.starts_with("bot-menu-"), "{first}");
+    key_press(&mut rt, Key::Down);
+    let second = focused(&rt).expect("a row stays focused");
+    assert!(
+        second.starts_with("bot-menu-") && second != first,
+        "{second}"
+    );
+    key_press(&mut rt, Key::Up);
+    assert_eq!(focused(&rt).as_deref(), Some(first.as_str()));
+    key_press(&mut rt, Key::Up);
+    let last = focused(&rt).expect("Up from the first row wraps to the last");
+    assert!(last.starts_with("bot-menu-") && last != first, "{last}");
+    key_press(&mut rt, Key::Escape);
+    assert!(rt.state.panel.is_none());
+    assert_eq!(focused(&rt).as_deref(), Some("bot-alpha"));
+}
+
+#[test]
+fn developer_hover_on_an_avatar_shows_that_bots_pulls() {
+    let ordinary = runtime(state(), (1180.0, 800.0));
+    assert!(ordinary.no("bot-avatar-beta"));
+    let mut rt = open_rt((1180.0, 800.0), |s| s.developer = true);
+    hover(&mut rt, "bot-avatar-beta");
+    let Some(Action::ReadBotPulls(read)) = last_act(&rt).cloned() else {
+        panic!("expected a PR read");
+    };
+    assert!(rt.has("bot-pulls-peek"));
+    let links = json!({"github":"pending","pulls":[
+        {"repo":"org/app","number":7,"url":"https://github.com/org/app/pull/7"},
+        {"repo":"org/app","number":5,"url":"https://github.com/org/app/pull/5"}
+    ]});
+    rt.upd(|s| {
+        assert!(super::bot_pulls::apply(s, read.clone(), Ok(links)));
+    });
+    assert!(
+        rt.has("bot-pull-org/app-7"),
+        "show links before GitHub answers"
+    );
+    let reads = rt.state.actions.len();
+    hover(&mut rt, "bot-alpha");
+    hover(&mut rt, "bot-avatar-beta");
+    assert_eq!(
+        rt.state.actions.len(),
+        reads,
+        "a status read is already pending"
+    );
+    rt.upd(|s| {
+        assert!(super::bot_pulls::apply(
+            s,
+            read,
+            Ok(json!({"github":"ok","pulls":[
+                {"repo":"org/app","number":7,"url":"https://github.com/org/app/pull/7",
+                 "title":"修好登录","state":"open","checks":"failed","branch":"claude/login",
+                 "additions":12,"deletions":3,"updated_at":"2026-11-08T00:00:00Z"},
+                {"repo":"org/app","number":5,"url":"https://github.com/org/app/pull/5"}
+            ]}))
+        ));
+    });
+    rt.shown(&["bot-pull-org/app-7", "bot-pull-org/app-5"]);
+    // Hovering again within a minute reuses the answer.
+    let reads = rt.state.actions.len();
+    hover(&mut rt, "bot-alpha");
+    assert!(rt.no("bot-pulls-peek"));
+    hover(&mut rt, "bot-avatar-beta");
+    assert_eq!(rt.state.actions.len(), reads);
+    assert!(rt.has("bot-pull-org/app-7"));
+}
+
+#[test]
+fn developer_hover_keeps_pr_links_if_the_status_read_fails() {
+    let mut rt = open_rt((1180.0, 800.0), |s| s.developer = true);
+    hover(&mut rt, "bot-avatar-beta");
+    let Some(Action::ReadBotPulls(read)) = last_act(&rt).cloned() else {
+        panic!("expected a PR read");
+    };
+    rt.upd(|s| {
+        super::bot_pulls::apply(
+            s,
+            read.clone(),
+            Ok(json!({"github":"pending","pulls":[{"repo":"org/app","number":7}]})),
+        );
+        assert!(super::bot_pulls::apply(s, read, Err("offline".into())));
+    });
+    assert!(rt.has("bot-pull-org/app-7"));
+    let note = tr("无法获取 GitHub 实时状态");
+    assert!(rt.has_text(note.as_str()));
+}
+
+#[test]
+fn developer_hover_reports_unavailable_from_graphql_responses() {
+    // The connector test checks the real endpoint against these same responses.
+    let cases: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/bot-pulls-graphql.json"
+    ))
+    .unwrap();
+    for case in cases.as_array().unwrap() {
+        let response = &case["response"];
+        let mut rt = open_rt((1180.0, 800.0), |s| s.developer = true);
+        hover(&mut rt, "bot-avatar-beta");
+        let Some(Action::ReadBotPulls(read)) = last_act(&rt).cloned() else {
+            panic!("expected a PR read");
+        };
+        rt.upd(|s| {
+            assert!(super::bot_pulls::apply(s, read, Ok(response.clone())));
+        });
+        let visible = rt
+            .elements()
+            .into_iter()
+            .filter_map(|e| e.text)
+            .collect::<Vec<_>>();
+        assert!(rt.has("bot-pulls-peek"));
+        assert_eq!(
+            visible.contains(&tr("无法获取 GitHub 实时状态")),
+            response["github"] == "unavailable",
+            "{}",
+            case["name"]
+        );
+        for pull in response["pulls"].as_array().unwrap() {
+            let key = format!(
+                "bot-pull-{}-{}",
+                pull["repo"].as_str().unwrap(),
+                pull["number"]
+            );
+            assert!(rt.has(&key));
+            let title = pull["title"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("#{}", pull["number"]));
+            assert!(visible.contains(&title));
+        }
+        if case["name"] == "partial-data" {
+            assert!(visible.contains(&tr("检查通过")));
+        }
+        if case["name"] == "healthy" {
+            assert!(visible.contains(&tr("已合并")));
+        }
+    }
+}

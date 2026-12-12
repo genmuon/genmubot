@@ -1,0 +1,1684 @@
+//! UI interaction tests: widgets, rooms, and the composer.
+use super::*;
+
+#[test]
+fn the_calendar_widget_groups_its_week_and_opens_an_event() {
+    let mut s = state();
+    s.boot = json!({"connectors":[{"id":"calendar","status":"connected"}]});
+    s.islands = vec![json!({"id":"cal","kind":"calendar","name":"日历"})];
+    let mut rt = runtime(s, (1180.0, 800.0));
+    rt.tap_key("island-add");
+    assert!(rt.no("island-add-calendar"), "one widget per app");
+    rt.clicks(&["panel-close", "island-bookmark-cal"]);
+    assert_eq!(reads(&rt), ["/connector-widgets/calendar"]);
+    rt.upd(|s| {
+        super::connector_widget::answer(
+            s,
+            "/connector-widgets/calendar".into(),
+            Ok(json!({"events":[
+                {"title":"合成会议","start":"2099-01-01T10:00:00Z","end":"2099-01-01T11:00:00Z","all_day":false,"place":"","url":"https://calendar.google.com/event?eid=one"},
+                {"title":"","start":"2099-01-02","end":"2099-01-03","all_day":true,"place":"","url":"http://not-https.invalid"}
+            ]})),
+        );
+    });
+    assert!(rt.shows("（无标题）"));
+    rt.tap_key("widget-row-r.0.0.0");
+    assert_eq!(rt.panel(), Some(super::connector_widget::calendar::CARD));
+    assert_eq!(
+        super::connector_widget::calendar::link(&rt.state).as_deref(),
+        Some("https://calendar.google.com/event?eid=one")
+    );
+}
+
+#[test]
+fn the_notion_widget_searches_on_enter_and_lists_pages() {
+    let mut s = state();
+    s.islands = vec![json!({"id":"no","kind":"notion","name":"Notion"})];
+    let mut rt = runtime(s, (1180.0, 800.0));
+    rt.tap_key("island-bookmark-no");
+    // Before any search the pane is not blank: it reads every shelf of the owner's sidebar and
+    // lists each under its name, or says there are no pages.
+    let shelves = "/connector-widgets/notion?q=";
+    assert_eq!(reads(&rt), [shelves]);
+    let answer = |rt: &mut Runtime<State>, reply: Value| {
+        rt.upd(|s| {
+            s.connector_widgets.reading.insert(shelves.into());
+            super::connector_widget::answer(s, shelves.into(), Ok(reply));
+            s.actions.clear();
+        });
+    };
+    answer(&mut rt, json!({"sections":[]}));
+    assert!(rt.shows("没有页面"));
+    answer(
+        &mut rt,
+        json!({"sections":[{"label":"私人","pages":[{"title":"合成周报","icon":"📊"}]}]}),
+    );
+    assert!(rt.shows("私人") && rt.shows("📊 合成周报"));
+    rt.tap_key("notion-search/value/input");
+    commit_ime(&mut rt, "合成 计划");
+    key_press(&mut rt, Key::Enter);
+    let path = "/connector-widgets/notion?q=%E5%90%88%E6%88%90+%E8%AE%A1%E5%88%92";
+    assert_eq!(reads(&rt), [path]);
+    rt.upd(|s| {
+        super::connector_widget::answer(
+            s,
+            path.into(),
+            Ok(
+                json!({"pages":[{"title":"合成页面","url":"https://www.notion.so/page","edited":""}]}),
+            ),
+        );
+    });
+    // A page opens in its card here, not in Notion.
+    rt.tap_key("widget-row-r.0.0.0");
+    let card = super::connector_widget::notion::CARD;
+    assert_eq!(rt.panel(), Some(card));
+    assert!(!has_action(&rt, |a| matches!(a, Action::OpenUrl(_))));
+}
+
+#[test]
+fn a_change_of_language_reads_the_connector_widgets_again() {
+    let mut s = state();
+    s.islands = vec![json!({"id":"no","kind":"notion","name":"Notion"})];
+    let mut rt = runtime(s, (1180.0, 800.0));
+    rt.tap_key("island-bookmark-no");
+    let shelves = "/connector-widgets/notion?q=";
+    rt.update(|s, _| {
+        super::connector_widget::answer(s, shelves.into(), Ok(json!({"sections":[]})));
+        s.actions.clear();
+        // What was read is in the old language, shelf names and PR labels alike.
+        super::connector_widget::reread(s);
+    });
+    assert!(!rt.state.panel_cache.contains_key(shelves));
+    assert_eq!(reads(&rt), [shelves]);
+}
+
+#[test]
+fn creating_a_bot_captures_the_selected_group_and_keeps_the_default_engine() {
+    let mut s = state();
+    s.panel = Some("new-bot".into());
+    s.groups = vec![json!({"id":"group-1","name":"工作"})];
+    s.ed("new-bot-name", "合成助手");
+    s.ed("new-bot-purpose", " 每月对账\n ");
+    let mut rt = runtime(s, (1180.0, 800.0));
+    let (group, approval) = (
+        rect(&rt, "new-bot-group-trigger"),
+        rect(&rt, "new-bot-approval-select-trigger"),
+    );
+    assert_eq!((group[1], group[2]), (approval[1], approval[2]));
+    rt.clicks(&[
+        "new-bot-group-trigger",
+        "option1",
+        "new-bot-approval-select-trigger",
+    ]);
+    rt.clicks(&["option1", "create-bot"]);
+    assert!(matches!(
+        last_act(&rt),
+        Some(Action::CreateBot { name, emoji, appearance, group: Some(crate::model::GroupPick::Id(group)), approval: Some(mode), purpose, provider: None })
+            if name == "合成助手" && emoji == "🤖" && appearance.is_empty() && group == "group-1" && mode == "auto" && purpose == "每月对账"
+    ));
+}
+
+#[test]
+fn creating_a_robot_captures_the_selected_appearance() {
+    let mut s = state();
+    s.panel = Some("new-bot".into());
+    s.ed("new-bot-name", "机器人");
+    let mut rt = runtime(s, (1180.0, 800.0));
+    rt.tap_key("new-bot-avatar");
+    assert!(rt.has("bot-avatar-dialog"));
+    rt.tap_key("bot-avatar-shape_08");
+    key_press(&mut rt, Key::Escape);
+    assert!(rt.no("bot-avatar-dialog"));
+    assert_eq!(
+        rt.state.new_bot_look.preview("🤖")["avatar_shape"],
+        "shape_05"
+    );
+    assert_eq!(rt.edit("new-bot-name"), "机器人");
+    rt.clicks(&[
+        "new-bot-avatar",
+        "bot-avatar-shape_09",
+        "bot-avatar-face-swatch-1",
+    ]);
+    rt.tap_key("new-bot-avatar-done");
+    assert!(rt.no("bot-avatar-dialog") && rt.state.actions.is_empty());
+    rt.tap_key("create-bot");
+    assert!(
+        matches!(last_act(&rt), Some(Action::CreateBot { emoji, appearance, .. })
+        if emoji == "🤖" && *appearance == *json!({"avatar_shape":"shape_09","avatar_face":"#6f50f2"}).as_object().unwrap())
+    );
+}
+
+#[test]
+fn the_avatar_picker_has_no_emoji_and_its_meme_style_picks_a_meme() {
+    let mut s = state();
+    s.panel = Some("new-bot".into());
+    s.ed("new-bot-name", "奶蛙");
+    let mut rt = runtime(s, (1180.0, 1400.0));
+    rt.tap_key("new-bot-avatar");
+    assert!(rt.no("emoji-search/value/input") && rt.has("bot-avatar-shape_09"));
+    rt.tap_key("bot-avatar-material-meme");
+    assert!(rt.no("bot-avatar-shape_09") && rt.has("bot-avatar-meme-man"));
+    rt.clicks(&["bot-avatar-milk-frog", "new-bot-avatar-done", "create-bot"]);
+    assert!(
+        matches!(last_act(&rt), Some(Action::CreateBot { emoji, appearance, .. })
+        if emoji == "🤖" && appearance["avatar_material"] == "milk-frog")
+    );
+}
+
+#[test]
+fn creating_a_room_requires_two_eligible_bots_and_preserves_their_order() {
+    let mut s = state();
+    s.bots.extend([
+        json!({"id":"hidden","name":"隐藏","hidden":true}),
+        json!({"id":"special","name":"小猫","special":"cat"}),
+        json!({"id":"room","name":"已有群","members":["alpha","beta"]}),
+    ]);
+    let mut rt = runtime(s, (1180.0, 800.0));
+    rt.clicks(&["new-bot", "bot-add-room"]);
+    rt.hidden(&[
+        "room-member-hidden",
+        "room-member-special",
+        "room-member-room",
+    ]);
+    rt.clicks(&["room-member-beta", "room-save"]);
+    assert!(rt.state.actions.is_empty());
+    rt.clicks(&["room-member-alpha", "room-save"]);
+    assert!(
+        matches!(last_act(&rt), Some(Action::SaveRoom {id: None, name, members, ..})
+        if name.is_empty() && members == &["beta", "alpha"])
+    );
+}
+
+#[test]
+fn the_room_title_edits_members_without_replacing_the_room_name() {
+    let mut s = state();
+    s.bots.extend([
+        json!({"id":"gamma","name":"校对"}),
+        json!({"id":"room","name":"合成群","members":["alpha","beta"]}),
+    ]);
+    s.selected = Some("room".into());
+    let mut rt = runtime(s, (1120.0, 780.0));
+    click_chat_action(&mut rt, "bot-settings");
+    rt.clicks(&[
+        "room-remove-alpha",
+        "room-add",
+        "room-member-gamma",
+        "room-remove-beta",
+    ]);
+    rt.tap_key("room-save");
+    assert!(matches!(last_act(&rt), Some(Action::SaveRoom {
+        id: Some(id), name, members, rename: false, reseat: true, mode, mode_changed: false
+    }) if id == "room" && name == "合成群" && members == &["alpha", "gamma"] && mode == "auto"));
+}
+
+#[test]
+fn room_dialog_selects_and_saves_speaking_mode_on_create_and_edit() {
+    // Creating a room with a chosen speaking mode dispatches SaveRoom with mode & mode_changed.
+    let mut rt = runtime(state(), (1180.0, 800.0));
+    rt.clicks(&["new-bot", "bot-add-room"]);
+    assert!(
+        rt.has("room-mode-auto")
+            && rt.has("room-mode-mentions_only")
+            && rt.has("room-mode-round_robin")
+    );
+    assert!(has_key_text(
+        &rt,
+        "room-mode-hint",
+        "按上下文自然接力，@ 成员可点名接手"
+    ));
+    rt.clicks(&[
+        "room-mode-mentions_only",
+        "room-member-alpha",
+        "room-member-beta",
+        "room-save",
+    ]);
+    assert!(has_key_text(
+        &rt,
+        "room-mode-hint",
+        "仅被 @ 的成员回复，避免无关接力"
+    ));
+    assert!(matches!(
+        last_act(&rt),
+        Some(Action::SaveRoom {
+            id: None,
+            members,
+            mode,
+            mode_changed: true,
+            ..
+        }) if members == &["alpha", "beta"] && mode == "mentions_only"
+    ));
+
+    // Editing a room: changing ONLY speaking mode enables Save and dispatches mode_changed: true.
+    let mut s = state();
+    s.bots.push(json!({
+        "id": "room",
+        "name": "合成群",
+        "members": ["alpha", "beta"],
+        "room_mode": "mentions_only"
+    }));
+    s.selected = Some("room".into());
+    let mut rt = runtime(s, (1120.0, 780.0));
+    click_chat_action(&mut rt, "bot-settings");
+    assert!(has_key_text(
+        &rt,
+        "room-mode-hint",
+        "仅被 @ 的成员回复，避免无关接力"
+    ));
+    rt.tap_key("room-save");
+    assert!(rt.state.actions.is_empty());
+    rt.clicks(&["room-mode-round_robin", "room-save"]);
+    assert!(matches!(
+        last_act(&rt),
+        Some(Action::SaveRoom {
+            id: Some(id),
+            rename: false,
+            reseat: false,
+            mode,
+            mode_changed: true,
+            ..
+        }) if id == "room" && mode == "round_robin"
+    ));
+}
+
+#[test]
+fn room_header_controls_appear_only_for_active_rooms_and_dispatch_mode_and_summarize() {
+    // 1-on-1 Bot does NOT show room mode pill or summarize button.
+    let plain = runtime(state(), (1180.0, 800.0));
+    assert!(plain.no(conversation::ROOM_MODE_PILL));
+    assert!(plain.no(conversation::ROOM_SUMMARIZE_BTN));
+
+    let room_state = || {
+        let mut s = state();
+        s.bots.push(json!({
+            "id": "room",
+            "name": "协作群",
+            "members": ["alpha", "beta"],
+            "room_mode": "auto"
+        }));
+        s.selected = Some("room".into());
+        s
+    };
+
+    // Active room shows both controls.
+    let mut rt = runtime(room_state(), (1180.0, 800.0));
+    assert!(rt.has(conversation::ROOM_MODE_PILL));
+    assert!(rt.has(conversation::ROOM_SUMMARIZE_BTN));
+    assert_texts(&rt, &["智能协作", "总结沉淀"]);
+
+    // Clicking mode pill opens menu; picking the same mode does not dispatch; picking another does.
+    rt.tap_key(conversation::ROOM_MODE_PILL);
+    assert_eq!(rt.panel(), Some(conversation::ROOM_MODE_MENU));
+    rt.tap_key("room-mode-menu-auto");
+    assert_eq!(rt.panel(), None);
+    assert!(rt.state.actions.is_empty());
+
+    rt.clicks(&[conversation::ROOM_MODE_PILL, "room-mode-menu-mentions_only"]);
+    assert_eq!(rt.panel(), None);
+    assert!(matches!(
+        last_act(&rt),
+        Some(Action::SetRoomMode { id, mode }) if id == "room" && mode == "mentions_only"
+    ));
+
+    // Clicking summarize button opens menu; each target dispatches SummarizeRoom.
+    for target in ["chat", "shared_memory", "space"] {
+        rt.state.actions.clear();
+        rt.tap_key(conversation::ROOM_SUMMARIZE_BTN);
+        assert_eq!(rt.panel(), Some(conversation::ROOM_SUMMARIZE_MENU));
+        rt.tap_key(&format!("room-summarize-menu-{target}"));
+        assert_eq!(rt.panel(), None);
+        assert!(matches!(
+            last_act(&rt),
+            Some(Action::SummarizeRoom { id, target: sent }) if id == "room" && sent == target
+        ));
+    }
+
+    // Hidden when not ready.
+    let mut offline = room_state();
+    offline.ready = false;
+    let offline_rt = runtime(offline, (1180.0, 800.0));
+    assert!(offline_rt.no(conversation::ROOM_MODE_PILL));
+    assert!(offline_rt.no(conversation::ROOM_SUMMARIZE_BTN));
+
+    // Legacy sleeping_groups entitlements do not hide personal room controls.
+    let mut asleep = room_state();
+    asleep.boot["entitlements"] = json!({"sleeping_groups": ["room"]});
+    let asleep_rt = runtime(asleep, (1180.0, 800.0));
+    assert!(asleep_rt.has(conversation::ROOM_MODE_PILL));
+    assert!(asleep_rt.has(conversation::ROOM_SUMMARIZE_BTN));
+}
+
+#[test]
+fn room_header_menus_never_fall_through_to_settings_modal_and_hide_for_chat_only() {
+    let make_room = |team_role: Option<&str>| {
+        let mut s = state();
+        let mut room = json!({
+            "id": "room",
+            "name": "协作群",
+            "members": ["alpha", "beta"],
+            "room_mode": "auto"
+        });
+        if let Some(role) = team_role {
+            room["team"] = json!({"role": role});
+        }
+        s.bots.push(room);
+        s.selected = Some("room".into());
+        s
+    };
+
+    // Team non-admin (chat_only) hides room header pills and menus; admin still sees them.
+    let chat_only_rt = runtime(make_room(Some("member")), (1180.0, 800.0));
+    assert!(chat_only_rt.no(conversation::ROOM_MODE_PILL));
+    assert!(chat_only_rt.no(conversation::ROOM_SUMMARIZE_BTN));
+
+    let admin_rt = runtime(make_room(Some("admin")), (1180.0, 800.0));
+    assert!(admin_rt.has(conversation::ROOM_MODE_PILL));
+    assert!(admin_rt.has(conversation::ROOM_SUMMARIZE_BTN));
+
+    // When ROOM_MODE_MENU / ROOM_SUMMARIZE_MENU cannot render (offline, sleeping, chat_only,
+    // or switched to 1-on-1 bot), view must NOT fall through to the 760x560 settings modal.
+    for menu in [
+        conversation::ROOM_MODE_MENU,
+        conversation::ROOM_SUMMARIZE_MENU,
+    ] {
+        let mut offline = make_room(None);
+        offline.ready = false;
+        offline.panel = Some(menu.into());
+        let rt = runtime(offline, (1180.0, 800.0));
+        assert!(rt.no("settings-modal") && rt.no("modal-shade"));
+
+        let mut sleeping = make_room(None);
+        sleeping.boot["entitlements"] = json!({"sleeping_groups": ["room"]});
+        sleeping.panel = Some(menu.into());
+        let rt = runtime(sleeping, (1180.0, 800.0));
+        assert!(rt.no("settings-modal") && rt.no("modal-shade"));
+
+        let mut member = make_room(Some("member"));
+        member.panel = Some(menu.into());
+        let rt = runtime(member, (1180.0, 800.0));
+        assert!(rt.no("settings-modal") && rt.no("modal-shade"));
+
+        let mut switched = make_room(None);
+        switched.selected = Some("alpha".into());
+        switched.panel = Some(menu.into());
+        let rt = runtime(switched, (1180.0, 800.0));
+        assert!(rt.no("settings-modal") && rt.no("modal-shade"));
+    }
+
+    // select_bot_in and deselect_bot dismiss open room header menus.
+    let mut s = make_room(None);
+    s.panel = Some(conversation::ROOM_MODE_MENU.into());
+    s.select_bot_in("alpha".into(), None);
+    assert_eq!(s.panel, None);
+
+    let mut s = make_room(None);
+    s.panel = Some(conversation::ROOM_SUMMARIZE_MENU.into());
+    s.deselect_bot();
+    assert_eq!(s.panel, None);
+}
+
+#[test]
+fn room_header_pills_adapt_to_narrow_and_disable_summarize_when_unavailable() {
+    let make_room = || {
+        let mut s = state();
+        s.bots.push(json!({
+            "id": "room",
+            "name": "协作群",
+            "members": ["alpha", "beta"],
+            "room_mode": "auto"
+        }));
+        s.selected = Some("room".into());
+        s
+    };
+
+    // Narrow viewport collapses summarize button to icon-only while keeping both controls accessible.
+    let narrow_rt = runtime(make_room(), (360.0, 760.0));
+    assert!(narrow_rt.has(conversation::ROOM_MODE_PILL));
+    assert!(narrow_rt.has(conversation::ROOM_SUMMARIZE_BTN));
+    assert!(!narrow_rt.has_text("总结沉淀"));
+
+    // Busy disables both header pills so clicks do not open menus.
+    let mut busy_state = make_room();
+    busy_state.busy = true;
+    let mut busy_rt = runtime(busy_state, (1180.0, 800.0));
+    busy_rt.tap_key(conversation::ROOM_MODE_PILL);
+    assert_eq!(busy_rt.panel(), None);
+    busy_rt.tap_key(conversation::ROOM_SUMMARIZE_BTN);
+    assert_eq!(busy_rt.panel(), None);
+
+    // Empty messages, loading, or running disable summarize menu items.
+    for setup in [
+        (|s: &mut State| s.messages.clear()) as fn(&mut State),
+        |s: &mut State| s.chat_loading = true,
+        |s: &mut State| s.running = true,
+    ] {
+        let mut s = make_room();
+        setup(&mut s);
+        let mut rt = runtime(s, (1180.0, 800.0));
+        rt.tap_key(conversation::ROOM_SUMMARIZE_BTN);
+        assert_eq!(rt.panel(), Some(conversation::ROOM_SUMMARIZE_MENU));
+        rt.state.actions.clear();
+        rt.tap_key("room-summarize-menu-chat");
+        assert!(rt.state.actions.is_empty());
+    }
+}
+
+#[test]
+fn a_big_rooms_model_chips_stay_inside_the_composer() {
+    let mut s = state();
+    let ids: Vec<String> = (0..14).map(|i| format!("member-{i}")).collect();
+    s.bots.extend(
+        ids.iter()
+            .map(|id| json!({"id":id,"name":id,"provider":"claude"})),
+    );
+    s.bots
+        .push(json!({"id":"room","name":"大群","members":ids}));
+    s.selected = Some("room".into());
+    let mut rt = runtime(s, (900.0, 700.0));
+    rt.tap_key("composer-options");
+    let plus = rect(&rt, "composer-plus");
+    let send = rect(&rt, "send");
+    let chips: Vec<_> = ids
+        .iter()
+        .map(|id| rect(&rt, &format!("composer-model-{id}")))
+        .collect();
+    // Between the plus and the send key, on as many lines as that takes.
+    assert!(
+        chips
+            .iter()
+            .all(|chip| chip[0] >= plus[0] + plus[2] && chip[0] + chip[2] <= send[0]),
+        "{chips:?} past {plus:?}..{send:?}"
+    );
+    assert!(chips[13][1] > chips[0][1]);
+}
+
+#[test]
+fn a_rooms_speed_control_and_model_menu_tune_only_the_chosen_member() {
+    let mut s = state();
+    for bot in &mut s.bots {
+        bot["provider"] = json!("codex");
+    }
+    s.bots
+        .push(json!({"id":"room","name":"合成群","members":["alpha","beta"]}));
+    s.selected = Some("room".into());
+    s.thread = Some("room-thread".into());
+    s.put("/providers", json!({"providers":[{
+        "id":"codex","name":"Codex","installed":true,"enabled":true,
+        "models":[{"id":null,"name":"默认","efforts":["low","high"],"speeds":[{"id":"fast","name":"Fast"}]}]
+    }]}));
+    let mut rt = runtime(s, (1120.0, 780.0));
+    rt.clicks(&["composer-options", "composer-speed", "composer-speed-beta"]);
+    assert!(matches!(last_act(&rt), Some(Action::ChooseModel {id, body})
+        if id == "beta" && body == &json!({"speed":"fast"})));
+    rt.update(|s, _| super::panels::close(s));
+    rt.tap_key("composer-model-beta");
+    assert!(rt.no("model-speed-fast"));
+    rt.tap_key("model-effort");
+    assert!(matches!(last_act(&rt), Some(Action::ChooseModel {id, body})
+        if id == "beta" && body == &json!({"effort":"low"})));
+    assert_eq!(rt.state.selected.as_deref(), Some("room"));
+}
+
+#[test]
+fn someone_who_only_chats_with_a_team_bot_presses_its_title_without_an_error() {
+    let mut s = state();
+    s.bots[0]["team"] = json!({"department": "", "private": false, "role": "member"});
+    s.selected = s.bots[0]["id"].as_str().map(str::to_owned);
+    s.messages.clear();
+    let mut rt = runtime(s, (1120.0, 780.0));
+    assert!(rt.no(conversation::MORE_MENU));
+    rt.tap_key(conversation::THREAD_MENU);
+    assert_eq!(rt.state.error, None);
+    assert_eq!(rt.state.bot_details.bot, None);
+    assert_eq!(rt.state.panel, None);
+}
+
+#[test]
+fn a_members_team_bot_model_is_visible_but_cannot_be_opened() {
+    let mut s = state();
+    s.boot["team"] = json!({"user":"tanaka","admin":false});
+    s.bots[0]["team"] = json!({"role":"member"});
+    s.bots[0]["model"] = json!("admin-chosen");
+    // A team Bot assigned to an admin's work computer has no company_model payload.
+    let mut rt = runtime(s, (1120.0, 780.0));
+    assert!(rt.no("composer-model"));
+    assert!(has_key_text(&rt, "team-model-read-only", "admin-chosen"));
+    rt.state.actions.clear();
+    rt.tap_key("team-model-read-only");
+    assert!(rt.state.panel.is_none() && rt.state.actions.is_empty());
+}
+
+#[test]
+fn an_admin_picks_a_team_bots_model_from_the_companys() {
+    let mut s = state();
+    s.bots[0]["provider"] = json!("codex");
+    s.bots[0]["team"] = json!({"department": "", "private": false, "role": "admin"});
+    s.selected = s.bots[0]["id"].as_str().map(str::to_owned);
+    let id = s.selected.clone().unwrap();
+    let models = |id: &str| {
+        json!({"providers":[{"id":"codex","name":"Codex","installed":true,"enabled":true,
+            "models":[{"id":id,"name":id}]}]})
+    };
+    s.put("/providers", models("own-model"));
+    s.put(format!("/providers?bot={id}"), models("company-model"));
+    s.thread = Some("admin-private".into());
+    let mut rt = runtime(s, (1120.0, 780.0));
+    rt.tap_key("composer-model");
+    assert!(rt.has("model-codex-company-model") && rt.no("model-codex-own-model"));
+    assert!(has_action(&rt, |action| matches!(action,
+        Action::ReadChatModels { path, .. } if *path == format!("/providers?bot={id}"))));
+    let wrote = |rt: &Runtime<State>| {
+        let chosen = |action: &Action| matches!(action, Action::ChooseModel { .. });
+        has_action(rt, chosen)
+    };
+    rt.tap_key("model-codex-company-model");
+    assert!(!wrote(&rt));
+    rt.tap_key("model-team-cancel");
+    assert!(!wrote(&rt));
+    assert!(rt.no("model-team-confirm"));
+    rt.clicks(&["model-codex-company-model", "model-team-confirm"]);
+    assert!(wrote(&rt));
+}
+
+#[test]
+fn moving_personal_and_team_bots_changes_the_open_model_picker() {
+    use crate::bot_operations::{BotResult, Effect, Resource};
+
+    for team in [false, true] {
+        let mut s = state();
+        let id = "alpha";
+        s.bots[0]["provider"] = json!("codex");
+        s.bots[0]["computer"] = json!("old-node");
+        if team {
+            s.boot["team"] = json!({"user":"owner","admin":true});
+            s.bots[0]["team"] = json!({"role":"admin"});
+        }
+        let path = |node| {
+            if team {
+                format!("/providers?bot=alpha&computer={node}")
+            } else {
+                format!("/providers?computer={node}")
+            }
+        };
+        let catalogue = |model| {
+            json!({"providers":[{"id":"codex","name":"Codex",
+            "installed":true,"enabled":true,"models":[{"id":model,"name":model}]}]})
+        };
+        s.put(path("old-node"), catalogue("old-model"));
+        s.put(path("new-node"), catalogue("last-visit"));
+
+        let mut rt = runtime(s, (1120.0, 780.0));
+        rt.tap_key("composer-model");
+        assert!(rt.has("model-codex-old-model"));
+        if team {
+            rt.tap_key("model-codex-old-model");
+            assert!(rt.has("model-team-confirm"));
+        }
+        rt.upd(|s| {
+            super::bot_details::apply_result(
+                s,
+                &BotResult {
+                    resource: Resource::Bot(id.into()),
+                    value: json!({"id":id,"provider":"codex","computer":"new-node"}),
+                    effect: Effect::Updated,
+                    readback: None,
+                    refresh_workbench: true,
+                },
+            );
+        });
+        rt.hidden(&["model-team-confirm", "model-codex-old-model"]);
+        assert!(rt.no("model-codex-last-visit"));
+        assert!(
+            matches!(last_act(&rt), Some(Action::ReadChatModels { path: requested, .. })
+            if *requested == path("new-node"))
+        );
+        rt.upd(|s| {
+            s.put(path("new-node"), catalogue("new-model"));
+        });
+        assert!(rt.has("model-codex-new-model"));
+    }
+}
+
+#[test]
+fn a_personal_tab_recovers_its_model_after_moving_to_a_different_vendor() {
+    use crate::bot_operations::{BotResult, Effect, Resource};
+    use crate::controller::{Command, Event, poll, tests::connected};
+
+    let (connection, commands, events) = connected();
+    let mut s = state();
+    (s.fixture, s.bots_loaded, s.settled) = (false, true, true);
+    (s.bridge, s.backend_session) = (connection.bridge, connection.backend_session);
+    s.attachment_ready.insert("alpha#tab-1".into());
+    s.thread = Some("tab-1".into());
+    s.threads = vec![json!({"id":"tab-1","title":"Existing tab","model":{"model":"old-tab"}})];
+    s.composer = TextEdit::new("Draft in the existing tab");
+    let mut bot = s.bots[0].clone();
+    for (k, v) in [
+        ("computer", json!("node-a")),
+        ("provider", json!("codex")),
+        ("vendor", json!("vendor-a")),
+        ("model", json!("old-default")),
+        ("can_change_provider", json!(true)),
+    ] {
+        bot[k] = v;
+    }
+    s.bots[0] = bot.clone();
+    let listing = |vendor, names: &[&str]| {
+        json!({"node_vendors":true,
+            "providers":[{"id":"codex","installed":true,"enabled":true,"signed_in":false}],
+            "vendors":[{"id":vendor,"name":vendor,"engine":"codex","has_key":true,
+                "models":names.iter().map(|id| json!({"id":id})).collect::<Vec<_>>()}]})
+    };
+    s.put(
+        "/providers?computer=node-a",
+        listing("vendor-a", &["old-default", "old-tab", "alternate"]),
+    );
+    let mut rt = runtime(s, (1120.0, 780.0));
+    let poll_rt = |rt: &mut Runtime<State>| {
+        rt.update(|s, tx| {
+            poll(s, 0.0, tx);
+        })
+    };
+    rt.clicks(&["composer-model", "model-vendor-vendor-a-alternate"]);
+    assert!(has_action(&rt, |action| matches!(action,
+        Action::Scoped { action, .. } if matches!(action.as_ref(),
+            Action::ChooseTabModel { id, thread, body } if id == "alpha" && thread == "tab-1"
+                && body == &json!({"model":"alternate"})))));
+    assert_eq!(rt.state.bots[0]["model"], "old-default");
+
+    bot["computer"] = json!("node-b");
+    rt.update(|s, tx| {
+        s.actions.clear();
+        super::bot_details::apply_result(
+            s,
+            &BotResult {
+                resource: Resource::Bot("alpha".into()),
+                value: bot,
+                effect: Effect::Updated,
+                readback: None,
+                refresh_workbench: true,
+            },
+        );
+        poll(s, 0.0, tx);
+    });
+    let (path, read) = commands
+        .try_iter()
+        .find_map(|c| match c {
+            Command::Action(Action::Scoped { action, .. }) => match *action {
+                Action::ReadChatModels { path, read } => Some((path, read)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(path, "/providers?computer=node-b");
+    rt.frame(0.0);
+    assert!(rt.no("model-vendor-vendor-a-old-tab"));
+    events
+        .send(Event::ChatModels {
+            session: 0,
+            path,
+            read,
+            value: Ok(listing("vendor-b", &["new-model"])),
+        })
+        .unwrap();
+    poll_rt(&mut rt);
+    let _ = commands.try_iter().count();
+
+    let destination = "/providers?computer=node-b";
+    rt.upd(|s| {
+        // An older primary can list its own vendors with the remote CLI models.
+        let listing = s.panel_cache.get_mut(destination).unwrap();
+        listing.as_object_mut().unwrap().remove("node_vendors");
+        listing["providers"][0]["signed_in"] = json!(true);
+    });
+    rt.shown(&["model-node-api-upgrade", "model-source-codex"]);
+    assert!(rt.no("model-vendor-vendor-b-new-model"));
+    rt.upd(|s| s.put(destination, listing("vendor-b", &["new-model"])));
+    assert!(rt.no("model-node-api-upgrade"));
+    assert!(rt.state.node_model_unavailable("alpha"));
+    let assert_no_send = |rt: &mut Runtime<State>, close: bool| {
+        rt.update(|s, tx| {
+            if close {
+                super::panels::close(s);
+            }
+            s.queue_send();
+            poll(s, 0.0, tx);
+        });
+        assert!(
+            !commands
+                .try_iter()
+                .any(|c| matches!(c, Command::Send { .. }))
+        );
+    };
+    assert_no_send(&mut rt, false);
+    rt.clicks(&["model-vendor-vendor-b-new-model", "model-recover-cancel"]);
+    assert_eq!(rt.state.bots[0]["vendor"], "vendor-a");
+    rt.tap_key("model-vendor-vendor-b-new-model");
+    assert!(rt.state.actions.is_empty());
+    rt.tap_key("model-recover-confirm");
+    poll_rt(&mut rt);
+    let (operation, body) = commands
+        .try_iter()
+        .find_map(|c| match c {
+            Command::Mutation {
+                operation,
+                action: Action::ChooseModel { id, body },
+                ..
+            } => {
+                assert_eq!(id, "alpha");
+                Some((operation, body))
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        (&body["vendor"], &body["model"]),
+        (&json!("vendor-b"), &json!("new-model"))
+    );
+    assert_eq!(rt.state.bots[0]["vendor"], "vendor-a");
+    assert!(rt.state.conversation_model_status().is_some());
+    assert_no_send(&mut rt, true);
+    assert_eq!(rt.state.composer.text, "Draft in the existing tab");
+
+    events
+        .send(Event::BotSaved {
+            session: 0,
+            bot: "alpha".into(),
+            value: json!({"id":"alpha","vendor":"vendor-b","provider":"codex","model":"new-model"}),
+            avatar_saved: false,
+        })
+        .unwrap();
+    events
+        .send(Event::Finished {
+            operation,
+            reply: Ok(()),
+        })
+        .unwrap();
+    poll_rt(&mut rt);
+    assert!(rt.state.conversation_model_status().is_none());
+    assert_eq!(rt.state.bots[0]["vendor"], "vendor-b");
+    assert_eq!(rt.state.threads[0]["id"], "tab-1");
+    assert!(rt.state.threads[0].get("model").is_none());
+    assert_eq!(rt.state.messages[0]["id"], "hello");
+    rt.tap_key("send");
+    poll_rt(&mut rt);
+    assert!(commands.try_iter().any(|c| matches!(c,
+        Command::Send { bot, thread: Some(thread), body, .. } if bot == "alpha" && thread == "tab-1"
+            && body["content"] == "Draft in the existing tab")));
+}
+
+#[test]
+fn the_composer_shield_changes_the_bots_approval_mode_without_changing_the_draft() {
+    for (width, team) in [(1120.0, Value::Null), (375.0, json!({"role":"admin"}))] {
+        let mut s = state();
+        s.bots[0]["team"] = team;
+        s.bots[0]["approval"] = json!("auto");
+        s.composer = TextEdit::new("还没发出的文字\n第二行");
+        let mut rt = runtime(s, (width, 780.0));
+        rt.tap_key("composer-approval");
+        rt.shown(&["composer-approval-ask", "composer-approval-never"]);
+        for copy in [
+            "对整个 Bot 生效",
+            "连接器请求写入时询问。",
+            "删除、付款或对外发送等操作前询问。",
+            "跳过普通确认，必需审批照常。",
+        ] {
+            assert!(rt.has_text(copy));
+        }
+        rt.tap_key("composer-approval-auto");
+        assert!(rt.state.actions.is_empty());
+        rt.clicks(&["composer-approval", "composer-approval-never"]);
+        assert!(matches!(
+            last_act(&rt),
+            Some(Action::BotOperation(crate::bot_operations::BotAction::SetApproval { bot, mode }))
+                if bot == "alpha" && mode == "never"
+        ));
+        assert!(rt.state.panel.is_none());
+        assert_eq!(rt.state.composer.text, "还没发出的文字\n第二行");
+    }
+}
+
+#[test]
+fn shared_team_bots_and_rooms_keep_their_existing_approval_boundaries() {
+    for (field, value) in [
+        ("team", json!({"role":"member"})),
+        ("team", json!({"role":"head"})),
+        ("special", json!("cat")),
+        ("members", json!(["beta"])),
+    ] {
+        let rt = open_rt((1120.0, 780.0), |s| s.bots[0][field] = value);
+        assert!(rt.no("composer-approval"), "{field}");
+    }
+    let rt = open_rt((1120.0, 780.0), |s| {
+        s.bots[0]["team"] = json!({"role": "admin"});
+        s.bots[0]["approval_by_operation"] = json!({"files": "ask", "connectors": "ask"});
+    });
+    assert!(
+        rt.no("composer-approval"),
+        "team admin per-operation approval"
+    );
+}
+
+#[test]
+fn a_members_model_menu_has_only_the_company_models_left_showing() {
+    let mut s = state();
+    s.boot["team"] = json!({"user":"tanaka","admin":false});
+    s.bots[0]["provider"] = json!("codex");
+    s.bots[0]["vendor"] = json!("openai");
+    s.bots[0]["model"] = json!("gone");
+    s.bots[0]["computer"] = json!("mac-0123456789ab");
+    s.selected = s.bots[0]["id"].as_str().map(str::to_owned);
+    s.put("/providers", json!({"company":true,"providers":[],"vendors":[
+            {"id":"openai","name":"OpenAI","engine":"codex","hidden":["gone"],
+                "models":[{"id":"kept","name":"kept"},{"id":"gone","name":"gone"}]},
+            {"id":"anthropic","name":"Anthropic","engine":"claude","models":[{"id":"approved-other"}]},
+            {"id":"deepseek","name":"DeepSeek","engine":"codex","models":[]}
+        ]}),
+    );
+    let mut rt = runtime(s, (1120.0, 780.0));
+    rt.tap_key("composer-model");
+    assert!(rt.no("model-source-codex"));
+    assert!(has_action(&rt, |action| matches!(action,
+        Action::ReadChatModels { path, .. } if path == "/providers")));
+    rt.shown(&["model-vendor-openai-kept", "model-source-openai"]);
+    rt.hidden(&["model-vendor-openai-gone", "model-source-deepseek"]);
+    rt.tap_key("model-source-anthropic");
+    assert!(rt.has("model-vendor-anthropic-approved-other"));
+    assert!(rt.no("model-vendor-openai-kept"));
+    rt.upd(|s| {
+        s.put("/providers",
+            json!({"providers":[
+                {"id":"codex","name":"Codex","installed":true,"enabled":true,"models":[{"id":"old-local"}]},
+            ]}),
+        );
+    });
+    assert!(rt.no("model-source-codex") && rt.has("load-models"));
+}
+
+#[test]
+fn a_company_model_pick_targets_the_conversation_and_can_be_made_the_bot_default() {
+    let mut s = state();
+    s.boot["team"] = json!({"user":"tanaka","admin":false});
+    let id = s.bots[0]["id"].as_str().unwrap().to_owned();
+    let picked = |model: &str, follows: bool| {
+        json!({"bot":id,"thread":"","available":true,
+        "follows_team":follows,"provider":"codex","vendor":"openai","model":model})
+    };
+    s.bots[0]["company_model"] = picked("first", true);
+    s.selected = Some(id.clone());
+    s.put(
+        "/providers",
+        json!({
+            "company":true,"providers":[],
+            "default_model":{"vendor":"openai","model":"first"},
+            "vendors":[{"id":"openai","name":"OpenAI","engine":"codex","models":[
+                {"id":"first","name":"First","efforts":["low","high"]},
+                {"id":"second","name":"Second","efforts":["low","high"]}
+            ]}]
+        }),
+    );
+    let mut rt = runtime(s, (1120.0, 780.0));
+    rt.tap_key("composer-model");
+    rt.shown(&["model-follow-company", "model-effort"]);
+    rt.tap_key("model-vendor-openai-second");
+    assert!(has_action(&rt, |action| matches!(action,
+        Action::ChooseCompanyModel { id: bot, body } if bot == &id
+            && body["thread"] == "" && body["model"]["model"] == "second")));
+    rt.upd(|s| s.company_conversation_model = picked("second", false));
+    rt.tap_key("model-set-bot-default");
+    assert!(has_action(&rt, |action| matches!(action,
+        Action::ChooseCompanyModel { id: bot, body } if bot == &id
+            && body.get("thread").is_some_and(Value::is_null) && body["model"]["model"] == "second")));
+    rt.tap_key("model-follow-company");
+    assert!(has_action(&rt, |action| matches!(action,
+        Action::ChooseCompanyModel { body,.. } if body["thread"] == "" && body["model"].is_null())));
+}
+
+#[test]
+fn an_admins_company_model_pick_from_a_private_tab_changes_the_whole_team_bot() {
+    let mut s = state();
+    s.boot["team"] = json!({"user":"owner","admin":true});
+    s.bots[0]["team"] = json!({"role":"admin"});
+    s.thread = Some("admin-private".into());
+    s.put(
+        "/providers?bot=alpha",
+        json!({"company":true,"vendors":[{"id":"openai","name":"OpenAI","engine":"codex",
+            "models":[{"id":"chosen","name":"Chosen"}]}]}),
+    );
+    let mut rt = runtime(s, (1120.0, 780.0));
+    rt.tap_key("composer-model");
+    assert!(rt.has("model-source-openai") && rt.no("model-set-bot-default"));
+    rt.tap_key("model-vendor-openai-chosen");
+    assert!(!has_action(&rt, |action| matches!(
+        action,
+        Action::ChooseCompanyModel { .. }
+    )));
+    rt.tap_key("model-team-confirm");
+    assert!(has_action(&rt, |action| matches!(action,
+        Action::ChooseCompanyModel {id,body} if id == "alpha"
+            && body == &json!({"thread":"","model":{"vendor":"openai","model":"chosen"}}))));
+    rt.update(|s, _| {
+        s.company_conversation_model = json!({"bot":"alpha","thread":"a-setup","available":true,
+            "provider":"codex","vendor":"openai","model":"chosen","effort":"high"});
+        s.actions.clear();
+    });
+    rt.tap_key("model-vendor-openai-chosen");
+    assert!(rt.state.actions.is_empty());
+}
+
+#[test]
+fn room_chips_show_the_company_model_picker() {
+    let mut room = state();
+    let bot_id = room.bots[0]["id"].as_str().unwrap().to_owned();
+    room.bots[0]["provider"] = json!("codex");
+    room.bots[0]["vendor"] = json!("openai");
+    room.bots[0]["model"] = json!("first");
+    room.bots[0]["company_model"] = json!({
+        "bot": bot_id, "thread": null, "follows_team": true, "available": true,
+        "provider": "codex", "vendor": "openai", "model": "first"
+    });
+    room.bots.push(json!({
+        "id": "room-1", "name": "Group", "provider": "room", "members": [bot_id]
+    }));
+    room.selected = Some("room-1".into());
+    room.panel_cache.insert(
+        "/providers".into(),
+        json!({
+            "company": true, "providers": [],
+            "default_model": {"vendor": "openai", "model": "first"},
+            "vendors": [{
+                "id": "openai", "name": "OpenAI", "engine": "codex",
+                "models": [{"id": "first", "name": "First"}]
+            }]
+        }),
+    );
+    let mut room_rt = runtime(room, (1220.0, 850.0));
+    room_rt.tap_key("composer-options");
+    room_rt.tap_key(&format!("composer-model-{bot_id}"));
+    assert!(room_rt.has("model-follow-company"));
+}
+
+#[test]
+fn a_tab_keeps_its_own_model_and_the_main_conversation_keeps_the_bots() {
+    let mut s = state();
+    s.bots[0]["provider"] = json!("codex");
+    s.bots[0]["model"] = json!("bot-model");
+    s.selected = s.bots[0]["id"].as_str().map(str::to_owned);
+    let id = s.selected.clone().unwrap();
+    s.threads = vec![
+        json!({"id":"t1","title":"","model":{"model":"tab-model","effort":"low","speed":null}}),
+    ];
+    s.thread = Some("t1".into());
+    s.put("/providers", json!({"providers":[{
+        "id":"codex","name":"Codex","installed":true,"enabled":true,
+        "preferred":"preferred-model",
+        "models":[
+            {"id":"preferred-model","name":"Preferred","efforts":["low","high"],"speeds":[{"id":"fast","name":"Fast"}]},
+            {"id":"bot-model","name":"Bot","efforts":["low","high"],"speeds":[{"id":"fast","name":"Fast"}]},
+            {"id":"tab-model","name":"Tab","efforts":["low","high"],"speeds":[{"id":"fast","name":"Fast"}]}
+        ]
+    }]}));
+    let mut rt = runtime(s, (1120.0, 780.0));
+    rt.clicks(&["composer-speed", "composer-model"]);
+    // No refreshed chat arrives between picks: every view still sees low/standard.
+    let (x, y) = rt.find("model-effort").unwrap();
+    tap(&mut rt, x + 120.0, y);
+    rt.clicks(&["model-codex-bot-model", "model-codex-default"]);
+    let bodies: Vec<Value> = rt
+        .state
+        .actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::ChooseTabModel {
+                id: bot,
+                thread,
+                body,
+            } => {
+                assert_eq!(bot, &id);
+                assert_eq!(thread, "t1");
+                Some(body.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        bodies,
+        vec![
+            json!({"speed":"fast"}),
+            json!({"effort":"high"}),
+            json!({"model":"bot-model"}),
+            json!({"model":null})
+        ]
+    );
+    assert_eq!(rt.state.threads[0]["model"]["effort"], "low");
+    rt.update(|s, _| {
+        super::panels::close(s);
+        s.thread = None;
+    });
+    rt.tap_key("composer-speed");
+    assert!(
+        matches!(last_act(&rt), Some(Action::ChooseModel {id: bot, body})
+        if bot == &id && body == &json!({"speed":"fast"}))
+    );
+}
+
+#[test]
+fn the_composer_cycles_only_the_model_s_advertised_speeds_before_save_replies() {
+    let mut s = state();
+    s.bots[0]["provider"] = json!("codex");
+    s.put(
+        "/providers",
+        json!({"providers":[{
+            "id":"codex","name":"Codex","installed":true,"enabled":true,
+            "models":[{"id":null,"name":"默认","speeds":[
+                {"id":"ultrafast","name":"Ultrafast"},{"id":"priority","name":"Fast"}
+            ]}]
+        }]}),
+    );
+    let mut rt = runtime(s, (375.0, 800.0));
+    rt.tap_key("composer-options");
+    for (speed, label, second_bolt) in [
+        (json!("priority"), "速度 · 快速", false),
+        (json!("ultrafast"), "速度 · 极速", true),
+        (Value::Null, "速度 · 标准", false),
+    ] {
+        rt.tap_key("composer-speed");
+        assert!(matches!(last_act(&rt), Some(Action::ChooseModel {id, body})
+            if id == "alpha" && body == &json!({"speed":speed})));
+        assert!(rt.elements().iter().any(|e| {
+            e.key.as_deref() == Some("composer-speed") && e.label.as_deref() == Some(label)
+        }));
+        assert_eq!(rt.has("composer-speed-bolt-1"), second_bolt);
+    }
+    rt.update(|s, _| {
+        s.actions.clear();
+        s.panel_cache.get_mut("/providers").unwrap()["providers"][0]["models"][0]["speeds"] =
+            json!([]);
+    });
+    rt.tap_key("composer-speed");
+    assert!(rt.state.actions.is_empty());
+}
+
+#[test]
+fn an_engine_a_bot_cannot_run_is_greyed_out_with_the_reason_on_hover() {
+    let mut s = state();
+    fixtures::models(&mut s);
+    for cli in s.panel_cache.get_mut("/providers").unwrap()["providers"]
+        .as_array_mut()
+        .unwrap()
+    {
+        if cli["id"] == "antigravity" {
+            cli["bots_unavailable"] = json!("该服务商不支持团队 Bot");
+        }
+    }
+    let mut rt = runtime(s, (1260.0, 820.0));
+    rt.tap_key("composer-model");
+    assert!(rt.has("model-source-antigravity") && rt.no("model-antigravity-default"));
+    hover(&mut rt, "model-source-antigravity");
+    rt.frame(0.7);
+    assert_eq!(
+        rt.help_tooltip().map(|(text, _)| text),
+        Some("该服务商不支持团队 Bot")
+    );
+    rt.tap_key("model-source-antigravity");
+    assert!(rt.no("model-antigravity-default"));
+    assert!(!has_action(&rt, |action| matches!(
+        action,
+        Action::ChooseModel { .. }
+    )));
+}
+
+#[test]
+fn antigravity_legacy_grouped_chat_chip_and_menu_show_effort_without_unavailable() {
+    let mut s = state();
+    s.bots[0]["provider"] = json!("antigravity");
+    s.bots[0]["model"] = Value::Null;
+    s.bots[0]["effort"] = Value::Null;
+    s.put("/providers", json!({
+            "providers": [{
+                "id": "antigravity",
+                "name": "Antigravity",
+                "installed": true,
+                "enabled": true,
+                "signed_in": true,
+                "preferred": "gemini-4-neon-high",
+                "hidden": [],
+                "added": [],
+                "models": [
+                    {"id": null, "name": "默认", "efforts": [], "speeds": []},
+                    {"id": "gemini-4-neon", "name": "Gemini 4 Neon", "efforts": ["low", "high"], "speeds": []}
+                ]
+            }],
+            "vendors": [],
+            "presets": []
+        }),
+    );
+    let mut rt = runtime(s, (1260.0, 820.0));
+    let texts = |rt: &rune::Runtime<State>| -> Vec<String> { all_texts(rt) };
+    assert!(
+        texts(&rt).iter().any(|text| text == "Gemini 4 Neon · 高"),
+        "expected composer chip to show base model + High, got: {:?}",
+        texts(&rt)
+    );
+    rt.tap_key("composer-model");
+    assert!(
+        !texts(&rt).iter().any(|text| text.contains("模型已不可用")),
+        "default preferred row should not be unavailable"
+    );
+    assert!(rt.has("model-effort"));
+
+    // A Bot with saved legacy `gemini-4-neon-high` also stays available and preselects High.
+    rt.update(|s, _| {
+        s.bots[0]["model"] = json!("gemini-4-neon-high");
+        s.bots[0]["effort"] = Value::Null;
+    });
+    assert!(
+        texts(&rt).iter().any(|text| text == "Gemini 4 Neon · 高"),
+        "expected saved legacy model chip to show base model + High, got: {:?}",
+        texts(&rt)
+    );
+    assert!(
+        !texts(&rt).iter().any(|text| text.contains("模型已不可用")),
+        "saved legacy Antigravity model should not be unavailable"
+    );
+    assert!(rt.has("model-effort"));
+}
+
+#[test]
+fn switching_model_back_before_a_reply_keeps_the_explicit_provider_and_the_same_draft() {
+    use crate::model::{ModelChangeStatus, ModelTarget};
+
+    let mut s = state();
+    fixtures::models(&mut s);
+    s.composer = TextEdit::new("Continue this task");
+    let history = s.messages.clone();
+    let mut rt = runtime(s, (1260.0, 820.0));
+    rt.clicks(&[
+        "composer-model",
+        "model-source-claude",
+        "model-claude-default",
+    ]);
+    rt.upd(|s| {
+        s.model_changes.insert(
+            ModelTarget {
+                bot: "fixture-main".into(),
+                thread: None,
+            },
+            ModelChangeStatus::Saving(1),
+        );
+    });
+    assert!(rt.has("model-picker-status") && rt.no("composer-model-status"));
+    rt.clicks(&["model-source-codex", "model-codex-default"]);
+
+    let providers = rt
+        .state
+        .actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::ChooseModel { id, body } if id == "fixture-main" => {
+                Some((body["provider"].as_str(), body["model"].is_null()))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(providers, [(Some("claude"), true), (Some("codex"), true)]);
+    assert_eq!(rt.state.selected.as_deref(), Some("fixture-main"));
+    assert_eq!(rt.state.composer.text, "Continue this task");
+    assert_eq!(rt.state.messages, history);
+}
+
+#[test]
+fn desktop_widget_bookmarks_do_not_take_space_from_the_conversation() {
+    let rt = runtime(state(), (1180.0, 800.0));
+    let elements = rt.elements();
+    let rect = |key: &str| {
+        elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"))
+            .rect
+    };
+    assert_eq!(rect("island-shelf")[0], 286.0);
+    assert_eq!(rect("chat-surface")[0], 296.0);
+    assert!(rect("composer")[0] <= 335.0);
+}
+
+#[test]
+fn desktop_widget_bookmarks_keep_their_material_past_sixty_four() {
+    use rune::render::KIND_EFFECT;
+    use std::collections::HashSet;
+
+    for mode in ["flow", "solid", "clay"] {
+        let mut s = state();
+        s.glass_mode = mode.into();
+        s.islands = (0..70)
+            .map(|index| json!({"id":format!("widget-{index}"), "name":format!("Widget {index}")}))
+            .collect();
+        let rt = runtime(s, (1180.0, 3000.0));
+        let elements = rt.elements();
+        let mut marks = HashSet::new();
+        for index in 0..70 {
+            let key = format!("island-bookmark-widget-{index}");
+            let bookmark = elements
+                .iter()
+                .find(|element| element.key.as_deref() == Some(key.as_str()))
+                .unwrap_or_else(|| panic!("missing {key} in {mode}"));
+            let slot = rt.instances.iter().find(|instance| {
+                instance.params[1] == KIND_EFFECT && instance.rect == bookmark.rect
+            });
+            if mode == "clay" {
+                assert_eq!(bookmark.fill, rune::Color::WHITE, "{key}");
+                assert!(slot.is_none(), "{key} should have no clay lens");
+            } else {
+                let slot = slot.unwrap_or_else(|| panic!("missing {mode} lens for {key}"));
+                let mark = (slot.border[0] as u32, slot.border[1] as u32);
+                assert!(marks.insert(mark), "{key} shares its lens mark in {mode}");
+            }
+        }
+    }
+}
+
+#[test]
+fn desktop_composer_resizes_by_key_and_drag_and_double_click_restores_auto_height() {
+    let mut rt = open_rt((1180.0, 800.0), |s| {
+        s.composer = TextEdit::new("未提交的草稿\n第二行")
+    });
+    rt.tap_key("composer-height-grip");
+    key_press(&mut rt, Key::Up);
+    assert!(rt.state.composer_height.is_some_and(|height| height > 34.0));
+    let (x, y) = rt.find("composer-height-grip").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_move(x, y - 600.0);
+    rt.pointer_up(x, y - 600.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.composer_height, Some(480.0));
+    assert!(rt.state.composer_drag_height.is_none());
+    rt.clicks(&["composer-height-grip", "composer-height-grip"]);
+    assert!(rt.state.composer_height.is_none());
+    assert_eq!(rt.state.composer.text, "未提交的草稿\n第二行");
+}
+
+#[test]
+fn a_minimized_composer_keeps_a_full_line_visible_at_each_font_size() {
+    let draft = "你看得见github连接器吗";
+    for (font_size, ui_size) in [(14.0, 100.0), (18.0, 130.0)] {
+        let mut s = state();
+        s.font_size = font_size;
+        s.ui_size = ui_size;
+        s.composer = TextEdit::new(draft);
+        s.composer_height = Some(34.0); // Saved with the old minimum.
+        let mut rt = runtime(s, (1180.0, 800.0));
+        let full_line = |rt: &Runtime<State>| {
+            let editor = rt
+                .elements()
+                .into_iter()
+                .find(|el| el.path.ends_with("/composer-input/scroll/input"))
+                .expect("composer editor");
+            let text = editor.rect[3];
+            let visible = editor.visible[3];
+            assert!(
+                visible + 0.5 >= text,
+                "{font_size}pt at {ui_size}%: only {visible}pt of this {text}pt line is visible"
+            );
+        };
+        full_line(&rt);
+        rt.tap_key("composer-height-grip");
+        key_press(&mut rt, Key::Down);
+        settle_rt(&mut rt);
+        full_line(&rt);
+        assert_eq!(rt.state.composer.text, draft);
+    }
+}
+
+#[test]
+fn chinese_composition_is_not_a_send_until_the_user_commits_and_submits() {
+    let mut rt = runtime(state(), (1120.0, 780.0));
+    rt.tap_key("composer-input/scroll/input");
+    rt.ime(Ime::Preedit("nihao".into(), Some((0, 5)), Vec::new()));
+    rt.frame(0.0);
+    assert!(rt.state.composer.text.is_empty() && rt.state.actions.is_empty());
+    commit_ime(&mut rt, "你好，世界");
+    assert_eq!(rt.state.composer.text, "你好，世界");
+    key_mods(
+        &mut rt,
+        Key::Enter,
+        Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    );
+    assert!(matches!(last_act(&rt), Some(Action::Send { .. })));
+}
+
+#[test]
+fn a_message_quote_stays_with_its_conversation_and_is_included_in_the_send() {
+    let mut s = state();
+    s.messages = vec![json!({
+        "id": 7, "entry": 7, "role": "assistant", "text": "**引用**  内容",
+        "created_at": "2026-11-06T12:00:00Z"
+    })];
+    let mut rt = runtime(s, (1120.0, 780.0));
+    hover(&mut rt, "message-bubble");
+    rt.tap_key("message-reply-7");
+    {
+        // The quote rides inside the composer's box, not loose above it.
+        let all = rt.elements();
+        let rect = |key: &str| {
+            all.iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap()
+                .rect
+        };
+        let (quote, form) = (rect("composer-reply"), rect("composer"));
+        assert!(
+            quote[1] >= form[1] && quote[1] + quote[3] <= form[1] + form[3],
+            "{quote:?} {form:?}"
+        );
+    }
+    rt.tap_key("composer-cancel-reply");
+    assert!(rt.state.selected_references().reply.is_none());
+    hover(&mut rt, "message-bubble");
+    rt.clicks(&["message-reply-7", "bot-beta"]);
+    assert!(rt.state.selected_references().reply.is_none());
+    rt.tap_key("bot-alpha");
+    assert!(rt.has("composer-reply"));
+    rt.tap_key("composer-input/scroll/input");
+    commit_ime(&mut rt, "继续");
+    rt.tap_key("send");
+    assert!(has_action(&rt, |action| matches!(
+        action,
+        Action::Send { snapshot, .. }
+            if snapshot.payload()["reply"] == json!({
+                "entry": 7, "from": "bot", "text": "引用 内容", "name": "小助手"
+            })
+    )));
+}
+
+#[test]
+fn composer_at_menu_supports_keyboard_selection_and_scoped_payload() {
+    let mut s = state();
+    s.bots[0]["provider"] = json!("codex");
+    s.boot = json!({"providers":[{"id":"codex","models":[{"id":"test-model","name":"模型甲"}]}]});
+    s.islands = vec![json!({"id":"test-widget","name":"合成挂件"})];
+    let mut rt = runtime(s, (1120.0, 780.0));
+    rt.tap_key("composer-input/scroll/input");
+    commit_ime(&mut rt, "检查 ＠");
+    rt.shown(&["mention-menu", "mention-option-space"]);
+    for key in [Key::Down, Key::Down, Key::Enter] {
+        key_press(&mut rt, key);
+    }
+    assert_eq!(rt.state.composer.text, "检查 ");
+    assert!(rt.has("mention-clear-widget-test-widget") && rt.state.actions.is_empty());
+    rt.tap_key("send");
+    assert!(matches!(
+        last_act(&rt),
+        Some(Action::Send { snapshot, .. })
+            if snapshot.payload()["mentions"]["widgets"]
+                == json!([{"id":"test-widget","name":"合成挂件"}])
+    ));
+}
+
+#[test]
+fn an_owner_message_s_tools_stay_while_the_pointer_moves_up_onto_them() {
+    let mut s = state();
+    s.messages = vec![json!({
+        "id": 7, "entry": 7, "role": "user", "text": "这是一条消息",
+        "created_at": "2026-11-06T12:00:00Z"
+    })];
+    let mut rt = runtime(s, (1120.0, 780.0));
+    let point = |rt: &mut Runtime<State>, (x, y): (f32, f32)| {
+        rt.pointer_move(x, y);
+        // Hover fades out over 0.1 s, so the clock has to run.
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let group = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("message-hover"));
+        group.map_or(0.0, |e| e.hover)
+    };
+    let bubble = rt.find("message-bubble").unwrap();
+    assert_eq!(point(&mut rt, bubble), 1.0);
+    // The bar sits above the bubble's corner; on the way to it the pointer leaves the bubble.
+    let copy = rt.find("message-copy-7").unwrap();
+    assert!(copy.1 < rect(&rt, "message-bubble")[1]);
+    assert_eq!(point(&mut rt, copy), 1.0);
+    assert_eq!(point(&mut rt, (copy.0, 400.0)), 0.0);
+    point(&mut rt, copy);
+    tap(&mut rt, copy.0, copy.1);
+    assert!(rt.state.copied("message-copy-7"));
+}
+
+#[test]
+fn long_replies_keep_the_speaker_above_and_actions_below_on_both_widths() {
+    let body = "先确认账单金额，再核对审批记录。\n\n**交付结果**\n\n[查看详情](https://example.invalid/details)";
+    for size in [(375.0, 812.0), (1180.0, 800.0)] {
+        let mut s = state();
+        s.messages = vec![json!({
+            "id": 7, "entry": 7, "role": "assistant", "text": body,
+            "created_at": "2026-11-06T12:00:00Z"
+        })];
+        let mut rt = runtime(s, size);
+        let [left, top, width, height] = rect(&rt, "message-bubble");
+        let [speaker, speaker_y, _, _] = rect(&rt, "message-head");
+        let [actions, actions_y, actions_w, _] = rect(&rt, "reply-actions");
+        // The speaker sits inside the bubble; the actions start at its edge, below it.
+        assert!((speaker - left - 10.0).abs() < 0.5 && (left - actions).abs() < 0.5);
+        assert!(actions_y >= top + height - 0.5 && actions_y > speaker_y);
+        assert!(actions_w <= width && left + width <= size.0);
+        assert!(rt.no("message-hover"));
+        rt.tap_key("message-copy-7");
+        assert!(rt.state.copied("message-copy-7"));
+        rt.tap_key("message-reply-7");
+        assert_eq!(
+            rt.state.selected_references().reply.as_ref().unwrap().entry,
+            7
+        );
+    }
+}
+
+#[test]
+fn message_reactions_and_turn_deletion_use_the_selected_entry() {
+    let mut s = state();
+    s.messages = vec![json!({
+        "id": 7, "entry": 7, "role": "assistant", "text": "这是回复",
+        "task_id": "run-7", "task_status": "done", "created_at": "2026-11-06T12:00:00Z"
+    })];
+    let mut rt = runtime(s, (1120.0, 780.0));
+    hover(&mut rt, "message-bubble");
+    rt.tap_key("message-tools-7");
+    let menu = rect(&rt, "workbench-menu");
+    let more = rect(&rt, "message-reaction-more");
+    assert!(menu[2] < 200.0, "the menu is {} wide", menu[2]);
+    assert!(
+        more[0] + more[2] <= menu[0] + menu[2] - 4.0,
+        "{more:?} {menu:?}"
+    );
+    assert!(rt.has("message-reaction-2") && rt.no("message-reaction-3"));
+    rt.tap_key("message-reaction-0");
+    assert!(matches!(
+        last_act(&rt),
+        Some(Action::Reaction(reaction)) if reaction.entry == 7
+            && reaction.emoji.as_deref() == Some("👍")
+            && reaction.scope.conversation.bot == "alpha"
+    ));
+    hover(&mut rt, "message-bubble");
+    rt.clicks(&["message-tools-7", "message-delete-open"]);
+    assert!(!has_action(&rt, |action| matches!(
+        action,
+        Action::ForgetTurn(_)
+    )));
+    rt.tap_key("message-delete-confirm");
+    assert!(matches!(
+        last_act(&rt),
+        Some(Action::ForgetTurn(deletion)) if deletion.task == "run-7"
+            && deletion.scope.conversation.bot == "alpha"
+    ));
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[test]
+fn a_message_is_read_aloud_and_stopped_from_its_menu() {
+    let mut s = state();
+    s.messages = vec![json!({
+        "id": 7, "entry": 7, "role": "assistant", "text": "**修好了**\n```\nlet x = 1;\n```",
+        "created_at": "2026-11-06T12:00:00Z"
+    })];
+    let mut rt = runtime(s, (1120.0, 780.0));
+    hover(&mut rt, "message-bubble");
+    rt.clicks(&["message-tools-7", "message-read"]);
+    // The words go to the voice, not the marks or the code.
+    assert_eq!(crate::desktop::speech::heard().0.as_deref(), Some("修好了"));
+    hover(&mut rt, "message-bubble");
+    rt.tap_key("message-tools-7");
+    assert!(rt.no("message-read"));
+    rt.tap_key("message-read-stop");
+    assert_eq!(crate::desktop::speech::heard().0, None);
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[test]
+fn the_microphone_key_dictates_into_the_composer() {
+    let mut rt = open_rt((1120.0, 780.0), |s| s.composer.focused = false);
+    rt.tap_key("composer-voice");
+    assert!(rt.state.composer.focused);
+    assert!(crate::desktop::speech::heard().1);
+}
+
+#[test]
+fn a_long_chat_only_mounts_a_bounded_window_of_messages() {
+    let mut s = state();
+    s.messages = (0..10_000).map(|i| json!({"id":format!("m-{i}"),"role":"assistant","text":format!("第 {i} 条消息。") })).collect();
+    let rt = runtime(s, (1120.0, 780.0));
+    let mounted = rt
+        .elements()
+        .iter()
+        .filter(|e| {
+            e.key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("message-m-"))
+        })
+        .count();
+    assert!(
+        mounted > 0 && mounted < 100,
+        "mounted {mounted} of 10000 rows"
+    );
+    assert!(
+        rt.has("composer-input"),
+        "composer stays outside scrolling content"
+    );
+}
+
+#[test]
+fn narrow_layout_keeps_chat_controls_inside_the_window_and_can_return_to_bots() {
+    let mut rt = runtime(state(), (390.0, 780.0));
+    assert!(rt.no("sidebar"));
+    for key in ["chat-header", "composer", "composer-options"] {
+        let element = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap();
+        assert!(
+            element.rect[0] >= -0.5 && element.rect[0] + element.rect[2] <= 390.5,
+            "{key}: {:?}",
+            element.rect
+        );
+    }
+    rt.tap_key("back-bots");
+    rt.frame(0.0);
+    assert!(rt.has("sidebar") && rt.no("chat-surface"));
+}
+
+#[test]
+fn a_phone_reaches_bots_widgets_and_the_owner_pages_from_its_tab_bar() {
+    let mut s = state();
+    s.selected = None;
+    s.bots[1]["pending_actions"] = 2.into();
+    s.islands = vec![
+        json!({"id":"w","name":"天气","version":"v1","bot_id":"alpha"}),
+        json!({"id":"n","name":"笔记","version":"v1","bot_id":"alpha"}),
+    ];
+    let mut rt = runtime(s, (390.0, 780.0));
+    // The tabs stand where the desktop has the owner bar, and the list keeps to itself.
+    rt.hidden(&["owner-bar", "settings-entry", "island-shelf"]);
+    let presented = |rt: &Runtime<State>, key: &str| rect(rt, key);
+    let bar = presented(&rt, "tab-bar");
+    assert!(bar[0] >= 0.0 && bar[0] + bar[2] <= 390.0 && bar[1] + bar[3] <= 780.0);
+    for tab in ["tab-bots", "tab-widgets", "tab-me"] {
+        assert!(presented(&rt, tab)[3] >= 44.0, "{tab} is a thumb tall");
+    }
+    assert!(rt.has("bot-beta"));
+
+    rt.tap_key("tab-widgets");
+    assert!(super::island_dock::is_shown(&rt.state, "w"));
+    assert!(rt.has("island-bookmark-n"));
+    rt.hidden(&["bot-beta", "island-bookmark-bots"]);
+    rt.tap_key("island-bookmark-n");
+    assert!(super::island_dock::is_shown(&rt.state, "n"));
+    // Tapping the tab again keeps the widget the owner chose.
+    rt.tap_key("tab-widgets");
+    assert!(super::island_dock::is_shown(&rt.state, "n"));
+
+    rt.tap_key("tab-bots");
+    assert!(rt.has("bot-beta") && rt.no("island-shelf"));
+
+    rt.tap_key("tab-me");
+    assert_eq!(rt.panel(), Some("settings"));
+    rt.shown(&["settings-appearance", "settings-usage", "settings-screen"]);
+    rt.shown(&["settings-cat"]);
+    rt.tap_key("settings-market");
+    assert!(super::market::sheet::shown(&rt.state));
+
+    // In a chat the bar steps aside for the composer.
+    rt.upd(|s| {
+        s.panel = None;
+        s.selected = Some("alpha".into());
+    });
+    assert!(rt.no("tab-bar"));
+}
+
+#[test]
+fn interface_zoom_scales_controls_within_the_physical_viewport_and_keeps_them_clickable() {
+    for (width, percent) in [(1180.0, 130.0), (900.0, 130.0), (390.0, 80.0)] {
+        let mut s = state();
+        s.ui_size = percent;
+        s.composer = TextEdit::new("测试缩放后的发送");
+        let mut rt = runtime(s, (width, 800.0));
+        assert_eq!(rt.has("sidebar"), width > 760.0);
+        for key in ["composer", "send"] {
+            let e = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap();
+            assert!(
+                e.rect[0] >= -0.5 && e.rect[0] + e.rect[2] <= width + 0.5,
+                "{percent}% {key}: {:?}",
+                e.rect
+            );
+            assert!(
+                e.rect[1] >= -0.5 && e.rect[1] + e.rect[3] <= 800.5,
+                "{percent}% {key}: {:?}",
+                e.rect
+            );
+        }
+        rt.tap_key("send");
+        assert!(matches!(last_act(&rt),Some(Action::Send{sent,..}) if sent=="测试缩放后的发送"));
+    }
+}
+
+#[test]
+fn font_size_and_interface_size_move_independently_as_on_the_web() {
+    let mut s = state();
+    for percent in [80.0, 100.0, 130.0] {
+        s.ui_size = percent;
+        for font_size in [12.0, 14.0, 18.0] {
+            s.font_size = font_size;
+            let kit = crate::theme::for_state(&s);
+            let physical_size = font(&kit, 14.0, 400.0).size * crate::theme::zoom(&s);
+            assert!((physical_size - font_size).abs() < 0.001);
+        }
+    }
+}

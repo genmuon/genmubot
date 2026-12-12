@@ -1,0 +1,523 @@
+//! Whitelisted clickable guide pills emitted by the Cat assistant (`genmubot-cat-actions`).
+use super::*;
+
+/// Fenced code block language tag rendered as guide pills inside a Bot reply.
+pub(super) const FENCE: &str = "genmubot-cat-actions";
+
+const MAX_ACTIONS: usize = 3;
+const MAX_LABEL_CHARS: usize = 60;
+const MAX_PROMPT_CHARS: usize = 400;
+
+/// Strict allowlist of in-app destinations a Cat guide pill may open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CatTarget {
+    Models,
+    Connectors,
+    General,
+    Appearance,
+    Mail,
+    Screen,
+    Space,
+    Market,
+    NewWidget,
+    NewBot,
+    NewGroup,
+    Account,
+    DeveloperMode,
+}
+
+impl CatTarget {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "models" => Some(Self::Models),
+            "connectors" => Some(Self::Connectors),
+            "general" => Some(Self::General),
+            "appearance" => Some(Self::Appearance),
+            "mail" => Some(Self::Mail),
+            "screen" => Some(Self::Screen),
+            "space" => Some(Self::Space),
+            "market" => Some(Self::Market),
+            "new_widget" => Some(Self::NewWidget),
+            "new_bot" => Some(Self::NewBot),
+            "new_group" => Some(Self::NewGroup),
+            "account" => Some(Self::Account),
+            "developer_mode" => Some(Self::DeveloperMode),
+            _ => None,
+        }
+    }
+
+    fn icon(self) -> &'static rune::Icon {
+        match self {
+            Self::Models => &super::panels::icons::BOXES,
+            Self::Connectors => &super::icons::GRID2_X2,
+            Self::General => &super::icons::SLIDERS_HORIZONTAL,
+            Self::Appearance => &super::panels::icons::PALETTE,
+            Self::Mail => &super::panels::icons::MAIL,
+            Self::Screen => &super::action_card::MONITOR,
+            Self::Space => &super::panels::icons::FOLDER,
+            Self::Market => &super::icons::STORE,
+            Self::NewWidget => &super::icons::LAYOUT_DASHBOARD,
+            Self::NewBot => &super::panels::icons::BOT,
+            Self::NewGroup => &super::icons::USERS,
+            Self::Account => &super::icons::CARD,
+            Self::DeveloperMode => &super::icons::TERMINAL,
+        }
+    }
+}
+
+/// Safe, whitelisted actions a Cat guide pill can perform.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum CatAction {
+    Open { target: CatTarget, label: String },
+    TryMain { label: String, prompt: String },
+}
+
+fn valid_label(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > MAX_LABEL_CHARS
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn valid_prompt(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > MAX_PROMPT_CHARS
+        || trimmed.chars().any(|c| c.is_control() && c != '\n')
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn parse_one(item: &Value) -> Option<CatAction> {
+    let obj = item.as_object()?;
+    let kind = obj
+        .get("type")
+        .or_else(|| obj.get("action"))
+        .or_else(|| obj.get("kind"))
+        .and_then(Value::as_str)?;
+    match kind {
+        "open" => {
+            let target = CatTarget::parse(obj.get("target").and_then(Value::as_str)?)?;
+            let label = valid_label(obj.get("label").and_then(Value::as_str))?;
+            Some(CatAction::Open { target, label })
+        }
+        "try_main" => {
+            let label = valid_label(obj.get("label").and_then(Value::as_str))?;
+            let prompt = valid_prompt(obj.get("prompt").and_then(Value::as_str))?;
+            Some(CatAction::TryMain { label, prompt })
+        }
+        _ => None,
+    }
+}
+
+/// Parses a `genmubot-cat-actions` JSON array into at most 3 valid whitelisted actions.
+/// Invalid JSON or unrecognized/malformed entries are silently dropped.
+pub(super) fn parse_cat_actions(raw: &str) -> Vec<CatAction> {
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(parse_one)
+        .take(MAX_ACTIONS)
+        .collect()
+}
+
+fn main_bot_id(s: &State) -> Option<String> {
+    let visible_non_cat = |bot: &&Value| {
+        bot["hidden"] != true
+            && bot["special"] != "cat"
+            && !bot["members"].is_array()
+            && !bot["team"].is_object()
+            && bot["id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty() && !super::quota::sleeping(s, id))
+    };
+    s.bots
+        .iter()
+        .find(|bot| visible_non_cat(bot) && (bot["main"] == true || bot["is_main"] == true))
+        .or_else(|| s.bots.iter().find(visible_non_cat))
+        .and_then(|bot| bot["id"].as_str())
+        .map(str::to_owned)
+}
+
+fn visible(s: &State, action: &CatAction) -> bool {
+    match action {
+        CatAction::Open { target, .. } => match target {
+            CatTarget::Screen => s.team().is_none() && crate::capabilities::node_remote_screen(s),
+            CatTarget::Account => s.hooks.decorators().cat_account_available(s),
+            CatTarget::Models => {
+                s.team().is_none() || s.hooks.navigation().manages_company_providers(s)
+            }
+            CatTarget::NewGroup => super::room::can_create(s),
+            CatTarget::Connectors
+            | CatTarget::General
+            | CatTarget::Appearance
+            | CatTarget::Mail
+            | CatTarget::Space
+            | CatTarget::Market
+            | CatTarget::NewWidget
+            | CatTarget::NewBot
+            | CatTarget::DeveloperMode => true,
+        },
+        CatAction::TryMain { .. } => main_bot_id(s).is_some(),
+    }
+}
+
+fn execute(s: &mut State, action: &CatAction) {
+    match action {
+        CatAction::Open { target, .. } => match target {
+            CatTarget::Models => {
+                if s.team().is_none() || s.hooks.navigation().manages_company_providers(s) {
+                    super::panels::open(s, "providers", Some("/providers"));
+                    if s.team().is_none() && s.moves_bots() {
+                        super::panels::providers::clear_node_edits(s);
+                        s.providers_computer = None;
+                        s.providers_computers_checked = Some(std::time::Instant::now());
+                        s.dispatch(Action::ReadPanel("/computers".into()));
+                    }
+                }
+            }
+            CatTarget::Connectors => {
+                super::market::sheet::open(s, super::market::sheet::APPS);
+            }
+            CatTarget::General => {
+                super::panels::open(s, "settings", Some("/settings"));
+            }
+            CatTarget::Appearance => {
+                super::panels::open(s, "appearance", None);
+            }
+            CatTarget::Mail => {
+                super::panels::open(s, "mail", None);
+            }
+            CatTarget::Screen => {
+                if s.team().is_none() && crate::capabilities::node_remote_screen(s) {
+                    super::panels::screen::show(s);
+                }
+            }
+            CatTarget::Space => {
+                super::panels::close(s);
+                super::island_dock::show_space(s);
+            }
+            CatTarget::Market => {
+                let page = if s.team().is_none() {
+                    super::market::sheet::ASSISTANTS
+                } else {
+                    super::market::sheet::TEMPLATES
+                };
+                super::market::sheet::open(s, page);
+            }
+            CatTarget::NewWidget => {
+                super::panels::close(s);
+                super::island_dock::open_new_widget(s);
+            }
+            CatTarget::NewBot => {
+                super::sidebar::open_new_bot(s);
+            }
+            CatTarget::NewGroup => {
+                if super::room::can_create(s) {
+                    if super::quota::at_limit(s, "groups") {
+                        super::quota::open_upgrade(s);
+                    } else {
+                        super::room::open(s, None);
+                    }
+                }
+            }
+            CatTarget::Account => {
+                if s.hooks.decorators().cat_account_available(s) {
+                    super::panels::open_account(s);
+                }
+            }
+            CatTarget::DeveloperMode => {
+                if !s.developer {
+                    s.developer = true;
+                } else {
+                    super::panels::open(s, "settings", Some("/settings"));
+                }
+            }
+        },
+        CatAction::TryMain { prompt, .. } => {
+            let Some(id) = main_bot_id(s) else {
+                return;
+            };
+            if s.panel.is_some() {
+                super::panels::close(s);
+            }
+            if s.selected.as_deref() != Some(id.as_str()) {
+                s.select_bot(id);
+            }
+            s.ask_in_composer(prompt);
+            s.composer.focused = true;
+        }
+    }
+}
+
+/// Renders a wrapping horizontal row of theme-styled guide pill buttons for a `genmubot-cat-actions`
+/// block, or `None` when no valid visible actions remain.
+pub(super) fn render(s: &State, k: &Kit, segment_index: usize, raw: &str) -> Option<El> {
+    let actions: Vec<CatAction> = parse_cat_actions(raw)
+        .into_iter()
+        .filter(|action| visible(s, action))
+        .collect();
+    if actions.is_empty() {
+        return None;
+    }
+    let mut strip = row()
+        .key(format!("cat-actions-{segment_index}"))
+        .flex_wrap()
+        .gap(6.0)
+        .pt(2.0);
+    for (i, action) in actions.into_iter().enumerate() {
+        let (glyph, label, accent) = match &action {
+            CatAction::Open { target, label } => (target.icon(), label.clone(), false),
+            CatAction::TryMain { label, .. } => (&super::icons::SPARKLES, label.clone(), true),
+        };
+        let ink = if accent {
+            k.c.text_accent
+        } else {
+            k.c.text_base
+        };
+        let glyph_ink = if accent {
+            k.c.text_accent
+        } else {
+            k.c.text_weak
+        };
+        let pill = row()
+            .key(format!("cat-action-{segment_index}-{i}"))
+            .role("button")
+            .label(label.clone())
+            .focusable(true)
+            .focus_halo(k, crate::theme::radius::PILL)
+            .h(28.0)
+            .px(10.0)
+            .gap(5.0)
+            .center_y()
+            .radius(crate::theme::radius::PILL)
+            .fill(if accent {
+                crate::theme::accent_wash(k, crate::theme::face_fill(k))
+            } else {
+                crate::theme::face_fill(k)
+            })
+            .border(
+                0.5,
+                if accent {
+                    k.c.bg_accent.alpha(0.35)
+                } else {
+                    k.c.border_base
+                },
+            )
+            .hover(crate::theme::key_hover(k))
+            .press(k.c.pressed)
+            .press_scale(0.96)
+            .child(rune::icon(glyph, 13.0).color(glyph_ink).a11y_hidden())
+            .child(
+                text(label)
+                    .font(font(k, 12.0, 500.0))
+                    .color(ink)
+                    .max_lines(1),
+            )
+            .on_press(move |s: &mut State| execute(s, &action));
+        strip = strip.child(pill);
+    }
+    Some(strip)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Runtime};
+    use serde_json::json;
+
+    #[test]
+    fn parse_cat_actions_parses_valid_caps_at_three_and_drops_invalid() {
+        let raw = r#"[
+            {"type": "open", "target": "models", "label": "打开模型设置"},
+            {"type": "open", "target": "evil_shell", "label": "不要执行"},
+            {"type": "exec", "cmd": "rm -rf /", "label": "坏动作"},
+            {"type": "try_main", "label": "让主 Bot 试试", "prompt": "帮我做个天气挂件\n支持北京和东京"},
+            {"type": "try_main", "label": "带控制字符", "prompt": "hello\u0000world"},
+            {"type": "try_main", "label": "超长", "prompt": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+            {"type": "open", "target": "new_widget", "label": "新建挂件"},
+            {"type": "open", "target": "general", "label": "第四个会被截断"}
+        ]"#;
+        let parsed = parse_cat_actions(raw);
+        assert_eq!(
+            parsed,
+            vec![
+                CatAction::Open {
+                    target: CatTarget::Models,
+                    label: "打开模型设置".into(),
+                },
+                CatAction::TryMain {
+                    label: "让主 Bot 试试".into(),
+                    prompt: "帮我做个天气挂件\n支持北京和东京".into(),
+                },
+                CatAction::Open {
+                    target: CatTarget::NewWidget,
+                    label: "新建挂件".into(),
+                },
+            ]
+        );
+
+        // Malformed JSON or non-array safely returns empty without panicking.
+        assert!(parse_cat_actions("{not json").is_empty());
+        assert!(parse_cat_actions(r#"{"type":"open","target":"models","label":"x"}"#).is_empty());
+        assert!(parse_cat_actions("[]").is_empty());
+    }
+
+    #[test]
+    fn try_main_switches_to_main_bot_and_prefills_without_sending() {
+        let s = State {
+            ready: true,
+            backend_session: Some(1),
+            bots: vec![
+                json!({"id": "cat", "name": "小猫", "special": "cat"}),
+                json!({"id": "helper", "name": "助手"}),
+                json!({"id": "main-1", "name": "主助手", "main": true}),
+            ],
+            selected: Some("cat".into()),
+            ..State::default()
+        };
+        const RAW: &str =
+            r#"[{"type": "try_main", "label": "让主 Bot 试试", "prompt": "帮我写个日报挂件"}]"#;
+        let mut rt = Runtime::new(
+            s,
+            |s, _| {
+                let k = crate::theme::kit(false);
+                render(s, &k, 0, RAW).unwrap_or_else(el)
+            },
+            (480.0, 120.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let (x, y) = rt
+            .find("cat-action-0-0")
+            .expect("try_main pill should render");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+
+        assert_eq!(rt.state.selected.as_deref(), Some("main-1"));
+        assert_eq!(rt.state.composer.text, "帮我写个日报挂件");
+        assert!(
+            !rt.state
+                .actions
+                .iter()
+                .any(|action| matches!(action, Action::Send { .. })),
+            "try_main must NEVER auto-send without user confirmation"
+        );
+    }
+
+    #[test]
+    fn open_target_opens_panel_and_hides_screen_in_team_mode() {
+        const RAW: &str = r#"[
+            {"type": "open", "target": "general", "label": "通用设置"},
+            {"type": "open", "target": "screen", "label": "远程屏幕"}
+        ]"#;
+
+        // Personal mode: both pills render; clicking general opens settings, clicking screen opens screen.
+        let personal = State {
+            ready: true,
+            ..State::default()
+        };
+        let mut rt = Runtime::new(
+            personal,
+            |s, _| {
+                let k = crate::theme::kit(false);
+                render(s, &k, 0, RAW).unwrap_or_else(el)
+            },
+            (480.0, 120.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let (gx, gy) = rt.find("cat-action-0-0").expect("general pill");
+        assert!(
+            rt.find("cat-action-0-1").is_some(),
+            "screen pill visible in personal mode"
+        );
+        rt.pointer_down(gx, gy);
+        rt.pointer_up(gx, gy);
+        rt.frame(0.0);
+        assert_eq!(rt.state.panel.as_deref(), Some("settings"));
+
+        let (sx, sy) = rt.find("cat-action-0-1").expect("screen pill");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(0.0);
+        assert_eq!(rt.state.panel.as_deref(), Some(super::panels::screen::PAGE));
+
+        // Team mode: screen pill is hidden/skipped.
+        let team = State {
+            ready: true,
+            boot: json!({"team": {"company": "acm12345678", "admin": false}}),
+            ..State::default()
+        };
+        let mut team_rt = Runtime::new(
+            team,
+            |s, _| {
+                let k = crate::theme::kit(false);
+                render(s, &k, 0, RAW).unwrap_or_else(el)
+            },
+            (480.0, 120.0),
+            Env::new(false, 1.0),
+        );
+        team_rt.frame(0.0);
+        assert!(team_rt.find("cat-action-0-0").is_some());
+        assert!(
+            team_rt.find("cat-action-0-1").is_none(),
+            "screen pill must be hidden in team mode"
+        );
+    }
+
+    #[test]
+    fn try_main_excludes_shared_team_bots_and_new_group_requires_two_choosable_bots() {
+        let mut s = State {
+            ready: true,
+            bots: vec![
+                json!({"id": "cat", "name": "小猫", "special": "cat"}),
+                json!({"id": "team-1", "name": "公司公共 Bot", "team": {"role": "member"}}),
+            ],
+            ..State::default()
+        };
+        assert_eq!(
+            main_bot_id(&s),
+            None,
+            "try_main fallback must never pick a shared Team Bot"
+        );
+        let try_main = CatAction::TryMain {
+            label: "试试".into(),
+            prompt: "私人问题".into(),
+        };
+        assert!(!visible(&s, &try_main));
+
+        let new_group = CatAction::Open {
+            target: CatTarget::NewGroup,
+            label: "新建群聊".into(),
+        };
+        assert!(
+            !visible(&s, &new_group),
+            "new_group must be hidden with fewer than 2 choosable bots"
+        );
+        execute(&mut s, &new_group);
+        assert_eq!(
+            s.panel, None,
+            "new_group execute must no-op when can_create is false"
+        );
+
+        s.bots.push(json!({"id": "personal-1", "name": "助手 A"}));
+        assert_eq!(main_bot_id(&s).as_deref(), Some("personal-1"));
+        assert!(visible(&s, &try_main));
+        assert!(
+            visible(&s, &new_group),
+            "new_group becomes visible once at least 2 choosable bots exist"
+        );
+        execute(&mut s, &new_group);
+        assert_eq!(s.panel.as_deref(), Some("room"));
+    }
+}

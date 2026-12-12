@@ -1,0 +1,1782 @@
+use super::*;
+fn fixture(access: Access, connectors: Option<Vec<String>>) -> (App, Executor) {
+    let c = Connection::open_in_memory().unwrap();
+    init_db(&c).unwrap();
+    c.execute(
+        "INSERT INTO bots(id,name,provider,project) VALUES('b','bot','codex','/tmp')",
+        [],
+    )
+    .unwrap();
+    c.execute("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','b','p','running','k')",[]).unwrap();
+    let a = app(c);
+    let run = executor(
+        a.clone(),
+        "b".into(),
+        "t".into(),
+        access,
+        connectors,
+        true,
+        None,
+    );
+    (a, run)
+}
+
+#[tokio::test]
+async fn ssh_deployment_isnt_available_to_personal_bots_or_generic_connectors() {
+    let (a, run) = fixture(Access::Workspace, None);
+    let denied = run(
+        deployment::TOOL.into(),
+        json!({"operation":"list","target":"测试","remote":"/qa"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(denied, "这个任务没有 SSH / SFTP 权限。");
+    assert!(deployment::definition(&a, "b").is_none());
+    assert!(deployment::setup_definition(&a).is_none());
+    assert!(deployment::import_definition(&a).is_none());
+    assert!(run(deployment::SETUP_TOOL.into(), json!({})).await.is_err());
+    assert!(run(deployment::IMPORT_TOOL.into(), json!({}))
+        .await
+        .is_err());
+    let denied = run(
+        "connector_request".into(),
+        json!({"connector":deployment::CONNECTOR,"method":"SSH","path":"/ssh"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(denied, "请使用这个 Bot 的 SSH 部署操作。");
+    assert_eq!(
+        a.db()
+            .query_row("SELECT count(*) FROM connector_actions", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn a_file_lands_in_the_chat_as_a_copy_and_stays_inside_the_project() {
+    let (a, run) = fixture(Access::Workspace, None);
+    let d = tempfile::tempdir().unwrap();
+    a.db.lock()
+        .unwrap()
+        .execute("UPDATE bots SET project=?1", [d.path().to_str().unwrap()])
+        .unwrap();
+    let path = d.path().join("报告.pdf");
+    std::fs::write(&path, "first").unwrap();
+    for given in ["报告.pdf", path.to_str().unwrap()] {
+        let reply = run("send_file".into(), json!({"path":given}))
+            .await
+            .unwrap();
+        assert_eq!(reply["filename"], "报告.pdf");
+    }
+    std::fs::write(&path, "changed").unwrap();
+    {
+        let c = a.db.lock().unwrap();
+        let shown: i64 = c
+            .query_row(
+                "SELECT count(*) FROM bot_chat_entries ce JOIN events e ON e.id=ce.event_id WHERE ce.bot_id='b' AND e.kind='bot_file'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        // The same bytes twice in one run show once.
+        assert_eq!(shown, 1);
+        let stored: String = c
+            .query_row("SELECT stored_path FROM attachments LIMIT 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(d.path().join(stored)).unwrap(),
+            "first"
+        );
+    }
+    for outside in ["../x", "/etc/hosts"] {
+        assert!(run("send_file".into(), json!({"path":outside}))
+            .await
+            .is_err());
+    }
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn the_same_file_sent_twice_at_once_shows_once() {
+    let (a, run) = fixture(Access::Workspace, None);
+    let d = tempfile::tempdir().unwrap();
+    a.db.lock()
+        .unwrap()
+        .execute("UPDATE bots SET project=?1", [d.path().to_str().unwrap()])
+        .unwrap();
+    std::fs::write(d.path().join("cat.png"), "png").unwrap();
+    let send = || {
+        let a = a.clone();
+        tokio::spawn(async move { attachments::share(&a, "b", "t", "cat.png").await })
+    };
+    let (one, two) = (send(), send());
+    let (one, two) = (one.await.unwrap(), two.await.unwrap());
+    assert_eq!(one.unwrap()["id"], two.unwrap()["id"]);
+    let shown: i64 =
+        a.db.lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM events WHERE kind='bot_file'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+    assert_eq!(shown, 1);
+    drop(run);
+}
+#[tokio::test]
+async fn the_library_says_which_files_the_bot_sent() {
+    let (a, run) = fixture(Access::Workspace, None);
+    let d = tempfile::tempdir().unwrap();
+    a.db.lock()
+        .unwrap()
+        .execute("UPDATE bots SET project=?1", [d.path().to_str().unwrap()])
+        .unwrap();
+    std::fs::write(d.path().join("cat.png"), "png").unwrap();
+    run("send_file".into(), json!({"path":"cat.png"}))
+        .await
+        .unwrap();
+    a.db.lock().unwrap().execute("INSERT INTO attachments(id,bot_id,filename,content,size_bytes,sha256,status) VALUES('mine','b','note.txt',x'',1,'h','sent')",[]).unwrap();
+    let listed = attachments::list(
+        axum::extract::State(a.clone()),
+        axum::extract::Path("b".into()),
+        axum::extract::Query(attachments::ListQuery::default()),
+    )
+    .await
+    .unwrap();
+    let from: Vec<(String, String)> = listed["attachments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["filename"].as_str().unwrap().into(),
+                f["from"].as_str().unwrap().into(),
+            )
+        })
+        .collect();
+    assert!(from.contains(&("cat.png".into(), "bot".into())));
+    assert!(from.contains(&("note.txt".into(), "owner".into())));
+}
+fn write() -> Value {
+    json!({"connector":"gmail","method":"POST","path":"/users/me/messages/send","body":{"raw":"x"}})
+}
+#[tokio::test]
+async fn writes_wait_for_the_owner_at_every_tier_that_may_ask() {
+    for access in [Access::Workspace, Access::Full] {
+        let (a, run) = fixture(access, None);
+        let reply = run("connector_request".into(), write()).await.unwrap();
+        assert_eq!(reply["status"], "pending_approval");
+        let c = a.db.lock().unwrap();
+        assert_eq!(approvals::pending_count(&c, "b").unwrap(), 1);
+    }
+}
+#[tokio::test]
+async fn the_approval_mode_lets_writes_go_without_a_card() {
+    let (a, run) = fixture(Access::Workspace, None);
+    approvals::set_mode(&a.db.lock().unwrap(), "b", "auto").unwrap();
+    let merge = json!({"connector":"github","method":"PUT","path":"/repos/o/r/pulls/1/merge"});
+    let _ = run("connector_request".into(), merge).await;
+    assert_eq!(
+        approvals::pending_count(&a.db.lock().unwrap(), "b").unwrap(),
+        0
+    );
+    let reply = run("connector_request".into(), write()).await.unwrap();
+    assert_eq!(reply["status"], "pending_approval");
+    approvals::set_mode(&a.db.lock().unwrap(), "b", "never").unwrap();
+    let _ = run("connector_request".into(), write()).await;
+    assert_eq!(
+        approvals::pending_count(&a.db.lock().unwrap(), "b").unwrap(),
+        1
+    );
+}
+#[tokio::test]
+async fn only_bots_with_full_access_change_the_space() {
+    for access in [Access::ReadOnly, Access::Workspace, Access::Full] {
+        let (mut a, _) = fixture(access, None);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("Genmubot")).unwrap();
+        a.space = Arc::new(crate::space::Hub::new(
+            dir.path().join("Genmubot"),
+            dir.path().join("files"),
+        ));
+        let run = executor(a.clone(), "b".into(), "t".into(), access, None, true, None);
+        let wrote = run(
+            "space_write".into(),
+            json!({"path": "笔记.md", "text": "你好"}),
+        )
+        .await;
+        assert_eq!(
+            wrote.is_ok(),
+            access == Access::Full,
+            "{access:?}: {wrote:?}"
+        );
+        std::fs::write(dir.path().join("Genmubot/旧.md"), "x").unwrap();
+        for (tool, args) in [
+            ("space_move", json!({"path": "旧.md", "name": "新"})),
+            ("space_delete", json!({"path": "新.md"})),
+        ] {
+            let changed = run(tool.into(), args).await;
+            assert_eq!(changed.is_ok(), access == Access::Full, "{tool} {access:?}");
+        }
+    }
+}
+#[tokio::test]
+async fn a_folder_s_agents_md_comes_with_its_files_once_a_run() {
+    let (mut a, _) = fixture(Access::Full, None);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Genmubot");
+    std::fs::create_dir_all(root.join("合同/草稿")).unwrap();
+    std::fs::write(root.join("AGENTS.md"), "称呼客户用全名").unwrap();
+    std::fs::write(root.join("合同/AGENTS.md"), "只改草稿").unwrap();
+    std::fs::write(root.join("合同/草稿/A社.md"), "条款").unwrap();
+    a.space = Arc::new(crate::space::Hub::new(root, dir.path().join("files")));
+    let run = executor(
+        a.clone(),
+        "b".into(),
+        "t".into(),
+        Access::Full,
+        None,
+        true,
+        None,
+    );
+    let read = run("space_read".into(), json!({"path": "合同/草稿/A社.md"}))
+        .await
+        .unwrap();
+    let notes: Vec<&str> = read["folder_notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(notes, ["称呼客户用全名", "只改草稿"]);
+    // Given once a run: the same folders say nothing the second time.
+    let again = run("space_list".into(), json!({"path": "合同"}))
+        .await
+        .unwrap();
+    assert!(again.get("folder_notes").is_none(), "{again}");
+}
+
+#[test]
+fn read_cache_tracks_renames_from_partial_moves_and_clears_deletes() {
+    let mut read = std::collections::HashMap::from([
+        ("mine/周报/第1周.md".to_owned(), "一".to_owned()),
+        ("mine/周报/第2周.md".to_owned(), "二".to_owned()),
+    ]);
+    let err = "已改名为 归档，但没能移动：不能移进自己里面";
+    let now = renamed_before_move_error(err).unwrap();
+    reread(&mut read, "mine/周报", &format!("mine/{now}"));
+    assert!(!read.contains_key("mine/周报/第1周.md"));
+    assert_eq!(
+        read.get("mine/归档/第1周.md").map(String::as_str),
+        Some("一")
+    );
+    forget(&mut read, "mine/归档");
+    assert!(read.is_empty());
+}
+
+#[test]
+fn only_connected_workbenches_offer_the_company_scope() {
+    for company in [false, true] {
+        let tools = definitions(false, true, company, true);
+        let spaces: Vec<_> = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|tool| space_tool(tool["name"].as_str().unwrap()))
+            .collect();
+        assert_eq!(spaces.len(), 7);
+        for tool in spaces {
+            let scope = tool.pointer("/inputSchema/properties/scope");
+            if company {
+                assert_eq!(scope.unwrap()["enum"], json!(["personal", "company"]));
+            } else {
+                assert!(scope.is_none());
+                assert!(!tool.to_string().contains("公司空间"));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn read_only_bots_cannot_even_ask() {
+    let (a, run) = fixture(Access::ReadOnly, None);
+    assert!(run("connector_request".into(), write()).await.is_err());
+    let c = a.db.lock().unwrap();
+    assert_eq!(approvals::pending_count(&c, "b").unwrap(), 0);
+}
+#[tokio::test]
+async fn saving_a_mail_attachment_requires_write_access_and_owner_approval() {
+    for access in [Access::ReadOnly, Access::Workspace, Access::Full] {
+        let (a, run) = fixture(access, None);
+        // Grant the mailbox without a server login: requesting the write must not fetch it yet.
+        a.connectors
+            .store
+            .update("mail:inbox", |entry| {
+                entry.fields.insert("bots".into(), "b".into());
+            })
+            .unwrap();
+        let request = json!({
+            "connector":"mail",
+            "method":"POST",
+            "path":"/inbox/messages/7/attachments/0/save"
+        });
+        let result = run("connector_request".into(), request.clone()).await;
+        let c = a.db.lock().unwrap();
+        if access == Access::ReadOnly {
+            assert!(result.unwrap_err().contains("只读权限"));
+            assert_eq!(approvals::pending_count(&c, "b").unwrap(), 0);
+        } else {
+            assert_eq!(result.unwrap()["status"], "pending_approval");
+            assert_eq!(approvals::pending_count(&c, "b").unwrap(), 1);
+            let stored: String = c
+                .query_row("SELECT request FROM connector_actions", [], |r| r.get(0))
+                .unwrap();
+            let stored: Value = serde_json::from_str(&stored).unwrap();
+            assert_eq!(stored["method"], request["method"]);
+            assert_eq!(stored["path"], request["path"]);
+        }
+    }
+}
+#[tokio::test]
+async fn connector_scope_and_arguments_are_enforced() {
+    let (_a, run) = fixture(Access::Workspace, Some(vec!["github".into()]));
+    assert!(run("connector_request".into(), write()).await.is_err());
+    let extra =
+        json!({"connector":"github","method":"GET","path":"/user","url":"https://evil.test"});
+    assert!(run("connector_request".into(), extra).await.is_err());
+    assert!(run("unknown".into(), json!({})).await.is_err());
+    let listed = run("connector_list".into(), json!({})).await.unwrap();
+    assert_eq!(listed["connectors"], json!([]));
+}
+#[tokio::test]
+async fn a_running_bot_cannot_use_a_revoked_connector_or_gain_one_outside_its_starting_scope() {
+    let (a, run) = fixture(Access::Workspace, Some(vec!["gmail".into()]));
+    a.connectors
+        .store
+        .update("google", |entry| {
+            entry.fields.insert("access_token".into(), "fixture".into());
+        })
+        .unwrap();
+    a.connectors
+        .store
+        .update("gmail", |entry| {
+            entry.verified_at = Some("2026-11-28T00:00:00Z".into());
+        })
+        .unwrap();
+    assert_eq!(
+        run("connector_list".into(), json!({})).await.unwrap()["connectors"][0]["id"],
+        "gmail"
+    );
+    a.db.lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO bot_metadata(bot_id,connectors) VALUES('b',json_array('github'))",
+            [],
+        )
+        .unwrap();
+    for connector in ["gmail", "github"] {
+        let error = run("connector_tools".into(), json!({"connector":connector}))
+            .await
+            .unwrap_err();
+        assert_eq!(error, "This bot has not been given that connector");
+    }
+    assert_eq!(
+        run("connector_list".into(), json!({})).await.unwrap()["connectors"],
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn a_delegated_connector_request_and_its_approval_follow_the_entire_lineage() {
+    let (a, run) = fixture(Access::Workspace, Some(vec!["gmail".into()]));
+    a.db.lock()
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO bots(id,name,provider,project)
+                 VALUES('root','root','codex','/tmp'),('middle','middle','codex','/tmp');
+             INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
+                 VALUES('source','root','delegate','completed','source'),
+                       ('handoff','middle','delegate','completed','handoff');
+             INSERT INTO delegations(task_id,parent_task,from_bot,hops)
+                 VALUES('handoff','source','root',1),('t','handoff','middle',2);
+             INSERT INTO task_access(task_id,access,connectors,computer_use)
+                 SELECT id,'workspace',json_array('gmail'),0 FROM tasks;
+             INSERT INTO bot_metadata(bot_id,connectors)
+                 VALUES('root',json_array('gmail','github'));",
+        )
+        .unwrap();
+    let denied = "This bot has not been given that connector";
+    let pending = run("connector_request".into(), write()).await.unwrap();
+    assert_eq!(pending["status"], "pending_approval");
+    assert_eq!(
+        run("connector_tools".into(), json!({"connector":"github"}))
+            .await
+            .unwrap_err(),
+        denied
+    );
+
+    let Json(updated) = bot_config::patch(
+        State(a.clone()),
+        Path("root".into()),
+        Json(json!({"connectors":["github"]})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated["connectors"], json!(["github"]));
+    assert_eq!(
+        run("connector_request".into(), write()).await.unwrap_err(),
+        denied
+    );
+
+    let id = pending["action_id"].as_str().unwrap();
+    let card = approvals::in_thread(&a, &a.db.lock().unwrap(), "b", "")
+        .unwrap()
+        .into_iter()
+        .find(|card| card["id"] == id)
+        .unwrap();
+    a.shutting_down.store(true, Ordering::SeqCst);
+    let Json(done) = approvals::approve(
+        State(a),
+        Path(id.into()),
+        Json(
+            serde_json::from_value(json!({
+                "payload_hash":card["payload_hash"],
+                "always":false
+            }))
+            .unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(done["status"], "failed");
+    assert_eq!(done["result"]["error"], denied);
+}
+
+#[tokio::test]
+async fn widget_tools_follow_the_current_bot_permission() {
+    let tools = definitions(false, false, false, false);
+    assert!(tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|tool| { !widget_tool(tool["name"].as_str().unwrap()) }));
+    let (a, run) = fixture(Access::Workspace, None);
+    assert!(run("island_list".into(), json!({})).await.is_ok());
+    a.db.lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO bot_metadata(bot_id,widgets_enabled) VALUES('b',0)",
+            [],
+        )
+        .unwrap();
+    for name in [
+        "island_guide",
+        "island_list",
+        "island_read",
+        "island_save",
+        "island_patch_data",
+        "island_delete",
+    ] {
+        assert_eq!(
+            run(name.into(), json!({})).await.unwrap_err(),
+            "这个 Bot 未获准使用挂件"
+        );
+    }
+    a.db.lock().unwrap().execute_batch(
+        "UPDATE bot_metadata SET widgets_enabled=1 WHERE bot_id='b';
+         INSERT INTO bots(id,name,provider,project) VALUES('parent','parent','codex','/tmp');
+         INSERT INTO bot_metadata(bot_id,widgets_enabled) VALUES('parent',0);
+         INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
+             VALUES('source','parent','delegate','running','source');
+         INSERT INTO delegations(task_id,parent_task,from_bot,hops) VALUES('t','source','parent',1);",
+    ).unwrap();
+    assert_eq!(
+        run("island_list".into(), json!({})).await.unwrap_err(),
+        "这个 Bot 未获准使用挂件"
+    );
+}
+
+#[tokio::test]
+async fn a_stopped_task_cannot_use_its_remaining_tool_lease() {
+    let (a, run) = fixture(Access::Full, None);
+    a.db.lock()
+        .unwrap()
+        .execute("UPDATE tasks SET status='stopped'", [])
+        .unwrap();
+    assert!(run(
+        "routine_create".into(),
+        json!({"name":"late","schedule":"0 9 * * *","prompt":"work"})
+    )
+    .await
+    .is_err());
+    assert_eq!(
+        routines::list(&a.db.lock().unwrap(), "b").unwrap()["routines"],
+        json!([])
+    );
+}
+#[tokio::test]
+async fn controlled_calls_record_outcomes_without_arguments_or_responses() {
+    let (a, run) = fixture(Access::Workspace, Some(vec!["gmail".into()]));
+    run("routine_list".into(), json!({"secret":"never-log-this"}))
+        .await
+        .unwrap();
+    let pending = run("connector_request".into(), write()).await.unwrap();
+    assert!(
+        run("connector_tools".into(), json!({"connector":"forbidden"}))
+            .await
+            .is_err()
+    );
+    let c = a.db.lock().unwrap();
+    let rows: Vec<String> = c
+        .prepare("SELECT data FROM events WHERE kind='tool_result' ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let outcomes: Vec<Value> = rows
+        .iter()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(outcomes.len(), 3);
+    assert_eq!(outcomes[0]["status"], "succeeded");
+    assert_eq!(outcomes[1]["status"], "pending_approval");
+    assert_eq!(outcomes[1]["action_id"], pending["action_id"]);
+    assert_eq!(outcomes[2]["status"], "denied");
+    assert!(!rows.join("").contains("never-log-this"));
+    assert!(!rows.join("").contains("messages/send"));
+}
+#[tokio::test]
+async fn audit_storage_failure_refuses_unrecorded_work() {
+    let (a, run) = fixture(Access::Full, None);
+    a.db.lock().unwrap().execute_batch("CREATE TRIGGER fail_audit BEFORE INSERT ON events WHEN NEW.kind='tool_call' BEGIN SELECT RAISE(ABORT,'disk fixture'); END;").unwrap();
+    assert!(run(
+        "routine_create".into(),
+        json!({"name":"unrecorded","schedule":"0 9 * * *","prompt":"work"})
+    )
+    .await
+    .is_err());
+    assert!(a.storage_failed.load(Ordering::SeqCst));
+    assert_eq!(
+        routines::list(&a.db.lock().unwrap(), "b").unwrap()["routines"],
+        json!([])
+    );
+}
+#[tokio::test]
+async fn routines_are_managed_within_the_bot() {
+    let (_a, run) = fixture(Access::ReadOnly, None);
+    let made = run(
+        "routine_create".into(),
+        json!({"name":"晨报","schedule":"0 9 * * *","prompt":"看邮件"}),
+    )
+    .await
+    .unwrap();
+    assert!(run(
+        "routine_create".into(),
+        json!({"name":"坏的","schedule":"nope","prompt":"x"})
+    )
+    .await
+    .is_err());
+    assert_eq!(
+        run("routine_list".into(), json!({})).await.unwrap()["routines"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    run("routine_delete".into(), json!({"id":made["id"]}))
+        .await
+        .unwrap();
+    assert_eq!(
+        run("routine_list".into(), json!({})).await.unwrap()["routines"],
+        json!([])
+    );
+}
+#[tokio::test]
+async fn a_task_list_is_taken_whole_and_a_malformed_one_is_refused() {
+    let (_a, tools) = fixture(Access::ReadOnly, None);
+    let shown = tools(
+        "task_plan".into(),
+        json!({"steps":[{"text":"查","status":"completed"},{"text":"改","status":"in_progress"},{"text":"测","status":"pending"}]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(shown["status"], "shown");
+    let many: Vec<Value> = (0..13)
+        .map(|n| json!({"text":n.to_string(),"status":"pending"}))
+        .collect();
+    for bad in [
+        json!({}),
+        json!({"steps":[]}),
+        json!({"steps":[{"text":" ","status":"pending"}]}),
+        json!({"steps":[{"text":"查","status":"done"}]}),
+        json!({ "steps": many }),
+    ] {
+        assert!(tools("task_plan".into(), bad).await.is_err());
+    }
+}
+#[tokio::test]
+async fn a_read_only_bot_can_ask_and_a_bad_question_is_refused() {
+    let (a, tools) = fixture(Access::ReadOnly, None);
+    let question = json!({"question":"看什么比赛","options":["NBA","英超"],"multiple":true});
+    let asked = tools(
+        "ask_user".into(),
+        json!({"questions":[question, {"question":"关注谁"}]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(asked["status"], "asked");
+    let actions = approvals::in_thread(&a, &a.db.lock().unwrap(), "b", "").unwrap();
+    assert_eq!(actions[0]["connector"], "question");
+    assert_eq!(actions[0]["request"]["body"]["questions"][0], question);
+    assert_eq!(
+        actions[0]["request"]["body"]["questions"][1]["options"],
+        json!([])
+    );
+    for bad in [
+        json!({}),
+        json!({"questions":[]}),
+        json!({"questions":[{"question":" "}]}),
+        json!({"questions":[{"question":"密钥","secret":"weather key"}]}),
+        json!({"questions":[{"question":"密钥","secret":"KEY"}, {"question":"还有"}]}),
+    ] {
+        assert!(tools("ask_user".into(), bad).await.is_err());
+    }
+    let key = json!({"question":"天气服务的密钥","options":[],"multiple":false,"secret":"WEATHER_API_KEY"});
+    let result = tools("ask_user".into(), json!({ "questions": [key] })).await;
+    let after = approvals::in_thread(&a, &a.db.lock().unwrap(), "b", "").unwrap();
+    assert_eq!(result.unwrap()["status"], "asked");
+    assert_eq!(after[0]["request"]["body"]["questions"][0], key);
+}
+#[tokio::test]
+async fn ask_user_terminal_command_validates_and_normalizes() {
+    let (a, tools) = fixture(Access::Full, None);
+    let oversized = "a".repeat(4097);
+    for bad in [
+        json!({"questions":[{"question":"需要安装依赖","command":"   "}]}),
+        json!({"questions":[{"question":"需要安装依赖","command":oversized}]}),
+        json!({"questions":[{"question":"需要安装依赖","command":"sudo echo hi\rrm -rf /"}]}),
+        json!({"questions":[{"question":"需要安装依赖","command":"sudo \x1b[31mhi\x1b[0m"}]}),
+        json!({"questions":[{"question":"需要安装依赖","command":"sudo echo \u{202E}evil"}]}),
+        json!({"questions":[{"question":"需要安装依赖","command":concat!("sudo echo sk-ant-", "api03-1234567890abcdefghijklmnopqrstuvwxyz1234567890")}]}),
+        json!({"questions":[{"question":"需要安装依赖","cwd":"/tmp"}]}),
+        json!({"questions":[{"question":"需要安装依赖","command":"sudo brew install jq","cwd":"relative/dir"}]}),
+        json!({"questions":[{"question":"需要安装依赖","command":"sudo brew install jq","cwd":"/tmp\nrm -rf /"}]}),
+        json!({"questions":[{"question":"需要安装依赖","command":"sudo brew install jq","secret":"KEY"}]}),
+        json!({"questions":[{"question":"需要安装依赖","command":"sudo brew install jq"},{"question":"还有"}]}),
+    ] {
+        assert!(
+            tools("ask_user".into(), bad.clone()).await.is_err(),
+            "expected error for {bad}"
+        );
+    }
+    let asked = tools(
+        "ask_user".into(),
+        json!({
+            "questions": [{
+                "question": "需要在本机终端执行 sudo 安装 ripgrep",
+                "options": [],
+                "command": "  sudo brew install ripgrep\n  rg --version  ",
+                "cwd": "  /Users/demo/project  "
+            }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(asked["status"], "asked");
+    let actions = approvals::in_thread(&a, &a.db.lock().unwrap(), "b", "").unwrap();
+    assert_eq!(
+        actions[0]["request"]["body"]["questions"][0],
+        json!({
+            "question": "需要在本机终端执行 sudo 安装 ripgrep",
+            "options": [],
+            "multiple": false,
+            "command": "sudo brew install ripgrep\n  rg --version",
+            "cwd": "/Users/demo/project"
+        })
+    );
+}
+#[tokio::test]
+async fn islands_are_built_within_the_bot_even_when_read_only() {
+    let (_a, run) = fixture(Access::ReadOnly, None);
+    let made = run(
+        "island_save".into(),
+        json!({"name":"看板","code":"widget({ view: () => card({ title: '内容' }) })"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(made["preview"], "card · 内容");
+    let broken = run(
+        "island_save".into(),
+        json!({"name":"看板","code":"widget({ view: ({ data }) => text(data.x.y) })"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(broken.starts_with("widget.js:1 "), "{broken}");
+    let id = json!({"id":made["id"]});
+    assert_eq!(
+        run("island_read".into(), id.clone()).await.unwrap()["code"],
+        "widget({ view: () => card({ title: '内容' }) })"
+    );
+    assert_eq!(
+        run("island_list".into(), json!({})).await.unwrap()["islands"][0]["id"],
+        made["id"]
+    );
+    assert!(run("island_save".into(), json!({"name":"看板"}))
+        .await
+        .is_err());
+    run("island_delete".into(), id.clone()).await.unwrap();
+    assert!(run("island_read".into(), id).await.is_err());
+}
+#[tokio::test]
+async fn delegated_widget_previews_skip_private_github_sources() {
+    let (a, run) = fixture(Access::ReadOnly, None);
+    a.db()
+        .execute_batch(
+            "INSERT INTO bots(id,name,provider,project) VALUES('root','root','codex','/tmp');
+         INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
+             VALUES('source','root','delegate','completed','source');
+         INSERT INTO bot_github_repos(bot_id,repos) VALUES('root','[\"org/two\"]');
+         INSERT INTO delegations(task_id,parent_task,from_bot,hops) VALUES('t','source','root',1);",
+        )
+        .unwrap();
+    let saved = run(
+        "island_save".into(),
+        json!({
+            "name": "看板",
+            "code": "widget({ sources: { repo: { connector: 'github', get: '/repos/org/one' } }, view: ({ data }) => text(data.repo ? data.repo.name : 'Empty') })"
+        }),
+    ).await.unwrap();
+    assert_eq!(saved["empty_in_try_out"], json!(["repo"]));
+    assert!(saved.get("source_errors").is_none());
+    assert_eq!(saved["preview"], "text · Empty");
+}
+
+#[tokio::test]
+async fn a_widget_can_only_be_saved_with_the_apps_own_custom_connector() {
+    let (mut configured, _) = fixture(Access::ReadOnly, None);
+    let store = credentials::Store::memory();
+    store
+        .update("custom-0123456789ab", |entry| {
+            entry.fields.insert("name".into(), "Fixture".into());
+            entry
+                .fields
+                .insert("url".into(), "https://example.invalid/mcp".into());
+        })
+        .unwrap();
+    configured.connectors = Arc::new(connectors::Hub::new(store));
+    let run_configured = executor(
+        configured,
+        "b".into(),
+        "t".into(),
+        Access::ReadOnly,
+        None,
+        true,
+        None,
+    );
+
+    let (_, run_unconfigured) = fixture(Access::ReadOnly, None);
+    let widget = json!({
+        "name": "看板",
+        "code": "widget({ sources: { sample: { connector: 'custom-0123456789ab', get: '/sample' } }, view: () => text('Preview') })",
+    });
+    let error = run_unconfigured("island_save".into(), widget.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        "There is no connector custom-0123456789ab; connector_list names them"
+    );
+    let listed = run_unconfigured("island_list".into(), json!({}))
+        .await
+        .unwrap();
+    assert_eq!(listed["islands"], json!([]));
+
+    let saved = run_configured("island_save".into(), widget).await.unwrap();
+    assert!(saved["id"].is_string());
+    assert_eq!(saved["preview"], "text · Preview");
+    assert_eq!(saved["empty_in_try_out"], json!(["sample"]));
+}
+
+#[test]
+fn every_tool_declares_an_input_schema() {
+    assert_eq!(
+        definitions(false, false, false, true)
+            .as_array()
+            .unwrap()
+            .len(),
+        20
+    );
+    assert_eq!(
+        definitions(false, true, false, true)
+            .as_array()
+            .unwrap()
+            .len(),
+        33
+    );
+    let tools = definitions(true, true, false, true);
+    assert_eq!(tools.as_array().unwrap().len(), 48);
+    let ask = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "ask_user")
+        .unwrap();
+    let secret = ask
+        .pointer("/inputSchema/properties/questions/items/properties/secret/description")
+        .and_then(Value::as_str)
+        .unwrap();
+    // Windows bots may run PowerShell, which cannot `.` a shell file.
+    assert_eq!(secret.contains("PowerShell"), cfg!(windows));
+    for tool in tools.as_array().unwrap() {
+        assert_eq!(tool["inputSchema"]["type"], "object");
+        assert_eq!(tool["annotations"]["readOnlyHint"], true);
+    }
+}
+
+#[tokio::test]
+async fn an_offline_market_bot_cannot_fetch_sources_while_saving() {
+    let (a, run) = fixture(Access::ReadOnly, None);
+    a.db.lock().unwrap().execute(
+        "INSERT INTO market_bots(bot_id,listing_id,version,files,network) VALUES('b','fixture','1','[]',0)",
+        [],
+    ).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let code = format!(
+        "widget({{sources: {{x: {{get: 'https://{}/value'}}}}, view: ({{data, errors}}) => text(errors.x ?? data.x)}})",
+        listener.local_addr().unwrap()
+    );
+    let saved = run("island_save".into(), json!({"name":"离线", "code":code}))
+        .await
+        .unwrap();
+    assert_eq!(saved["source_errors"]["x"], "这个 Bot 不能联网");
+    assert_eq!(saved["preview"], "text · 这个 Bot 不能联网");
+    assert!(saved["id"].is_string());
+    assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+}
+
+#[tokio::test]
+async fn a_save_draws_every_state_and_presses_every_control_first() {
+    let (a, run) = fixture(Access::ReadOnly, None);
+    // No network in the try-out, so the source fails at once.
+    a.db.lock().unwrap().execute(
+        "INSERT INTO market_bots(bot_id,listing_id,version,files,network) VALUES('b','fixture','1','[]',0)",
+        [],
+    ).unwrap();
+    let source = "sources: { x: { get: 'https://example.invalid/v' } }";
+    for (code, want) in [
+        (
+            format!("widget({{ {source}, view: ({{ data }}) => text(data.x.length) }})"),
+            "The view fails before the sources answer",
+        ),
+        (
+            format!("widget({{ {source}, view: ({{ data, errors }}) => errors.x ? text(errors.x.y.z) : empty('读取中') }})"),
+            "The view fails when a source fails",
+        ),
+        (
+            "widget({ view: () => button('签到', () => nope()) })".into(),
+            "pressing button \"签到\" failed",
+        ),
+    ] {
+        let e = run("island_save".into(), json!({"name":"看板","code":code}))
+            .await
+            .unwrap_err();
+        assert!(e.contains(want), "{e}");
+    }
+    assert!(
+        run("island_list".into(), json!({})).await.unwrap()["islands"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    // The guide returned by `island_guide` passes the same try-out, while `island_save` stays compact.
+    let save_desc = definitions(false, false, false, true)
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "island_save")
+        .unwrap()["description"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        save_desc.len() < 1024,
+        "island_save description should stay under 1 KB, got {} bytes",
+        save_desc.len()
+    );
+    let guide = run("island_guide".into(), json!({})).await.unwrap()["guide"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for expected in [
+        "fold",
+        "lined",
+        "notes",
+        "clock",
+        "volume",
+        "bot_id",
+        "island_id",
+        "island_patch_data",
+    ] {
+        assert!(guide.contains(expected), "guide missing {expected}");
+    }
+    let marker = "示例：\n";
+    let start = guide.find(marker).unwrap() + marker.len();
+    let end = start + guide[start..].find("});").unwrap() + 3;
+    let saved = run(
+        "island_save".into(),
+        json!({"name":"账单","code":&guide[start..end]}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        saved["preview"].as_str().unwrap().contains("读不到账单"),
+        "{saved}"
+    );
+    let board_saved = run(
+        "island_save".into(),
+        json!({
+            "name": "棋盘",
+            "code": "let at = [0, 0]; widget({ view: () => board({ rows: 3, cols: 3, grid: 'squares', pieces: [{ at, tone: 'dark', label: 'X' }], press: p => { at = p; } }) });"
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        board_saved["preview"].as_str().unwrap().contains("draw"),
+        "{board_saved}"
+    );
+
+    // `island_patch_data` updates kept data without rewriting JS or changing version.
+    let patched = run(
+        "island_patch_data".into(),
+        json!({"id": saved["id"], "patch": {"score": 10}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(patched["ok"], true);
+    assert_eq!(patched["id"], saved["id"]);
+    assert_eq!(patched["data_version"].as_str().unwrap().len(), 16);
+    assert_eq!(
+        run("island_read".into(), json!({"id": saved["id"]}))
+            .await
+            .unwrap()["data"],
+        json!({"score": 10})
+    );
+}
+
+#[tokio::test]
+async fn island_read_enforces_widget_context_mention_and_bot_isolation() {
+    let (a, run) = fixture(Access::ReadOnly, None);
+    let (mentioned_id, unmentioned_id) = {
+        let c = a.db.lock().unwrap();
+        c.execute(
+            "INSERT INTO bots(id,name,provider,project) VALUES('other','Other','codex','/tmp')",
+            [],
+        )
+        .unwrap();
+        let w1 = islands::save(
+            &a,
+            &c,
+            "other",
+            None,
+            "公开看板",
+            "widget({ view: () => empty('one') })",
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let w2 = islands::save(
+            &a,
+            &c,
+            "other",
+            None,
+            "私密看板",
+            "widget({ view: () => empty('two') })",
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        (w1, w2)
+    };
+    // Without widget_context mentioning w1 on task 't', cross-bot island_read is rejected.
+    assert!(run("island_read".into(), json!({"id": mentioned_id}))
+        .await
+        .is_err());
+
+    // Record validated widget_context mentioning only w1 for task 't'.
+    a.db.lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason,origin)
+             VALUES('m1','b','r1','t',?1,'new','first','user')",
+            [json!({"widget_context":[{"id": mentioned_id}]}).to_string()],
+        )
+        .unwrap();
+
+    // Mentioned personal-to-personal cross-bot read succeeds; unmentioned UUID stays blocked.
+    let cross = run("island_read".into(), json!({"id": mentioned_id}))
+        .await
+        .unwrap();
+    assert_eq!(cross["owner_bot_id"], "other");
+    assert_eq!(cross["owned_by_self"], false);
+    assert!(run("island_read".into(), json!({"id": unmentioned_id}))
+        .await
+        .is_err());
+
+    // Marking target owner as a market bot blocks cross-bot read even with the mention.
+    a.db.lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO market_bots(bot_id,listing_id,version,files,network) VALUES('other','pkg','1','[]',1)",
+            [],
+        )
+        .unwrap();
+    assert!(run("island_read".into(), json!({"id": mentioned_id}))
+        .await
+        .is_err());
+}
+
+#[test]
+fn what_was_read_follows_a_move() {
+    let mut read: std::collections::HashMap<String, String> = [
+        ("mine/a/x.md", "1"),
+        ("mine/a/b/y.md", "2"),
+        ("mine/ab.md", "3"),
+        ("company/a/x.md", "4"),
+    ]
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .into();
+    reread(&mut read, "mine/a", "mine/归档/a 2");
+    reread(&mut read, "company/a/x.md", "company/a/z.md");
+    let mut keys: Vec<&str> = read.keys().map(String::as_str).collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            "company/a/z.md",
+            "mine/ab.md",
+            "mine/归档/a 2/b/y.md",
+            "mine/归档/a 2/x.md"
+        ]
+    );
+    assert_eq!(read["mine/归档/a 2/b/y.md"], "2");
+}
+
+#[tokio::test]
+async fn github_requests_stay_inside_every_lineage_bot_s_chosen_repositories() {
+    let (a, _) = fixture(Access::Workspace, None);
+    let get = |path: &str| ConnectorRequest {
+        connector: "github".into(),
+        method: "GET".into(),
+        path: path.into(),
+        query: Default::default(),
+        body: None,
+    };
+    let open = |a: &App, path: &str| repos_open(&a.db.lock().unwrap(), "t", &get(path));
+    assert!(
+        open(&a, "/search/code").is_ok(),
+        "no choice is every repository"
+    );
+
+    let patch = |bot: &str, repos: Value| {
+        bot_config::patch(
+            State(a.clone()),
+            Path(bot.into()),
+            Json(json!({"github_repos": repos})),
+        )
+    };
+    assert!(patch("b", json!(["org/../x"])).await.is_err());
+    let many: Vec<String> = (0..1001).map(|i| format!("org/r{i}")).collect();
+    assert!(patch("b", json!(many)).await.is_err());
+    assert!(patch("b", json!(many[..1000])).await.is_ok());
+    let Json(bot) = patch("b", json!(["Org/One", "org/one", "org/two"]))
+        .await
+        .unwrap();
+    assert_eq!(bot["github_repos"], json!(["Org/One", "org/two"]));
+    assert!(open(&a, "/repos/org/one/pulls").is_ok());
+    assert!(open(&a, "/repos/ORG/TWO").is_ok());
+    for refused in [
+        "/repos/org/three/pulls",
+        "/repos/org",
+        "/search/code",
+        "/graphql",
+        "/user/repos",
+    ] {
+        assert!(open(&a, refused).is_err(), "{refused}");
+    }
+    let mail = ConnectorRequest {
+        connector: "gmail".into(),
+        ..get("/anything")
+    };
+    assert!(repos_open(&a.db.lock().unwrap(), "t", &mail).is_ok());
+
+    // A Bot that handed the work over narrows it further.
+    a.db.lock()
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO bots(id,name,provider,project) VALUES('root','root','codex','/tmp');
+             INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
+                 VALUES('source','root','delegate','completed','source');
+             INSERT INTO delegations(task_id,parent_task,from_bot,hops) VALUES('t','source','root',1);",
+        )
+        .unwrap();
+    let _ = patch("root", json!(["org/two"])).await.unwrap();
+    assert!(open(&a, "/repos/org/one/pulls").is_err());
+    assert!(open(&a, "/repos/org/two/pulls").is_ok());
+
+    let Json(bot) = patch("b", Value::Null).await.unwrap();
+    assert_eq!(bot["github_repos"], Value::Null);
+    assert!(
+        open(&a, "/repos/org/one/pulls").is_err(),
+        "the delegating Bot still narrows it"
+    );
+    let _ = patch("root", json!([])).await.unwrap();
+    assert!(open(&a, "/repos/org/two/pulls")
+        .unwrap_err()
+        .contains("没有可用的 GitHub 仓库"));
+}
+#[tokio::test]
+async fn a_file_goes_into_a_request_byte_for_byte_without_the_model_copying_it() {
+    use base64::Engine;
+    let (a, run) = fixture(Access::Workspace, None);
+    let d = tempfile::tempdir().unwrap();
+    a.db.lock()
+        .unwrap()
+        .execute("UPDATE bots SET project=?1", [d.path().to_str().unwrap()])
+        .unwrap();
+    let picture: Vec<u8> = (0..=255u8).cycle().take(9080).collect();
+    std::fs::create_dir(d.path().join("assets")).unwrap();
+    std::fs::write(d.path().join("assets/badge.png"), &picture).unwrap();
+    let upload = |files: Value| {
+        json!({"connector":"gmail","method":"POST","path":"/users/me/messages/send",
+            "body":{"message":{"subject":"badge"}},"files":files})
+    };
+    let reply = run(
+        "connector_request".into(),
+        upload(json!({"/message/raw":"assets/badge.png"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply["status"], "pending_approval");
+    let stored: String =
+        a.db.lock()
+            .unwrap()
+            .query_row("SELECT request FROM connector_actions", [], |r| r.get(0))
+            .unwrap();
+    let stored: Value = serde_json::from_str(&stored).unwrap();
+    assert_eq!(stored["body"]["message"]["subject"], "badge");
+    let sent = base64::engine::general_purpose::STANDARD
+        .decode(stored["body"]["message"]["raw"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(sent, picture);
+    assert!(stored.get("files").is_none());
+    // API projections show filename, size and sha256 instead of raw base64.
+    let waiting = approvals::waiting_actions(&a, &a.db.lock().unwrap()).unwrap();
+    assert_eq!(waiting.len(), 1);
+    let shown = waiting[0]["request"]["body"]["message"]["raw"]
+        .as_str()
+        .unwrap();
+    assert!(shown.starts_with("badge.png (8.9 KB, sha256:"), "{shown}");
+    assert!(shown.len() < 80, "waiting list must not ship raw base64");
+    assert_eq!(waiting[0]["attached_files"], json!(["/body/message/raw"]));
+    // Only the Bot's own files, at a place in the body.
+    for files in [
+        json!({"/raw":"../secret"}),
+        json!({"raw":"assets/badge.png"}),
+        json!({"/raw":"missing.png"}),
+    ] {
+        assert!(run("connector_request".into(), upload(files))
+            .await
+            .is_err());
+    }
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn a_downloaded_file_is_saved_whole_inside_the_folder_and_never_read_as_text() {
+    use axum::{routing::get, Router};
+    let (a, run) = fixture(Access::Workspace, None);
+    let d = tempfile::tempdir().unwrap();
+    let project = d.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    a.db.lock()
+        .unwrap()
+        .execute("UPDATE bots SET project=?1", [project.to_str().unwrap()])
+        .unwrap();
+    a.connectors
+        .store
+        .update("google", |entry| {
+            entry.fields.insert("access_token".into(), "fixture".into());
+            entry.fields.insert("expires_at".into(), "0".into());
+        })
+        .unwrap();
+    let pdf: Vec<u8> = b"%PDF-1.7\n"
+        .iter()
+        .copied()
+        .chain((0..=255u8).cycle().take(70_000))
+        .collect();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    a.connectors
+        .oauth_test_base(format!("http://{}", listener.local_addr().unwrap()));
+    let body = pdf.clone();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let held = {
+        let (started, release) = (started.clone(), release.clone());
+        move || async move {
+            started.notify_one();
+            release.notified().await;
+            b"sample report"
+        }
+    };
+    let upstream = Router::new()
+        .route(
+            "/files/f",
+            get(move || async move { ([("content-type", "application/pdf")], body) }),
+        )
+        .route("/files/held", get(held));
+    tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let request = |method: &str, save_to: &str| {
+        let mut request = json!({"connector":"drive","method":method,"path":"/files/f"});
+        if !save_to.is_empty() {
+            request["save_to"] = save_to.into();
+        }
+        request
+    };
+    // Without save_to the Bot hears what came, not the bytes decoded as text.
+    let reply = run("connector_request".into(), request("GET", ""))
+        .await
+        .unwrap();
+    let note = reply["data"].as_str().unwrap();
+    assert!(
+        note.contains("application/pdf") && note.contains("save_to"),
+        "{note}"
+    );
+    // With it the bytes land whole, in folders made on the way.
+    let reply = run("connector_request".into(), request("GET", "下载/报告.pdf"))
+        .await
+        .unwrap();
+    assert_eq!(reply["bytes"], pdf.len());
+    assert_eq!(reply["content_type"], "application/pdf");
+    assert!(reply["saved"].as_str().unwrap().ends_with("下载/报告.pdf"));
+    assert_eq!(std::fs::read(project.join("下载/报告.pdf")).unwrap(), pdf);
+    // A link already at the name is replaced, never written through.
+    std::fs::write(d.path().join("outside.pdf"), "kept").unwrap();
+    std::os::unix::fs::symlink(d.path().join("outside.pdf"), project.join("link.pdf")).unwrap();
+    run("connector_request".into(), request("GET", "link.pdf"))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(project.join("link.pdf")).unwrap(), pdf);
+    assert_eq!(
+        std::fs::read(d.path().join("outside.pdf")).unwrap(),
+        b"kept"
+    );
+    // Nothing out of the folder, through a linked folder, or on a write.
+    std::os::unix::fs::symlink(d.path(), project.join("out")).unwrap();
+    for (method, path) in [
+        ("GET", "../escape.pdf"),
+        ("GET", "out/escape.pdf"),
+        ("GET", d.path().join("escape.pdf").to_str().unwrap()),
+        ("POST", "escape.pdf"),
+    ] {
+        assert!(run("connector_request".into(), request(method, path))
+            .await
+            .is_err());
+    }
+    assert!(!d.path().join("escape.pdf").exists());
+    assert!(!project.join("escape.pdf").exists());
+    // Managed storage is off-limits even on a case-insensitive volume.
+    for path in [".genmubot/secrets.env", ".GENMUBOT/secrets.env"] {
+        assert!(run("connector_request".into(), request("GET", path))
+            .await
+            .unwrap_err()
+            .contains(".genmubot is managed"));
+    }
+    std::fs::write(project.join("keep.txt"), b"original").unwrap();
+    std::os::unix::fs::symlink(project.join("keep.txt"), project.join("alias.pdf")).unwrap();
+    run(
+        "connector_request".into(),
+        request("GET", project.join("alias.pdf").to_str().unwrap()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        std::fs::read(project.join("keep.txt")).unwrap(),
+        b"original"
+    );
+    assert_eq!(std::fs::read(project.join("alias.pdf")).unwrap(), pdf);
+
+    let pending = tokio::spawn(run(
+        "connector_request".into(),
+        json!({"connector":"drive","method":"GET","path":"/files/held","save_to":"stopped.pdf"}),
+    ));
+    tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    a.db()
+        .execute("UPDATE tasks SET status='stopped' WHERE id='t'", [])
+        .unwrap();
+    release.notify_one();
+    assert_eq!(
+        pending.await.unwrap().unwrap_err(),
+        "This task is no longer running"
+    );
+    assert!(!project.join("stopped.pdf").exists());
+}
+
+/// git for a test's own repositories, as a person runs it, without their settings.
+fn person_git(dir: &std::path::Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.com")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.com")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// GitHub's REST for org/app: the repository, whose default branch is main, and a PR it opens.
+async fn github_api(a: &App) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    a.connectors
+        .oauth_test_base(format!("http://{}", listener.local_addr().unwrap()));
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 8192];
+            let n = stream.read(&mut request).await.unwrap();
+            let (status, body) = if request[..n].starts_with(b"POST /repos/org/app/pulls ") {
+                (
+                    "201 Created",
+                    r#"{"html_url":"https://github.com/org/app/pull/7","number":7}"#,
+                )
+            } else {
+                (
+                    "200 OK",
+                    r#"{"id":123,"full_name":"org/app","default_branch":"main"}"#,
+                )
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+}
+
+#[tokio::test]
+async fn a_bot_clones_and_pushes_with_git_without_the_token_or_its_own_hooks() {
+    const TOKEN: &str = "ghs_never_shown";
+    let (a, run) = fixture(Access::Workspace, None);
+    let d = tempfile::tempdir().unwrap();
+    let (remotes, project, seed) = (
+        d.path().join("remotes"),
+        d.path().join("project"),
+        d.path().join("seed"),
+    );
+    for dir in [remotes.join("org"), project.clone(), seed.clone()] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let origin = remotes.join("org/app.git");
+    let elsewhere = remotes.join("org/else.git");
+    for bare in [&origin, &elsewhere] {
+        person_git(d.path(), &["init", "-q", "--bare", bare.to_str().unwrap()]);
+    }
+    person_git(&seed, &["init", "-q", "-b", "main"]);
+    std::fs::write(seed.join("README.md"), "app\n").unwrap();
+    person_git(&seed, &["add", "."]);
+    person_git(&seed, &["commit", "-qm", "start"]);
+    person_git(&seed, &["push", "-q", origin.to_str().unwrap(), "main"]);
+    a.db.lock()
+        .unwrap()
+        .execute_batch(&format!(
+            "UPDATE bots SET project='{}' WHERE id='b';
+             INSERT INTO task_access(task_id,access,connectors,computer_use) VALUES('t','workspace',NULL,0);",
+            project.display()
+        ))
+        .unwrap();
+    *a.connectors.test_git.lock().unwrap() = Some(remotes.display().to_string());
+    a.connectors
+        .store
+        .update("github", |e| {
+            e.fields.insert("access_token".into(), TOKEN.into());
+            e.fields.insert("expires_at".into(), "0".into());
+        })
+        .unwrap();
+    github_api(&a).await;
+
+    let cloned = run("github_clone".into(), json!({"repo":"org/app"}))
+        .await
+        .unwrap();
+    assert!(!cloned.to_string().contains(TOKEN));
+    let path = cloned["path"].as_str().unwrap().to_owned();
+    let folder = PathBuf::from(&path);
+    let config = std::fs::read_to_string(folder.join(".git/config")).unwrap();
+    assert!(
+        !config.contains(TOKEN) && !config.to_lowercase().contains("extraheader"),
+        "{config}"
+    );
+    assert!(run("github_clone".into(), json!({"repo":"org/app"}))
+        .await
+        .unwrap_err()
+        .contains("已经有了"));
+
+    // The Bot commits on a branch, points its clone elsewhere, and plants what would run here.
+    let ran = d.path().join("ran");
+    person_git(&folder, &["checkout", "-q", "-b", "feat"]);
+    std::fs::write(folder.join("notes.md"), "notes\n").unwrap();
+    person_git(&folder, &["add", "."]);
+    person_git(&folder, &["commit", "-qm", "feat: add notes"]);
+    person_git(
+        &folder,
+        &["remote", "set-url", "origin", elsewhere.to_str().unwrap()],
+    );
+    let touch = format!("#!/bin/sh\ntouch '{}'\n", ran.display());
+    for hook in [
+        "pre-push",
+        "post-checkout",
+        "reference-transaction",
+        "pre-receive",
+    ] {
+        let file = folder.join(".git/hooks").join(hook);
+        std::fs::write(&file, &touch).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+    }
+    person_git(
+        &folder,
+        &[
+            "config",
+            "core.fsmonitor",
+            &format!("touch '{}'", ran.display()),
+        ],
+    );
+
+    let push = |branch: &str, path: &str| {
+        run(
+            "github_push".into(),
+            json!({"path":path,"branch":branch,"title":"Add notes"}),
+        )
+    };
+    assert!(push("main", &path).await.unwrap_err().contains("默认分支"));
+    assert!(push("MAIN", &path).await.unwrap_err().contains("默认分支"));
+    let unrecorded = project.join("mine");
+    std::fs::create_dir(&unrecorded).unwrap();
+    person_git(&unrecorded, &["init", "-q"]);
+    assert!(push("feat", unrecorded.to_str().unwrap())
+        .await
+        .unwrap_err()
+        .contains("github_clone"));
+    // Only the dedicated tool can submit the exact push.
+    assert!(run(
+        "connector_request".into(),
+        json!({"connector":"github","method":"PUSH","path":"/repos/org/app/git/refs/heads/feat",
+               "body":{"repo":"org/app","branch":"feat","folder":path,"commit":"0"}})
+    )
+    .await
+    .is_err());
+    a.db.lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO bot_github_repos(bot_id,repos) VALUES('b','[\"org/else\"]')",
+            [],
+        )
+        .unwrap();
+    assert!(push("feat", &path)
+        .await
+        .unwrap_err()
+        .contains("不在 GitHub 授权范围内"));
+    a.db.lock()
+        .unwrap()
+        .execute("DELETE FROM bot_github_repos", [])
+        .unwrap();
+
+    let pending = push("feat", "app").await.unwrap();
+    assert_eq!(pending["status"], "pending_approval");
+    let id = pending["action_id"].as_str().unwrap();
+    let card = approvals::in_thread(&a, &a.db.lock().unwrap(), "b", "")
+        .unwrap()
+        .into_iter()
+        .find(|card| card["id"] == id)
+        .unwrap();
+    let body = &card["request"]["body"];
+    assert_eq!(body["repo"], "org/app");
+    assert_eq!(body["branch"], "feat");
+    assert!(body["commits"][0]
+        .as_str()
+        .unwrap()
+        .ends_with(" feat: add notes"));
+    assert_eq!(body["commits"].as_array().unwrap().len(), 1);
+    assert_eq!(body["files"], json!(["notes.md +1 -0"]));
+    assert!(body["changes"].as_str().unwrap().contains("1 file changed"));
+    assert_eq!(body["pull_request"]["title"], "Add notes");
+
+    let request = serde_json::from_value(card["request"].clone()).unwrap();
+    let task = card["task_id"].as_str().unwrap();
+    let denied = git::push(&a, task, &request, || {
+        Err("fixture permission changed".into())
+    })
+    .await;
+    assert_eq!(denied.unwrap_err(), "fixture permission changed");
+    assert!(person_git(&origin, &["branch", "--list", "feat"]).is_empty());
+
+    let Json(done) = approvals::approve(
+        State(a.clone()),
+        Path(id.into()),
+        Json(serde_json::from_value(json!({"payload_hash":card["payload_hash"]})).unwrap()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(done["status"], "executed", "{done}");
+    assert!(!done.to_string().contains(TOKEN));
+    assert_eq!(done["result"]["pushed"]["branch"], "feat");
+    assert_eq!(
+        person_git(&origin, &["rev-parse", "refs/heads/feat"]),
+        body["commit"].as_str().unwrap()
+    );
+    assert!(person_git(&elsewhere, &["branch", "--list"]).is_empty());
+    assert!(
+        !ran.exists(),
+        "the Bot's hook or fsmonitor ran on the server"
+    );
+
+    person_git(
+        &folder,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "branch",
+            "automatic",
+        ],
+    );
+    approvals::set_mode(&a.db(), "b", "never").unwrap();
+    let submitted = push("automatic", "app").await.unwrap();
+    assert_eq!(submitted["status"], "approved");
+    let automatic = submitted["action_id"].as_str().unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        loop {
+            let status: String = a
+                .db()
+                .query_row(
+                    "SELECT status FROM connector_actions WHERE id=?1",
+                    [automatic],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            if status != "approved" {
+                assert_eq!(status, "executed");
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        person_git(&origin, &["rev-parse", "refs/heads/automatic"]),
+        body["commit"].as_str().unwrap()
+    );
+    assert!(approvals::in_thread(&a, &a.db(), "b", "")
+        .unwrap()
+        .iter()
+        .all(|action| action["id"] != automatic));
+    assert_eq!(
+        push("automatic", "app").await.unwrap()["action_id"],
+        automatic
+    );
+
+    // Nor can it hand the server objects of another repository on this machine.
+    std::fs::write(
+        folder.join(".git/objects/info/alternates"),
+        format!("{}/objects\n", elsewhere.display()),
+    )
+    .unwrap();
+    assert!(push("feat", &path).await.unwrap_err().contains("推不了"));
+}
+
+#[tokio::test]
+async fn editing_another_bots_outputs_requires_memory_sync_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let other_ws = dir.path().join("other-bot");
+    std::fs::create_dir_all(other_ws.join("outputs")).unwrap();
+    std::fs::write(other_ws.join("MEMORY.md"), "产品术语：始终称「幻梦助手」。").unwrap();
+    std::fs::write(other_ws.join("AGENTS.md"), "你是官网维护 Bot，语气简洁。").unwrap();
+    std::fs::write(other_ws.join("outputs/brief.md"), "旧版简介").unwrap();
+
+    let (a, run) = fixture(Access::Full, None);
+    {
+        let c = a.db();
+        c.execute(
+            "INSERT INTO bots(id,name,provider,project) VALUES('other','官网Bot','codex',?1)",
+            [other_ws.to_str().unwrap()],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO managed_bot_workspaces(bot_id,project) VALUES('other',?1)",
+            [other_ws.to_str().unwrap()],
+        )
+        .unwrap();
+    }
+
+    // Path A: first blind write to another Bot's outputs is blocked and returns that Bot's memory.
+    let err = run(
+        "space_write".into(),
+        json!({"path": "bots/other/outputs/brief.md", "text": "新版简介"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.contains("幻梦助手") && err.contains("官网维护 Bot"),
+        "expected owner memory alignment prompt, got: {err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(other_ws.join("outputs/brief.md")).unwrap(),
+        "旧版简介"
+    );
+
+    // Retrying after receiving the owner Bot's memory succeeds.
+    run(
+        "space_write".into(),
+        json!({"path": "bots/other/outputs/brief.md", "text": "幻梦助手新版简介"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(other_ws.join("outputs/brief.md")).unwrap(),
+        "幻梦助手新版简介"
+    );
+
+    // Path B: on a fresh turn, reading the other Bot's outputs first injects `owner_memory`
+    // and allows editing on the first write without being blocked.
+    a.db()
+        .execute(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t2','b','p2','running','k2')",
+            [],
+        )
+        .unwrap();
+    let run2 = executor(
+        a.clone(),
+        "b".into(),
+        "t2".into(),
+        Access::Full,
+        None,
+        true,
+        None,
+    );
+    let read = run2(
+        "space_read".into(),
+        json!({"path": "bots/other/outputs/brief.md"}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        read["owner_memory"][0]["memory"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("幻梦助手"),
+        "expected owner_memory in space_read: {read}"
+    );
+    run2(
+        "space_write".into(),
+        json!({"path": "bots/other/outputs/brief.md", "text": "幻梦助手二版简介"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(other_ws.join("outputs/brief.md")).unwrap(),
+        "幻梦助手二版简介"
+    );
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+    /// Delegated task capabilities (`connectors_for_task` and `widgets_for_task`) are
+    /// monotonically narrowed across the delegation lineage: a child bot can never gain a
+    /// connector or widget capability that any ancestor in its delegation chain lacks.
+    #[test]
+    fn delegated_connectors_and_widgets_never_exceed_lineage_intersection(
+        depth in 1usize..=4usize,
+        connector_masks in proptest::collection::vec(0u8..=7u8, 4),
+        widget_flags in proptest::collection::vec(proptest::prelude::any::<bool>(), 4),
+    ) {
+        let all_conns = ["github", "gmail", "slack"];
+        let c = Connection::open_in_memory().unwrap();
+        crate::init_db(&c).unwrap();
+        let a = crate::solo_app();
+
+        for i in 0..depth {
+            let bot_id = format!("bot-{i}");
+            let task_id = format!("task-{i}");
+            c.execute(
+                "INSERT INTO bots(id,name,provider,project) VALUES(?1,?1,'claude','')",
+                [&bot_id],
+            )
+            .unwrap();
+            let chosen: Vec<&str> = all_conns
+                .iter()
+                .enumerate()
+                .filter(|(bit, _)| (connector_masks[i] & (1u8 << (*bit as u8))) != 0)
+                .map(|(_, name)| *name)
+                .collect();
+            let widgets = if widget_flags[i] { 1 } else { 0 };
+            c.execute(
+                "INSERT INTO bot_metadata(bot_id,connectors,widgets_enabled) VALUES(?1,?2,?3)",
+                params![&bot_id, json!(chosen).to_string(), widgets],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES(?1,?2,'p','running',?1)",
+                params![&task_id, &bot_id],
+            )
+            .unwrap();
+            if i > 0 {
+                let parent_task = format!("task-{}", i - 1);
+                let parent_bot = format!("bot-{}", i - 1);
+                c.execute(
+                    "INSERT INTO delegations(task_id,parent_task,from_bot,hops) VALUES(?1,?2,?3,?4)",
+                    params![&task_id, &parent_task, &parent_bot, i as i64],
+                )
+                .unwrap();
+            }
+        }
+
+        let leaf_task = format!("task-{}", depth - 1);
+        let expected_mask = (0..depth).fold(7u8, |acc, i| acc & connector_masks[i]);
+        let expected_conns: Vec<String> = all_conns
+            .iter()
+            .enumerate()
+            .filter(|(bit, _)| (expected_mask & (1u8 << (*bit as u8))) != 0)
+            .map(|(_, name)| (*name).to_owned())
+            .collect();
+        let mut actual_conns = connectors_for_task(&a, &c, &leaf_task, None)
+            .unwrap()
+            .unwrap_or_default();
+        actual_conns.sort();
+        proptest::prop_assert_eq!(actual_conns, expected_conns);
+
+        let expected_widgets = (0..depth).all(|i| widget_flags[i]);
+        proptest::prop_assert_eq!(widgets_for_task(&c, &leaf_task), expected_widgets);
+    }
+}

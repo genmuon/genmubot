@@ -1,0 +1,775 @@
+//! The small pieces more than one screen draws: Spinner, ThinkingDots, ProgressBar,
+//! StatGroup, Tooltip, Toast, Slider, Textarea, ResizeHandle and Scrollbar.
+use crate::theme::FocusHalo as _;
+use rune::{Color, Cycle, Drag, Easing, El, Icon, LoopKind, LoopSpec, Phase, Spring, TextEdit};
+use rune::{col, el, row, text};
+use rune_kit::Kit;
+
+use crate::model::State;
+use crate::theme::{font, line, tnum};
+
+/// --ui-motion-fast: hover and colour, 160ms.
+pub(crate) fn fast() -> Spring {
+    Spring::from_motion(0.16, 0.0)
+}
+
+static RING: Icon = Icon {
+    name: "gm-spinner-ring",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="2" fill="none"/>"#,
+};
+static ARC: Icon = Icon {
+    name: "gm-spinner-arc",
+    view: 16.0,
+    body: r#"<path d="M8 2A6 6 0 0 1 13.258 10.89" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/>"#,
+};
+
+/// Spinner.tsx: a ring turning every 900ms in the theme colour (flow.css `.ui-spin`), sized like
+/// an icon (14, 16, 20). Hidden from readers; the caller's status says what is loading. Reduced
+/// motion holds it still (the loop's first pose).
+pub fn spinner(k: &Kit, size: f32) -> El {
+    let ink = k.c.bg_accent;
+    el().size(size, size)
+        .a11y_hidden()
+        .child(
+            rune::icon(&RING, size)
+                .absolute(0.0, 0.0)
+                .color(ink)
+                .opacity(0.2),
+        )
+        .child(
+            rune::icon(&ARC, size)
+                .absolute(0.0, 0.0)
+                .color(ink)
+                .looping(LoopSpec::rotation(0.9)),
+        )
+}
+
+/// Apple's activity indicator: eight spokes round a hole, the lead one solid and the rest
+/// fading behind it.
+static SPOKES: Icon = Icon {
+    name: "gm-activity-spokes",
+    view: 16.0,
+    body: r#"<line x1="8.00" y1="4.40" x2="8.00" y2="1.40" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-opacity="1.00"/>
+        <line x1="10.55" y1="5.45" x2="12.67" y2="3.33" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-opacity="0.23"/>
+        <line x1="11.60" y1="8.00" x2="14.60" y2="8.00" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-opacity="0.34"/>
+        <line x1="10.55" y1="10.55" x2="12.67" y2="12.67" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-opacity="0.45"/>
+        <line x1="8.00" y1="11.60" x2="8.00" y2="14.60" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-opacity="0.56"/>
+        <line x1="5.45" y1="10.55" x2="3.33" y2="12.67" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-opacity="0.67"/>
+        <line x1="4.40" y1="8.00" x2="1.40" y2="8.00" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-opacity="0.78"/>
+        <line x1="5.45" y1="5.45" x2="3.33" y2="3.33" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-opacity="0.89"/>"#,
+};
+
+/// A Bot at work, in a row of text: [`SPOKES`] in the accent's ink at full strength, turning once
+/// a second, so it reads on a pale glass card where [`spinner`]'s tinted ring fades out. Hidden
+/// from readers; reduced motion holds it still.
+pub(crate) fn activity(k: &Kit, size: f32) -> El {
+    rune::icon(&SPOKES, size)
+        .color(k.c.text_accent)
+        .a11y_hidden()
+        .looping(LoopSpec::rotation(1.0))
+}
+
+/// A thinking dot's hop: up 4pt at 40% of the 1.6s scene and down again by 53%.
+static HOP: [[f32; 2]; 5] = [[0.0, 0.0], [0.2, 0.0], [0.4, 1.0], [0.53, 0.0], [1.0, 0.0]];
+/// The same keyframes' opacity.
+static GLOW: [(f32, f32); 6] = [
+    (0.0, 0.35),
+    (0.2, 0.6),
+    (0.4, 1.0),
+    (0.53, 0.8),
+    (0.66, 0.35),
+    (1.0, 0.35),
+];
+/// `[data-nap]`: the cat's z's rise 3pt and brighten at 45% of 2.4s.
+static NAP_HOP: [[f32; 2]; 3] = [[0.0, 0.0], [0.45, 1.0], [1.0, 0.0]];
+static NAP_GLOW: [(f32, f32); 3] = [(0.0, 0.2), (0.45, 1.0), (1.0, 0.2)];
+
+/// ThinkingDots: three 6pt accent squares (corner 2, gap 5, 20 tall) hopping one after another,
+/// 160ms apart, or the cat's three z's. Rune scales uniformly, so the squash and stretch is left
+/// out; the hop and the glow are kept. Reduced motion shows them still.
+pub(crate) fn thinking_dots(k: &Kit, nap: bool, reduced: bool) -> El {
+    let accent = k.c.bg_accent;
+    let (period, delay, lift) = if nap {
+        (2.4, 0.5, 3.0)
+    } else {
+        (1.6, 0.16, 4.0)
+    };
+    let mut dots = row()
+        .key(if nap { "thinking-nap" } else { "thinking-dots" })
+        .h(20.0)
+        .gap(if nap { 3.0 } else { 5.0 })
+        .center_y()
+        .a11y_hidden();
+    for i in 0..3 {
+        let (mark, height) = if nap {
+            (
+                text("z")
+                    .font(font(k, 14.0, 700.0))
+                    .color(accent)
+                    .key(format!("dot-{i}")),
+                line(k, 14.0) * 1.4,
+            )
+        } else {
+            (
+                el().key(format!("dot-{i}"))
+                    .size(6.0, 6.0)
+                    .radius(crate::theme::radius::PILL)
+                    .fill(accent),
+                6.0,
+            )
+        };
+        if reduced {
+            dots = dots.child(mark);
+            continue;
+        }
+        let mark = mark.cycle(Cycle {
+            period,
+            phase: i as f32 * delay / period,
+            stops: if nap { &NAP_GLOW } else { &GLOW },
+            still: 1.0,
+            fps: 30.0,
+        });
+        let hop = LoopSpec {
+            period: f64::from(period),
+            delay: f64::from(i as f32 * delay),
+            kind: LoopKind::SlideEased {
+                from: [0.0, 0.0],
+                to: [0.0, -lift / height],
+                easing: Easing::Piecewise(if nap { &NAP_HOP } else { &HOP }),
+            },
+        };
+        dots = dots.child(el().child(mark).looping(hop));
+    }
+    dots
+}
+
+/// One character's turn under the light: bright as the band reaches it, then back to muted.
+static SHIMMER: [(f32, f32); 4] = [(0.0, 0.5), (0.06, 1.0), (0.14, 0.5), (1.0, 0.5)];
+
+/// Text Shimmer: a band of light crosses a short line left to right, one character after
+/// another, then rests until the next pass 2.2s later. Reduced motion shows the plain line.
+pub(crate) fn shimmer(k: &Kit, line: &str, reduced: bool) -> El {
+    if reduced {
+        return text(line).font(font(k, 12.0, 400.0)).color(k.c.text_muted);
+    }
+    let count = line.chars().count().max(1) as f32;
+    // Known limit: one element per character, so Latin loses its kerning and a row too narrow
+    // for the line breaks inside a word. Fine for the short fixed lines this is used for
+    // (assets/progress-lines.json); longer or user-written text needs a real gradient fill.
+    let mut lit = row().key("shimmer").flex_wrap().a11y_hidden();
+    for (i, c) in line.chars().enumerate() {
+        if c == ' ' {
+            lit = lit.child(el().w(12.0 * 0.28));
+            continue;
+        }
+        lit = lit.child(
+            text(c.to_string())
+                .font(font(k, 12.0, 400.0))
+                .color(k.c.text_base)
+                .cycle(Cycle {
+                    period: 2.2,
+                    phase: i as f32 / count * 0.55,
+                    stops: &SHIMMER,
+                    still: 0.5,
+                    fps: 30.0,
+                }),
+        );
+    }
+    lit
+}
+
+/// Three random-look Bots, picked once a launch so they hold still across frames.
+pub(crate) fn startup_bots() -> &'static [serde_json::Value; 3] {
+    static BOTS: std::sync::OnceLock<[serde_json::Value; 3]> = std::sync::OnceLock::new();
+    BOTS.get_or_init(|| std::array::from_fn(|_| super::bot_avatar::random_look()))
+}
+
+/// Startup Bot `i` hopping like a ThinkingDots dot (the same 1.6s keyframes), `lift` pt high.
+pub(crate) fn hopping_bot(
+    s: &State,
+    k: &Kit,
+    (i, bot): (usize, &serde_json::Value),
+    size: f32,
+    lift: f32,
+    reduced: bool,
+) -> El {
+    let bot = crate::art::startup_avatar(s, bot, size, k.dark, i);
+    if reduced {
+        return bot;
+    }
+    el().child(bot).looping(LoopSpec {
+        period: 1.6,
+        delay: 0.16 * i as f64,
+        kind: LoopKind::SlideEased {
+            from: [0.0, 0.0],
+            to: [0.0, -lift / size],
+            easing: Easing::Piecewise(&HOP),
+        },
+    })
+}
+
+/// A signed-in launch still connecting: nothing but three Bots hopping like the thinking dots.
+pub(crate) fn bot_dots(s: &State, k: &Kit, reduced: bool) -> El {
+    row()
+        .key("startup-bots")
+        .role("status")
+        .label(crate::theme::tr("正在启动 Genmubot…"))
+        .gap(8.0)
+        .center_y()
+        .children(
+            startup_bots()
+                .iter()
+                .enumerate()
+                .map(|bot| hopping_bot(s, k, bot, 40.0, 12.0, reduced)),
+        )
+}
+
+/// A progress bar: a 6pt well (well fill and shade) with a solid fill topped by a 1px light.
+/// `value` is 0–1; the tone is the accent, or the warning or danger ink.
+pub fn progress(k: &Kit, value: f32, tone: Color, label: String) -> El {
+    let value = value.clamp(0.0, 1.0);
+    row()
+        .role("progressbar")
+        .label(label)
+        .range_value(f64::from(value * 100.0).round(), 0.0, 100.0)
+        .w_full()
+        .h(6.0)
+        .radius(crate::theme::radius::PILL)
+        .fill(crate::theme::well_fill(k))
+        .box_shadow(crate::theme::well_shade(k))
+        .child(
+            el().w_frac(value)
+                .h_full()
+                .radius(crate::theme::radius::PILL)
+                .fill(tone)
+                .box_shadow(rune::Shadow {
+                    y: 1.0,
+                    color: Color::WHITE.alpha(0.3),
+                    inset: true,
+                    ..Default::default()
+                }),
+        )
+}
+
+/// Lines of text in a card of their own, split by hairlines, so a list never sits bare on a
+/// dialog. `shown` rows show and the rest scroll; end it in a half, which says there is more.
+#[track_caller]
+pub(crate) fn list_box(k: &Kit, key: &str, shown: f32, lines: impl IntoIterator<Item = El>) -> El {
+    let mut list = col()
+        .key(key)
+        .role("list")
+        .w_full()
+        .max_h(shown * 33.0)
+        .scroll(rune::ScrollSpec {
+            stick_bottom: false,
+        });
+    for (index, line) in lines.into_iter().enumerate() {
+        if index > 0 {
+            list = list.child(crate::theme::hairline(k));
+        }
+        list = list.child(line.w_full().min_h(32.0).px(10.0));
+    }
+    crate::theme::card(k)
+        .clip_rounded(crate::theme::radius::MD)
+        .child(scrollbar(k, list))
+}
+
+/// A tooltip: a raised surface, 6 by 8 inside, caption type in tabular figures, with the
+/// soft drop shadow under `ui-raise`.
+pub(crate) fn tooltip(k: &Kit, content: El) -> El {
+    crate::theme::raise(k, col())
+        .px(8.0)
+        .py(6.0)
+        .radius(crate::theme::radius::MD)
+        .gap(2.0)
+        .fill(k.c.bg_base)
+        .shadow(6.0, 20.0, Color::BLACK.alpha(0.16))
+        .child(content)
+}
+
+/// A danger toast: the danger ink on a red-tinted raised surface, 13pt, 6 by 12 inside,
+/// with an X to close it. It only draws itself; the caller places it above the composer.
+pub(crate) fn toast(k: &Kit, key: &str, message: &str, close: impl Fn(&mut State) + 'static) -> El {
+    toast_toned(k, key, message, true, close)
+}
+
+/// A toast that is news, not a failure: the plain raised paper and ink, read out politely.
+pub(crate) fn toast_plain(
+    k: &Kit,
+    key: &str,
+    message: &str,
+    close: impl Fn(&mut State) + 'static,
+) -> El {
+    toast_toned(k, key, message, false, close)
+}
+
+fn toast_toned(
+    k: &Kit,
+    key: &str,
+    message: &str,
+    danger: bool,
+    close: impl Fn(&mut State) + 'static,
+) -> El {
+    let message = genmubot_client_core::i18n::t_server(message);
+    let (paper, ink) = if danger {
+        (
+            crate::theme::mix_oklab(k.c.bg_base, k.c.danger.bg, 0.76),
+            crate::theme::danger(k),
+        )
+    } else {
+        (crate::theme::raised_fill(k), k.c.text_base)
+    };
+    crate::theme::raise(k, row())
+        .key(key)
+        .role(if danger { "alert" } else { "status" })
+        .label(message.clone())
+        .max_w(520.0)
+        .gap(6.0)
+        .pl(12.0)
+        .pr(6.0)
+        .py(6.0)
+        .radius(crate::theme::radius::MD)
+        .center_y()
+        .fill(paper)
+        .shadow(12.0, 32.0, Color::BLACK.alpha(0.18))
+        .child(
+            text(message)
+                .font(font(k, 13.0, 400.0))
+                .color(ink)
+                // Sized by its words: a grown text starts from nothing, and in the centred
+                // column the toast then shrank to one character a line. Words wider than the
+                // toast give way and wrap, so the X stays inside (shrink() resets min_w).
+                .shrink()
+                .min_w(0.0)
+                .wrap_anywhere()
+                .a11y_hidden(),
+        )
+        .child(super::icon_button(
+            format!("{key}-close"),
+            crate::theme::tr("关闭提示"),
+            &super::icons::X,
+            28.0,
+            k,
+            close,
+        ))
+}
+
+/// A slider: a 6pt well with the passed part in the accent (a 1px light on top) and a 16 × 20
+/// raised key carrying a 2 × 8 accent line. The key is twice the inset wide, so it sits where
+/// the pointer is. Ticks are 2pt points, the passed ones in `ui-on-accent`. While held the
+/// fill and key follow the pointer; at rest they glide at `--ui-motion-fast`.
+pub(crate) struct Slider {
+    pub key: String,
+    pub label: String,
+    pub value: f32,
+    pub min: f32,
+    pub max: f32,
+    pub step: f32,
+    pub width: f32,
+    pub value_text: String,
+    /// A point at every this many, from the first at or past `min`; `None` draws none.
+    pub ticks: Option<f32>,
+    pub disabled: bool,
+}
+
+const THUMB: f32 = 16.0;
+
+impl Slider {
+    /// `change` follows the key while it is held; `commit` runs once, on release or a key press.
+    pub fn build(
+        self,
+        k: &Kit,
+        change: impl Fn(&mut State, f32) + Clone + 'static,
+        commit: impl Fn(&mut State, f32) + Clone + 'static,
+    ) -> El {
+        let Self {
+            min,
+            max,
+            step,
+            width,
+            value,
+            ..
+        } = self;
+        let travel = width - THUMB;
+        let at = if max > min {
+            ((value - min) / (max - min)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let quantize = move |x: f32| {
+            (min + (((x - THUMB / 2.0) / travel).clamp(0.0, 1.0) * (max - min) / step).round()
+                * step)
+                .clamp(min, max)
+        };
+        let (step_change, step_commit) = (change.clone(), commit.clone());
+        let (limit_change, limit_commit) = (change.clone(), commit.clone());
+        let mut e = el()
+            .key(self.key)
+            .role("slider")
+            .label(self.label)
+            .focusable(!self.disabled)
+            .disabled(self.disabled)
+            .range_value(f64::from(value), f64::from(min), f64::from(max))
+            .range_step(f64::from(step))
+            .a11y_value(self.value_text)
+            .size(width, 24.0)
+            .child(
+                el().size(width, 6.0)
+                    .absolute(0.0, 9.0)
+                    .radius(crate::theme::radius::PILL)
+                    .fill(crate::theme::well_fill(k))
+                    .box_shadow(crate::theme::well_shade(k))
+                    .a11y_hidden(),
+            )
+            .child(
+                el().size(THUMB / 2.0 + at * travel, 6.0)
+                    .absolute(0.0, 9.0)
+                    .radius(crate::theme::radius::PILL)
+                    .fill(k.c.bg_accent)
+                    .box_shadow(rune::Shadow {
+                        y: 1.0,
+                        color: Color::WHITE.alpha(0.3),
+                        inset: true,
+                        ..Default::default()
+                    })
+                    .motion(fast())
+                    .a11y_hidden(),
+            );
+        if let Some(every) = self.ticks.filter(|every| *every > 0.0 && max > min) {
+            let first = (min / every).ceil() * every;
+            let count = ((max - first) / every).floor() as usize;
+            for tick in 0..=count {
+                let share = (first + tick as f32 * every - min) / (max - min);
+                e = e.child(
+                    el().size(2.0, 2.0)
+                        .absolute(THUMB / 2.0 + share * travel - 1.0, 11.0)
+                        .fill(if share <= at + 1e-4 {
+                            k.c.knob_on
+                        } else {
+                            k.c.text_muted
+                        })
+                        .a11y_hidden(),
+                );
+            }
+        }
+        e = e.child(
+            crate::theme::raise(k, el())
+                .key("thumb")
+                .size(THUMB, 20.0)
+                .absolute(at * travel, 2.0)
+                .radius(crate::theme::radius::SM)
+                .fill(crate::theme::neutral_25(k))
+                .center()
+                .motion(fast())
+                .focus_halo(k, crate::theme::radius::SM)
+                .child(
+                    el().size(2.0, 8.0)
+                        .radius(crate::theme::radius::PILL)
+                        .fill(k.c.bg_accent),
+                )
+                .a11y_hidden(),
+        );
+        if self.disabled {
+            return e.opacity(0.45);
+        }
+        let (drag_change, drag_commit) = (change, commit);
+        e.on_step(move |s: &mut State, steps, _| {
+            let next = (value + steps as f32 * step).clamp(min, max);
+            step_change(s, next);
+            step_commit(s, next);
+        })
+        .on_step_limit(move |s: &mut State, maximum, _| {
+            let next = if maximum { max } else { min };
+            limit_change(s, next);
+            limit_commit(s, next);
+        })
+        .on_drag(move |s: &mut State, d: &mut Drag, tx| match d.phase {
+            Phase::Down => {
+                d.data = value;
+                drag_change(s, quantize(d.x));
+                tx.instant();
+            }
+            Phase::Move => {
+                drag_change(s, quantize(d.x));
+                tx.instant();
+            }
+            Phase::Up if d.cancelled() => drag_change(s, d.data),
+            Phase::Up => drag_commit(s, quantize(d.x)),
+        })
+    }
+}
+
+type EditFn = Box<dyn for<'a> Fn(&'a mut State) -> &'a mut TextEdit>;
+type ChangeFn = Box<dyn Fn(&mut State, &mut rune::Tx)>;
+
+/// Input.css `.ui-textarea`: the well every field sits in, the text 8 by 10 inside at line height
+/// 1.6, two lines tall to start and growing with what is typed until `max_rows`, then scrolling.
+/// A length limit adds a 24pt foot under a 1px line with the count, red once over.
+/// Enter starts a new line.
+pub struct Textarea {
+    edit: TextEdit,
+    label: String,
+    placeholder: String,
+    rows: usize,
+    max_rows: usize,
+    disabled: bool,
+    limit: Option<usize>,
+    on_edit: Option<EditFn>,
+    on_change: Option<ChangeFn>,
+}
+
+impl Textarea {
+    pub fn new(edit: &TextEdit) -> Self {
+        Self {
+            edit: edit.clone(),
+            label: String::new(),
+            placeholder: String::new(),
+            rows: 2,
+            max_rows: 14,
+            disabled: false,
+            limit: None,
+            on_edit: None,
+            on_change: None,
+        }
+    }
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = label.into();
+        self
+    }
+    pub fn placeholder(mut self, placeholder: impl Into<String>) -> Self {
+        self.placeholder = placeholder.into();
+        self
+    }
+    /// At least `rows` lines tall.
+    pub fn rows(mut self, rows: usize) -> Self {
+        self.rows = rows.max(1);
+        self.max_rows = self.max_rows.max(self.rows);
+        self
+    }
+    pub fn secure(mut self) -> Self {
+        self.edit.set_secure(true);
+        self
+    }
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+    pub fn limit(mut self, limit: usize) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+    pub fn on_edit(
+        mut self,
+        f: impl for<'a> Fn(&'a mut State) -> &'a mut TextEdit + 'static,
+    ) -> Self {
+        self.on_edit = Some(Box::new(f));
+        self
+    }
+    pub fn on_change(mut self, f: impl Fn(&mut State, &mut rune::Tx) + 'static) -> Self {
+        self.on_change = Some(Box::new(f));
+        self
+    }
+    pub fn build(self, k: &Kit) -> El {
+        let ink = k.c.text_base;
+        let style = font(k, 13.0, 400.0).lh(line(k, 13.0) * 1.6);
+        let name = if self.label.is_empty() {
+            self.placeholder.clone()
+        } else {
+            self.label.clone()
+        };
+        let mut field = rune::text_input(&self.edit, style)
+            .key("input")
+            .w_full()
+            .color(ink)
+            .placeholder(self.placeholder.clone(), k.c.text_muted)
+            .caret(ink, k.selection())
+            .label(name)
+            .disabled(self.disabled);
+        if !self.disabled {
+            let changed = self.on_change.map(std::rc::Rc::new);
+            if let Some(f) = self.on_edit {
+                let f = std::rc::Rc::new(f);
+                let (line, typing) = (f.clone(), changed.clone());
+                field = field.on_edit(move |s: &mut State| f(s));
+                // Rune's own Return submits a paragraph; here it is a new line.
+                field = field.on_input_key(move |s: &mut State, event, tx| {
+                    let plain =
+                        event.key == rune::Key::Enter && !event.mods.cmd && !event.mods.ctrl;
+                    if !plain || line(s).preedit().is_some() {
+                        return false;
+                    }
+                    line(s).insert("\n");
+                    if let Some(typing) = &typing {
+                        typing(s, tx);
+                    }
+                    true
+                });
+            }
+            if let Some(f) = changed {
+                field = field.on_input_change(move |s: &mut State, tx| f(s, tx));
+            }
+        }
+        let body =
+            col()
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .child(rune::auto_grow(field, self.rows, self.max_rows));
+        let mut shell = col().role("textbox").w_full().child(body);
+        if let Some(limit) = self.limit {
+            let used = self.edit.text.chars().count();
+            let foot = row()
+                .key("foot")
+                .w_full()
+                .min_h(24.0)
+                .px(10.0)
+                .center_y()
+                .justify_end()
+                .child(
+                    text(format!("{used} / {limit}"))
+                        .key("count")
+                        .font(tnum(font(k, 12.0, 400.0)))
+                        .color(if used > limit {
+                            crate::theme::danger(k)
+                        } else {
+                            k.c.text_muted
+                        }),
+                );
+            shell = shell
+                .child(
+                    el().h(1.0)
+                        .w_full()
+                        .fill(crate::theme::separator(k))
+                        .a11y_hidden(),
+                )
+                .child(foot);
+        }
+        let shell = crate::theme::well(k, shell, self.edit.focused && !self.disabled);
+        if self.disabled {
+            shell.opacity(0.45)
+        } else {
+            shell
+        }
+    }
+}
+
+/// A resize handle: a 4 × 40 bar centred on the edge, clear at rest and the accent while the
+/// handle is pointed at, held or focused from the keyboard. `axis_x` is a left–right pull.
+pub(crate) fn resize_bar(k: &Kit, axis_x: bool, held: bool) -> El {
+    let (w, h) = if axis_x { (4.0, 40.0) } else { (40.0, 4.0) };
+    let bar = el()
+        .size(w, h)
+        .radius(crate::theme::radius::PILL)
+        .fill(k.c.bg_accent)
+        .a11y_hidden();
+    let bar = if held {
+        bar
+    } else {
+        bar.group_opacity(0.0, 1.0)
+    };
+    // The keyboard ring fills the bar: 2pt inward on a 4pt bar.
+    el().size(w, h).child(bar.absolute(0.0, 0.0)).child(
+        el().size(w, h)
+            .absolute(0.0, 0.0)
+            .radius(crate::theme::radius::PILL)
+            .focus_ring(2.0, -2.0, k.c.bg_accent)
+            .a11y_hidden(),
+    )
+}
+
+/// How far a scroll view's content keeps off its right edge: the thumb runs 2–6pt in.
+pub const SCROLL_ROOM: f32 = 8.0;
+
+/// Scrollbar (ui/base.css): no arrows and no track, a 4pt thumb in ink-3 at 28% that turns the
+/// accent under the pointer. The viewport's right padding becomes [`SCROLL_ROOM`], so nothing
+/// sits under the thumb.
+#[track_caller]
+pub fn scrollbar(k: &Kit, viewport: El) -> El {
+    bare_scrollbar(k, viewport.pr(SCROLL_ROOM))
+}
+
+/// [`scrollbar`] for a viewport that keeps its own right padding, its content already clear of
+/// the thumb.
+#[track_caller]
+pub fn bare_scrollbar(k: &Kit, viewport: El) -> El {
+    use rune_kit::ScrollBar;
+    viewport.scroll_bar_styled(
+        rune_kit::ScrollBarStyle::from_kit(k)
+            .thumb(k.c.text_muted.alpha(0.28))
+            .thumb_hover(k.c.bg_accent)
+            .width(4.0)
+            .hover_width(4.0),
+    )
+}
+
+#[cfg(test)]
+mod textarea_tests {
+    use super::*;
+    use rune::{Env, Key, KeyEvent, Mods, Runtime};
+
+    fn draft(s: &mut State) -> &mut TextEdit {
+        &mut s.mail.ui.scratch
+    }
+
+    fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
+        let k = crate::theme::with_system(s, cx.system_dark());
+        Textarea::new(&s.mail.ui.scratch)
+            .label("正文")
+            .on_edit(draft)
+            .build(&k)
+            .key("area")
+    }
+
+    #[test]
+    fn enter_starts_a_new_line() {
+        let mut rt = Runtime::new(State::default(), view, (400.0, 300.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        let field = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("input"));
+        let [x, y, w, h] = field.expect("the field").rect;
+        let (x, y) = (x + w / 2.0, y + h / 2.0);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        for key in [Key::Text("一".into()), Key::Enter, Key::Text("二".into())] {
+            rt.key(KeyEvent {
+                key,
+                mods: Mods::default(),
+            });
+            rt.frame(0.0);
+        }
+        assert_eq!(rt.state.mail.ui.scratch.text, "一\n二");
+    }
+
+    #[test]
+    fn what_scrolls_keeps_clear_of_the_bar() {
+        fn list(s: &State, cx: &mut rune::Cx<State>) -> El {
+            let k = crate::theme::with_system(s, cx.system_dark());
+            scrollbar(
+                &k,
+                col()
+                    .key("list")
+                    .w(200.0)
+                    .h(100.0)
+                    .scroll(rune::ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(row().key("line").w_full().h(300.0)),
+            )
+        }
+        let mut rt = Runtime::new(State::default(), list, (400.0, 300.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        let rect = |key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .expect(key)
+                .rect
+        };
+        let (list, line) = (rect("list"), rect("line"));
+        assert_eq!(list[0] + list[2] - (line[0] + line[2]), SCROLL_ROOM);
+    }
+}

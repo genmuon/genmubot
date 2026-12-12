@@ -1,0 +1,15 @@
+# Default owners for core security, runtime, plugin seams, and licensing boundaries
+* @Bluessssss
+/LICENSE @Bluessssss
+/CLA.md @Bluessssss
+/TRADEMARKS.md @Bluessssss
+/SECURITY.md @Bluessssss
+/shared/crash.rs @Bluessssss
+/client-core/src/transport.rs @Bluessssss
+/server/src/hooks.rs @Bluessssss
+/server/src/api_bridge.rs @Bluessssss
+/server/src/gemini_bridge.rs @Bluessssss
+/server/src/bridge_extras.rs @Bluessssss
+/server/src/approvals* @Bluessssss
+/widget/ @Bluessssss
+/client-rune/src/hooks.rs @Bluessssss

@@ -1,0 +1,2726 @@
+//! Opt-in, non-shell CLI execution. Each bot's access tier maps to the CLI's own sandbox here.
+use crate::bot_config::ModelChoice;
+use serde_json::{json, Value};
+use std::{
+    borrow::Cow,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    process::Command,
+    sync::{mpsc, watch},
+};
+
+pub mod command;
+pub mod local_vault;
+pub mod stream;
+pub mod warm_pool;
+#[cfg(unix)]
+pub use stream::redact_journal_line;
+#[cfg(test)]
+pub use stream::terminal_usage;
+pub use stream::thinking_counter;
+#[cfg(windows)]
+pub mod windows;
+
+pub use command::protected_paths;
+pub use command::Vendor;
+use command::*;
+use stream::*;
+const LOCAL_VAULT_RUNS: &str = "vault-runs";
+pub use stream::{final_reply, LINES, LINES_RESET, REMOTE_BATCH};
+
+#[derive(
+    Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Access {
+    ReadOnly,
+    Workspace,
+    Full,
+}
+impl Access {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "read_only" => Some(Self::ReadOnly),
+            "workspace" => Some(Self::Workspace),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::Workspace => "workspace",
+            Self::Full => "full",
+        }
+    }
+}
+
+/// Every CLI a bot can run on: id, name, binary.
+pub const ENGINES: [(&str, &str, &str); 5] = [
+    ("codex", "Codex", "codex"),
+    ("claude", "Claude Code", "claude"),
+    ("cursor", "Grok Build", "agent"),
+    ("antigravity", "Antigravity", "agy"),
+    ("opencode", "OpenCode", "opencode"),
+];
+pub const ENABLED: bool = cfg!(unix);
+pub const UNAVAILABLE: &str = "这个 Windows 试用版不能在本设备上运行 CLI";
+
+pub fn enabled(provider: &str) -> bool {
+    provider == "gemini" || ENABLED || (cfg!(windows) && runs_on_windows(provider))
+}
+
+/// Each CLI with a native Windows build that `cli_setup::windows` installs and signs in.
+pub(crate) fn runs_on_windows(provider: &str) -> bool {
+    matches!(
+        provider,
+        "codex" | "claude" | "opencode" | "cursor" | "antigravity"
+    )
+}
+
+/// Whether an API-key vendor turn should automatically execute via Genmubot's built-in
+/// direct HTTP `api-bridge` runtime instead of spawning an external CLI.
+///
+/// Personal CLI subscriptions (`has_vendor == false`) MUST NEVER bypass official CLIs.
+#[cfg(test)]
+pub fn should_use_native_api_bridge(provider: &str, has_vendor: bool, cli_installed: bool) -> bool {
+    has_vendor && matches!(provider, "claude" | "codex") && !cli_installed
+}
+
+/// Vendor-aware variant of [`should_use_native_api_bridge`], additionally enabling zero-CLI
+/// OpenAI-compatible execution for `opencode-console` when the external `opencode` binary is absent,
+/// and ALWAYS executing local loopback runtimes (`ollama` / `lmstudio`) via the built-in `api-bridge`.
+pub fn should_use_native_api_bridge_for_vendor(
+    provider: &str,
+    vendor_id: Option<&str>,
+    cli_installed: bool,
+) -> bool {
+    let Some(id) = vendor_id else {
+        return false;
+    };
+    if crate::providers::is_local_vendor(id) {
+        return true;
+    }
+    if cli_installed {
+        return false;
+    }
+    matches!(provider, "claude" | "codex")
+        || (provider == "opencode" && id == crate::providers::OPENCODE_CONSOLE)
+}
+
+pub fn project_tools_unavailable(provider: &str, managed: bool) -> bool {
+    !managed && provider == "antigravity" && enabled(provider)
+}
+
+pub fn check_launch(
+    provider: &str,
+    access: Access,
+    vendor: bool,
+    traded: bool,
+    review: bool,
+) -> Result<(), &'static str> {
+    check_launch_mode(provider, access, vendor, traded, review, false)
+}
+
+pub fn check_launch_mode(
+    provider: &str,
+    access: Access,
+    vendor: bool,
+    traded: bool,
+    review: bool,
+    plan_mode: bool,
+) -> Result<(), &'static str> {
+    if !enabled(provider) {
+        return Err(UNAVAILABLE);
+    }
+    if cfg!(windows)
+        && (access != Access::Full
+            || (plan_mode && provider == "antigravity")
+            || (vendor && !matches!(provider, "codex" | "claude" | "gemini"))
+            || traded
+            || review)
+    {
+        return Err(
+            "Windows 上只有自己的完全权限 Bot 能运行 CLI，供应商只能配 Codex 或 Claude Code",
+        );
+    }
+    Ok(())
+}
+
+pub fn known(provider: &str) -> bool {
+    provider == "gemini" || ENGINES.iter().any(|(id, _, _)| *id == provider)
+}
+/// Only Codex and Claude wall off the owner's data; the rest have just their own sandbox.
+pub fn walled(provider: &str) -> bool {
+    matches!(provider, "codex" | "claude")
+}
+pub fn cli_installed(a: &crate::App, provider: &str) -> bool {
+    if provider == "gemini" {
+        return true;
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(catalog) = &a.catalog_override {
+        return catalog
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|row| row["id"] == provider && row["installed"] == true);
+    }
+    ENGINES
+        .iter()
+        .find(|(id, _, _)| *id == provider)
+        .is_some_and(|(_, _, binary)| crate::readiness::installed(a, binary))
+}
+
+pub fn catalog(a: &crate::App) -> Value {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(catalog) = &a.catalog_override {
+        return catalog.clone();
+    }
+    json!(ENGINES.map(|(id, name, binary)| json!({
+        "id": id,
+        "name": name,
+        "binary": binary,
+        // A CLI is the machine's: installed, signed in and updated whatever Bots may run it.
+        "enabled": enabled(id),
+        "installed": crate::readiness::installed(a, binary),
+        "installable": enabled(id),
+        // The providers page shows every CLI as it is; only a Bot's model menu greys this out.
+        "bots_unavailable": (!enabled(id)).then_some(UNAVAILABLE),
+    })))
+}
+
+pub fn remove_private_env(command: &mut Command) {
+    for (key, _) in std::env::vars_os() {
+        let key_name = key.to_string_lossy();
+        let private = if cfg!(windows) {
+            key_name
+                .as_bytes()
+                .get(..b"GENMUBOT_".len())
+                .is_some_and(|part| part.eq_ignore_ascii_case(b"GENMUBOT_"))
+        } else {
+            key_name.starts_with("GENMUBOT_")
+        };
+        // What `team attach` is told is set for it, not inherited (`team::workload::attach`).
+        if private && !crate::hooks::TEAM_WORKLOAD_ATTACH_ENV.contains(&&*key_name) {
+            command.env_remove(key);
+        }
+    }
+}
+
+/// IDs come only from the same task's provider events, never paths or CLI options.
+pub fn valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 200
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && !id.starts_with('-')
+}
+
+fn allowed_project(project: &str) -> Result<PathBuf, String> {
+    let path = Path::new(project)
+        .canonicalize()
+        .map_err(|_| "Project does not exist")?;
+    if !path.is_dir() {
+        return Err("Project is not a directory".into());
+    }
+    Ok(path)
+}
+
+#[cfg(unix)]
+fn kill_group(pid: Option<u32>) {
+    if let Some(pid) = pid {
+        // Each runner is spawned as its own process group. Never signal the server's group.
+        // SAFETY: kill takes no pointers; `pid` is a runner we spawned as its own group leader.
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
+}
+// If the worker unwinds or its future is cancelled, do not leave ordinary
+// descendants alive. Disarm after normal kill/wait to avoid stale PID reuse.
+#[cfg(unix)]
+pub struct ProcessGroupGuard(pub Option<u32>);
+#[cfg(unix)]
+impl ProcessGroupGuard {
+    pub fn terminate(&mut self) {
+        kill_group(self.0.take());
+    }
+    pub fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+#[cfg(unix)]
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
+/// A run that ended because the engine's usage or rate ran out.
+pub const LIMITED: &str = "The engine's usage limit was reached";
+/// A run that ended because of a transient upstream/network/overload failure.
+pub const UPSTREAM_ERROR: &str = "上游服务暂时不可用，请稍后重试。";
+/// A run on a vendor's key that the vendor turned away. The chat already words it this way.
+pub const KEY_REFUSED: &str = "模型供应商拒绝了这次请求，到设置的模型供应商页检查 API Key 和模型";
+pub const STOPPED: &str = "Stopped by user";
+pub const RUN_LIMIT: Duration = Duration::from_secs(12 * 3600);
+/// How long a CLI may stay after the model finished its turn. Claude Code does not exit while a
+/// shell it started with `run_in_background` is still going, so a run that left one would hold
+/// its conversation until that shell ends or [`RUN_LIMIT`]. Past this, the run ends and its
+/// process group, that shell included, is killed.
+const LINGER: Duration = Duration::from_secs(if cfg!(any(test, feature = "test-support")) {
+    1
+} else {
+    30
+});
+pub const EXECUTION: &str = "execution";
+
+/// Whether a step this tier would refuse asks on a card instead (`approvals::permission`): only
+/// Workspace, whose limits a person may lift one step at a time. Read-only stays read-only; a
+/// review or a market Bot keeps its walls without asking.
+pub fn asks_permission(access: Access, review: bool, traded: bool) -> bool {
+    access == Access::Workspace && !review && !traded
+}
+
+/// Only enable a permission prompt hook when the tier asks on a card AND the turn's tool lease
+/// actually advertises `permission_prompt`. Passing `--permission-prompt-tool` to Claude Code
+/// without the tool registered in the `genmubot` MCP server breaks every tool call (including
+/// auto-allowed ones like `WebSearch` and `Read`).
+pub fn asks_permission_with_lease(
+    access: Access,
+    review: bool,
+    traded: bool,
+    has_lease: bool,
+    lease_has_permission_prompt: bool,
+) -> bool {
+    asks_permission(access, review, traded) && has_lease && lease_has_permission_prompt
+}
+
+/// The CLI's command network policy. Model requests and Genmubot tools are separate.
+fn command_network(provider: &str, access: Access, offline: bool) -> &'static str {
+    match (provider, access) {
+        (_, Access::Full) => "direct",
+        ("codex" | "claude" | "gemini", Access::ReadOnly) => "blocked",
+        ("codex" | "claude" | "gemini", _) if offline => "blocked",
+        ("codex", Access::Workspace) => "proxy",
+        ("claude", Access::Workspace) => "restricted",
+        _ => "unknown",
+    }
+}
+
+/// How a team task on a personal Mac obtains its model credentials.
+#[derive(Clone, Copy)]
+pub enum ScopedDesktopProfile<'a> {
+    /// API jobs retain the existing private Codex state directory.
+    Api(&'a Path),
+    /// Subscription jobs use the Mac's existing CLI sign-in.
+    Machine {
+        profile: &'a crate::service::Profile,
+        codex_auth_store: Option<&'static str>,
+    },
+}
+
+#[derive(Clone)]
+pub struct Launch<'a> {
+    pub app: &'a crate::App,
+    pub bot_id: Option<&'a str>,
+    pub provider: &'a str,
+    pub project: &'a str,
+    pub prompt: &'a str,
+    /// Prepared by the tool owner for this turn. Only shown when the engine has its MCP tools.
+    pub connector_directory: Option<&'a str>,
+    pub resume_id: Option<&'a str>,
+    pub access: Access,
+    pub choice: &'a ModelChoice,
+    pub vendor: Option<&'a Vendor>,
+    pub lease: Option<&'a Path>,
+    /// Whether `lease` exposes `approvals::permission::TOOL` (`ToolLease::has_permission_prompt`).
+    pub permission_prompt: bool,
+    pub redact: Vec<String>,
+    pub vault_keys: std::collections::BTreeMap<String, String>,
+    pub managed_project: Option<&'a Path>,
+    /// A PR review has an empty workspace and no built-in or external tools.
+    pub review: bool,
+    /// From the market: whether its owner lets it online. `None` for the owner's own bots.
+    pub traded: Option<bool>,
+    pub keep_awake: bool,
+    pub workspaces: &'a Path,
+    /// The data folder, which no Bot sees (`protected_paths`).
+    pub data: &'a Path,
+    pub origins: &'a [String],
+    /// Whose home a market Bot is walled out of, and whose Codex settings it leaves out.
+    pub profile: &'a crate::service::Profile,
+    /// In a team: the sandboxed run it goes in, whose `in/` holds its lease.
+    pub run: Option<&'a str>,
+    /// The selected model credentials for a team run on a personal primary.
+    pub scoped_desktop_profile: Option<ScopedDesktopProfile<'a>>,
+    /// This local runner is executing an authenticated team order on a work computer.
+    pub team_desktop: bool,
+    /// Plan mode: read-only planning pass without workspace mutations or shell side effects.
+    pub plan_mode: bool,
+    /// In-place context compaction: read-only summary pass without tools, connectors, or `<plan_mode>` prompts.
+    pub compact_mode: bool,
+}
+
+const PLAN_MODE_PROMPT: &str = "<plan_mode>\n当前处于规划模式（只读）。请只读取和分析信息、形成清晰的实施方案与步骤，不要修改任何文件、不要执行写操作或有副作用的命令。\n</plan_mode>";
+
+/// This program, as the CLI sees it: in a team's sandbox it is mounted at `/opt/genmubot`.
+fn own_program(launch: &Launch<'_>) -> Result<PathBuf, &'static str> {
+    match launch.run {
+        Some(_) => Ok(crate::hooks::TEAM_RUN_PROGRAM.into()),
+        None => std::env::current_exe().map_err(|_| "Cannot locate this program"),
+    }
+}
+/// The owner's own Bot run by this computer's CLI as it is (`computer_cli`): not one from the
+/// market, a review, a team's, or one on an API vendor's key, which has a settings folder of
+/// its own.
+fn owners_own(launch: &Launch<'_>) -> bool {
+    launch.traded.is_none()
+        && !launch.review
+        && launch.run.is_none()
+        && !launch.team_desktop
+        && launch.scoped_desktop_profile.is_none()
+        && launch.vendor.is_none()
+        && !launch.app.hooks.policy().in_team(launch.app)
+}
+/// A Bot that is not its owner's own stays out of the owner's homes: Genmubot's, and the
+/// account's, where this computer's CLIs keep their sign-ins.
+fn owner_homes(project: &Path, launch: &Launch<'_>) -> Vec<PathBuf> {
+    let profile = launch.profile;
+    let mut paths = owner_home(project, launch.workspaces, &profile.home);
+    if profile.cli_home() != profile.home {
+        paths.extend(owner_home(project, launch.workspaces, profile.cli_home()));
+        paths.sort();
+        paths.dedup();
+    }
+    paths
+}
+/// The owner's own run is this computer's CLI as its terminal has it (`providers::cli`). A
+/// sandbox's run has its own home, a team's run on this desktop a profile scoped to it, and a
+/// vendor's run a folder of its own for the CLI's settings (`claude_vendor_environment`).
+#[cfg(not(windows))]
+fn computer_cli(command: &mut Command, launch: &Launch<'_>) {
+    if launch.run.is_none() && launch.scoped_desktop_profile.is_none() {
+        let cli = if launch.vendor.is_some() {
+            ""
+        } else {
+            launch.provider
+        };
+        crate::providers::computer_cli_environment(command, launch.profile, cli);
+    }
+}
+
+/// A traded Codex Bot on this computer's CLI runs `codex exec` directly so `--ignore-user-config`
+/// and `--ignore-rules` keep the owner's ~/.codex config, rules, skills, AGENTS.md and MCP servers
+/// out of the run.
+fn traded_codex_direct(launch: &Launch<'_>) -> bool {
+    !cfg!(windows)
+        && launch.provider == "codex"
+        && launch.traded.is_some()
+        && launch.run.is_none()
+        && launch.scoped_desktop_profile.is_none()
+}
+
+/// Only the owner's own personal non-traded, non-team, non-review, non-machine bots may fall
+/// back to the hardened outer OS sandbox when an older local CLI cannot enforce native vault walls.
+fn allows_os_fallback(launch: &Launch<'_>) -> bool {
+    launch.traded.is_none()
+        && launch.scoped_desktop_profile.is_none()
+        && launch.run.is_none()
+        && !launch.review
+        && !launch.team_desktop
+        && !launch.app.hooks.policy().in_team(launch.app)
+}
+
+fn claude_local_vendor_dir(vendor: &Vendor, vendor_key: &VendorKey) -> PathBuf {
+    let home = vendor_key
+        .0
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or(Path::new("."));
+    let profile = home.join("vendor-claude");
+    if valid_session_id(&vendor.id) {
+        profile.join(&vendor.id)
+    } else {
+        profile
+    }
+}
+
+fn bot_session_scope(bot_id: Option<&str>, project: &Path) -> String {
+    match bot_id {
+        Some(id) if valid_session_id(id) => id.to_owned(),
+        Some(id) => {
+            use sha2::{Digest, Sha256};
+            use std::fmt::Write;
+            let digest = Sha256::digest(id.as_bytes());
+            let mut hex = String::with_capacity(32);
+            for b in &digest[..16] {
+                let _ = write!(&mut hex, "{b:02x}");
+            }
+            format!("bot-{hex}")
+        }
+        None => {
+            use sha2::{Digest, Sha256};
+            use std::fmt::Write;
+            let digest = Sha256::digest(project.to_string_lossy().as_bytes());
+            let mut hex = String::with_capacity(32);
+            for b in &digest[..16] {
+                let _ = write!(&mut hex, "{b:02x}");
+            }
+            format!("proj-{hex}")
+        }
+    }
+}
+
+fn gemini_sessions_dir(data: &Path, bot_id: Option<&str>, project: &Path) -> PathBuf {
+    data.join("gemini-sessions")
+        .join(bot_session_scope(bot_id, project))
+}
+
+fn api_sessions_dir(data: &Path, bot_id: Option<&str>, project: &Path) -> PathBuf {
+    data.join("api-sessions")
+        .join(bot_session_scope(bot_id, project))
+}
+
+/// Hidden paths for `ScopedDesktopProfile::Api` when running via `api-bridge`:
+/// unlike external Codex (`scoped_codex_profile`), `api-bridge` enforces read walls via Seatbelt's
+/// `hidden` list, so it must hide both `protected_paths` and the owner's home/space.
+fn scoped_api_bridge_hidden_paths(
+    data: &Path,
+    workspaces: &Path,
+    project: &Path,
+    profile: &crate::service::Profile,
+) -> Result<Vec<PathBuf>, String> {
+    let mut paths = protected_paths(data, workspaces, project)?;
+    paths.extend(owner_home(project, workspaces, &profile.home));
+    if profile.cli_home() != profile.home {
+        paths.extend(owner_home(project, workspaces, profile.cli_home()));
+    }
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
+}
+#[allow(clippy::too_many_arguments)]
+fn os_sandbox_writes<'a>(
+    launch: &'a Launch<'_>,
+    provider: &str,
+    vault_boundary: Option<local_vault::Boundary>,
+    project: &'a Path,
+    walls: &'a Walls,
+    lease: Option<&'a Path>,
+    vendor_key: Option<&'a VendorKey>,
+    api_sessions_dir: Option<&'a Path>,
+    gemini_sessions: Option<&Path>,
+) -> Option<local_vault::Writes<'a>> {
+    let (state_dirs, state_prefixes) = if let Some(sessions_dir) = api_sessions_dir {
+        vault_boundary?;
+        (vec![sessions_dir.to_path_buf()], Vec::new())
+    } else {
+        let fallback = vault_boundary.is_some_and(local_vault::Boundary::is_fallback);
+        if !matches!(provider, "antigravity" | "gemini") && !fallback {
+            return None;
+        }
+        match provider {
+            "antigravity" => (
+                vec![
+                    // Not the rest of `.gemini`: its config holds the owner's own permission rules.
+                    launch.profile.home.join(".gemini/antigravity-cli"),
+                    launch.profile.home.join("Library/Caches"),
+                ],
+                Vec::new(),
+            ),
+            "gemini" => (
+                gemini_sessions.map(Path::to_path_buf).into_iter().collect(),
+                Vec::new(),
+            ),
+            "codex" => {
+                let mut dirs = vec![launch.profile.codex.clone()];
+                if cfg!(target_os = "macos") {
+                    dirs.push(launch.profile.cli_home().join("Library/Caches"));
+                } else {
+                    dirs.push(launch.profile.cli_home().join(".cache"));
+                }
+                (dirs, Vec::new())
+            }
+            "claude" => {
+                let mut dirs = Vec::new();
+                let mut prefixes = Vec::new();
+                if let (Some(vendor), Some(key)) = (launch.vendor, vendor_key) {
+                    let dir = claude_local_vendor_dir(vendor, key);
+                    let _ = crate::service::private_dir(std::fs::DirBuilder::new().recursive(true))
+                        .create(&dir);
+                    dirs.push(dir);
+                } else {
+                    dirs.push(launch.profile.claude.clone());
+                    prefixes.push(launch.profile.cli_home().join(".claude.json"));
+                }
+                if cfg!(target_os = "macos") {
+                    dirs.push(launch.profile.cli_home().join("Library/Caches"));
+                } else {
+                    dirs.push(launch.profile.cli_home().join(".cache"));
+                }
+                (dirs, prefixes)
+            }
+            _ => return None,
+        }
+    };
+    let write_project = launch.access == Access::Workspace;
+    let shared = if write_project {
+        walls.writable().map(PathBuf::as_path).collect()
+    } else {
+        Vec::new()
+    };
+    let mut readable_files: Vec<&Path> = if provider == "gemini" || api_sessions_dir.is_some() {
+        Vec::new()
+    } else {
+        lease.into_iter().collect()
+    };
+    if api_sessions_dir.is_none() {
+        if let Some(key) = vendor_key {
+            readable_files.push(key.0.as_path());
+        }
+    }
+    Some(local_vault::Writes {
+        state_dirs,
+        state_prefixes,
+        project,
+        write_project,
+        shared,
+        hidden: &walls.paths,
+        readable_files,
+        api_ports: loopback_ports(launch.origins),
+    })
+}
+
+fn claude_vendor_environment(
+    command: &mut Command,
+    launch: &Launch<'_>,
+    vendor_key: Option<&VendorKey>,
+) {
+    if let (Some(vendor), "claude") = (launch.vendor, launch.provider) {
+        // Signed in, Claude sends the owner's own token to whatever address it is given, even with a
+        // key helper. A config directory of its own means there is no such token to send.
+        if let Some(key) = vendor_key {
+            // A member's run sees its CLI home, not the data directory. Its /tmp is new for every
+            // run, and a session kept there could never be resumed.
+            let profile = if launch.run.is_some() {
+                command
+                    .as_std()
+                    .get_envs()
+                    .find_map(|(name, value)| (name == "HOME").then_some(value).flatten())
+                    .map(|home| {
+                        let base = Path::new(home).join(".vendor-claude");
+                        if valid_session_id(&vendor.id) {
+                            base.join(&vendor.id)
+                        } else {
+                            base
+                        }
+                    })
+            } else {
+                None
+            }
+            .unwrap_or_else(|| claude_local_vendor_dir(vendor, key));
+            command
+                .env("CLAUDE_CONFIG_DIR", profile)
+                .env("ANTHROPIC_BASE_URL", &vendor.base_url)
+                .env_remove("ANTHROPIC_API_KEY")
+                .env_remove("ANTHROPIC_AUTH_TOKEN");
+        }
+        // With a key Claude Code caches for 5 minutes, so a reply after a short break rewrites the
+        // whole conversation. A signed-in CLI already gets 1 hour; give Anthropic's API the same.
+        // Other vendors may not accept the 1-hour cache.
+        let official_anthropic = reqwest::Url::parse(&vendor.base_url).is_ok_and(|url| {
+            url.scheme() == "https" && url.host_str() == Some("api.anthropic.com")
+        });
+        if official_anthropic {
+            command.env("CLAUDE_CODE_PROMPT_CACHE_TTL", "1h");
+        }
+        // Subagents and side jobs ask for Anthropic's own names, which other vendors don't all take.
+        if let Some(model) = launch.choice.model.as_ref().filter(|_| !official_anthropic) {
+            for slot in VENDOR_MODEL_SLOTS {
+                command.env(slot, model);
+            }
+        }
+    }
+}
+
+/// A PR review's empty folder. In a team it runs in a sandbox like a Bot's turn: in `bots/`,
+/// named by a fresh ID, shared with the person's sandbox through the service's group.
+fn review_folder(a: &crate::App, workspaces: &Path) -> std::io::Result<tempfile::TempDir> {
+    let mut folder = tempfile::Builder::new();
+    let id = uuid::Uuid::new_v4().to_string();
+    if a.hooks.policy().in_team(a) {
+        folder.prefix(&id).rand_bytes(0);
+        #[cfg(unix)]
+        folder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o770));
+        folder.tempdir_in(workspaces)
+    } else if cfg!(unix) {
+        folder.prefix("genmubot-review-").tempdir_in("/tmp")
+    } else {
+        folder.prefix("genmubot-review-").tempdir()
+    }
+}
+
+fn managed_mcp(a: &crate::App, team_desktop: bool) -> bool {
+    a.hooks.policy().in_team(a) || team_desktop
+}
+
+fn prepare_team_work<'a>(
+    home: Option<&Path>,
+    access: Access,
+    bot_read_only: bool,
+    prompt: &'a str,
+) -> (Option<PathBuf>, Cow<'a, str>) {
+    let work = home
+        .filter(|_| access == Access::Workspace)
+        .map(|home| home.join(crate::attachments::WORK))
+        .filter(|work| crate::attachments::workspace_files::create_dir_no_follow(work).is_ok());
+    let prompt = match work.as_deref().filter(|_| bot_read_only) {
+        Some(work) => Cow::Owned(format!(
+            "Bot 文件夹是团队共用的，这次只读（里面的说明和资料照常读）。这个对话自己的可写文件夹是 {}：写文件、克隆仓库、装依赖、构建、做预览都在这里做，命令先 cd 进去。做好的文件用 send_file 发出。\n\n{prompt}",
+            work.display()
+        )),
+        None => Cow::Borrowed(prompt),
+    };
+    (work, prompt)
+}
+
+/// The ports this server's API listens on at this computer's loopback (`access::permits`).
+pub fn loopback_ports(origins: &[String]) -> Vec<u16> {
+    origins
+        .iter()
+        .filter_map(|origin| reqwest::Url::parse(origin).ok())
+        .filter(|url| matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")))
+        .filter_map(|url| url.port_or_known_default())
+        .collect()
+}
+
+fn local_vault_root(data: &Path) -> std::io::Result<PathBuf> {
+    Ok(data.canonicalize()?.join(LOCAL_VAULT_RUNS))
+}
+
+fn prepare_local_vault_root(root: &Path) -> std::io::Result<()> {
+    match crate::service::private_dir(&mut std::fs::DirBuilder::new()).create(root) {
+        Ok(()) => (),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
+        Err(error) => return Err(error),
+    }
+    crate::attachments::workspace_files::open_workspace_root(root)
+        .map(|_| ())
+        .map_err(|_| std::io::ErrorKind::PermissionDenied.into())
+}
+
+/// A previous local service may have stopped before the run guard could remove its keys.
+/// Called only after taking the data directory's exclusive service lock.
+pub fn clear_local_vault_runs(data: &Path) -> std::io::Result<()> {
+    let root = local_vault_root(data)?;
+    match std::fs::symlink_metadata(&root) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(root),
+        Ok(_) => Err(std::io::ErrorKind::PermissionDenied.into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Parameters for opting a local Codex turn into the in-process warm `codex app-server` pool.
+#[allow(dead_code)]
+pub struct WarmTurn<'a> {
+    pub pool: &'a std::sync::Arc<warm_pool::WarmPool>,
+    pub bot_id: &'a str,
+    pub thread_id: &'a str,
+    pub tools: Value,
+    pub execute: crate::tool_proxy::Executor,
+}
+
+/// Hard-bypass gate: only local Unix non-sandboxed, non-direct, keyless, non-review Codex turns
+/// may use the warm `codex app-server` pool. Everything else falls back to cold [`run`].
+pub fn warm_codex_eligible(launch: &Launch<'_>) -> bool {
+    !cfg!(windows)
+        && launch.provider == "codex"
+        && launch.run.is_none()
+        && !launch.app.hooks.policy().in_team(launch.app)
+        && launch.traded.is_none()
+        && !matches!(
+            launch.scoped_desktop_profile,
+            Some(ScopedDesktopProfile::Machine { .. })
+        )
+        && launch.vault_keys.is_empty()
+        && !launch.review
+}
+
+#[cfg(unix)]
+struct KeepAwake(Option<tokio::process::Child>);
+
+#[cfg(unix)]
+impl Drop for KeepAwake {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.start_kill();
+        }
+    }
+}
+
+/// Execute a Codex turn using `warm.pool` when eligible; hard-bypasses directly to cold [`run`]
+/// on Windows, Docker/team sandboxes, direct Codex (`traded_codex` / `ScopedDesktopProfile::Machine`),
+/// turns with `vault_keys`, PR reviews, non-Codex providers, or when `warm` is `None`.
+#[allow(dead_code)]
+pub async fn run_warm_codex(
+    launch: Launch<'_>,
+    warm: Option<WarmTurn<'_>>,
+    stop: watch::Receiver<bool>,
+    tx: mpsc::Sender<(String, Value)>,
+) -> Result<(), String> {
+    if should_use_native_api_bridge_for_vendor(
+        launch.provider,
+        launch.vendor.map(|v| v.id.as_str()),
+        crate::readiness::installed(launch.app, "codex"),
+    ) {
+        return run(launch, stop, tx).await;
+    }
+    let Some(warm) = warm.filter(|_| warm_codex_eligible(&launch)) else {
+        return run(launch, stop, tx).await;
+    };
+    #[cfg(not(unix))]
+    {
+        let _ = warm;
+        run(launch, stop, tx).await
+    }
+    #[cfg(unix)]
+    {
+        run_warm_codex_unix(launch, warm, stop, tx).await
+    }
+}
+
+#[cfg(unix)]
+async fn run_warm_codex_unix(
+    launch: Launch<'_>,
+    warm: WarmTurn<'_>,
+    mut stop: watch::Receiver<bool>,
+    tx: mpsc::Sender<(String, Value)>,
+) -> Result<(), String> {
+    let plan_mode = launch.plan_mode;
+    let read_only_mode = launch.plan_mode || launch.compact_mode;
+    let scoped_desktop = launch.scoped_desktop_profile;
+    if let Some(scope) = scoped_desktop {
+        let supported = match scope {
+            ScopedDesktopProfile::Api(_) => {
+                launch.vendor.is_some()
+                    && effective_access(launch.access, read_only_mode) != Access::Full
+            }
+            ScopedDesktopProfile::Machine { .. } => false,
+        };
+        if !cfg!(target_os = "macos") || !launch.team_desktop || !supported {
+            return Err("个人主服务器只运行隔离的团队任务。".into());
+        }
+    }
+    let managed_mcp = managed_mcp(launch.app, launch.team_desktop);
+    let team_policy = launch.app.hooks.policy().launch_policy(launch.app)?;
+    let company = team_policy.as_ref().filter(|caps| caps.company_models());
+    if launch
+        .vendor
+        .is_some_and(|vendor| vendor.company != company.is_some())
+        || company.is_some_and(|caps| {
+            !launch
+                .vendor
+                .zip(launch.choice.model.as_deref())
+                .is_some_and(|(vendor, model)| {
+                    !vendor.key.is_empty() && caps.allows_model(&vendor.id, model)
+                })
+        })
+    {
+        return Err(crate::providers::COMPANY_MODEL_REQUIRED.into());
+    }
+    if cfg!(any(test, feature = "test-support")) {
+        return Err("Engines never start in unit tests".into());
+    }
+    let capped_access = launch.app.hooks.policy().capped(launch.app, launch.access);
+    let launch = Launch {
+        access: effective_access(capped_access, read_only_mode),
+        ..launch
+    };
+    check_launch_mode(
+        "codex",
+        capped_access,
+        launch.vendor.is_some(),
+        launch.traded.is_some(),
+        launch.review,
+        read_only_mode,
+    )?;
+    if let Some(id) = launch.resume_id {
+        if !valid_session_id(id) {
+            return Err("Invalid native session ID".into());
+        }
+    }
+    let project = allowed_project(launch.project)?;
+    let mut prompt = Cow::Borrowed(launch.prompt);
+    if plan_mode && !prompt.contains("<plan_mode>") {
+        prompt = Cow::Owned(format!("{PLAN_MODE_PROMPT}\n\n{prompt}"));
+    }
+    if let Some(directory) = launch.connector_directory {
+        prompt = Cow::Owned(format!("{directory}\n\n{prompt}"));
+    }
+    let vault_root = local_vault_root(launch.data).map_err(|_| "保险箱暂不可用")?;
+    if project.starts_with(&vault_root) {
+        return Err("保险箱暂不可用".into());
+    }
+    let cli_path = launch.app.hooks.execution().cli_path(launch.app);
+    let vault_boundary = local_vault::resolve_boundary(
+        true,
+        "codex",
+        "codex",
+        cli_path.as_deref(),
+        launch.access,
+        false,
+        allows_os_fallback(&launch),
+    )
+    .await?;
+    if vault_boundary.is_some() {
+        prepare_local_vault_root(&vault_root).map_err(|_| "保险箱暂不可用")?;
+    }
+    let asks = asks_permission_with_lease(
+        launch.access,
+        false,
+        launch.traded.is_some(),
+        true,
+        crate::approvals::permission::in_tools(&warm.tools),
+    );
+    let shared = (launch.traded.is_none()
+        && launch.scoped_desktop_profile.is_none()
+        && !launch.app.hooks.policy().shared(launch.app))
+    .then(|| crate::space::root::projects(&launch.workspaces.canonicalize().ok()?))
+    .flatten()
+    .and_then(|path| {
+        crate::service::private_dir(std::fs::DirBuilder::new().recursive(true))
+            .create(&path)
+            .ok()?;
+        std::fs::symlink_metadata(&path)
+            .ok()?
+            .is_dir()
+            .then_some(())?;
+        path.canonicalize().ok()
+    });
+    let (paths, hosts, deployment_hosts) = if launch.scoped_desktop_profile.is_some() {
+        (Vec::new(), Vec::new(), Vec::new())
+    } else {
+        let paths = protected_paths(launch.data, launch.workspaces, &project)?;
+        let (mut hosts, deployment_hosts) = tokio::join!(
+            owner_hosts(
+                launch
+                    .origins
+                    .iter()
+                    .filter(|origin| !origin.starts_with("ssh://"))
+            ),
+            owner_hosts(
+                launch
+                    .origins
+                    .iter()
+                    .filter(|origin| origin.starts_with("ssh://"))
+            )
+        );
+        hosts.extend(deployment_hosts.iter().cloned());
+        hosts.sort_unstable();
+        hosts.dedup();
+        (paths, hosts, deployment_hosts)
+    };
+    let fallback = vault_boundary.is_some_and(local_vault::Boundary::is_fallback);
+    let mut walls = Walls {
+        paths,
+        shared,
+        hosts,
+        deployment_hosts,
+        managed_network: managed_mcp,
+        offline: scoped_desktop.is_some() && launch.access != Access::Full,
+        attachments: None,
+        work: None,
+        exits: asks
+            && !vault_boundary.is_some_and(|b| b.is_native() || b.is_fallback())
+            && !launch.app.hooks.policy().in_team(launch.app)
+            && !launch.team_desktop,
+        vault_root: (!fallback).then(|| vault_root.clone()),
+        vault: None,
+    };
+    if fallback {
+        walls.paths.retain(|p| p != &vault_root);
+    }
+    walls.paths.retain(|p| Some(p) != walls.shared.as_ref());
+    let sandbox = match scoped_desktop {
+        Some(ScopedDesktopProfile::Api(profile)) => {
+            scoped_codex_profile(launch.access, &project, Some(profile), &walls)
+        }
+        None => wall_args_for_mode(launch.app, "codex", capped_access, read_only_mode, &walls),
+        Some(ScopedDesktopProfile::Machine { .. }) => unreachable!("hard-bypassed above"),
+    };
+    let cli_path = launch
+        .app
+        .hooks
+        .execution()
+        .cli_path(launch.app)
+        .or_else(crate::service::resolved_path);
+    let Some(executable_path) = crate::readiness::executable_on_path("codex", cli_path.as_deref())
+    else {
+        return run(launch, stop, tx).await;
+    };
+    let Some(executable_id) = warm_pool::executable_identity(&executable_path) else {
+        return run(launch, stop, tx).await;
+    };
+    let configure_env = |command: &mut Command| -> Result<bool, String> {
+        remove_private_env(command);
+        let mut cleared = false;
+        if let Some(ScopedDesktopProfile::Api(profile)) = scoped_desktop {
+            let path = crate::service::resolved_path().ok_or("Cannot locate the Codex command")?;
+            command
+                .env_clear()
+                .env("PATH", path)
+                .env("HOME", profile)
+                .env("CODEX_HOME", profile);
+            cleared = true;
+        }
+        command.env_remove(crate::hooks::TEAM_RUN_VAULT_ENV);
+        computer_cli(command, &launch);
+        Ok(cleared)
+    };
+    let mut env_probe = crate::service::tokio_command(&executable_path);
+    let env_cleared = configure_env(&mut env_probe)?;
+    let env_hash = warm_pool::hash_command_env(&env_probe, env_cleared);
+    let approval_policy = if launch.access != Access::Full && asks && walls.exits {
+        "on-request".to_owned()
+    } else {
+        "never".to_owned()
+    };
+    let warm_key = warm_pool::WarmKey {
+        provider: "codex".into(),
+        bot_id: warm.bot_id.to_owned(),
+        thread_id: warm.thread_id.to_owned(),
+        project: project.clone(),
+        executable_id,
+        effective_access: launch.access,
+        plan_mode,
+        compact_mode: launch.compact_mode,
+        approval_policy,
+        managed_mcp,
+        team_desktop: launch.team_desktop,
+        traded: launch.traded,
+        scoped_api_profile: match scoped_desktop {
+            Some(ScopedDesktopProfile::Api(profile)) => Some(
+                profile
+                    .canonicalize()
+                    .unwrap_or_else(|_| profile.to_path_buf()),
+            ),
+            _ => None,
+        },
+        choice: (
+            launch.choice.model.clone(),
+            launch.choice.effort.clone(),
+            launch.choice.speed.clone(),
+        ),
+        vendor_hash: launch.vendor.map(warm_pool::hash_vendor),
+        walls_hash: warm_pool::hash_walls(&walls, &sandbox, vault_boundary),
+        tools_schema_hash: warm_pool::hash_tools_schema(&warm.tools),
+        env_hash,
+        team_policy_epoch: warm_pool::team_policy_epoch(team_policy.as_ref()),
+    };
+    if *stop.borrow() {
+        return Err("Stopped before launch".into());
+    }
+    let slot = (warm.bot_id.to_owned(), warm.thread_id.to_owned());
+    let mut codex = Some(
+        match warm.pool.checkout(&slot, &warm_key, launch.resume_id) {
+            Some(existing) => existing,
+            None => {
+                let warm_lease =
+                    crate::tool_proxy::WarmToolLease::start(&launch.data.join("leases")).await?;
+                let own = own_program(&launch)?;
+                let (_, mut args) = adapter_with_plan(
+                    "codex",
+                    "",
+                    launch.resume_id,
+                    capped_access,
+                    read_only_mode,
+                )?;
+                args.splice(
+                    0..0,
+                    CODEX_QUIET
+                        .into_iter()
+                        .flat_map(|v| ["-c", v])
+                        .map(str::to_owned),
+                );
+                if managed_mcp {
+                    args.splice(
+                        0..0,
+                        ["-c", "features.skill_mcp_dependency_install=false"].map(str::to_owned),
+                    );
+                    args.insert(0, "--managed-mcp".into());
+                }
+                args.splice(0..0, sandbox);
+                if asks {
+                    ask_args("codex", walls.exits, &mut args);
+                }
+                choice_args("codex", launch.choice, &mut args);
+                let vendor_key = match launch.vendor {
+                    Some(vendor) => {
+                        let path = warm_lease.lease_path().with_extension("key");
+                        vendor_args("codex", vendor, &path, &mut args);
+                        Some(VendorKey::write(path, &vendor.key, false)?)
+                    }
+                    None => None,
+                };
+                args.splice(0..0, mcp_args("codex", &own, warm_lease.lease_path())?);
+                let (program, boundary) = local_vault::command(
+                    vault_boundary,
+                    executable_path,
+                    Some(vault_root.as_path()),
+                    None,
+                    None,
+                    os_sandbox_writes(
+                        &launch,
+                        "codex",
+                        vault_boundary,
+                        &project,
+                        &walls,
+                        Some(warm_lease.lease_path()),
+                        vendor_key.as_ref(),
+                        None,
+                        None,
+                    ),
+                );
+                let mut command = Command::from(
+                    launch
+                        .app
+                        .hooks
+                        .execution()
+                        .run_command(launch.app, program, Some(&project))
+                        .map_err(|error| format!("Cannot prepare this workload: {error}"))?,
+                );
+                command.args(boundary);
+                configure_env(&mut command)?;
+                launch
+                    .app
+                    .hooks
+                    .policy()
+                    .with_policy(launch.app, team_policy.as_ref(), || {
+                        crate::codex_bridge::WarmCodex::spawn(
+                            command, &args, &project, warm_lease, vendor_key,
+                        )
+                    })
+                    .ok_or(crate::hooks::TEAM_POLICY_CHANGED)??
+            }
+        },
+    );
+    let kind = if launch.team_desktop {
+        "desktop"
+    } else {
+        "local"
+    };
+    let _ = tx
+        .send((
+            EXECUTION.into(),
+            json!({
+                "node": {"kind": kind},
+                "access": launch.access.as_str(),
+                "workspace_read_only": false,
+                "network": command_network("codex", launch.access, walls.offline),
+                "sudo": false,
+            }),
+        ))
+        .await;
+    // Turn-scoped caffeinate: never tied to the warm PID, always killed when this turn ends.
+    let _awake = KeepAwake(if cfg!(target_os = "macos") && launch.keep_awake {
+        Command::new("caffeinate")
+            .arg("-i")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .ok()
+    } else {
+        None
+    });
+    let redact: Vec<String> = launch
+        .redact
+        .into_iter()
+        .chain(launch.vendor.map(|v| v.key.clone()))
+        .chain([codex.as_ref().unwrap().lease_token().to_owned()])
+        .filter(|s| !s.is_empty())
+        .collect();
+    let (out_writer, out_reader) = tokio::io::duplex(64 * 1024);
+    let (err_writer, err_reader) = tokio::io::duplex(64 * 1024);
+    let mut out_task = tokio::spawn(pump(
+        out_reader,
+        "output",
+        tx.clone(),
+        "codex".into(),
+        redact.clone(),
+        None,
+    ));
+    let mut err_task = tokio::spawn(pump(
+        err_reader,
+        "stderr",
+        tx.clone(),
+        "codex".into(),
+        redact,
+        None,
+    ));
+    let turn_result = codex
+        .as_mut()
+        .unwrap()
+        .run_turn(
+            &prompt,
+            warm.tools,
+            warm.execute,
+            &mut stop,
+            launch
+                .app
+                .hooks
+                .policy()
+                .policy_changed(launch.app, team_policy),
+            out_writer,
+            err_writer,
+        )
+        .await;
+    drop(_awake);
+    drop(tx);
+    let turn_outcome = match turn_result {
+        Ok(_) => Ok(()),
+        Err(crate::codex_bridge::TurnError::Stopped) => Err(STOPPED.to_owned()),
+        Err(crate::codex_bridge::TurnError::PolicyChanged) => {
+            Err(crate::hooks::TEAM_POLICY_CHANGED.to_owned())
+        }
+        Err(crate::codex_bridge::TurnError::RunLimit) => {
+            Err("Runner exceeded the 12 hour execution limit".to_owned())
+        }
+        Err(crate::codex_bridge::TurnError::TurnFailed) => Err(
+            "CLI did not emit a successful terminal result; inspect persisted events".to_owned(),
+        ),
+        Err(crate::codex_bridge::TurnError::Closed(msg))
+        | Err(crate::codex_bridge::TurnError::Io(msg)) => Err(msg),
+    };
+    if turn_outcome.is_err() {
+        drop(codex.take());
+    }
+    let drain = async { ((&mut out_task).await, (&mut err_task).await) };
+    let streams = match tokio::time::timeout(Duration::from_secs(3), drain).await {
+        Ok(streams) => streams,
+        Err(_) => {
+            out_task.abort();
+            err_task.abort();
+            drop(codex.take());
+            return turn_outcome.and(Err("CLI output drain timed out".into()));
+        }
+    };
+    let limited = [&streams.0, &streams.1]
+        .into_iter()
+        .any(|s| matches!(s, Ok(Ok(s)) if s.limited));
+    let refused = launch.vendor.is_some()
+        && [&streams.0, &streams.1]
+            .into_iter()
+            .any(|s| matches!(s, Ok(Ok(s)) if s.refused));
+    let upstream_error = [&streams.0, &streams.1]
+        .into_iter()
+        .any(|s| matches!(s, Ok(Ok(s)) if s.upstream_error));
+    let restriction = [&streams.0, &streams.1]
+        .into_iter()
+        .find_map(|stream| stream.as_ref().ok()?.as_ref().ok()?.restriction);
+    let mut clean = false;
+    let finished = (|| -> Result<(), String> {
+        turn_outcome?;
+        let out_summary = streams.0.map_err(|_| "CLI stdout reader failed")??;
+        let err_summary = streams.1.map_err(|_| "CLI stderr reader failed")??;
+        if out_summary.failed || !out_summary.terminal_success {
+            return Err(
+                "CLI did not emit a successful terminal result; inspect persisted events".into(),
+            );
+        }
+        clean = !*stop.borrow()
+            && !out_summary.limited
+            && !out_summary.refused
+            && !out_summary.upstream_error
+            && !err_summary.limited
+            && !err_summary.refused
+            && !err_summary.upstream_error;
+        Ok(())
+    })();
+    let final_outcome = match finished {
+        Err(e) if e == STOPPED || e == crate::hooks::TEAM_POLICY_CHANGED => Err(e),
+        Err(_) if limited => Err(LIMITED.into()),
+        Err(_) if refused => Err(KEY_REFUSED.into()),
+        Err(e) => Err(restriction.map_or_else(
+            || {
+                if upstream_error {
+                    UPSTREAM_ERROR.to_owned()
+                } else {
+                    e
+                }
+            },
+            str::to_owned,
+        )),
+        other => other,
+    };
+    if clean && final_outcome.is_ok() {
+        if let Some(mut codex) = codex.take() {
+            if codex.is_alive() {
+                warm.pool.checkin(slot, warm_key, codex);
+            }
+        }
+    } else {
+        drop(codex.take());
+    }
+    final_outcome
+}
+
+pub async fn run(
+    launch: Launch<'_>,
+    mut stop: watch::Receiver<bool>,
+    tx: mpsc::Sender<(String, Value)>,
+) -> Result<(), String> {
+    let provider = launch.provider;
+    let plan_mode = launch.plan_mode;
+    let read_only_mode = launch.plan_mode || launch.compact_mode;
+    let scoped_desktop = launch.scoped_desktop_profile;
+    let machine_profile = match scoped_desktop {
+        Some(ScopedDesktopProfile::Machine { profile, .. }) => Some(profile),
+        _ => None,
+    };
+    if let Some(scope) = scoped_desktop {
+        let supported = match scope {
+            ScopedDesktopProfile::Api(_) => {
+                provider == "codex"
+                    && launch.vendor.is_some()
+                    && effective_access(launch.access, read_only_mode) != Access::Full
+            }
+            ScopedDesktopProfile::Machine { .. } => {
+                matches!(provider, "codex" | "claude") && launch.vendor.is_none()
+            }
+        };
+        if !cfg!(target_os = "macos") || !launch.team_desktop || !supported {
+            return Err("个人主服务器只运行隔离的团队任务。".into());
+        }
+    }
+    let managed_mcp = managed_mcp(launch.app, launch.team_desktop);
+    let team_sandbox = launch.app.hooks.policy().in_team(launch.app)
+        && launch.run.is_some()
+        && !launch.team_desktop;
+    let team_opencode = cfg!(target_os = "linux")
+        && team_sandbox
+        && provider == "opencode"
+        && launch.lease.is_some();
+    let team_policy = launch.app.hooks.policy().launch_policy(launch.app)?;
+    let company = team_policy.as_ref().filter(|caps| caps.company_models());
+    if (team_opencode
+        && !launch.vendor.is_some_and(|vendor| {
+            vendor.company && vendor.id == crate::providers::OPENCODE_CONSOLE
+        }))
+        || launch
+            .vendor
+            .is_some_and(|vendor| vendor.company != company.is_some())
+        || company.is_some_and(|caps| {
+            !launch
+                .vendor
+                .zip(launch.choice.model.as_deref())
+                .is_some_and(|(vendor, model)| {
+                    !vendor.key.is_empty() && caps.allows_model(&vendor.id, model)
+                })
+        })
+    {
+        return Err(crate::providers::COMPANY_MODEL_REQUIRED.into());
+    }
+    if cfg!(any(test, feature = "test-support")) {
+        return Err("Engines never start in unit tests".into());
+    }
+    let opencode_console_vendor = launch
+        .vendor
+        .is_some_and(|v| v.id == crate::providers::OPENCODE_CONSOLE);
+    let team_opencode_binary = team_opencode
+        && launch
+            .app
+            .hooks
+            .execution()
+            .team_opencode(launch.app)
+            .is_some();
+    if team_opencode && !team_opencode_binary && !opencode_console_vendor {
+        return Err("请先由管理员在主服务器安装 OpenCode。".into());
+    }
+    let capped_access = if team_opencode {
+        launch
+            .app
+            .hooks
+            .policy()
+            .capped(launch.app, launch.access)
+            .min(Access::Workspace)
+    } else {
+        launch.app.hooks.policy().capped(launch.app, launch.access)
+    };
+    let launch = Launch {
+        access: effective_access(capped_access, read_only_mode),
+        ..launch
+    };
+    check_launch_mode(
+        provider,
+        capped_access,
+        launch.vendor.is_some(),
+        launch.traded.is_some(),
+        launch.review,
+        read_only_mode,
+    )?;
+    #[cfg(windows)]
+    if provider == "opencode"
+        && launch
+            .choice
+            .model
+            .as_deref()
+            .is_some_and(|model| model != crate::providers::WINDOWS_OPENCODE_MODEL)
+    {
+        return Err("Windows 上的 OpenCode 只用 DeepSeek V4.1 Flash Free".into());
+    }
+    let review_dir = if launch.review {
+        if provider != "claude"
+            || launch.access != Access::ReadOnly
+            || launch.resume_id.is_some()
+            || launch.lease.is_none()
+        {
+            return Err("A PR review needs a fresh, read-only Claude Code run".into());
+        }
+        Some(
+            review_folder(launch.app, launch.workspaces)
+                .map_err(|_| "Cannot create the isolated review workspace")?,
+        )
+    } else {
+        None
+    };
+    let project = match &review_dir {
+        Some(dir) => dir
+            .path()
+            .canonicalize()
+            .map_err(|_| "Cannot locate the review workspace")?,
+        None if launch.run.is_some() => {
+            let path = PathBuf::from(launch.project);
+            launch
+                .app
+                .hooks
+                .execution()
+                .bot_of(launch.app, &path)
+                .map_err(|_| "Cannot locate the team Bot workspace")?;
+            path
+        }
+        None => allowed_project(launch.project)?,
+    };
+    let (bot_read_only, home) = launch
+        .run
+        .filter(|_| launch.app.hooks.policy().shared(launch.app))
+        .and_then(|run| {
+            launch
+                .app
+                .hooks
+                .execution()
+                .turn_home(
+                    launch.app,
+                    run,
+                    &launch
+                        .app
+                        .hooks
+                        .execution()
+                        .bot_of(launch.app, &project)
+                        .ok()?,
+                    launch.access,
+                    launch.review,
+                )
+                .ok()
+        })
+        .unwrap_or_default();
+    let (work, mut prompt) =
+        prepare_team_work(home.as_deref(), launch.access, bot_read_only, launch.prompt);
+    if team_opencode {
+        prompt = Cow::Owned(format!(
+            "本次 OpenCode 任务使用团队工具访问连接器和部署目标。直接执行终端命令和直接联网工具不可用。\n\n{prompt}"
+        ));
+    }
+    if plan_mode && !prompt.contains("<plan_mode>") {
+        prompt = Cow::Owned(format!("{PLAN_MODE_PROMPT}\n\n{prompt}"));
+    }
+    // A relay-supplied session ID must never open a personal session in the machine's CLI.
+    let resume = launch.resume_id.filter(|_| machine_profile.is_none());
+    let cli_installed = match provider {
+        "claude" | "codex" => crate::readiness::installed(launch.app, provider),
+        "opencode" if team_opencode => team_opencode_binary,
+        "opencode" => crate::readiness::installed(launch.app, "opencode"),
+        _ => false,
+    };
+    let use_api_bridge = should_use_native_api_bridge_for_vendor(
+        provider,
+        launch.vendor.map(|v| v.id.as_str()),
+        cli_installed,
+    );
+    let (binary, mut args) = if use_api_bridge {
+        (
+            match provider {
+                "codex" => "codex",
+                "opencode" => "opencode",
+                _ => "claude",
+            },
+            Vec::new(),
+        )
+    } else {
+        adapter_with_plan(provider, &prompt, resume, capped_access, read_only_mode)?
+    };
+    // Here Seatbelt makes the folder read-only (`local_vault`). A team sandbox keeps the folder
+    // writable, and a project's MCP plugins start commands even in agy's plan mode.
+    if provider == "antigravity" && launch.access == Access::ReadOnly && launch.run.is_some() {
+        return Err("团队服务器上的 Antigravity 没有只读模式，请改成工作区或完全权限。".into());
+    }
+    let vault_root = if launch.run.is_none() {
+        let root = local_vault_root(launch.data).map_err(|_| "保险箱暂不可用")?;
+        if project.starts_with(&root) {
+            return Err("保险箱暂不可用".into());
+        }
+        Some(root)
+    } else {
+        None
+    };
+    let keyed = !launch.vault_keys.is_empty();
+    let cli_path = launch.app.hooks.execution().cli_path(launch.app);
+    let vault_boundary = if use_api_bridge {
+        local_vault::api_bridge_boundary(vault_root.is_some(), launch.access)?
+    } else {
+        local_vault::resolve_boundary(
+            vault_root.is_some(),
+            provider,
+            binary,
+            cli_path.as_deref(),
+            launch.access,
+            keyed,
+            allows_os_fallback(&launch),
+        )
+        .await?
+    };
+    let local_api_sessions = if use_api_bridge && launch.run.is_none() {
+        let dir = api_sessions_dir(launch.data, launch.bot_id, &project);
+        crate::service::private_dir(std::fs::DirBuilder::new().recursive(true))
+            .create(&dir)
+            .map_err(|_| "Cannot create API sessions directory")?;
+        Some(dir)
+    } else {
+        None
+    };
+    if let Some(root) = vault_root
+        .as_deref()
+        .filter(|_| vault_boundary.is_some() || keyed)
+    {
+        // Pin the empty root before even a keyless turn starts. The rule covers keys staged later.
+        prepare_local_vault_root(root).map_err(|_| "保险箱暂不可用")?;
+    }
+    // The run's tools hold the card it asks on (`main::turn_tools`). Never pass
+    // `--permission-prompt-tool` unless the lease actually exposes `permission_prompt`.
+    let asks = asks_permission_with_lease(
+        launch.access,
+        launch.review,
+        launch.traded.is_some(),
+        launch.lease.is_some(),
+        launch.permission_prompt,
+    );
+    #[cfg(unix)]
+    let cursor_executable = if provider == "cursor" {
+        let path = launch.app.hooks.execution().cli_path(launch.app);
+        Some(
+            crate::readiness::executable_on_path(binary, path.as_deref())
+                .and_then(|path| std::path::absolute(path).ok())
+                .ok_or("Cannot find Grok Build CLI (agent) on the server PATH")?,
+        )
+    } else {
+        None
+    };
+    let traded_codex = !use_api_bridge && traded_codex_direct(&launch);
+    let direct_codex = machine_profile.is_some() || traded_codex;
+    if provider == "codex" && !use_api_bridge {
+        args.splice(
+            0..0,
+            CODEX_QUIET
+                .into_iter()
+                .flat_map(|v| ["-c", v])
+                .map(str::to_owned),
+        );
+        if managed_mcp {
+            args.splice(
+                0..0,
+                ["-c", "features.skill_mcp_dependency_install=false"].map(str::to_owned),
+            );
+            if !direct_codex {
+                args.insert(0, "--managed-mcp".into());
+            }
+        }
+    }
+    // Made the first time a Bot of the owner's own runs; never for one from the market, nor in the
+    // team Bots' workbench, whose Bots belong to different scopes.
+    let shared = (launch.traded.is_none()
+        && !launch.review
+        && launch.scoped_desktop_profile.is_none()
+        && !launch.app.hooks.policy().shared(launch.app))
+    .then(|| crate::space::root::projects(&launch.workspaces.canonicalize().ok()?))
+    .flatten()
+    .and_then(|path| {
+        crate::service::private_dir(std::fs::DirBuilder::new().recursive(true))
+            .create(&path)
+            .ok()?;
+        // A Bot that swapped the folder for a link would open wherever it points to all.
+        std::fs::symlink_metadata(&path)
+            .ok()?
+            .is_dir()
+            .then_some(())?;
+        path.canonicalize().ok()
+    });
+    let vault_run = vault_root
+        .as_deref()
+        .filter(|_| !launch.vault_keys.is_empty())
+        .map(tempfile::tempdir_in)
+        .transpose()
+        .map_err(|_| "保险箱暂不可用")?;
+    let vault = vault_run
+        .as_ref()
+        .map(|folder| folder.path().join(crate::hooks::TEAM_RUN_VAULT));
+    // On Linux the empty host directory is only a mountpoint. Keys live under vault-runs
+    // and the run's mount namespace exposes just its own read-only bind at this path.
+    let vault_view = vault_root
+        .as_deref()
+        .and_then(Path::parent)
+        .filter(|_| {
+            vault.is_some()
+                && provider == "codex"
+                && vault_boundary.is_some_and(local_vault::Boundary::is_bubblewrap)
+        })
+        .map(|data| {
+            tempfile::Builder::new()
+                .prefix("vault-view-")
+                .tempdir_in(data)
+        })
+        .transpose()
+        .map_err(|_| "保险箱暂不可用")?;
+    let visible_vault = vault_view
+        .as_ref()
+        .map(|view| view.path())
+        .or(vault.as_deref());
+    let machine_vault_data = if provider == "claude"
+        && launch.access == Access::ReadOnly
+        && vault_boundary == Some(local_vault::Boundary::Seatbelt)
+    {
+        machine_profile
+            .zip(vault.as_deref())
+            .zip(vault_root.as_deref().and_then(Path::parent))
+            .filter(|((profile, _), data)| {
+                // The normal machine login and workspace are outside server data.
+                !project.starts_with(data) && !profile.home.starts_with(data)
+            })
+            .zip(launch.lease)
+            .map(|((_, data), lease)| {
+                let lease = lease
+                    .canonicalize()
+                    .map_err(|_| "Cannot locate the tool lease")?;
+                if lease.parent() != Some(data.join("leases").as_path()) || !lease.is_file() {
+                    return Err("Invalid machine tool lease");
+                }
+                Ok((data.to_path_buf(), lease))
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    let (paths, hosts, deployment_hosts) = match (launch.scoped_desktop_profile, use_api_bridge) {
+        (Some(_), false) => (Vec::new(), Vec::new(), Vec::new()),
+        (Some(_), true) => (
+            scoped_api_bridge_hidden_paths(
+                launch.data,
+                launch.workspaces,
+                &project,
+                launch.profile,
+            )?,
+            Vec::new(),
+            Vec::new(),
+        ),
+        (None, _) => {
+            let paths = protected_paths(launch.data, launch.workspaces, &project)?;
+            let (mut hosts, deployment_hosts) = tokio::join!(
+                owner_hosts(
+                    launch
+                        .origins
+                        .iter()
+                        .filter(|origin| !origin.starts_with("ssh://"))
+                ),
+                owner_hosts(
+                    launch
+                        .origins
+                        .iter()
+                        .filter(|origin| origin.starts_with("ssh://"))
+                )
+            );
+            hosts.extend(deployment_hosts.iter().cloned());
+            hosts.sort_unstable();
+            hosts.dedup();
+            (paths, hosts, deployment_hosts)
+        }
+    };
+    let fallback = vault_boundary.is_some_and(local_vault::Boundary::is_fallback);
+    let mut walls = Walls {
+        paths,
+        shared,
+        hosts,
+        deployment_hosts,
+        managed_network: managed_mcp,
+        offline: scoped_desktop.is_some() && launch.access != Access::Full,
+        attachments: home
+            .as_ref()
+            .map(|home| home.join(crate::attachments::ATTACHMENTS)),
+        work,
+        // Only an inherited boundary can keep protecting the vault if the CLI leaves its own.
+        exits: asks
+            && !vault_boundary.is_some_and(|b| b.is_native() || b.is_fallback())
+            && !launch.app.hooks.policy().in_team(launch.app)
+            && !launch.team_desktop,
+        vault_root: (!fallback).then(|| vault_root.clone()).flatten(),
+        vault: visible_vault.map(Path::to_owned),
+    };
+    if fallback {
+        if let Some(root) = vault_root.as_deref() {
+            walls.paths.retain(|p| p != root);
+        }
+    }
+    walls.paths.retain(|p| Some(p) != walls.shared.as_ref());
+    if let Some(network) = launch.traded {
+        walls.paths.extend(owner_homes(&project, &launch));
+        walls.offline = !network;
+        if traded_codex {
+            let auth_store = if launch.vendor.is_some() {
+                None
+            } else {
+                let config =
+                    crate::providers::codex_config(launch.app, launch.profile).unwrap_or_default();
+                match codex_auth_store_from_config(&config) {
+                    Some(store) => Some(store),
+                    None => crate::providers::computer_codex_auth_store(launch.app)
+                        .await
+                        .or(Some("file")),
+                }
+            };
+            codex_traded_args(&mut args, auth_store)?;
+        } else if provider == "codex" && !managed_mcp && !use_api_bridge {
+            let config = crate::providers::codex_config(launch.app, launch.profile);
+            args.splice(0..0, other_mcp_servers(&config.unwrap_or_default()));
+            args.splice(
+                0..0,
+                [
+                    "-c",
+                    "allow_login_shell=false",
+                    "-c",
+                    "features.skip_host_skill_discovery=true",
+                    "-c",
+                    "features.skill_mcp_dependency_install=false",
+                    "-c",
+                    "project_doc_max_bytes=0",
+                ]
+                .map(str::to_owned),
+            );
+        }
+    }
+    if launch.review {
+        walls.paths.extend(owner_homes(&project, &launch));
+        walls.offline = true;
+    }
+    let mut settings = None;
+    let mut gemini_sessions = None;
+    let mut bridge_stdin: Option<String> = None;
+    #[cfg(unix)]
+    let mut cursor_plugin = None;
+    #[cfg(unix)]
+    let mut antigravity_config = None;
+    let vendor_key;
+    let piped;
+    let program = if use_api_bridge {
+        let vendor = launch.vendor.expect("api bridge requires vendor");
+        let protocol = if provider == "claude" {
+            "anthropic"
+        } else {
+            "openai"
+        };
+        let raw_model = launch
+            .choice
+            .model
+            .as_deref()
+            .filter(|m| !m.trim().is_empty())
+            .ok_or("No model selected for API vendor")?;
+        let model = if provider == "opencode" {
+            raw_model.strip_prefix("opencode/").unwrap_or(raw_model)
+        } else {
+            raw_model
+        };
+        if let Some(directory) = launch
+            .connector_directory
+            .filter(|_| launch.lease.is_some())
+        {
+            prompt = Cow::Owned(format!("{directory}\n\n{prompt}"));
+        }
+        // Built-in api-bridge receives prompt, credential, and tool lease over one-shot stdin so
+        // secrets never appear in argv, process env, or sandbox-readable key/lease files.
+        vendor_key = None;
+        let lease_cfg = launch
+            .lease
+            .map(crate::tool_proxy::ProxyConfig::from_lease)
+            .transpose()?;
+        let (lease_endpoint, lease_token) = match lease_cfg {
+            Some(cfg) => (Some(cfg.endpoint), Some(cfg.token)),
+            None => (None, None),
+        };
+        let credential = (!vendor.key.is_empty()).then(|| vendor.key.clone());
+        bridge_stdin = Some(crate::api_bridge::encode_launch_envelope(
+            &crate::api_bridge::LaunchEnvelope {
+                prompt: prompt.to_string(),
+                credential,
+                lease_endpoint,
+                lease_token,
+            },
+        )?);
+        let mut blocked_ports = loopback_ports(launch.origins);
+        let default_port = crate::port();
+        if !blocked_ports.contains(&default_port) {
+            blocked_ports.push(default_port);
+        }
+        crate::api_bridge::validate_loopback_target(&vendor.base_url, &blocked_ports)?;
+        args = vec![
+            "api-bridge".to_owned(),
+            "--protocol".to_owned(),
+            protocol.to_owned(),
+            "--base-url".to_owned(),
+            vendor.base_url.clone(),
+            "--model".to_owned(),
+            model.to_owned(),
+            "--access".to_owned(),
+            launch.access.as_str().to_owned(),
+        ];
+        if !blocked_ports.is_empty() {
+            let ports = blocked_ports
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            args.extend(["--blocked-loopback-ports".to_owned(), ports]);
+        }
+        if (walls.offline && launch.access != Access::Full) || team_opencode {
+            args.push("--offline-commands".to_owned());
+        }
+        if launch.review {
+            args.push("--no-builtin-tools".to_owned());
+        }
+        if let Some(effort) = launch.choice.effort.as_deref() {
+            args.extend(["--effort".to_owned(), effort.to_owned()]);
+        }
+        if let Some(id) = resume {
+            if !valid_session_id(id) {
+                return Err("Invalid native session ID".into());
+            }
+            args.extend(["--resume".to_owned(), id.to_owned()]);
+        }
+        if let Some(dir) = &local_api_sessions {
+            args.extend([
+                "--sessions-dir".to_owned(),
+                dir.to_string_lossy().into_owned(),
+            ]);
+        }
+        // Windows always pipes stdin via `windows::start` (post-Job-Object).
+        piped = if cfg!(windows) {
+            None
+        } else {
+            bridge_stdin.clone()
+        };
+        if *stop.borrow() {
+            return Err("Stopped before launch".into());
+        }
+        own_program(&launch)?
+    } else {
+        if provider == "claude" && vault_boundary.is_some_and(|b| b.is_native() || b.is_fallback())
+        {
+            // Project settings may run code outside the shell sandbox. The Bot can still read the
+            // project's instructions with its ordinary file tools.
+            claude_settings_sources(&mut args)?.clear();
+        } else if provider == "claude" && owners_own(&launch) {
+            // The owner's own Bot on the owner's own computer runs Claude Code as the terminal has
+            // it: their settings, plugins and MCP servers too.
+            terminal_claude_args(&mut args);
+        }
+        let sandbox = match scoped_desktop {
+            Some(ScopedDesktopProfile::Api(profile)) => {
+                scoped_codex_profile(launch.access, &project, Some(profile), &walls)
+            }
+            Some(ScopedDesktopProfile::Machine { profile, .. }) if provider == "claude" => {
+                claude_machine_args(
+                    launch.app,
+                    launch.access,
+                    launch.data,
+                    profile,
+                    &mut args,
+                    &walls,
+                    machine_vault_data.as_ref().map(|(data, _)| data.as_path()),
+                )?
+            }
+            Some(ScopedDesktopProfile::Machine {
+                codex_auth_store, ..
+            }) => {
+                let store = codex_auth_store.ok_or("无法确认这台 Mac 的 Codex 订阅登录。")?;
+                codex_machine_args(launch.access, &project, &mut args, store, &walls)?
+            }
+            None => wall_args_for_mode(launch.app, provider, capped_access, read_only_mode, &walls),
+        };
+        args.splice(0..0, sandbox);
+        if asks {
+            ask_args(provider, walls.exits, &mut args);
+        }
+        if launch.review {
+            claude_review_args(&mut args)?;
+        }
+        if team_opencode {
+            team_opencode_args(launch.choice, &mut args)?;
+        } else {
+            choice_args(provider, launch.choice, &mut args);
+        }
+        vendor_key = match launch.vendor {
+            Some(vendor) => {
+                let lease = launch.lease.ok_or("A vendor needs the bot's lease")?;
+                let path = lease.with_extension("key");
+                vendor_args(provider, vendor, &path, &mut args);
+                if cfg!(windows) || provider == "gemini" {
+                    None
+                } else {
+                    Some(VendorKey::write(path, &vendor.key, launch.run.is_some())?)
+                }
+            }
+            None if provider == "gemini" => {
+                return Err("A Gemini run requires a configured Google or Vertex AI vendor".into());
+            }
+            None => None,
+        };
+        if provider == "gemini" && launch.run.is_none() {
+            let dir = gemini_sessions_dir(launch.data, launch.bot_id, &project);
+            crate::service::private_dir(std::fs::DirBuilder::new().recursive(true))
+                .create(&dir)
+                .map_err(|_| "Cannot create Gemini sessions directory")?;
+            let dir_str = dir
+                .to_str()
+                .ok_or("Gemini sessions directory path must be UTF-8")?;
+            args.splice(0..0, ["--sessions-dir".into(), dir_str.to_owned()]);
+            gemini_sessions = Some(dir);
+        }
+        let mut connector_directory = launch.connector_directory;
+        if let Some(lease) = launch.lease {
+            let executable = own_program(&launch)?;
+            args.splice(0..0, mcp_args(provider, &executable, lease)?);
+            {
+                let mut notice = None;
+                // Known limit: Cursor's plugin and Antigravity's workspace config are written with
+                // Unix permissions only, so on Windows these two run without Genmubot's tools.
+                #[cfg(windows)]
+                if provider == "cursor"
+                    || (provider == "antigravity"
+                        && launch.managed_project == Some(project.as_path()))
+                {
+                    notice = Some("windows_tools_unavailable");
+                }
+                #[cfg(unix)]
+                if let Some(agent) = &cursor_executable {
+                    if cursor_supports_plugins(launch.app, agent).await {
+                        cursor_plugin = Some(cursor_mcp_plugin(
+                            &mut args,
+                            &executable,
+                            lease,
+                            launch.run.is_some(),
+                        )?);
+                    } else {
+                        notice = Some("cursor_plugin_unavailable");
+                    }
+                } else if provider == "antigravity"
+                    && launch.managed_project == Some(project.as_path())
+                {
+                    match antigravity_mcp_config(&project, &executable, lease, launch.run.is_some())
+                    {
+                        Ok(config) => antigravity_config = Some(config),
+                        Err(reason) => {
+                            eprintln!("{reason}");
+                            notice = Some("antigravity_config_unavailable");
+                        }
+                    }
+                }
+                if let Some(reason) = notice {
+                    connector_directory = None;
+                    // Both adapters place the prompt last. Keep their separators and the resume ID.
+                    let note = "（本次运行无法使用 Genmubot 工具或弹出安全输入框。请勿让用户在聊天里或终端输入密钥，也不要修改项目或全局的凭据配置。）";
+                    if let Some(argument) = args.last_mut() {
+                        *argument = if provider == "antigravity" {
+                            format!("--prompt={note}\n\n{prompt}")
+                        } else {
+                            format!("{note}\n\n{prompt}")
+                        };
+                    }
+                    let _ = tx
+                        .send(("runner_notice".into(), json!({"reason":reason})))
+                        .await;
+                }
+            }
+        }
+        if let Some(directory) = connector_directory.filter(|_| launch.lease.is_some()) {
+            prompt = Cow::Owned(format!("{directory}\n\n{prompt}"));
+            if provider == "antigravity" {
+                *args.last_mut().expect("Antigravity prompt") = format!("--prompt={prompt}");
+            } else if provider != "gemini"
+                && !(cfg!(windows) && matches!(provider, "opencode" | "claude"))
+            {
+                *args.last_mut().expect("CLI prompt") = prompt.to_string();
+            }
+        }
+        // Built-in gemini-bridge receives prompt, credential, and tool lease over one-shot stdin so
+        // secrets never appear in argv, process env, or sandbox-readable key/lease files.
+        if provider == "gemini" {
+            let vendor = launch
+                .vendor
+                .ok_or("A Gemini run requires a configured Google or Vertex AI vendor")?;
+            let lease_cfg = launch
+                .lease
+                .map(crate::tool_proxy::ProxyConfig::from_lease)
+                .transpose()?;
+            let (lease_endpoint, lease_token) = match lease_cfg {
+                Some(cfg) => (Some(cfg.endpoint), Some(cfg.token)),
+                None => (None, None),
+            };
+            bridge_stdin = Some(crate::gemini_bridge::encode_launch_envelope(
+                &crate::gemini_bridge::LaunchEnvelope {
+                    prompt: prompt.to_string(),
+                    credential: Some(vendor.key.clone()),
+                    lease_endpoint,
+                    lease_token,
+                },
+            )?);
+        }
+        // Windows always pipes stdin (`windows::start`). Built-in gemini-bridge always reads stdin.
+        piped = if cfg!(windows) {
+            None
+        } else if let Some(payload) = bridge_stdin.as_ref() {
+            Some(payload.clone())
+        } else {
+            pipe_prompt(provider, provider == "codex" && !direct_codex, &mut args)
+        };
+        if provider == "opencode" {
+            let executable = own_program(&launch)?;
+            let mcp = launch
+                .lease
+                .map(|lease| mcp_command(&executable, lease))
+                .transpose()?;
+            let config = if team_opencode {
+                team_opencode_config(
+                    launch.access,
+                    &walls,
+                    mcp.ok_or("OpenCode requires this team's tool lease")?,
+                    vendor_key
+                        .as_ref()
+                        .ok_or(crate::providers::COMPANY_MODEL_REQUIRED)?
+                        .0
+                        .as_path(),
+                )
+            } else {
+                opencode_config_for_mode(
+                    capped_access,
+                    read_only_mode,
+                    mcp,
+                    launch
+                        .vendor
+                        .map(|vendor| vendor.id.as_str())
+                        .zip(vendor_key.as_ref().map(|key| key.0.as_path())),
+                )
+            }
+            .to_string();
+            settings = Some(("OPENCODE_CONFIG_CONTENT", config));
+            // Every other flag belongs to `run`, so it goes in front of them all.
+            args.insert(0, "run".into());
+        }
+        if *stop.borrow() {
+            return Err("Stopped before launch".into());
+        }
+        // Native exec can skip personal configuration while using the existing Codex sign-in.
+        // Other runs use the bridge to stream from the app server.
+        let resolved = if team_opencode {
+            PathBuf::from(crate::hooks::TEAM_OPENCODE_BINARY)
+        } else if provider == "gemini" {
+            args.insert(0, "gemini-bridge".into());
+            own_program(&launch)?
+        } else if provider == "codex" && !direct_codex {
+            #[cfg(windows)]
+            if let Some(prompt) = args.last_mut() {
+                // The owned stdin pipe avoids CreateProcessW's command-line length limit.
+                prompt.clear();
+            }
+            args.insert(0, "codex-bridge".into());
+            own_program(&launch)?
+        } else if cfg!(windows)
+            && matches!(provider, "opencode" | "claude" | "cursor" | "antigravity")
+        {
+            args.insert(0, format!("{provider}-bridge"));
+            std::env::current_exe().map_err(|_| "Cannot locate the native CLI bridge")?
+        } else {
+            PathBuf::from(binary)
+        };
+        #[cfg(unix)]
+        let resolved = cursor_executable.unwrap_or(resolved);
+        resolved
+    };
+    let (command, workspace_read_only, sudo) = match launch.run {
+        #[cfg(unix)]
+        Some(run) => launch.app.hooks.execution().turn_command(
+            launch.app,
+            run,
+            program,
+            &project,
+            launch.access,
+            launch.review,
+        ),
+        #[cfg(not(unix))]
+        Some(_) => return Err("Team sandboxes are unavailable on this platform".into()),
+        None => {
+            let (program, boundary) = local_vault::command(
+                vault_boundary,
+                program,
+                vault_root.as_deref(),
+                vault.as_deref().zip(visible_vault),
+                machine_vault_data
+                    .as_ref()
+                    .map(|(data, lease)| (data.as_path(), lease.as_path())),
+                os_sandbox_writes(
+                    &launch,
+                    provider,
+                    vault_boundary,
+                    &project,
+                    &walls,
+                    launch.lease,
+                    vendor_key.as_ref(),
+                    local_api_sessions.as_deref(),
+                    gemini_sessions.as_deref(),
+                ),
+            );
+            launch
+                .app
+                .hooks
+                .execution()
+                .run_command(launch.app, program, Some(&project))
+                .map(|mut command| {
+                    command.args(boundary);
+                    (command, false, false)
+                })
+        }
+    }
+    .map_err(|error| format!("Cannot prepare this workload: {error}"))?;
+    let mut command = Command::from(command);
+    if provider == "gemini" && launch.run.is_some() {
+        if let Some(home) = command
+            .as_std()
+            .get_envs()
+            .find_map(|(name, value)| (name == "HOME").then_some(value).flatten())
+            .map(PathBuf::from)
+        {
+            args.push("--sessions-dir".into());
+            args.push(
+                home.join(".genmubot-gemini-sessions")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+    }
+    if use_api_bridge && launch.run.is_some() {
+        let sandbox_home = command
+            .as_std()
+            .get_envs()
+            .find_map(|(name, value)| (name == "HOME").then_some(value).flatten())
+            .map(PathBuf::from)
+            .or_else(|| home.clone());
+        if let Some(sandbox_home) = sandbox_home {
+            let scope = bot_session_scope(launch.bot_id, &project);
+            args.push("--sessions-dir".into());
+            args.push(
+                sandbox_home
+                    .join(".genmubot-api-sessions")
+                    .join(scope)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+    }
+    command
+        .args(args)
+        .envs(settings)
+        .current_dir(project)
+        .stdin(if piped.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    remove_private_env(&mut command);
+    match scoped_desktop {
+        Some(ScopedDesktopProfile::Api(profile)) => {
+            let path = crate::service::resolved_path().ok_or("Cannot locate the Codex command")?;
+            command
+                .env_clear()
+                .env("PATH", path)
+                .env("HOME", profile)
+                .env("CODEX_HOME", profile);
+        }
+        Some(ScopedDesktopProfile::Machine { profile, .. }) => {
+            crate::providers::machine_cli_environment(&mut command, profile);
+        }
+        None => {}
+    }
+    command.env_remove(crate::hooks::TEAM_RUN_VAULT_ENV);
+    if team_opencode {
+        let input = launch
+            .lease
+            .and_then(Path::parent)
+            .ok_or("OpenCode requires this team's tool lease")?;
+        let output = input
+            .parent()
+            .ok_or("OpenCode requires this team's sealed run folder")?
+            .join("out");
+        command
+            .env("OPENCODE_DISABLE_PROJECT_CONFIG", "1")
+            .env("OPENCODE_DISABLE_CLAUDE_CODE", "1")
+            .env("XDG_CONFIG_HOME", output.join("opencode-config"))
+            .env("XDG_CACHE_HOME", output.join("opencode-cache"))
+            .env("XDG_STATE_HOME", output.join("opencode-state"));
+        let home = command
+            .as_std()
+            .get_envs()
+            .find_map(|(name, value)| (name == "HOME").then_some(value).flatten())
+            .ok_or("OpenCode requires the sandbox's home directory")?;
+        let company_data = Path::new(home).join(".company-opencode");
+        command.env("XDG_DATA_HOME", company_data);
+    }
+    if let Some((source, visible)) = vault.as_deref().zip(visible_vault) {
+        crate::vault::stage_keys(source, &launch.vault_keys, false)
+            .map_err(|_| "保险箱暂不可用")?;
+        command.env(crate::hooks::TEAM_RUN_VAULT_ENV, visible);
+    }
+    #[cfg(windows)]
+    if !use_api_bridge {
+        if provider == "claude" {
+            crate::readiness::configure_windows_claude(&mut command, launch.profile);
+        }
+        if let ("opencode", Some(executable)) =
+            (provider, crate::readiness::windows_opencode_path())
+        {
+            crate::readiness::configure_windows_opencode(&mut command, launch.profile, &executable);
+        }
+        if matches!(provider, "cursor" | "antigravity") {
+            // The same home as their sign-in in the setup worker (`cli_setup::windows::command`).
+            command
+                .env("HOME", launch.profile.cli_home())
+                .env("USERPROFILE", launch.profile.cli_home());
+        }
+        if provider == "codex" {
+            command.env("CODEX_HOME", &launch.profile.codex);
+            if let Some(vendor) = launch.vendor {
+                windows_vendor_environment(
+                    &mut command,
+                    vendor,
+                    launch.lease.ok_or("A vendor needs the bot's lease")?,
+                )?;
+            }
+        }
+        if let (Some(vendor), "claude") = (launch.vendor, provider) {
+            windows_claude_vendor_environment(
+                &mut command,
+                vendor,
+                launch.lease.ok_or("A vendor needs the bot's lease")?,
+            )?;
+        }
+    }
+    #[cfg(not(windows))]
+    if !use_api_bridge {
+        computer_cli(&mut command, &launch);
+    }
+    if !use_api_bridge {
+        claude_vendor_environment(&mut command, &launch, vendor_key.as_ref());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.as_std_mut().process_group(0);
+    }
+    #[cfg(windows)]
+    command
+        .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+        .stdin(Stdio::piped());
+    let mut child = launch
+        .app
+        .hooks
+        .policy()
+        .with_policy(launch.app, team_policy.as_ref(), || command.spawn())
+        .ok_or(crate::hooks::TEAM_POLICY_CHANGED)?
+        .map_err(|error| launch_error(binary, &error))?;
+    #[cfg(unix)]
+    let mut process_group = ProcessGroupGuard(child.id());
+    feed_prompt(&mut child, piped);
+    #[cfg(windows)]
+    let windows_input = bridge_stdin.as_deref().unwrap_or(prompt.as_ref());
+    #[cfg(windows)]
+    let process_job = windows::start(&mut child, windows_input.as_bytes())
+        .await
+        .map_err(|error| format!("Could not contain the Windows CLI process: {error}"))?;
+    let kind = if launch.run.is_some() {
+        "sandbox"
+    } else if launch.team_desktop {
+        "desktop"
+    } else {
+        "local"
+    };
+    let _ = tx
+        .send((
+            EXECUTION.into(),
+            json!({
+                "node": {"kind": kind},
+                "access": launch.access.as_str(),
+                "workspace_read_only": workspace_read_only,
+                "network": if team_opencode {
+                    "blocked"
+                } else if use_api_bridge {
+                    command_network("gemini", launch.access, walls.offline)
+                } else {
+                    command_network(provider, launch.access, walls.offline)
+                },
+                "sudo": !team_opencode && sudo && launch.access == Access::Full,
+            }),
+        ))
+        .await;
+    if let (true, Some(pid)) = (!cfg!(windows) && launch.keep_awake, child.id()) {
+        // macOS only, and it ends by itself: caffeinate waits on this process and then exits.
+        let _ = Command::new("caffeinate")
+            .args(["-i", "-w", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+    let redact: Vec<String> = launch
+        .redact
+        .into_iter()
+        .chain(launch.vendor.map(|v| v.key.clone()))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let kept = launch.run.map(|_| (0, 0));
+    let outcome = watch_child(
+        &mut child,
+        provider,
+        launch.vendor.is_some(),
+        redact,
+        kept,
+        tx,
+        &mut stop,
+        launch
+            .app
+            .hooks
+            .policy()
+            .policy_changed(launch.app, team_policy),
+        move || {
+            // Kill any descendants retaining pipes even if the direct CLI has already exited.
+            #[cfg(unix)]
+            process_group.terminate();
+            #[cfg(windows)]
+            drop(process_job);
+        },
+    )
+    .await;
+    #[cfg(unix)]
+    drop((cursor_plugin, antigravity_config));
+    #[cfg(unix)]
+    if let Some(run) = launch.run {
+        launch.app.hooks.execution().stop_run(run).await;
+    }
+    outcome
+}
+
+/// Hands the CLI the prompt `pipe_prompt` took off its command line. In its own task: a CLI slow
+/// to read must not hold up the run or its stop. Dropping the pipe ends the prompt.
+fn feed_prompt(child: &mut tokio::process::Child, prompt: Option<String>) {
+    let Some((prompt, mut stdin)) = prompt.and_then(|prompt| Some((prompt, child.stdin.take()?)))
+    else {
+        return;
+    };
+    tokio::spawn(async move {
+        let _ = stdin.write_all(prompt.as_bytes()).await;
+    });
+}
+
+/// Why the CLI did not start. A prompt the system will not take as an argument (Linux: 128 KiB
+/// each; macOS: about 1 MiB with the environment) is not a CLI that is missing.
+pub fn launch_error(binary: &str, error: &std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::ArgumentListTooLong {
+        format!("这一轮的内容太长，超过了系统对 {binary} 命令行参数的长度上限，所以没有启动。请缩短消息或开一个新对话再试；Claude Code 和 Codex 能接收更长的内容。")
+    } else {
+        format!("Cannot launch {binary}; install and authenticate the official CLI on this server")
+    }
+}
+
+/// A team turn's sandbox still running after the service restarted: its journal replayed, the
+/// lines kept before skipped, and it followed to its end.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+pub async fn follow(
+    a: &crate::App,
+    provider: &str,
+    run: &str,
+    kept: (u64, u64),
+    redact: Vec<String>,
+    policy: Option<std::sync::Arc<crate::hooks::Caps>>,
+    mut stop: watch::Receiver<bool>,
+    tx: mpsc::Sender<(String, Value)>,
+) -> Result<(), String> {
+    let mut command = Command::from(
+        a.hooks
+            .execution()
+            .follow_command(a, run)
+            .map_err(|error| format!("Cannot take back this run: {error}"))?,
+    );
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = command
+        .spawn()
+        .map_err(|_| "Cannot take back this run".to_owned())?;
+    let outcome = watch_child(
+        &mut child,
+        provider,
+        // A run taken back after a restart no longer says what it was on.
+        false,
+        redact,
+        Some(kept),
+        tx,
+        &mut stop,
+        a.hooks.policy().policy_changed(a, policy),
+        || {},
+    )
+    .await;
+    a.hooks.execution().stop_run(run).await;
+    outcome
+}
+
+/// Pumps the CLI's output to its end, or until it is stopped; `done` runs once it is over.
+#[allow(clippy::too_many_arguments)]
+async fn watch_child(
+    child: &mut tokio::process::Child,
+    provider: &str,
+    // Whether the run is on a vendor's key, not the CLI's own sign-in.
+    vendor: bool,
+    redact: Vec<String>,
+    kept: Option<(u64, u64)>,
+    tx: mpsc::Sender<(String, Value)>,
+    stop: &mut watch::Receiver<bool>,
+    policy_changed: impl std::future::Future<Output = ()>,
+    done: impl FnOnce(),
+) -> Result<(), String> {
+    let stdout = child.stdout.take().ok_or("Runner stdout unavailable")?;
+    let stderr = child.stderr.take().ok_or("Runner stderr unavailable")?;
+    let ended = std::sync::Arc::new(tokio::sync::Notify::new());
+    let mut out = tokio::spawn(pump_noting(
+        stdout,
+        "output",
+        tx.clone(),
+        provider.into(),
+        redact.clone(),
+        kept.map(|kept| kept.0),
+        Some(ended.clone()),
+    ));
+    let mut err = tokio::spawn(pump(
+        stderr,
+        "stderr",
+        tx.clone(),
+        provider.into(),
+        redact,
+        kept.map(|kept| kept.1),
+    ));
+    let mut lingered = false;
+    let outcome = tokio::select! {
+        status = child.wait() => match status {
+            Ok(s) if s.success() => Ok(()),
+            Ok(s) => Err(format!("CLI exited unsuccessfully ({s}); inspect persisted events")),
+            Err(_) => Err("Could not wait for CLI process".into()),
+        },
+        _ = async {
+            ended.notified().await;
+            tokio::time::sleep(LINGER).await;
+        } => {
+            lingered = true;
+            Ok(())
+        },
+        _ = stop.changed() => Err(STOPPED.into()),
+        _ = policy_changed => Err(crate::hooks::TEAM_POLICY_CHANGED.into()),
+        // Only a backstop for a CLI that hangs: a coding job may take hours, as in Claude Code.
+        _ = tokio::time::sleep(RUN_LIMIT) => Err("Runner exceeded the 12 hour execution limit".into()),
+    };
+    drop(tx);
+    done();
+    if outcome.is_err() || lingered {
+        let _ = child.kill().await;
+    }
+    let _ = child.wait().await;
+    // Bound drain time if a descendant escaped its process group or the receiver stopped.
+    let drain = async { ((&mut out).await, (&mut err).await) };
+    let streams = match tokio::time::timeout(Duration::from_secs(3), drain).await {
+        Ok(streams) => streams,
+        Err(_) => {
+            out.abort();
+            err.abort();
+            return outcome.and(Err("CLI output drain timed out".into()));
+        }
+    };
+    let limited = [&streams.0, &streams.1]
+        .into_iter()
+        .any(|s| matches!(s, Ok(Ok(s)) if s.limited));
+    let refused = vendor
+        && [&streams.0, &streams.1]
+            .into_iter()
+            .any(|s| matches!(s, Ok(Ok(s)) if s.refused));
+    let upstream_error = [&streams.0, &streams.1]
+        .into_iter()
+        .any(|s| matches!(s, Ok(Ok(s)) if s.upstream_error));
+    let restriction = [&streams.0, &streams.1]
+        .into_iter()
+        .find_map(|stream| stream.as_ref().ok()?.as_ref().ok()?.restriction);
+    let finished = (|| -> Result<(), String> {
+        outcome?;
+        let summary = streams.0.map_err(|_| "CLI stdout reader failed")??;
+        streams.1.map_err(|_| "CLI stderr reader failed")??;
+        if summary.failed || !summary.terminal_success {
+            return Err(
+                "CLI did not emit a successful terminal result; inspect persisted events".into(),
+            );
+        }
+        Ok(())
+    })();
+    match finished {
+        Err(e) if e == STOPPED || e == crate::hooks::TEAM_POLICY_CHANGED => Err(e),
+        Err(_) if limited => Err(LIMITED.into()),
+        Err(_) if refused => Err(KEY_REFUSED.into()),
+        Err(e) => Err(restriction.map_or_else(
+            || {
+                if upstream_error {
+                    UPSTREAM_ERROR.to_owned()
+                } else {
+                    e
+                }
+            },
+            str::to_owned,
+        )),
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod plan_tests {
+    use super::*;
+
+    #[test]
+    fn check_launch_mode_preserves_security_checks_and_rejects_windows_plan_mode_bypass() {
+        if cfg!(windows) {
+            // Windows requires pre-clamp Access::Full even in plan_mode.
+            assert!(check_launch_mode("claude", Access::Full, false, false, false, true).is_ok());
+            assert!(
+                check_launch_mode("claude", Access::ReadOnly, false, false, false, false).is_err()
+            );
+            assert!(
+                check_launch_mode("claude", Access::ReadOnly, false, false, false, true).is_err()
+            );
+            assert!(
+                check_launch_mode("claude", Access::Workspace, false, false, false, true).is_err()
+            );
+            assert!(check_launch_mode("claude", Access::Full, false, true, false, true).is_err());
+            assert!(check_launch_mode("claude", Access::Full, false, false, true, true).is_err());
+            assert!(
+                check_launch_mode("antigravity", Access::Full, false, false, false, true).is_err()
+            );
+        } else {
+            assert!(
+                check_launch_mode("claude", Access::ReadOnly, false, false, false, true).is_ok()
+            );
+            assert!(
+                check_launch_mode("codex", Access::ReadOnly, false, false, false, true).is_ok()
+            );
+            assert!(
+                check_launch_mode("opencode", Access::ReadOnly, false, false, false, true).is_ok()
+            );
+            if enabled("antigravity") {
+                assert!(check_launch_mode(
+                    "antigravity",
+                    Access::ReadOnly,
+                    false,
+                    false,
+                    false,
+                    true
+                )
+                .is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn plan_mode_does_not_bypass_local_vault_boundary_for_antigravity_or_cursor() {
+        // Plan mode clamps launch.access to Access::ReadOnly.
+        let plan_access = effective_access(Access::Full, true);
+        assert_eq!(plan_access, Access::ReadOnly);
+
+        // Grok Build ("cursor") always fails closed on restricted local turns.
+        assert!(local_vault::boundary(true, "cursor", plan_access, false).is_err());
+
+        // Antigravity fails closed without macOS Seatbelt (/usr/bin/sandbox-exec), and requires
+        // Seatbelt on macOS instead of running unsandboxed.
+        let agy = local_vault::boundary(true, "antigravity", plan_access, false);
+        if cfg!(target_os = "macos") && Path::new("/usr/bin/sandbox-exec").is_file() {
+            assert_eq!(agy, Ok(Some(local_vault::Boundary::Seatbelt)));
+        } else {
+            assert!(
+                agy.is_err(),
+                "antigravity plan_mode must fail closed without macOS Seatbelt: {agy:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn warm_codex_eligible_enforces_every_hard_bypass() {
+        let a = crate::solo_app();
+        let choice = ModelChoice::default();
+        let origins = Vec::new();
+        let base = Launch {
+            app: &a,
+            bot_id: None,
+            provider: "codex",
+            project: "/tmp",
+            prompt: "hi",
+            connector_directory: None,
+            resume_id: None,
+            access: Access::Workspace,
+            choice: &choice,
+            vendor: None,
+            lease: None,
+            permission_prompt: false,
+            redact: Vec::new(),
+            vault_keys: Default::default(),
+            managed_project: None,
+            review: false,
+            traded: None,
+            keep_awake: false,
+            workspaces: Path::new("/tmp"),
+            data: Path::new("/tmp"),
+            origins: &origins,
+            profile: &a.profile,
+            run: None,
+            scoped_desktop_profile: None,
+            team_desktop: false,
+            plan_mode: false,
+            compact_mode: false,
+        };
+        assert_eq!(warm_codex_eligible(&base), !cfg!(windows));
+        assert!(!warm_codex_eligible(&Launch {
+            provider: "claude",
+            ..base.clone()
+        }));
+        assert!(!warm_codex_eligible(&Launch {
+            run: Some("sandbox-1"),
+            ..base.clone()
+        }));
+        assert!(!warm_codex_eligible(&Launch {
+            traded: Some(true),
+            ..base.clone()
+        }));
+        assert!(!warm_codex_eligible(&Launch {
+            scoped_desktop_profile: Some(ScopedDesktopProfile::Machine {
+                profile: &a.profile,
+                codex_auth_store: Some("file"),
+            }),
+            ..base.clone()
+        }));
+        let mut keyed = base.clone();
+        keyed.vault_keys.insert("API_KEY".into(), "secret".into());
+        assert!(!warm_codex_eligible(&keyed));
+        assert!(!warm_codex_eligible(&Launch {
+            review: true,
+            ..base.clone()
+        }));
+    }
+
+    #[test]
+    fn os_fallback_is_limited_to_personal_owner_non_traded_non_machine_bots() {
+        let a = crate::solo_app();
+        let choice = ModelChoice::default();
+        let origins = Vec::new();
+        let base = Launch {
+            app: &a,
+            bot_id: None,
+            provider: "claude",
+            project: "/tmp",
+            prompt: "hi",
+            connector_directory: None,
+            resume_id: None,
+            access: Access::Workspace,
+            choice: &choice,
+            vendor: None,
+            lease: None,
+            permission_prompt: false,
+            redact: Vec::new(),
+            vault_keys: Default::default(),
+            managed_project: None,
+            review: false,
+            traded: None,
+            keep_awake: false,
+            workspaces: Path::new("/tmp"),
+            data: Path::new("/tmp"),
+            origins: &origins,
+            profile: &a.profile,
+            run: None,
+            scoped_desktop_profile: None,
+            team_desktop: false,
+            plan_mode: false,
+            compact_mode: false,
+        };
+        assert!(allows_os_fallback(&base));
+        assert!(!allows_os_fallback(&Launch {
+            traded: Some(false),
+            ..base.clone()
+        }));
+        assert!(!allows_os_fallback(&Launch {
+            traded: Some(true),
+            ..base.clone()
+        }));
+        assert!(!allows_os_fallback(&Launch {
+            scoped_desktop_profile: Some(ScopedDesktopProfile::Machine {
+                profile: &a.profile,
+                codex_auth_store: Some("file"),
+            }),
+            ..base.clone()
+        }));
+        assert!(!allows_os_fallback(&Launch {
+            scoped_desktop_profile: Some(ScopedDesktopProfile::Api(Path::new("/tmp"))),
+            ..base.clone()
+        }));
+        assert!(!allows_os_fallback(&Launch {
+            run: Some("sandbox-1"),
+            ..base.clone()
+        }));
+        assert!(!allows_os_fallback(&Launch {
+            review: true,
+            ..base.clone()
+        }));
+        assert!(!allows_os_fallback(&Launch {
+            team_desktop: true,
+            ..base.clone()
+        }));
+    }
+}

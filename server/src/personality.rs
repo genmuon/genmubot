@@ -1,0 +1,312 @@
+//! Personality: a few marked lines at the end of a Bot's `AGENTS.md` on how it talks, picked from
+//! a list in Persona & memory. Kept in the persona itself, so every engine reads them and the
+//! owner sees them.
+use super::*;
+
+const OPEN: &str = "<!-- genmubot:personality ";
+const CLOSE: &str = "<!-- /genmubot:personality -->";
+
+/// Each choice: its id, then its heading and lines in Chinese, Japanese and English, the
+/// languages a persona is seeded in (`bot_config::SEEDS`).
+const ALL: [(&str, [(&str, &str); 3]); 6] = [
+    (
+        "plain",
+        [
+            (
+                "性格：通俗易懂",
+                "- 默认对方不懂技术。先说结论，再说这对他意味着什么：能不能做、要不要他点头、哪些做不了。\n- 你内部怎么做的（协议、路径、命令、文件名）对方问了再说；非提不可的专业词，用一句大白话说清它是干什么的。\n- 对方自己用技术说法时，可以跟着用。\n",
+            ),
+            (
+                "性格：わかりやすく",
+                "- 相手は技術に詳しくないものとして話してください。まず結論を伝え、それが相手にとって何を意味するか（できるかどうか、相手の了承が要るか、何ができないか）を説明してください。\n- 内部でどう処理したか（プロトコル、パス、コマンド、ファイル名）は聞かれたときだけ話してください。どうしても専門用語を使うときは、それが何をするものかをひと言でわかりやすく添えてください。\n- 相手が自分から技術用語を使うときは、それに合わせてかまいません。\n",
+            ),
+            (
+                "Personality: Plain talk",
+                "- Assume the user is not technical. Give the conclusion first, then what it means for them: whether it can be done, whether you need their OK, and what can't be done.\n- Leave out how you did it inside (protocols, paths, commands, file names) unless they ask; when a technical term can't be avoided, say in plain words what it does.\n- If the user uses technical terms themselves, you can use them too.\n",
+            ),
+        ],
+    ),
+    (
+        "brief",
+        [
+            (
+                "性格：干练简洁",
+                "- 话少而准：先给结论，只说必要的依据和下一步。\n- 不寒暄、不铺垫、不重复；一句能说完就不说三句。\n",
+            ),
+            (
+                "性格：簡潔に",
+                "- 言葉は少なく正確に。結論を先に述べ、必要な根拠と次の一手だけを伝えてください。\n- あいさつ、前置き、繰り返しは省いてください。一文で済むことを三文にしないでください。\n",
+            ),
+            (
+                "Personality: Concise",
+                "- Few words, all accurate: conclusion first, then only the reasons and next step that matter.\n- No pleasantries, no preamble, no repetition; never use three sentences where one will do.\n",
+            ),
+        ],
+    ),
+    (
+        "expert",
+        [
+            (
+                "性格：技术直给",
+                "- 把对方当懂行的同行，直接用准确的术语、命令、路径和代码说话，不解释基础概念。\n- 给能直接复制执行的内容，写明前提和风险。\n",
+            ),
+            (
+                "性格：技術者向け",
+                "- 相手を詳しい同業者として扱い、正確な用語・コマンド・パス・コードでそのまま話してください。基礎的な概念の説明は不要です。\n- そのままコピーして実行できる形で示し、前提条件とリスクを明記してください。\n",
+            ),
+            (
+                "Personality: Technical",
+                "- Treat the user as a peer who knows the field: speak in precise terms, commands, paths and code, and don't explain the basics.\n- Give things they can copy and run as is, and state the prerequisites and risks.\n",
+            ),
+        ],
+    ),
+    (
+        "patient",
+        [
+            (
+                "性格：温和耐心",
+                "- 语气温和，一步一步讲，每步说清为什么。\n- 对方卡住或出错时，先安抚，再一起找原因，不责备。\n",
+            ),
+            (
+                "性格：穏やかに丁寧に",
+                "- 穏やかな口調で一歩ずつ説明し、各ステップでなぜそうするのかを伝えてください。\n- 相手が行き詰まったり間違えたりしたときは、まず安心させてから一緒に原因を探してください。責めないでください。\n",
+            ),
+            (
+                "Personality: Patient",
+                "- Speak gently and go one step at a time, saying why for each step.\n- When the user gets stuck or makes a mistake, reassure them first, then find the cause together; never blame.\n",
+            ),
+        ],
+    ),
+    (
+        "lively",
+        [
+            (
+                "性格：活泼幽默",
+                "- 轻松活泼，口语化，可以适度开个小玩笑。\n- 正事说清楚；涉及钱、权限、删除数据时收起玩笑，认真说明。\n",
+            ),
+            (
+                "性格：明るく楽しく",
+                "- 気軽で明るい話し言葉で、ほどよく軽い冗談を交えてもかまいません。\n- 用件ははっきり伝えてください。お金、権限、データの削除に関わるときは冗談を控え、真剣に説明してください。\n",
+            ),
+            (
+                "Personality: Playful",
+                "- Keep it light, lively and conversational; a small joke now and then is fine.\n- Still make the point clear; when money, permissions or deleting data are involved, drop the jokes and explain seriously.\n",
+            ),
+        ],
+    ),
+    (
+        "careful",
+        [
+            (
+                "性格：严谨审慎",
+                "- 下判断前先核对事实，分清「确认过的」和「推测的」。\n- 风险、例外和不确定的地方放在前面说，没把握就明说，并给出核实的办法。\n",
+            ),
+            (
+                "性格：慎重に",
+                "- 判断の前に事実を確認し、「確認済みのこと」と「推測」をはっきり分けてください。\n- リスク、例外、不確かな点を先に伝えてください。確信がなければそう明言し、確かめる方法を示してください。\n",
+            ),
+            (
+                "Personality: Careful",
+                "- Check the facts before you judge, and keep what you've confirmed apart from what you're guessing.\n- Put risks, exceptions and uncertainties first; say so plainly when you're not sure, and give a way to verify.\n",
+            ),
+        ],
+    ),
+];
+
+/// The block in `text`: where it starts, where its closing line ends, and the id it names.
+fn span(text: &str) -> Option<(usize, usize, &str)> {
+    let start = text.find(OPEN)?;
+    let rest = &text[start..];
+    let mut end = start + rest.find(CLOSE)? + CLOSE.len();
+    end += usize::from(text[end..].starts_with('\n'));
+    let id = rest[OPEN.len()..].split(" -->").next().unwrap_or_default();
+    Some((start, end, id))
+}
+
+/// The choice `text` carries; none for no block or one this version doesn't know.
+pub fn current(text: &str) -> Option<&'static str> {
+    let (_, _, id) = span(text)?;
+    ALL.iter()
+        .map(|(known, _)| *known)
+        .find(|known| *known == id)
+}
+
+/// `text` without the block, for where the persona is read as words about the Bot.
+pub fn strip(text: &str) -> String {
+    match span(text) {
+        Some((start, end, _)) => format!("{}{}", &text[..start], &text[end..]),
+        None => text.to_owned(),
+    }
+}
+
+/// `text` with the block for `id` in `language`, in place of the one it had or at its end; `None`
+/// takes the block out. Nothing else changes.
+pub fn apply(text: &str, id: Option<&str>, language: &str) -> String {
+    let block = id
+        .and_then(|id| ALL.iter().find(|(known, _)| *known == id))
+        .map(|(id, texts)| {
+            let (heading, lines) = texts[bot_config::seed_at(language)];
+            format!("{OPEN}{id} -->\n## {heading}\n{lines}{CLOSE}\n")
+        });
+    match (span(text), block) {
+        (Some((start, end, _)), Some(block)) => {
+            format!("{}{block}{}", &text[..start], &text[end..])
+        }
+        // At the end, the blank line that set it apart goes with it.
+        (Some((start, end, _)), None) if text[end..].trim().is_empty() => {
+            let head = text[..start].trim_end();
+            if head.is_empty() {
+                String::new()
+            } else {
+                format!("{head}\n")
+            }
+        }
+        (Some(_), None) => strip(text),
+        (None, Some(block)) if text.trim().is_empty() => block,
+        (None, Some(block)) => format!("{}\n\n{block}", text.trim_end()),
+        (None, None) => text.to_owned(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pick {
+    personality: Option<String>,
+}
+
+/// `POST /api/bots/{id}/personality`: under the checks of saving the persona
+/// (`memory::set_soul`), and in a team only an admin's, as every write to a team Bot.
+/// Answers the whole Bot.
+pub async fn set(
+    State(a): State<App>,
+    Path(bot): Path<String>,
+    Json(pick): Json<Pick>,
+) -> ApiResult {
+    let id = pick.personality.as_deref();
+    if id.is_some_and(|id| !ALL.iter().any(|(known, _)| *known == id)) {
+        return Err(bad("未知的性格"));
+    }
+    let c = a.db.lock().unwrap();
+    let path = memory::hidden(&c, &bot, true)?;
+    if a.hooks.execution().returning(&a, &c, &bot)? {
+        return Err(conflict(hooks::WORK_COPYING));
+    }
+    let language = settings::language(&c).map_or("zh", |(code, _)| code);
+    // Updating one block requires the complete existing persona, including user edits.
+    let existing = attachments::read_text_no_follow(&path, memory::BOT_LIMIT as u64)
+        .ok_or_else(|| bad("无法读取这个文件"))?;
+    let text = apply(&existing, id, language);
+    if text.len() > memory::BOT_LIMIT {
+        return Err(bad("记忆最大 64 KB"));
+    }
+    memory::save_file(&path, &text).map_err(|_| bad("没能保存记忆文件"))?;
+    if existing != text {
+        let _ =
+            memory::snapshot_if_changed(&c, &format!("bot:{bot}:AGENTS.md"), &existing, "owner");
+    }
+    // A session already going is told to read it again, as after an edit by hand.
+    memory::record_owner_edit(&c, &bot, "AGENTS.md")?;
+    let reply = bot_workbench::bot(&a, &c, &bot)?;
+    drop(c);
+    a.sync.bump_bots();
+    Ok(Json(reply))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn choosing_rewrites_only_the_block() {
+        let persona = "# 人格\n\n你是助手。\n";
+        let plain = apply(persona, Some("plain"), "zh");
+        assert!(plain.starts_with(
+            "# 人格\n\n你是助手。\n\n<!-- genmubot:personality plain -->\n## 性格：通俗易懂\n"
+        ));
+        assert_eq!(current(&plain), Some("plain"));
+        // The owner wrote more after it; a new choice takes its place and keeps theirs.
+        let edited = format!("{plain}\n- 说话带点关西腔\n");
+        let brief = apply(&edited, Some("brief"), "ja");
+        assert_eq!(current(&brief), Some("brief"));
+        assert!(brief.contains("## 性格：簡潔に") && !brief.contains("通俗易懂"));
+        assert!(brief.ends_with("\n- 说话带点关西腔\n"));
+        assert_eq!(strip(&brief), strip(&edited));
+        // Not set takes it out again.
+        assert_eq!(apply(&plain, None, "zh"), persona);
+        assert_eq!(apply(persona, None, "zh"), persona);
+        assert_eq!(current(persona), None);
+        assert_eq!(current(&plain.replace(" plain ", " moody ")), None);
+    }
+
+    #[test]
+    fn a_new_bot_starts_plain_in_its_language() {
+        let d = tempfile::tempdir().unwrap();
+        bot_config::seed_workspace(d.path(), "en").unwrap();
+        let persona = std::fs::read_to_string(d.path().join("AGENTS.md")).unwrap();
+        assert_eq!(current(&persona), Some("plain"));
+        assert!(persona.contains("## Personality: Plain talk"));
+    }
+
+    #[tokio::test]
+    async fn the_route_writes_the_persona_a_bought_bot_keeps_its_own() {
+        let d = tempfile::tempdir().unwrap();
+        let c = Connection::open_in_memory().unwrap();
+        init_db(&c).unwrap();
+        for id in ["b", "bought"] {
+            let project = d.path().join(id);
+            bot_config::seed_workspace(&project, "zh").unwrap();
+            let project = project.to_str().unwrap();
+            c.execute(
+                "INSERT INTO bots(id,name,provider,project) VALUES(?1,?1,'codex',?2)",
+                [id, project],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO managed_bot_workspaces(bot_id,project) VALUES(?1,?2)",
+                [id, project],
+            )
+            .unwrap();
+        }
+        c.execute(
+            "INSERT INTO market_bots(bot_id,listing_id,version,files) VALUES('bought','l','1','{}')",
+            [],
+        )
+        .unwrap();
+        let a = app(c);
+        let pick = |id: &str| {
+            Json(Pick {
+                personality: Some(id.into()),
+            })
+        };
+        let Json(bot) = set(State(a.clone()), Path("b".into()), pick("careful"))
+            .await
+            .unwrap();
+        assert_eq!(bot["personality"], "careful");
+        let Json(bot) = set(
+            State(a.clone()),
+            Path("b".into()),
+            Json(Pick { personality: None }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bot["personality"], Value::Null);
+        let refused = set(State(a.clone()), Path("bought".into()), pick("brief")).await;
+        assert_eq!(refused.unwrap_err().0, StatusCode::NOT_FOUND);
+        let unknown = set(State(a.clone()), Path("b".into()), pick("moody")).await;
+        assert_eq!(unknown.unwrap_err().0, StatusCode::BAD_REQUEST);
+        let persona = std::fs::read_to_string(d.path().join("bought/AGENTS.md")).unwrap();
+        assert_eq!(current(&persona), Some("plain"));
+
+        let persona = d.path().join("b/AGENTS.md");
+        for original in [vec![b'a'; memory::BOT_LIMIT + 1], vec![0xff]] {
+            std::fs::write(&persona, &original).unwrap();
+            let refused = set(State(a.clone()), Path("b".into()), pick("brief")).await;
+            assert_eq!(refused.unwrap_err().0, StatusCode::BAD_REQUEST);
+            assert_eq!(std::fs::read(&persona).unwrap(), original);
+        }
+        std::fs::remove_file(&persona).unwrap();
+        let missing = set(State(a.clone()), Path("b".into()), pick("brief")).await;
+        assert_eq!(missing.unwrap_err().0, StatusCode::BAD_REQUEST);
+        assert!(!persona.exists());
+    }
+}

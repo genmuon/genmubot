@@ -1,0 +1,718 @@
+//! What a run did, under its reply: each file it read or changed, command it ran, connector it
+//! called, question it asked, approval it waited on, Bot it handed work to and file it sent, one
+//! short line each (presentation::web_rules::run_steps). They open under the run's time and
+//! step count (conversation::task_summary): open while it goes, folded once it is done.
+use super::*;
+use genmubot_client_core::i18n::t;
+
+fn friendly_basename(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Strip trailing diff counters like " +3" or " +3/-2" before extracting the filename.
+    let path_part = trimmed.split_whitespace().next().unwrap_or(trimmed);
+    let name = path_part.rsplit(['/', '\\']).next().unwrap_or(path_part);
+    (!name.is_empty() && !name.starts_with("…")).then_some(name)
+}
+
+fn friendly_connector(raw: &str) -> Option<&str> {
+    let token = raw.split_whitespace().next()?;
+    (!token.is_empty() && !token.starts_with('/')).then_some(token)
+}
+
+fn said_for(step: &Value, developer: bool) -> String {
+    let raw = step["text"].as_str().unwrap_or("");
+    let what = [raw];
+    if !developer {
+        return match step["kind"].as_str().unwrap_or("") {
+            "read" => match friendly_basename(raw) {
+                Some(name) => t("查看 {0}", &[name]),
+                None => tr("查看资料"),
+            },
+            "edit" => match friendly_basename(raw) {
+                Some(name) => t("更新 {0}", &[name]),
+                None => tr("更新文件"),
+            },
+            "command" => tr("运行脚本或命令"),
+            "search" => tr("检索内容"),
+            "web" => match step["tool"].as_str() {
+                Some("browser_screenshot") => t("查看网页画面 {0}", &what),
+                Some("browser_read") => t("读取网页内容 {0}", &what),
+                Some("browser_click") => t("点击网页元素 {0}", &what),
+                Some("browser_type") => t("在网页中输入 {0}", &what),
+                _ => t("打开网页 {0}", &what),
+            },
+            "subtask" => tr("处理子任务"),
+            "connector" => match friendly_connector(raw) {
+                Some(name) => t("调用 {0}", &[name]),
+                None => tr("调用连接应用"),
+            },
+            "ask" => t("向你提问：{0}", &what),
+            "approval" => match friendly_connector(raw) {
+                Some(name) => t("请求批准 {0}", &[name]),
+                None => tr("请求你的批准"),
+            },
+            "delegate" => t("交给 {0}", &what),
+            "file" => t("发送文件 {0}", &what),
+            _ => tr("调用内置能力"),
+        }
+        .trim()
+        .to_owned();
+    }
+    match step["kind"].as_str().unwrap_or("") {
+        "read" => t("读取 {0}", &what),
+        "edit" => t("修改 {0}", &what),
+        "command" => t("运行 {0}", &what),
+        "search" => t("搜索 {0}", &what),
+        "web" => match step["tool"].as_str() {
+            Some("browser_screenshot") => t("查看网页画面 {0}", &what),
+            Some("browser_read") => t("读取网页内容 {0}", &what),
+            Some("browser_click") => t("点击网页元素 {0}", &what),
+            Some("browser_type") => t("在网页中输入 {0}", &what),
+            _ => t("打开网页 {0}", &what),
+        },
+        "subtask" => t("分派子任务 {0}", &what),
+        "connector" => t("调用 {0}", &what),
+        "ask" => t("向你提问：{0}", &what),
+        "approval" => t("请求批准 {0}", &what),
+        "delegate" => t("交给 {0}", &what),
+        "file" => t("发送文件 {0}", &what),
+        _ => t("使用工具 {0}", &what),
+    }
+    .trim()
+    .to_owned()
+}
+
+/// One concise, plain-language label for the latest active step while live steps stay folded in
+/// non-developer mode.
+pub(super) fn live_activity(steps: &[Value]) -> Option<String> {
+    let current = steps
+        .iter()
+        .rev()
+        .find(|step| step["status"] != "done" && step["status"] != "failed")
+        .or_else(|| steps.last())?;
+    let label = said_for(current, false);
+    (!label.is_empty()).then_some(label)
+}
+
+fn why_for(step: &Value, developer: bool) -> Option<String> {
+    let error = step["error"].as_str()?;
+    Some(if step["kind"] == "approval" {
+        tr(match error {
+            "rejected" => "已拒绝",
+            "expired" => "已过期",
+            "cancelled" => "已取消",
+            _ => "失败",
+        })
+    } else if developer {
+        error.to_owned()
+    } else {
+        tr("这一步执行未成功")
+    })
+}
+
+fn step_row(k: &Kit, key: String, step: &Value, live: bool, developer: bool) -> El {
+    step_row_body(k, key, step, live, None, developer)
+}
+
+fn step_row_body(
+    k: &Kit,
+    key: String,
+    step: &Value,
+    live: bool,
+    opened: Option<bool>,
+    developer: bool,
+) -> El {
+    let failed = step["status"] == "failed";
+    let mark = match step["status"].as_str() {
+        Some("done") => rune::icon(&icons::CHECK, 14.0)
+            .color(k.c.text_muted)
+            .a11y_hidden(),
+        Some("failed") => rune::icon(&icons::CIRCLE_ALERT, 14.0)
+            .color(k.c.danger.fg)
+            .a11y_hidden(),
+        _ if live => super::parts::spinner(k, 12.0),
+        // A run that ended without hearing back from the call.
+        _ => super::check_mark(k, false),
+    };
+    let line = said_for(step, developer);
+    let mut words = col().min_w(0.0).grow(1.0).gap(2.0).child(
+        text(line.clone())
+            .font(font(k, 13.0, 400.0))
+            .color(if failed { k.c.text_base } else { k.c.text_weak })
+            .max_lines(2)
+            .min_w(0.0)
+            .wrap_anywhere(),
+    );
+    let error = failed.then(|| why_for(step, developer)).flatten();
+    if let Some(error) = &error {
+        words = words.child(
+            text(error.clone())
+                .font(font(k, 12.0, 400.0))
+                .color(k.c.danger.fg)
+                .max_lines(2)
+                .min_w(0.0)
+                .wrap_anywhere(),
+        );
+    }
+    let label = match &error {
+        Some(error) => format!("{line} · {} · {error}", tr("失败")),
+        None => line,
+    };
+    let mut item = row()
+        .key(key)
+        .label(label)
+        .gap(8.0)
+        .min_w(0.0)
+        .child(el().size(16.0, 18.0).center().child(mark))
+        .child(words);
+    if let Some(opened) = opened {
+        item = item
+            .role("button")
+            .expanded(opened)
+            .focusable(true)
+            .px(4.0)
+            .py(2.0)
+            .radius(crate::theme::radius::XS)
+            .hover(crate::theme::hover_fill(k))
+            .focus_halo(k, crate::theme::radius::XS)
+            .child(
+                el().size(16.0, 18.0)
+                    .center()
+                    .child(disclosure_chevron(k, opened)),
+            );
+    } else {
+        item = item.role("listitem");
+    }
+    item
+}
+
+fn steps_endpoint(bot: &str, task: &str) -> String {
+    use crate::composition::encode;
+    format!("/bots/{}/turns/{}/steps", encode(bot), encode(task))
+}
+
+fn request_steps(s: &mut State, path: &str) {
+    if !s.ready {
+        return;
+    }
+    if !s.panel_cache.get(path).is_some_and(Value::is_null) {
+        s.panel_cache.insert(path.to_owned(), Value::Null);
+        s.dispatch(Action::ReadPanel(path.to_owned()));
+    }
+}
+
+fn mono_box(k: &Kit, content: &str, color: Color, max_h: f32) -> El {
+    let inner = col()
+        .w_full()
+        .min_w(0.0)
+        .max_h(max_h)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .px(8.0)
+        .py(6.0)
+        .child(
+            text(content.to_owned())
+                .font(super::code_block::mono(k))
+                .color(color)
+                .wrap_anywhere()
+                .selectable(true),
+        );
+    el().w_full()
+        .min_w(0.0)
+        .radius(crate::theme::radius::SM)
+        .clip_rounded(crate::theme::radius::SM)
+        .fill(k.c.text_base.alpha(0.05))
+        .child(super::parts::scrollbar(k, inner))
+}
+
+fn detail_label(k: &Kit, title: &str) -> El {
+    text(tr(title))
+        .font(font(k, 12.0, 600.0))
+        .color(k.c.text_muted)
+}
+
+fn step_detail(s: &State, k: &Kit, key: &str, steps_path: &str, step_id: &str, live: bool) -> El {
+    let mut box_ = col()
+        .key(format!("{key}-detail"))
+        .w_full()
+        .min_w(0.0)
+        .pl(24.0)
+        .pt(4.0)
+        .pb(4.0)
+        .gap(6.0);
+    let status_row = |row_key: Option<&str>, message: String, danger: bool, btn: (&str, &str)| {
+        let path = steps_path.to_owned();
+        let mut msg = text(message).font(font(k, 12.0, 400.0)).color(if danger {
+            k.c.danger.fg
+        } else {
+            k.c.text_muted
+        });
+        let mut line = row().gap(8.0).center_y();
+        if let Some(suffix) = row_key {
+            line = line.key(format!("{key}-{suffix}"));
+        }
+        if danger {
+            line = line.w_full();
+            msg = msg.wrap_anywhere().min_w(0.0).grow(1.0);
+        }
+        line.child(msg).child(button_off(
+            format!("{key}-{}", btn.0),
+            tr(btn.1),
+            k,
+            !s.ready,
+            move |s: &mut State| request_steps(s, &path),
+        ))
+    };
+    let Some(cached) = s.panel_cache.get(steps_path) else {
+        return box_.child(status_row(
+            None,
+            tr("尚未读取步骤详情"),
+            false,
+            ("retry", "重试"),
+        ));
+    };
+    if cached.is_null() {
+        return box_.child(
+            row()
+                .key(format!("{key}-loading"))
+                .role("status")
+                .gap(6.0)
+                .center_y()
+                .child(super::parts::spinner(k, 12.0))
+                .child(
+                    text(tr("正在读取步骤详情…"))
+                        .font(font(k, 12.0, 400.0))
+                        .color(k.c.text_muted),
+                ),
+        );
+    }
+    if let Some(error) = cached["error"].as_str() {
+        return box_.child(status_row(
+            Some("error"),
+            error.to_owned(),
+            true,
+            ("retry", "重试"),
+        ));
+    }
+    let detail = cached["steps"].as_array().and_then(|list| {
+        list.iter()
+            .find(|item| item["id"].as_str() == Some(step_id))
+    });
+    let Some(detail) = detail else {
+        let caption = tr(if live {
+            "运行中，暂无输出"
+        } else {
+            "暂无此步骤详情"
+        });
+        return box_.child(status_row(None, caption, false, ("refresh", "刷新")));
+    };
+
+    let mut has_content = false;
+    let command = detail["command"].as_str().filter(|v| !v.trim().is_empty());
+    let exit_code = detail["exit_code"].as_i64();
+    if command.is_some() || exit_code.is_some() {
+        has_content = true;
+        let mut head = row().w_full().min_w(0.0).gap(8.0).center_y();
+        if let Some(cmd) = command {
+            head = head.child(
+                row()
+                    .min_w(0.0)
+                    .grow(1.0)
+                    .scroll_x()
+                    .px(8.0)
+                    .py(5.0)
+                    .radius(crate::theme::radius::SM)
+                    .fill(k.c.text_base.alpha(0.05))
+                    .child(
+                        text(cmd.to_owned())
+                            .font(super::code_block::mono(k))
+                            .color(k.c.text_base)
+                            .selectable(true),
+                    ),
+            );
+        }
+        if let Some(code) = exit_code {
+            let tone = if code == 0 {
+                super::badge::Tone::Success
+            } else {
+                super::badge::Tone::Danger
+            };
+            head = head.child(super::badge::badge(
+                t("退出码 {0}", &[&code.to_string()]),
+                tone,
+                k,
+            ));
+        }
+        box_ = box_.child(head);
+    }
+
+    if command.is_none()
+        && let Some(input) = detail["input"].as_str().filter(|v| !v.trim().is_empty())
+    {
+        has_content = true;
+        box_ = box_
+            .child(detail_label(k, "输入"))
+            .child(mono_box(k, input, k.c.text_base, 140.0));
+    }
+
+    if let Some(output) = detail["output"].as_str().filter(|v| !v.trim().is_empty()) {
+        has_content = true;
+        box_ = box_
+            .child(detail_label(k, "输出"))
+            .child(mono_box(k, output, k.c.text_base, 220.0));
+    }
+
+    if let Some(err) = detail["error"].as_str().filter(|v| !v.trim().is_empty()) {
+        has_content = true;
+        box_ = box_
+            .child(detail_label(k, "错误"))
+            .child(mono_box(k, err, k.c.danger.fg, 220.0));
+    }
+
+    if let Some(diff_str) = detail["diff"].as_str().filter(|v| !v.trim().is_empty()) {
+        has_content = true;
+        box_ = box_.child(super::changes::diff(k, diff_str));
+    }
+
+    if detail["truncated"] == true {
+        box_ = box_.child(
+            text(tr("输出已截断"))
+                .font(font(k, 12.0, 400.0))
+                .color(k.c.text_muted),
+        );
+    } else if !has_content {
+        box_ = box_.child(
+            text(tr("暂无更多输出"))
+                .font(font(k, 12.0, 400.0))
+                .color(k.c.text_muted),
+        );
+    }
+    box_
+}
+
+pub(super) fn count(steps: &[Value]) -> String {
+    let failed = steps
+        .iter()
+        .filter(|step| step["status"] == "failed")
+        .count();
+    let mut count = vec![t("{0} 步", &[&steps.len().to_string()])];
+    if failed > 0 {
+        count.push(t("{0} 步失败", &[&failed.to_string()]));
+    }
+    count.join(" · ")
+}
+
+fn open_virtual_browser_link(s: &State, k: &Kit, key: String) -> Option<El> {
+    if !s.virtual_browser_active() {
+        return None;
+    }
+    let narrow = super::island_dock::narrow(s);
+    Some(
+        link_capsule(
+            k,
+            &key,
+            &tr("查看虚拟浏览器"),
+            k.c.text_accent,
+            Some(&icons::GLOBE),
+        )
+        .on_press(move |s: &mut State| {
+            if narrow {
+                if let Some(bot_id) = super::chat_side::virtual_browser_bot_id(s) {
+                    super::panels::screen::open_virtual_browser_page(s, &bot_id);
+                }
+            } else {
+                super::chat_side::open_tab(s, crate::model::ChatSideTab::Browser);
+            }
+        }),
+    )
+}
+
+/// Developer-aware steps list: in developer mode, each step with a correlation `id` expands
+/// inline to show its command, exit code, input/output, error and unified diff.
+pub(super) fn list_in(s: &State, k: &Kit, task: &str, steps: &[Value], live: bool) -> El {
+    let bot = s.developer.then_some(s.selected.as_deref()).flatten();
+    let steps_path = bot
+        .filter(|b| !b.is_empty() && !task.is_empty())
+        .map(|b| steps_endpoint(b, task));
+    let mut shown = col().role("list").min_w(0.0).grow(1.0).gap(6.0);
+    let mut browser_link_shown = false;
+    for (i, step) in steps.iter().enumerate() {
+        let row_key = format!("run-steps-{task}-{i}");
+        let is_web = step["kind"] == "web";
+        let browser_link = if is_web && !browser_link_shown {
+            let link = open_virtual_browser_link(s, k, format!("{row_key}-open-browser"));
+            if link.is_some() {
+                browser_link_shown = true;
+            }
+            link
+        } else {
+            None
+        };
+        let step_id = step["id"].as_str().filter(|id| !id.is_empty());
+        let (Some(steps_path), Some(step_id)) = (&steps_path, step_id) else {
+            let item = step_row(k, row_key, step, live, s.developer);
+            if let Some(link) = browser_link {
+                shown = shown.child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .center_y()
+                        .flex_wrap()
+                        .child(item.grow(1.0))
+                        .child(link),
+                );
+            } else {
+                shown = shown.child(item);
+            }
+            continue;
+        };
+        let toggle_key = format!("run-step-open-{task}-{step_id}");
+        let opened = s.edits.contains_key(&toggle_key);
+        let press_toggle = toggle_key.clone();
+        let press_path = steps_path.clone();
+        let press_step_id = step_id.to_owned();
+        let head = step_row_body(k, row_key.clone(), step, live, Some(opened), s.developer)
+            .on_press(move |s: &mut State| {
+                let was_open = s.edits.remove(&press_toggle).is_some();
+                if !was_open {
+                    s.edits
+                        .insert(press_toggle.clone(), rune::TextEdit::default());
+                    let cached = s.panel_cache.get(&press_path);
+                    let in_flight = cached.is_some_and(Value::is_null);
+                    let has_step = cached
+                        .and_then(|v| v["steps"].as_array())
+                        .is_some_and(|list| {
+                            list.iter()
+                                .any(|item| item["id"].as_str() == Some(press_step_id.as_str()))
+                        });
+                    if !in_flight && !has_step {
+                        request_steps(s, &press_path);
+                    }
+                }
+            });
+        let head_line = if let Some(link) = browser_link {
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .flex_wrap()
+                .child(head.grow(1.0))
+                .child(link)
+        } else {
+            head
+        };
+        let detail = opened.then(|| step_detail(s, k, &row_key, steps_path, step_id, live));
+        shown = shown.child(
+            col()
+                .key(format!("{row_key}-wrap"))
+                .w_full()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(head_line)
+                .children(detail),
+        );
+    }
+    if !s.developer
+        && steps
+            .iter()
+            .any(|step| matches!(step["kind"].as_str(), Some("command" | "edit")))
+    {
+        let fold_key = format!("plan-fold-{task}");
+        shown = shown.child(
+            row()
+                .key(format!("run-steps-dev-nudge-{task}"))
+                .pt(2.0)
+                .gap(6.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    text(tr("想查看命令输出和退出码？"))
+                        .font(font(k, 12.0, 400.0))
+                        .color(k.c.text_muted),
+                )
+                .child(super::text_link(
+                    k,
+                    &format!("run-steps-enable-dev-{task}"),
+                    &tr("开启开发者模式"),
+                    move |s: &mut State| {
+                        s.developer = true;
+                        // Keep live steps expanded after flipping default_open from false -> true.
+                        s.edits.remove(&fold_key);
+                    },
+                )),
+        );
+    }
+    shown
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Runtime};
+    use serde_json::json;
+
+    #[test]
+    fn developer_steps_expand_and_fetch_details_on_demand() {
+        let state = State {
+            developer: true,
+            ready: true,
+            selected: Some("bot-1".into()),
+            messages: vec![json!({
+                "run_steps": [{
+                    "id": "call_1",
+                    "kind": "command",
+                    "text": "cargo test",
+                    "status": "done",
+                }]
+            })],
+            ..State::default()
+        };
+        let mut rt = Runtime::new(
+            state,
+            |s, _| {
+                let steps = s.messages[0]["run_steps"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                list_in(s, &crate::theme::kit(false), "task-1", steps, false)
+            },
+            (520.0, 420.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let (x, y) = rt.find("run-steps-task-1-0").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+
+        let expected_path = "/bots/bot-1/turns/task-1/steps";
+        assert!(
+            rt.state
+                .panel_cache
+                .get(expected_path)
+                .is_some_and(Value::is_null)
+        );
+        assert!(
+            rt.state
+                .actions
+                .iter()
+                .any(|a| matches!(a, Action::ReadPanel(p) if p == expected_path))
+        );
+        assert!(rt.find("run-steps-task-1-0-loading").is_some());
+
+        // Error state shows retry button which re-dispatches ReadPanel.
+        rt.update(|s, _| {
+            s.actions.clear();
+            s.panel_cache
+                .insert(expected_path.into(), json!({"error": "读取失败"}));
+        });
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(rt.find("run-steps-task-1-0-error").is_some());
+        let (rx, ry) = rt.find("run-steps-task-1-0-retry").unwrap();
+        rt.pointer_down(rx, ry);
+        rt.pointer_up(rx, ry);
+        rt.frame(0.0);
+        assert!(
+            rt.state
+                .actions
+                .iter()
+                .any(|a| matches!(a, Action::ReadPanel(p) if p == expected_path)),
+            "retry at ({rx},{ry}), cache={:?}, actions={}",
+            rt.state.panel_cache.get(expected_path),
+            rt.state.actions.len()
+        );
+
+        // Populate fetched step details and verify command, exit badge, output, diff and notice render.
+        rt.update(|s, _| {
+            s.panel_cache.insert(
+                expected_path.into(),
+                json!({
+                    "task_id": "task-1",
+                    "steps": [{
+                        "id": "call_1",
+                        "kind": "command",
+                        "name": "bash",
+                        "status": "done",
+                        "command": "cargo test --lib",
+                        "exit_code": 0,
+                        "output": "test result: ok. 12 passed",
+                        "diff": "@@ -1,1 +1,1 @@\n-old\n+new\n",
+                        "truncated": true
+                    }]
+                }),
+            );
+        });
+        rt.frame(0.0);
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(texts.iter().any(|t| t.contains("cargo test --lib")));
+        assert!(texts.iter().any(|t| t.contains("退出码 0")));
+        assert!(texts.iter().any(|t| t.contains("test result: ok")));
+        assert!(texts.iter().any(|t| t.contains("+new")));
+        assert!(texts.iter().any(|t| t.contains("输出已截断")));
+    }
+
+    #[test]
+    fn browser_steps_have_clear_labels_and_inline_open_browser_button() {
+        let state = State {
+            developer: false,
+            ready: true,
+            selected: Some("bot-1".into()),
+            virtual_browser: Some(json!({
+                "active": true,
+                "surface_id": "virtual:bot-1",
+                "url": "https://example.com",
+                "title": "Example",
+                "held": false,
+                "can_go_back": false,
+                "can_go_forward": false,
+            })),
+            messages: vec![json!({
+                "run_steps": [
+                    {"id": "b1", "kind": "web", "tool": "browser_navigate", "text": "https://example.com", "status": "done"},
+                    {"id": "b2", "kind": "web", "tool": "browser_click", "text": "Sign in", "status": "done"},
+                    {"id": "b3", "kind": "web", "tool": "browser_type", "text": "", "status": "done"},
+                    {"id": "b4", "kind": "web", "tool": "browser_screenshot", "text": "", "status": "done"},
+                    {"id": "b5", "kind": "web", "tool": "browser_read", "text": "", "status": "done"}
+                ]
+            })],
+            ..State::default()
+        };
+        let mut rt = Runtime::new(
+            state,
+            |s, _| {
+                let steps = s.messages[0]["run_steps"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                list_in(s, &crate::theme::kit(false), "task-b", steps, false)
+            },
+            (520.0, 420.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(texts.iter().any(|t| t.contains("https://example.com")));
+        assert!(texts.iter().any(|t| t.contains("Sign in")));
+        assert!(rt.find("run-steps-task-b-0-open-browser").is_some());
+        for i in 1..5 {
+            assert!(
+                rt.find(&format!("run-steps-task-b-{i}-open-browser"))
+                    .is_none(),
+                "only the first web step may render the open-browser button (unexpected on step {i})"
+            );
+        }
+
+        let (x, y) = rt.find("run-steps-task-b-0-open-browser").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0);
+        assert!(rt.state.chat_side);
+        assert_eq!(rt.state.chat_side_tab, crate::model::ChatSideTab::Browser);
+    }
+}

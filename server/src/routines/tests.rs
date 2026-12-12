@@ -1,0 +1,1865 @@
+use super::cron::parse;
+use super::scheduler::tick;
+use super::*;
+fn fixture() -> App {
+    let c = Connection::open_in_memory().unwrap();
+    init_db(&c).unwrap();
+    c.execute(
+        "INSERT INTO bots(id,name,provider,project) VALUES('b','bot','codex','/tmp')",
+        [],
+    )
+    .unwrap();
+    app(c)
+}
+fn tm(minute: i32, hour: i32, day: i32, month: i32, weekday: i32) -> libc::tm {
+    // SAFETY: libc::tm is a plain C struct of integers (and, on some targets, a nullable
+    // pointer), so all-zero bytes are a valid value.
+    let mut t: libc::tm = unsafe { std::mem::zeroed() };
+    t.tm_min = minute;
+    t.tm_hour = hour;
+    t.tm_mday = day;
+    t.tm_mon = month - 1;
+    t.tm_wday = weekday;
+    t
+}
+fn made(a: &App) -> String {
+    create(
+        &a.db.lock().unwrap(),
+        "b",
+        "晨报",
+        "* * * * *",
+        "看邮件",
+        false,
+    )
+    .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+fn fired(a: &App, id: &str, at: i64) -> String {
+    let mut c = a.db.lock().unwrap();
+    let routine = get(&c, id).unwrap();
+    fire(a, &mut c, &routine, at, 0).unwrap();
+    c.query_row(
+        "SELECT task_id FROM bot_messages WHERE request_id=?1",
+        [format!("routine:{id}:{at}")],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+fn failed(a: &App, id: &str, at: i64) -> Value {
+    let task = fired(a, id, at);
+    let c = a.db.lock().unwrap();
+    assert_eq!(
+        finish_task(a, &c, &task, Err("Engine unavailable".into())).unwrap(),
+        Some(("failed", None))
+    );
+    let json: String = c
+        .query_row(
+            "SELECT data FROM events WHERE task_id=?1 AND kind='failed'",
+            [&task],
+            |r| r.get(0),
+        )
+        .unwrap();
+    serde_json::from_str(&json).unwrap()
+}
+#[tokio::test]
+async fn consecutive_failures_notify_once_then_pause_at_three() {
+    let a = fixture();
+    let id = made(&a);
+    for n in 1..=3 {
+        let result = failed(&a, &id, n * 60);
+        let c = a.db.lock().unwrap();
+        let routine = get(&c, &id).unwrap();
+        assert_eq!(routine["failure_count"], n);
+        assert_eq!(routine["enabled"], n < 3);
+        assert_eq!(routine["last_error"], "Engine unavailable");
+        assert_eq!(result["routine_alert"], n != 2);
+        if n == 1 {
+            assert!(result["message"].as_str().unwrap().contains("晨报"));
+        }
+        if n == 3 {
+            assert!(result["message"].as_str().unwrap().contains("已自动暂停"));
+        }
+    }
+    let count: i64 =
+        a.db.lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM tasks", [], |r| r.get(0))
+            .unwrap();
+    tick(&a, approvals::now() + 3600).unwrap();
+    assert!(run_now(State(a.clone()), HeaderMap::new(), Path(id))
+        .await
+        .is_err());
+    assert_eq!(
+        a.db.lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM tasks", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        count
+    );
+}
+#[test]
+fn success_resets_failures_and_a_user_stop_does_not_count() {
+    let a = fixture();
+    let id = made(&a);
+    failed(&a, &id, 60);
+    let stopped = fired(&a, &id, 120);
+    {
+        let c = a.db.lock().unwrap();
+        c.execute("UPDATE tasks SET status='stopped' WHERE id=?1", [&stopped])
+            .unwrap();
+        assert_eq!(
+            finish_task(&a, &c, &stopped, Err("Stopped".into())).unwrap(),
+            None
+        );
+        assert_eq!(get(&c, &id).unwrap()["failure_count"], 1);
+    }
+    let succeeded = fired(&a, &id, 180);
+    {
+        let c = a.db.lock().unwrap();
+        finish_task(&a, &c, &succeeded, Ok(())).unwrap();
+        assert_eq!(get(&c, &id).unwrap()["failure_count"], 0);
+        assert_eq!(get(&c, &id).unwrap()["last_error"], Value::Null);
+    }
+    assert_eq!(failed(&a, &id, 240)["routine_alert"], true);
+}
+#[tokio::test]
+async fn manually_resuming_clears_failure_state_and_waits_for_the_next_slot() {
+    let a = fixture();
+    let id = made(&a);
+    for n in 1..=3 {
+        failed(&a, &id, n * 60);
+    }
+    let resumed = set_enabled(
+        State(a.clone()),
+        HeaderMap::new(),
+        Path(id.clone()),
+        Json(Change {
+            enabled: Some(true),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resumed["enabled"], true);
+    assert_eq!(resumed["failure_count"], 0);
+    assert_eq!(resumed["last_error"], Value::Null);
+    assert!(resumed["next_run_at"].as_i64().unwrap() > approvals::now());
+    tick(&a, approvals::now()).unwrap();
+    assert_eq!(
+        a.db.lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM tasks", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
+}
+#[test]
+fn a_routine_cannot_queue_another_copy_while_it_is_running() {
+    let a = fixture();
+    let id = made(&a);
+    let task = fired(&a, &id, 60);
+    let mut c = a.db.lock().unwrap();
+    c.execute("UPDATE tasks SET status='running' WHERE id=?1", [&task])
+        .unwrap();
+    let routine = get(&c, &id).unwrap();
+    assert!(fire(&a, &mut c, &routine, 120, 0).is_err());
+}
+#[test]
+fn failure_count_commits_with_the_terminal_event_and_is_not_counted_twice() {
+    let a = fixture();
+    let id = made(&a);
+    let task = fired(&a, &id, 60);
+    let c = a.db.lock().unwrap();
+    c.execute_batch("CREATE TRIGGER reject_failed BEFORE INSERT ON events WHEN NEW.kind='failed' BEGIN SELECT RAISE(ABORT,'injected failure'); END;").unwrap();
+    assert!(finish_task(&a, &c, &task, Err("Engine unavailable".into())).is_err());
+    assert_eq!(get(&c, &id).unwrap()["failure_count"], 0);
+    assert_eq!(super::super::task(&c, &task).unwrap()["status"], "queued");
+    c.execute_batch("DROP TRIGGER reject_failed").unwrap();
+    assert_eq!(
+        finish_task(&a, &c, &task, Err("Engine unavailable".into())).unwrap(),
+        Some(("failed", None))
+    );
+    assert_eq!(
+        finish_task(&a, &c, &task, Err("Engine unavailable".into())).unwrap(),
+        None
+    );
+    assert_eq!(get(&c, &id).unwrap()["failure_count"], 1);
+}
+#[test]
+fn a_routine_run_is_told_nobody_watches_and_how_to_report() {
+    let a = fixture();
+    let id = made(&a);
+    let task = fired(&a, &id, 60);
+    let c = a.db.lock().unwrap();
+    let (shown, told): (String, String) = c
+        .query_row(
+            "SELECT t.prompt,p.prompt FROM tasks t JOIN task_execution_prompts p ON p.task_id=t.id WHERE t.id=?1",
+            [&task],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(shown.ends_with("看邮件"), "{shown}");
+    assert!(
+        told.starts_with(&shown) && told.contains("没人在旁边看") && told.contains("没能确认的"),
+        "{told}"
+    );
+}
+#[test]
+fn cron_fields_cover_lists_ranges_steps_and_sunday() {
+    let c = parse("*/15 9-17 * * 1-5").unwrap();
+    assert!(c.matches(&tm(30, 9, 3, 11, 1)));
+    assert!(!c.matches(&tm(31, 9, 3, 11, 1)));
+    assert!(!c.matches(&tm(30, 18, 3, 11, 1)));
+    assert!(!c.matches(&tm(30, 9, 3, 11, 0)));
+    let sunday = parse("0 8 * * 7").unwrap();
+    assert!(sunday.matches(&tm(0, 8, 1, 11, 0)));
+    let list = parse("5,10 0 1 1,6 *").unwrap();
+    assert!(list.matches(&tm(10, 0, 1, 6, 3)));
+    assert!(!list.matches(&tm(10, 0, 2, 6, 3)));
+    let step = parse("10/20 * * * *").unwrap();
+    assert!(step.matches(&tm(50, 1, 1, 1, 1)));
+    assert!(!step.matches(&tm(0, 1, 1, 1, 1)));
+    // Both day fields restricted: standard cron treats them as either/or.
+    let either = parse("0 9 13 * 5").unwrap();
+    assert!(either.matches(&tm(0, 9, 13, 1, 2)));
+    assert!(either.matches(&tm(0, 9, 14, 1, 5)));
+    assert!(!either.matches(&tm(0, 9, 14, 1, 2)));
+}
+#[test]
+fn bad_schedules_are_refused() {
+    for schedule in [
+        "",
+        "* * * *",
+        "* * * * * *",
+        "60 * * * *",
+        "* 24 * * *",
+        "* * 0 * *",
+        "* * * 13 *",
+        "* * * * 8",
+        "*/0 * * * *",
+        "5-1 * * * *",
+        "a * * * *",
+    ] {
+        assert!(parse(schedule).is_err(), "{schedule}");
+    }
+}
+#[test]
+fn next_run_is_after_now_and_on_the_minute() {
+    let now = approvals::now();
+    let next = next_after("* * * * *", now).unwrap();
+    assert!(next > now && next <= now + 60);
+    assert_eq!(next % 60, 0);
+    let leap = next_after("0 0 29 2 *", now).unwrap();
+    assert!(leap > now);
+    assert!(next_after("0 0 31 2 *", now).is_err());
+}
+#[tokio::test]
+async fn missed_slots_fire_once_and_never_stack() {
+    let a = fixture();
+    let made = create(
+        &a.db.lock().unwrap(),
+        "b",
+        "晨报",
+        "* * * * *",
+        "看邮件",
+        false,
+    )
+    .unwrap();
+    let id = made["id"].as_str().unwrap();
+    let later = made["next_run_at"].as_i64().unwrap() + 3600;
+    tick(&a, later).unwrap();
+    wait_workers(&a).await;
+    let count = |a: &App| -> i64 {
+        a.db.lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM bot_messages WHERE origin='routine'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(count(&a), 1);
+    // The bot hears that this run is an hour behind its slot. One on time, or one the owner
+    // started, says nothing of it.
+    let told = |a: &App, at: i64| -> String {
+        a.db.lock()
+            .unwrap()
+            .query_row(
+                "SELECT t.prompt FROM tasks t JOIN bot_messages m ON m.task_id=t.id WHERE m.request_id=?1",
+                [format!("routine:{id}:{at}")],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert!(told(&a, later).contains("晚了约 1 小时才补上"));
+    let routine = get(&a.db.lock().unwrap(), id).unwrap();
+    assert!(routine["next_run_at"].as_i64().unwrap() > later);
+    assert_eq!(routine["last_run_at"], later);
+    // Still queued from the last slot: the next slot passes without adding a second copy.
+    a.db.lock()
+        .unwrap()
+        .execute("UPDATE tasks SET status='queued'", [])
+        .unwrap();
+    tick(&a, later + 3600).unwrap();
+    assert_eq!(count(&a), 1);
+    a.db.lock()
+        .unwrap()
+        .execute("UPDATE tasks SET status='stopped'", [])
+        .unwrap();
+    let next = get(&a.db.lock().unwrap(), id).unwrap()["next_run_at"]
+        .as_i64()
+        .unwrap();
+    tick(&a, next + 20).unwrap();
+    wait_workers(&a).await;
+    assert!(!told(&a, next + 20).contains("补上"));
+}
+#[tokio::test]
+async fn a_one_off_runs_once_then_turns_off_and_waits_while_busy() {
+    let a = fixture();
+    let at = approvals::now() + 3600;
+    let id = create_shared(
+        &a.db.lock().unwrap(),
+        "b",
+        "明天看效果",
+        ONCE,
+        at,
+        "看广告",
+        false,
+    )
+    .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    tick(&a, at - 60).unwrap();
+    assert!(get(&a.db.lock().unwrap(), &id).unwrap()["last_run_at"].is_null());
+    // The bot is busy with this routine already: try again shortly rather than turn off unrun.
+    a.db.lock().unwrap().execute("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('x','b','p','running','k')", []).unwrap();
+    a.db.lock().unwrap().execute(&format!("INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason,origin) VALUES('m','b','routine:{id}:1','x','{{}}','queued','','routine')"), []).unwrap();
+    tick(&a, at).unwrap();
+    let routine = get(&a.db.lock().unwrap(), &id).unwrap();
+    assert_eq!(
+        (
+            routine["enabled"].as_bool(),
+            routine["next_run_at"].as_i64()
+        ),
+        (Some(true), Some(at + 60))
+    );
+    a.db.lock()
+        .unwrap()
+        .execute("UPDATE tasks SET status='completed' WHERE id='x'", [])
+        .unwrap();
+    tick(&a, at + 60).unwrap();
+    wait_workers(&a).await;
+    let routine = get(&a.db.lock().unwrap(), &id).unwrap();
+    assert_eq!(
+        (
+            routine["enabled"].as_bool(),
+            routine["last_run_at"].as_i64()
+        ),
+        (Some(false), Some(at + 60))
+    );
+    // Turning it back on after it ran is refused; nothing would ever run it.
+    assert!(next_of(&routine, at + 120).is_err());
+}
+#[tokio::test]
+async fn an_overdue_one_off_can_be_disabled_before_the_scheduler_fires() {
+    let a = fixture();
+    let now = approvals::now();
+    let at = now - 60;
+    let id = {
+        let c = a.db.lock().unwrap();
+        let made = create_shared(&c, "b", "看效果", ONCE, at, "看广告", false).unwrap();
+        made["id"].as_str().unwrap().to_owned()
+    };
+
+    let Json(disabled) = set_enabled(
+        State(a.clone()),
+        HeaderMap::new(),
+        Path(id.clone()),
+        Json(Change {
+            enabled: Some(false),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(disabled["enabled"], false);
+    assert_eq!(disabled["next_run_at"], at);
+    tick(&a, now).unwrap();
+    let c = a.db.lock().unwrap();
+    assert!(get(&c, &id).unwrap()["last_run_at"].is_null());
+    let count: i64 = c
+        .query_row("SELECT count(*) FROM tasks", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn running_a_one_off_early_consumes_its_only_run() {
+    let a = fixture();
+    let at = approvals::now() + 3600;
+    let id = {
+        let c = a.db.lock().unwrap();
+        let made = create_shared(&c, "b", "看效果", ONCE, at, "看广告", false).unwrap();
+        made["id"].as_str().unwrap().to_owned()
+    };
+
+    let task_count = || -> i64 {
+        let c = a.db.lock().unwrap();
+        c.query_row("SELECT count(*) FROM tasks", [], |r| r.get(0))
+            .unwrap()
+    };
+    a.db.lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_one_off_stop BEFORE UPDATE OF enabled ON routines
+             WHEN OLD.schedule='@once' AND NEW.enabled=0
+             BEGIN SELECT RAISE(ABORT,'cannot save stop'); END;",
+        )
+        .unwrap();
+    assert!(
+        run_now(State(a.clone()), HeaderMap::new(), Path(id.clone()))
+            .await
+            .is_err()
+    );
+    assert_eq!(task_count(), 0);
+    let pending = get(&a.db.lock().unwrap(), &id).unwrap();
+    assert_eq!(pending["enabled"], true);
+    assert!(pending["last_run_at"].is_null());
+    a.db.lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER reject_one_off_stop")
+        .unwrap();
+
+    let Json(started) = run_now(State(a.clone()), HeaderMap::new(), Path(id.clone()))
+        .await
+        .unwrap();
+    assert_eq!(started["started"], true);
+    wait_workers(&a).await;
+    let routine = get(&a.db.lock().unwrap(), &id).unwrap();
+    assert_eq!(routine["enabled"], false);
+    assert!(routine["last_run_at"].as_i64().unwrap() < at);
+
+    let resumed = set_enabled(
+        State(a.clone()),
+        HeaderMap::new(),
+        Path(id.clone()),
+        Json(Change {
+            enabled: Some(true),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert!(resumed.is_err());
+    let repeated = run_now(State(a.clone()), HeaderMap::new(), Path(id)).await;
+    assert!(matches!(repeated, Err(ApiError(StatusCode::CONFLICT, _))));
+    tick(&a, at).unwrap();
+    assert_eq!(task_count(), 1);
+}
+
+#[test]
+fn a_one_off_time_is_read_in_local_time() {
+    let at = super::cron::at("2031-03-04 09:05").unwrap();
+    assert_eq!(super::cron::clock(at), "3月4日 09:05");
+    for bad in [
+        "2031-02-31 09:00",
+        "2031-03-04",
+        "9:00 2031-03-04",
+        "2031-13-01 09:00",
+    ] {
+        assert!(super::cron::at(bad).is_err(), "{bad}");
+    }
+    let a = fixture();
+    let c = a.db.lock().unwrap();
+    assert!(create_once(&c, "b", "x", "2001-01-01 09:00", "p", false).is_err());
+}
+#[tokio::test]
+async fn a_panic_holding_the_database_does_not_stop_the_scheduler() {
+    let a = fixture();
+    let db = a.db.clone();
+    let _ = std::thread::spawn(move || {
+        let _held = db.lock().unwrap();
+        panic!("a request went wrong");
+    })
+    .join();
+    assert!(a.db.is_poisoned());
+    tick(&a, approvals::now()).unwrap();
+    approvals::sweep_app(&a).unwrap();
+    assert!(!a.db.is_poisoned());
+}
+#[tokio::test]
+async fn a_retired_scheduler_leaves_due_slots_for_the_next_backend() {
+    let a = fixture();
+    let id = made(&a);
+    let due = get(&a.db.lock().unwrap(), &id).unwrap();
+    let at = due["next_run_at"].as_i64().unwrap() + 3600;
+    let mut headers = HeaderMap::new();
+    headers.insert("host", format!("localhost:{}", port()).parse().unwrap());
+    let Json(retired) = retire(
+        State(a.clone()),
+        headers,
+        axum::extract::Query(Default::default()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(retired["retired"], true);
+
+    tick(&a, at).unwrap();
+    assert_eq!(get(&a.db.lock().unwrap(), &id).unwrap(), due);
+}
+#[tokio::test]
+async fn only_a_successful_quiet_sentinel_hides_a_run() {
+    let a = fixture();
+    let id = create(
+        &a.db.lock().unwrap(),
+        "b",
+        "Check",
+        "* * * * *",
+        "check",
+        true,
+    )
+    .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let cases = [
+        ("failed", SILENT, false),
+        (
+            "completed",
+            "There is a problem; do not reply [[nothing-to-report]]",
+            false,
+        ),
+        ("completed", " \n[[nothing-to-report]]\n", true),
+    ];
+    for (at, (status, text, silent)) in cases.iter().enumerate() {
+        let mut c = a.db.lock().unwrap();
+        let routine = get(&c, &id).unwrap();
+        fire(&a, &mut c, &routine, at as i64, 0).unwrap();
+        let task: String = c
+            .query_row(
+                "SELECT task_id FROM bot_messages WHERE request_id=?1",
+                [format!("routine:{id}:{at}")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        event(
+            &c,
+            &task,
+            "output",
+            json!({"type":"item.completed","item":{"type":"agent_message","text":text}}),
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE tasks SET status=?2 WHERE id=?1",
+            params![task, status],
+        )
+        .unwrap();
+        assert_eq!(settle(&c, &task, "codex"), *silent);
+        let count: i64 = c
+            .query_row(
+                "SELECT count(*) FROM bot_chat_entries WHERE task_id=?1",
+                [&task],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count == 0, *silent);
+    }
+    let shown = runs(State(a), HeaderMap::new(), Path(id)).await.unwrap();
+    let rows = shown["runs"].as_array().unwrap();
+    assert_eq!(rows[0]["status"], "silent");
+    assert_eq!(rows[1]["status"], "completed");
+    assert_eq!(rows[2]["status"], "failed");
+}
+#[tokio::test]
+async fn pausing_stops_firing_and_resuming_skips_missed_slots() {
+    let a = fixture();
+    let made = create(
+        &a.db.lock().unwrap(),
+        "b",
+        "晨报",
+        "* * * * *",
+        "看邮件",
+        false,
+    )
+    .unwrap();
+    let id = made["id"].as_str().unwrap().to_string();
+    let _ = set_enabled(
+        State(a.clone()),
+        HeaderMap::new(),
+        Path(id.clone()),
+        Json(Change {
+            enabled: Some(false),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    tick(&a, approvals::now() + 3600).unwrap();
+    assert_eq!(
+        a.db.lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM tasks", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    let resumed = set_enabled(
+        State(a.clone()),
+        HeaderMap::new(),
+        Path(id.clone()),
+        Json(Change {
+            enabled: Some(true),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(resumed["next_run_at"].as_i64().unwrap() > approvals::now() - 1);
+    let gone = delete_route(State(a), HeaderMap::new(), Path(id))
+        .await
+        .unwrap();
+    assert_eq!(gone["deleted"], true);
+}
+
+#[tokio::test]
+async fn a_watching_routine_wakes_once_for_what_others_change_in_its_folder() {
+    let mut a = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    a.space = Arc::new(space::Hub::new(
+        dir.path().join("Genmubot"),
+        dir.path().join("files"),
+    ));
+    std::fs::create_dir_all(dir.path().join("Genmubot/客户")).unwrap();
+    let id = create_watch(
+        &a,
+        &a.db.lock().unwrap(),
+        "b",
+        "回咨询",
+        "mine/客户",
+        "回复新的咨询",
+        true,
+    )
+    .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(create_watch(&a, &a.db.lock().unwrap(), "b", "x", "bots/b", "p", false).is_err());
+    let due = |a: &App| {
+        get(&a.db.lock().unwrap(), &id).unwrap()["next_run_at"]
+            .as_i64()
+            .unwrap()
+    };
+    let asked = |a: &App| -> Vec<String> {
+        let c = a.db.lock().unwrap();
+        let mut q = c
+            .prepare("SELECT t.prompt FROM bot_messages m JOIN tasks t ON t.id=m.task_id WHERE m.request_id LIKE 'routine:%' ORDER BY m.rowid")
+            .unwrap();
+        q.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let at = approvals::now();
+
+    // The Bot's own writes, and what is outside the folder, wake nothing.
+    let own = space::live::ChangeAuthor::Bot {
+        id: "b".into(),
+        name: "小明".into(),
+    };
+    space::tools::write(&a, "客户/回复.md", "好的", None, own.clone()).unwrap();
+    space::tools::write(&a, "别的/笔记.md", "x", None, "小明").unwrap();
+    tick(&a, at).unwrap();
+    assert_eq!(due(&a), IDLE);
+    // Nor does the Bot's next write after someone saved nothing new.
+    space::tools::write(&a, "客户/回复.md", "好的", None, "小红").unwrap();
+    space::tools::write(&a, "客户/回复.md", "好的。", None, own.clone()).unwrap();
+    tick(&a, at).unwrap();
+    assert_eq!(due(&a), IDLE);
+
+    // Someone else's change waits a minute for the ones after it, then runs once.
+    space::tools::write(&a, "客户/咨询.md", "价格多少？", None, "小明").unwrap();
+    tick(&a, at).unwrap();
+    assert_eq!(due(&a), at + 60);
+    a.space.live.touched("mine/客户/合同.pdf");
+    tick(&a, at + 20).unwrap();
+    assert_eq!(due(&a), at + 60);
+    assert!(asked(&a).is_empty());
+    tick(&a, at + 60).unwrap();
+    assert_eq!(due(&a), IDLE);
+    let said = asked(&a);
+    assert_eq!(said.len(), 1);
+    assert!(said[0].contains("「客户」"), "{}", said[0]);
+    assert!(said[0].contains("- 客户/咨询.md（小明）"), "{}", said[0]);
+    assert!(said[0].contains("- 客户/合同.pdf\n"), "{}", said[0]);
+    assert!(said[0].contains("\n\n回复新的咨询"), "{}", said[0]);
+
+    // Changed again while that run still waits its turn: tried each minute until it may run.
+    space::tools::write(&a, "客户/咨询.md", "价格多少？还有运费？", None, "小明").unwrap();
+    tick(&a, at + 70).unwrap();
+    tick(&a, at + 130).unwrap();
+    assert_eq!(due(&a), at + 190);
+    assert_eq!(asked(&a).len(), 1);
+    // Kept in the database, so a restart in between still tells it.
+    let kept: String =
+        a.db.lock()
+            .unwrap()
+            .query_row("SELECT pending FROM routine_watch", [], |r| r.get(0))
+            .unwrap();
+    assert!(kept.contains("客户/咨询.md"), "{kept}");
+    // Once it may, it is still told what changed while it waited.
+    a.db.lock()
+        .unwrap()
+        .execute("UPDATE tasks SET status='completed'", [])
+        .unwrap();
+    tick(&a, at + 190).unwrap();
+    let said = asked(&a);
+    assert_eq!(said.len(), 2);
+    assert!(said[1].contains("- 客户/咨询.md（小明）"), "{}", said[1]);
+    // A file moved in from elsewhere counts as new too.
+    a.db.lock()
+        .unwrap()
+        .execute("UPDATE tasks SET status='completed'", [])
+        .unwrap();
+    let moved =
+        serde_json::from_value(json!({"path": "mine/别的/笔记.md", "to": "mine/客户"})).unwrap();
+    let _ = space::move_to(State(a.clone()), Json(moved)).await.unwrap();
+    tick(&a, at + 200).unwrap();
+    tick(&a, at + 260).unwrap();
+    let said = asked(&a);
+    assert_eq!(said.len(), 3);
+    assert!(said[2].contains("- 客户/笔记.md\n"), "{}", said[2]);
+    // A clock routine still needs its clock.
+    assert!(create(&a.db.lock().unwrap(), "b", "x", " ", "p", false).is_err());
+
+    // Resumed, it waits for a change again; deleted, nothing of it stays.
+    let c = a.db.lock().unwrap();
+    assert_eq!(list(&c, "b").unwrap()["routines"][0]["watch"], "mine/客户");
+    remove(&c, "b", &id).unwrap();
+    let left: i64 = c
+        .query_row("SELECT COUNT(*) FROM routine_watch", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+#[tokio::test]
+async fn watch_matches_author_by_id_and_never_swallows_external_or_unnamed_edits() {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+
+    let mut a = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    a.space = Arc::new(space::Hub::new(
+        dir.path().join("Genmubot"),
+        dir.path().join("files"),
+    ));
+    std::fs::create_dir_all(dir.path().join("Genmubot/客户")).unwrap();
+    let id = create_watch(
+        &a,
+        &a.db.lock().unwrap(),
+        "b",
+        "盯客户",
+        "mine/客户",
+        "处理客户资料变化",
+        false,
+    )
+    .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let due = |a: &App| {
+        get(&a.db.lock().unwrap(), &id).unwrap()["next_run_at"]
+            .as_i64()
+            .unwrap()
+    };
+    let asked = |a: &App| -> Vec<String> {
+        let c = a.db.lock().unwrap();
+        let mut q = c
+            .prepare("SELECT t.prompt FROM bot_messages m JOIN tasks t ON t.id=m.task_id WHERE m.request_id LIKE 'routine:%' ORDER BY m.rowid")
+            .unwrap();
+        q.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let complete_all = |a: &App| {
+        a.db.lock()
+            .unwrap()
+            .execute("UPDATE tasks SET status='completed'", [])
+            .unwrap();
+    };
+    let at = approvals::now();
+
+    // (b) The watching Bot's own edit does not wake itself even after being renamed.
+    a.db.lock()
+        .unwrap()
+        .execute("UPDATE bots SET name='改名后' WHERE id='b'", [])
+        .unwrap();
+    space::tools::write(
+        &a,
+        "客户/自写.md",
+        "自己写的",
+        None,
+        space::live::ChangeAuthor::Bot {
+            id: "b".into(),
+            name: "改名后".into(),
+        },
+    )
+    .unwrap();
+    tick(&a, at).unwrap();
+    assert_eq!(due(&a), IDLE);
+
+    // (a) Another Bot with the SAME display name as the watching Bot DOES wake the watch.
+    space::tools::write(
+        &a,
+        "客户/同名Bot.md",
+        "另一个同名Bot写的",
+        None,
+        space::live::ChangeAuthor::Bot {
+            id: "b2".into(),
+            name: "改名后".into(),
+        },
+    )
+    .unwrap();
+    // And a human with the SAME display name DOES wake the watch.
+    space::tools::write(&a, "客户/同名的人.md", "同名人类写的", None, "改名后").unwrap();
+    tick(&a, at + 20).unwrap();
+    assert_eq!(due(&a), at + 80);
+    tick(&a, at + 80).unwrap();
+    let said = asked(&a);
+    assert_eq!(said.len(), 1);
+    assert!(
+        said[0].contains("- 客户/同名Bot.md（改名后）"),
+        "{}",
+        said[0]
+    );
+    assert!(
+        said[0].contains("- 客户/同名的人.md（改名后）"),
+        "{}",
+        said[0]
+    );
+    complete_all(&a);
+
+    // (c1) External file edit (merge_outside) in the SAME tick window after the watching Bot's edit
+    // is NOT swallowed, and does not blame the Bot itself.
+    space::tools::write(
+        &a,
+        "客户/外部改.md",
+        "bot先写",
+        None,
+        space::live::ChangeAuthor::Bot {
+            id: "b".into(),
+            name: "改名后".into(),
+        },
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("Genmubot/客户/外部改.md"),
+        "外部程序接着改了",
+    )
+    .unwrap();
+    a.space.live.flush();
+    tick(&a, at + 100).unwrap();
+    assert_eq!(due(&a), at + 160);
+    tick(&a, at + 160).unwrap();
+    let said = asked(&a);
+    assert_eq!(said.len(), 2);
+    assert!(said[1].contains("- 客户/外部改.md\n"), "{}", said[1]);
+    assert!(!said[1].contains("改名后"), "{}", said[1]);
+    complete_all(&a);
+
+    // (c2) Unnamed live viewer edit (post with empty name) in the SAME tick window after the
+    // watching Bot's edit is NOT swallowed either.
+    space::tools::write(
+        &a,
+        "客户/无名改.md",
+        "bot先写",
+        None,
+        space::live::ChangeAuthor::Bot {
+            id: "b".into(),
+            name: "改名后".into(),
+        },
+    )
+    .unwrap();
+    let session = a.space.live.get("mine/客户/无名改.md").unwrap();
+    let viewer = space::live::Viewer::new(None, "c1", "").unwrap();
+    let joined = session.join(&viewer);
+    let doc = genmubot_collab::yrs::Doc::new();
+    let initial = B64.decode(joined["state"].as_str().unwrap()).unwrap();
+    genmubot_collab::apply(&doc, &initial).unwrap();
+    let delta = genmubot_collab::set(&doc, genmubot_collab::Kind::Page, "无名访客接着改").unwrap();
+    let post: space::live::Post = serde_json::from_value(json!({
+        "generation": joined["generation"],
+        "update": B64.encode(&delta),
+    }))
+    .unwrap();
+    let _ = session.post(&viewer, post).unwrap();
+    a.space.live.flush();
+    tick(&a, at + 180).unwrap();
+    assert_eq!(due(&a), at + 240);
+    tick(&a, at + 240).unwrap();
+    let said = asked(&a);
+    assert_eq!(said.len(), 3);
+    assert!(said[2].contains("- 客户/无名改.md\n"), "{}", said[2]);
+    assert!(!said[2].contains("（）"), "{}", said[2]);
+    assert!(!said[2].contains("改名后"), "{}", said[2]);
+}
+
+#[tokio::test]
+async fn create_watch_and_watch_route_reject_traded_and_room_bots() {
+    let a = fixture();
+    {
+        let c = a.db.lock().unwrap();
+        c.execute(
+            "INSERT INTO bots(id,name,provider,project) VALUES('traded','买来的','codex','/tmp')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO market_bots(bot_id,listing_id,version,files) VALUES('traded','l1','1','[]')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO bots(id,name,provider,project) VALUES('room1','项目群',?1,'')",
+            [rooms::PROVIDER],
+        )
+        .unwrap();
+        assert!(create_watch(&a, &c, "traded", "盯资料", "mine/客户", "处理", false).is_err());
+        assert!(create_watch(&a, &c, "room1", "盯资料", "mine/客户", "处理", false).is_err());
+    }
+    for bot in ["traded", "room1"] {
+        let err = watch_route(
+            State(a.clone()),
+            Path(bot.into()),
+            HeaderMap::new(),
+            Json(Watch {
+                name: "盯资料".into(),
+                watch: "mine/客户".into(),
+                prompt: "处理".into(),
+                quiet: true,
+                now: true,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST, "{bot}: {err:?}");
+    }
+    let c = a.db.lock().unwrap();
+    assert_eq!(
+        c.query_row("SELECT COUNT(*) FROM routines", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        c.query_row("SELECT COUNT(*) FROM routine_watch", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+fn future_local_time(offset_secs: i64) -> String {
+    let target = approvals::now() + offset_secs;
+    // SAFETY: an all-zero libc::tm is valid, and localtime_r/localtime_s only write into the
+    // `tm` we pass, reading `time`; both are live locals.
+    let t = unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        let time = target as libc::time_t;
+        #[cfg(unix)]
+        libc::localtime_r(&time, &mut tm);
+        #[cfg(windows)]
+        libc::localtime_s(&mut tm, &time);
+        tm
+    };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        t.tm_year + 1900,
+        t.tm_mon + 1,
+        t.tm_mday,
+        t.tm_hour,
+        t.tm_min
+    )
+}
+
+#[tokio::test]
+async fn create_route_creates_cron_once_and_watch_and_rejects_invalid_payloads() {
+    let a = fixture();
+    let future = future_local_time(7200);
+
+    // Cron
+    let Json(cron_r) = create_route(
+        State(a.clone()),
+        HeaderMap::new(),
+        Json(CreateRoutine {
+            bot_id: "b".into(),
+            name: "每日汇总".into(),
+            schedule: Some("0 9 * * *".into()),
+            at: None,
+            watch: None,
+            prompt: "汇总今日进展".into(),
+            quiet: true,
+            now: false,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cron_r["bot_id"], "b");
+    assert_eq!(cron_r["name"], "每日汇总");
+    assert_eq!(cron_r["schedule"], "0 9 * * *");
+    assert_eq!(cron_r["quiet"], true);
+    assert_eq!(cron_r["enabled"], true);
+    assert_eq!(cron_r["watch"], Value::Null);
+    assert!(cron_r["next_run_at"].as_i64().unwrap() > approvals::now());
+
+    // @once
+    let Json(once_r) = create_route(
+        State(a.clone()),
+        HeaderMap::new(),
+        Json(CreateRoutine {
+            bot_id: "b".into(),
+            name: "定时提醒".into(),
+            schedule: Some("   ".into()),
+            at: Some(future.clone()),
+            watch: None,
+            prompt: "提醒我开会".into(),
+            quiet: false,
+            now: false,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(once_r["schedule"], ONCE);
+    assert_eq!(once_r["watch"], Value::Null);
+    assert!(once_r["next_run_at"].as_i64().unwrap() > approvals::now());
+
+    // watch mine/ (including now: true)
+    let Json(watch_mine) = create_route(
+        State(a.clone()),
+        HeaderMap::new(),
+        Json(CreateRoutine {
+            bot_id: "b".into(),
+            name: "盯个人资料".into(),
+            schedule: None,
+            at: None,
+            watch: Some("mine/客户".into()),
+            prompt: "检查客户变动".into(),
+            quiet: false,
+            now: true,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(watch_mine["schedule"], "");
+    assert_eq!(watch_mine["watch"], "mine/客户");
+    assert_eq!(watch_mine["next_run_at"], IDLE);
+    assert!(watch_mine["last_run_at"].is_i64());
+    wait_workers(&a).await;
+
+    // Invalid payloads
+    let invalid_cases = vec![
+        // Missing all triggers
+        CreateRoutine {
+            bot_id: "b".into(),
+            name: "无触发".into(),
+            schedule: None,
+            at: None,
+            watch: None,
+            prompt: "p".into(),
+            quiet: false,
+            now: false,
+        },
+        // Multiple triggers
+        CreateRoutine {
+            bot_id: "b".into(),
+            name: "冲突触发".into(),
+            schedule: Some("0 9 * * *".into()),
+            at: Some(future.clone()),
+            watch: None,
+            prompt: "p".into(),
+            quiet: false,
+            now: false,
+        },
+        // Bad cron
+        CreateRoutine {
+            bot_id: "b".into(),
+            name: "坏规则".into(),
+            schedule: Some("not a cron".into()),
+            at: None,
+            watch: None,
+            prompt: "p".into(),
+            quiet: false,
+            now: false,
+        },
+        // Impossible cron (Feb 31)
+        CreateRoutine {
+            bot_id: "b".into(),
+            name: "不可能日期".into(),
+            schedule: Some("0 0 31 2 *".into()),
+            at: None,
+            watch: None,
+            prompt: "p".into(),
+            quiet: false,
+            now: false,
+        },
+        // Past @once
+        CreateRoutine {
+            bot_id: "b".into(),
+            name: "过去时间".into(),
+            schedule: None,
+            at: Some("2020-01-01 09:00".into()),
+            watch: None,
+            prompt: "p".into(),
+            quiet: false,
+            now: false,
+        },
+        // Disallowed watch prefixes (files/, other/, mine/bots, mine/Bot)
+        CreateRoutine {
+            bot_id: "b".into(),
+            name: "公司资料只读路径".into(),
+            schedule: None,
+            at: None,
+            watch: Some("files/销售".into()),
+            prompt: "p".into(),
+            quiet: false,
+            now: false,
+        },
+        CreateRoutine {
+            bot_id: "b".into(),
+            name: "越权路径".into(),
+            schedule: None,
+            at: None,
+            watch: Some("other/x".into()),
+            prompt: "p".into(),
+            quiet: false,
+            now: false,
+        },
+        CreateRoutine {
+            bot_id: "b".into(),
+            name: "Bot目录小写".into(),
+            schedule: None,
+            at: None,
+            watch: Some("mine/bots".into()),
+            prompt: "p".into(),
+            quiet: false,
+            now: false,
+        },
+        CreateRoutine {
+            bot_id: "b".into(),
+            name: "Bot目录".into(),
+            schedule: None,
+            at: None,
+            watch: Some("mine/Bot/x".into()),
+            prompt: "p".into(),
+            quiet: false,
+            now: false,
+        },
+        // Empty name
+        CreateRoutine {
+            bot_id: "b".into(),
+            name: "  ".into(),
+            schedule: Some("0 9 * * *".into()),
+            at: None,
+            watch: None,
+            prompt: "p".into(),
+            quiet: false,
+            now: false,
+        },
+        // Empty prompt
+        CreateRoutine {
+            bot_id: "b".into(),
+            name: "空指令".into(),
+            schedule: Some("0 9 * * *".into()),
+            at: None,
+            watch: None,
+            prompt: " ".into(),
+            quiet: false,
+            now: false,
+        },
+    ];
+    for req in invalid_cases {
+        let err = create_route(State(a.clone()), HeaderMap::new(), Json(req))
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST, "{err:?}");
+    }
+
+    // Unknown bot returns 404
+    let missing = create_route(
+        State(a.clone()),
+        HeaderMap::new(),
+        Json(CreateRoutine {
+            bot_id: "no-such-bot".into(),
+            name: "测试".into(),
+            schedule: Some("0 9 * * *".into()),
+            at: None,
+            watch: None,
+            prompt: "p".into(),
+            quiet: false,
+            now: false,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn patch_updates_name_prompt_schedule_at_watch_enabled_and_quiet() {
+    let a = fixture();
+    let id = made(&a);
+    let future = future_local_time(7200);
+    let future2 = future_local_time(14400);
+
+    // Edit name, prompt, quiet, schedule
+    let Json(updated) = set_enabled(
+        State(a.clone()),
+        HeaderMap::new(),
+        Path(id.clone()),
+        Json(Change {
+            name: Some("周报整理".into()),
+            prompt: Some("整理本周重点".into()),
+            schedule: Some("30 18 * * 5".into()),
+            quiet: Some(true),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated["name"], "周报整理");
+    assert_eq!(updated["prompt"], "整理本周重点");
+    assert_eq!(updated["schedule"], "30 18 * * 5");
+    assert_eq!(updated["quiet"], true);
+    assert_eq!(updated["watch"], Value::Null);
+
+    // Switch to personal space watch, allowing whitespace-only other trigger consistently with POST
+    let Json(watching) = set_enabled(
+        State(a.clone()),
+        HeaderMap::new(),
+        Path(id.clone()),
+        Json(Change {
+            schedule: Some("   ".into()),
+            watch: Some("mine/产品".into()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(watching["schedule"], "");
+    assert_eq!(watching["watch"], "mine/产品");
+    assert_eq!(watching["next_run_at"], IDLE);
+
+    // Switch back to cron clears routine_watch
+    let Json(back_cron) = set_enabled(
+        State(a.clone()),
+        HeaderMap::new(),
+        Path(id.clone()),
+        Json(Change {
+            schedule: Some("0 9 * * *".into()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(back_cron["schedule"], "0 9 * * *");
+    assert_eq!(back_cron["watch"], Value::Null);
+    assert!(back_cron["next_run_at"].as_i64().unwrap() > approvals::now());
+    let watch_rows: i64 =
+        a.db.lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM routine_watch WHERE routine_id=?1",
+                [&id],
+                |r| r.get(0),
+            )
+            .unwrap();
+    assert_eq!(watch_rows, 0);
+
+    // Switch to @once, consume it, then reschedule + re-enable atomically
+    let Json(once) = set_enabled(
+        State(a.clone()),
+        HeaderMap::new(),
+        Path(id.clone()),
+        Json(Change {
+            at: Some(future),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(once["schedule"], ONCE);
+    assert_eq!(once["last_run_at"], Value::Null);
+
+    fired(&a, &id, approvals::now());
+    let consumed = get(&a.db.lock().unwrap(), &id).unwrap();
+    assert_eq!(consumed["enabled"], false);
+    assert!(consumed["last_run_at"].is_i64());
+
+    let Json(rescheduled) = set_enabled(
+        State(a.clone()),
+        HeaderMap::new(),
+        Path(id.clone()),
+        Json(Change {
+            at: Some(future2),
+            enabled: Some(true),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rescheduled["enabled"], true);
+    assert_eq!(rescheduled["schedule"], ONCE);
+    assert_eq!(rescheduled["last_run_at"], Value::Null);
+
+    // Conflicting triggers and invalid fields are rejected
+    let conflict = set_enabled(
+        State(a.clone()),
+        HeaderMap::new(),
+        Path(id.clone()),
+        Json(Change {
+            schedule: Some("0 9 * * *".into()),
+            watch: Some("mine/a".into()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(conflict.0, StatusCode::BAD_REQUEST);
+
+    let bad_name = set_enabled(
+        State(a.clone()),
+        HeaderMap::new(),
+        Path(id.clone()),
+        Json(Change {
+            name: Some("".into()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(bad_name.0, StatusCode::BAD_REQUEST);
+
+    for bad_path in ["bots/b", "files/销售", "mine/bots", "mine/Bot"] {
+        let bad_watch = set_enabled(
+            State(a.clone()),
+            HeaderMap::new(),
+            Path(id.clone()),
+            Json(Change {
+                watch: Some(bad_path.into()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(bad_watch.0, StatusCode::BAD_REQUEST, "{bad_path}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn watch_rejects_files_bots_and_symlinks_while_allowing_mine() {
+    use std::os::unix::fs::symlink;
+
+    let mut a = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Genmubot");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(root.join("客户")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    symlink(&outside, root.join("link")).unwrap();
+    a.space = Arc::new(space::Hub::new(root, dir.path().join("files")));
+
+    let ok = create_watch(
+        &a,
+        &a.db.lock().unwrap(),
+        "b",
+        "盯客户",
+        "mine/客户",
+        "检查",
+        false,
+    );
+    assert!(ok.is_ok(), "{ok:?}");
+
+    for rejected in [
+        "files",
+        "files/销售",
+        "mine/bots",
+        "mine/bots/a",
+        "mine/Bot",
+        "mine/link",
+        "mine/link/secret.md",
+    ] {
+        let err = create_route(
+            State(a.clone()),
+            HeaderMap::new(),
+            Json(CreateRoutine {
+                bot_id: "b".into(),
+                name: "拒绝路径".into(),
+                schedule: None,
+                at: None,
+                watch: Some(rejected.into()),
+                prompt: "检查".into(),
+                quiet: false,
+                now: false,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST, "{rejected}: {err:?}");
+    }
+}
+
+#[tokio::test]
+async fn soft_deleted_bots_are_blocked_on_all_routine_routes_and_scheduler() {
+    let mut a = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    a.space = Arc::new(space::Hub::new(
+        dir.path().join("Genmubot"),
+        dir.path().join("files"),
+    ));
+    std::fs::create_dir_all(dir.path().join("Genmubot/客户")).unwrap();
+    let cron_id = made(&a);
+    let watch_id = create_watch(
+        &a,
+        &a.db.lock().unwrap(),
+        "b",
+        "盯客户",
+        "mine/客户",
+        "检查",
+        false,
+    )
+    .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let due_at = approvals::now() + 3600;
+    {
+        let c = a.db.lock().unwrap();
+        c.execute(
+            "INSERT INTO bot_metadata(bot_id,deleted_at) VALUES('b','2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+    }
+
+    let err = set_enabled(
+        State(a.clone()),
+        HeaderMap::new(),
+        Path(cron_id.clone()),
+        Json(Change {
+            enabled: Some(true),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.0, StatusCode::NOT_FOUND);
+
+    let err = run_now(State(a.clone()), HeaderMap::new(), Path(cron_id.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(err.0, StatusCode::NOT_FOUND);
+
+    let err = runs(State(a.clone()), HeaderMap::new(), Path(cron_id.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(err.0, StatusCode::NOT_FOUND);
+
+    let err = delete_route(State(a.clone()), HeaderMap::new(), Path(cron_id.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(err.0, StatusCode::NOT_FOUND);
+
+    // Neither cron tick nor file-change notice wakes or fires a soft-deleted bot.
+    a.space.live.touched("mine/客户/新.md");
+    tick(&a, due_at).unwrap();
+    tick(&a, due_at + 120).unwrap();
+    let c = a.db.lock().unwrap();
+    let tasks: i64 = c
+        .query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(tasks, 0);
+    let pending: Option<String> = c
+        .query_row(
+            "SELECT pending FROM routine_watch WHERE routine_id=?1",
+            [&watch_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(pending.is_none());
+}
+
+#[tokio::test]
+async fn rooms_and_special_bots_are_rejected_and_filtered_out_of_all() {
+    let a = fixture();
+    {
+        let c = a.db.lock().unwrap();
+        c.execute(
+            "INSERT INTO bots(id,name,provider,project) VALUES('room1','项目群',?1,'')",
+            [rooms::PROVIDER],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO bots(id,name,provider,project) VALUES('cat1','小猫','codex','/tmp')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO app_settings(key,value) VALUES('cat_bot','cat1')",
+            [],
+        )
+        .unwrap();
+        assert!(create(&c, "room1", "群定时", "0 9 * * *", "p", false).is_err());
+        assert!(create_once(&c, "room1", "群单次", &future_local_time(3600), "p", false).is_err());
+    }
+
+    for (schedule, at) in [
+        (Some("0 9 * * *".into()), None),
+        (None, Some(future_local_time(3600))),
+    ] {
+        let err = create_route(
+            State(a.clone()),
+            HeaderMap::new(),
+            Json(CreateRoutine {
+                bot_id: "room1".into(),
+                name: "群任务".into(),
+                schedule,
+                at,
+                watch: None,
+                prompt: "p".into(),
+                quiet: false,
+                now: false,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    }
+
+    // Legacy rows for rooms/special bots are excluded from all() and refused by PATCH/run_now.
+    let (legacy_room, legacy_cat, normal) = {
+        let c = a.db.lock().unwrap();
+        let normal = create(&c, "b", "正常", "0 9 * * *", "p", false).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        c.execute(
+            "INSERT INTO routines(id,bot_id,name,schedule,prompt,enabled,next_run_at) VALUES('r-room','room1','旧群任务','0 9 * * *','p',1,100)",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO routines(id,bot_id,name,schedule,prompt,enabled,next_run_at) VALUES('r-cat','cat1','旧猫任务','0 9 * * *','p',1,100)",
+            [],
+        )
+        .unwrap();
+        ("r-room".to_owned(), "r-cat".to_owned(), normal)
+    };
+
+    let Json(overview) = all_route(State(a.clone()), HeaderMap::new()).await.unwrap();
+    let ids: Vec<&str> = overview["routines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec![normal.as_str()]);
+    assert_eq!(overview["summary"]["total"], 1);
+
+    let err = set_enabled(
+        State(a.clone()),
+        HeaderMap::new(),
+        Path(legacy_room.clone()),
+        Json(Change {
+            name: Some("改名".into()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.0, StatusCode::BAD_REQUEST);
+
+    let err = set_enabled(
+        State(a.clone()),
+        HeaderMap::new(),
+        Path(legacy_cat),
+        Json(Change {
+            name: Some("改名".into()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.0, StatusCode::BAD_REQUEST);
+
+    let err = run_now(State(a), HeaderMap::new(), Path(legacy_room))
+        .await
+        .unwrap_err();
+    assert_eq!(err.0, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn editing_already_enabled_watch_routine_preserves_pending_next_run_at() {
+    let mut a = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    a.space = Arc::new(space::Hub::new(
+        dir.path().join("Genmubot"),
+        dir.path().join("files"),
+    ));
+    std::fs::create_dir_all(dir.path().join("Genmubot/客户")).unwrap();
+    let id = create_watch(
+        &a,
+        &a.db.lock().unwrap(),
+        "b",
+        "盯客户",
+        "mine/客户",
+        "原指令",
+        false,
+    )
+    .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let at = approvals::now();
+    space::tools::write(&a, "客户/询价.md", "新询价", None, "小明").unwrap();
+    tick(&a, at).unwrap();
+    assert_eq!(
+        get(&a.db.lock().unwrap(), &id).unwrap()["next_run_at"],
+        at + 60
+    );
+
+    // Saving an edit with enabled: true and the same watch path preserves next_run_at and pending.
+    let Json(updated) = set_enabled(
+        State(a.clone()),
+        HeaderMap::new(),
+        Path(id.clone()),
+        Json(Change {
+            prompt: Some("新指令".into()),
+            watch: Some("mine/客户".into()),
+            enabled: Some(true),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated["next_run_at"], at + 60);
+
+    tick(&a, at + 60).unwrap();
+    let prompt: String = a
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT t.prompt FROM bot_messages m JOIN tasks t ON t.id=m.task_id WHERE m.request_id LIKE 'routine:%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(prompt.contains("- 客户/询价.md（小明）"), "{prompt}");
+    assert!(prompt.contains("\n\n新指令"), "{prompt}");
+}
+
+#[test]
+fn impossible_cron_schedule_fails_fast() {
+    let started = std::time::Instant::now();
+    let result = next_after("0 0 31 2 *", approvals::now());
+    let elapsed = started.elapsed();
+    assert!(result.is_err());
+    assert!(
+        elapsed < std::time::Duration::from_millis(500),
+        "impossible cron took {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn runs_includes_task_id_and_thread() {
+    let a = fixture();
+    let r_main = made(&a);
+    let r_tab = made(&a);
+    {
+        let c = a.db.lock().unwrap();
+        c.execute(
+            "INSERT INTO bot_threads(id,bot_id) VALUES('tab-routine','b')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO routine_threads(routine_id,thread_id) VALUES(?1,'tab-routine')",
+            [&r_tab],
+        )
+        .unwrap();
+    }
+    let main_task = fired(&a, &r_main, 100);
+    let tab_task = fired(&a, &r_tab, 200);
+
+    let Json(main_runs) = runs(State(a.clone()), HeaderMap::new(), Path(r_main))
+        .await
+        .unwrap();
+    let main_item = &main_runs["runs"].as_array().unwrap()[0];
+    assert_eq!(main_item["task_id"], main_task);
+    assert_eq!(main_item["thread"], "");
+    assert_eq!(main_item["at"], 100);
+
+    let Json(tab_runs) = runs(State(a), HeaderMap::new(), Path(r_tab)).await.unwrap();
+    let tab_item = &tab_runs["runs"].as_array().unwrap()[0];
+    assert_eq!(tab_item["task_id"], tab_task);
+    assert_eq!(tab_item["thread"], "tab-routine");
+    assert_eq!(tab_item["at"], 200);
+}
+
+#[tokio::test]
+async fn retry_now_resumes_auto_paused_routine_and_runs_include_error_and_duration() {
+    let a = fixture();
+    let id = made(&a);
+    for n in 1..=3 {
+        let _ = failed(&a, &id, n * 60);
+    }
+    // Verify runs() surfaces failure error message and terminal duration metadata.
+    let Json(history) = runs(State(a.clone()), HeaderMap::new(), Path(id.clone()))
+        .await
+        .unwrap();
+    let items = history["runs"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0]["status"], "failed");
+    assert!(
+        items[0]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("Engine unavailable")),
+        "expected failure error in runs history: {:?}",
+        items[0]
+    );
+    assert!(items[0]["duration_ms"].as_i64().is_some());
+    assert!(items[0]["finished_at"].as_i64().is_some());
+
+    // Plain run_now still refuses auto-paused routines, whereas retry_now atomically resumes & runs.
+    assert!(
+        run_now(State(a.clone()), HeaderMap::new(), Path(id.clone()))
+            .await
+            .is_err()
+    );
+    let Json(retried) = retry_now(State(a.clone()), HeaderMap::new(), Path(id.clone()))
+        .await
+        .unwrap();
+    assert_eq!(retried["started"], true);
+    assert_eq!(retried["routine"]["enabled"], true);
+    assert_eq!(retried["routine"]["failure_count"], 0);
+    assert!(retried["routine"]["last_error"].is_null());
+}
+
+#[tokio::test]
+async fn retry_now_guards_disabled_running_once_and_same_second_dedupe() {
+    let a = fixture();
+
+    // 1. Manually-disabled recurring routine is NOT silently re-enabled by retry_now.
+    let manual_id = made(&a);
+    a.db.lock()
+        .unwrap()
+        .execute("UPDATE routines SET enabled=0 WHERE id=?1", [&manual_id])
+        .unwrap();
+    let err = retry_now(State(a.clone()), HeaderMap::new(), Path(manual_id.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(err.0, StatusCode::CONFLICT);
+    assert_eq!(
+        get(&a.db.lock().unwrap(), &manual_id).unwrap()["enabled"],
+        false
+    );
+    assert_eq!(
+        a.db.lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM tasks", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+
+    // 2. Already-running routine returns 409 Conflict without creating a duplicate task.
+    let active_id = made(&a);
+    let _running_task = fired(&a, &active_id, 100);
+    let err = retry_now(State(a.clone()), HeaderMap::new(), Path(active_id.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(err.0, StatusCode::CONFLICT);
+
+    // 3. Failed @once routine clears last_run_at, resets failure_count, and enqueues a new run.
+    let Json(once_created) = create_route(
+        State(a.clone()),
+        HeaderMap::new(),
+        Json(CreateRoutine {
+            bot_id: "b".into(),
+            name: "一次性汇报".into(),
+            schedule: None,
+            at: Some(future_local_time(3600)),
+            watch: None,
+            prompt: "整理一次".into(),
+            quiet: false,
+            now: false,
+        }),
+    )
+    .await
+    .unwrap();
+    let once_id = once_created["id"].as_str().unwrap().to_owned();
+    let _ = failed(&a, &once_id, 200);
+    let before_tasks: i64 =
+        a.db.lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM tasks", [], |r| r.get(0))
+            .unwrap();
+    let Json(once_retried) = retry_now(State(a.clone()), HeaderMap::new(), Path(once_id.clone()))
+        .await
+        .unwrap();
+    assert_eq!(once_retried["started"], true);
+    assert_eq!(once_retried["routine"]["failure_count"], 0);
+    assert!(once_retried["routine"]["last_error"].is_null());
+    assert_eq!(
+        a.db.lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM tasks", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        before_tasks + 1
+    );
+
+    // 4. Same-second retries mint distinct request_ids (no dedupe) and runs() parses `at`.
+    let rapid_id = made(&a);
+    let _ = failed(&a, &rapid_id, 300);
+    let Json(r1) = retry_now(State(a.clone()), HeaderMap::new(), Path(rapid_id.clone()))
+        .await
+        .unwrap();
+    assert_eq!(r1["started"], true);
+    // Mark that retry task completed so a second retry in the exact same second is eligible.
+    {
+        let c = a.db.lock().unwrap();
+        let task_id: String = c
+            .query_row(
+                "SELECT task_id FROM bot_messages WHERE request_id LIKE ?1 ORDER BY rowid DESC LIMIT 1",
+                [format!("routine:{rapid_id}:retry-%")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let _ = finish_task(&a, &c, &task_id, Err("still failing".into())).unwrap();
+    }
+    let Json(r2) = retry_now(State(a.clone()), HeaderMap::new(), Path(rapid_id.clone()))
+        .await
+        .unwrap();
+    assert_eq!(r2["started"], true);
+    let retry_reqs: Vec<String> = {
+        let c = a.db.lock().unwrap();
+        let mut stmt = c
+            .prepare("SELECT request_id FROM bot_messages WHERE request_id LIKE ?1 ORDER BY rowid")
+            .unwrap();
+        let rows = stmt
+            .query_map([format!("routine:{rapid_id}:retry-%")], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        rows
+    };
+    assert_eq!(retry_reqs.len(), 2, "{retry_reqs:?}");
+    assert_ne!(retry_reqs[0], retry_reqs[1]);
+    let Json(history) = runs(State(a), HeaderMap::new(), Path(rapid_id))
+        .await
+        .unwrap();
+    let list = history["runs"].as_array().unwrap();
+    assert_eq!(list.len(), 3);
+    assert!(list.iter().all(|item| item["at"].as_i64().is_some()));
+}

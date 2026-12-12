@@ -1,0 +1,662 @@
+//! Tabs: one sunken track holding 24pt capsules, clear until chosen; the chosen one stands
+//! raised on the track in the key face, its name in the accent (a segmented control, as the
+//! Liquid Glass kit's tabs: one body, the selection a lens on it). Every tab strip in the app is
+//! built from these, so a tab looks and answers the keyboard the same way in settings, the
+//! market and a mailbox.
+use std::rc::Rc;
+
+use crate::model::State;
+use crate::theme::FocusHalo as _;
+use rune::{El, Icon, Key, Mods, row, text};
+use rune_kit::Kit;
+
+use super::tr;
+
+/// A tab's height. With the track's [`INSET`] round it the strip is one 28pt control, as tall
+/// as the keys beside it.
+pub(in crate::view) const HEIGHT: f32 = 24.0;
+/// The track's edge round its tabs.
+const INSET: f32 = 2.0;
+/// Shared spring for the track, tabs, glyphs and sliding names — matching the mail reader's foot
+/// keys (`mail::foot_row`).
+pub(in crate::view) fn motion() -> rune::Spring {
+    rune::Spring::from_motion(0.42, 0.0)
+}
+/// Fixed capsule width for a collapsed glyph tab (`14pt` glyph centred in a `30x24` capsule),
+/// matching `mail::foot_row`'s fixed closed button so the glyph never shifts during expansion.
+const CLOSED_WIDTH: f32 = 30.0;
+
+/// The strip the tabs stand in, one sunken track under all of them, so a tab not chosen is still
+/// part of a control and not a word loose on the background: arrows move between them.
+///
+/// Clears `s.tab_hover` only when the pointer leaves the entire strip, so crossing the 2pt gap
+/// between adjacent `tabs::named` items never snaps the selected tab open for a single frame.
+pub fn choices(k: &Kit, key: &str, title: &str) -> El {
+    let strip = key.to_owned();
+    choices_in(k, key, title).on_hover_change(move |s: &mut State, inside, _| {
+        if !inside && s.tab_hover.as_ref().is_some_and(|(at, _)| at == &strip) {
+            s.tab_hover = None;
+        }
+    })
+}
+
+/// [`choices`] in a window that draws from another state type (such as the screen edge's usage
+/// card).
+pub(in crate::view) fn choices_in(k: &Kit, key: &str, title: &str) -> El {
+    row()
+        .key(key)
+        .role("tablist")
+        .label(tr(title))
+        .focus_group()
+        .padding(INSET)
+        .gap(2.0)
+        .center_y()
+        .motion(motion())
+        .radius(HEIGHT / 2.0 + INSET)
+        .fill(crate::theme::well_fill(k))
+}
+
+/// The chosen tab's face: the key face made opaque, raised off the track.
+fn chosen(k: &Kit, tab: El) -> El {
+    let face = crate::theme::face_fill(k).alpha(1.0);
+    crate::theme::raise(k, tab.fill(face).hover(face))
+}
+
+/// One tab, its name written out.
+pub fn choice(
+    k: &Kit,
+    key: &str,
+    name: &str,
+    selected: bool,
+    disabled: bool,
+    choose: impl Fn(&mut State) + 'static,
+) -> El {
+    held(key, disabled, choose, |choose| {
+        tab(k, key, name, None, true, selected, disabled, choose)
+    })
+}
+
+/// A tab of the main window lifts into glass while held (`lens`). Not on a phone: there a strip
+/// stands in pages that scroll, and a finger starting on it is scrolling.
+fn held(
+    key: &str,
+    disabled: bool,
+    choose: impl Fn(&mut State) + 'static,
+    tab: impl FnOnce(Box<dyn Fn(&mut State)>) -> El,
+) -> El {
+    let choose: Rc<dyn Fn(&mut State)> = Rc::new(choose);
+    let press = choose.clone();
+    let tab = tab(Box::new(move |s| press(s)));
+    if disabled || cfg!(any(target_os = "android", target_os = "ios")) {
+        tab
+    } else {
+        super::lens::hold(tab, key, choose)
+    }
+}
+
+/// [`choice`] in a window that draws from state `S`, such as the screen edge's usage card.
+pub(in crate::view) fn choice_in<S: 'static>(
+    k: &Kit,
+    key: &str,
+    name: &str,
+    selected: bool,
+    disabled: bool,
+    choose: impl Fn(&mut S) + 'static,
+) -> El {
+    tab(k, key, name, None, true, selected, disabled, choose)
+}
+
+/// One tab of a title row in the strip `strip`: the chosen tab stays open with its name (unless
+/// `iconic` collapses it for narrow panes), and any other tab under the pointer opens out beside
+/// it while the rest stay glyphs. Keeping the chosen tab open ensures the strip only grows on
+/// hover instead of shrinking out from under the pointer and oscillating.
+#[allow(clippy::too_many_arguments)]
+pub fn named(
+    s: &State,
+    k: &Kit,
+    strip: &str,
+    key: &str,
+    name: &str,
+    glyph: &'static Icon,
+    iconic: bool,
+    selected: bool,
+    disabled: bool,
+    choose: impl Fn(&mut State) + 'static,
+) -> El {
+    let hovered = s
+        .tab_hover
+        .as_ref()
+        .is_some_and(|(at, pointed)| at == strip && pointed == key);
+    let open = (selected && !iconic) || hovered;
+    let here = (strip.to_owned(), key.to_owned());
+    let tab = held(key, disabled, choose, |choose| {
+        tab(k, key, name, Some(glyph), open, selected, disabled, choose)
+    });
+    // Closed to its glyph, a rested finger reads its name ([`say_name`](super::icon_key::say_name)).
+    // Leaving an individual tab does NOT clear `tab_hover`: `choices` clears it when the pointer
+    // leaves the whole strip, so crossing the 2pt gap between adjacent tabs glides seamlessly
+    // without snapping the hovered tab closed in between.
+    super::icon_key::say_name(tab, name.to_owned()).on_hover_change(
+        move |s: &mut State, inside, _| {
+            if inside {
+                s.tab_hover = Some(here.clone());
+            }
+        },
+    )
+}
+
+/// Tabs compact, for a narrow pane: every tab's glyph, and only the chosen one's name beside it.
+pub(in crate::view) fn compact(
+    k: &Kit,
+    key: &str,
+    name: &str,
+    glyph: &'static Icon,
+    selected: bool,
+    disabled: bool,
+    choose: impl Fn(&mut State) + 'static,
+) -> El {
+    held(key, disabled, choose, |choose| {
+        tab(
+            k,
+            key,
+            name,
+            Some(glyph),
+            selected,
+            selected,
+            disabled,
+            choose,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tab<S: 'static>(
+    k: &Kit,
+    key: &str,
+    name: &str,
+    glyph: Option<&'static Icon>,
+    written: bool,
+    selected: bool,
+    disabled: bool,
+    choose: impl Fn(&mut S) + 'static,
+) -> El {
+    tab_tx(
+        k,
+        key,
+        name,
+        glyph,
+        written,
+        selected,
+        disabled,
+        move |s, _| {
+            choose(s);
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tab_tx<S: 'static>(
+    k: &Kit,
+    key: &str,
+    name: &str,
+    glyph: Option<&'static Icon>,
+    written: bool,
+    selected: bool,
+    disabled: bool,
+    choose: impl Fn(&mut S, &mut rune::Tx) + 'static,
+) -> El {
+    let choose = Rc::new(choose);
+    let press = choose.clone();
+    // A glyph tab opens and closes as the mail reader's foot keys do: one keyed label row holds
+    // a spring-animated glyph box and a single-line text node that slides out and fades in inside
+    // the pill's rounded clip, and folds to 0pt width as it closes.
+    let motion = motion();
+    let ink = if selected {
+        k.c.text_accent
+    } else {
+        k.c.text_weak
+    };
+    let label_color = if selected {
+        k.c.text_accent
+    } else {
+        k.c.text_base
+    };
+    let content = if let Some(glyph) = glyph {
+        // Stable keyed 14x14 glyph container so the icon glides on `MOTION` and never unmounts or
+        // teleports when `selected` flips between bold and outline hover glyphs.
+        let glyph_el = rune::el()
+            .key(format!("{key}-glyph"))
+            .size(14.0, 14.0)
+            .center()
+            .motion(motion)
+            .a11y_hidden()
+            .child(
+                super::icons::hover_glyph(glyph, 14.0, 2.0, [ink, k.c.text_accent], selected)
+                    .transition(rune::Transition::none()),
+            );
+        let words = text(name.to_owned())
+            .key(format!("{key}-words"))
+            .font(crate::theme::font(k, 12.0, 500.0))
+            .color(ink)
+            // Hover lifts the label to full ink.
+            .group_color(label_color)
+            // Single unwrapped line with trailing edge fade only when genuinely constrained:
+            // never draws "…" mid-spring while still shrinking inside narrow strips.
+            .truncate_fade()
+            .motion(motion)
+            .opacity(if written { 1.0 } else { 0.0 })
+            .opacity_motion(if written {
+                rune::Spring::from_motion(0.3, 0.0)
+            } else {
+                rune::Spring::NONE
+            });
+        let words = if written {
+            words.pl(5.0)
+        } else {
+            words.w(0.0).a11y_hidden()
+        };
+        row()
+            .key(format!("{key}-label"))
+            .center_y()
+            .motion(motion)
+            .child(glyph_el)
+            .child(words)
+    } else {
+        text(name.to_owned())
+            .key(format!("{key}-words"))
+            .font(crate::theme::font(k, 12.0, 500.0))
+            .color(ink)
+            .group_color(label_color)
+            .truncate()
+            .motion(motion)
+    };
+    let mut tab = row()
+        .key(key)
+        .role("tab")
+        .label(name.to_owned())
+        .focusable(!disabled)
+        .focus_selected(selected)
+        .checked(selected)
+        .disabled(disabled)
+        .h(HEIGHT)
+        .center()
+        .motion(motion)
+        .clip_rounded(crate::theme::radius::PILL)
+        .radius(crate::theme::radius::PILL)
+        .focus_halo(k, crate::theme::radius::PILL)
+        .child(content)
+        .hover_group()
+        .on_key(move |s: &mut S, event, tx| {
+            if disabled || event.key != Key::Enter || event.mods != Mods::default() {
+                return false;
+            }
+            if !tx.key_repeat() {
+                choose(s, tx);
+            }
+            true
+        });
+    tab = if written {
+        tab.px(12.0)
+    } else if glyph.is_some() {
+        tab.px(0.0).w(CLOSED_WIDTH)
+    } else {
+        tab.px(8.0)
+    };
+    // A glyph alone says its name on hover.
+    if !written {
+        tab = tab.help(name.to_owned());
+    }
+    if selected && !super::lens::lifted(key) {
+        tab = chosen(k, tab);
+    } else if !selected {
+        tab = tab
+            .fill(rune::Color::TRANSPARENT)
+            .hover(crate::theme::hover_fill(k));
+    } else {
+        tab = tab.fill(rune::Color::TRANSPARENT);
+    }
+    if disabled {
+        tab.opacity(0.45)
+    } else {
+        tab.on_press(move |s: &mut S, tx: &mut rune::Tx| press(s, tx))
+            .press_scale(0.96)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Cx, Env, Runtime, col};
+
+    #[test]
+    fn tabs_choices_in_centered_row_stays_vertically_centered() {
+        fn view(_: &State, _: &mut Cx<State>) -> El {
+            let k = crate::theme::kit(false);
+            col().w_full().h_full().child(
+                row().key("bar").w_full().h(44.0).center_y().child(
+                    choices(&k, "strip", "筛选")
+                        .child(choice(&k, "tab-a", "全部", true, false, |_| {}))
+                        .child(choice(&k, "tab-b", "密钥", false, false, |_| {})),
+                ),
+            )
+        }
+        let mut rt = Runtime::new(State::default(), view, (640.0, 120.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        let elements = rt.elements();
+        let bar = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("bar"))
+            .expect("header row rendered");
+        let strip = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("strip"))
+            .expect("tab strip rendered");
+        let bar_mid_y = bar.rect[1] + bar.rect[3] / 2.0;
+        let strip_mid_y = strip.rect[1] + strip.rect[3] / 2.0;
+        assert!(
+            (bar.rect[3] - 44.0).abs() < 0.5 && (strip_mid_y - bar_mid_y).abs() < 0.5,
+            "tabs::choices inside 44pt row().center_y() must stay vertically centered, bar={:?} strip={:?}",
+            bar.rect,
+            strip.rect
+        );
+    }
+
+    #[test]
+    fn tabs_choices_with_self_start_in_column_stays_at_content_width() {
+        fn view(_: &State, _: &mut Cx<State>) -> El {
+            let k = crate::theme::kit(false);
+            col().w_full().child(
+                choices(&k, "strip", "筛选")
+                    .self_start()
+                    .child(choice(&k, "tab-a", "全部", true, false, |_| {}))
+                    .child(choice(&k, "tab-b", "密钥", false, false, |_| {})),
+            )
+        }
+        let mut rt = Runtime::new(State::default(), view, (640.0, 120.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        let strip = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("strip"))
+            .expect("tab strip rendered");
+        assert!(
+            strip.rect[2] < 240.0,
+            "tabs::choices with .self_start() must not stretch to 640pt column width, got {:?}",
+            strip.rect
+        );
+    }
+
+    fn named_strip_view(s: &State, _: &mut Cx<State>) -> El {
+        let k = crate::theme::kit(false);
+        let active = s
+            .edits
+            .get("test-tab")
+            .map(|e| e.text.as_str())
+            .unwrap_or("a");
+        col().w_full().h_full().padding(20.0).child(
+            choices(&k, "test-strip", "筛选")
+                .self_start()
+                .child(named(
+                    s,
+                    &k,
+                    "test-strip",
+                    "tab-a",
+                    "全部",
+                    &super::super::icons::INBOX,
+                    false,
+                    active == "a",
+                    false,
+                    |s| {
+                        s.edits.insert("test-tab".into(), rune::TextEdit::new("a"));
+                    },
+                ))
+                .child(named(
+                    s,
+                    &k,
+                    "test-strip",
+                    "tab-b",
+                    "未读邮件列表",
+                    &super::super::icons::STAR,
+                    false,
+                    active == "b",
+                    false,
+                    |s| {
+                        s.edits.insert("test-tab".into(), rune::TextEdit::new("b"));
+                    },
+                ))
+                .child(named(
+                    s,
+                    &k,
+                    "test-strip",
+                    "tab-c",
+                    "已归档",
+                    &super::super::icons::CHECK,
+                    false,
+                    active == "c",
+                    false,
+                    |s| {
+                        s.edits.insert("test-tab".into(), rune::TextEdit::new("c"));
+                    },
+                )),
+        )
+    }
+
+    #[test]
+    fn tabs_named_springs_track_tabs_glyph_and_words_smoothly_on_hover() {
+        let mut rt = Runtime::new(
+            State::default(),
+            named_strip_view,
+            (640.0, 120.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+
+        let rect = |rt: &Runtime<State>, key: &str| rt.presented(key).unwrap().0;
+        let a_start = rect(&rt, "tab-a");
+        let b_start = rect(&rt, "tab-b");
+        let b_glyph_start = rect(&rt, "tab-b-glyph");
+        let strip_start = rect(&rt, "test-strip");
+        assert!(
+            (b_start[2] - CLOSED_WIDTH).abs() < 0.5,
+            "collapsed glyph tab must match CLOSED_WIDTH, got {:?}",
+            b_start
+        );
+        assert!(a_start[2] > b_start[2]);
+
+        let (bx, by) = rt.find("tab-b").unwrap();
+        rt.pointer_move(bx, by);
+        rt.frame(0.0);
+        rt.frame(0.08);
+
+        for key in ["test-strip", "tab-b", "tab-b-glyph", "tab-b-words"] {
+            let pose = rt
+                .presented_pose(key)
+                .unwrap_or_else(|| panic!("missing presented pose for {key}"));
+            assert!(
+                pose.moving(),
+                "{key} must animate mid-spring (0.08s) instead of snapping"
+            );
+        }
+
+        let a_mid = rect(&rt, "tab-a");
+        let b_mid = rect(&rt, "tab-b");
+        let b_glyph_mid = rect(&rt, "tab-b-glyph");
+        let strip_mid = rect(&rt, "test-strip");
+
+        rt.settle_all();
+        rt.frame(0.0);
+        let a_end = rect(&rt, "tab-a");
+        let b_end = rect(&rt, "tab-b");
+        let b_glyph_end = rect(&rt, "tab-b-glyph");
+        let strip_end = rect(&rt, "test-strip");
+
+        assert!(
+            b_mid[2] > b_start[2] + 1.0 && b_mid[2] < b_end[2] - 1.0,
+            "hovered tab must expand smoothly: start={} mid={} end={}",
+            b_start[2],
+            b_mid[2],
+            b_end[2]
+        );
+        assert!(
+            (a_mid[2] - a_start[2]).abs() < 0.5 && (a_end[2] - a_start[2]).abs() < 0.5,
+            "selected tab must stay open while hovering another tab: start={} mid={} end={}",
+            a_start[2],
+            a_mid[2],
+            a_end[2]
+        );
+        assert!(
+            strip_mid[2] > strip_start[2] + 1.0 && strip_mid[2] < strip_end[2] - 1.0,
+            "sunken track must spring smoothly in lockstep with tabs: start={} mid={} end={}",
+            strip_start[2],
+            strip_mid[2],
+            strip_end[2]
+        );
+        assert!(
+            (b_glyph_mid[0] - b_glyph_start[0]).abs() > 0.5
+                && (b_glyph_mid[0] - b_glyph_end[0]).abs() > 0.5,
+            "glyph must glide mid-spring instead of teleporting: start={} mid={} end={}",
+            b_glyph_start[0],
+            b_glyph_mid[0],
+            b_glyph_end[0]
+        );
+    }
+
+    #[test]
+    fn tabs_named_hovering_shorter_tab_next_to_wider_selected_tab_never_flickers() {
+        let mut s = State::default();
+        // Select the widest middle tab, then hover the shorter rightmost tab,
+        // matching the GitHub PR bar when Files is selected and Checks is hovered.
+        s.edits.insert("test-tab".into(), rune::TextEdit::new("b"));
+        let mut rt = Runtime::new(s, named_strip_view, (640.0, 120.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+
+        let b_before = rt.presented("tab-b").unwrap().0;
+        let c_before = rt.presented("tab-c").unwrap().0;
+        let strip_before = rt.presented("test-strip").unwrap().0;
+        assert!(
+            b_before[2] > c_before[2] + 30.0,
+            "selected tab-b must be wider than collapsed tab-c"
+        );
+
+        // Place stationary pointer on the right half of tab-c: if tab-b collapsed, the strip
+        // would shrink past this x coordinate and oscillate tab_hover between Some and None.
+        let px = c_before[0] + c_before[2] * 0.75;
+        let py = c_before[1] + c_before[3] * 0.5;
+        rt.pointer_move(px, py);
+        for _ in 0..24 {
+            rt.frame(0.016);
+            assert_eq!(
+                rt.state.tab_hover,
+                Some(("test-strip".into(), "tab-c".into())),
+                "stationary pointer over shorter tab must never drop tab_hover or flicker"
+            );
+        }
+        rt.settle_all();
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.tab_hover,
+            Some(("test-strip".into(), "tab-c".into()))
+        );
+        let strip_after = rt.presented("test-strip").unwrap().0;
+        assert!(
+            strip_after[2] > strip_before[2] + 10.0,
+            "strip must grow monotonically instead of shrinking under the pointer"
+        );
+
+        // Clicking at the exact same stationary pointer coordinate must select tab-c.
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.edits.get("test-tab").map(|e| e.text.as_str()),
+            Some("c"),
+            "hovered tab must stay under the cursor so clicking selects it"
+        );
+    }
+
+    #[test]
+    fn tabs_named_gap_crossing_keeps_hover_continuous_until_leaving_strip() {
+        let mut rt = Runtime::new(
+            State::default(),
+            named_strip_view,
+            (640.0, 120.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+
+        let (bx, by) = rt.find("tab-b").unwrap();
+        rt.pointer_move(bx, by);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.tab_hover,
+            Some(("test-strip".into(), "tab-b".into()))
+        );
+
+        let b_rect = rt.presented("tab-b").unwrap().0;
+        let c_rect = rt.presented("tab-c").unwrap().0;
+        let gap_x = (b_rect[0] + b_rect[2] + c_rect[0]) * 0.5;
+        let gap_y = b_rect[1] + b_rect[3] * 0.5;
+        rt.pointer_move(gap_x, gap_y);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.tab_hover,
+            Some(("test-strip".into(), "tab-b".into())),
+            "crossing the 2pt gap between adjacent tabs must not reset tab_hover to None"
+        );
+
+        let (cx, cy) = rt.find("tab-c").unwrap();
+        rt.pointer_move(cx, cy);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.tab_hover,
+            Some(("test-strip".into(), "tab-c".into()))
+        );
+
+        rt.pointer_move(0.0, 0.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.tab_hover, None);
+    }
+
+    #[test]
+    fn tabs_named_click_keeps_glyph_and_animates_smoothly() {
+        let mut rt = Runtime::new(
+            State::default(),
+            named_strip_view,
+            (640.0, 120.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+
+        let (bx, by) = rt.find("tab-b").unwrap();
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(0.0);
+        rt.frame(0.08);
+        assert!(
+            rt.presented_pose("tab-b").unwrap().moving(),
+            "clicking a tab must animate its expansion smoothly"
+        );
+        assert!(
+            rt.presented_pose("tab-b-glyph").unwrap().moving(),
+            "clicking a tab must keep its keyed glyph smoothly gliding"
+        );
+        rt.settle_all();
+        rt.frame(0.0);
+        rt.pointer_move(0.0, 0.0);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(rt.presented("tab-b").unwrap().0[2] > CLOSED_WIDTH + 10.0);
+        assert!((rt.presented("tab-a").unwrap().0[2] - CLOSED_WIDTH).abs() < 0.5);
+    }
+}

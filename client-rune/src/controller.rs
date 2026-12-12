@@ -1,0 +1,6093 @@
+//! One serialized worker owns blocking IO. UI frames only exchange messages with it.
+use crate::{
+    model::{
+        Action, AttachmentScope, CatalogueRead, ChatReadPoint, ModelChangeStatus, ModelTarget,
+        SearchLocation, SearchRead, SearchResults, SendOrigin, State, USAGE_BUDGET, USAGE_RANGES,
+        USAGE_STORAGE, USAGE_TODAY, WAITING,
+    },
+    presentation,
+};
+use genmubot_client_core::PreferenceScope;
+use rune::{TextEdit, Tx};
+use serde_json::{Value, json};
+use std::{
+    cell::{Cell, RefCell},
+    collections::{HashMap, HashSet},
+    hash::{Hash, Hasher},
+    path::PathBuf,
+    sync::{Arc, Mutex, Weak, mpsc},
+    time::{Duration, Instant},
+};
+
+mod lifecycle;
+mod provider_actions;
+mod search;
+mod uploads;
+mod worker;
+
+use crate::desktop::configuration::{Arguments, Configuration, Environment};
+
+pub(crate) struct CapturedApi(genmubot_client_core::Api);
+impl std::fmt::Debug for CapturedApi {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CapturedApi(<redacted>)")
+    }
+}
+pub(crate) struct CapturedBotAction(crate::bot_operations::BotAction);
+impl std::fmt::Debug for CapturedBotAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CapturedBotAction")
+            .field("bot", &self.0.target_bot())
+            .field("mutation", &self.0.is_mutation())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug)]
+enum PendingOperation {
+    Blocking,
+    Model(ModelTarget),
+    Tuning(ModelTarget),
+}
+
+#[derive(PartialEq, Eq)]
+struct WorkbenchConnection {
+    scope: PreferenceScope,
+    connection: String,
+}
+
+const DRAFT_SAVE_DEBOUNCE_SECS: f64 = 0.4;
+const SNAPSHOT_SAVE_DEBOUNCE: Duration = Duration::from_secs(15);
+
+pub struct Bridge {
+    commands: Arc<mpsc::Sender<Command>>,
+    events: mpsc::Receiver<Event>,
+    profile: Option<PathBuf>,
+    last_snapshot_saved: Cell<Option<(Instant, u64)>>,
+    last_preferences: Value,
+    last_preferences_fingerprint: Option<(u64, u64)>,
+    pending_draft_flush: Option<(u64, f64)>,
+    chat_read_sent: Option<(u32, u64, ChatReadPoint)>,
+    mail_draft_revision: Option<u64>,
+    cached_mail_drafts: RefCell<Option<(u64, Value)>>,
+    cached_mail_cache: RefCell<Option<(u64, Value)>>,
+    attempts: HashMap<String, (String, String)>,
+    // Model choices keep their operation/session receipts without reserving the
+    // ordinary UI mutation slot.
+    pending_operations: HashMap<u64, PendingOperation>,
+    next_operation: u64,
+    preferences_loaded: bool,
+    carry_setup_preferences: bool,
+    workbench: Option<WorkbenchConnection>,
+    session: Option<u32>,
+    control: lifecycle::Control,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Bridge {
+    fn attach_mail_exports(&self, mail: &crate::mail_operations::MailState, prefs: &mut Value) {
+        let drafts_rev = mail.drafts_only_revision();
+        let drafts = {
+            let mut slot = self.cached_mail_drafts.borrow_mut();
+            match slot.as_ref() {
+                Some((rev, value)) if *rev == drafts_rev => value.clone(),
+                _ => {
+                    let value = mail.export_drafts();
+                    *slot = Some((drafts_rev, value.clone()));
+                    value
+                }
+            }
+        };
+        let cache_rev = mail.cache_revision();
+        let cache = {
+            let mut slot = self.cached_mail_cache.borrow_mut();
+            match slot.as_ref() {
+                Some((rev, value)) if *rev == cache_rev => value.clone(),
+                _ => {
+                    let value = mail.export_cache();
+                    *slot = Some((cache_rev, value.clone()));
+                    value
+                }
+            }
+        };
+        prefs["mailDrafts"] = drafts;
+        prefs["mailCache"] = cache;
+    }
+
+    /// A verified hot-updated backend: the worker switches to it once no task is running.
+    pub fn offer_backend(&self, file: PathBuf) {
+        self.control.offer_backend(file);
+        let _ = self.commands.send(Command::Wake);
+    }
+
+    /// Whether the worker has yet to switch to the backend it was offered.
+    #[cfg(updates)]
+    pub fn backend_offered(&self) -> bool {
+        self.control.offered_backend().is_some()
+    }
+
+    /// The offer is off: a backend the worker has not switched to yet stays unused.
+    pub fn withdraw_backend(&self) {
+        self.control.withdraw_backend();
+    }
+
+    /// While a payment is under way the worker starts no backend swap and no install: either
+    /// restarts the backend, which closes the pay page.
+    pub fn hold_for_payment(&self, paying: bool) {
+        self.control.hold_for_payment(paying);
+    }
+
+    /// A full update is ready to install as soon as the backend has nothing to run.
+    pub fn want_install(&self, wanted: bool) {
+        self.control.want_install(wanted);
+        let _ = self.commands.send(Command::Wake);
+    }
+
+    /// The retired session and whether the worker still wanted the install.
+    pub fn take_install_retired(&self) -> Option<(u32, bool)> {
+        self.control.take_install_retired()
+    }
+
+    pub fn install_retirement_current(&self, session: u32) -> bool {
+        self.control.session_current(session)
+    }
+
+    /// The window moves to another account: the worker ends by itself after what it is doing,
+    /// saving what it was handed, and this account's backend runs on. The account's next worker
+    /// waits for the handle, so it reads what this one saved.
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub fn release(mut self) -> Option<std::thread::JoinHandle<()>> {
+        self.control.release();
+        let _ = self.commands.send(Command::Quit);
+        self.worker.take()
+    }
+
+    /// Reopens a backend closed for an install that did not go ahead.
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub fn restart_backend(&self, session: u32) {
+        let _ = self.commands.send(Command::RestartAfterInstall(session));
+    }
+}
+
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        let _ = self.commands.send(Command::Quit);
+        self.control.stop();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+pub(super) enum Command {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    RestartAfterInstall(u32),
+    ReadBackground(crate::view::bot_details::background::Read),
+    Onboarding(crate::onboarding::Request),
+    Action(Action),
+    ChatShown {
+        session: u32,
+        bot: String,
+        point: ChatReadPoint,
+    },
+    Attachment(Action),
+    MarketRead(crate::view::market::Read),
+    Space(crate::view::space::Request),
+    OpenDocument {
+        session: u32,
+        path: String,
+        name: String,
+    },
+    Mutation {
+        operation: u64,
+        session: u32,
+        action: Action,
+    },
+    Send {
+        origin: SendOrigin,
+        operation: u64,
+        session: u32,
+        bot: String,
+        thread: Option<String>,
+        key: String,
+        sent: String,
+        attachment_ids: Vec<String>,
+        snapshot: crate::composition::SendSnapshot,
+        body: Value,
+    },
+    Preferences {
+        session: u32,
+        value: Value,
+    },
+    /// The phone app is on screen again: read now rather than after a backoff.
+    #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+    Resume,
+    /// Wake the worker loop immediately when an async read or push sync completes.
+    Wake,
+    Quit,
+}
+
+#[cfg_attr(test, derive(Debug))]
+pub(super) struct PreparedUserRetry {
+    pub(super) id: i64,
+    pub(super) task_id: Option<String>,
+    pub(super) widgets_removed: bool,
+    pub(super) snapshot: crate::composition::SendSnapshot,
+}
+
+#[cfg_attr(test, derive(Debug))]
+pub(crate) struct PreparedChat {
+    pub(super) bot_id: Option<String>,
+    pub(super) has_threads_array: bool,
+    #[cfg_attr(not(all(test, unix)), allow(dead_code))]
+    pub(super) next_cursor: i64,
+    #[cfg(test)]
+    pub(super) entries: Vec<Value>,
+    pub(super) entry_ids: HashSet<i64>,
+    pub(super) entry_tasks: HashMap<i64, String>,
+    pub(super) user_retries: Vec<PreparedUserRetry>,
+    pub(super) actions: Vec<Value>,
+    pub(super) messages: Vec<Value>,
+    pub(super) reactions: Vec<Value>,
+    pub(super) threads: Vec<Value>,
+    pub(super) main_pending_approvals: u64,
+    pub(super) running: bool,
+    pub(super) thinking: Vec<(String, String, String)>,
+    pub(super) plans: HashMap<String, Vec<crate::presentation::Step>>,
+    pub(super) heard: HashMap<String, i64>,
+    pub(super) queued: Option<Vec<crate::model::QueuedMessage>>,
+    pub(super) supplement: Option<String>,
+    pub(super) background: Vec<crate::model::BackgroundRun>,
+    pub(super) older: Option<i64>,
+    pub(super) chat_read_point: Option<ChatReadPoint>,
+    pub(super) company_model: Value,
+    pub(super) private_thread: Option<String>,
+    pub(super) virtual_browser: Option<Value>,
+    pub(super) ui_fingerprint: u64,
+}
+
+#[cfg_attr(test, derive(Debug))]
+pub(crate) enum Event {
+    BackgroundRead {
+        read: crate::view::bot_details::background::Read,
+        result: Result<rune::Pixels, String>,
+    },
+    Onboarding(crate::onboarding::Response),
+    BotOperation {
+        action: CapturedBotAction,
+        result: Result<crate::bot_operations::BotResult, crate::bot_operations::BotError>,
+        move_receipt: Option<(u32, u64)>,
+    },
+    ContentSession(CapturedApi),
+    SignOutFinished(bool),
+    OwnedTeamChanged,
+    OwnedTeamDeleted(String),
+    /// Something done that needs saying, though it worked.
+    Warning(String),
+    SessionReset,
+    Connected(u32),
+    Status {
+        ready: bool,
+        message: String,
+    },
+    #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+    Fatal(String),
+    Snapshot {
+        boot: Value,
+        bots: Vec<Value>,
+        groups: Vec<Value>,
+        islands: Vec<Value>,
+    },
+    #[cfg_attr(not(test), allow(dead_code))]
+    Chat {
+        view: u64,
+        bot: String,
+        thread: Option<String>,
+        body: Value,
+    },
+    ChatPrepared {
+        view: u64,
+        bot: String,
+        thread: Option<String>,
+        prepared: Box<PreparedChat>,
+    },
+    ChatReloading {
+        view: u64,
+    },
+    ChatReadFailed {
+        view: u64,
+        error: String,
+    },
+    MainAfterClosedTab {
+        view: u64,
+        bot: String,
+        tab: String,
+        result: Result<Value, String>,
+    },
+    Space {
+        request: crate::view::space::Request,
+        reply: Result<crate::view::space::Reply, String>,
+    },
+    DocumentOpened {
+        session: u32,
+        path: String,
+        link: std::sync::Arc<crate::view::space::Link>,
+    },
+    DocumentChanged,
+    MarketRead {
+        read: crate::view::market::Read,
+        reply: Result<Value, String>,
+    },
+    RepositoryRead {
+        read: crate::view::repositories::Read,
+        reply: Result<Value, String>,
+    },
+    ConnectorRepositories {
+        read: crate::view::panels::connections::RepositoryRead,
+        reply: Result<Value, String>,
+    },
+    BotPullsRead {
+        read: crate::view::bot_pulls::Read,
+        reply: Result<Value, String>,
+    },
+    Screen {
+        request: crate::view::panels::screen::Request,
+        reply: Result<crate::view::panels::screen::Answer, String>,
+    },
+    Connector {
+        scope: crate::view::panels::connections::Scope,
+        reply: Result<crate::view::panels::connections::Answer, String>,
+    },
+    MarketPurchase {
+        purchase: crate::view::market::Purchase,
+        reply: Result<Value, String>,
+    },
+    MarketSeller {
+        request: crate::view::market::SellerRequest,
+        reply: Result<Value, String>,
+    },
+    SearchResults {
+        read: SearchRead,
+        reply: Result<SearchResults, String>,
+    },
+    LocalChatsRead {
+        read: crate::view::local_chats::Read,
+        reply: Result<crate::view::local_chats::ReadReply, String>,
+    },
+    LocalChatsUpgraded {
+        session: u32,
+        sequence: u64,
+        reply: Result<crate::view::local_chats::Upgraded, String>,
+    },
+    SearchPage {
+        location: SearchLocation,
+        reply: Result<Option<Value>, String>,
+    },
+    Panel {
+        path: String,
+        value: Result<Value, String>,
+    },
+    ConnectorWidgetRead {
+        session: u32,
+        path: String,
+        value: Result<Value, String>,
+    },
+    /// A page read off the worker's loop, for the session that asked.
+    ChatModels {
+        session: u32,
+        path: String,
+        read: u64,
+        value: Result<Value, String>,
+    },
+    PanelFor {
+        session: u32,
+        path: String,
+        value: Result<Value, String>,
+    },
+    GithubPreviewRead {
+        session: u32,
+        read: crate::model::GithubPreviewRead,
+        value: Result<Value, String>,
+    },
+    VaultItem {
+        session: u32,
+        path: String,
+        ticket: String,
+        value: Result<Value, String>,
+    },
+    Sent {
+        key: String,
+        sent: String,
+        attachment_ids: Vec<String>,
+        snapshot: crate::composition::SendSnapshot,
+    },
+    QueuedPromoted {
+        scope: crate::composition::Scope,
+    },
+    WidgetSent {
+        scope: crate::composition::Scope,
+        key: String,
+        task_id: Option<String>,
+    },
+    /// A send from outside the composer didn't go; `Finished` tells the main window too.
+    WidgetFailed {
+        scope: crate::composition::Scope,
+        key: String,
+        error: String,
+    },
+    IslandCleared {
+        session: u32,
+        id: String,
+    },
+    MentionFiles {
+        scope: crate::composition::Scope,
+        path: String,
+        read: u64,
+        reply: Result<Value, String>,
+    },
+    TurnForgot {
+        scope: crate::composition::Scope,
+        task: String,
+    },
+    RevertPreview {
+        scope: crate::composition::Scope,
+        task: String,
+        reply: Result<Value, String>,
+    },
+    RevertApplied {
+        scope: crate::composition::Scope,
+        task: String,
+    },
+    ThreadHandoff {
+        scope: crate::composition::Scope,
+        reply: Result<Value, String>,
+    },
+    ThreadFork {
+        scope: crate::composition::Scope,
+        reply: Result<Value, String>,
+    },
+    UsageBudgetSaved {
+        session: u32,
+        reply: Result<Value, String>,
+    },
+    UsageCsvExported {
+        session: u32,
+        reply: Result<Value, String>,
+    },
+    BackupFinished {
+        session: u32,
+        created: bool,
+        reply: Result<(), String>,
+    },
+    /// A message sent again in place of its deleted turn didn't go: its words, for the composer.
+    Unsent {
+        scope: crate::composition::Scope,
+        text: String,
+        /// Its quoted reply, widgets, model and plugins.
+        references: crate::composition::References,
+    },
+    Drafts {
+        scope: AttachmentScope,
+        revision: u64,
+        read: u64,
+        reply: Result<Vec<Value>, String>,
+    },
+    Uploaded {
+        scope: AttachmentScope,
+        key: String,
+        reply: Result<Value, String>,
+    },
+    AttachmentRemoved {
+        scope: AttachmentScope,
+        id: String,
+        reply: Result<Value, String>,
+    },
+    Finished {
+        operation: u64,
+        reply: Result<(), String>,
+    },
+    MailApprovalRejected {
+        operation: u64,
+        session: u32,
+        island: String,
+        draft: crate::mail_operations::DraftData,
+    },
+    ReadError(String),
+    Created(Value),
+    CatClaimed {
+        session: u32,
+        bot: Value,
+    },
+    RoomSaved {
+        session: u32,
+        room: Value,
+    },
+    RoomModeSaved {
+        session: u32,
+        id: String,
+        mode: String,
+    },
+    BotSaved {
+        session: u32,
+        bot: String,
+        value: Value,
+        avatar_saved: bool,
+    },
+    TabModelSaved {
+        session: u32,
+        bot: String,
+        thread: String,
+        model: Value,
+    },
+    CompanyModelSaved {
+        session: u32,
+        model: Value,
+    },
+    ProviderSaved {
+        session: u32,
+        id: String,
+        operation: String,
+        new_vendor: bool,
+        computer: Option<String>,
+        code_job: Option<String>,
+    },
+    OwnerAvatarSaved {
+        session: u32,
+        avatar: String,
+    },
+    ThreadClosed {
+        session: u32,
+        target: crate::composition::Conversation,
+    },
+    ThreadMetaSaved {
+        session: u32,
+        bot: String,
+        thread: String,
+        value: Value,
+    },
+    ThreadExportCopied {
+        session: u32,
+        result: Result<String, String>,
+    },
+    ThreadExportedToSpace {
+        session: u32,
+        value: Value,
+    },
+    RoutineMutated {
+        session: u32,
+        saved: bool,
+        deleted: Option<String>,
+    },
+    Preferences {
+        session: u32,
+        scope: PreferenceScope,
+        connection: String,
+        value: Value,
+    },
+    SharedPreferences {
+        session: u32,
+        expected: Value,
+        value: Value,
+    },
+    #[allow(dead_code)]
+    Ext(crate::hooks::ExtEvent),
+}
+
+impl From<crate::hooks::HookEvent> for Event {
+    fn from(event: crate::hooks::HookEvent) -> Self {
+        match event {
+            crate::hooks::HookEvent::Ext(ext) => Self::Ext(ext),
+            crate::hooks::HookEvent::Finished { operation, reply } => {
+                Self::Finished { operation, reply }
+            }
+            crate::hooks::HookEvent::PanelFor {
+                session,
+                path,
+                value,
+            } => Self::PanelFor {
+                session,
+                path,
+                value,
+            },
+        }
+    }
+}
+
+/// Test helpers for downstream UI crates driving controller events without exposing internal
+/// worker commands.
+#[cfg(any(test, feature = "fixtures"))]
+pub mod test_support {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
+    use std::sync::{Arc, mpsc};
+
+    pub struct MockBridge {
+        commands: mpsc::Receiver<Command>,
+        events: mpsc::Sender<Event>,
+    }
+
+    impl MockBridge {
+        pub fn next_mutation(&self) -> Option<(u64, u32, Action)> {
+            self.commands.try_iter().find_map(|cmd| match cmd {
+                Command::Mutation {
+                    operation,
+                    session,
+                    action,
+                } => Some((operation, session, action)),
+                _ => None,
+            })
+        }
+
+        pub fn send_hook(&self, event: crate::hooks::HookEvent) {
+            self.events.send(event.into()).unwrap();
+        }
+    }
+
+    pub fn connected() -> (State, MockBridge) {
+        let (commands, receive) = mpsc::channel();
+        let (events, incoming) = mpsc::channel();
+        let mut state = State {
+            ready: true,
+            selected: Some("alpha".into()),
+            backend_session: Some(0),
+            ..State::default()
+        };
+        state.attachment_ready.insert("alpha".into());
+        state.bridge = Some(Bridge {
+            commands: Arc::new(commands),
+            events: incoming,
+            profile: None,
+            last_snapshot_saved: Cell::new(None),
+            last_preferences: Value::Null,
+            last_preferences_fingerprint: None,
+            pending_draft_flush: None,
+            chat_read_sent: None,
+            mail_draft_revision: None,
+            cached_mail_drafts: RefCell::new(None),
+            cached_mail_cache: RefCell::new(None),
+            attempts: HashMap::new(),
+            pending_operations: HashMap::new(),
+            next_operation: 0,
+            preferences_loaded: false,
+            carry_setup_preferences: false,
+            workbench: None,
+            session: Some(0),
+            control: lifecycle::Control::default(),
+            worker: None,
+        });
+        (
+            state,
+            MockBridge {
+                commands: receive,
+                events,
+            },
+        )
+    }
+
+    pub fn answer_panel(state: &mut State, tx: &mut Tx, path: &str, value: Value) {
+        assert!(
+            apply(
+                state,
+                Event::Panel {
+                    path: path.into(),
+                    value: Ok(value),
+                },
+                tx,
+            ),
+            "panel reply for {path} was rejected",
+        );
+    }
+}
+
+pub fn configuration(arguments: &Arguments) -> Result<Configuration, String> {
+    Configuration::resolve(arguments, Environment::capture(), isolated_profile)
+}
+
+/// An account's backend, for `start` and to keep running behind another account's window.
+/// `hot` is a verified hot-updated backend to run in place of the bundled one.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub fn backend(
+    profile: &std::path::Path,
+    local_chat_home: Option<PathBuf>,
+    port: u16,
+    hot: Option<PathBuf>,
+) -> std::sync::Arc<genmubot_client_core::Server> {
+    worker::backend(profile, local_chat_home, port, hot)
+}
+
+/// Puts the window on the account whose `backend` this is.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub fn start(
+    profile: PathBuf,
+    port: u16,
+    backend: std::sync::Arc<genmubot_client_core::Server>,
+    hooks: Arc<dyn crate::hooks::ClientHooks>,
+    wake: impl Fn() + Send + 'static,
+) -> Result<Bridge, String> {
+    let bridge_profile = Some(profile.clone());
+    spawn(
+        bridge_profile,
+        move |receive, wake_worker, control, emit| {
+            worker::run(
+                profile,
+                port,
+                backend,
+                hooks,
+                receive,
+                wake_worker,
+                control,
+                emit,
+            )
+        },
+        wake,
+    )
+}
+
+/// A phone keeps its preferences and GenmuID session in the app's own data directory.
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub fn start_phone(
+    directory: PathBuf,
+    hooks: Arc<dyn crate::hooks::ClientHooks>,
+    wake: impl Fn() + Send + 'static,
+) -> Result<Bridge, String> {
+    spawn(
+        None,
+        move |receive, wake_worker, control, emit| {
+            worker::run(directory, 0, hooks, receive, wake_worker, control, emit)
+        },
+        wake,
+    )
+}
+
+fn spawn(
+    profile: Option<PathBuf>,
+    run: impl FnOnce(
+        mpsc::Receiver<Command>,
+        Weak<mpsc::Sender<Command>>,
+        lifecycle::Control,
+        Arc<dyn Fn(Event) + Send + Sync>,
+    ) + Send
+    + 'static,
+    wake: impl Fn() + Send + 'static,
+) -> Result<Bridge, String> {
+    // The first frame, sign-in included, reads the dictionary before the worker gets going.
+    genmubot_client_core::i18n::init(None);
+    let (commands, receive) = mpsc::channel();
+    let commands = Arc::new(commands);
+    let wake_worker = Arc::downgrade(&commands);
+    let (events, incoming) = mpsc::channel();
+    let control = lifecycle::Control::default();
+    let worker_control = control.clone();
+    let emit_state = Mutex::new((events, wake));
+    let emit: Arc<dyn Fn(Event) + Send + Sync> = Arc::new(move |event| {
+        let guard = emit_state.lock().unwrap();
+        let _ = guard.0.send(event);
+        (guard.1)();
+    });
+    let worker = std::thread::Builder::new()
+        .name("rune-backend".into())
+        .spawn(move || {
+            run(receive, wake_worker, worker_control, emit);
+        })
+        .map_err(|_| "无法创建后台工作线程。".to_owned())?;
+    Ok(Bridge {
+        commands,
+        events: incoming,
+        profile,
+        last_snapshot_saved: Cell::new(None),
+        last_preferences: Value::Null,
+        last_preferences_fingerprint: None,
+        pending_draft_flush: None,
+        chat_read_sent: None,
+        mail_draft_revision: None,
+        cached_mail_drafts: RefCell::new(None),
+        cached_mail_cache: RefCell::new(None),
+        attempts: HashMap::new(),
+        pending_operations: HashMap::new(),
+        next_operation: 0,
+        preferences_loaded: false,
+        carry_setup_preferences: false,
+        workbench: None,
+        session: None,
+        control,
+        worker: Some(worker),
+    })
+}
+
+pub(crate) fn isolated_profile(profile: PathBuf, real: Option<PathBuf>) -> Result<PathBuf, String> {
+    let unsafe_profile =
+        || "Genmubot 的资料目录必须是独立目录，不能是现有数据目录，也不能链接到它。".to_owned();
+    if !profile.is_absolute() {
+        return Err(unsafe_profile());
+    }
+    std::fs::create_dir_all(&profile).map_err(|e| e.to_string())?;
+    let profile = profile.canonicalize().map_err(|e| e.to_string())?;
+    if let Some(real) = real.and_then(|p| p.canonicalize().ok())
+        && (profile == real || profile.starts_with(real.join(".genmubot")))
+    {
+        return Err(unsafe_profile());
+    }
+    for path in [".genmubot", ".genmubot/app", ".genmubot/data"] {
+        let candidate = profile.join(path);
+        if std::fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(unsafe_profile());
+        }
+        if candidate.exists()
+            && !candidate
+                .canonicalize()
+                .map_err(|e| e.to_string())?
+                .starts_with(&profile)
+        {
+            return Err(unsafe_profile());
+        }
+    }
+    // Bot workspaces are the user's own projects: npm, pnpm and venvs fill them with links and
+    // tens of thousands of files, and none of them is Genmubot's data.
+    let workspaces = profile.join(".genmubot/data/bot-workspaces");
+    let mut directories = vec![profile.join(".genmubot")];
+    while let Some(directory) = directories.pop() {
+        if !directory.exists() || directory == workspaces {
+            continue;
+        }
+        for entry in std::fs::read_dir(&directory).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let metadata = std::fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?;
+            if metadata.file_type().is_symlink() {
+                return Err(unsafe_profile());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if metadata.is_file() && metadata.nlink() > 1 {
+                    return Err(unsafe_profile());
+                }
+            }
+            if metadata.is_dir() {
+                directories.push(entry.path());
+            }
+        }
+    }
+    Ok(profile)
+}
+
+/// Rune opens no browser on a phone; its shell does.
+fn open_url(tx: &mut Tx, url: &str) -> Result<(), String> {
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        let _ = tx;
+        crate::hooks::default_hooks().mobile().open_url(url)
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    tx.open_url(url).map_err(|error| error.to_string())
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn resolve_terminal_dir(cwd: Option<&str>) -> std::path::PathBuf {
+    if let Some(raw) = cwd.map(str::trim).filter(|p| {
+        !p.is_empty()
+            && !p.chars().any(char::is_control)
+            // A Windows Terminal `-d` value with `;` would start another wt subcommand.
+            && !(cfg!(windows) && p.contains(';'))
+            && std::path::Path::new(p).is_absolute()
+            && std::path::Path::new(p).is_dir()
+    }) {
+        return std::path::PathBuf::from(raw);
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_dir())
+    {
+        return home;
+    }
+    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+}
+
+/// Launches the user's native terminal app at `cwd` (or home) without executing any command.
+fn open_terminal(cwd: Option<&str>) -> Result<(), String> {
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        let _ = cwd;
+        Err("当前设备不支持直接打开终端，请复制命令后在电脑端执行。".into())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let dir = resolve_terminal_dir(cwd);
+        std::process::Command::new("open")
+            .args(["-a", "Terminal"])
+            .arg(&dir)
+            .spawn()
+            .map(|_| ())
+            .map_err(|_| "没能打开终端，请手动打开终端并粘贴命令。".into())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        let dir = resolve_terminal_dir(cwd);
+        if std::process::Command::new("wt.exe")
+            .arg("-d")
+            .arg(&dir)
+            .spawn()
+            .is_ok()
+        {
+            return Ok(());
+        }
+        std::process::Command::new("powershell.exe")
+            .arg("-NoExit")
+            .current_dir(&dir)
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .spawn()
+            .map(|_| ())
+            .map_err(|_| "没能打开终端，请手动打开终端并粘贴命令。".into())
+    }
+    #[cfg(all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ))]
+    {
+        let dir = resolve_terminal_dir(cwd);
+        let env_term = std::env::var("TERMINAL")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control() || c.is_whitespace()));
+        let fallbacks = [
+            "x-terminal-emulator",
+            "gnome-terminal",
+            "konsole",
+            "xfce4-terminal",
+            "kitty",
+            "alacritty",
+            "xterm",
+        ];
+        for program in env_term.as_deref().into_iter().chain(fallbacks) {
+            if std::process::Command::new(program)
+                .current_dir(&dir)
+                .spawn()
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+        Err("没能打开终端，请手动打开终端并粘贴命令。".into())
+    }
+}
+
+fn array(value: &Value, key: &str) -> Vec<Value> {
+    value[key].as_array().cloned().unwrap_or_default()
+}
+
+fn saved(state: &State) -> Value {
+    let mut drafts = state.drafts.clone();
+    if !state.draft_key().is_empty() {
+        drafts.insert(state.draft_key(), state.composer.text.clone());
+    }
+    drafts.retain(|k, v| {
+        k.len() <= 200
+            && !v.is_empty()
+            && v.chars().count() <= 24_000
+            && !crate::composition::protected_chat_text(v)
+    });
+    json!({"selected":state.selected,"selectionCleared":state.selection_explicitly_cleared,"threadOf":state.thread_of,"drafts":drafts,"composerHeight":state.composer_height,"pending":state.pending,"islandOrder":state.island_dock.order,"foldedGroups":state.folded_groups,"dockColumns":state.island_dock.layout.columns,"dockPanel":state.island_dock.panel,"dockSecondWidth":state.island_dock.layout.second,"dockHeights":state.island_dock.layout.heights,"projectUpdateRepos":state.repositories.chosen,"projectUpdateCount":state.repositories.pr_count,"theme":if state.dark {"dark"}else{"light"},"language":state.language,"developerMode":if state.developer {"on"}else{"off"},"glassMode":state.glass_mode,"glassColors":state.glass_colors,"glassSolid":state.glass_solid,"glassClay":state.glass_clay,"glassTint":state.glass_tint,"fontSize":state.font_size,"uiSize":state.ui_size,"avatarsOwner":state.avatars_owner,"ownerBar":state.owner_bar,"usageEdgeHidden":state.usage_edge_hidden,"selectionBar":state.selection_bar,"usageNarrow":!state.usage.wide,"avatarsBot":state.avatars_bot,"notify":if state.notify {"on"}else{"off"},"notificationPreview":state.notification_preview,"send":state.send_key,"themeMode":state.theme_mode,"downloadFolder":state.download_folder})
+}
+
+/// The look this device last drew, for screens shown before the primary answers (the startup
+/// update gate). The primary's preferences replace it once they load.
+pub fn restore_look(state: &mut State, profile: &std::path::Path) {
+    if let Ok(prefs) = genmubot_client_core::Preferences::load(Some(profile)) {
+        let look = prefs.look();
+        apply_shared_preferences(state, &look);
+        if let Some(owner_bar) = look.get("ownerBar") {
+            restore_owner_bar(state, owner_bar);
+        }
+        if let Some(hidden) = look.get("usageEdgeHidden") {
+            restore_usage_edge_hidden(state, hidden);
+        }
+    }
+}
+
+/// Hydrate a cold-start workspace preview from `<profile>/.genmubot/app/snapshot.json`
+/// and drop the deserialized snapshot immediately so no resident cache stays in memory.
+#[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
+pub fn restore_snapshot(state: &mut State, profile: &std::path::Path) {
+    let Some(snap) = crate::snapshot::load(profile, state.hooks.as_ref()) else {
+        return;
+    };
+    state.boot = snap.boot;
+    state.bots = snap.bots;
+    state.groups = snap.groups;
+    state.islands = snap.islands;
+    state.selected = snap.selected;
+    state.thread = snap.thread;
+    state.threads = snap.threads;
+    state.replace_messages(snap.messages);
+    state.snapshot_preview = true;
+    state.snapshot_scope = Some(snap.scope);
+    state.ready = false;
+    state.bots_loaded = false;
+    state.settled = false;
+    state.chat_loading = false;
+}
+
+fn wipe_snapshot_preview(state: &mut State) {
+    state.clear_snapshot_preview();
+    state.boot = Value::Null;
+    state.bots.clear();
+    state.groups.clear();
+    state.islands.clear();
+    state.selected = None;
+    state.thread = None;
+    state.threads.clear();
+    state.clear_messages();
+}
+
+fn clear_bridge_snapshot(bridge: &Bridge) {
+    bridge.last_snapshot_saved.set(None);
+    if let Some(profile) = bridge.profile.as_deref() {
+        crate::snapshot::clear(profile);
+    }
+}
+
+fn save_snapshot_with_bridge(state: &State, bridge: &Bridge, debounced: bool) {
+    if state.fixture
+        || !state.ready
+        || !state.bots_loaded
+        || state.snapshot_preview
+        || state.onboarding.active()
+    {
+        return;
+    }
+    let (Some(profile), Some(workbench)) = (bridge.profile.as_deref(), bridge.workbench.as_ref())
+    else {
+        return;
+    };
+    if debounced
+        && bridge
+            .last_snapshot_saved
+            .get()
+            .is_some_and(|(at, _)| at.elapsed() < SNAPSHOT_SAVE_DEBOUNCE)
+    {
+        return;
+    }
+    let fp = crate::snapshot::fingerprint(state, &workbench.scope);
+    if bridge
+        .last_snapshot_saved
+        .get()
+        .is_some_and(|(_, last_fp)| last_fp == fp)
+    {
+        return;
+    }
+    if crate::snapshot::save(profile, state, &workbench.scope) {
+        bridge.last_snapshot_saved.set(Some((Instant::now(), fp)));
+    }
+}
+
+/// Persist a compact, sanitized cold-start snapshot for the active desktop profile when
+/// live workspace state is ready. Deduplicated by fingerprint so repeated flush/close calls
+/// never write twice.
+#[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
+pub fn save_snapshot_if_ready(state: &State) {
+    if let Some(bridge) = state.bridge.as_ref() {
+        save_snapshot_with_bridge(state, bridge, false);
+    }
+}
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub fn resume(state: &State) {
+    if let Some(bridge) = &state.bridge {
+        bridge.control.resume();
+        let _ = bridge.commands.send(Command::Resume);
+    }
+}
+
+/// The list of accounts shows each with the avatar its owner has now.
+#[cfg_attr(any(target_os = "ios", target_os = "android"), allow(unused_variables))]
+fn pictured(state: &State) {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    if !state.fixture {
+        crate::desktop::account_pictured(state.boot["owner_avatar"].as_str());
+    }
+}
+
+/// The name available at sign-in. The team account label arrives with the caller's company profile.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn signed_in_name(data: &Value) -> Option<String> {
+    data["account"]["email"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| {
+            data["team"]
+                .is_object()
+                .then(|| crate::desktop::accounts::TEAM_ACCOUNT_NAME.into())
+        })
+}
+
+/// Zero-allocation fingerprint of every field serialized by `saved(state)`, split into
+/// `(non_draft_fields, composer_text)` so idle animation ticks skip serialization completely
+/// and composer keystrokes can debounce draft-only saves without delaying other preferences.
+fn preferences_fingerprint(state: &State) -> (u64, u64) {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    state.selected.hash(&mut h);
+    state.selection_explicitly_cleared.hash(&mut h);
+    state.thread.hash(&mut h);
+    let mut composer_h = std::collections::hash_map::DefaultHasher::new();
+    state.composer.text.hash(&mut composer_h);
+    let mut map_hash = 0u64;
+    for (k, v) in &state.thread_of {
+        let mut eh = std::collections::hash_map::DefaultHasher::new();
+        k.hash(&mut eh);
+        v.hash(&mut eh);
+        map_hash ^= eh.finish().rotate_left(7);
+    }
+    state.thread_of.len().hash(&mut h);
+    map_hash.hash(&mut h);
+    let mut drafts_hash = 0u64;
+    for (k, v) in &state.drafts {
+        let mut eh = std::collections::hash_map::DefaultHasher::new();
+        k.hash(&mut eh);
+        v.hash(&mut eh);
+        drafts_hash ^= eh.finish().rotate_left(11);
+    }
+    state.drafts.len().hash(&mut h);
+    drafts_hash.hash(&mut h);
+    state.composer_height.map(f32::to_bits).hash(&mut h);
+    let mut pending_hash = 0u64;
+    for (k, v) in &state.pending {
+        let mut eh = std::collections::hash_map::DefaultHasher::new();
+        k.hash(&mut eh);
+        v.hash(&mut eh);
+        pending_hash ^= eh.finish().rotate_left(17);
+    }
+    state.pending.len().hash(&mut h);
+    pending_hash.hash(&mut h);
+    state.island_dock.order.hash(&mut h);
+    state.folded_groups.hash(&mut h);
+    state.island_dock.layout.columns.hash(&mut h);
+    state.island_dock.panel.left.to_bits().hash(&mut h);
+    state.island_dock.panel.right.to_bits().hash(&mut h);
+    state.island_dock.panel.top.to_bits().hash(&mut h);
+    state.island_dock.panel.bottom.to_bits().hash(&mut h);
+    state
+        .island_dock
+        .layout
+        .second
+        .map(f32::to_bits)
+        .hash(&mut h);
+    let mut heights_hash = 0u64;
+    for (k, v) in &state.island_dock.layout.heights {
+        let mut eh = std::collections::hash_map::DefaultHasher::new();
+        k.hash(&mut eh);
+        v.to_bits().hash(&mut eh);
+        heights_hash ^= eh.finish().rotate_left(19);
+    }
+    state.island_dock.layout.heights.len().hash(&mut h);
+    heights_hash.hash(&mut h);
+    state.repositories.chosen.hash(&mut h);
+    state.repositories.pr_count.hash(&mut h);
+    state.dark.hash(&mut h);
+    state.language.hash(&mut h);
+    state.developer.hash(&mut h);
+    state.glass_mode.hash(&mut h);
+    state.glass_colors.hash(&mut h);
+    state.glass_solid.hash(&mut h);
+    state.glass_clay.hash(&mut h);
+    state.glass_tint.to_bits().hash(&mut h);
+    state.font_size.to_bits().hash(&mut h);
+    state.ui_size.to_bits().hash(&mut h);
+    state.avatars_owner.hash(&mut h);
+    state.owner_bar.hash(&mut h);
+    state.usage_edge_hidden.hash(&mut h);
+    state.selection_bar.hash(&mut h);
+    state.usage.wide.hash(&mut h);
+    state.avatars_bot.hash(&mut h);
+    state.notify.hash(&mut h);
+    state.notification_preview.hash(&mut h);
+    state.send_key.hash(&mut h);
+    state.theme_mode.hash(&mut h);
+    state.download_folder.hash(&mut h);
+    (h.finish(), composer_h.finish())
+}
+
+/// Capture the current editor before an explicit native Quit destroys its state.
+pub fn flush_preferences(state: &State) {
+    if let Some(bridge) = &state.bridge
+        && bridge.preferences_loaded
+    {
+        let mut prefs = saved(state);
+        bridge.attach_mail_exports(&state.mail, &mut prefs);
+        if let Some(session) = bridge.session {
+            let _ = bridge.commands.send(Command::Preferences {
+                session,
+                value: prefs,
+            });
+        }
+    }
+    save_snapshot_if_ready(state);
+}
+
+/// The workbench's look is still arriving: the saved appearance (glass, colours, theme), the
+/// first Bot list (which says whether the open Bot has a background) or that background.
+/// Until all land the start screen keeps its bouncing Bots, so the glass never shows the
+/// default colours for a moment.
+pub(crate) fn settling(state: &State) -> bool {
+    state.bridge.as_ref().is_some_and(|bridge| {
+        !bridge.preferences_loaded
+            || !state.bots_loaded
+            || crate::view::bot_details::background::pending(state)
+    })
+}
+
+fn model_source_changed(current: &Value, saved: &Value) -> bool {
+    ["provider", "vendor"].iter().any(|field| {
+        saved
+            .get(field)
+            .is_some_and(|value| value != &current[*field])
+    })
+}
+
+fn interrupt_model_changes(state: &mut State) {
+    for status in state.model_changes.values_mut() {
+        *status = ModelChangeStatus::Failed;
+    }
+    state.model_menu.model_saved();
+    state.pending_composer_speeds.clear();
+    state.chat_model_reads.clear();
+}
+
+#[cfg(any(test, target_os = "ios", target_os = "android"))]
+fn apply_dictation(s: &mut State, ticket: u64, answer: &Value, session: Option<u32>) -> bool {
+    let Some((_, scope)) = s
+        .pending_dictation
+        .take_if(|(pending, _)| *pending == ticket)
+    else {
+        return false;
+    };
+    if !s.ready || session != Some(scope.session) || answer["cancelled"] == true {
+        return true;
+    }
+    let active = s.composition_scope().as_ref() == Some(&scope);
+    if let Some(words) = answer["text"]
+        .as_str()
+        .map(str::trim)
+        .filter(|word| !word.is_empty())
+    {
+        let separator = |text: &str| {
+            if text.ends_with(|ch: char| !ch.is_whitespace()) {
+                " "
+            } else {
+                ""
+            }
+        };
+        if active {
+            // Append after committed text, preserving a keyboard composition at its original caret.
+            let (anchor, focus) = (s.composer.anchor, s.composer.focus);
+            let preedit = s
+                .composer
+                .preedit()
+                .map(|(text, sel)| (text.to_owned(), sel, s.composer.preedit_clauses()));
+            if preedit.is_some() {
+                s.composer.cancel_composition();
+            }
+            let end = s.composer.text.len();
+            s.composer.anchor = end;
+            s.composer.focus = end;
+            s.composer
+                .insert(&format!("{}{words}", separator(&s.composer.text)));
+            s.composer_edited();
+            if let Some((text, sel, clauses)) = preedit {
+                s.composer.anchor = anchor;
+                s.composer.focus = focus;
+                s.composer.ime(&rune::Ime::Preedit(text, sel, clauses));
+            }
+            s.mention_picker = Default::default();
+            s.mention_listing = None;
+        } else if let Some(draft) = s.drafts.get_mut(&scope.conversation.key()) {
+            // Switching away parks the draft here. A closed conversation removes it.
+            draft.push_str(separator(draft));
+            draft.push_str(words);
+        }
+    }
+    // The system keyboard is the fallback when the current chat's recognizer is unavailable.
+    if active {
+        s.composer.focused = true;
+    }
+    true
+}
+
+#[cfg(any(test, target_os = "ios", target_os = "android"))]
+fn retire_dictation(state: &mut State) {
+    let _pending = state.pending_dictation.take();
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    if _pending.is_some() {
+        crate::hooks::default_hooks().mobile().finish_dictation();
+    }
+}
+
+pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
+    crate::app_spec::follow_language(&state.language, tx);
+    crate::view::panels::screen::left(state);
+    crate::view::panels::screen::sync_docked(state);
+    crate::view::panels::screen::sync_virtual_browser_docked(state);
+    let picker_changed = crate::view::poll_file_picker(state, tx)
+        | crate::view::poll_copied(state)
+        | crate::view::panels::screen::poll(state, tx)
+        | crate::view::bot_details::poll(state, tx)
+        | crate::view::bot_avatar::poll(state, now, tx)
+        | crate::view::bot_pulls::poll(state)
+        | crate::art::poll(state, now, tx)
+        | state.onboarding.tick(now, tx);
+    if state.fixture {
+        // Scenes have no backend: the sample shop answers what the market would read.
+        #[cfg(any(test, feature = "fixtures"))]
+        let served = crate::view::market::scenes::serve(state);
+        #[cfg(not(any(test, feature = "fixtures")))]
+        let served = false;
+        // Native fixture interactions never create effects outside their in-memory scene.
+        if state.actions.is_empty() {
+            return picker_changed | served;
+        }
+        for action in std::mem::take(&mut state.actions) {
+            #[cfg(any(test, target_os = "ios", target_os = "android"))]
+            if let Action::DictationFinished { ticket, ref answer } = action {
+                apply_dictation(
+                    state,
+                    ticket,
+                    answer,
+                    Some(state.backend_session.unwrap_or(0)),
+                );
+            }
+            if matches!(action, Action::OpenUrl(_))
+                || state.hooks.runtime().extract_open_url(&action).is_some()
+            {
+                state.error = Some("合成场景不会打开外部链接。".into());
+            }
+            if matches!(action, Action::OpenTerminal { .. }) {
+                state.error = Some("合成场景不会打开系统终端。".into());
+            }
+            fail_usage_or_backup(state, &action, "后台尚未连接，请检查当前状态后再操作。");
+        }
+        return true;
+    }
+    // Once the workbench has been shown, a later background load never brings the dots back.
+    if !state.settled && !state.onboarding.active() && !settling(state) {
+        state.settled = true;
+    }
+    let Some(mut bridge) = state.bridge.take() else {
+        return picker_changed;
+    };
+    let mut changed = picker_changed;
+    let mut events = bridge.events.try_iter().peekable();
+    while let Some(mut event) = events.next() {
+        // Collapse consecutive snapshots of the same view, except across approval transitions:
+        // mail binds a pending action to the open mailbox before applying its completed result.
+        fn chat_key(ev: &Event) -> Option<(u64, &str, Option<&str>, &[Value])> {
+            match ev {
+                Event::Chat {
+                    view,
+                    bot,
+                    thread,
+                    body,
+                } => Some((
+                    *view,
+                    bot.as_str(),
+                    thread.as_deref(),
+                    body["actions"].as_array().map(Vec::as_slice).unwrap_or(&[]),
+                )),
+                Event::ChatPrepared {
+                    view,
+                    bot,
+                    thread,
+                    prepared,
+                } => Some((
+                    *view,
+                    bot.as_str(),
+                    thread.as_deref(),
+                    prepared.actions.as_slice(),
+                )),
+                _ => None,
+            }
+        }
+        if let (Some(curr), Some(next)) = (chat_key(&event), events.peek().and_then(chat_key))
+            && curr == next
+        {
+            continue;
+        }
+        let scope = match &event {
+            Event::Drafts { scope, .. }
+            | Event::Uploaded { scope, .. }
+            | Event::AttachmentRemoved { scope, .. } => Some(scope),
+            _ => None,
+        };
+        if scope.is_some_and(|scope| bridge.session != Some(scope.session)) {
+            continue;
+        }
+        let sent_session = match &event {
+            Event::Sent { snapshot, .. } => Some(snapshot.scope.session),
+            Event::QueuedPromoted { scope }
+            | Event::WidgetSent { scope, .. }
+            | Event::WidgetFailed { scope, .. } => Some(scope.session),
+            _ => None,
+        };
+        if sent_session.is_some_and(|session| bridge.session != Some(session)) {
+            continue;
+        }
+        if let Event::BotOperation {
+            action,
+            move_receipt: Some((session, operation)),
+            ..
+        } = &event
+        {
+            let Some(bot) = action.0.target_bot() else {
+                continue;
+            };
+            if bridge.session != Some(*session)
+                || state.pending_computer_moves.get(bot) != Some(operation)
+            {
+                continue;
+            }
+            state.pending_computer_moves.remove(bot);
+        }
+        if let Event::SharedPreferences {
+            session,
+            expected,
+            value,
+        } = &event
+        {
+            if bridge.session != Some(*session) || !bridge.preferences_loaded {
+                continue;
+            }
+            let current = saved(state);
+            let changes = shared_preference_changes(&current, expected, value);
+            if changes
+                .as_object()
+                .is_some_and(|changes| !changes.is_empty())
+            {
+                apply_shared_preferences(state, &changes);
+                let mut snapshot = saved(state);
+                bridge.last_preferences = snapshot.clone();
+                bridge.last_preferences_fingerprint = Some(preferences_fingerprint(state));
+                bridge.pending_draft_flush = None;
+                bridge.mail_draft_revision = Some(state.mail.draft_revision());
+                bridge.attach_mail_exports(&state.mail, &mut snapshot);
+                let _ = bridge.commands.send(Command::Preferences {
+                    session: *session,
+                    value: snapshot,
+                });
+                changed = true;
+            }
+            continue;
+        }
+        if let Event::Preferences {
+            session,
+            scope,
+            connection,
+            value,
+        } = &mut event
+        {
+            if bridge.session != Some(*session) {
+                continue;
+            }
+            let workbench = WorkbenchConnection {
+                scope: scope.clone(),
+                connection: connection.clone(),
+            };
+            if bridge.workbench.as_ref() != Some(&workbench) {
+                let adopt_preview = bridge.workbench.is_none()
+                    && state.snapshot_preview
+                    && state.snapshot_scope.as_ref() == Some(&workbench.scope);
+                if !adopt_preview {
+                    if state.snapshot_preview {
+                        state.clear_snapshot_preview();
+                        state.clear_messages();
+                        state.threads.clear();
+                    }
+                    reset_business_state(state);
+                }
+                bridge.attempts.clear();
+                bridge.mail_draft_revision = None;
+                *bridge.cached_mail_drafts.borrow_mut() = None;
+                *bridge.cached_mail_cache.borrow_mut() = None;
+            } else {
+                // A reconnect may read an older on-disk snapshot than the current
+                // editor. Keep the live drafts, including the selected composer.
+                value["drafts"] = saved(state)["drafts"].clone();
+            }
+            bridge.workbench = Some(workbench);
+            bridge.preferences_loaded = true;
+            if std::mem::take(&mut bridge.carry_setup_preferences) {
+                let current = saved(state);
+                if let Some(target) = value.as_object_mut() {
+                    for key in [
+                        "theme",
+                        "themeMode",
+                        "glassMode",
+                        "glassColors",
+                        "glassSolid",
+                        "glassClay",
+                        "glassTint",
+                        "developerMode",
+                        "language",
+                    ] {
+                        if let Some(v) = current.get(key) {
+                            target.insert(key.to_owned(), v.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if let Event::Sent { key, .. } | Event::WidgetSent { key, .. } = &event {
+            bridge.attempts.remove(key);
+        }
+        if let Event::MailApprovalRejected {
+            operation, session, ..
+        } = &event
+            && (bridge.session != Some(*session)
+                || !bridge.pending_operations.contains_key(operation))
+        {
+            continue;
+        }
+        if let Event::Finished { operation, reply } = &event {
+            let Some(pending) = bridge.pending_operations.remove(operation) else {
+                continue;
+            };
+            let target = match pending {
+                PendingOperation::Blocking => None,
+                PendingOperation::Model(target) => {
+                    if state.model_changes.get(&target)
+                        != Some(&ModelChangeStatus::Saving(*operation))
+                    {
+                        continue;
+                    }
+                    if reply.is_ok() {
+                        state.model_changes.remove(&target);
+                    } else {
+                        state
+                            .model_changes
+                            .insert(target.clone(), ModelChangeStatus::Failed);
+                    }
+                    Some(target)
+                }
+                PendingOperation::Tuning(target) => {
+                    if matches!(state.model_changes.get(&target), Some(ModelChangeStatus::Saving(newer)) if newer > operation)
+                    {
+                        continue;
+                    }
+                    Some(target)
+                }
+            };
+            if let Some(target) = target {
+                let visible = |bot: &str| {
+                    state.model_target_for_feedback(&target, bot, state.model_context_thread(bot))
+                };
+                let picker = state.model_menu.target.as_deref().is_some_and(visible);
+                let selected = state.selected.as_deref().is_some_and(|id| {
+                    visible(id)
+                        || state
+                            .bots
+                            .iter()
+                            .find(|bot| bot["id"] == id)
+                            .and_then(|bot| bot["members"].as_array())
+                            .is_some_and(|members| {
+                                members.iter().filter_map(Value::as_str).any(visible)
+                            })
+                });
+                if !bridge.pending_operations.values().any(|pending| matches!(pending, PendingOperation::Model(next) | PendingOperation::Tuning(next) if next == &target)) {
+                    if picker {
+                        state.model_menu.model_saved();
+                    }
+                    let queued = state.actions.iter().any(|action| {
+                        let action = match action {
+                            Action::Scoped { action, .. } => action.as_ref(),
+                            action => action,
+                        };
+                        state.model_operation(action).is_some_and(|(next, _)| next == target)
+                    });
+                    if !queued {
+                        changed |= state.pending_composer_speeds.remove(&target).is_some();
+                    }
+                }
+                if reply.is_err() && !picker && !selected {
+                    changed = true;
+                    continue;
+                }
+            }
+        }
+        if matches!(&event, Event::SessionReset) {
+            if bridge.preferences_loaded
+                && bridge
+                    .workbench
+                    .as_ref()
+                    .is_some_and(|workbench| workbench.scope.primary == workbench.connection)
+                && state.team().is_none()
+                && state.providers_computer.is_none()
+            {
+                // A changed account or primary will clear even these edits when it authenticates.
+                crate::view::panels::providers::clear_session_edits(state);
+            } else {
+                crate::view::panels::providers::clear_node_edits(state);
+            }
+            bridge.pending_operations.clear();
+            interrupt_model_changes(state);
+            bridge.session = None;
+            bridge.preferences_loaded = false;
+            bridge.last_preferences = Value::Null;
+            bridge.last_preferences_fingerprint = None;
+            bridge.pending_draft_flush = None;
+            bridge.chat_read_sent = None;
+            bridge.mail_draft_revision = None;
+            *bridge.cached_mail_drafts.borrow_mut() = None;
+            *bridge.cached_mail_cache.borrow_mut() = None;
+            crate::view::selection_bar::fail_pending(
+                state,
+                "后台已经重启，请检查当前状态后手动重试。",
+            );
+        }
+        if let Event::Connected(session) = &event {
+            bridge.session = Some(*session);
+        }
+        if matches!(&event, Event::ChatReloading { view } if *view == state.chat_view) {
+            bridge.chat_read_sent = None;
+        }
+        if let Event::BotSaved {
+            session,
+            bot,
+            value,
+            ..
+        } = &event
+            && bridge.session == Some(*session)
+            && value["id"] == *bot
+            && state
+                .bots
+                .iter()
+                .any(|current| current["id"] == *bot && model_source_changed(current, value))
+        {
+            bridge
+                .attempts
+                .retain(|key, _| key != bot && !key.starts_with(&format!("{bot}#")));
+        }
+        if matches!(&event, Event::SignOutFinished(true)) {
+            clear_bridge_snapshot(&bridge);
+        }
+        let had_preview = state.snapshot_preview;
+        let snapshot_trigger = matches!(
+            &event,
+            Event::Snapshot { .. } | Event::ChatPrepared { .. } | Event::Chat { .. }
+        );
+        changed |= apply(state, event, tx);
+        if (had_preview || state.snapshot_preview)
+            && (state.error.is_some()
+                || (state.onboarding.active() && !state.onboarding.is_quiet_startup()))
+        {
+            let clear_disk = state.onboarding.requires_auth_or_signed_out();
+            if state.snapshot_preview {
+                wipe_snapshot_preview(state);
+                changed = true;
+            }
+            if clear_disk {
+                clear_bridge_snapshot(&bridge);
+            }
+        }
+        if snapshot_trigger {
+            save_snapshot_with_bridge(state, &bridge, true);
+        }
+    }
+    if state.chat_read_point.is_none() {
+        bridge.chat_read_sent = None;
+    }
+    if let Some(session) = bridge.session
+        && let Some((bot, point)) = shown_chat(state, crate::desktop::chat_focused())
+    {
+        let seen = (session, state.chat_view, point.clone());
+        if bridge.chat_read_sent.as_ref() != Some(&seen)
+            && bridge
+                .commands
+                .send(Command::ChatShown {
+                    session,
+                    bot: bot.to_owned(),
+                    point: point.clone(),
+                })
+                .is_ok()
+        {
+            bridge.chat_read_sent = Some(seen);
+        }
+    }
+    if state.onboarding.active() {
+        if let Some(url) = state.onboarding.take_browser_url()
+            && open_url(tx, &url).is_err()
+        {
+            state.onboarding.browser_launch_failed();
+        }
+        if state.onboarding.take_browser_return() {
+            crate::desktop::return_to_window();
+        }
+        if let Some(request) = state.onboarding.take_request() {
+            if matches!(request, crate::onboarding::Request::Session { .. }) {
+                bridge.carry_setup_preferences = false;
+                crate::desktop::downloads::invalidate();
+            }
+            if matches!(
+                request,
+                crate::onboarding::Request::Complete {
+                    preserve_navigation: false,
+                    ..
+                }
+            ) {
+                bridge.carry_setup_preferences = true;
+            }
+            let _ = bridge.commands.send(Command::Onboarding(request));
+        }
+        if let Some(delay) = state.onboarding.wake_after() {
+            tx.wake_after(delay);
+        }
+        if let Some(delay) = state.hooks.runtime().resend_wait(state) {
+            tx.wake_after(delay);
+        }
+        if let Some(delay) = state.copied_wake() {
+            tx.wake_after(delay);
+        }
+        for action in std::mem::take(&mut state.actions) {
+            match action {
+                // The first run's language card: before signing in there is no session to
+                // save it to, but the page switches now and later saves carry it.
+                Action::SetLanguage(language) => {
+                    state.language = genmubot_client_core::i18n::language(&language).into();
+                    genmubot_client_core::i18n::set_language(&state.language);
+                    clear_bridge_snapshot(&bridge);
+                    changed = true;
+                }
+                Action::OpenUrl(url) => {
+                    if let Err(error) = open_url(tx, &url) {
+                        state.error = Some(error.to_string());
+                    }
+                }
+                Action::OpenTerminal { cwd } => {
+                    if let Err(error) = open_terminal(cwd.as_deref()) {
+                        state.error = Some(error);
+                    }
+                }
+                Action::Send {
+                    origin: crate::model::SendOrigin::Widget,
+                    key,
+                    ..
+                } => {
+                    crate::view::selection_bar::outcome(
+                        state,
+                        &key,
+                        Err("现在发不出去，稍后再试".into()),
+                    );
+                }
+                other => {
+                    changed |= fail_usage_or_backup(
+                        state,
+                        &other,
+                        "后台尚未连接，请检查当前状态后再操作。",
+                    );
+                }
+            }
+        }
+        state.bridge = Some(bridge);
+        return changed;
+    }
+    changed |= crate::view::bot_details::sync_side_bot(state);
+    if let Some(read) = crate::view::bot_details::background::next_read(state) {
+        let _ = bridge.commands.send(Command::ReadBackground(read));
+    }
+    changed |= poll_mail(state, tx);
+    changed |= search::poll(state, now, tx);
+    changed |= crate::view::local_chats::poll(state, now, tx);
+    changed |= crate::view::market::poll(state, now, tx);
+    changed |= crate::view::space::poll(state, tx);
+    changed |= crate::view::space::page::poll(state);
+    changed |= crate::view::selection_bar::poll(state);
+    changed |= crate::view::panels::connections::poll(state, Instant::now(), tx);
+    {
+        let hooks = Arc::clone(&state.hooks);
+        changed |= hooks.runtime().poll(state, Instant::now(), tx);
+    }
+    poll_usage(state, tx);
+    poll_providers(state, Instant::now(), tx);
+    // An icon key's name leaves by itself ([`crate::view::icon_key::say_name`]).
+    if let Some(due) = state.key_name.as_ref().map(|name| name.2) {
+        let now = Instant::now();
+        if due <= now {
+            state.key_name = None;
+            changed = true;
+        } else {
+            tx.wake_after(due - now);
+        }
+    }
+    if let Some((at, failed)) = state.waiting_retry
+        && state.ready
+    {
+        let now = Instant::now();
+        if now >= at {
+            state.waiting_retry = Some((now + waiting_wait(failed), failed));
+            read_once(state, WAITING);
+        } else {
+            tx.wake_after(at - now);
+        }
+    }
+    if let Some(due) = state.old_data_due {
+        let now = Instant::now();
+        if due <= now {
+            state.old_data_due = None;
+            read_once(state, crate::view::old_data::PATH);
+        } else {
+            tx.wake_after(due - now);
+        }
+    }
+    crate::view::changes::poll(state, Instant::now(), tx);
+    crate::view::connector_widget::pull::poll_preview(state, Instant::now(), tx);
+    if state.bots_loaded && state.ready && state.backend_session.is_some() {
+        for path in crate::view::panels::composer_catalogue_paths(state) {
+            state.read_chat_models(path, false);
+        }
+    }
+    state.busy = bridge
+        .pending_operations
+        .values()
+        .any(|pending| matches!(pending, PendingOperation::Blocking));
+    {
+        let hooks = Arc::clone(&state.hooks);
+        hooks.runtime().before_drain_actions(state);
+    }
+    for action in std::mem::take(&mut state.actions) {
+        let (expected, action) = match action {
+            Action::Scoped { session, action } => (Some(session), *action),
+            action => (None, action),
+        };
+        #[cfg(any(test, target_os = "ios", target_os = "android"))]
+        if let Action::DictationFinished { ticket, answer } = action {
+            let session = bridge
+                .session
+                .filter(|session| bridge.control.session_current(*session));
+            changed |= apply_dictation(state, ticket, &answer, session);
+            continue;
+        }
+        if !state.hooks.runtime().is_current_action(state, &action) {
+            continue;
+        }
+        let model_operation = state.model_operation(&action);
+        if (action.is_mutation() || expected.is_some()) && expected != bridge.session {
+            if matches!(&action, Action::ReadPanel(path) if path == USAGE_STORAGE) {
+                continue;
+            }
+            let message = "后台已经重启，请检查当前状态后手动重试。".to_owned();
+            if let Some((target, switches)) = model_operation {
+                state.pending_composer_speeds.remove(&target);
+                if switches {
+                    state
+                        .model_changes
+                        .insert(target, ModelChangeStatus::Failed);
+                }
+            }
+            crate::view::panels::connections::dispatch_error(state, &action, &message);
+            {
+                let hooks = Arc::clone(&state.hooks);
+                hooks
+                    .runtime()
+                    .on_action_dispatch_error(state, &action, &message);
+            }
+            crate::view::local_chats::dispatch_error(state, &action, &message);
+            crate::view::space::page::dispatch_error(state, &action, &message);
+            fail_dev_dispatch(state, &action, &message);
+            fail_usage_or_backup(state, &action, &message);
+            if let Action::BotOperation(action) = &action {
+                crate::view::bot_details::apply_error(
+                    state,
+                    action,
+                    &crate::bot_operations::BotError {
+                        message: message.clone(),
+                        mutation_attempted: false,
+                        readback: None,
+                    },
+                );
+            }
+            if let Action::Send {
+                origin: crate::model::SendOrigin::Widget,
+                key,
+                ..
+            } = &action
+            {
+                crate::view::selection_bar::outcome(state, key, Err(message.clone()));
+            }
+            state.error = Some(message);
+            changed = true;
+            continue;
+        }
+        if let Action::EditQueued { scope, .. }
+        | Action::CancelQueued { scope, .. }
+        | Action::PromoteQueued { scope, .. } = &action
+            && state.composition_scope().as_ref() != Some(scope)
+        {
+            continue;
+        }
+        let waits_for_computer = match &action {
+            Action::Send { bot, .. } => state.send_waits_for_computer(bot),
+            Action::PromoteQueued { scope, .. } => {
+                state.send_waits_for_computer(&scope.conversation.bot)
+            }
+            Action::RetrySnapshot(snapshot) => {
+                state.send_waits_for_computer(&snapshot.scope.conversation.bot)
+            }
+            Action::BotOperation(action) if action.is_mutation() => action
+                .target_bot()
+                .is_some_and(|bot| state.computer_move_pending(bot)),
+            Action::SaveBot { id, .. }
+            | Action::SaveRoom { id: Some(id), .. }
+            | Action::SetRoomMode { id, .. }
+            | Action::SummarizeRoom { id, .. } => state.computer_move_pending(id),
+            Action::AccountSignOut
+            | Action::TeamWorkbench(_)
+            | Action::ChooseOwnedTeam(_)
+            | Action::DeleteOwnedTeam { .. }
+            | Action::MovePrimary(_)
+            | Action::MoveSpace(_) => !state.pending_computer_moves.is_empty(),
+            _ => model_operation
+                .as_ref()
+                .is_some_and(|(target, _)| state.computer_move_pending(&target.bot)),
+        };
+        if waits_for_computer {
+            let message = "有其他操作正在进行，请稍后重试。";
+            if let Action::Send {
+                origin: SendOrigin::Widget,
+                key,
+                ..
+            } = &action
+            {
+                crate::view::selection_bar::outcome(state, key, Err(message.into()));
+            } else {
+                state.error = Some(message.into());
+            }
+            changed = true;
+            continue;
+        }
+        let model_status = match &action {
+            Action::Send { bot, thread, .. } => {
+                state.send_model_status(bot, thread.as_deref().unwrap_or_default())
+            }
+            Action::PromoteQueued { scope, .. } => {
+                let target = &scope.conversation;
+                state.send_model_status(&target.bot, &target.thread)
+            }
+            Action::RetrySnapshot(snapshot) => {
+                let target = &snapshot.scope.conversation;
+                state.send_model_status(&target.bot, &target.thread)
+            }
+            _ => None,
+        };
+        if let Some(status) = model_status {
+            if let Action::Send {
+                origin: SendOrigin::Widget,
+                key,
+                ..
+            } = &action
+            {
+                crate::view::selection_bar::outcome(
+                    state,
+                    key,
+                    Err(genmubot_client_core::i18n::t(status.message(), &[])),
+                );
+            }
+            changed = true;
+            continue;
+        }
+        // Every action reaches the backend through here, sends queued straight from the composer,
+        // a widget or the selection bar included.
+        crate::usage::action(state, &action);
+        match action {
+            Action::SetAutostart(enabled) => {
+                match crate::desktop::set_autostart(enabled) {
+                    Ok(actual) => state.autostart = actual,
+                    Err(error) => state.error = Some(error),
+                }
+                changed = true;
+            }
+            Action::NewThread => {
+                if let Err(error) = state.new_thread() {
+                    state.error = Some(error.into());
+                }
+                changed = true;
+            }
+            Action::Send {
+                origin,
+                session,
+                bot,
+                thread,
+                key,
+                sent,
+                attachment_ids,
+                snapshot,
+            } => {
+                if bridge.session != Some(session) {
+                    let message = "后台已经重启，消息仍保留在草稿中；请检查后手动重试。".to_owned();
+                    if matches!(origin, crate::model::SendOrigin::Widget) {
+                        crate::view::selection_bar::outcome(state, &key, Err(message.clone()));
+                    }
+                    state.error = Some(message);
+                    changed = true;
+                    continue;
+                }
+                if state.busy || !state.ready {
+                    if matches!(origin, crate::model::SendOrigin::Widget) {
+                        let message = if state.ready {
+                            "有其他操作正在进行，请稍后重试。"
+                        } else {
+                            "后台尚未连接，请检查当前状态后再操作。"
+                        };
+                        crate::view::selection_bar::outcome(state, &key, Err(message.into()));
+                        changed = true;
+                    }
+                    continue;
+                }
+                if snapshot.original_text.trim().is_empty() && attachment_ids.is_empty() {
+                    if matches!(origin, crate::model::SendOrigin::Widget) {
+                        crate::view::selection_bar::outcome(
+                            state,
+                            &key,
+                            Err("现在发不出去，稍后再试".into()),
+                        );
+                        changed = true;
+                    }
+                    continue;
+                }
+                let mut body = snapshot.payload();
+                let signature = match &origin {
+                    SendOrigin::QueuedComposer => {
+                        body["queue"] = true.into();
+                        body.to_string()
+                    }
+                    SendOrigin::SupplementComposer(task) => {
+                        body["supplement"] = task.clone().into();
+                        body.to_string()
+                    }
+                    _ => snapshot.signature(),
+                };
+                let attempt = bridge.attempts.entry(key.clone()).or_default();
+                if attempt.0 != signature {
+                    *attempt = (signature, genmubot_client_core::Api::request_id());
+                }
+                body["request_id"] = attempt.1.clone().into();
+                state.busy = true;
+                state.error = None;
+                if state.selected.as_deref() == Some(bot.as_str()) && state.thread == thread {
+                    state.unread_divider_after = None;
+                    state.pending_unread_divider = false;
+                }
+                changed = true;
+                bridge.next_operation += 1;
+                let operation = bridge.next_operation;
+                bridge
+                    .pending_operations
+                    .insert(operation, PendingOperation::Blocking);
+                if let Err(mpsc::SendError(Command::Send { origin, key, .. })) =
+                    bridge.commands.send(Command::Send {
+                        origin,
+                        operation,
+                        session,
+                        bot,
+                        thread,
+                        key,
+                        sent,
+                        attachment_ids,
+                        snapshot,
+                        body,
+                    })
+                {
+                    bridge.pending_operations.remove(&operation);
+                    state.ready = false;
+                    state.busy = false;
+                    let message = "后台连接已结束，消息仍保留在草稿中。".to_owned();
+                    if matches!(origin, crate::model::SendOrigin::Widget) {
+                        crate::view::selection_bar::outcome(state, &key, Err(message.clone()));
+                    }
+                    state.error = Some(message);
+                }
+            }
+            Action::BotOperation(action @ crate::bot_operations::BotAction::SetComputer { .. }) => {
+                let bot = action.target_bot().unwrap().to_owned();
+                if !state.ready
+                    || state.busy
+                    || state.model_changes.iter().any(|(target, status)| {
+                        target.bot == bot && matches!(status, ModelChangeStatus::Saving(_))
+                    })
+                {
+                    state.error = Some("有其他操作正在进行，请稍后重试。".into());
+                    changed = true;
+                    continue;
+                }
+                let Some(session) = bridge.session else {
+                    continue;
+                };
+                bridge.next_operation += 1;
+                let operation = bridge.next_operation;
+                if bridge
+                    .commands
+                    .send(Command::Mutation {
+                        operation,
+                        session,
+                        action: Action::BotOperation(action),
+                    })
+                    .is_ok()
+                {
+                    state.pending_computer_moves.insert(bot, operation);
+                    state.error = None;
+                } else {
+                    state.ready = false;
+                    state.error = Some("后台连接已结束。".into());
+                }
+                changed = true;
+            }
+            action @ (Action::LoadDrafts { .. }
+            | Action::UploadFiles { .. }
+            | Action::UploadBytes { .. }
+            | Action::RemoveAttachment { .. }
+            | Action::LoadMentionFiles { .. }
+            | Action::AttachWorkspaceFile { .. }) => {
+                // These jobs never reserve the global mutation slot: Stop and chat polling
+                // remain available while a bounded file upload is in flight.
+                if bridge.commands.send(Command::Attachment(action)).is_err() {
+                    state.ready = false;
+                    state.error = Some("后台连接已结束，附件草稿仍保留在服务器中。".into());
+                }
+                changed = true;
+            }
+            Action::OpenDocument(path) => {
+                let Some(session) = state.backend_session else {
+                    state.opening.remove(&path);
+                    continue;
+                };
+                let name = crate::view::space::caret_name();
+                let open = Command::OpenDocument {
+                    session,
+                    path,
+                    name,
+                };
+                if bridge.commands.send(open).is_err() {
+                    state.ready = false;
+                    state.status = "后台连接已结束。".into();
+                    changed = true;
+                }
+            }
+            Action::Space(request) => {
+                if bridge.commands.send(Command::Space(request)).is_err() {
+                    state.ready = false;
+                    state.status = "后台连接已结束。".into();
+                    changed = true;
+                }
+            }
+            Action::ReadMarket(read) => {
+                if bridge.commands.send(Command::MarketRead(read)).is_err() {
+                    state.ready = false;
+                    state.status = "后台连接已结束。".into();
+                    changed = true;
+                }
+            }
+            Action::DownloadFile { bot, id, name } => {
+                crate::desktop::downloads::request(state, &bot, &id, &name, tx);
+                changed = true;
+            }
+            Action::DownloadWorkspaceFile { bot, path, name } => {
+                crate::desktop::downloads::request_workspace(state, &bot, &path, &name, tx);
+                changed = true;
+            }
+            Action::DownloadSpaceFile { path, name } => {
+                crate::desktop::downloads::request_space(state, &path, &name, tx);
+                changed = true;
+            }
+            Action::OpenUrl(url) => match url::Url::parse(&url) {
+                Ok(parsed)
+                    if matches!(parsed.scheme(), "http" | "https")
+                        && parsed.username().is_empty()
+                        && parsed.password().is_none() =>
+                {
+                    if let Err(error) = open_url(tx, &url) {
+                        state.error = Some(error.to_string());
+                        changed = true;
+                    }
+                }
+                _ => {
+                    state.error = Some("这个链接无法安全打开。".into());
+                    changed = true;
+                }
+            },
+            Action::OpenTerminal { cwd } => {
+                if let Err(error) = open_terminal(cwd.as_deref()) {
+                    state.error = Some(error);
+                    changed = true;
+                }
+            }
+            Action::Ext(ref ext)
+                if {
+                    let hooks = Arc::clone(&state.hooks);
+                    hooks.runtime().handle_ui_action(state, ext, tx)
+                } =>
+            {
+                changed = true;
+            }
+            Action::Ext(_) if state.hooks.runtime().extract_open_url(&action).is_some() => {
+                let url = state
+                    .hooks
+                    .runtime()
+                    .extract_open_url(&action)
+                    .unwrap()
+                    .to_owned();
+                match url::Url::parse(&url) {
+                    Ok(parsed)
+                        if matches!(parsed.scheme(), "http" | "https")
+                            && parsed.username().is_empty()
+                            && parsed.password().is_none() =>
+                    {
+                        if let Err(error) = open_url(tx, &url) {
+                            state.error = Some(error.to_string());
+                            changed = true;
+                        }
+                    }
+                    _ => {
+                        state.error = Some("这个链接无法安全打开。".into());
+                        changed = true;
+                    }
+                }
+            }
+            Action::SetLanguage(language) => {
+                state.language = genmubot_client_core::i18n::language(&language).into();
+                genmubot_client_core::i18n::set_language(&state.language);
+                clear_bridge_snapshot(&bridge);
+                if let Some(session) = bridge.session {
+                    let _ = bridge.commands.send(Command::Action(Action::Scoped {
+                        session,
+                        action: Box::new(Action::SetLanguage(state.language.clone())),
+                    }));
+                }
+                crate::view::connector_widget::reread(state);
+                changed = true;
+            }
+            action => {
+                let mutation = action.is_mutation();
+                let model_choice = model_operation.is_some();
+                let tab_waits_for_source = matches!(&action, Action::ChooseTabModel { id, .. } if state.bot_model_save_pending(id));
+                if mutation
+                    && (!state.ready
+                        || tab_waits_for_source
+                        || (state.busy
+                            && !model_choice
+                            && !matches!(&action, Action::Stop | Action::StopBackground(_))))
+                {
+                    if let Some((target, switches)) = model_operation {
+                        changed |= state.pending_composer_speeds.remove(&target).is_some();
+                        if switches {
+                            state
+                                .model_changes
+                                .insert(target, ModelChangeStatus::Failed);
+                            changed = true;
+                        }
+                    }
+                    if matches!(
+                        action,
+                        Action::TakeMailApproval { .. }
+                            | Action::SetRoomMode { .. }
+                            | Action::SummarizeRoom { .. }
+                    ) {
+                        state.error = Some(
+                            if state.ready {
+                                "有其他操作正在进行，请稍后重试。"
+                            } else {
+                                "后台尚未连接，请检查当前状态后再操作。"
+                            }
+                            .into(),
+                        );
+                        changed = true;
+                    }
+                    changed |= crate::view::panels::connections::dispatch_error(
+                        state,
+                        &action,
+                        "有其他操作正在进行，请稍后重试。",
+                    );
+                    changed |= crate::view::local_chats::dispatch_error(
+                        state,
+                        &action,
+                        "有其他操作正在进行，请稍后重试。",
+                    );
+                    changed |= {
+                        let hooks = Arc::clone(&state.hooks);
+                        hooks.runtime().on_action_dispatch_error(
+                            state,
+                            &action,
+                            "有其他操作正在进行，请稍后重试。",
+                        )
+                    };
+                    let reject_msg = if state.ready {
+                        "有其他操作正在进行，请稍后重试。"
+                    } else {
+                        "后台尚未连接，请检查当前状态后再操作。"
+                    };
+                    changed |= crate::view::space::page::dispatch_error(state, &action, reject_msg);
+                    changed |= fail_dev_dispatch(state, &action, reject_msg);
+                    changed |= fail_usage_or_backup(state, &action, reject_msg);
+                    let busy = || Err("有其他操作正在进行，请稍后重试。".into());
+                    changed |= match &action {
+                        Action::MarketPurchase(purchase) => {
+                            crate::view::market::purchase_result(state, purchase, busy())
+                        }
+                        Action::MarketSeller(request) => {
+                            crate::view::market::seller_result(state, request, busy())
+                        }
+                        _ => false,
+                    };
+                    continue;
+                }
+                if mutation {
+                    state.busy |= !model_choice;
+                    state.error = None;
+                    changed = true;
+                }
+                let command = if mutation {
+                    let Some(session) = bridge.session else {
+                        {
+                            let hooks = Arc::clone(&state.hooks);
+                            hooks.runtime().on_action_dispatch_error(
+                                state,
+                                &action,
+                                "后台尚未连接，请检查当前状态后再操作。",
+                            );
+                        }
+                        crate::view::space::page::dispatch_error(
+                            state,
+                            &action,
+                            "后台尚未连接，请检查当前状态后再操作。",
+                        );
+                        fail_dev_dispatch(state, &action, "后台尚未连接，请检查当前状态后再操作。");
+                        fail_usage_or_backup(
+                            state,
+                            &action,
+                            "后台尚未连接，请检查当前状态后再操作。",
+                        );
+                        if matches!(
+                            action,
+                            Action::SetRoomMode { .. } | Action::SummarizeRoom { .. }
+                        ) {
+                            state.error = Some("后台尚未连接，请检查当前状态后再操作。".into());
+                        }
+                        state.busy = false;
+                        continue;
+                    };
+                    #[cfg(any(test, target_os = "ios", target_os = "android"))]
+                    if matches!(
+                        action,
+                        Action::AccountSignOut
+                            | Action::TeamWorkbench(_)
+                            | Action::ChooseOwnedTeam(_)
+                    ) {
+                        retire_dictation(state);
+                    }
+                    if matches!(action, Action::AccountSignOut) {
+                        if bridge.preferences_loaded {
+                            let mut value = saved(state);
+                            bridge.attach_mail_exports(&state.mail, &mut value);
+                            if bridge
+                                .commands
+                                .send(Command::Preferences { session, value })
+                                .is_err()
+                            {
+                                state.error = Some("后台连接已结束。".into());
+                                state.ready = false;
+                                state.busy = false;
+                                continue;
+                            }
+                        }
+                        state.leave_after_sign_out = state
+                            .accounts
+                            .as_ref()
+                            .and_then(|others| others.first())
+                            .map(|(number, ..)| *number);
+                        crate::desktop::downloads::cancel_pending();
+                    }
+                    bridge.next_operation += 1;
+                    let operation = bridge.next_operation;
+                    let pending = match model_operation {
+                        Some((target, true)) => {
+                            state
+                                .model_changes
+                                .insert(target.clone(), ModelChangeStatus::Saving(operation));
+                            PendingOperation::Model(target)
+                        }
+                        Some((target, false)) => PendingOperation::Tuning(target),
+                        None => PendingOperation::Blocking,
+                    };
+                    bridge.pending_operations.insert(operation, pending);
+                    Command::Mutation {
+                        operation,
+                        session,
+                        action,
+                    }
+                } else {
+                    let Some(session) = bridge.session else {
+                        changed |= fail_usage_or_backup(
+                            state,
+                            &action,
+                            "后台尚未连接，请检查当前状态后再操作。",
+                        );
+                        continue;
+                    };
+                    Command::Action(Action::Scoped {
+                        session,
+                        action: Box::new(action),
+                    })
+                };
+                if let Err(mpsc::SendError(command)) = bridge.commands.send(command) {
+                    if let Command::Mutation { action, .. } | Command::Action(action) = command {
+                        if matches!(action, Action::AccountSignOut) {
+                            state.leave_after_sign_out = None;
+                        }
+                        if matches!(action, Action::TakeMailApproval { .. }) {
+                            state.error = Some("后台连接已结束。".into());
+                        }
+                        {
+                            let hooks = Arc::clone(&state.hooks);
+                            hooks.runtime().on_action_dispatch_error(
+                                state,
+                                &action,
+                                "后台连接已结束。",
+                            );
+                        }
+                        crate::view::panels::connections::dispatch_error(
+                            state,
+                            &action,
+                            "后台连接已结束。",
+                        );
+                        crate::view::local_chats::dispatch_error(
+                            state,
+                            &action,
+                            "后台连接已结束。",
+                        );
+                        crate::view::space::page::dispatch_error(
+                            state,
+                            &action,
+                            "后台连接已结束。",
+                        );
+                        fail_dev_dispatch(state, &action, "后台连接已结束。");
+                        fail_usage_or_backup(state, &action, "后台连接已结束。");
+                    }
+                    bridge.pending_operations.clear();
+                    state.pending_computer_moves.clear();
+                    interrupt_model_changes(state);
+                    state.handoff_in_flight = None;
+                    state.handoff_is_fork = false;
+                    state.last_seen_compact.clear();
+                    if let Some(preview) = state.changes.preview.as_mut()
+                        && preview.loading
+                    {
+                        preview.loading = false;
+                        preview.result = Some(Err("后台连接已结束。".into()));
+                    }
+                    if state.usage.pending {
+                        state.usage.pending = false;
+                        state.usage.error = Some("后台连接已结束。".into());
+                    }
+                    if state.usage.storage_pending {
+                        state.usage.storage_pending = false;
+                        state.usage.storage_error = Some("后台连接已结束。".into());
+                    }
+                    if state.usage.budget_busy {
+                        state.usage.budget_busy = false;
+                        state.usage.budget_error = Some("后台连接已结束。".into());
+                    }
+                    if state.usage.export_busy {
+                        state.usage.export_busy = false;
+                    }
+                    if state.backup_busy {
+                        state.backup_busy = false;
+                        state.backup_error = Some("后台连接已结束。".into());
+                    }
+                    state.ready = false;
+                    state.busy = false;
+                    changed = true;
+                }
+            }
+        }
+    }
+    if bridge.preferences_loaded {
+        let (non_draft_fp, composer_fp) = preferences_fingerprint(state);
+        let revision = state.mail.draft_revision();
+        let non_draft_changed = bridge
+            .last_preferences_fingerprint
+            .is_none_or(|(last_non_draft, _)| last_non_draft != non_draft_fp)
+            || bridge.mail_draft_revision != Some(revision);
+        let composer_changed = bridge
+            .last_preferences_fingerprint
+            .is_some_and(|(_, last_composer)| last_composer != composer_fp);
+        let should_flush = if non_draft_changed {
+            bridge.pending_draft_flush = None;
+            true
+        } else if composer_changed {
+            if state.composer.text.is_empty() {
+                bridge.pending_draft_flush = None;
+                true
+            } else {
+                let flush_at = match bridge.pending_draft_flush {
+                    Some((pending_fp, at)) if pending_fp == composer_fp => at,
+                    _ => {
+                        let at = now + DRAFT_SAVE_DEBOUNCE_SECS;
+                        bridge.pending_draft_flush = Some((composer_fp, at));
+                        at
+                    }
+                };
+                if now >= flush_at {
+                    bridge.pending_draft_flush = None;
+                    true
+                } else {
+                    tx.wake_after(Duration::from_secs_f64((flush_at - now).max(0.01)));
+                    false
+                }
+            }
+        } else {
+            bridge.pending_draft_flush = None;
+            false
+        };
+        if should_flush {
+            let mut prefs = saved(state);
+            bridge.last_preferences_fingerprint = Some((non_draft_fp, composer_fp));
+            if prefs != bridge.last_preferences || bridge.mail_draft_revision != Some(revision) {
+                bridge.last_preferences = prefs.clone();
+                bridge.mail_draft_revision = Some(revision);
+                bridge.attach_mail_exports(&state.mail, &mut prefs);
+                if let Some(session) = bridge.session {
+                    let _ = bridge.commands.send(Command::Preferences {
+                        session,
+                        value: prefs,
+                    });
+                }
+            }
+        }
+    }
+    state.bridge = Some(bridge);
+    changed
+}
+
+pub(crate) fn fail_usage_or_backup(state: &mut State, action: &Action, message: &str) -> bool {
+    let inner = match action {
+        Action::Scoped { action, .. } => action.as_ref(),
+        other => other,
+    };
+    match inner {
+        Action::SaveUsageBudget { .. } => {
+            state.usage.budget_busy = false;
+            state.usage.budget_error = Some(message.to_owned());
+            true
+        }
+        Action::ExportUsageCsv { .. } => {
+            state.usage.export_busy = false;
+            true
+        }
+        Action::CreateBackup { .. } | Action::DeleteBackup { .. } => {
+            state.backup_busy = false;
+            state.backup_error = Some(message.to_owned());
+            true
+        }
+        _ => false,
+    }
+}
+
+fn fail_dev_dispatch(state: &mut State, action: &Action, message: &str) -> bool {
+    let inner = match action {
+        Action::Scoped { action, .. } => action.as_ref(),
+        other => other,
+    };
+    let mut changed = false;
+    match inner {
+        Action::HandoffThread { scope, .. } | Action::ForkThread { scope, .. } => {
+            if state.handoff_in_flight.as_ref() == Some(scope) {
+                state.handoff_in_flight = None;
+                state.handoff_is_fork = false;
+            }
+            state.error = Some(message.to_owned());
+            changed = true;
+        }
+        Action::RevertTurn(rev) if rev.dry_run => {
+            let key = crate::view::changes::scope_key(&rev.scope.conversation.bot, &rev.task);
+            if state.changes.preview.as_ref().is_some_and(|p| p.key == key) {
+                crate::view::changes::apply_preview(
+                    state,
+                    &rev.scope.conversation.bot,
+                    &rev.task,
+                    Err(message.to_owned()),
+                );
+                changed = true;
+            }
+        }
+        _ => {}
+    }
+    changed
+}
+
+fn apply_thread_compact(
+    state: &mut State,
+    scope: crate::composition::Scope,
+    reply: Result<Value, String>,
+) -> bool {
+    if state.backend_session != Some(scope.session) {
+        return false;
+    }
+    state.handoff_in_flight = None;
+    state.handoff_is_fork = false;
+    match reply {
+        Ok(value) if value["in_place"] == true => {
+            let bot = scope.conversation.bot;
+            let source_thread = scope.conversation.thread;
+            state.notice = Some(crate::theme::tr("正在压缩上下文…"));
+            if state.selected.as_deref() == Some(bot.as_str())
+                && state.thread.as_deref().unwrap_or("") == source_thread.as_str()
+            {
+                state.dispatch(crate::model::Action::Refresh);
+            }
+            true
+        }
+        other => apply_thread_handoff_or_fork(state, scope, other, "已压缩上下文"),
+    }
+}
+
+fn apply_thread_handoff_or_fork(
+    state: &mut State,
+    scope: crate::composition::Scope,
+    reply: Result<Value, String>,
+    notice_key: &str,
+) -> bool {
+    if state.backend_session != Some(scope.session) {
+        return false;
+    }
+    state.handoff_in_flight = None;
+    state.handoff_is_fork = false;
+    match reply {
+        Ok(value) => {
+            if let Some(thread_id) = value["thread_id"]
+                .as_str()
+                .or_else(|| value["thread"].as_str())
+                .filter(|t| !t.is_empty())
+            {
+                let bot = scope.conversation.bot;
+                let source_thread = scope.conversation.thread;
+                let same_bot = state.selected.as_deref() == Some(bot.as_str());
+                if same_bot {
+                    if let Some(threads) = value["threads"].as_array().filter(|t| !t.is_empty()) {
+                        state.threads = threads.clone();
+                    }
+                    if !state.threads.iter().any(|t| t["id"] == thread_id) {
+                        let title = value["title"].as_str().unwrap_or("");
+                        state.threads.push(json!({
+                            "id": thread_id,
+                            "title": title,
+                        }));
+                    }
+                }
+                let new_ctx = crate::view::dev_context_path(&bot, Some(thread_id));
+                state.panel_cache.remove(&new_ctx);
+                if same_bot && state.thread.as_deref().unwrap_or("") == source_thread.as_str() {
+                    state.select_bot_and_thread(&bot, Some(thread_id));
+                }
+                state.notice = Some(crate::theme::tr(notice_key));
+            }
+        }
+        Err(error) => {
+            state.error = Some(error);
+        }
+    }
+    true
+}
+
+fn poll_mail(state: &mut State, tx: &mut Tx) -> bool {
+    use crate::mail_operations::MailEffect;
+
+    // A pending mail read cannot navigate over a panel opened through another entry point.
+    if state
+        .panel
+        .as_deref()
+        .is_some_and(|panel| !matches!(panel, "mail" | "mail-card"))
+    {
+        state.mail.cancel_assistant();
+    }
+    let mut changed = crate::mail_operations::poll(&mut state.mail, tx);
+    let (cleared, next) = state.mail.expire_notice();
+    if let Some(delay) = next {
+        tx.wake_after(delay);
+    }
+    changed |= cleared;
+    for effect in std::mem::take(&mut state.mail.effects) {
+        match effect {
+            MailEffect::Islands(islands) => {
+                crate::view::connector_widget::replace_islands(state, islands)
+            }
+            MailEffect::OpenMailbox(id) => crate::view::island_dock::open_mail(state, &id),
+            MailEffect::Opened(island) => {
+                let hooks = Arc::clone(&state.hooks);
+                hooks.runtime().on_mail_opened(state, &island);
+            }
+            MailEffect::SelectBot(id) => {
+                state.select_bot(id);
+                crate::view::panels::close(state);
+            }
+            MailEffect::Bot(bot) => {
+                if let Some(id) = bot["id"].as_str() {
+                    if let Some(existing) = state.bots.iter_mut().find(|item| item["id"] == id) {
+                        *existing = bot;
+                    } else {
+                        state.bots.push(bot);
+                    }
+                }
+            }
+            MailEffect::ChatAttachments {
+                island,
+                target,
+                files,
+                warning,
+            } => {
+                if state.backend_session == Some(target.session) && !files.is_empty() {
+                    // Do not replace a newer attachment list with this earlier network result.
+                    state.attachment_ready.remove(&target.key);
+                    if state.attachment_scope().is_some_and(|scope| {
+                        scope.bot == target.bot && scope.thread == target.thread
+                    }) {
+                        state.queue_reload_attachments();
+                    }
+                }
+                if let Some(warning) = warning {
+                    let previous = state.mail.current.clone();
+                    state.mail.activate(Some(island));
+                    state.mail.notice = Some(warning);
+                    state.mail.activate(previous);
+                }
+            }
+        }
+        changed = true;
+    }
+    if state.panel.as_deref() == Some(crate::view::mail::CARD)
+        && crate::view::mail::card_done(state)
+    {
+        state.panel = None;
+        changed = true;
+    }
+    let hooks = Arc::clone(&state.hooks);
+    changed | hooks.runtime().on_mail_polled(state)
+}
+
+fn poll_usage(state: &mut State, tx: &mut Tx) {
+    if !state.usage_shown() || !state.ready {
+        return;
+    }
+    let now = Instant::now();
+    if let Some(due) = state.usage.next_scan {
+        if due <= now {
+            state.read_usage_report(state.usage.days);
+        } else {
+            tx.wake_after(due - now);
+        }
+    }
+    if let Some(due) = state.usage.next_today {
+        if due <= now {
+            state.usage.next_today = None;
+            state.dispatch(Action::ReadPanel(USAGE_TODAY.into()));
+        } else {
+            tx.wake_after(due - now);
+        }
+    }
+}
+
+/// While the providers page shows this computer's CLIs, their list is read again every few
+/// seconds, so a sign-in made elsewhere (a terminal) shows without reopening it. The backend
+/// answers from its cache. Another desktop's list takes a round trip and is not repeated.
+fn poll_providers(state: &mut State, now: Instant, tx: &mut Tx) {
+    const EVERY: Duration = Duration::from_secs(3);
+    if crate::view::panels::active_page(state) != Some("providers")
+        || state.providers_computer.is_some()
+        || !state.ready
+    {
+        state.providers_due = None;
+        return;
+    }
+    match state.providers_due {
+        Some(due) if due > now => tx.wake_after(due - now),
+        due => {
+            state.providers_due = Some(now + EVERY);
+            tx.wake_after(EVERY);
+            // Opening the page has just read it.
+            if due.is_some() {
+                read_once(state, "/providers");
+            }
+        }
+    }
+}
+
+fn chat_tab_missing(body: &Value, bot: &str, tab: &str) -> bool {
+    tab != crate::composition::SHARED_CHAT_THREAD
+        && body["bot"]["id"] == bot
+        && body["threads"]
+            .as_array()
+            .is_some_and(|threads| !threads.iter().any(|thread| thread["id"] == tab))
+}
+
+fn shown_chat(state: &State, focused: bool) -> Option<(&str, &ChatReadPoint)> {
+    if !focused
+        || !state.ready
+        || state.chat_loading
+        || state.chat_read_error.is_some()
+        || state.chat_away
+        || state.stage.open.is_some()
+        || state.panel.is_some()
+        || state.onboarding.active()
+    {
+        return None;
+    }
+    Some((state.selected.as_deref()?, state.chat_read_point.as_ref()?))
+}
+
+/// How long after the `failed`th failed read of the waiting approvals the next one may go.
+fn waiting_wait(failed: u32) -> Duration {
+    Duration::from_secs((1 << failed.min(6)).min(60))
+}
+
+/// Queues a read of `path` unless one already waits its turn or there is no backend to ask.
+pub fn read_once(state: &mut State, path: &str) {
+    if !state.ready || state.backend_session.is_none() {
+        return;
+    }
+    let already_queued = state.actions.iter().any(|action| {
+        let action = if let Action::Scoped { action, .. } = action {
+            action.as_ref()
+        } else {
+            action
+        };
+        matches!(action,Action::ReadPanel(queued) if queued == path)
+    });
+    if !already_queued {
+        state.dispatch(Action::ReadPanel(path.into()));
+    }
+}
+
+fn refresh_provider_catalogues(state: &mut State, computer: Option<&str>, settings: &str) {
+    state.chat_model_reads.remove(settings);
+    let paths: Vec<_> = state
+        .bots
+        .iter()
+        .filter(|bot| bot["computer"].as_str() == computer)
+        .filter_map(|bot| bot["id"].as_str().map(|id| state.providers_path(Some(id))))
+        .collect();
+    for path in paths {
+        state.chat_model_reads.remove(&path);
+        if path != settings {
+            state.panel_cache.remove(&path);
+        }
+    }
+}
+
+fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
+    match event {
+        Event::BackgroundRead { read, result } => {
+            crate::view::bot_details::background::receive(state, read, result)
+        }
+        Event::Ext(payload) => {
+            let hooks = Arc::clone(&state.hooks);
+            hooks.runtime().handle_ui_event(state, payload.0)
+        }
+        Event::Onboarding(response) => apply_onboarding(state, response),
+        Event::BotOperation {
+            action,
+            result,
+            move_receipt,
+        } => apply_bot_operation(state, action, result, move_receipt),
+        Event::ContentSession(api) => {
+            crate::desktop::downloads::connected(api.0.clone());
+            crate::mail_operations::connected(api.0.clone());
+            crate::view::widget::connected(api.0.clone());
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            crate::desktop::content::connected(api.0);
+            false
+        }
+        Event::Connected(session) => apply_connected(state, session),
+        Event::SignOutFinished(success) => apply_sign_out_finished(state, success),
+        Event::OwnedTeamChanged => {
+            reset_business_state(state);
+            crate::desktop::downloads::invalidate();
+            true
+        }
+        Event::OwnedTeamDeleted(id) => {
+            if let Some(directory) = state.panel_cache.get_mut(crate::view::panels::OWNED_TEAMS) {
+                crate::view::panels::remove_owned_team_from_directory(directory, &id);
+            }
+            let hooks = Arc::clone(&state.hooks);
+            hooks.runtime().on_owned_team_deleted(state, &id);
+            true
+        }
+        Event::Warning(warning) => {
+            state.error = Some(warning);
+            true
+        }
+        Event::SessionReset => apply_session_reset(state),
+        Event::Fatal(message) => {
+            state.fatal = Some(message);
+            true
+        }
+        Event::Status { ready, message } => apply_status(state, ready, message),
+        Event::Snapshot {
+            boot,
+            bots,
+            groups,
+            islands,
+        } => apply_snapshot(state, boot, bots, groups, islands),
+        Event::Chat {
+            view,
+            bot,
+            thread,
+            body,
+        } => apply_chat(state, view, bot, thread, body, tx),
+        Event::ChatPrepared {
+            view,
+            bot,
+            thread,
+            prepared,
+        } => apply_prepared_chat(state, view, bot, thread, *prepared, tx),
+        Event::MainAfterClosedTab {
+            view,
+            bot,
+            tab,
+            result,
+        } => apply_main_after_closed_tab(state, view, bot, tab, result, tx),
+        Event::ChatReloading { view } => {
+            if state.chat_view != view || state.selected.is_none() {
+                return false;
+            }
+            state.reset_chat_read();
+            state.clear_messages();
+            state.reactions.clear();
+            state.retry_sources.clear();
+            state.threads.clear();
+            state.main_pending_approvals = 0;
+            state.thread_rename = None;
+            state.private_thread = None;
+            true
+        }
+        Event::ChatReadFailed { view, error } => {
+            if state.chat_view != view || state.selected.is_none() {
+                return false;
+            }
+            let changed = std::mem::take(&mut state.chat_loading)
+                || state.chat_read_error.as_deref() != Some(error.as_str());
+            state.chat_read_error = Some(error);
+            changed
+        }
+        Event::Space { request, reply } => crate::view::space::receive(state, request, reply),
+        Event::DocumentOpened {
+            session,
+            path,
+            link,
+        } => {
+            if state.backend_session != Some(session) {
+                return false;
+            }
+            // Closed again before it opened: dropping it leaves.
+            if state.opening.remove(&path) {
+                state.documents.insert(path, link);
+            }
+            true
+        }
+        Event::DocumentChanged => true,
+        Event::MarketRead { read, reply } => crate::view::market::receive(state, &read, reply),
+        Event::RepositoryRead { read, reply } => {
+            crate::view::repositories::apply(state, read, reply)
+        }
+        Event::ConnectorRepositories { read, reply } => {
+            crate::view::panels::connections::repositories_read(state, read, reply)
+        }
+        Event::BotPullsRead { read, reply } => crate::view::bot_pulls::apply(state, read, reply),
+        Event::Screen { request, reply } => {
+            crate::view::panels::screen::apply(state, request, reply)
+        }
+        Event::Connector { scope, reply } => {
+            crate::view::panels::connections::finish(state, &scope, reply, Instant::now())
+        }
+        Event::MarketPurchase { purchase, reply } => {
+            crate::view::market::purchase_result(state, &purchase, reply)
+        }
+        Event::MarketSeller { request, reply } => {
+            crate::view::market::seller_result(state, &request, reply)
+        }
+        Event::SearchResults { read, reply } => search::receive(state, read, reply),
+        Event::LocalChatsRead { read, reply } => {
+            crate::view::local_chats::read_finished(state, read, reply)
+        }
+        Event::LocalChatsUpgraded {
+            session,
+            sequence,
+            reply,
+        } => crate::view::local_chats::upgrade_finished(state, session, sequence, reply),
+        Event::SearchPage { location, reply } => apply_search_page(state, location, reply, tx),
+        Event::ConnectorWidgetRead {
+            session,
+            path,
+            value,
+        } => {
+            if state.backend_session != Some(session) {
+                return false;
+            }
+            crate::view::connector_widget::answer(state, path, value);
+            true
+        }
+        Event::ChatModels {
+            session,
+            path,
+            read,
+            value,
+        } => apply_chat_models(state, session, path, read, value),
+        // A recognition that outlives a sign-out or company switch must not install the old
+        // company's draft; the reset already cleared `recognizing`.
+        Event::VaultItem {
+            session,
+            path,
+            ticket,
+            value,
+        } => {
+            state.backend_session == Some(session)
+                && crate::view::vault::detail_answered(state, &path, &ticket, value)
+        }
+        Event::GithubPreviewRead {
+            session,
+            read,
+            value,
+        } => {
+            if state.backend_session != Some(session) {
+                return false;
+            }
+            if let Some(url) = crate::view::github_preview_answered(state, read, value)
+                && let Err(error) = open_url(tx, &url)
+            {
+                state.error = Some(error);
+            }
+            true
+        }
+        Event::PanelFor {
+            session,
+            path,
+            value,
+        } => {
+            state.backend_session == Some(session)
+                && (!path.starts_with("/providers")
+                    || (value.is_ok() && !state.panel_cache.contains_key(&path)))
+                && apply_panel(state, path, value)
+        }
+        Event::Panel { path, value } => apply_panel(state, path, value),
+        Event::Sent {
+            key,
+            sent,
+            attachment_ids,
+            snapshot,
+        } => apply_sent(state, key, sent, attachment_ids, snapshot, tx),
+        Event::QueuedPromoted { scope } => {
+            if state.composition_scope().as_ref() == Some(&scope) {
+                state.unread_divider_after = None;
+                state.pending_unread_divider = false;
+                tx.scroll_to_bottom("chat-scroll");
+            }
+            true
+        }
+        Event::WidgetSent {
+            scope,
+            key,
+            task_id,
+        } => {
+            if state.backend_session != Some(scope.session) {
+                return false;
+            }
+            let bot = scope.conversation.bot;
+            crate::view::island_dock::prompt_sent(state, &key);
+            crate::view::selection_bar::outcome_with_task(state, &key, Ok(()), task_id);
+            if state.bots.iter().any(|item| item["id"] == bot.as_str()) {
+                state.select_main(bot);
+                tx.scroll_to_bottom("chat-scroll");
+            }
+            true
+        }
+        Event::WidgetFailed { scope, key, error } => {
+            if state.backend_session != Some(scope.session) {
+                return false;
+            }
+            crate::view::island_dock::prompt_failed(state, &key, &error);
+            crate::view::selection_bar::outcome(state, &key, Err(error));
+            true
+        }
+        Event::IslandCleared { session, id } => {
+            crate::view::island_dock::clear_confirmed(state, session, &id)
+        }
+        Event::MentionFiles {
+            scope,
+            path,
+            read,
+            reply,
+        } => apply_mention_files(state, scope, path, read, reply),
+        Event::Unsent {
+            scope,
+            text,
+            references,
+        } => apply_unsent(state, scope, text, references),
+        Event::TurnForgot { scope, task } => apply_turn_forgot(state, scope, task),
+        Event::RevertPreview { scope, task, reply } => {
+            if state.backend_session != Some(scope.session) {
+                return false;
+            }
+            crate::view::changes::apply_preview(state, &scope.conversation.bot, &task, reply);
+            true
+        }
+        Event::RevertApplied { scope, task } => {
+            if state.backend_session != Some(scope.session) {
+                return false;
+            }
+            crate::view::changes::clear_selection(state, &scope.conversation.bot, &task);
+            true
+        }
+        Event::ThreadHandoff { scope, reply } => apply_thread_compact(state, scope, reply),
+        Event::ThreadFork { scope, reply } => {
+            apply_thread_handoff_or_fork(state, scope, reply, "已从此处分叉出新对话")
+        }
+        Event::UsageBudgetSaved { session, reply } => {
+            if state.backend_session != Some(session) {
+                return false;
+            }
+            state.usage.budget_busy = false;
+            match reply {
+                Ok(value) => {
+                    state.panel_cache.insert(USAGE_BUDGET.into(), value.clone());
+                    if state.usage.report.is_object() {
+                        state.usage.report["budget"] = value;
+                    }
+                    state.usage.budget_editing = false;
+                    state.usage.budget_error = None;
+                    state.notice = Some(crate::theme::tr("预算设置已保存"));
+                }
+                Err(error) => {
+                    state.usage.budget_error = Some(error);
+                }
+            }
+            true
+        }
+        Event::UsageCsvExported { session, reply } => {
+            if state.backend_session != Some(session) {
+                return false;
+            }
+            state.usage.export_busy = false;
+            match reply {
+                Ok(value) => {
+                    let filename = value["filename"]
+                        .as_str()
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or("usage.csv");
+                    let csv = value["csv"].as_str().unwrap_or_default();
+                    let notice = genmubot_client_core::i18n::t("已导出 {0}", &[filename]);
+                    if !crate::desktop::downloads::save_bytes(
+                        state,
+                        filename,
+                        csv.as_bytes().to_vec(),
+                        notice,
+                        tx,
+                    ) {
+                        tx.copy(csv.to_owned());
+                        state.notice = Some(crate::theme::tr("已复制 CSV 到剪贴板"));
+                    }
+                }
+                Err(error) => {
+                    state.error = Some(error);
+                }
+            }
+            true
+        }
+        Event::BackupFinished {
+            session,
+            created,
+            reply,
+        } => {
+            if state.backend_session != Some(session) {
+                return false;
+            }
+            state.backup_busy = false;
+            state.backup_delete_confirm = None;
+            match reply {
+                Ok(()) => {
+                    state.backup_error = None;
+                    if state.panel_cache.contains_key(USAGE_STORAGE) && !state.usage.storage_pending
+                    {
+                        state.usage.storage_pending = true;
+                        state.usage.storage_error = None;
+                        state.dispatch(Action::ReadPanel(USAGE_STORAGE.into()));
+                    }
+                    state.notice = Some(crate::theme::tr(if created {
+                        "备份已创建"
+                    } else {
+                        "备份已删除"
+                    }));
+                }
+                Err(error) => {
+                    state.backup_error = Some(error);
+                }
+            }
+            true
+        }
+        Event::Drafts {
+            scope,
+            revision,
+            read,
+            reply,
+        } => apply_drafts(state, scope, revision, read, reply),
+        Event::Uploaded { scope, key, reply } => apply_uploaded(state, scope, key, reply),
+        Event::AttachmentRemoved { scope, id, reply } => {
+            apply_attachment_removed(state, scope, id, reply)
+        }
+        Event::Finished { reply, .. } => {
+            match reply {
+                Err(error) if error == crate::view::quota::upgrade_message() => {
+                    crate::view::quota::open_upgrade(state)
+                }
+                Err(error) => state.error = Some(error),
+                Ok(()) => {}
+            }
+            // A decision made on the Bot list or Dynamic Island takes its card away, whichever way it went.
+            if !state.waiting.is_empty() || !state.waiting_questions.is_empty() {
+                read_once(state, WAITING);
+            }
+            true
+        }
+        Event::MailApprovalRejected { island, draft, .. } => {
+            if state.ready {
+                crate::view::mail::take_rejected_letter(state, island, draft);
+            } else {
+                state.error = Some("后台连接已结束。".into());
+            }
+            true
+        }
+        Event::ReadError(error) => {
+            state.error = Some(error);
+            true
+        }
+        Event::Created(bot) => {
+            if let Some(id) = bot["id"].as_str() {
+                state.panel = None;
+                state.local_chats.close();
+                state.new_bot_look = Default::default();
+                state.edits.retain(|key, _| !key.starts_with("new-bot-"));
+                state.select_bot(id.into());
+            }
+            true
+        }
+        Event::CatClaimed { session, bot } => apply_cat_claimed(state, session, bot),
+        Event::RoomSaved { session, room } => apply_room_saved(state, session, room),
+        Event::RoomModeSaved { session, id, mode } => {
+            apply_room_mode_saved(state, session, id, mode)
+        }
+        Event::CompanyModelSaved { session, model } => {
+            apply_company_model_saved(state, session, model)
+        }
+        Event::BotSaved {
+            session,
+            bot,
+            value,
+            avatar_saved,
+        } => apply_bot_saved(state, session, bot, value, avatar_saved),
+        Event::TabModelSaved {
+            session,
+            bot,
+            thread,
+            model,
+        } => apply_tab_model_saved(state, session, bot, thread, model),
+        Event::ProviderSaved {
+            session,
+            id,
+            operation,
+            new_vendor,
+            computer,
+            code_job,
+        } => apply_provider_saved(
+            state, session, id, operation, new_vendor, computer, code_job,
+        ),
+        Event::OwnerAvatarSaved { session, avatar } => {
+            if state.backend_session != Some(session) {
+                return false;
+            }
+            state.owner_avatar_saved(avatar);
+            pictured(state);
+            true
+        }
+        Event::ThreadClosed { session, target } => apply_thread_closed(state, session, target),
+        Event::ThreadMetaSaved {
+            session,
+            bot,
+            thread,
+            value,
+        } => apply_thread_meta_saved(state, session, bot, thread, value),
+        Event::ThreadExportCopied { session, result } => {
+            if state.backend_session != Some(session) {
+                return false;
+            }
+            match result {
+                Ok(markdown) => {
+                    tx.copy(markdown);
+                    state.notice = Some(crate::theme::tr("已复制整段对话 (Markdown)"));
+                }
+                Err(error) => {
+                    state.error = Some(error);
+                }
+            }
+            true
+        }
+        Event::ThreadExportedToSpace { session, value } => {
+            if state.backend_session != Some(session) {
+                return false;
+            }
+            if let Some(path) = value["path"].as_str().filter(|p| !p.is_empty()) {
+                crate::view::space::go_to(state, path);
+                state.notice = Some(genmubot_client_core::i18n::t(
+                    "已导出到资料空间：{0}",
+                    &[path],
+                ));
+            } else {
+                state.notice = Some(crate::theme::tr("已导出到资料空间"));
+            }
+            true
+        }
+        Event::RoutineMutated {
+            session,
+            saved,
+            deleted,
+        } => {
+            if state.backend_session != Some(session) {
+                return false;
+            }
+            if saved {
+                crate::view::panels::routines::close_bot_picker(state);
+                state.routines.form = None;
+            }
+            if let Some(rid) = deleted {
+                let runs_key = crate::view::panels::routines::runs_path(&rid);
+                state.routines.runs.remove(&rid);
+                state.routines.runs_errors.remove(&runs_key);
+                state.bot_details.runs.remove(&rid);
+                state.routines.confirm_delete = None;
+                state.panel_cache.remove(&runs_key);
+            }
+            true
+        }
+        Event::SharedPreferences { .. } => false,
+        Event::Preferences { session, value, .. } => apply_preferences(state, session, value),
+    }
+}
+
+fn apply_onboarding(state: &mut State, response: crate::onboarding::Response) -> bool {
+    use crate::onboarding::Response;
+    match response {
+        Response::Opening => {
+            if state.snapshot_preview {
+                wipe_snapshot_preview(state);
+            }
+            state.onboarding.reopen();
+        }
+        Response::Session(session, result, restore) => {
+            // The list of accounts knows each by who is signed in to it, or nobody.
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            if let Ok(data) = &result
+                && !state.fixture
+            {
+                crate::desktop::account_named(signed_in_name(data).as_deref());
+            }
+            state.onboarding.session_with(
+                session,
+                result,
+                restore,
+                state.hooks.session().local_only_skips_login(),
+            )
+        }
+        Response::Call(kind, result) => {
+            // A team sign-in starts with error reports and usage counts off; settings turns them back on,
+            // and a launch's reconnect keeps that choice.
+            if matches!(kind, crate::onboarding::Kind::Team)
+                && state.onboarding.on_team_page()
+                && result.as_ref().is_ok_and(|value| value["team"].is_object())
+            {
+                if let Some(dir) = &state.crash_dir
+                    && crate::crashes::set_enabled(dir, false).is_ok()
+                {
+                    state.crash_reports = false;
+                }
+                if let Some(dir) = &state.usage_dir
+                    && crate::usage::set_enabled(dir, false).is_ok()
+                {
+                    state.usage_stats = false;
+                }
+            }
+            // A sign-in that just went through names the account at once.
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            if let Ok(value) = &result
+                && !state.fixture
+                && let Some(name) = signed_in_name(value)
+            {
+                crate::desktop::account_named(Some(&name));
+            }
+            state.onboarding.reply(kind, result)
+        }
+        Response::Finished(result) => state.onboarding.finished(result),
+    }
+    if state.snapshot_preview && state.onboarding.active() && !state.onboarding.is_quiet_startup() {
+        let clear_disk = state.onboarding.requires_auth_or_signed_out();
+        wipe_snapshot_preview(state);
+        if clear_disk && let Some(bridge) = state.bridge.as_ref() {
+            clear_bridge_snapshot(bridge);
+        }
+    }
+    true
+}
+
+fn apply_bot_operation(
+    state: &mut State,
+    action: CapturedBotAction,
+    result: Result<crate::bot_operations::BotResult, crate::bot_operations::BotError>,
+    move_receipt: Option<(u32, u64)>,
+) -> bool {
+    match result {
+        Ok(result) => {
+            let key = result.resource.path();
+            match &result.readback {
+                Some(Ok(value)) => {
+                    state.panel_cache.insert(key, value.clone());
+                }
+                Some(Err(error)) => {
+                    state.error = Some(genmubot_client_core::i18n::t(
+                        "操作已完成，但重新读取失败：{0}",
+                        &[error],
+                    ))
+                }
+                None => {
+                    state.panel_cache.insert(key, result.value.clone());
+                }
+            }
+            if let crate::bot_operations::Effect::DeletedBot(id) = &result.effect {
+                state.bots.retain(|bot| bot["id"].as_str() != Some(id));
+                if state.selected.as_ref() == Some(id) {
+                    if let Some(next) = state
+                        .bots
+                        .iter()
+                        .find(|bot| bot["main"] == true)
+                        .and_then(|bot| bot["id"].as_str())
+                        .map(str::to_owned)
+                    {
+                        state.select_bot(next);
+                    } else {
+                        state.selected = None;
+                        state.thread = None;
+                        state.clear_messages();
+                        state.composer = TextEdit::new("");
+                    }
+                }
+                state
+                    .drafts
+                    .retain(|key, _| key != id && !key.starts_with(&format!("{id}#")));
+                state.pending.remove(id);
+                state.thread_of.remove(id);
+            }
+            crate::view::bot_details::apply_result(state, &result);
+            if matches!(
+                result.effect,
+                crate::bot_operations::Effect::RoutineChanged { .. }
+            ) && (state.panel.as_deref() == Some(crate::view::panels::routines::PAGE)
+                || state
+                    .panel_cache
+                    .contains_key(crate::view::panels::routines::PATH))
+            {
+                read_once(state, crate::view::panels::routines::PATH);
+            }
+            if let crate::bot_operations::BotAction::SetHidden { bot, hidden: true } = &action.0
+                && state.selected.as_ref() == Some(bot)
+            {
+                state.deselect_bot();
+                state.panel = None;
+            }
+        }
+        Err(error) => {
+            crate::view::bot_details::apply_error(state, &action.0, &error);
+            let bot = action.0.target_bot();
+            if move_receipt.is_none() || state.selected.as_deref() == bot {
+                state.error = Some(error.message);
+            }
+        }
+    }
+    true
+}
+
+fn apply_connected(state: &mut State, session: u32) -> bool {
+    state.backend_session = Some(session);
+    // The reset emptied a page that may still be showing: it reads again.
+    if state.panel.as_deref() == Some(crate::view::panels::screen::PAGE) {
+        crate::view::panels::screen::open(state);
+    } else if crate::view::panels::screen::terminal_active(state) {
+        crate::view::panels::screen::reconnect_docked(state);
+    } else if crate::view::panels::screen::browser_active(state) {
+        crate::view::panels::screen::reconnect_virtual_browser_docked(state);
+    }
+    // Started again after a move, the space is somewhere else now.
+    if state.panel.as_deref() == Some(crate::view::panels::storage::PAGE) {
+        state.panel_cache.remove(crate::view::panels::storage::PATH);
+        state.dispatch(Action::ReadPanel("/settings".into()));
+        if state.team().is_none() {
+            state.dispatch(Action::ReadPanel(
+                crate::view::panels::storage::BACKUPS.into(),
+            ));
+        }
+        if crate::view::panels::storage::personal_desktop(state) {
+            let hooks = Arc::clone(&state.hooks);
+            hooks.navigation().on_storage_panel_opened(state);
+            if !hooks.navigation().primary_server_always_local() {
+                state.dispatch(Action::ReadPanel(crate::view::panels::storage::PATH.into()));
+            }
+        }
+    }
+    if state.panel.as_deref() == Some(crate::view::panels::routines::PAGE) {
+        state.dispatch(Action::ReadPanel(
+            crate::view::panels::routines::PATH.into(),
+        ));
+    }
+    true
+}
+
+fn apply_sign_out_finished(state: &mut State, success: bool) -> bool {
+    #[cfg(any(test, target_os = "ios", target_os = "android"))]
+    if success {
+        retire_dictation(state);
+    }
+    if success {
+        if state.snapshot_preview {
+            wipe_snapshot_preview(state);
+        } else {
+            state.clear_snapshot_preview();
+        }
+        if let Some(bridge) = state.bridge.as_ref() {
+            clear_bridge_snapshot(bridge);
+        }
+        crate::view::panels::screen::clear(state);
+        state.virtual_browser = None;
+        state.chat_side_tab = crate::model::ChatSideTab::Overview;
+        if state.panel.as_deref() == Some(crate::view::panels::screen::PAGE) {
+            state.panel = None;
+        }
+    }
+    let next = state.leave_after_sign_out.take();
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    if success {
+        crate::desktop::account_named(None);
+        state.recovering_account = true;
+        if let Some(number) = next {
+            state.account_request = Some(crate::model::AccountRequest::Switch(number));
+        }
+    }
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    let _ = (success, next);
+    true
+}
+
+fn apply_session_reset(state: &mut State) -> bool {
+    // Its upload is gone with the session; the words are still in the composer.
+    state.long_send.clear();
+    state.editing_turn = None;
+    #[cfg(any(test, target_os = "ios", target_os = "android"))]
+    retire_dictation(state);
+    state.leave_after_sign_out = None;
+    state.characters = Default::default();
+    crate::view::context_menu::dismiss_standard(state);
+    crate::view::panels::connections::reset_session(state);
+    {
+        let hooks = Arc::clone(&state.hooks);
+        hooks.runtime().on_session_reset(state);
+    }
+    state.local_chats.disconnected();
+    crate::view::emoji_picker::close(state);
+    crate::view::repositories::reset(state);
+    crate::view::bot_pulls::reset(state);
+    crate::view::panels::screen::reset(state);
+    if let Some(vb) = state.virtual_browser.as_mut() {
+        vb["held"] = Value::Bool(false);
+    }
+    if state.panel.as_deref() == Some("room") {
+        state.room = Default::default();
+        state.panel = None;
+    } else if matches!(
+        state.panel.as_deref(),
+        Some(
+            crate::view::conversation::ROOM_MODE_MENU
+                | crate::view::conversation::ROOM_SUMMARIZE_MENU
+        )
+    ) {
+        state.panel = None;
+    }
+    crate::view::bot_details::session_reset(state);
+    crate::view::panels::routines::reset(state);
+    crate::view::island_dock::reset(state);
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    crate::desktop::content::invalidate();
+    // Preserve the live downloads Api handle that `Event::ContentSession` just installed before
+    // `Event::Preferences` calls `reset_business_state`; `apply_session_reset` and
+    // `OwnedTeamChanged` call `downloads::invalidate()` when a session actually ends.
+    crate::desktop::downloads::cancel_pending();
+    crate::desktop::downloads::clear_thumbs();
+    crate::mail_operations::invalidate();
+    presentation::clear_gmail_preview_cache();
+    crate::view::clear_render_caches();
+    state.artwork.borrow_mut().clear();
+    crate::view::bot_pulls::reset(state);
+    state.offload_jobs.clear();
+    state.mail.clear_transient();
+    state.ready = false;
+    state.bots_loaded = false;
+    state.busy = false;
+    state.waiting_batch_confirm = None;
+    state.pending_computer_moves.clear();
+    state.running = false;
+    state.reset_chat_read();
+    state.last_read_entries.clear();
+    state.collapsed_code.clear();
+    if state.snapshot_preview {
+        state.chat_loading = false;
+    } else {
+        state.clear_messages();
+    }
+    state.reactions.clear();
+    state.retry_sources.clear();
+    state.mention_listing = None;
+    state.mention_loading = false;
+    state.mention_picker = Default::default();
+    state.search.clear_results();
+    state.usage.report = Value::Null;
+    state.usage.pending = false;
+    state.usage.next_scan = None;
+    state.usage.storage_pending = false;
+    state.usage.storage_error = None;
+    state.usage.budget_editing = false;
+    state.usage.budget_busy = false;
+    state.usage.budget_error = None;
+    state.usage.export_busy = false;
+    state.backup_busy = false;
+    state.backup_delete_confirm = None;
+    state.backup_error = None;
+    if !state.snapshot_preview {
+        state.threads.clear();
+    }
+    state.main_pending_approvals = 0;
+    state.thread_rename = None;
+    state.private_thread = None;
+    if state.closing_thread.take().is_some()
+        && state.panel.as_deref() == Some(crate::view::CLOSE_THREAD_PANEL)
+    {
+        state.panel = None;
+    }
+    state.panel_data = Value::Null;
+    state.panel_cache.clear();
+    state.providers_computers_checked = None;
+    state.connector_widgets.reading.clear();
+    state.connector_widgets.discarded.clear();
+    state.connector_widgets.no_card = [false; 2];
+    if let Some(pull) = state.connector_widgets.pull.as_mut() {
+        pull.reset_preview();
+    }
+    state.preview_polls = Default::default();
+    state.dev_overview = Default::default();
+    state.changes = Default::default();
+    state.handoff_in_flight = None;
+    state.handoff_is_fork = false;
+    state.last_seen_compact.clear();
+    state.notice = None;
+    crate::view::vault::discard(state);
+    state.backend_session = None;
+    state.draft_attachments.clear();
+    state.uploads.clear();
+    state.attachment_ready.clear();
+    state.attachment_errors.clear();
+    state.removing_attachments.clear();
+    state.attachment_revisions.clear();
+    state.attachment_reads.clear();
+    // Each open document talks to the server over the old session, which never comes
+    // back; the one still shown opens again on the new session.
+    state.documents.clear();
+    state.opening.clear();
+    for editor in state.pages.values_mut() {
+        editor.restoring = None;
+    }
+    true
+}
+
+fn apply_status(state: &mut State, ready: bool, message: String) -> bool {
+    let changed = state.ready != ready || state.status != message;
+    let reconnect = !state.ready && ready;
+    state.ready = ready;
+    if reconnect {
+        state.chat_model_reads.clear();
+        let hooks = Arc::clone(&state.hooks);
+        hooks.runtime().on_reconnect(state);
+    }
+    if reconnect && state.usage_shown() {
+        state.read_usage_panel();
+    }
+    state.status = message;
+    if ready && state.selected.is_some() && !state.attachment_reads.contains_key(&state.draft_key())
+    {
+        state.queue_reload_attachments();
+    }
+    changed
+}
+
+fn apply_snapshot(
+    state: &mut State,
+    boot: Value,
+    bots: Vec<Value>,
+    groups: Vec<Value>,
+    islands: Vec<Value>,
+) -> bool {
+    let was_preview = state.snapshot_preview;
+    state.clear_snapshot_preview();
+    let saved = state
+        .bots_loaded
+        .then(|| crate::view::island_dock::saved(&state.islands, &islands))
+        .flatten();
+    let changed = !state.bots_loaded
+        || state.boot != boot
+        || state.bots != bots
+        || state.groups != groups
+        || state.islands != islands;
+    let (has_waiting, counts_changed) = {
+        let counts = [&state.bots, &bots].map(|bots| {
+            bots.iter()
+                .filter_map(|bot| {
+                    let pending = bot["pending_actions"].as_i64().unwrap_or(0);
+                    (pending > 0).then(|| (bot["id"].as_str().unwrap_or_default(), pending))
+                })
+                .collect::<HashMap<_, _>>()
+        });
+        (!counts[1].is_empty(), counts[0] != counts[1])
+    };
+    state.edits.retain(|key, _| {
+        let Some(provider) = key.strip_prefix("provider-code-") else {
+            return true;
+        };
+        let active = |snapshot: &Value| {
+            snapshot["cli_jobs"].as_array()?.iter().find_map(|job| {
+                (job["provider"] == provider && job["stage"] == "signing_in")
+                    .then(|| job["id"].as_str().map(str::to_owned))
+                    .flatten()
+            })
+        };
+        active(&state.boot).is_some_and(|id| active(&boot) == Some(id))
+    });
+    let team_identity_changed = ["company", "user", "me"]
+        .iter()
+        .any(|key| state.boot["team"][*key] != boot["team"][*key]);
+    let team_access_changed =
+        team_identity_changed || state.boot["team"]["admin"] != boot["team"]["admin"];
+    if team_identity_changed || team_access_changed {
+        let hooks = Arc::clone(&state.hooks);
+        hooks
+            .runtime()
+            .on_snapshot_team_before(state, team_identity_changed, team_access_changed);
+    }
+    let team_changed = state.boot["team"] != boot["team"];
+    let cli_jobs_changed = state.boot["cli_jobs"] != boot["cli_jobs"];
+    let appearance_revoked = crate::view::quota::owns(state, "plan:appearance")
+        && boot["entitlements"]["items"]
+            .as_array()
+            .is_some_and(|items| !items.iter().any(|item| item == "plan:appearance"));
+    state.boot = boot;
+    if appearance_revoked && state.panel.as_deref() == Some("appearance") {
+        let hooks = Arc::clone(&state.hooks);
+        hooks.runtime().on_appearance_revoked(state);
+    }
+    pictured(state);
+    if state.team().is_none() {
+        crate::view::stage::close(state);
+    }
+    {
+        let hooks = Arc::clone(&state.hooks);
+        hooks
+            .runtime()
+            .on_snapshot_team_after(state, team_access_changed, team_changed);
+    }
+    crate::view::quota::prompt(state);
+    if !state.bots_loaded && crate::view::old_data::asks(state) {
+        read_once(state, crate::view::old_data::PATH);
+    }
+    state.bots_loaded = true;
+    if was_preview && !state.onboarding.active() {
+        state.settled = true;
+    }
+    let previous_computers = state
+        .bots
+        .iter()
+        .filter_map(|bot| Some((bot["id"].as_str()?, bot["computer"].as_str())))
+        .collect::<HashMap<_, _>>();
+    let moved: Vec<_> = if was_preview {
+        Vec::new()
+    } else {
+        bots.iter()
+            .filter_map(|bot| {
+                let id = bot["id"].as_str()?;
+                let computer = previous_computers.get(id)?;
+                (*computer != bot["computer"].as_str()).then(|| id.to_owned())
+            })
+            .collect()
+    };
+    state.bots = bots;
+    state.bound_last_read_entries();
+    for bot in moved {
+        crate::view::panels::chat_model_node_changed(state, &bot);
+    }
+    state.groups = groups;
+    state.mail.changed_elsewhere(&islands);
+    crate::view::connector_widget::replace_islands(state, islands);
+    crate::view::island_dock::sync(state);
+    if let Some(id) = saved {
+        crate::view::island_dock::open_saved(state, &id);
+    }
+    let live_panel = match crate::view::panels::active_page(state) {
+        Some("providers") => {
+            if state.moves_bots()
+                && state.ready
+                && state.backend_session.is_some()
+                && state
+                    .providers_computers_checked
+                    .is_none_or(|checked| checked.elapsed() >= Duration::from_secs(15))
+            {
+                read_once(state, "/computers");
+                if state.team().is_some() {
+                    read_once(state, crate::view::panels::providers::TEAM_SYNC_NODES);
+                }
+                state.providers_computers_checked = Some(Instant::now());
+            }
+            if state.providers_computer.is_none() {
+                // `poll_providers` already refreshes local `/providers` every 3s; only
+                // refresh from a snapshot on first open (before `providers_due` arms) or
+                // when `cli_jobs` changed, pushing `providers_due` forward to avoid a duplicate.
+                if state.providers_due.is_none() || cli_jobs_changed {
+                    state.providers_due = Some(Instant::now() + Duration::from_secs(3));
+                    Some(state.providers_page())
+                } else {
+                    None
+                }
+            } else if changed {
+                Some(state.providers_page())
+            } else {
+                None
+            }
+        }
+        Some("composer-model") => {
+            let path = state.providers_path(state.model_menu.target.as_deref());
+            if state.backend_session.is_some() {
+                state.read_chat_models(path, true);
+            }
+            None
+        }
+        // A device that signs in meanwhile shows up for approval.
+        panel => state.hooks.runtime().live_panel_path(state, panel),
+    };
+    if let Some(path) = live_panel {
+        read_once(state, &path);
+    }
+    // The Bot list's approval cards follow the counts the rows show.
+    if !has_waiting {
+        state.waiting.clear();
+        state.waiting_questions.clear();
+        state.waiting_batch_confirm = None;
+        state.waiting_retry = None;
+    } else if counts_changed || (changed && state.waiting_retry.is_none()) {
+        read_once(state, WAITING);
+    } else if let Some((at, failed)) = state.waiting_retry
+        && Instant::now() >= at
+    {
+        // One retry a wait: its answer sets the next, or clears this.
+        state.waiting_retry = Some((Instant::now() + waiting_wait(failed), failed));
+        read_once(state, WAITING);
+    }
+    if state.selected.as_deref().is_some_and(|id| {
+        // Gone, or asleep past the plan's limit: its chat would only answer 402.
+        !state.bots.iter().any(|b| b["id"].as_str() == Some(id))
+            || crate::view::quota::sleeping(state, id)
+    }) {
+        state.deselect_bot();
+        return true;
+    }
+    changed
+}
+
+fn hash_json_value(value: &Value, hasher: &mut impl Hasher) {
+    std::mem::discriminant(value).hash(hasher);
+    match value {
+        Value::Null => {}
+        Value::Bool(b) => b.hash(hasher),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                0u8.hash(hasher);
+                i.hash(hasher);
+            } else if let Some(u) = n.as_u64() {
+                1u8.hash(hasher);
+                u.hash(hasher);
+            } else if let Some(f) = n.as_f64() {
+                2u8.hash(hasher);
+                f.to_bits().hash(hasher);
+            }
+        }
+        Value::String(s) => s.hash(hasher),
+        Value::Array(arr) => {
+            arr.len().hash(hasher);
+            for item in arr {
+                hash_json_value(item, hasher);
+            }
+        }
+        Value::Object(map) => {
+            map.len().hash(hasher);
+            let mut acc = 0u64;
+            for (k, v) in map {
+                let mut eh = std::collections::hash_map::DefaultHasher::new();
+                k.hash(&mut eh);
+                hash_json_value(v, &mut eh);
+                acc ^= eh.finish().rotate_left(13);
+            }
+            acc.hash(hasher);
+        }
+    }
+}
+
+pub(super) fn prepare_chat_from_parts(
+    raw_entries: &[Value],
+    actions: Vec<Value>,
+    tasks: Option<&HashMap<String, Value>>,
+    mut body: Value,
+    live_override: Option<(bool, Vec<Value>)>,
+    older_flag: bool,
+    next_cursor: i64,
+) -> PreparedChat {
+    let bot_id = body["bot"]["id"].as_str().map(str::to_owned);
+    let has_threads_array = body["threads"].is_array();
+    let chat_read_point = serde_json::from_value::<ChatReadPoint>(body["team_read"].clone())
+        .ok()
+        .filter(|point| point.cursor >= 0 && body["team_read"]["needed"] != false)
+        .or_else(|| {
+            (body["team_read"].is_null()
+                && !body["bot"]["team"].is_object()
+                && body["bot"]["unread"] == true)
+                .then(|| ChatReadPoint {
+                    tab: String::new(),
+                    cursor: -1,
+                })
+        });
+    let entries: std::borrow::Cow<'_, [Value]> = if actions.is_empty() {
+        std::borrow::Cow::Borrowed(raw_entries)
+    } else {
+        let mut action_by_id: HashMap<&str, &Value> = HashMap::with_capacity(actions.len());
+        for action in &actions {
+            if let Some(id) = action["id"].as_str() {
+                action_by_id.entry(id).or_insert(action);
+            }
+        }
+        let mut owned = raw_entries.to_vec();
+        let mut attached_ids: HashSet<String> = HashSet::with_capacity(actions.len());
+        for entry in &mut owned {
+            let id = entry["event"]["data"]["action_id"]
+                .as_str()
+                .or(entry["action_id"].as_str());
+            if let Some(action) = id.and_then(|id| action_by_id.get(id).copied()) {
+                entry["action"] = action.clone();
+            }
+            if let Some(id) = entry["action"]["id"].as_str() {
+                attached_ids.insert(id.to_owned());
+            }
+        }
+        for action in &actions {
+            let already = match action["id"].as_str() {
+                Some(id) => attached_ids.contains(id),
+                None => owned.iter().any(|e| e["action"]["id"] == action["id"]),
+            };
+            if !already {
+                if let Some(id) = action["id"].as_str() {
+                    attached_ids.insert(id.to_owned());
+                }
+                owned.push(json!({
+                    "id": format!("action-{}", action["id"]),
+                    "kind": "action",
+                    "action": action.clone(),
+                }));
+            }
+        }
+        std::borrow::Cow::Owned(owned)
+    };
+    let (mut messages, models) = presentation::dialogue_with_models_and_tasks(&entries, tasks);
+    let reactions: Vec<Value> = array(&body, "reactions")
+        .into_iter()
+        .filter_map(|reaction| {
+            Some(json!({
+                "entry": reaction["entry"].as_i64()?,
+                "who": reaction["who"].as_str()?,
+                "emoji": reaction["emoji"].as_str()?,
+            }))
+        })
+        .collect();
+    let entry_by_id: HashMap<i64, &Value> = entries
+        .iter()
+        .filter_map(|entry| Some((entry["id"].as_i64()?, entry)))
+        .collect();
+    for message in &mut messages {
+        if !matches!(
+            message["role"].as_str(),
+            Some("user" | "assistant" | "file")
+        ) {
+            continue;
+        }
+        if let Some(id) = message["id"].as_i64().filter(|id| *id > 0)
+            && let Some(entry) = entry_by_id.get(&id)
+        {
+            let user = entry["kind"] == "user_message";
+            let origin = entry["origin"].as_str().unwrap_or("user");
+            if !user || origin == "user" {
+                message["entry"] = id.into();
+            }
+            message["origin"] = origin.into();
+            message["task_status"] = if !entry["task"]["status"].is_null() {
+                entry["task"]["status"].clone()
+            } else {
+                tasks
+                    .and_then(|map| {
+                        entry["task_id"]
+                            .as_str()
+                            .and_then(|id| map.get(id))
+                            .map(|task| task["status"].clone())
+                    })
+                    .unwrap_or(Value::Null)
+            };
+            if let Some(reply) = entry
+                .get("reply")
+                .filter(|value| !value.is_null())
+                .and_then(|value| crate::composition::MessageReply::from_value(value).ok())
+            {
+                message["reply"] = reply.value();
+            }
+            if let Some(mentions) = entry
+                .get("mentions")
+                .filter(|value| !value.is_null())
+                .and_then(|value| crate::composition::Mentions::from_value(value).ok())
+            {
+                message["mentions"] = mentions.value();
+            }
+            message["widgets_removed"] = (entry["widgets_removed"] == true).into();
+        }
+    }
+    let threads = array(&body, "threads");
+    let main_pending_approvals = body["main_pending_approvals"].as_u64().unwrap_or(0);
+    let (running_override, thinking_values) = match live_override {
+        Some((running, thinking)) => (Some(running), Some(thinking)),
+        None => (None, None),
+    };
+    let running = running_override
+        .or_else(|| body["replying"].as_bool())
+        .unwrap_or_else(|| {
+            array(&body, "tasks")
+                .iter()
+                .any(|t| t["status"] == "running")
+        });
+    let thinking_raw = thinking_values.unwrap_or_else(|| array(&body, "thinking"));
+    let thinking: Vec<(String, String, String)> = thinking_raw
+        .iter()
+        .map(|t| {
+            let text = |key: &str| t[key].as_str().unwrap_or("").to_owned();
+            (text("id"), text("bot_id"), text("step"))
+        })
+        .collect();
+    let plans: HashMap<String, Vec<crate::presentation::Step>> = thinking_raw
+        .iter()
+        .filter_map(|t| {
+            let plan: Vec<crate::presentation::Step> =
+                serde_json::from_value(t["plan"].clone()).ok()?;
+            (!plan.is_empty()).then(|| (t["id"].as_str().unwrap_or("").to_owned(), plan))
+        })
+        .collect();
+    // A run's newest event; a long quiet may mean it is stuck.
+    let heard = thinking
+        .iter()
+        .filter_map(|(task, ..)| {
+            let at = entries
+                .iter()
+                .rev()
+                .find(|entry| entry["task_id"] == task.as_str())?["created_at"]
+                .as_str()?;
+            let at = chrono::DateTime::parse_from_rfc3339(at).ok()?;
+            Some((task.clone(), at.timestamp_millis()))
+        })
+        .collect();
+    let messages = presentation::reply_bubbles(messages, &thinking, &models);
+    let queued =
+        serde_json::from_value::<Vec<crate::model::QueuedMessage>>(body["queued"].take()).ok();
+    let supplement = body["supplement_task"].as_str().map(str::to_owned);
+    let background =
+        serde_json::from_value::<Vec<crate::model::BackgroundRun>>(body["background"].take())
+            .unwrap_or_default();
+    let older = entries
+        .first()
+        .filter(|_| older_flag)
+        .and_then(|entry| entry["id"].as_i64());
+    let company_model = body["company_model"].take();
+    let private_thread = body["private_thread"].as_str().map(str::to_owned);
+    let virtual_browser = body
+        .get_mut("virtual_browser")
+        .map(Value::take)
+        .filter(|vb| vb.is_object() && vb["active"] == true);
+    let ui_fingerprint = {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        messages.len().hash(&mut h);
+        for message in &messages {
+            hash_json_value(message, &mut h);
+        }
+        queued.as_ref().map(Vec::len).hash(&mut h);
+        if let Some(queued) = &queued {
+            for item in queued {
+                item.task.hash(&mut h);
+                item.text.hash(&mut h);
+                item.has_attachments.hash(&mut h);
+            }
+        }
+        supplement.hash(&mut h);
+        background.len().hash(&mut h);
+        for run in &background {
+            run.task_id.hash(&mut h);
+            run.title.hash(&mut h);
+        }
+        threads.len().hash(&mut h);
+        for tab in &threads {
+            hash_json_value(tab, &mut h);
+        }
+        main_pending_approvals.hash(&mut h);
+        hash_json_value(&company_model, &mut h);
+        private_thread.hash(&mut h);
+        running.hash(&mut h);
+        older.hash(&mut h);
+        thinking.hash(&mut h);
+        let mut plans_hash = 0u64;
+        for (task, plan) in &plans {
+            let mut ph = std::collections::hash_map::DefaultHasher::new();
+            task.hash(&mut ph);
+            plan.hash(&mut ph);
+            plans_hash ^= ph.finish().rotate_left(9);
+        }
+        plans.len().hash(&mut h);
+        plans_hash.hash(&mut h);
+        reactions.len().hash(&mut h);
+        for reaction in &reactions {
+            hash_json_value(reaction, &mut h);
+        }
+        virtual_browser.is_some().hash(&mut h);
+        if let Some(vb) = &virtual_browser {
+            hash_json_value(vb, &mut h);
+        }
+        h.finish()
+    };
+    let mut entry_ids = HashSet::with_capacity(entries.len());
+    let mut entry_tasks = HashMap::new();
+    let mut user_retries = Vec::new();
+    let placeholder_scope = crate::composition::Scope::new(0, "p", None);
+    for entry in entries.iter() {
+        if let Some(id) = entry["id"].as_i64() {
+            entry_ids.insert(id);
+            if let Some(task) = entry["task_id"].as_str().filter(|task| !task.is_empty()) {
+                entry_tasks.entry(id).or_insert_with(|| task.to_owned());
+            }
+            if entry["kind"] == "user_message"
+                && entry["origin"]
+                    .as_str()
+                    .is_none_or(|origin| origin == "user")
+                && entry["sensitive"] != true
+                && entry
+                    .get("secret")
+                    .is_none_or(|secret| secret.is_null() || secret == false)
+                && let Ok(snapshot) =
+                    crate::composition::SendSnapshot::retry(placeholder_scope.clone(), entry)
+            {
+                user_retries.push(PreparedUserRetry {
+                    id,
+                    task_id: entry["task_id"].as_str().map(str::to_owned),
+                    widgets_removed: entry["widgets_removed"] == true,
+                    snapshot,
+                });
+            }
+        }
+    }
+    PreparedChat {
+        bot_id,
+        has_threads_array,
+        next_cursor,
+        #[cfg(test)]
+        entries: entries.into_owned(),
+        entry_ids,
+        entry_tasks,
+        user_retries,
+        actions,
+        messages,
+        reactions,
+        threads,
+        main_pending_approvals,
+        running,
+        thinking,
+        plans,
+        heard,
+        queued,
+        supplement,
+        background,
+        older,
+        chat_read_point,
+        company_model,
+        private_thread,
+        virtual_browser,
+        ui_fingerprint,
+    }
+}
+
+fn prepare_chat_from_body(mut body: Value) -> PreparedChat {
+    let mut take = |key: &str| match body.get_mut(key).map(Value::take) {
+        Some(Value::Array(values)) => values,
+        _ => Vec::new(),
+    };
+    let entries = take("entries");
+    let actions = take("actions");
+    let tasks: HashMap<String, Value> = body["tasks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|task| Some((task["id"].as_str()?.to_owned(), task.clone())))
+        .collect();
+    let older_flag = body["older"] == true;
+    let next_cursor = body["next_cursor"].as_i64().unwrap_or(0);
+    prepare_chat_from_parts(
+        &entries,
+        actions,
+        (!tasks.is_empty()).then_some(&tasks),
+        body,
+        None,
+        older_flag,
+        next_cursor,
+    )
+}
+
+fn chat_tab_missing_parts(
+    body_bot_id: Option<&str>,
+    has_threads_array: bool,
+    threads: &[Value],
+    bot: &str,
+    tab: &str,
+) -> bool {
+    tab != crate::composition::SHARED_CHAT_THREAD
+        && body_bot_id == Some(bot)
+        && has_threads_array
+        && !threads.iter().any(|thread| thread["id"] == tab)
+}
+
+fn apply_chat(
+    state: &mut State,
+    view: u64,
+    bot: String,
+    thread: Option<String>,
+    body: Value,
+    tx: &mut Tx,
+) -> bool {
+    if state.chat_view != view || state.selected.as_deref() != Some(&bot) || state.thread != thread
+    {
+        return false;
+    }
+    let prepared = prepare_chat_from_body(body);
+    apply_prepared_chat(state, view, bot, thread, prepared, tx)
+}
+
+fn apply_prepared_chat(
+    state: &mut State,
+    view: u64,
+    bot: String,
+    thread: Option<String>,
+    prepared: PreparedChat,
+    tx: &mut Tx,
+) -> bool {
+    if state.chat_view != view || state.selected.as_deref() != Some(&bot) || state.thread != thread
+    {
+        return false;
+    }
+    if let Some(tab) = thread.as_deref()
+        && chat_tab_missing_parts(
+            prepared.bot_id.as_deref(),
+            prepared.has_threads_array,
+            &prepared.threads,
+            &bot,
+            tab,
+        )
+        && !state
+            .pending
+            .get(&bot)
+            .is_some_and(|tabs| tabs.iter().any(|id| id == tab))
+    {
+        if state.recovering_main_chat {
+            return false;
+        }
+        state.recovering_main_chat = true;
+        state.chat_loading = true;
+        state.chat_read_error = None;
+        state.dispatch(Action::ReadMainAfterClosedTab {
+            bot,
+            tab: tab.into(),
+            view,
+        });
+        return true;
+    }
+    let first_load = state.chat_ui_fingerprint.is_none_or(|(v, _)| v != view);
+    let prev_divider = state.unread_divider_after;
+    let draft_key = state.draft_key();
+    let max_entry = crate::model::max_message_entry_id(&prepared.messages);
+    let mut reset_stale_seen = false;
+    if first_load {
+        if let Some(prev) = state.unread_divider_after
+            && !max_entry.is_some_and(|max| prev < max)
+        {
+            state.unread_divider_after = None;
+            reset_stale_seen = true;
+        }
+        let has_unread = state.pending_unread_divider
+            || prepared.chat_read_point.is_some()
+            || state.bots.iter().any(|b| {
+                b["id"] == bot
+                    && (b["unread"] == true || b["unread_cursor"].as_i64().unwrap_or(0) > 0)
+            });
+        state.pending_unread_divider = false;
+        if !reset_stale_seen && has_unread && state.unread_divider_after.is_none() {
+            state.unread_divider_after = state
+                .last_read_entries
+                .get(&draft_key)
+                .copied()
+                .filter(|&id| id > 0 && max_entry.is_some_and(|max| max > id))
+                .or_else(|| unread_fallback_after(&prepared.messages));
+        }
+    }
+    if let Some(max_id) = max_entry.or_else(|| {
+        prepared
+            .chat_read_point
+            .as_ref()
+            .map(|point| point.cursor)
+            .filter(|&cursor| cursor > 0)
+    }) {
+        let stale_seen = reset_stale_seen
+            || (first_load
+                && state
+                    .last_read_entries
+                    .get(&draft_key)
+                    .is_some_and(|&seen| seen > max_id));
+        state.record_last_read_for(draft_key, max_id, stale_seen);
+    }
+    let read_changed = state.chat_loading
+        || state.chat_read_error.is_some()
+        || state.unread_divider_after != prev_divider;
+    state.chat_loading = false;
+    state.chat_read_error = None;
+    state.chat_read_point = prepared.chat_read_point;
+    for action in &prepared.actions {
+        state.mail.follow_bot(action);
+    }
+    state.retry_sources.retain(|_, snapshot| {
+        snapshot
+            .source_entry
+            .is_some_and(|id| prepared.entry_ids.contains(&id))
+    });
+    if let Some(scope) = state.composition_scope()
+        && crate::composition::valid_id(&scope.conversation.bot, 128)
+        && (scope.conversation.thread.is_empty()
+            || crate::composition::valid_chat_thread(&scope.conversation.thread))
+    {
+        for retry in prepared.user_retries {
+            let id_key = retry.id.to_string();
+            if !state.retry_sources.contains_key(&id_key) || retry.widgets_removed {
+                let mut snapshot = retry.snapshot;
+                snapshot.scope = scope.clone();
+                if let Some(task) = retry.task_id {
+                    state.retry_sources.insert(id_key, snapshot.clone());
+                    state.retry_sources.insert(task, snapshot);
+                } else {
+                    state.retry_sources.insert(id_key, snapshot);
+                }
+            }
+        }
+    }
+    if state.queue_editor.as_ref().is_some_and(|edit| {
+        prepared
+            .queued
+            .as_deref()
+            .and_then(|messages| messages.iter().find(|message| message.task == edit.task))
+            .is_none_or(|message| message.text == edit.text.text && message.text != edit.expected)
+    }) {
+        state.queue_editor = None;
+    }
+    let changed = if state.chat_ui_fingerprint == Some((view, prepared.ui_fingerprint))
+        && state.messages.len() == prepared.messages.len()
+    {
+        read_changed
+    } else {
+        read_changed
+            || state.messages != prepared.messages
+            || state.queued_messages != prepared.queued
+            || state.supplement_task != prepared.supplement
+            || state.background != prepared.background
+            || state.threads != prepared.threads
+            || state.main_pending_approvals != prepared.main_pending_approvals
+            || state.company_conversation_model != prepared.company_model
+            || state.private_thread != prepared.private_thread
+            || state.running != prepared.running
+            || state.older != prepared.older
+            || state.thinking != prepared.thinking
+            || state.plans != prepared.plans
+            || state.reactions != prepared.reactions
+            || state.virtual_browser != prepared.virtual_browser
+    };
+    state.chat_ui_fingerprint = Some((view, prepared.ui_fingerprint));
+    state.reactions = prepared.reactions;
+    state.thinking = prepared.thinking;
+    state.plans = prepared.plans;
+    state.task_heard = prepared.heard;
+    state.replace_messages(prepared.messages);
+    state.queued_messages = prepared.queued;
+    state.supplement_task = prepared.supplement;
+    state.background = prepared.background;
+    state.threads = prepared.threads;
+    state.main_pending_approvals = prepared.main_pending_approvals;
+    if state.panel.as_deref() == Some("composer-model")
+        && state.company_conversation_model["policy_revision"]
+            != prepared.company_model["policy_revision"]
+    {
+        let path = state.providers_path(state.model_menu.target.as_deref());
+        if state.backend_session.is_some() {
+            state.read_chat_models(path, true);
+        }
+    }
+    state.company_conversation_model = prepared.company_model;
+    state.private_thread = prepared.private_thread;
+    state.virtual_browser = prepared.virtual_browser;
+    crate::view::panels::screen::sync_virtual_browser_metadata(state);
+    let was_running = state.running;
+    state.older = prepared.older;
+    state.running = prepared.running;
+    let ctx_path = crate::view::dev_context_path(&bot, thread.as_deref());
+    let latest_compact = state
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m["origin"] == "compact" && m["running"] != true)
+        .map(|m| m["id"].to_string());
+    let compact_changed = match (&latest_compact, state.last_seen_compact.get(&ctx_path)) {
+        (Some(id), Some(prev)) => id != prev,
+        (Some(_), None) => true,
+        (None, Some(_)) => true,
+        (None, None) => false,
+    };
+    if compact_changed {
+        match latest_compact {
+            Some(id) => {
+                state.last_seen_compact.insert(ctx_path.clone(), id);
+            }
+            None => {
+                state.last_seen_compact.remove(&ctx_path);
+            }
+        }
+        state.panel_cache.remove(&ctx_path);
+    } else if was_running && !state.running {
+        state.panel_cache.remove(&ctx_path);
+    }
+    if let Some(pending) = state.pending.get_mut(&bot) {
+        pending.retain(|id| !state.threads.iter().any(|t| t["id"] == id.as_str()));
+    }
+    let search_entry = state.search.location.as_ref().and_then(|loc| {
+        prepared
+            .entry_tasks
+            .get(&loc.entry_id)
+            .map(|task| json!({ "id": loc.entry_id, "task_id": task }))
+    });
+    changed | search::after_chat(state, search_entry.as_slice(), tx)
+}
+
+/// Fallback unread boundary when opening an unread Bot for the first time in a session (no prior
+/// client-side `last_read_entries` cursor): places the divider right before the unread assistant
+/// reply following the latest user message, or before the final assistant reply when earlier
+/// messages exist.
+fn unread_fallback_after(messages: &[Value]) -> Option<i64> {
+    let last_assistant = messages.iter().rposition(|m| m["role"] == "assistant")?;
+    messages[..last_assistant]
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "user")
+        .and_then(crate::model::message_entry_id)
+        .or_else(|| {
+            messages[..last_assistant]
+                .iter()
+                .rev()
+                .filter(|m| m["role"] != "changes")
+                .find_map(crate::model::message_entry_id)
+        })
+}
+
+fn apply_main_after_closed_tab(
+    state: &mut State,
+    view: u64,
+    bot: String,
+    tab: String,
+    result: Result<Value, String>,
+    tx: &mut Tx,
+) -> bool {
+    if state.chat_view != view
+        || state.selected.as_deref() != Some(&bot)
+        || state.thread.as_deref() != Some(&tab)
+        || !state.recovering_main_chat
+    {
+        return false;
+    }
+    state.recovering_main_chat = false;
+    match result {
+        Ok(body) => {
+            state.select_thread(None);
+            apply_chat(state, state.chat_view, bot, None, body, tx)
+        }
+        Err(error) => {
+            state.chat_loading = false;
+            state.chat_read_error = Some(error);
+            true
+        }
+    }
+}
+
+fn apply_search_page(
+    state: &mut State,
+    location: SearchLocation,
+    reply: Result<Option<Value>, String>,
+    tx: &mut Tx,
+) -> bool {
+    if state.search.location.as_ref() != Some(&location) {
+        return false;
+    }
+    state.search.reading_history = false;
+    match reply {
+        Ok(Some(body)) => {
+            let conversation = location.scope.conversation;
+            let view = state.chat_view;
+            apply_chat(
+                state,
+                view,
+                conversation.bot,
+                Some(conversation.thread).filter(|thread| !thread.is_empty()),
+                body,
+                tx,
+            )
+        }
+        Ok(None) => search::missing(state),
+        Err(error) => {
+            state.search.location = None;
+            state.error = Some(error);
+            true
+        }
+    }
+}
+
+fn apply_chat_models(
+    state: &mut State,
+    session: u32,
+    path: String,
+    read: u64,
+    value: Result<Value, String>,
+) -> bool {
+    if state.backend_session != Some(session)
+        || state.chat_model_reads.get(&path) != Some(&CatalogueRead::Pending(read))
+    {
+        return false;
+    }
+    match value {
+        Ok(value) => {
+            state.chat_model_reads.remove(&path);
+            state.panel_cache.insert(path, value);
+        }
+        Err(error) => {
+            state
+                .chat_model_reads
+                .insert(path, CatalogueRead::Failed(error));
+        }
+    }
+    true
+}
+
+pub fn apply_panel(state: &mut State, path: String, value: Result<Value, String>) -> bool {
+    use crate::view::panels::{OWNED_TEAMS_PAGE, active_page, owned_team_nodes_path};
+
+    if crate::view::panels::reads_owned_team_nodes(&path) {
+        if !matches!(active_page(state), Some(OWNED_TEAMS_PAGE | "team"))
+            || state
+                .hooks
+                .navigation()
+                .owned_team_settings(state)
+                .is_none_or(|id| owned_team_nodes_path(id) != path)
+        {
+            return false;
+        }
+        match value {
+            Ok(snapshot) => {
+                state.panel_cache.insert(path, snapshot);
+            }
+            Err(error) => {
+                state.panel_cache.remove(&path);
+                state.error = Some(error);
+            }
+        }
+        return true;
+    }
+    if crate::view::bot_details::preview::reads(&path) {
+        crate::view::bot_details::preview::answered(state, path, value);
+        return true;
+    }
+    {
+        let hooks = Arc::clone(&state.hooks);
+        if let Some(handled) = hooks.runtime().on_panel_reply(state, &path, &value) {
+            return handled;
+        }
+    }
+    if path == crate::view::connector_widget::TEAM_SETTINGS {
+        crate::view::connector_widget::saved_team_settings(state, value);
+        return true;
+    }
+    if crate::view::vault::replies(&path) {
+        return crate::view::vault::answered(state, &path, value);
+    }
+    if !state.hooks.runtime().panel_precheck(state, &path, &value) {
+        return false;
+    }
+    if path == crate::view::old_data::PATH {
+        state.old_data_due = value
+            .as_ref()
+            .is_ok_and(crate::view::old_data::working)
+            .then(|| Instant::now() + Duration::from_secs(2));
+        if value.is_err() {
+            return state.panel_cache.remove(&path).is_some();
+        }
+    }
+    if path == WAITING {
+        // A failed read keeps the cards (the server still refuses a decided action) and
+        // is asked again later, each time after twice the wait, up to a minute.
+        let Ok(value) = value else {
+            let failed = state.waiting_retry.map_or(0, |(_, failed)| failed) + 1;
+            state.waiting_retry = Some((Instant::now() + waiting_wait(failed), failed));
+            return false;
+        };
+        let next = crate::presentation::waiting(&value["actions"]);
+        if state.waiting != next {
+            state.waiting_batch_confirm = None;
+        }
+        state.waiting = next;
+        state.waiting_questions = crate::presentation::waiting_questions(&value["questions"]);
+        state.waiting_retry = None;
+        return true;
+    }
+    if path == USAGE_TODAY && state.usage_shown() {
+        state.usage.next_today = Some(Instant::now() + Duration::from_secs(5));
+    }
+    if let Some(handled) = apply_panel_usage(state, &path, &value) {
+        return handled;
+    }
+    if crate::model::development_readiness_read(&path) {
+        state.bot_details.reading.remove(&path);
+    }
+    if path.starts_with("/connectors?bot=") || crate::model::development_readiness_read(&path) {
+        match &value {
+            Ok(_) => state.bot_details.errors.remove(&path),
+            Err(error) => {
+                state.panel_cache.remove(&path);
+                state.bot_details.errors.insert(path, error.clone());
+                return true;
+            }
+        };
+    }
+    let page = active_page(state);
+    let active = panel_accepts(state, page, &path)
+        && (page != Some("providers")
+            || !path.starts_with("/providers")
+            || path == state.providers_page());
+    let token = {
+        let hooks = Arc::clone(&state.hooks);
+        hooks.runtime().before_panel_apply(state, &path, &value)
+    };
+    match value {
+        Ok(value) => {
+            apply_panel_ok(state, path, value, active, token);
+            true
+        }
+        Err(error) => apply_panel_err(state, path, error, active, token),
+    }
+}
+
+fn apply_panel_usage(state: &mut State, path: &str, value: &Result<Value, String>) -> Option<bool> {
+    if let Some((days, _, _)) = USAGE_RANGES.iter().find(|(_, _, route)| *route == path) {
+        if state.usage.days != *days {
+            return Some(false);
+        }
+        // Even unread, the request is over, so reopening the page asks again.
+        state.usage.pending = false;
+        if !state.usage_shown() {
+            return Some(false);
+        }
+        match value {
+            Ok(report) if report["days"] == *days && report["totals"].is_object() => {
+                state.usage.next_scan = (report["scanning"] == true)
+                    .then(|| Instant::now() + Duration::from_millis(1500));
+                state.usage.report = report.clone();
+                state.usage.error = None;
+            }
+            Ok(_) => state.usage.error = Some("无法读取用量报告。".into()),
+            Err(error) => state.usage.error = Some(error.clone()),
+        }
+        return Some(true);
+    }
+    if path == USAGE_STORAGE {
+        state.usage.storage_pending = false;
+        match value {
+            Ok(report) => {
+                state.usage.storage_error = None;
+                state.panel_cache.insert(path.to_owned(), report.clone());
+            }
+            Err(error) => state.usage.storage_error = Some(error.clone()),
+        }
+        return Some(true);
+    }
+    None
+}
+
+fn apply_panel_ok(
+    state: &mut State,
+    path: String,
+    value: Value,
+    active: bool,
+    token: Box<dyn std::any::Any>,
+) {
+    if crate::model::machine_cli_subscriptions(&value)
+        && let Some(computer) = path.strip_prefix("/providers?computer=")
+    {
+        refresh_provider_catalogues(state, Some(computer), &path);
+    }
+    if active && !state.hooks.runtime().panel_skips_panel_data(&path) {
+        state.panel_data = value.clone();
+    }
+    {
+        let hooks = Arc::clone(&state.hooks);
+        hooks.runtime().on_panel_ok_pre_cache(state, &path, &value);
+    }
+    if crate::view::space::page::memory_restore_answered(state, &path, &Ok(value.clone())) {
+        return;
+    }
+    crate::view::market::sheet::answered(state, &path);
+    let hooks = Arc::clone(&state.hooks);
+    let cached_default = match hooks.runtime().on_panel_ok(state, &path, value) {
+        Ok(()) => false,
+        Err(value) => {
+            let github_ci = crate::view::github_ci_read(&path);
+            let ci_path = github_ci.then(|| path.clone());
+            if crate::view::panels::routines::reads_runs(&path) {
+                state.routines.runs_errors.remove(&path);
+            }
+            if path == crate::view::panels::storage::BACKUPS {
+                state.backup_error = None;
+            }
+            state.panel_cache.insert(path.clone(), value);
+            if let Some(ci_path) = ci_path {
+                crate::view::changes::ci_answered(state, &ci_path, Instant::now());
+            }
+            true
+        }
+    };
+    hooks
+        .runtime()
+        .after_panel_ok(state, &path, cached_default, token);
+}
+
+fn apply_panel_err(
+    state: &mut State,
+    path: String,
+    error: String,
+    active: bool,
+    token: Box<dyn std::any::Any>,
+) -> bool {
+    if crate::view::space::page::memory_restore_answered(state, &path, &Err(error.clone())) {
+        return true;
+    }
+    if path == crate::view::panels::storage::BACKUPS {
+        state.backup_error = Some(error);
+        return true;
+    }
+    if path.starts_with("/memory/history?") {
+        state.panel_cache.insert(path, json!({"error": error}));
+        return true;
+    }
+    if crate::view::github_ci_read(&path) || crate::model::dev_workbench_read(&path) {
+        let github_ci = crate::view::github_ci_read(&path);
+        let ci_path = github_ci.then(|| path.clone());
+        state.panel_cache.insert(path, json!({"error":error}));
+        if let Some(ci_path) = ci_path {
+            crate::view::changes::ci_answered(state, &ci_path, Instant::now());
+        }
+        return true;
+    }
+    if crate::view::panels::routines::reads_runs(&path) {
+        state.panel_cache.remove(&path);
+        state.routines.runs_errors.insert(path, error);
+        return true;
+    }
+    {
+        let hooks = Arc::clone(&state.hooks);
+        if let Some(handled) = hooks.runtime().on_panel_err(state, &path, &error, active) {
+            return handled;
+        }
+    }
+    if path == crate::view::panels::providers::TEAM_SYNC_NODES {
+        return state.panel_cache.remove(&path).is_some();
+    }
+    if crate::model::reads_bot_bookmarks(&path) {
+        state.panel_cache.remove(&path);
+        return false;
+    }
+    if crate::model::is_providers_read(&path) {
+        let removed = state.panel_cache.remove(&path).is_some();
+        if !active {
+            return removed;
+        }
+        state.panel_data = Value::Null;
+    }
+    let removed = state.hooks.runtime().panel_err_removes_cache(&path)
+        && state.panel_cache.remove(&path).is_some();
+    if active
+        || state
+            .hooks
+            .runtime()
+            .panel_err_should_surface(state, &path, token.as_ref())
+        || crate::view::space::access::showing(state, &path)
+        || crate::view::market::sheet::reads(state, &path)
+    {
+        state.error = Some(error);
+        true
+    } else {
+        removed
+    }
+}
+
+fn apply_sent(
+    state: &mut State,
+    key: String,
+    sent: String,
+    attachment_ids: Vec<String>,
+    snapshot: crate::composition::SendSnapshot,
+    tx: &mut Tx,
+) -> bool {
+    state.composition.sent(&snapshot);
+    if let Some(repos) = state.draft_repositories.get_mut(&key) {
+        repos.retain(|repo| {
+            !snapshot
+                .original_text
+                .contains(&format!("https://github.com/{repo}"))
+        });
+    }
+    if let Some(files) = state.draft_attachments.get_mut(&key) {
+        files.retain(|file| {
+            !file["id"]
+                .as_str()
+                .is_some_and(|id| attachment_ids.iter().any(|sent| sent == id))
+        });
+    }
+    *state.attachment_revisions.entry(key.clone()).or_default() += 1;
+    let now = if state.draft_key() == key {
+        state.composer.text.clone()
+    } else {
+        state.drafts.get(&key).cloned().unwrap_or_default()
+    };
+    let mut remaining = now
+        .strip_prefix(&sent)
+        .map(|s| s.trim_start().to_owned())
+        .unwrap_or(now);
+    if let Some(edit) = state
+        .editing_turn
+        .as_ref()
+        .is_some_and(|edit| {
+            edit.conversation == snapshot.scope.conversation
+                && snapshot.replaces.as_deref() == Some(edit.task.as_str())
+        })
+        .then(|| state.editing_turn.take())
+        .flatten()
+    {
+        let _ = state
+            .composition
+            .set_mentions(edit.conversation.clone(), edit.saved_references.mentions);
+        let _ = state
+            .composition
+            .set_reply(edit.conversation, edit.saved_references.reply);
+        if remaining.is_empty() && !edit.saved_text.is_empty() {
+            remaining = edit.saved_text;
+        }
+    }
+    state.drafts.insert(key.clone(), remaining.clone());
+    if state.draft_key() == key {
+        state.composer = TextEdit::new(remaining);
+        tx.scroll_to_bottom("chat-scroll");
+    }
+    // The worker never automatically retries a write; the same signature keeps its ID.
+    true
+}
+
+fn apply_mention_files(
+    state: &mut State,
+    scope: crate::composition::Scope,
+    path: String,
+    read: u64,
+    reply: Result<Value, String>,
+) -> bool {
+    if state.composition_scope().as_ref() != Some(&scope) || state.mention_read != read {
+        return false;
+    }
+    state.mention_loading = false;
+    let (entries, error) = match reply {
+        Ok(value) => (array(&value, "entries"), None),
+        Err(error) => (vec![], Some(error)),
+    };
+    state.mention_listing = Some(crate::composition::WorkspaceListing {
+        scope,
+        path,
+        entries,
+        error,
+    });
+    true
+}
+
+fn apply_unsent(
+    state: &mut State,
+    scope: crate::composition::Scope,
+    text: String,
+    references: crate::composition::References,
+) -> bool {
+    // Kept per conversation, without clobbering references already chosen for a new draft.
+    let at = scope.conversation.clone();
+    let current = state.composition.references(&at);
+    let restore = if current.mentions.is_none() && references.mentions.is_some() {
+        state
+            .composition
+            .set_mentions(at.clone(), references.mentions)
+    } else {
+        Ok(())
+    }
+    .and_then(|_| {
+        if current.reply.is_none() && references.reply.is_some() {
+            state.composition.set_reply(at.clone(), references.reply)
+        } else {
+            Ok(())
+        }
+    });
+    if let Err(error) = restore {
+        state.error = Some(error);
+    }
+    let key = if at.thread.is_empty() {
+        at.bot.clone()
+    } else {
+        format!("{}#{}", at.bot, at.thread)
+    };
+    // Match by conversation key rather than session so disconnect/reconnect still restores
+    // into the live composer instead of being overwritten by saved(state) on reconnect.
+    if state.draft_key() != key {
+        // Another conversation is open: the words wait in their own one's draft.
+        let draft = state.drafts.entry(key).or_default();
+        *draft = if draft.trim().is_empty() {
+            text
+        } else {
+            format!("{}\n\n{text}", draft.trim_end())
+        };
+        return false;
+    }
+    state.ask_in_composer(&text);
+    true
+}
+
+fn apply_turn_forgot(state: &mut State, scope: crate::composition::Scope, task: String) -> bool {
+    if state.backend_session.or(state.fixture.then_some(0)) == Some(scope.session) {
+        state
+            .panel_cache
+            .remove(&crate::model::bookmarks_path(&scope.conversation.bot));
+    }
+    if state.composition_scope().as_ref() != Some(&scope) {
+        return false;
+    }
+    let removed = state
+        .messages
+        .iter()
+        .filter(|message| message["task_id"] == task)
+        .flat_map(presentation::entry_ids)
+        .collect::<HashSet<_>>();
+    let before = state.messages.len();
+    state.messages.retain(|message| message["task_id"] != task);
+    if before != state.messages.len() {
+        state.message_keys_revision = state.message_keys_revision.wrapping_add(1);
+        state.sync_message_keys();
+        state.chat_ui_fingerprint = None;
+    }
+    let reactions_before = state.reactions.len();
+    state.reactions.retain(|reaction| {
+        !reaction["entry"]
+            .as_i64()
+            .is_some_and(|entry| removed.contains(&entry))
+    });
+    if reactions_before != state.reactions.len() {
+        state.chat_ui_fingerprint = None;
+    }
+    state.retry_sources.retain(|key, snapshot| {
+        key != &task
+            && !snapshot
+                .source_entry
+                .is_some_and(|entry| removed.contains(&entry))
+    });
+    true
+}
+
+fn apply_drafts(
+    state: &mut State,
+    scope: AttachmentScope,
+    revision: u64,
+    read: u64,
+    reply: Result<Vec<Value>, String>,
+) -> bool {
+    if state.backend_session != Some(scope.session)
+        || state.attachment_reads.get(&scope.key) != Some(&read)
+    {
+        return false;
+    }
+    match reply {
+        Ok(files) => {
+            if state
+                .attachment_revisions
+                .get(&scope.key)
+                .copied()
+                .unwrap_or(0)
+                == revision
+            {
+                // This is the complete server list for the conversation. A missing item
+                // was removed or sent elsewhere. Local mutations bump the revision above.
+                state.draft_attachments.insert(scope.key.clone(), files);
+            }
+            state.attachment_ready.insert(scope.key.clone());
+            state.attachment_errors.remove(&scope.key);
+        }
+        Err(error) => {
+            state.attachment_ready.remove(&scope.key);
+            state.attachment_errors.insert(scope.key, error);
+        }
+    }
+    true
+}
+
+fn apply_uploaded(
+    state: &mut State,
+    scope: AttachmentScope,
+    key: String,
+    reply: Result<Value, String>,
+) -> bool {
+    if state.backend_session != Some(scope.session) {
+        return false;
+    }
+    if let Some(pending) = state.uploads.get_mut(&scope.key) {
+        pending.retain(|file| file.key != key);
+    }
+    let uploaded = reply.is_ok();
+    match reply {
+        Ok(file) => {
+            let files = state
+                .draft_attachments
+                .entry(scope.key.clone())
+                .or_default();
+            if let Some(existing) = files.iter_mut().find(|draft| draft["id"] == file["id"]) {
+                *existing = file;
+            } else {
+                files.push(file);
+            }
+            *state
+                .attachment_revisions
+                .entry(scope.key.clone())
+                .or_default() += 1;
+            state.attachment_errors.remove(&scope.key);
+        }
+        Err(error) => {
+            state
+                .attachment_errors
+                .insert(scope.key.clone(), error.clone());
+            if state.draft_key() == scope.key {
+                state.error = Some(error);
+            }
+        }
+    }
+    // A message too long for words is in its file now: a line pointing there goes instead.
+    if let Some((_, origin)) = state
+        .long_send
+        .get(&scope.key)
+        .is_some_and(|(long, _)| *long == key)
+        .then(|| state.long_send.remove(&scope.key))
+        .flatten()
+        && uploaded
+    {
+        let line = genmubot_client_core::i18n::t(
+            "内容太长，全文放在附件 {0} 里，请看附件。",
+            &[crate::model::LONG_MESSAGE_FILE],
+        );
+        if state.attachment_scope().as_ref() == Some(&scope) {
+            state.composer = rune::TextEdit::new(line);
+            state.composer_edited();
+            state.send_with(origin);
+        } else {
+            // Its conversation was left meanwhile: the line waits there with the file,
+            // for Send, rather than the words going up a second time.
+            state.drafts.insert(scope.key.clone(), line);
+        }
+    }
+    true
+}
+
+fn apply_attachment_removed(
+    state: &mut State,
+    scope: AttachmentScope,
+    id: String,
+    reply: Result<Value, String>,
+) -> bool {
+    if state.backend_session != Some(scope.session) {
+        return false;
+    }
+    if let Some(removing) = state.removing_attachments.get_mut(&scope.key) {
+        removing.remove(&id);
+    }
+    match reply {
+        Ok(_) => {
+            if let Some(files) = state.draft_attachments.get_mut(&scope.key) {
+                files.retain(|file| file["id"] != id);
+            }
+            *state
+                .attachment_revisions
+                .entry(scope.key.clone())
+                .or_default() += 1;
+        }
+        Err(error) => {
+            state
+                .attachment_errors
+                .insert(scope.key.clone(), error.clone());
+            if state.draft_key() == scope.key {
+                state.error = Some(error);
+            }
+        }
+    }
+    true
+}
+
+fn apply_cat_claimed(state: &mut State, session: u32, bot: Value) -> bool {
+    if state.backend_session != Some(session) {
+        return false;
+    }
+    let Some(id) = bot["id"].as_str().map(str::to_owned) else {
+        return false;
+    };
+    state.characters.arrive(bot.clone());
+    if let Some(existing) = state.bots.iter_mut().find(|item| item["id"] == id) {
+        *existing = bot;
+    } else {
+        state.bots.push(bot);
+    }
+    if state.selected.as_deref() != Some(&id) {
+        state.select_bot(id);
+    }
+    if let Some(question) = state.cat_question.take() {
+        state.ask_in_composer(&question);
+    }
+    true
+}
+
+fn apply_room_saved(state: &mut State, session: u32, room: Value) -> bool {
+    if state.backend_session != Some(session) {
+        return false;
+    }
+    let Some(id) = room["id"].as_str().map(str::to_owned) else {
+        return false;
+    };
+    let mut present = false;
+    if let Some(bot) = state.bots.iter_mut().find(|bot| bot["id"] == id) {
+        if room["members"].is_array() {
+            *bot = room;
+        } else if let Some(fields) = room.as_object() {
+            for (key, value) in fields {
+                bot[key] = value.clone();
+            }
+        }
+        present = true;
+    } else if room["members"].is_array() {
+        state.bots.push(room);
+        present = true;
+    }
+    let mut changed = present;
+    if state.panel.as_deref() == Some("room") {
+        state.room = Default::default();
+        state.panel = None;
+        if present && state.selected.as_deref() != Some(&id) {
+            state.select_bot(id);
+        }
+        changed = true;
+    }
+    changed
+}
+
+fn apply_room_mode_saved(state: &mut State, session: u32, id: String, mode: String) -> bool {
+    if state.backend_session != Some(session) {
+        return false;
+    }
+    if let Some(bot) = state.bots.iter_mut().find(|bot| bot["id"] == id) {
+        bot["room_mode"] = json!(mode);
+        true
+    } else {
+        false
+    }
+}
+
+fn apply_company_model_saved(state: &mut State, session: u32, model: Value) -> bool {
+    if state.backend_session != Some(session) {
+        return false;
+    }
+    let bot = state.bots.iter_mut().find(|bot| bot["id"] == model["bot"]);
+    let shared = bot.as_ref().is_some_and(|bot| bot["team"].is_object());
+    if model["thread"].is_null() || shared {
+        let Some(bot) = bot else {
+            return false;
+        };
+        if model["available"] == true {
+            for field in ["provider", "vendor", "model", "effort", "speed"] {
+                bot[field] = model[field].clone();
+            }
+        }
+        if state.company_conversation_model["bot"] == model["bot"]
+            && (shared || state.company_conversation_model["overridden"] != true)
+        {
+            let thread = state.company_conversation_model["thread"].clone();
+            let mut synced = model.clone();
+            synced["thread"] = thread;
+            state.company_conversation_model = synced;
+            state.chat_ui_fingerprint = None;
+        }
+        bot["company_model"] = model;
+    } else if model["bot"].as_str() == state.selected.as_deref()
+        && model["thread"].as_str() == Some(state.thread.as_deref().unwrap_or_default())
+    {
+        state.company_conversation_model = model;
+        state.chat_ui_fingerprint = None;
+    } else {
+        return false;
+    }
+    true
+}
+
+fn apply_bot_saved(
+    state: &mut State,
+    session: u32,
+    bot: String,
+    value: Value,
+    avatar_saved: bool,
+) -> bool {
+    if state.backend_session != Some(session) || value["id"] != bot {
+        return false;
+    }
+    if let Some(current) = state.bots.iter_mut().find(|current| current["id"] == bot) {
+        let source_changed = model_source_changed(current, &value);
+        for key in [
+            "provider",
+            "vendor",
+            "model",
+            "effort",
+            "speed",
+            "can_change_provider",
+            "provider_change_blocked_reason",
+        ] {
+            if let Some(saved) = value.get(key) {
+                current[key] = saved.clone();
+            }
+        }
+        if source_changed && state.selected.as_deref() == Some(&bot) {
+            for thread in state.threads.iter_mut().filter_map(Value::as_object_mut) {
+                thread.remove("model");
+            }
+            state.chat_ui_fingerprint = None;
+        }
+        if avatar_saved {
+            for key in [
+                "avatar_emoji",
+                "avatar_shape",
+                "avatar_angle",
+                "avatar_material",
+                "avatar_body",
+                "avatar_face",
+            ] {
+                if let Some(saved) = value.get(key) {
+                    current[key] = saved.clone();
+                }
+            }
+        }
+    }
+    if avatar_saved && state.bot_details.bot.as_deref() == Some(&bot) {
+        state.bot_details.avatar_editing = false;
+    }
+    true
+}
+
+fn apply_tab_model_saved(
+    state: &mut State,
+    session: u32,
+    bot: String,
+    thread: String,
+    model: Value,
+) -> bool {
+    if state.backend_session != Some(session) || state.selected.as_deref() != Some(&bot) {
+        return false;
+    }
+    if let Some(current) = state
+        .threads
+        .iter_mut()
+        .find(|current| current["id"] == thread)
+    {
+        current["model"] = model;
+    } else {
+        state
+            .threads
+            .push(serde_json::json!({"id": thread, "title": "", "model": model}));
+    }
+    state.chat_ui_fingerprint = None;
+    true
+}
+
+fn sort_threads(threads: &mut [Value]) {
+    threads.sort_by(|a, b| {
+        (a["pinned"] != true)
+            .cmp(&(b["pinned"] != true))
+            .then_with(|| {
+                a["created_at"]
+                    .as_str()
+                    .unwrap_or("")
+                    .cmp(b["created_at"].as_str().unwrap_or(""))
+            })
+    });
+}
+
+fn apply_thread_meta_saved(
+    state: &mut State,
+    session: u32,
+    bot: String,
+    thread: String,
+    value: Value,
+) -> bool {
+    if state.backend_session != Some(session) {
+        return false;
+    }
+    let update = |entry: &mut Value| {
+        for field in ["title", "custom_title", "pinned", "created_at"] {
+            if let Some(v) = value.get(field) {
+                entry[field] = v.clone();
+            }
+        }
+    };
+    if let Some(target_bot) = state.bots.iter_mut().find(|b| b["id"] == bot)
+        && let Some(threads) = target_bot["threads"].as_array_mut()
+    {
+        if let Some(entry) = threads.iter_mut().find(|t| t["id"] == thread) {
+            update(entry);
+        }
+        sort_threads(threads);
+    }
+    if state.selected.as_deref() == Some(&bot) {
+        if let Some(entry) = state.threads.iter_mut().find(|t| t["id"] == thread) {
+            update(entry);
+        }
+        sort_threads(&mut state.threads);
+        if state
+            .thread_rename
+            .as_ref()
+            .is_some_and(|(id, _)| id == &thread)
+        {
+            state.thread_rename = None;
+        }
+        state.chat_ui_fingerprint = None;
+    }
+    true
+}
+
+fn apply_provider_saved(
+    state: &mut State,
+    session: u32,
+    id: String,
+    operation: String,
+    new_vendor: bool,
+    computer: Option<String>,
+    code_job: Option<String>,
+) -> bool {
+    if state.backend_session != Some(session) {
+        return false;
+    }
+    if matches!(
+        operation.as_str(),
+        "choices" | "vendor-save" | "vendor-delete" | "sync-key"
+    ) {
+        let settings = crate::model::providers_on(computer.as_deref());
+        refresh_provider_catalogues(state, computer.as_deref(), &settings);
+    }
+    if operation == "sync-key" {
+        state
+            .edits
+            .insert(format!("vendor-sync-done-{id}"), TextEdit::new("1"));
+    } else if state.providers_computer == computer {
+        if operation == "code" {
+            if let Some(job) = code_job {
+                provider_actions::code_saved(state, &id, &job);
+            }
+        } else {
+            provider_actions::apply_saved(state, &id, &operation, new_vendor);
+        }
+    }
+    true
+}
+
+fn apply_thread_closed(
+    state: &mut State,
+    session: u32,
+    target: crate::composition::Conversation,
+) -> bool {
+    if state.backend_session != Some(session) {
+        return false;
+    }
+    if state
+        .closing_thread
+        .as_ref()
+        .is_some_and(|scope| scope.session == session && scope.conversation == target)
+    {
+        state.closing_thread = None;
+        if state.panel.as_deref() == Some(crate::view::CLOSE_THREAD_PANEL) {
+            state.panel = None;
+        }
+    }
+    let key = target.key();
+    state.composition.close(&target);
+    let model_target = ModelTarget {
+        bot: target.bot.clone(),
+        thread: Some(target.thread.clone()),
+    };
+    state.model_changes.remove(&model_target);
+    state.pending_composer_speeds.remove(&model_target);
+    state.draft_attachments.remove(&key);
+    state.uploads.remove(&key);
+    state.attachment_ready.remove(&key);
+    state.attachment_errors.remove(&key);
+    state.removing_attachments.remove(&key);
+    state.attachment_reads.remove(&key);
+    *state.attachment_revisions.entry(key.clone()).or_default() += 1;
+    if let Some(target_bot) = state.bots.iter_mut().find(|b| b["id"] == target.bot)
+        && let Some(threads) = target_bot["threads"].as_array_mut()
+    {
+        threads.retain(|tab| tab["id"] != target.thread);
+    }
+    if state.thread_of.get(&target.bot) == Some(&target.thread) {
+        state.thread_of.remove(&target.bot);
+    }
+    if state.selected.as_deref() == Some(target.bot.as_str()) {
+        state.threads.retain(|tab| tab["id"] != target.thread);
+        if state
+            .thread_rename
+            .as_ref()
+            .is_some_and(|(id, _)| id == &target.thread)
+        {
+            state.thread_rename = None;
+        }
+        if state.thread.as_deref() == Some(target.thread.as_str()) {
+            state.select_thread(None);
+        }
+        state.chat_ui_fingerprint = None;
+    }
+    state.drafts.remove(&key);
+    state
+        .panel_cache
+        .remove(&crate::model::bookmarks_path(&target.bot));
+    if let Some(pending) = state.pending.get_mut(&target.bot) {
+        pending.retain(|id| id != &target.thread);
+    }
+    true
+}
+
+fn apply_preferences(state: &mut State, session: u32, value: Value) -> bool {
+    // poll already validated this session and handled any change of workbench or server.
+    // Bind restored mail before the first poll can mistake it for an old session.
+    let new_mail_session = state.mail.set_session(session);
+    state.mail.restore_drafts(&value["mailDrafts"]);
+    state.mail.restore_cache(&value["mailCache"]);
+    if new_mail_session {
+        state.mail.refresh();
+    }
+    state.selection_explicitly_cleared = value["selectionCleared"] == true;
+    let mut shared = genmubot_client_core::workbench_preferences(&saved(&State::default()));
+    if let (Some(shared), Some(values)) = (
+        shared.as_object_mut(),
+        genmubot_client_core::workbench_preferences(&value).as_object(),
+    ) {
+        shared.extend(values.clone());
+    }
+    apply_shared_preferences(state, &shared);
+    state.drafts = value["drafts"]
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.into())))
+                .collect()
+        })
+        .unwrap_or_default();
+    state.pending = value["pending"]
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        v.as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|id| id.as_str().map(str::to_owned))
+                            .take(20)
+                            .collect(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    restore_owner_bar(state, &value["ownerBar"]);
+    if let Some(hidden) = value.get("usageEdgeHidden") {
+        restore_usage_edge_hidden(state, hidden);
+    }
+    state.selection_bar = match value["selectionBar"].as_array() {
+        Some(picks) => crate::view::selection_bar::one_ask(
+            picks
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|id| id.len() <= 200)
+                .map(str::to_owned)
+                .take(20)
+                .collect(),
+        ),
+        None => crate::view::selection_bar::defaults(),
+    };
+    // A new name: every device kept `usageWide` false while narrow was the default.
+    state.usage.wide = value["usageNarrow"] != true;
+    state.folded_groups = value["foldedGroups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|id| !id.is_empty() && id.len() <= 200)
+        .take(200)
+        .map(str::to_owned)
+        .collect();
+    state.thread_of = value["threadOf"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(bot, value)| {
+            let thread = value.as_str()?;
+            (!thread.is_empty()
+                && thread.len() <= 64
+                && thread
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'))
+            .then(|| (bot.clone(), thread.to_owned()))
+        })
+        .collect();
+    let previous_selection = state
+        .snapshot_preview
+        .then(|| (state.selected.clone(), state.thread.clone()));
+    state.selected = None;
+    state.thread = None;
+    if !state.selection_explicitly_cleared
+        && let Some(id) = value["selected"].as_str()
+        && !crate::view::quota::sleeping(state, id)
+    {
+        state.selected = Some(id.into());
+        state.thread = state.thread_of.get(id).cloned();
+        let view = state.begin_chat_view();
+        state
+            .actions
+            .push(Action::SelectBot(id.into(), state.thread.clone(), view));
+    }
+    if let Some((prev_selected, prev_thread)) = previous_selection
+        && (state.selected != prev_selected || state.thread != prev_thread)
+    {
+        state.clear_messages();
+        state.threads.clear();
+    }
+    state.composer = TextEdit::new(
+        state
+            .drafts
+            .get(&state.draft_key())
+            .cloned()
+            .unwrap_or_default(),
+    );
+    true
+}
+
+/// Session resets preserve unfinished work until the authenticated owner+primary
+/// is known. A different scope must start with no previous account's business data.
+fn reset_business_state(state: &mut State) {
+    #[cfg(any(test, target_os = "ios", target_os = "android"))]
+    retire_dictation(state);
+    state.edits.clear();
+    state.mail = Default::default();
+    state.composition = Default::default();
+    crate::view::bot_details::clear(state);
+    state.routines = Default::default();
+    crate::view::panels::screen::clear(state);
+    state.virtual_browser = None;
+    state.chat_side_tab = crate::model::ChatSideTab::Overview;
+    state.new_bot_look = Default::default();
+    state.bot_menu = Default::default();
+    state.model_menu = Default::default();
+    state.model_changes.clear();
+    state.pending_computer_moves.clear();
+    state.pending_composer_speeds.clear();
+    state.chat_model_reads.clear();
+    state.company_conversation_model = Value::Null;
+    state.room = Default::default();
+    state.repositories = Default::default();
+    state.island_dock = Default::default();
+    state.stage = Default::default();
+    {
+        let hooks = Arc::clone(&state.hooks);
+        hooks.runtime().on_business_reset(state);
+    }
+    state.content = None;
+    state.content_status = None;
+    state.content_link = None;
+    state.boot = Value::Null;
+    state.bots.clear();
+    state.waiting.clear();
+    state.waiting_questions.clear();
+    state.waiting_batch_confirm = None;
+    state.waiting_retry = None;
+    state.groups.clear();
+    state.islands.clear();
+    state.selected = None;
+    state.thread = None;
+    state.thread_of.clear();
+    state.composer = TextEdit::new("");
+    state.long_send.clear();
+    state.editing_turn = None;
+    state.drafts.clear();
+    state.last_read_entries.clear();
+    state.collapsed_code.clear();
+    state.draft_repositories.clear();
+    state.pending.clear();
+    state.search = Default::default();
+    state.local_chats = Default::default();
+    state.usage = Default::default();
+    state.market = Default::default();
+    state.space = Default::default();
+    state.documents.clear();
+    state.opening.clear();
+    state.pages.clear();
+    state.grid = Default::default();
+    state.quota = Default::default();
+    crate::view::panels::connections::reset_session(state);
+    state.plan_mode.clear();
+    state.clear_messages();
+    state.threads.clear();
+    state.reactions.clear();
+    state.retry_sources.clear();
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    crate::desktop::content::invalidate();
+    // Preserve the live downloads Api handle that `Event::ContentSession` just installed before
+    // `Event::Preferences` calls `reset_business_state`; `apply_session_reset` and
+    // `OwnedTeamChanged` call `downloads::invalidate()` when a session actually ends.
+    crate::desktop::downloads::cancel_pending();
+    crate::desktop::downloads::clear_thumbs();
+    crate::mail_operations::invalidate();
+    state.file_picker = None;
+    state.offload_jobs.clear();
+    presentation::clear_gmail_preview_cache();
+    crate::view::clear_render_caches();
+    state.artwork.borrow_mut().clear();
+    crate::view::bot_pulls::reset(state);
+    state.message_menu = None;
+    state.context_menu = None;
+    state.text_menu = None;
+    state.menu_at = None;
+    state.menu_over = None;
+    state.selection = None;
+    state.panel = None;
+    state.panel_data = Value::Null;
+    state.panel_cache.clear();
+    state.providers_computer = None;
+    state.providers_computers_checked = None;
+    state.connector_widgets = Default::default();
+    state.preview_polls = Default::default();
+    state.dev_overview = Default::default();
+    state.changes = Default::default();
+    state.handoff_in_flight = None;
+    state.handoff_is_fork = false;
+    state.last_seen_compact.clear();
+    state.notice = None;
+    state.actions.clear();
+    state.error = None;
+}
+
+/// Apply only untouched fields from the primary; an in-flight local edit keeps its value.
+fn shared_preference_changes(current: &Value, expected: &Value, remote: &Value) -> Value {
+    let mut changes = serde_json::Map::new();
+    for (key, value) in genmubot_client_core::workbench_preferences(remote)
+        .as_object()
+        .unwrap()
+    {
+        if current
+            .get(key)
+            .zip(expected.get(key))
+            .is_some_and(|(current, expected)| {
+                genmubot_client_core::workbench_preference_equal(current, expected)
+            })
+            && current.get(key).is_none_or(|current| {
+                !genmubot_client_core::workbench_preference_equal(current, value)
+            })
+            && !(key == "theme" && current["themeMode"] == "system")
+        {
+            changes.insert(key.clone(), value.clone());
+        }
+    }
+    Value::Object(changes)
+}
+
+/// Which of the avatar menu's pages are keys on the bar is this device's own choice: a phone
+/// has no bar, and a key the primary hands every device would stop an older app connecting.
+pub(crate) fn restore_owner_bar(state: &mut State, saved: &Value) {
+    state.owner_bar = match saved.as_array() {
+        Some(pages) => pages
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|id| crate::view::OWNER_ENTRIES.iter().any(|e| e.0 == *id))
+            .map(str::to_owned)
+            .collect(),
+        None => State::default().owner_bar,
+    };
+}
+
+pub(crate) fn restore_usage_edge_hidden(state: &mut State, saved: &Value) {
+    let mut hidden = Vec::new();
+    if let Some(entries) = saved.as_array() {
+        for entry in entries.iter().filter_map(Value::as_str) {
+            if !entry.is_empty()
+                && entry.len() <= 120
+                && !entry.chars().any(char::is_control)
+                && !hidden.iter().any(|existing| existing == entry)
+            {
+                hidden.push(entry.to_owned());
+                if hidden.len() >= 64 {
+                    break;
+                }
+            }
+        }
+    }
+    state.usage_edge_hidden = hidden;
+}
+
+pub(crate) fn apply_shared_preferences(state: &mut State, value: &Value) {
+    if let Some(value) = value.get("composerHeight") {
+        state.composer_height = value
+            .as_f64()
+            .filter(|height| (34.0..=4000.0).contains(height))
+            .map(|height| height as f32);
+    }
+    if value.get("projectUpdateRepos").is_some() {
+        state.repositories.chosen =
+            crate::view::repositories::restore(&value["projectUpdateRepos"]);
+    }
+    if let Some(count) = value.get("projectUpdateCount") {
+        state.repositories.pr_count = count
+            .as_u64()
+            .filter(|count| (1..=100).contains(count))
+            .map(|count| count as u8);
+    }
+    if value.get("dockColumns").is_some() {
+        state.island_dock.layout = crate::view::island_dock::Layout::restore(&value["dockColumns"]);
+    }
+    if value.get("dockSecondWidth").is_some() || value.get("dockHeights").is_some() {
+        let current = saved(state);
+        state.island_dock.layout.restore_sizes(
+            value
+                .get("dockSecondWidth")
+                .unwrap_or(&current["dockSecondWidth"]),
+            value.get("dockHeights").unwrap_or(&current["dockHeights"]),
+        );
+    }
+    if value.get("dockPanel").is_some() {
+        state.island_dock.panel = crate::view::island_dock::PanelBox::restore(&value["dockPanel"]);
+    }
+    if let Some(order) = value.get("islandOrder") {
+        state.island_dock.order = order
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|id| !id.is_empty() && id.len() <= 200)
+            .take(26)
+            .map(str::to_owned)
+            .collect();
+    }
+    if let Some(value) = value.get("theme") {
+        state.dark = value == "dark";
+    }
+    if let Some(folder) = value.get("downloadFolder").and_then(Value::as_str) {
+        state.download_folder = folder.into();
+    }
+    if let Some(value) = value.get("developerMode") {
+        state.developer = value == "on";
+        if !state.developer {
+            crate::view::bot_pulls::dismiss(state);
+        }
+    }
+    if let Some(value) = value.get("glassMode") {
+        state.glass_mode = value.as_str().unwrap_or("flow").into();
+    }
+    if let Some(value) = value.get("glassColors") {
+        state.glass_colors = value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .take(2)
+            .collect();
+    }
+    if let Some(value) = value.get("glassSolid") {
+        state.glass_solid = value.as_str().unwrap_or("#ffffff").into();
+    }
+    if let Some(value) = value.get("glassClay") {
+        state.glass_clay = value.as_str().unwrap_or("sky").into();
+    }
+    if let Some(value) = value.get("glassTint") {
+        state.glass_tint = value.as_f64().unwrap_or(30.0).clamp(0.0, 100.0) as f32;
+    }
+    if let Some(value) = value.get("fontSize") {
+        state.font_size = value.as_f64().unwrap_or(14.0).clamp(12.0, 18.0) as f32;
+    }
+    if let Some(value) = value.get("uiSize") {
+        state.ui_size = value
+            .as_f64()
+            .unwrap_or(crate::model::UI_SIZE as f64)
+            .clamp(80.0, 130.0) as f32;
+    }
+    if let Some(value) = value.get("avatarsOwner") {
+        state.avatars_owner = value.as_bool().unwrap_or(true);
+    }
+    if let Some(value) = value.get("avatarsBot") {
+        state.avatars_bot = value.as_bool().unwrap_or(true);
+    }
+    if let Some(value) = value.get("notify") {
+        state.notify = value == "on";
+    }
+    if let Some(value) = value.get("notificationPreview") {
+        state.notification_preview = value == true;
+    }
+    if let Some(value) = value.get("send") {
+        state.send_key = value.as_str().unwrap_or("enter").into();
+    }
+    if let Some(value) = value.get("themeMode") {
+        state.theme_mode = value.as_str().unwrap_or("system").into();
+    }
+    if let Some(language) = value.get("language").and_then(Value::as_str) {
+        state.language = language.into();
+        genmubot_client_core::i18n::set_language(language);
+    }
+}
+
+fn panel_accepts(state: &State, panel: Option<&str>, path: &str) -> bool {
+    if state.hooks.runtime().panel_accepts(panel, path) {
+        return true;
+    }
+    match panel {
+        Some("providers") => crate::model::is_providers_read(path),
+        // A team Bot's models are read from the company (`?bot=`); a Bot on another desktop's,
+        // from that one (`?computer=`).
+        Some("composer-model") => {
+            crate::model::is_providers_read(path) || path.starts_with("/providers?bot=")
+        }
+        Some("settings") => matches!(path, "/settings" | "/genmu"),
+        Some("appearance" | "mail") => path == "/genmu",
+        Some("about") => matches!(path, "/settings" | "/genmu"),
+        Some(crate::view::panels::storage::PAGE) => {
+            matches!(
+                path,
+                "/settings"
+                    | crate::view::panels::storage::PATH
+                    | crate::view::panels::storage::BACKUPS
+            )
+        }
+        Some(crate::view::panels::routines::PAGE) => {
+            path == crate::view::panels::routines::PATH
+                || crate::view::panels::routines::reads_runs(path)
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod attachment_state_tests;
+#[cfg(test)]
+mod composition_state_tests;
+#[cfg(test)]
+pub(crate) mod tests;
+
+#[cfg(test)]
+mod unread_divider_tests {
+    use super::*;
+
+    #[test]
+    fn opening_unread_bot_sets_divider_once_and_does_not_retrigger_on_later_polls() {
+        let mut state = State {
+            ready: true,
+            backend_session: Some(1),
+            bots: vec![
+                json!({"id": "alpha", "name": "Alpha", "unread": true}),
+                json!({"id": "beta", "name": "Beta", "unread": false}),
+            ],
+            ..State::default()
+        };
+        state.select_bot("alpha".into());
+        assert!(state.pending_unread_divider);
+        let view = state.chat_view;
+        let mut tx = Tx::default();
+        let body = json!({
+            "bot": {"id": "alpha", "unread": true},
+            "entries": [
+                {"id": 10, "kind": "user_message", "task_id": "t1", "payload": {"content": "问题一"}},
+                {"id": 11, "kind": "task_event", "task_id": "t1", "event": {"kind": "output", "data": {"item": {"type": "agent_message", "text": "回答一"}}}},
+                {"id": 12, "kind": "task_event", "task_id": "t1", "event": {"kind": "completed", "data": {}}}
+            ],
+            "tasks": [{"id": "t1", "status": "completed"}],
+            "actions": [],
+            "reactions": [],
+            "threads": [],
+            "next_cursor": 12,
+            "team_read": {"tab": "", "cursor": 12, "needed": true}
+        });
+        assert!(apply_chat(
+            &mut state,
+            view,
+            "alpha".into(),
+            None,
+            body.clone(),
+            &mut tx
+        ));
+        assert_eq!(state.unread_divider_after, Some(10));
+        assert!(!state.pending_unread_divider);
+        assert_eq!(state.last_read_entries.get("alpha"), Some(&11));
+
+        // Clearing the divider (e.g. after sending) must not be undone by a subsequent poll of the same view.
+        state.unread_divider_after = None;
+        apply_chat(&mut state, view, "alpha".into(), None, body, &mut tx);
+        assert_eq!(state.unread_divider_after, None);
+
+        // Switching to a read Bot clears the divider.
+        state.unread_divider_after = Some(10);
+        state.select_bot("beta".into());
+        assert_eq!(state.unread_divider_after, None);
+    }
+
+    #[test]
+    fn session_reset_clears_last_read_and_collapsed_code_and_stale_high_cursor_resets() {
+        let mut state = State {
+            ready: true,
+            backend_session: Some(1),
+            bots: vec![json!({"id": "alpha", "name": "Alpha", "unread": true})],
+            ..State::default()
+        };
+        state.last_read_entries.insert("alpha".into(), 5000);
+        state.collapsed_code.insert("fold:deadbeef".into());
+
+        // Stale high cursor (>= max_entry) must clear unread_divider_after and reset seen to max_entry.
+        state.select_bot("alpha".into());
+        assert_eq!(state.unread_divider_after, Some(5000));
+        let view = state.chat_view;
+        let mut tx = Tx::default();
+        let body = json!({
+            "bot": {"id": "alpha", "unread": true},
+            "entries": [
+                {"id": 10, "kind": "user_message", "task_id": "t1", "payload": {"content": "新服务消息"}},
+                {"id": 20, "kind": "task_event", "task_id": "t1", "event": {"kind": "output", "data": {"item": {"type": "agent_message", "text": "新服务回复"}}}},
+                {"id": 21, "kind": "task_event", "task_id": "t1", "event": {"kind": "completed", "data": {}}}
+            ],
+            "tasks": [{"id": "t1", "status": "completed"}],
+            "actions": [],
+            "reactions": [],
+            "threads": [],
+            "next_cursor": 21
+        });
+        assert!(apply_chat(
+            &mut state,
+            view,
+            "alpha".into(),
+            None,
+            body,
+            &mut tx
+        ));
+        assert_eq!(state.unread_divider_after, None);
+        assert_eq!(state.last_read_entries.get("alpha"), Some(&20));
+
+        // SessionReset clears both last_read_entries and collapsed_code.
+        state.collapsed_code.insert("fold:0123456789abcdef".into());
+        assert!(apply(&mut state, Event::SessionReset, &mut tx));
+        assert!(state.last_read_entries.is_empty());
+        assert!(state.collapsed_code.is_empty());
+    }
+
+    #[test]
+    fn last_read_entries_prunes_inactive_bots_and_caps_size() {
+        let mut state = State {
+            ready: true,
+            backend_session: Some(1),
+            bots: vec![
+                json!({"id": "alpha", "name": "Alpha"}),
+                json!({"id": "deleted-bot", "name": "Gone", "deleted": true}),
+            ],
+            selected: Some("alpha".into()),
+            ..State::default()
+        };
+        state.last_read_entries.insert("deleted-bot".into(), 99);
+        state.last_read_entries.insert("missing-bot#t1".into(), 88);
+        for i in 0..300 {
+            state.record_last_read_for(format!("alpha#t{i}"), (i + 1) as i64, false);
+        }
+        assert!(!state.last_read_entries.contains_key("deleted-bot"));
+        assert!(!state.last_read_entries.contains_key("missing-bot#t1"));
+        assert!(state.last_read_entries.len() <= State::MAX_LAST_READ_ENTRIES);
+        assert_eq!(state.last_read_entries.len(), State::MAX_LAST_READ_ENTRIES);
+    }
+
+    #[test]
+    fn queued_promoted_event_clears_unread_without_polluting_drafts_or_revisions() {
+        let mut state = State {
+            ready: true,
+            backend_session: Some(7),
+            bots: vec![json!({"id": "alpha", "name": "Alpha"})],
+            selected: Some("alpha".into()),
+            composer: rune::TextEdit::new("正在写的草稿"),
+            unread_divider_after: Some(10),
+            pending_unread_divider: true,
+            ..State::default()
+        };
+        let scope = crate::composition::Scope::new(7, "alpha", None);
+        let mut tx = Tx::default();
+        assert!(apply(&mut state, Event::QueuedPromoted { scope }, &mut tx));
+        assert_eq!(state.composer.text, "正在写的草稿");
+        assert!(state.drafts.is_empty());
+        assert!(state.attachment_revisions.is_empty());
+        assert_eq!(state.unread_divider_after, None);
+        assert!(!state.pending_unread_divider);
+    }
+}

@@ -1,0 +1,514 @@
+use super::*;
+use http_body_util::BodyExt;
+pub(super) fn fixture() -> (App, tempfile::TempDir) {
+    let d = tempfile::tempdir().unwrap();
+    let c = Connection::open_in_memory().unwrap();
+    init_db(&c).unwrap();
+    c.execute(
+        "INSERT INTO bots(id,name,provider,project) VALUES('b','Bot','codex',?1),('other','Other','codex',?1)",
+        [d.path().to_str().unwrap()],
+    )
+    .unwrap();
+    (app(c), d)
+}
+async fn put(a: &App, name: &str, text: &str, key: Option<&str>) -> Result<Value, ApiError> {
+    put_in(a, "", name, text, key).await
+}
+async fn put_in(
+    a: &App,
+    thread: &str,
+    name: &str,
+    text: &str,
+    key: Option<&str>,
+) -> Result<Value, ApiError> {
+    upload(
+        State(a.clone()),
+        Path("b".into()),
+        Query(Upload {
+            filename: name.into(),
+            request_id: key.map(str::to_owned),
+            thread: thread.into(),
+        }),
+        axum::body::Bytes::copy_from_slice(text.as_bytes()),
+    )
+    .await
+    .map(|v| v.0)
+}
+fn send_all(a: &App, ids: &[String]) {
+    let mut c = a.db.lock().unwrap();
+    let bot = bot_workbench::bot(a, &c, "b").unwrap();
+    let items = prepare(&c, &bot, "", ids).unwrap();
+    let tx = c.transaction().unwrap();
+    tx.execute("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','b','question','stopped','k')",[]).unwrap();
+    attach(&tx, "t", &items).unwrap();
+    tx.commit().unwrap();
+}
+#[tokio::test]
+async fn chat_secrets_are_refused_before_draft_bytes_or_files_are_saved() {
+    let (a, d) = fixture();
+    for project in [d.path().to_str().unwrap(), ""] {
+        a.db()
+            .execute("UPDATE bots SET project=?1 WHERE id='b'", [project])
+            .unwrap();
+        let error = put(
+            &a,
+            "note.txt",
+            "before\n-----BEGIN OPENSSH PRIVATE KEY-----\nfixture",
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (error.0, error.1.as_str()),
+            (StatusCode::BAD_REQUEST, crate::chat_secrets::REJECTED)
+        );
+        let count: i64 = a
+            .db()
+            .query_row("SELECT COUNT(*) FROM attachments", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        assert!(!d.path().join(ATTACHMENTS).exists());
+    }
+    assert!(
+        put(&a, "id_ed25519.pub", "ssh-ed25519 Zml4dHVyZQ== test", None)
+            .await
+            .is_ok()
+    );
+}
+
+#[test]
+fn display_names_cannot_become_paths() {
+    for name in ["a.txt", "表格.xlsx", "photo.PNG", ".env"] {
+        validate_name(name).unwrap();
+    }
+    for name in ["", "..", ".", "../a.txt", "C:\\a.txt", "a\n.txt"] {
+        assert!(validate_name(name).is_err(), "{name}");
+    }
+    assert!(
+        serde_json::from_value::<Upload>(json!({"filename":"a.txt","path":"/etc/passwd"})).is_err()
+    );
+}
+
+#[tokio::test]
+async fn files_land_in_the_project_and_retries_stay_single() {
+    let (a, d) = fixture();
+    let first = put(&a, "a.txt", "hello", Some("upload-one")).await.unwrap();
+    let retry = put(&a, "a.txt", "hello", Some("upload-one")).await.unwrap();
+    assert_eq!(first, retry);
+    let path = first["stored_path"].as_str().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(d.path().join(path)).unwrap(),
+        "hello"
+    );
+    assert_eq!(
+        std::fs::read_to_string(d.path().join(".genmubot/.gitignore")).unwrap(),
+        "*\n"
+    );
+    assert_eq!(
+        put(&a, "a.txt", "changed", Some("upload-one"))
+            .await
+            .unwrap_err()
+            .0,
+        StatusCode::CONFLICT
+    );
+    let drafts = list(
+        State(a.clone()),
+        Path("b".into()),
+        Query(ListQuery {
+            status: Some("draft".into()),
+            ..ListQuery::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(drafts["attachments"].as_array().unwrap().len(), 1);
+    let id = first["id"].as_str().unwrap().to_string();
+    // The box shows a picture before it is sent.
+    assert!(download(
+        State(a.clone()),
+        Path(("b".into(), id.clone())),
+        Query(DownloadQuery { inline: false }),
+        HeaderMap::new()
+    )
+    .await
+    .is_ok());
+    let _ = delete(State(a.clone()), Path(("b".into(), id)), HeaderMap::new())
+        .await
+        .unwrap();
+    assert!(!d.path().join(path).exists());
+    for i in 0..10 {
+        put(&a, &format!("{i}.txt"), "x", None).await.unwrap();
+    }
+    assert!(put(&a, "eleven.txt", "x", None).await.is_err());
+    assert!(put_in(&a, "tab", "one.txt", "x", None).await.is_ok());
+    assert_eq!(
+        a.db.lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM tasks", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+#[tokio::test]
+async fn draft_attachments_follow_their_conversation_until_sent() {
+    let (a, _d) = fixture();
+    let main = put(&a, "main.txt", "one", None).await.unwrap();
+    let file = put_in(&a, "first-tab", "tab.txt", "two", Some("upload-two"))
+        .await
+        .unwrap();
+    let id = file["id"].as_str().unwrap();
+    let drafts = |thread: &str| {
+        list(
+            State(a.clone()),
+            Path("b".into()),
+            Query(ListQuery {
+                status: Some("draft".into()),
+                thread: thread.into(),
+            }),
+        )
+    };
+    assert_eq!(
+        drafts("").await.unwrap()["attachments"][0]["id"],
+        main["id"]
+    );
+    assert_eq!(
+        drafts("first-tab").await.unwrap()["attachments"][0]["id"],
+        id
+    );
+    assert_eq!(drafts("other-tab").await.unwrap()["attachments"], json!([]));
+    assert_eq!(
+        put_in(&a, "other-tab", "tab.txt", "two", Some("upload-two"))
+            .await
+            .unwrap_err()
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        put_in(&a, "first-tab", "tab.txt", "two", Some("upload-two"))
+            .await
+            .unwrap(),
+        file
+    );
+    {
+        let c = a.db.lock().unwrap();
+        let tabs: i64 = c
+            .query_row("SELECT count(*) FROM bot_threads", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(tabs, 0);
+        // Keep send from launching a real worker in this fixture.
+        c.execute("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('busy','b','','running','busy')", []).unwrap();
+    }
+    let send_file = |thread: &str| {
+        let message = serde_json::from_value(
+            json!({"content":"read this","request_id":"send-two","thread":thread,"attachment_ids":[id]}),
+        )
+        .unwrap();
+        bot_workbench::send(State(a.clone()), Path("b".into()), Json(message))
+    };
+    assert_eq!(send_file("").await.unwrap_err().0, StatusCode::NOT_FOUND);
+    let sent = send_file("first-tab").await.unwrap();
+    assert_eq!(sent["message"]["attachments"][0]["id"], id);
+    assert_eq!(drafts("first-tab").await.unwrap()["attachments"], json!([]));
+    let c = a.db.lock().unwrap();
+    let bot = bot_workbench::bot(&a, &c, "b").unwrap();
+    assert!(prepare(&c, &bot, "", &[id.into()]).is_ok());
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn a_groups_file_waits_in_the_database_until_a_member_needs_it() {
+    let (a, dir) = fixture();
+    {
+        let c = a.db.lock().unwrap();
+        c.execute(
+            "INSERT INTO bots(id,name,provider,project) VALUES('room','群','room','')",
+            [],
+        )
+        .unwrap();
+        c.execute("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','room','p','completed','t')", [])
+            .unwrap();
+    }
+    let file = upload(
+        State(a.clone()),
+        Path("room".into()),
+        Query(Upload {
+            filename: "a.txt".into(),
+            request_id: None,
+            thread: String::new(),
+        }),
+        "hi".into(),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(
+        bytes(&a, "room", file["id"].as_str().unwrap())
+            .await
+            .unwrap(),
+        b"hi"
+    );
+    let c = a.db.lock().unwrap();
+    let room = bot_workbench::bot(&a, &c, "room").unwrap();
+    let items = prepare(&c, &room, "", &[file["id"].as_str().unwrap().to_owned()]).unwrap();
+    attach(&c, "t", &items).unwrap();
+    // An older message could already contain a protected file when this worker starts.
+    let old = b"-----BEGIN OPENSSH PRIVATE KEY-----";
+    c.execute("INSERT INTO attachments(id,bot_id,filename,content,size_bytes,sha256,status) VALUES('old-file','room','old.txt',?1,?2,'fixture','sent')", params![old.as_slice(), old.len() as i64]).unwrap();
+    c.execute("INSERT INTO task_attachments VALUES('t','old-file',1)", [])
+        .unwrap();
+    let project = dir.path().to_str().unwrap();
+    let copied = hand_over(&a, &c, "t", project).unwrap();
+    assert_eq!(copied.len(), 1);
+    assert!(!dir.path().join(ATTACHMENTS).join("old-file").exists());
+    assert_eq!(std::fs::read(dir.path().join(&copied[0])).unwrap(), b"hi");
+    assert_eq!(hand_over(&a, &c, "t", project).unwrap(), copied);
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn a_planted_symlink_cannot_redirect_uploads() {
+    let (a, d) = fixture();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::create_dir(d.path().join(".genmubot")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), d.path().join(".genmubot/attachments")).unwrap();
+    assert!(put(&a, "a.txt", "x", None).await.is_err());
+    assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_parent_symlink_cannot_create_an_outside_attachment_directory() {
+    let (a, d) = fixture();
+    let outside = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), d.path().join(".genmubot")).unwrap();
+    assert!(put(&a, "a.txt", "x", None).await.is_err());
+    assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dangling_ignore_symlink_cannot_write_outside_the_project() {
+    let (a, d) = fixture();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::create_dir(d.path().join(".genmubot")).unwrap();
+    let target = outside.path().join("new-file");
+    std::os::unix::fs::symlink(&target, d.path().join(".genmubot/.gitignore")).unwrap();
+    assert!(put(&a, "a.txt", "x", None).await.is_err());
+    assert!(!target.exists());
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn deleting_a_draft_never_follows_a_replaced_attachment_parent() {
+    let (a, d) = fixture();
+    let file = put(&a, "a.txt", "x", None).await.unwrap();
+    let id = file["id"].as_str().unwrap().to_owned();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(outside.path().join("attachments").join(&id)).unwrap();
+    let target = outside.path().join("attachments").join(&id).join("keep");
+    std::fs::write(&target, "safe").unwrap();
+    std::fs::rename(d.path().join(".genmubot"), d.path().join("original")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), d.path().join(".genmubot")).unwrap();
+    assert!(delete(
+        State(a.clone()),
+        Path(("b".into(), id.clone())),
+        HeaderMap::new()
+    )
+    .await
+    .is_err());
+    assert_eq!(std::fs::read_to_string(target).unwrap(), "safe");
+    assert!(get(&a.db.lock().unwrap(), "b", &id).is_ok());
+}
+#[tokio::test]
+async fn sent_files_are_scoped_retained_and_served_safely() {
+    let (a, _d) = fixture();
+    let text = "<script>not executed</script>\n你好";
+    let uploaded = put(&a, "page.html", text, Some("safe-retry"))
+        .await
+        .unwrap();
+    let id = uploaded["id"].as_str().unwrap().to_string();
+    let image = put(&a, "photo.png", "png bytes", None).await.unwrap();
+    let picture = image["id"].as_str().unwrap().to_string();
+    let vector = put(&a, "logo.svg", "<svg onload=x>", None).await.unwrap();
+    let drawing = vector["id"].as_str().unwrap().to_string();
+    {
+        let c = a.db.lock().unwrap();
+        let other = bot_workbench::bot(&a, &c, "other").unwrap();
+        assert_eq!(
+            prepare(&c, &other, "", std::slice::from_ref(&id))
+                .unwrap_err()
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        let bot = bot_workbench::bot(&a, &c, "b").unwrap();
+        assert!(prepare(&c, &bot, "", &[id.clone(), id.clone()]).is_err());
+    }
+    send_all(&a, &[id.clone(), picture.clone(), drawing.clone()]);
+    {
+        let c = a.db.lock().unwrap();
+        assert_eq!(for_task(&c, "t").unwrap()[0]["status"], "sent");
+        assert!(c
+            .execute("UPDATE attachments SET status='draft' WHERE id=?1", [&id])
+            .is_err());
+        assert!(c
+            .execute("DELETE FROM attachments WHERE id=?1", [&id])
+            .is_err());
+    }
+    assert_eq!(
+        delete(
+            State(a.clone()),
+            Path(("b".into(), id.clone())),
+            HeaderMap::new()
+        )
+        .await
+        .unwrap_err()
+        .0,
+        StatusCode::CONFLICT
+    );
+    let fetch = |bot: &str, id: &str, inline| {
+        download(
+            State(a.clone()),
+            Path((bot.to_string(), id.to_string())),
+            Query(DownloadQuery { inline }),
+            HeaderMap::new(),
+        )
+    };
+    assert_eq!(
+        fetch("other", &id, false).await.unwrap_err().0,
+        StatusCode::NOT_FOUND
+    );
+    let response = fetch("b", &id, true).await.unwrap();
+    assert_eq!(
+        response.headers()["content-type"],
+        "application/octet-stream"
+    );
+    assert!(response.headers()["content-disposition"]
+        .to_str()
+        .unwrap()
+        .starts_with("attachment"));
+    assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(
+        response.into_body().collect().await.unwrap().to_bytes(),
+        text.as_bytes()
+    );
+    let response = fetch("b", &picture, true).await.unwrap();
+    assert_eq!(response.headers()["content-type"], "image/png");
+    assert_eq!(response.headers()["content-disposition"], "inline");
+    let response = fetch("b", &drawing, true).await.unwrap();
+    assert_eq!(
+        response.headers()["content-type"],
+        "application/octet-stream"
+    );
+}
+#[tokio::test]
+async fn workspace_browsing_stays_inside_the_project() {
+    let (a, d) = fixture();
+    let native_folder = FsPath::new("reports").join("drafts");
+    std::fs::create_dir_all(d.path().join(&native_folder)).unwrap();
+    std::fs::write(d.path().join(&native_folder).join("week.md"), "周报").unwrap();
+    std::fs::write(d.path().join(".env"), "SECRET=1").unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("private"), "x").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.path(), d.path().join("escape")).unwrap();
+    let listing = |path: &str| {
+        files(
+            State(a.clone()),
+            Path("b".into()),
+            axum::http::HeaderMap::new(),
+            Query(FileQuery {
+                path: path.into(),
+                inline: false,
+            }),
+        )
+    };
+    let top = listing("").await.unwrap();
+    assert_eq!(top["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(top["entries"][0]["path"], "reports");
+    let reports = listing("reports").await.unwrap();
+    let drafts_path = reports["entries"][0]["path"].as_str().unwrap();
+    assert_eq!(drafts_path, "reports/drafts");
+    let drafts = listing(drafts_path).await.unwrap();
+    assert_eq!(drafts["entries"][0]["path"], "reports/drafts/week.md");
+    // Previously returned Windows paths can still be sent to the API.
+    assert_eq!(
+        listing(&native_folder.to_string_lossy()).await.unwrap().0,
+        drafts.0
+    );
+    let get = |path: &str| {
+        file_download(
+            State(a.clone()),
+            Path("b".into()),
+            axum::http::HeaderMap::new(),
+            Query(FileQuery {
+                path: path.into(),
+                inline: false,
+            }),
+        )
+    };
+    assert!(get(drafts["entries"][0]["path"].as_str().unwrap())
+        .await
+        .is_ok());
+    #[cfg(unix)]
+    {
+        let name = r"notes\2026.md";
+        std::fs::write(d.path().join(&native_folder).join(name), "x").unwrap();
+        let drafts = listing(drafts_path).await.unwrap();
+        let literal = drafts["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == name)
+            .unwrap();
+        let path = literal["path"].as_str().unwrap();
+        assert_eq!(path, r"reports/drafts/notes\2026.md");
+        assert!(get(path).await.is_ok());
+    }
+    for path in ["../x", "/etc/passwd", "reports/../../x", "escape/private"] {
+        assert!(get(path).await.is_err(), "{path}");
+    }
+}
+
+/// A Bot can write its folder: a link it puts anywhere on the way, the folder itself included,
+/// is never followed to read or write another person's files.
+#[cfg(unix)]
+#[test]
+fn reads_and_writes_in_a_bots_folder_never_follow_a_link() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().canonicalize().unwrap();
+    let theirs = root.join("theirs");
+    std::fs::create_dir(&theirs).unwrap();
+    std::fs::write(theirs.join("credentials.json"), "secret").unwrap();
+    let bot = root.join("bot");
+    std::fs::create_dir(&bot).unwrap();
+    symlink(theirs.join("credentials.json"), bot.join("MEMORY.md")).unwrap();
+    symlink(&theirs, root.join("swapped")).unwrap();
+
+    assert_eq!(
+        workspace_files::read_text_strict(&bot.join("MEMORY.md"), 1 << 20),
+        None
+    );
+    let through = root.join("swapped/credentials.json");
+    assert_eq!(workspace_files::read_text_strict(&through, 1 << 20), None);
+    assert!(workspace_files::write_strict(&through, b"x").is_err());
+    assert_eq!(
+        std::fs::read_to_string(theirs.join("credentials.json")).unwrap(),
+        "secret"
+    );
+
+    // The link itself is replaced, not written through; the folder's group keeps its access.
+    std::fs::set_permissions(&bot, std::fs::Permissions::from_mode(0o770)).unwrap();
+    workspace_files::write_strict(&bot.join("MEMORY.md"), b"mine").unwrap();
+    assert_eq!(
+        workspace_files::read_text_strict(&bot.join("MEMORY.md"), 1 << 20).as_deref(),
+        Some("mine")
+    );
+    assert_eq!(
+        std::fs::read_to_string(theirs.join("credentials.json")).unwrap(),
+        "secret"
+    );
+    let mode = std::fs::metadata(bot.join("MEMORY.md"))
+        .unwrap()
+        .permissions()
+        .mode();
+    // Group write too, as far as the umask lets it (the team service's leaves it).
+    assert_eq!(mode & 0o040, 0o040);
+    assert_eq!(std::fs::read_dir(&bot).unwrap().count(), 1);
+}

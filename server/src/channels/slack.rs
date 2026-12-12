@@ -1,0 +1,393 @@
+//! The owner's own Slack app. Socket Mode brings its events over a WebSocket, so nothing needs a
+//! public address, and the Web API sends the replies.
+use super::*;
+use futures_util::{SinkExt, StreamExt};
+use tokio_tungstenite::tungstenite::Message;
+
+/// Slack cuts a message at 40,000 characters, and escaping can make one five times longer.
+const TEXT_LIMIT: usize = 8000;
+pub(super) const STEPS: &[&str] = &[
+    "点「在 Slack 创建应用」，选好工作区，点 Next，再点 Create",
+    "点 Install to Workspace，再点 Allow",
+    "在 OAuth & Permissions 复制 Bot User OAuth Token，贴到「Bot 令牌」",
+    "在 Basic Information 的 App-Level Tokens 点 Generate Token and Scopes，随便起个名字，加上 connections:write，点 Generate，复制后贴到「应用令牌」",
+    "点「连接」",
+];
+
+#[derive(Clone)]
+pub(super) struct Slack {
+    pub(super) base: String,
+    /// Sends and reads: xoxb-…
+    pub(super) bot: String,
+    /// Opens the socket: xapp-…
+    pub(super) app: String,
+}
+impl Slack {
+    pub(super) fn new(bot: &str, app: &str) -> Self {
+        Self {
+            base: "https://slack.com/api".into(),
+            bot: bot.to_owned(),
+            app: app.to_owned(),
+        }
+    }
+    /// Errors carry a status (0 for no answer) plus any Retry-After delay, as for Telegram.
+    async fn call(
+        &self,
+        token: &str,
+        method: &str,
+        form: &[(&str, &str)],
+    ) -> Result<Value, RetryErr> {
+        let response = HTTP
+            .post(format!("{}/{method}", self.base))
+            .bearer_auth(token)
+            .form(form)
+            .send()
+            .await
+            .map_err(|_| RetryErr::status(0))?;
+        let status = response.status().as_u16();
+        let headers = response.headers().clone();
+        let body: Value = match response.json().await {
+            Ok(body) => body,
+            Err(_) => {
+                return Err(RetryErr::with_retry_after(
+                    status,
+                    parse_retry_after(&headers, None),
+                ));
+            }
+        };
+        if body["ok"] == true {
+            return Ok(body);
+        }
+        let code = match body["error"].as_str() {
+            Some(
+                "invalid_auth" | "not_authed" | "account_inactive" | "token_revoked"
+                | "token_expired",
+            ) => 401,
+            Some("ratelimited") => 429,
+            _ if status != 200 => status,
+            _ => 400,
+        };
+        Err(RetryErr::with_retry_after(
+            code,
+            parse_retry_after(&headers, Some(&body)),
+        ))
+    }
+    pub(super) async fn me(&self) -> Result<Me, ApiError> {
+        // They go in a header.
+        let shaped = |token: &str, prefix: &str| {
+            token.starts_with(prefix)
+                && token.len() < 256
+                && token
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        };
+        if !shaped(&self.bot, "xoxb-") || !shaped(&self.app, "xapp-") {
+            return Err(bad("这不是 Slack 令牌"));
+        }
+        let refused = || bad("Slack 没有接受这个令牌");
+        let me = self
+            .call(&self.bot, "auth.test", &[])
+            .await
+            .map_err(|_| refused())?;
+        self.call(&self.app, "apps.connections.open", &[])
+            .await
+            .map_err(|_| refused())?;
+        let (Some(team), Some(user)) = (me["team_id"].as_str(), me["user_id"].as_str()) else {
+            return Err(refused());
+        };
+        let app = match me["bot_id"].as_str() {
+            Some(bot) => self
+                .call(&self.bot, "bots.info", &[("bot", bot)])
+                .await
+                .ok(),
+            None => None,
+        };
+        let open = app
+            .as_ref()
+            .and_then(|info| info["bot"]["app_id"].as_str())
+            .map(|app| format!("https://slack.com/app_redirect?app={app}&team={team}"));
+        Ok(Me {
+            account: format!("{team}/{user}"),
+            name: me["user"].as_str().unwrap_or(user).to_owned(),
+            open,
+        })
+    }
+    pub(super) async fn text(&self, chat: &str, text: &str) -> Result<(), u16> {
+        for (number, part) in split(text, TEXT_LIMIT).iter().enumerate() {
+            // Slack takes about a message a second in one chat.
+            if number > 0 {
+                tokio::time::sleep(BUSY).await;
+            }
+            // Slack's own marks for &, < and >, which would otherwise start a link or a mention.
+            let text = crate::mail::escape(part);
+            let form = [("channel", chat), ("text", text.as_str())];
+            insist(|| self.call(&self.bot, "chat.postMessage", &form)).await?;
+        }
+        Ok(())
+    }
+    pub(super) async fn file(&self, chat: &str, name: &str, bytes: Vec<u8>) -> Result<(), u16> {
+        let length = bytes.len().to_string();
+        let ticket = self
+            .call(
+                &self.bot,
+                "files.getUploadURLExternal",
+                &[("filename", name), ("length", &length)],
+            )
+            .await
+            .map_err(|err| err.status)?;
+        let (Some(url), Some(file)) = (ticket["upload_url"].as_str(), ticket["file_id"].as_str())
+        else {
+            return Err(400);
+        };
+        bytes_of(HTTP.post(url).body(bytes)).await?;
+        let files = json!([{"id":file,"title":name}]).to_string();
+        self.call(
+            &self.bot,
+            "files.completeUploadExternal",
+            &[("files", &files), ("channel_id", chat)],
+        )
+        .await
+        .map(|_| ())
+        .map_err(|err| err.status)
+    }
+    pub(super) async fn download(&self, url: &str) -> Result<Vec<u8>, u16> {
+        // The bot's token goes to Slack's own file host alone.
+        if !url.starts_with("https://files.slack.com/")
+            && !url.starts_with(&format!("{}/", self.base))
+        {
+            return Err(400);
+        }
+        bytes_of(HTTP.get(url).bearer_auth(&self.bot)).await
+    }
+    /// Every page of a listing: Slack hands the next cursor for as long as there is more.
+    async fn pages(&self, method: &str, form: &[(&str, &str)]) -> Result<Vec<Value>, u16> {
+        let mut found = Vec::new();
+        let mut cursor = String::new();
+        loop {
+            let mut form = form.to_vec();
+            if !cursor.is_empty() {
+                form.push(("cursor", &cursor));
+            }
+            let mut page = self
+                .call(&self.bot, method, &form)
+                .await
+                .map_err(|err| err.status)?;
+            if let Some(messages) = page["messages"].as_array_mut() {
+                found.append(messages);
+            }
+            match page["response_metadata"]["next_cursor"].as_str() {
+                Some(next) if !next.is_empty() => cursor = next.to_owned(),
+                _ => return Ok(found),
+            }
+        }
+    }
+    pub(super) async fn missed(&self, chat: &str, seen: &str) -> Result<Vec<Heard>, u16> {
+        let history = "conversations.history";
+        let since = [("channel", chat), ("oldest", seen), ("limit", "200")];
+        let mut messages = self.pages(history, &since).await?;
+        // A reply in a thread is listed under the message it answers, not in the chat, and that
+        // message may be from before `seen`.
+        // Known limit: one page back; a thread begun over 200 messages ago is not looked into.
+        let before = [
+            ("channel", chat),
+            ("latest", seen),
+            ("inclusive", "true"),
+            ("limit", "200"),
+        ];
+        let before = self
+            .call(&self.bot, history, &before)
+            .await
+            .map_err(|err| err.status)?;
+        let threads: Vec<String> = messages
+            .iter()
+            .chain(before["messages"].as_array().into_iter().flatten())
+            .filter(|message| {
+                let replied = message["latest_reply"].as_str();
+                replied.is_some_and(|reply| newer(reply, Some(seen)))
+            })
+            .filter_map(|message| Some(message["ts"].as_str()?.to_owned()))
+            .collect();
+        for thread in threads {
+            let form = [
+                ("channel", chat),
+                ("ts", thread.as_str()),
+                ("oldest", seen),
+                ("limit", "200"),
+            ];
+            let replies = self.pages("conversations.replies", &form).await?;
+            // A thread's listing opens with the message it hangs from.
+            messages.extend(replies.into_iter().filter(|reply| reply["ts"] != thread));
+        }
+        let heard = messages.iter().filter_map(|message| heard(message, chat));
+        Ok(heard.collect())
+    }
+}
+fn unescape(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+/// A person's message: not an edit, a join or the bot's own reply.
+fn heard(message: &Value, chat: &str) -> Option<Heard> {
+    let person = message["type"] == "message"
+        && message["bot_id"].is_null()
+        && matches!(message["subtype"].as_str(), None | Some("file_share"));
+    if !person {
+        return None;
+    }
+    let files = message["files"].as_array().into_iter().flatten();
+    let id = message["ts"].as_str()?.to_owned();
+    let sent_at = id
+        .split('.')
+        .next()
+        .and_then(|secs| secs.parse::<i64>().ok())
+        .filter(|&ts| ts >= 1_000_000_000);
+    Some(Heard {
+        chat: chat.to_owned(),
+        id,
+        text: unescape(message["text"].as_str().unwrap_or("")),
+        files: files
+            .filter_map(|file| {
+                Some(Incoming {
+                    name: file["name"].as_str().unwrap_or("file").to_owned(),
+                    size: file["size"].as_u64().unwrap_or(0),
+                    url: file["url_private_download"].as_str()?.to_owned(),
+                })
+            })
+            .collect(),
+        sent_at,
+    })
+}
+/// Slack's create-an-app page, filled in: the bot's private chat, files both ways, and Socket
+/// Mode, which needs no public address.
+pub(super) fn create_link(name: &str) -> String {
+    // The bot's handle takes lowercase letters, digits and dashes alone.
+    let handle: String = name
+        .to_lowercase()
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-')
+        .take(80)
+        .collect();
+    let manifest = json!({
+        "display_information":{"name":name.chars().take(35).collect::<String>()},
+        "features":{
+            "app_home":{"home_tab_enabled":false,"messages_tab_enabled":true,"messages_tab_read_only_enabled":false},
+            "bot_user":{"display_name":if handle.is_empty() { "genmubot" } else { &handle },"always_online":true},
+        },
+        "oauth_config":{"scopes":{"bot":["chat:write","files:read","files:write","im:history","users:read"]}},
+        "settings":{
+            "event_subscriptions":{"bot_events":["message.im"]},
+            "socket_mode_enabled":true,
+            "org_deploy_enabled":false,
+            "token_rotation_enabled":false,
+        },
+    });
+    let mut link =
+        reqwest::Url::parse("https://api.slack.com/apps?new_app=1").expect("Slack's page");
+    link.query_pairs_mut()
+        .append_pair("manifest_json", &manifest.to_string());
+    link.into()
+}
+
+pub(super) async fn listen(a: App, bot: String, id: String, slack: Slack) {
+    let client = Client::Slack(slack.clone());
+    let mut wait = FIRST_WAIT;
+    while serving(&a, &bot, Kind::Slack, &id) {
+        if !a.hooks.policy().accepting_work(&a) {
+            tokio::time::sleep(SPEAK_EVERY).await;
+            continue;
+        }
+        let began = Instant::now();
+        let mut retry_after = None;
+        match slack.call(&slack.app, "apps.connections.open", &[]).await {
+            Err(RetryErr { status: 401, .. }) => return broke(&a, &id),
+            Err(RetryErr {
+                status: 429,
+                retry_after: Some(delay),
+            }) => retry_after = Some(delay),
+            Ok(answer) => {
+                if let Some(url) = answer["url"].as_str() {
+                    session(&a, &bot, &id, &client, url).await;
+                }
+            }
+            Err(_) => {}
+        }
+        if !serving(&a, &bot, Kind::Slack, &id) {
+            return;
+        }
+        wait = backoff(wait, began);
+        let sleep_for = if let Some(delay) = retry_after {
+            let delay = wait.max(delay);
+            #[cfg(test)]
+            let delay = delay.min(RETRY_TEST_CAP);
+            delay
+        } else {
+            wait
+        };
+        tokio::time::sleep(sleep_for).await;
+    }
+}
+/// One socket, until Slack hangs up or asks for a fresh one.
+async fn session(a: &App, bot: &str, id: &str, client: &Client, url: &str) {
+    let Ok((mut socket, _)) = tokio_tungstenite::connect_async(url).await else {
+        return;
+    };
+    if !catch_up(a, bot, id, client).await {
+        return;
+    }
+    // A quiet socket gets a ping; one that stays quiet is gone.
+    let mut pinged = false;
+    loop {
+        let frame = match tokio::time::timeout(QUIET, socket.next()).await {
+            Ok(Some(Ok(frame))) => frame,
+            Ok(_) => return,
+            Err(_) if !pinged && serving(a, bot, Kind::Slack, id) => {
+                pinged = true;
+                if socket
+                    .send(Message::Ping(Default::default()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                continue;
+            }
+            Err(_) => return,
+        };
+        pinged = false;
+        let Message::Text(text) = frame else {
+            continue;
+        };
+        let Ok(envelope) = serde_json::from_str::<Value>(text.as_str()) else {
+            continue;
+        };
+        // Unanswered, Slack sends it again.
+        if let Some(envelope_id) = envelope["envelope_id"].as_str() {
+            let ack = json!({"envelope_id":envelope_id}).to_string();
+            if socket.send(Message::text(ack)).await.is_err() {
+                return;
+            }
+        }
+        match envelope["type"].as_str() {
+            Some("disconnect") => return,
+            Some("events_api") => {
+                let event = &envelope["payload"]["event"];
+                let private = event["channel_type"] == "im";
+                if let Some(heard) = event["channel"]
+                    .as_str()
+                    .filter(|_| private)
+                    .and_then(|chat| heard(event, chat))
+                {
+                    // Not taken: the next connection reads it from the history.
+                    if !hear(a, bot, id, client, heard).await {
+                        return;
+                    }
+                }
+            }
+            _ => {}
+        }
+        if !serving(a, bot, Kind::Slack, id) {
+            return;
+        }
+    }
+}

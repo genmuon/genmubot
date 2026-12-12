@@ -1,0 +1,1451 @@
+//! UI interaction tests: the chat side, links to files, and the new bot dialog.
+use super::*;
+
+#[test]
+fn the_chat_side_hides_its_terminal_where_the_bot_cannot_open_one() {
+    let mut rt = open_rt((1440.0, 900.0), |s| {
+        s.developer = true;
+        s.backend_session = Some(1);
+    });
+    rt.tap_key("chat-side-toggle");
+    rt.shown(&[
+        "chat-side-tab-overview",
+        "chat-side-tab-changes",
+        "chat-side-tab-terminal",
+    ]);
+    rt.tap_key("chat-side-tab-terminal");
+    // A backend that can't open a Bot's folder in a shell (Windows, a team) says so at start.
+    rt.upd(|s| s.boot["node_capabilities"] = json!({"terminal": false}));
+    rt.shown(&["chat-side-tab-overview", "chat-side-tab-changes"]);
+    assert!(rt.no("chat-side-tab-terminal"));
+    assert!(
+        rt.has("chat-side-body"),
+        "the panel falls back to the overview"
+    );
+    rt.upd(|s| s.boot["node_capabilities"] = json!({"terminal": true}));
+    rt.shown(&["chat-side-tab-terminal"]);
+}
+
+#[test]
+fn the_chat_side_edits_the_current_bots_avatar_and_background() {
+    use crate::bot_operations::BotAction;
+    use std::path::PathBuf;
+
+    let backgrounds = |s: &State| {
+        s.actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::BotOperation(BotAction::SetBackground {
+                    bot,
+                    file: Some(file),
+                }) => Some((bot.clone(), file.clone())),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut rt = runtime(state(), (1180.0, 800.0));
+    rt.tap_key("chat-side-toggle");
+    assert_eq!(rt.state.bot_details.bot.as_deref(), Some("alpha"));
+    rt.tap_key("bot-avatar-edit");
+    assert!(rt.has("bot-avatar-dialog"));
+    rt.clicks(&["bot-avatar-cancel", "bot-background-choose"]);
+    rt.resolve_file_dialog(Some("/tmp/alpha.png".into()))
+        .unwrap();
+    rt.frame(0.0);
+    assert_eq!(
+        backgrounds(&rt.state),
+        [("alpha".to_owned(), PathBuf::from("/tmp/alpha.png"))]
+    );
+    rt.clear();
+
+    rt.tap_key("bot-name-edit");
+    rt.update(|s, _| s.bot_details.name.replace_text("未保存的名字"));
+    rt.clicks(&["bot-background-choose", "bot-beta"]);
+    assert!(rt.state.chat_side && rt.state.panel.is_none());
+    assert_eq!(rt.state.bot_details.bot.as_deref(), Some("beta"));
+    assert_eq!(rt.state.bot_details.name.text, "翻译");
+    assert!(!rt.state.bot_details.renaming && rt.no("bot-name-input"));
+    rt.resolve_file_dialog(Some("/tmp/old-alpha.png".into()))
+        .unwrap();
+    rt.frame(0.0);
+    assert!(backgrounds(&rt.state).is_empty());
+
+    rt.tap_key("bot-background-choose");
+    rt.resolve_file_dialog(Some("/tmp/beta.png".into()))
+        .unwrap();
+    rt.frame(0.0);
+    assert_eq!(
+        backgrounds(&rt.state),
+        [("beta".to_owned(), PathBuf::from("/tmp/beta.png"))]
+    );
+    rt.clear();
+    rt.tap_key("bot-avatar-edit");
+    assert_eq!(rt.state.bot_details.avatar.text, "🐱");
+    rt.clicks(&["bot-avatar-shape_08", "bot-avatar-save"]);
+    let saves: Vec<_> = rt
+        .state
+        .actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::SaveBot { id, body } => Some((id.as_str(), body)),
+            _ => None,
+        })
+        .collect();
+    assert!(matches!(saves.as_slice(), [(id, body)]
+        if *id == "beta" && body["avatar_shape"] == "shape_08"));
+}
+
+#[test]
+fn the_chat_side_does_not_attach_settings_to_a_chat_only_bot() {
+    let mut s = state();
+    s.bots[1]["team"] = json!({"department":"sales","department_name":"营业部","role":"member"});
+    let mut rt = runtime(s, (1180.0, 800.0));
+    rt.clicks(&["chat-side-toggle", "bot-name-edit"]);
+    assert!(rt.state.bot_details.renaming);
+    rt.tap_key("bot-beta");
+    assert_eq!(rt.state.selected.as_deref(), Some("beta"));
+    assert!(rt.state.chat_only() && rt.state.chat_side);
+    assert!(rt.state.bot_details.bot.is_none() && !rt.state.bot_details.renaming);
+    assert!(rt.no("bot-side-home") && rt.no("bot-background-choose"));
+}
+
+#[test]
+fn the_chat_side_reads_solid_background_thumbnails_for_its_visible_home() {
+    use crate::view::bot_details::background;
+
+    let mut s = state();
+    s.glass_mode = "solid".into();
+    s.backend_session = Some(7);
+    s.bots[0]["background"] = json!("0123456789abcdef");
+    s.bots[1]["background"] = json!("fedcba9876543210");
+    let mut rt = runtime(s, (1180.0, 800.0));
+    let pixels = rune::Pixels::new();
+    pixels.set(1, 1, vec![0, 0, 0, 255]);
+
+    assert!(background::next_read(&mut rt.state).is_none());
+    rt.tap_key("chat-side-toggle");
+    assert!(!background::pending(&rt.state));
+    let alpha = background::next_read(&mut rt.state).unwrap();
+    rt.upd(|s| assert!(background::receive(s, alpha, Ok(pixels.clone()))));
+    assert!(rt.has("bot-background-preview") && rt.no("bot-chat-background"));
+
+    rt.tap_key("bot-tab-routines");
+    assert!(background::next_read(&mut rt.state).is_none());
+    assert!(background::selected(&rt.state).is_none());
+    rt.tap_key("chat-side-back");
+    let late_alpha = background::next_read(&mut rt.state).unwrap();
+    rt.tap_key("bot-beta");
+    assert!(rt.no("bot-background-preview"));
+    assert!(!background::receive(
+        &mut rt.state,
+        late_alpha,
+        Ok(pixels.clone())
+    ));
+    let beta = background::next_read(&mut rt.state).unwrap();
+    rt.upd(|s| assert!(background::receive(s, beta, Ok(pixels))));
+    assert!(rt.has("bot-background-preview"));
+
+    rt.tap_key("chat-side-close");
+    assert!(background::next_read(&mut rt.state).is_none());
+    assert!(background::selected(&rt.state).is_none());
+}
+
+#[test]
+fn a_team_bot_checks_development_on_demand_and_hides_a_report_for_the_old_node() {
+    for (width, narrow) in [(390.0, true), (1180.0, false)] {
+        let mut s = state();
+        s.bots[0]["team"] = json!({"role":"member"});
+        s.bots[0]["computer"] = json!("assigned-mac");
+        s.messages.clear();
+        let mut rt = runtime(s, (width, 800.0));
+        let button = "bot-development-readiness";
+        rt.hidden(&["chat-side-toggle", conversation::MORE_MENU, button]);
+        rt.upd(|s| s.developer = true);
+        if narrow {
+            assert!(rt.no("chat-side-toggle"));
+            rt.tap_key(conversation::MORE_MENU);
+            assert!(rt.no("bot-settings"));
+            rt.tap_key(conversation::READINESS_PANEL);
+            assert!(rt.has("panel-close"));
+        } else {
+            rt.tap_key("chat-side-toggle");
+            rt.tap_key(button);
+        }
+        assert!(rt.has(button) && rt.no("bot-tab-access"));
+        let path = "/bots/alpha/development-readiness";
+        assert_eq!(last_read(&rt), Some(path));
+        assert!(rt.state.bot_details.reading.contains(path));
+        rt.upd(|s| {
+            s.bot_details.reading.remove(path);
+            s.put(
+                path,
+                json!({
+                    "status":"checked", "node":{"kind":"server"},"assigned_computer":"assigned-mac",
+                    "access":"workspace","github":"connected","repositories":"partial",
+                    "tools":[{"name":"python3","installed":false}],
+                }),
+            );
+        });
+        assert!(rt.shows("python3"));
+        for status in ["仅确认部分仓库", "项目依赖尚未验证。"] {
+            assert!(rt.shows(&super::tr(status)));
+        }
+        rt.upd(|s| s.bots[0]["computer"] = json!("replacement-mac"));
+        assert!(!rt.shows("python3"));
+        if narrow {
+            rt.tap_key("panel-close");
+            assert!(rt.no(button) && rt.has(conversation::MORE_MENU));
+        }
+    }
+}
+
+#[test]
+fn a_bot_s_settings_open_beside_its_chat_and_as_a_sheet_on_a_phone() {
+    let mut rt = runtime(state(), (1180.0, 800.0));
+    click_chat_action(&mut rt, "bot-settings");
+    assert!(rt.state.chat_side && rt.state.panel.is_none());
+    assert!(rt.no("settings-modal"));
+    assert!(rt.has("bot-name-edit") && rt.has("bot-tab-memory") && rt.no("bot-tab-profile"));
+    assert!(rt.find("bot-name-edit").unwrap().1 < rt.find("bot-tab-memory").unwrap().1);
+    // The name pressed is edited where it stands.
+    rt.tap_key("bot-name-edit");
+    assert!(rt.state.bot_details.renaming && rt.state.bot_details.name.focused);
+    assert!(rt.has("bot-name-input") && rt.no("bot-name-edit"));
+    rt.upd(|s| s.bot_details.renaming = false);
+    // The face pressed opens the avatar dialog over the window.
+    rt.tap_key("bot-avatar-edit");
+    assert!(rt.has("bot-avatar-dialog"));
+    rt.tap_key("bot-avatar-cancel");
+    // So does what the red line at the foot asks to be sure of: the panel is too narrow.
+    assert!(rt.find("bot-details-delete").unwrap().1 > rt.find("bot-tab-routines").unwrap().1);
+    rt.tap_key("bot-details-delete");
+    assert!(rt.has("stacked-dialog-layer") && rt.has("bot-confirmation"));
+    rt.tap_key("bot-confirm-cancel");
+    assert!(rt.no("bot-confirmation"));
+    // A page gone into is all the panel holds, its way back in the title bar.
+    rt.tap_key("bot-tab-routines");
+    assert_eq!(rt.state.bot_details.tab, Some(bot_details::Tab::Routines));
+    assert!(rt.has("chat-side-page") && rt.no("bot-tab-memory") && rt.no("bot-name-edit"));
+    rt.tap_key("chat-side-back");
+    assert!(rt.state.bot_details.tab.is_none() && rt.has("bot-tab-memory"));
+    // Another Bot's chat starts on its own card, whatever page the last one was on.
+    rt.tap_key("bot-tab-routines");
+    rt.upd(|s| s.select_bot("beta".into()));
+    assert!(rt.has("bot-tab-routines") && rt.no("chat-side-page"));
+    rt.tap_key("chat-side-close");
+    assert!(!rt.state.chat_side && rt.no("chat-side"));
+
+    // With no room beside the chat it stands over the chat's right edge.
+    let mut rt = runtime(state(), (800.0, 700.0));
+    rt.tap_key("chat-side-toggle");
+    let [left, _, width, _] = rect(&rt, "chat-side");
+    assert_eq!(left + width, 790.0);
+
+    // It is as tall as what it holds, and in a window too short for that it ends 10pt above
+    // the window's foot and scrolls.
+    for size in [(1180.0, 800.0), (800.0, 700.0)] {
+        let mut rt = runtime(state(), size);
+        rt.tap_key("chat-side-toggle");
+        let [_, top, _, tall] = rect(&rt, "chat-side");
+        assert!(top + tall < size.1 - 100.0, "{size:?}: {tall}");
+    }
+    let mut rt = runtime(state(), (1180.0, 240.0));
+    rt.tap_key("chat-side-toggle");
+    let [_, top, _, tall] = rect(&rt, "chat-side");
+    assert_eq!(top + tall, 230.0);
+
+    // A phone has no such panel: the settings are a sheet of their own.
+    let mut rt = runtime(state(), (390.0, 800.0));
+    click_chat_action(&mut rt, "bot-settings");
+    assert_eq!(rt.panel(), Some("bot-settings"));
+    assert!(!rt.state.chat_side && rt.has("bot-tab-profile"));
+}
+
+#[test]
+fn a_lost_service_says_so_once_above_the_box_with_its_retry() {
+    let mut s = state();
+    s.ready = false;
+    s.status = "公司权限尚未同步，请稍后再试".into();
+    s.chat_read_error = Some("公司权限尚未同步，请稍后再试".into());
+    // What failed because of the same loss is not a second popup beside the bar.
+    s.error = Some("后台连接已结束。".into());
+    let mut rt = runtime(s, (1180.0, 800.0));
+    assert!(rt.no("error-toast"));
+    let [_, bar_y, _, bar_h] = rect(&rt, "chat-read-error");
+    let [_, retry_y, _, retry_h] = rect(&rt, "reconnect");
+    let [_, box_y, _, _] = rect(&rt, "composer");
+    assert!(retry_y >= bar_y && retry_y + retry_h <= bar_y + bar_h);
+    assert!(bar_y + bar_h <= box_y, "the bar sits above the box");
+    rt.tap_key("reconnect");
+    assert!(matches!(last_act(&rt), Some(Action::Refresh)));
+}
+
+#[test]
+fn the_bots_details_beside_the_chat_say_its_error_once() {
+    let mut s = state();
+    s.ready = false;
+    s.chat_side = true;
+    s.bot_details.bot = Some("alpha".into());
+    s.error = Some("保存失败".into());
+    let rt = runtime(s, (1280.0, 860.0));
+    rt.shown(&["bot-details-error", "chat-read-error"]);
+    assert!(rt.no("error-toast"));
+}
+
+#[test]
+fn the_bot_settings_navigation_keeps_the_chat_error_visible() {
+    let mut rt = runtime(state(), (1280.0, 860.0));
+    click_chat_action(&mut rt, "bot-settings");
+    rt.upd(|s| s.error = Some("无法选择附件".into()));
+    rt.shown(&["bot-tab-routines", "error-toast"]);
+    assert!(rt.no("bot-details-error"));
+
+    rt.tap_key("bot-tab-routines");
+    assert!(rt.has("bot-details-error") && rt.no("error-toast"));
+
+    rt.tap_key("chat-side-back");
+    assert!(rt.no("bot-details-error") && rt.has("error-toast"));
+}
+
+#[test]
+fn a_bot_settings_page_without_the_notice_keeps_the_chat_error_visible() {
+    let mut s = state();
+    s.chat_side = true;
+    s.bot_details.bot = Some("alpha".into());
+    s.error = Some("保存失败".into());
+    s.bot_details
+        .errors
+        .insert("/bots/beta".into(), "保存失败".into());
+    let rt = runtime(s, (1280.0, 860.0));
+    rt.shown(&["chat-side-page", "error-toast"]);
+    assert!(rt.no("bot-details-error"));
+}
+
+#[test]
+fn the_side_panel_starts_under_a_windows_window_s_own_buttons() {
+    // No caption of ours: level with the panels on the left.
+    assert_eq!(side_top(10.0, 0.0, 1.0), 10.0);
+    assert_eq!(side_top(34.0, 0.0, 1.0), 34.0);
+    // The buttons keep their size whatever the page's zoom.
+    assert_eq!(side_top(10.0, 34.0, 1.0), 36.0);
+    assert_eq!(side_top(10.0, 34.0, 1.5), 24.0);
+}
+
+#[test]
+fn the_model_menu_stays_put_while_the_thinking_level_changes() {
+    let mut s = state();
+    s.bots[0]["provider"] = json!("codex");
+    s.bots[0]["model"] = json!("bot-model");
+    s.bots[0]["effort"] = json!("medium");
+    s.selected = s.bots[0]["id"].as_str().map(str::to_owned);
+    s.put("/providers", json!({"providers":[{
+        "id":"codex","name":"Codex","installed":true,"enabled":true,
+        "models":[{"id":"bot-model","name":"Bot","efforts":["low","medium","high","xhigh","max"]}]
+    }]}));
+    // Wide enough that the menu would fit start-aligned under the chip.
+    let mut rt = runtime(s, (1600.0, 1000.0));
+    rt.tap_key("composer-model");
+    settle_rt(&mut rt);
+    let menu = rect(&rt, "workbench-menu");
+    let chip = rect(&rt, "composer-model");
+    assert!(
+        (menu[0] + menu[2] - chip[0] - chip[2]).abs() < 0.5,
+        "{menu:?} {chip:?}"
+    );
+    // Let go at the far end: the thumb stays there while the write is on its way.
+    let slider = rect(&rt, "model-effort");
+    let (x, y) = (slider[0] + slider[2] - 2.0, slider[1] + 12.0);
+    rt.pointer_down(x, y);
+    rt.pointer_move(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert!(has_action(&rt, |action| matches!(action,
+        Action::ChooseModel { body, .. } if body["effort"] == "max")));
+    let texts: Vec<String> = all_texts(&rt);
+    assert!(texts.iter().any(|t| t == "最高"), "{texts:?}");
+    let back = slider[0] + slider[2] * 2.0 / 5.0;
+    rt.pointer_down(back, y);
+    rt.pointer_move(back, y);
+    rt.pointer_up(back, y);
+    rt.frame(0.0);
+    assert!(matches!(last_act(&rt),
+        Some(Action::ChooseModel { body, .. }) if body["effort"] == "medium"));
+    rt.pointer_down(x, y);
+    rt.pointer_move(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert!(matches!(last_act(&rt),
+        Some(Action::ChooseModel { body, .. }) if body["effort"] == "max"));
+    // The chip's words grow with the new level; the menu keeps its right edge on the chip's.
+    rt.update(|s, _| s.bots[0]["effort"] = json!("max"));
+    settle_rt(&mut rt);
+    let moved = rect(&rt, "workbench-menu");
+    assert_eq!(moved[0] + moved[2], menu[0] + menu[2]);
+    assert_eq!(moved[1], menu[1]);
+}
+
+#[test]
+fn a_short_message_stays_on_one_line_at_any_zoom() {
+    // These sizes used to give the bubble back its words' width a hair short: a line broke.
+    for (scale, ui, font) in [
+        (1.0, 90.0, 15.0),
+        (1.0, 125.0, 16.0),
+        (2.0, 120.0, 17.0),
+        (2.0, 125.0, 17.0),
+    ] {
+        let mut s = state();
+        s.font_size = font;
+        s.ui_size = ui;
+        s.messages = vec![
+            json!({"id":"1","entry":1,"role":"user","text":"你现在可以做修复之类的工作了吗"}),
+            json!({"id":"2","entry":2,"role":"user","text":"ok"}),
+        ];
+        let mut rt = Runtime::new(s, view, (1280.0, 860.0), Env::new(false, scale));
+        for _ in 0..4 {
+            rt.frame(0.0);
+        }
+        settle_rt(&mut rt);
+        let heights: Vec<f32> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.key.as_deref() == Some("message-bubble"))
+            .map(|e| e.rect[3])
+            .collect();
+        assert!(
+            (heights[0] - heights[1]).abs() < 1.0,
+            "{scale} {ui} {font}: {heights:?}"
+        );
+    }
+}
+
+#[test]
+fn a_bot_s_link_to_a_file_in_its_folder_opens_that_file() {
+    use crate::desktop::content::Request;
+    let opened = |link: &str| {
+        let mut s = state();
+        s.bots[0]["project"] = json!("/srv/w/alpha");
+        s.bots[1]["project"] = json!("/srv/w/beta");
+        open_link(&mut s, link);
+        match (s.content, s.actions.last(), s.error) {
+            (Some(Request::WorkspaceFile { bot, path, .. }), ..) => format!("open {bot} {path}"),
+            (_, Some(Action::DownloadWorkspaceFile { bot, path, .. }), _) => {
+                format!("download {bot} {path}")
+            }
+            (_, Some(Action::OpenUrl(url)), _) => format!("url {url}"),
+            _ => "nothing".into(),
+        }
+    };
+    assert_eq!(
+        opened("/srv/w/alpha/notes/Mac 的 SSH 登录.md"),
+        "open alpha notes/Mac 的 SSH 登录.md"
+    );
+    assert_eq!(
+        opened("/srv/w/alpha/src/main.rs:12"),
+        "open alpha src/main.rs"
+    );
+    assert_eq!(opened("file:///srv/w/beta/a.md"), "open beta a.md");
+    assert_eq!(
+        opened("file:///srv/w/beta/Mac%20SSH.md"),
+        "open beta Mac SSH.md"
+    );
+    assert_eq!(
+        opened("file:///srv/w/alpha/src/main.rs:12"),
+        "open alpha src/main.rs"
+    );
+    // A Windows Bot's folder is kept as `\\?\C:\…`; links name it plainly, in any case.
+    for link in [
+        r"C:\Users\a\bot\notes.md",
+        "file:///C:/Users/a/bot/notes.md",
+        r"c:\users\A\Bot\notes.md",
+    ] {
+        let mut s = state();
+        s.boot = json!({"platform": "windows"});
+        s.bots[0]["project"] = json!(r"\\?\C:\Users\a\bot");
+        open_link(&mut s, link);
+        assert!(
+            matches!(&s.content, Some(Request::WorkspaceFile { path, .. }) if path == "notes.md"),
+            "{link}"
+        );
+    }
+    assert_eq!(opened("notes/a.md#L3"), "open alpha notes/a.md");
+    // In a group the chat is the room, with no folder: a reply's link is to its member's file.
+    let mut s = state();
+    s.bots
+        .push(json!({"id":"room","members":["alpha","beta"],"project":""}));
+    s.selected = Some("room".into());
+    open_link_from(&mut s, "notes/a.md", Some("beta"));
+    assert!(matches!(&s.content,
+        Some(Request::WorkspaceFile { bot, path, .. }) if bot == "beta" && path == "notes/a.md"));
+    // Nor does the room's empty folder hold another member's full path.
+    s.bots.swap(1, 2);
+    s.bots[0]["project"] = json!("/srv/w/alpha");
+    s.bots[2]["project"] = json!("/srv/w/beta");
+    open_link_from(&mut s, "/srv/w/beta/a.md", Some("alpha"));
+    assert!(matches!(&s.content,
+        Some(Request::WorkspaceFile { bot, path, .. }) if bot == "beta" && path == "a.md"));
+    assert_eq!(opened("./build.tar.gz"), "download alpha build.tar.gz");
+    // Outside any Bot's folder, up out of it, or the web: not a Bot's file.
+    assert_eq!(opened("/etc/passwd"), "url /etc/passwd");
+    assert_eq!(opened("../alpha.md"), "url ../alpha.md");
+    assert_eq!(
+        opened("https://example.com/a.md"),
+        "url https://example.com/a.md"
+    );
+}
+
+#[test]
+fn file_urls_use_the_backends_workspace_paths() {
+    use crate::desktop::content::Request;
+
+    let linux_bot = || {
+        let mut s = state();
+        s.bots[0]["project"] = json!("/srv/w/alpha");
+        s
+    };
+    let mut s = linux_bot();
+    open_link(
+        &mut s,
+        "file:///srv/w/alpha/notes/build%20summary.md:12:3#L12",
+    );
+    assert!(matches!(&s.content,
+        Some(Request::WorkspaceFile { bot, path, name })
+            if bot == "alpha" && path == "notes/build summary.md" && name == "build summary.md"));
+
+    for url in [
+        "file:///srv/w/alpha-other/notes.md",
+        "file:///srv/w/alpha/notes%2F..%2F..%2Foutside.md",
+        "file://other.example/srv/w/alpha/notes.md",
+        "ftp://other.example/srv/w/alpha/notes.md",
+    ] {
+        let mut s = linux_bot();
+        open_link(&mut s, url);
+        assert!(s.content.is_none(), "{url}");
+        assert!(matches!(&s.actions[..], [Action::OpenUrl(address)] if address == url));
+    }
+
+    // A share's folder is kept canonical, as `\\?\UNC\…`.
+    for project in [r"\\files\share\alpha", r"\\?\UNC\files\share\alpha"] {
+        for link in [
+            "file://files/share/alpha/build.tar.gz",
+            r"\\files\share\alpha\build.tar.gz",
+        ] {
+            let mut s = state();
+            s.bots[0]["project"] = json!(project);
+            open_link(&mut s, link);
+            assert!(
+                matches!(&s.actions[..],
+                    [Action::DownloadWorkspaceFile { bot, path, name }]
+                        if bot == "alpha" && path == "build.tar.gz" && name == "build.tar.gz"),
+                "{project} {link}"
+            );
+        }
+    }
+}
+
+#[test]
+fn windows_file_links_match_workspace_case_and_keep_the_boundary() {
+    use crate::desktop::content::Request;
+
+    let drive_project = r"\\?\C:\Users\Alice\Bot";
+    let windows_bot = |project: &str| {
+        let mut s = state();
+        s.boot = json!({"platform": "windows"});
+        s.bots[0]["project"] = json!(project);
+        s
+    };
+    for (project, link) in [
+        (drive_project, r"c:\users\ALICE\bot\Notes\Guide.md"),
+        (drive_project, "file:///c:/users/ALICE/bot/Notes/Guide.md"),
+        (
+            r"\\FILES\Share\Bot",
+            "file://files/SHARE/bot/Notes/Guide.md",
+        ),
+    ] {
+        let mut s = windows_bot(project);
+        open_link(&mut s, link);
+        assert!(
+            matches!(&s.content, Some(Request::WorkspaceFile { bot, path, name })
+                if bot == "alpha" && path == "Notes/Guide.md" && name == "Guide.md"),
+            "{link}"
+        );
+    }
+
+    for link in [
+        "file:///c:/users/ALICE/bot-other/Notes/Guide.md",
+        "file:///c:/users/ALICE/bot/Notes%2F..%2F..%2Foutside.md",
+    ] {
+        let mut s = windows_bot(drive_project);
+        open_link(&mut s, link);
+        assert!(s.content.is_none(), "{link}");
+        assert!(matches!(&s.actions[..], [Action::OpenUrl(address)] if address == link));
+    }
+}
+
+#[test]
+fn unix_file_links_require_matching_workspace_case() {
+    use crate::desktop::content::Request;
+
+    // A directory named "C:" can also be part of a Unix path.
+    for root in ["/srv/w", "/C:"] {
+        let mut s = state();
+        s.boot = json!({"platform": "linux"});
+        s.bots[0]["project"] = json!(format!("{root}/Alpha"));
+        let other_case = format!("file://{root}/alpha/Notes/Guide.md");
+        open_link(&mut s, &other_case);
+        assert!(s.content.is_none(), "{other_case}");
+        assert!(matches!(&s.actions[..], [Action::OpenUrl(address)] if address == &other_case));
+
+        open_link(&mut s, &format!("file://{root}/Alpha/Notes/Guide.md"));
+        assert!(
+            matches!(&s.content, Some(Request::WorkspaceFile { bot, path, name })
+            if bot == "alpha" && path == "Notes/Guide.md" && name == "Guide.md")
+        );
+    }
+}
+
+#[test]
+fn a_group_reply_file_link_uses_its_speaker_through_the_context_menu() {
+    use crate::desktop::content::Request;
+
+    let mut s = state();
+    s.bots[1]["project"] = json!("/srv/w/beta");
+    s.bots.push(json!({
+        "id": "room", "name": "合成群", "members": ["alpha", "beta"], "project": ""
+    }));
+    s.selected = Some("room".into());
+    s.messages = vec![json!({
+        "id": 7, "entry": 7, "role": "assistant", "speaker": "beta",
+        "text": "[会议记录](notes/a.md)"
+    })];
+    let mut rt = runtime(s, (1180.0, 800.0));
+    let opened_members_file = |rt: &Runtime<State>| {
+        assert!(matches!(&rt.state.content,
+            Some(Request::WorkspaceFile { bot, path, name })
+                if bot == "beta" && path == "notes/a.md" && name == "a.md"));
+    };
+    rt.tap_key("notes/a.md");
+    opened_members_file(&rt);
+    rt.tap_key("content-close");
+    assert!(rt.state.content.is_none());
+
+    right_click(&mut rt, "notes/a.md");
+    assert_eq!(rt.panel(), Some(context_menu::PANEL));
+    rt.tap_key("context-item-0");
+    opened_members_file(&rt);
+}
+
+#[test]
+fn a_bot_delivers_an_attachment_inside_its_recorded_model_reply() {
+    use crate::presentation::{dialogue_with_models, reply_bubbles};
+
+    let mut s = state();
+    s.bots.extend([
+        json!({
+            "id":"wiki","name":"Wiki","provider":"codex","model":"gpt-current-fixture",
+            "avatar_material":"portrait-auto-gpt"
+        }),
+        json!({"id":"room","name":"Wiki 编辑组","members":["alpha","wiki"]}),
+    ]);
+    s.selected = Some("room".into());
+    let event = |id, kind, data| {
+        json!({
+            "id":id,"kind":"task_event","task_id":"wiki-turn",
+            "task":{"bot_id":"wiki","status":"completed"},
+            "event":{"kind":kind,"data":data}
+        })
+    };
+    let entries = [
+        json!({"id":1,"kind":"user_message","task_id":"wiki-turn","origin":"room","content":"发一份网页预览"}),
+        event(
+            2,
+            "running",
+            json!({"provider":"claude","model":"claude-wiki-fixture"}),
+        ),
+        event(
+            3,
+            "bot_file",
+            json!({
+                "file":{"id":"wiki-html","bot_id":"wiki","filename":"webstore-preview.html"}
+            }),
+        ),
+        event(
+            4,
+            "output",
+            json!({
+                "type":"assistant","message":{"id":"words","content":[{"type":"text","text":"预览做好了"}]}
+            }),
+        ),
+        event(5, "completed", json!({})),
+    ];
+    let (mut rows, models) = dialogue_with_models(&entries);
+    for row in &mut rows {
+        if row["id"].is_i64() {
+            row["entry"] = row["id"].clone();
+        }
+    }
+    s.replace_messages(reply_bubbles(rows, &[], &models));
+    let mut rt = runtime(s, (1180.0, 860.0));
+
+    let in_reply = |path: &str| {
+        path.contains("message-reply:wiki-turn:0/") && path.contains("message-bubble/")
+    };
+    let elements = rt.elements();
+    let text = elements
+        .iter()
+        .find(|element| element.text.as_deref() == Some("预览做好了"))
+        .expect("reply text");
+    let file = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some("file-card-wiki-html"))
+        .expect("delivered HTML");
+    assert!(in_reply(&text.path) && in_reply(&file.path));
+    assert!(text.rect[1] < file.rect[1]);
+    assert!(rt.has("reply-actions"));
+    for key in ["message-head", "message-model", "message-bot-avatar"] {
+        let mut found = elements
+            .iter()
+            .filter(|element| element.key.as_deref() == Some(key));
+        assert!(
+            found.next().is_some_and(|element| in_reply(&element.path)),
+            "{key}"
+        );
+        assert!(
+            found.next().is_none(),
+            "{key} appeared outside the reply too"
+        );
+    }
+    assert!(elements.iter().any(|element| {
+        in_reply(&element.path)
+            && element.path.contains("message-head/")
+            && element.text.as_deref() == Some("Wiki")
+    }));
+    assert!(elements.iter().any(|element| {
+        in_reply(&element.path)
+            && element.path.contains("message-model/")
+            && element.text.as_deref() == Some("wiki-fixture")
+    }));
+
+    let (x, y) = rt.find("file-card-wiki-html").expect("the file card");
+    right_tap(&mut rt, x, y);
+    assert_eq!(rt.panel(), Some(context_menu::PANEL));
+    rt.tap_key("context-item-1");
+    assert!(
+        matches!(last_act(&rt), Some(Action::DownloadFile { bot, id, .. })
+        if bot == "wiki" && id == "wiki-html")
+    );
+}
+
+#[test]
+fn a_note_after_a_live_reply_leaves_its_task_list_inside_the_reply() {
+    let mut s = state();
+    s.developer = true;
+    s.thinking = vec![("t1".into(), "fixture-main".into(), String::new())];
+    s.messages = vec![
+        json!({"id":7,"entry":7,"role":"assistant","text":"写到一半","task_id":"t1",
+               "streaming":true,"created_at":"2026-11-06T12:00:00Z",
+               "run_steps":[{"kind":"read","text":"查","status":"running"}]}),
+        json!({"id":8,"role":"system","origin":"report","from":"前端","text":"做完了",
+               "created_at":"2026-11-06T12:01:00Z"}),
+    ];
+    let rt = runtime(s, (1120.0, 780.0));
+    let [_, plan_y, _, plan_h] = rect(&rt, "plan-t1-card");
+    let [_, row_y, _, row_h] = rect(&rt, "message-bubble");
+    assert!(plan_y >= row_y && plan_y + plan_h <= row_y + row_h + 0.5);
+    assert!(rt.no("thinking-t1"));
+}
+
+#[test]
+fn a_reply_bubble_updates_its_words_and_only_the_current_model_shows_the_steps() {
+    use crate::presentation::{dialogue_with_models, reply_bubbles};
+
+    let prompt = json!({"id":1,"kind":"user_message","task_id":"t","content":"查一下"});
+    let event = |id, kind, data| json!({"id":id,"kind":"task_event","task_id":"t","event":{"kind":kind,"data":data}});
+    let words = |id, text| {
+        event(
+            id,
+            "output",
+            json!({"type":"item.completed","item":{"type":"agent_message","id":format!("m{id}"),"text":text}}),
+        )
+    };
+    let mut running = event(2, "running", json!({"provider":"codex","model":"gpt-5.5"}));
+    running["created_at"] = json!("2026-11-06T12:00:00Z");
+    let mut timeline = vec![
+        prompt,
+        running,
+        event(
+            10,
+            "output",
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"r1","name":"Read","brief":"src/config.rs"}]}}),
+        ),
+    ];
+    let mut s = state();
+    s.developer = true;
+    let mut rt = runtime(s, (1180.0, 880.0));
+    let update = |rt: &mut Runtime<State>, entries: &[Value], live| {
+        rt.update(|s, _| {
+            let (rows, models) = dialogue_with_models(entries);
+            s.running = live;
+            s.thinking.clear();
+            if live {
+                s.thinking.push(("t".into(), "alpha".into(), "核对".into()));
+            }
+            s.replace_messages(reply_bubbles(rows, &s.thinking, &models));
+        });
+        settle_rt(rt);
+    };
+    let first = "message-reply:t:0/";
+    let second = "message-reply:t:1/";
+    let plan_path = |rt: &Runtime<State>, key: &str| {
+        let plans = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.key.as_deref() == Some(key))
+            .map(|e| e.path)
+            .collect::<Vec<_>>();
+        assert_eq!(plans.len(), 1, "{plans:?}");
+        assert!(plans[0].contains("message-bubble/"), "{plans:?}");
+        plans.into_iter().next().unwrap()
+    };
+    update(&mut rt, &timeline, true);
+    assert!(plan_path(&rt, "plan-t").contains(first));
+    assert!(rt.no("thinking-t"));
+
+    timeline.extend([words(3, "第一条进展"), words(4, "第二条进展")]);
+    update(&mut rt, &timeline, true);
+    for words in ["第一条进展", "第二条进展"] {
+        assert!(
+            rt.elements().into_iter().any(|e| {
+                e.text.as_deref() == Some(words)
+                    && e.path.contains(first)
+                    && e.path.contains("message-bubble/")
+            }),
+            "{words}"
+        );
+    }
+    assert!(plan_path(&rt, "plan-t").contains(first));
+
+    timeline.push(event(
+        5,
+        "fallback",
+        json!({
+            "from":"codex","to":"claude","provider":"claude","model":"opus"
+        }),
+    ));
+    update(&mut rt, &timeline, true);
+    assert!(rt.shows("第一条进展") && rt.shows("第二条进展"));
+    assert!(plan_path(&rt, "plan-t").contains(second));
+    assert!(rt.no("thinking-t"));
+    assert!(plan_path(&rt, "plan-t-card").contains(second));
+
+    timeline.push(words(7, "备用模型已完成"));
+    update(&mut rt, &timeline, false);
+    // Finished, the steps fold to their line until opened.
+    assert!(plan_path(&rt, "plan-done-t").contains(second));
+    assert!(rt.no("plan-done-t-card"));
+    rt.tap_key("plan-done-t");
+    assert!(plan_path(&rt, "plan-done-t-card").contains(second));
+    rt.tap_key("plan-done-t");
+    assert!(rt.no("plan-done-t-card") && rt.shows("备用模型已完成"));
+}
+
+#[test]
+fn a_run_s_changes_share_the_line_with_its_time_and_open_their_code_under_it() {
+    let mut s = state();
+    s.developer = true;
+    s.messages = vec![
+        json!({"id":1,"role":"assistant","text":"改好了","task_id":"t1",
+            "activity":{"elapsed_secs":72,"finished":true}}),
+        json!({"id":2,"role":"changes","task_id":"t1","files":[
+            {"path":"a.txt","before":"x","after":"y","added":2,"removed":1,
+             "diff":"@@ -10,3 +10,4 @@\n keep\n-x\n+y\n+z\n tail\n"}]}),
+    ];
+    let mut rt = runtime(s, (1280.0, 860.0));
+    let [_, top, _, height] = rect(&rt, "plan-done-t1");
+    let [_, y, _, h] = rect(&rt, "changes-t1");
+    assert!((top + height / 2.0 - y - h / 2.0).abs() < 1.0);
+    let shown = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.key.as_deref() == Some("changes-t1"))
+        .count();
+    assert_eq!(shown, 1, "no second line under the reply");
+    rt.tap_key("changes-t1");
+    // In place, not beside the chat; the only file shows its code at once.
+    assert!(!rt.state.chat_side && rt.has("changes-t1-a.txt"));
+    // The gutter numbers each side from the hunk's header: -x was old line 11, +y new line 11.
+    let numbers = |rt: &Runtime<State>, line: &str| {
+        let y = el_text_rect(&rt.elements(), line)[1];
+        let mut found: Vec<(f32, String)> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| (e.rect[1] - y).abs() < 1.0)
+            .filter_map(|e| Some((e.rect[0], e.text?)))
+            .filter(|(_, t)| t.chars().all(|c| c.is_ascii_digit()))
+            .collect();
+        found.sort_by(|a, b| a.0.total_cmp(&b.0));
+        found.into_iter().map(|(_, t)| t).collect::<Vec<_>>()
+    };
+    assert_eq!(numbers(&rt, " keep"), ["10", "10"]);
+    assert_eq!(numbers(&rt, "-x"), ["11", ""]);
+    assert_eq!(numbers(&rt, "+y"), ["", "11"]);
+    assert_eq!(numbers(&rt, "+z"), ["", "12"]);
+    assert_eq!(numbers(&rt, " tail"), ["12", "13"]);
+    rt.tap_key("changes-t1-a.txt");
+    assert!(!rt.has_text("+y"));
+    rt.tap_key("changes-t1");
+    assert!(rt.no("changes-t1-a.txt"));
+
+    // Outside developer mode no files or code: only changed files leave the time line alone,
+    // and what the run delivered shows as Run results.
+    rt.upd(|s| s.developer = false);
+    assert!(rt.has("plan-done-t1") && rt.no("changes-t1"));
+    rt.upd(|s| {
+        s.messages[1]["result"] =
+            json!({"delivered":[{"id":"sent-report","bot_id":"alpha","filename":"report.txt"}]});
+    });
+    assert!(rt.shows("本轮结果") && !rt.shows("运行期间改了"));
+    rt.tap_key("changes-t1");
+    assert!(rt.has("changes-t1-delivered-sent-report"));
+    assert!(rt.no("changes-t1-a.txt") && !rt.shows("+y"));
+}
+
+#[test]
+fn a_run_s_changes_are_a_line_under_its_reply_that_opens_them_in_place() {
+    let made = || {
+        let mut s = state();
+        s.developer = true;
+        s.messages = vec![
+            json!({"id":1,"role":"assistant","text":"改好了","task_id":"t1"}),
+            json!({"id":2,"role":"changes","task_id":"t1","files":[
+                {"path":"a.txt","before":"x","after":"y","added":1,"removed":1,"diff":"-x\n+y\n"},
+                {"path":"b.txt","before":"x","after":"y","added":1,"removed":1,"diff":"-x\n+z\n"}
+            ],"result":{
+                "delivered":[{"id":"sent-report","bot_id":"alpha","filename":"report.txt"}],
+                "pulls":[{"url":"https://github.com/genmu/client/pull/25"}],
+                "checks":[{"command":"cargo test","passed":false,"exit_code":101}]
+            }}),
+        ];
+        s
+    };
+    for size in [(1280.0, 860.0), (390.0, 780.0)] {
+        let mut rt = runtime(made(), size);
+        assert!(
+            rt.no("changes-t1-revert"),
+            "nothing but the line in the chat"
+        );
+        assert!(rt.has("changes-t1-failure") && rt.no("changes-t1-check-0"));
+        rt.tap_key("changes-t1");
+        assert!(!rt.state.chat_side);
+        assert!(rt.has("changes-t1-a.txt") && rt.has("changes-t1-revert"));
+        assert!(rt.has("changes-t1-check-0") && rt.shows("cargo test"));
+        // Two files: each opens its own code.
+        assert!(!rt.shows("+y") && !rt.shows("+z"));
+        rt.tap_key("changes-t1-b.txt");
+        assert!(!rt.shows("+y") && rt.shows("+z"));
+        rt.tap_key("changes-t1-delivered-sent-report");
+        assert!(
+            matches!(rt.state.content.as_ref(), Some(crate::content_host::Request::File{bot,id,name})
+            if bot=="alpha" && id=="sent-report" && name=="report.txt")
+        );
+    }
+    let mut rt = runtime(made(), (1280.0, 860.0));
+    rt.clicks(&["changes-t1", "changes-t1-pull-genmu/client-25"]);
+    assert_eq!(rt.panel(), Some("pull-card"));
+
+    // The task list beside the chat folds.
+    let mut s = made();
+    s.chat_side = true;
+    s.messages
+        .push(json!({"role":"plan","task_id":"t1","steps":[["查","completed",3,[]]]}));
+    let mut rt = runtime(s, (1280.0, 860.0));
+    rt.tap_key("chat-side-plan");
+    assert!(rt.has("chat-side-plan") && rt.no("chat-side-plan-t1-0"));
+    rt.tap_key("chat-side-plan");
+    assert!(rt.has("chat-side-plan-t1-0"));
+
+    let mut s = made();
+    s.messages[1].as_object_mut().unwrap().remove("files");
+    let mut rt = runtime(s, (390.0, 780.0));
+    rt.tap_key("changes-t1");
+    assert!(rt.has("changes-t1-check-0") && rt.no("changes-t1-revert"));
+}
+
+#[test]
+fn a_deleted_app_widget_can_be_added_back_from_the_plus_menu() {
+    let mut s = state();
+    s.developer = true;
+    s.boot = json!({"connectors":[
+        {"id":"github","status":"connected"},
+        {"id":"calendar","status":"connected"},
+        {"id":"notion","status":"configured_unverified"},
+        {"id":"gmail","status":"connected"}
+    ]});
+    s.islands = vec![
+        json!({"id":"gh","kind":"github","name":"GitHub"}),
+        json!({"id":"cal","kind":"calendar","name":"日历"}),
+        json!({"id":"no","kind":"notion","name":"Notion"}),
+    ];
+    let mut rt = runtime(s, (1180.0, 800.0));
+    rt.tap_key("island-add");
+    for kind in ["github", "calendar", "notion"] {
+        assert!(rt.no(&format!("island-add-{kind}")), "{kind}: one each");
+    }
+    let mut s = state();
+    s.developer = true;
+    s.boot = rt.state.boot.clone();
+    let mut rt = runtime(s, (1180.0, 800.0));
+    rt.tap_key("island-add");
+    for kind in ["github", "calendar", "notion"] {
+        assert!(rt.has(&format!("island-add-{kind}")), "{kind} comes back");
+    }
+    rt.tap_key("island-add-github");
+    assert!(matches!(last_act(&rt),
+        Some(Action::CreateConnectorIsland(kind)) if kind == "github"));
+    rt.upd(|s| {
+        s.islands = vec![json!({"id":"gh2","kind":"github","name":"GitHub"})];
+        s.boot["connectors"][2]["status"] = json!("disconnected");
+        super::island_dock::sync(s);
+    });
+    assert!(rt.has("island-pane-gh2"), "the widget is back");
+    let mut rt = open_rt((1180.0, 800.0), |s| s.boot = rt.state.boot.clone());
+    rt.tap_key("island-add");
+    assert!(rt.no("island-add-github"), "GitHub is for developer mode");
+    assert!(rt.no("island-add-notion"), "Notion is signed out");
+    assert!(rt.has("island-add-calendar"));
+}
+
+#[test]
+fn the_selection_bar_follows_its_words_as_the_chat_scrolls() {
+    let mut s = state();
+    s.messages = (0..40)
+        .map(|i| json!({"id": format!("m{i}"), "role": "assistant", "text": format!("words{i} 第{i}条")}))
+        .collect();
+    let mut rt = runtime(s, (1000.0, 700.0));
+    let words = double_click_text(&mut rt, "words35 第35条");
+    let bar = selection_bar_at(&rt).unwrap();
+    assert_eq!(bar[1] + bar[3], words[1] - 6.0);
+    rt.wheel(words[0], words[1] + 40.0, 100.0);
+    for _ in 0..30 {
+        rt.frame(0.016);
+    }
+    let [_, top, ..] = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.text.as_deref() == Some("words35 第35条"))
+        .unwrap()
+        .rect;
+    assert!(top > words[1] + 50.0, "the chat scrolled");
+    let bar = selection_bar_at(&rt).unwrap();
+    assert!((bar[1] + bar[3] - (top - 6.0)).abs() < 1.0, "{bar:?} {top}");
+}
+
+#[test]
+fn the_new_bot_dialog_fits_its_fields_without_scrolling() {
+    let rect = |rt: &Runtime<State>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"))
+            .rect
+    };
+    for size in [12.0, 14.0, 17.0, 20.0] {
+        let mut s = state();
+        s.panel = Some("new-bot".into());
+        s.font_size = size;
+        let rt = runtime(s, (1180.0, 900.0));
+        let (shown, body) = (
+            rect(&rt, "settings-page-scroll")[3],
+            rect(&rt, "panel-body")[3],
+        );
+        assert!(
+            body <= shown && shown - body < 24.0,
+            "text {size}: {body} in {shown}"
+        );
+    }
+}
+
+/// Over the Bot's face the pencil is just there, not growing in.
+#[test]
+fn the_avatar_pencil_shows_at_once() {
+    let mut rt = runtime(state(), (1180.0, 800.0));
+    rt.tap_key("chat-side-toggle");
+    settle_rt(&mut rt);
+    let (x, y) = rt.find("bot-avatar-edit").unwrap();
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    let (rect, opacity) = rt.presented("bot-avatar-pencil").expect("the pencil");
+    assert_eq!(([rect[2], rect[3]], opacity), ([24.0, 24.0], 1.0));
+}
+
+#[test]
+fn an_old_primary_offers_its_data_once_and_says_how_it_went() {
+    use crate::view::old_data::PATH;
+    let mut s = state();
+    s.put(PATH, json!({"state":"offer","bots":2,"conversations":5}));
+    let mut rt = runtime(s, (1120.0, 780.0));
+    let words = |rt: &Runtime<State>, words: &str| rt.has_text(words);
+    assert!(words(
+        &rt,
+        "这台电脑以前做主服务器时的 2 个 Bot、5 段对话不在现在的主服务器上，要导入吗？"
+    ));
+    rt.tap_key("old-data-1");
+    assert!(matches!(
+        rt.state.actions.as_slice(),
+        [Action::OldData(true)]
+    ));
+    rt.upd(|s| {
+        s.actions.clear();
+        s.put(PATH, json!({"state":"working"}));
+    });
+    assert!(rt.no("old-data-0"));
+    rt.upd(|s| {
+        s.put(PATH, json!({"state":"failed","error":"传输中断，请重试"}));
+    });
+    assert!(words(&rt, "传输中断，请重试"));
+    rt.tap_key("old-data-0");
+    assert!(matches!(
+        rt.state.actions.as_slice(),
+        [Action::OldData(false)]
+    ));
+    rt.upd(|s| {
+        s.actions.clear();
+        s.put(PATH, json!({"state":"done","bots":2,"conversations":5}));
+    });
+    assert!(words(&rt, "已导入 2 个 Bot、5 段对话"));
+    rt.tap_key("old-data-0");
+    assert!(rt.state.actions.is_empty() && rt.no("old-data"));
+}
+
+#[test]
+fn a_run_quiet_for_ten_minutes_says_it_may_be_stuck_with_stop_at_hand() {
+    let mut s = state();
+    s.running = true;
+    s.thinking = vec![("task-1".into(), "alpha".into(), String::new())];
+    let now = chrono::Utc::now().timestamp_millis();
+    s.task_clock_ms = now;
+    s.task_heard.insert("task-1".into(), now - 60_000);
+    let mut rt = runtime(s, (1180.0, 800.0));
+    assert!(
+        rt.has("message-working") && rt.no("message-quiet"),
+        "a minute is no worry"
+    );
+    rt.upd(|s| {
+        s.task_heard.insert("task-1".into(), now - 12 * 60_000);
+    });
+    assert!(rt.has("message-quiet"));
+    // A synthetic pending approval card (empty top-level task_id, matching action.task_id) suppresses the quiet warning.
+    rt.upd(|s| {
+        s.messages.push(json!({
+            "id": 99,
+            "role": "approval",
+            "task_id": "",
+            "action": {"id": "act-1", "task_id": "task-1", "status": "pending", "connector": "permission"}
+        }));
+    });
+    assert!(
+        rt.no("message-quiet"),
+        "synthetic pending approval card should suppress stuck notice"
+    );
+    rt.upd(|s| {
+        s.messages.pop();
+    });
+    assert!(rt.has("message-quiet"));
+    rt.tap_key("message-quiet-stop");
+    assert!(matches!(last_act(&rt), Some(Action::StopBackground(task)) if task == "task-1"));
+}
+
+#[test]
+fn the_latest_turn_can_be_edited_or_its_reply_regenerated() {
+    let mut s = state();
+    s.messages = vec![
+        json!({"id":1,"entry":1,"role":"user","text":"原来的问题","task_id":"t","task_status":"completed"}),
+        json!({"id":2,"entry":2,"role":"assistant","text":"回答","task_id":"t","task_status":"completed"}),
+    ];
+    let conversation = crate::composition::Conversation::new("alpha", None);
+    let snapshot = crate::composition::SendSnapshot::retry(
+        crate::composition::Scope::new(0, "alpha", None),
+        &json!({"id":1,"kind":"user_message","content":"原来的问题","mentions":{"plugins":["github"]}}),
+    )
+    .unwrap();
+    s.retry_sources.insert("t".into(), snapshot);
+    // An unsent draft with its own plugin must survive editing & cancelling cleanly.
+    s.composer = TextEdit::new("新的未发送草稿");
+    s.composition
+        .set_mentions(
+            conversation.clone(),
+            Some(crate::composition::Mentions {
+                plugins: Some(vec!["slack".into()]),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    let mut rt = runtime(s, (1180.0, 800.0));
+    rt.tap_key("message-regenerate-2");
+    assert!(matches!(
+        last_act(&rt),
+        Some(Action::RetrySnapshot(sent)) if sent.replaces.as_deref() == Some("t")
+    ));
+    rt.clear();
+    hover(&mut rt, "message-bubble");
+    rt.tap_key("message-edit-1");
+    // Loaded cleanly without mixing into the unsent draft, and original turn is NOT deleted yet.
+    assert_eq!(rt.state.composer.text, "原来的问题");
+    assert!(rt.state.actions.is_empty());
+    let refs = rt.state.composition.references(&conversation);
+    assert_eq!(
+        refs.mentions.and_then(|m| m.plugins),
+        Some(vec!["github".to_owned()])
+    );
+    // Cancelling restores the prior draft and its plugin, leaving the original turn intact.
+    assert!(rt.has("cancel-edit-turn"));
+    rt.tap_key("cancel-edit-turn");
+    assert_eq!(rt.state.composer.text, "新的未发送草稿");
+    assert_eq!(
+        rt.state
+            .composition
+            .references(&conversation)
+            .mentions
+            .and_then(|m| m.plugins),
+        Some(vec!["slack".to_owned()])
+    );
+    assert!(rt.state.actions.is_empty());
+    // Editing and sending emits Action::Send carrying snapshot.replaces == Some("t").
+    hover(&mut rt, "message-bubble");
+    rt.tap_key("message-edit-1");
+    rt.update(|s, _| {
+        s.composer = TextEdit::new("修改后的问题");
+        s.queue_send();
+    });
+    assert!(matches!(
+        last_act(&rt),
+        Some(Action::Send { sent, snapshot, .. }) if sent == "修改后的问题" && snapshot.replaces.as_deref() == Some("t")
+    ));
+    // Group chats never offer edit_turn on user messages.
+    rt.upd(|s| {
+        s.cancel_edit_turn();
+        s.bots[0]["members"] = json!(["alpha"]);
+    });
+    hover(&mut rt, "message-bubble");
+    assert!(rt.no("message-edit-1"));
+}
+
+/// The side-panel and ⋯ keys move from the big island into the thin one, and the
+/// thin one moves to the window's top-right corner (under Windows' caption keys there; a scene
+/// draws no caption, as on a Mac or Linux). The chat and its side panel start under it.
+#[test]
+fn the_side_panel_and_more_keys_sit_in_the_thin_island_in_the_window_s_corner() {
+    let mut rt = runtime(state(), (1180.0, 800.0));
+    let inside = |outer: [f32; 4], inner: [f32; 4]| {
+        inner[0] >= outer[0]
+            && inner[1] >= outer[1]
+            && inner[0] + inner[2] <= outer[0] + outer[2]
+            && inner[1] + inner[3] <= outer[1] + outer[3]
+    };
+    let thin = rect(&rt, "dev-context-capsule");
+    let big = rect(&rt, "chat-title");
+    for key in ["chat-side-toggle", conversation::MORE_MENU] {
+        assert!(inside(thin, rect(&rt, key)), "{key} in the thin island");
+        assert!(!inside(big, rect(&rt, key)), "{key} not in the big one");
+    }
+    // In the corner, clear of the big island, which keeps its place in the middle of the chat.
+    assert!(
+        (thin[0] + thin[2] - (1180.0 - 10.0)).abs() <= 1.0,
+        "{thin:?}"
+    );
+    assert!(thin[1] < 10.0, "{thin:?}");
+    assert!(thin[1] + thin[3] <= big[1], "{thin:?} above {big:?}");
+    // They still work from there, and the side panel opens under the corner.
+    rt.tap_key("chat-side-toggle");
+    assert!(rt.state.chat_side);
+    let side = rect(&rt, "chat-side");
+    let thin = rect(&rt, "dev-context-capsule");
+    assert!(side[1] >= thin[1] + thin[3], "{side:?} under {thin:?}");
+    rt.tap_key(conversation::MORE_MENU);
+    assert_eq!(rt.panel(), Some(conversation::MORE_MENU));
+}
+
+/// A wide window shows the developer's pills in the corner; one with too little room beside the
+/// Bot list keeps only the keys there, so the strip never runs over the list.
+#[test]
+fn the_corner_keeps_only_its_keys_when_the_pills_would_reach_the_bot_list() {
+    let wide = open_rt((1440.0, 900.0), fixtures::chat_dev_corner);
+    assert!(wide.has("dev-capsule-repo") && wide.has("chat-side-toggle"));
+    let mut wide = wide;
+    wide.tap_key(conversation::CONTEXT_MENU);
+    assert!(wide.state.chat_side);
+    assert_eq!(wide.state.chat_side_tab, crate::model::ChatSideTab::Context);
+    assert!(wide.has("chat-side-tab-context") && wide.has("chat-side-context-handoff"));
+    let tight = open_rt((800.0, 700.0), fixtures::chat_dev_corner);
+    // The small context ring stays.
+    assert!(tight.no("dev-capsule-repo") && tight.has("chat-side-toggle"));
+    assert!(tight.has(conversation::CONTEXT_MENU));
+    let thin = rect(&tight, "dev-context-capsule");
+    let list = rect(&tight, "sidebar");
+    assert!(thin[0] > list[0] + list[2], "{thin:?} right of {list:?}");
+}
+
+#[test]
+fn everyone_sees_the_context_ring_and_only_developers_the_repository() {
+    let mut plain = open_rt((1440.0, 900.0), |s| {
+        fixtures::chat_dev_corner(s);
+        s.developer = false;
+    });
+    assert!(plain.has(conversation::CONTEXT_MENU) && plain.has("chat-side-toggle"));
+    assert!(plain.no("dev-capsule-repo") && plain.no("dev-capsule-pull"));
+    plain.tap_key(conversation::CONTEXT_MENU);
+    assert_eq!(
+        plain.state.chat_side_tab,
+        crate::model::ChatSideTab::Context
+    );
+    // Outside developer mode the docked-shell sync keeps it there.
+    crate::view::panels::screen::sync_docked(&mut plain.state);
+    assert_eq!(
+        plain.state.chat_side_tab,
+        crate::model::ChatSideTab::Context
+    );
+    plain.tap_key("chat-side-context-handoff");
+    assert!(plain.state.handoff_in_flight.is_some());
+    assert!(has_action(&plain, |a| match a {
+        Action::Scoped { action, .. } => matches!(action.as_ref(), Action::HandoffThread { .. }),
+        other => matches!(other, Action::HandoffThread { .. }),
+    }));
+    // No usage yet, no ring.
+    let fresh = open_rt((1440.0, 900.0), |s| {
+        fixtures::chat_dev_corner(s);
+        s.developer = false;
+        let bot = s.selected.clone().unwrap_or_default();
+        s.put(
+            crate::view::dev_context_path(&bot, s.thread.as_deref()),
+            json!({"repo": "genmuon/genmubot"}),
+        );
+    });
+    assert!(fresh.no(conversation::CONTEXT_MENU) && fresh.has("chat-side-toggle"));
+    let mut unknown_max = open_rt((1440.0, 900.0), |s| {
+        fixtures::chat_dev_corner(s);
+        s.developer = false;
+        let bot = s.selected.clone().unwrap_or_default();
+        s.put(
+            crate::view::dev_context_path(&bot, s.thread.as_deref()),
+            json!({"context": {"used_tokens": 12000, "turns": 3, "model": "custom-model"}}),
+        );
+    });
+    unknown_max.tap_key(conversation::CONTEXT_MENU);
+    assert!(unknown_max.state.chat_side);
+    assert_eq!(
+        unknown_max.state.chat_side_tab,
+        crate::model::ChatSideTab::Context
+    );
+    assert!(unknown_max.has("chat-side-context"));
+    assert!(unknown_max.has_text(&genmubot_client_core::i18n::t(
+        "上下文已用 {0}",
+        &[&genmubot_client_core::i18n::t("{0} 轮", &["3"])],
+    )));
+    assert!(unknown_max.has_text(&tr("还不知道这个模型的上下文上限，先按对话轮数显示。")));
+    assert!(
+        unknown_max.has("chat-side-context-turns") && unknown_max.has("chat-side-context-model")
+    );
+    assert!(!unknown_max.elements().iter().any(|e| {
+        e.path.contains("chat-side-context/")
+            && (e.role == "progressbar" || e.text.as_deref() == Some(""))
+    }));
+    // A chat-only Bot outside developer mode has no side panel; the ring falls back to its menu.
+    let mut chat_only = open_rt((1440.0, 900.0), |s| {
+        fixtures::chat_dev_corner(s);
+        s.developer = false;
+        let bot = s.selected.clone().unwrap_or_default();
+        if let Some(entry) = s.bots.iter_mut().find(|b| b["id"] == bot) {
+            entry["team"] = json!({"department": "", "role": "member"});
+        }
+    });
+    assert!(chat_only.state.chat_only());
+    assert!(chat_only.has(conversation::CONTEXT_MENU) && chat_only.no("chat-side-toggle"));
+    chat_only.tap_key(conversation::CONTEXT_MENU);
+    assert!(!chat_only.state.chat_side);
+    assert_eq!(chat_only.panel(), Some(conversation::CONTEXT_MENU));
+    assert!(chat_only.has("dev-capsule-handoff"));
+}
+
+/// With the side panel open, the corner island is as wide as the panel and
+/// their edges line up.
+#[test]
+fn the_corner_island_is_as_wide_as_the_open_side_panel() {
+    for width in [0.0, 520.0] {
+        let rt = open_rt((1440.0, 900.0), |s| {
+            fixtures::chat_dev_corner(s);
+            s.chat_side = true;
+            s.chat_side_width = width;
+        });
+        let (thin, side) = (rect(&rt, "dev-context-capsule"), rect(&rt, "chat-side"));
+        assert!((thin[0] - side[0]).abs() < 1.0, "{thin:?} over {side:?}");
+        assert!((thin[2] - side[2]).abs() < 1.0, "{thin:?} over {side:?}");
+    }
+}
+
+/// On Windows the thin island sits under the caption keys, right-aligned as on
+/// a Mac, where the side panel starts.
+#[test]
+fn the_corner_sits_under_windows_caption_keys_and_by_a_mac_s_traffic_lights() {
+    assert_eq!(super::corner_top(34.0, 1.0), 36.0);
+    assert_eq!(super::corner_top(34.0, 1.0), side_top(10.0, 34.0, 1.0));
+    // At a larger interface size the canvas is scaled: the same gap on screen.
+    assert_eq!(super::corner_top(34.0, 1.5), 24.0);
+    // Elsewhere, level with a Mac's traffic lights.
+    assert_eq!(
+        super::corner_top(0.0, 1.0) + 16.0,
+        super::TRAFFIC_LIGHT_CENTER
+    );
+}
+
+/// With the big island at the screen's top the window keeps only the thin one and its keys; a
+/// narrow window keeps the big one, as a phone does.
+#[test]
+fn the_big_island_leaves_the_window_for_the_screen_top() {
+    let mut rt = runtime(state(), (1180.0, 800.0));
+    assert!(rt.has("chat-title") && rt.has(conversation::THREAD_MENU));
+    rt.upd(|s| s.screen_island_out = true);
+    assert!(rt.no("chat-title") && rt.no(conversation::THREAD_MENU));
+    assert!(rt.has("dev-context-capsule") && rt.has("chat-side-toggle"));
+    rt.tap_key("chat-side-toggle");
+    assert!(rt.state.chat_side);
+    // The messages start just under the thin island now.
+    let room = rect(&rt, "chat-head-room")[3];
+    assert!(room < 50.0, "head room {room}");
+    let mut narrow = runtime(state(), (390.0, 800.0));
+    narrow.upd(|s| {
+        s.screen_island_out = true;
+    });
+    assert!(narrow.has("chat-title") && narrow.has("back-bots"));
+    assert!(narrow.has(conversation::MORE_MENU));
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[test]
+fn the_general_page_has_the_side_usage_bar_and_the_island_switch() {
+    let mut s = state();
+    s.panel = Some("settings".into());
+    s.screen_island = true;
+    let mut rt = runtime(s, (1180.0, 800.0));
+    let (x, y) = rt.find("general-settings").expect("the settings page");
+    rt.wheel(x, y, -2000.0);
+    rt.frame(0.0);
+    let label = |rt: &Runtime<State>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .and_then(|e| e.label)
+    };
+    assert_eq!(
+        label(&rt, "general-usage-edge").as_deref(),
+        Some("侧边用量栏")
+    );
+    assert_eq!(
+        label(&rt, "general-screen-island").as_deref(),
+        Some("灵动岛")
+    );
+    assert!(!rt.shows("屏幕边显示用量"));
+    assert!(rect(&rt, "general-screen-island")[1] > rect(&rt, "general-usage-edge")[1]);
+    rt.tap_key("general-screen-island");
+    assert!(!rt.state.screen_island);
+    rt.tap_key("general-screen-island");
+    assert!(rt.state.screen_island);
+}

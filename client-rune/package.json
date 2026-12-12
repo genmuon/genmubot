@@ -1,0 +1,17 @@
+{
+  "name": "genmubot-rune-assets",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:documents": "node assets/documents/build.mjs"
+  },
+  "dependencies": {
+    "micromark": "4.0.3",
+    "micromark-extension-gfm": "3.0.0",
+    "pdfjs-dist": "5.7.284"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "playwright-core": "1.64.1"
+  }
+}

@@ -1,0 +1,69 @@
+//! The Genmubot OSS client library. Desktop binaries invoke [`run_with_hooks`] with either
+//! [`hooks::NoopClientHooks`] (Personal Open-Source Edition) or an external extension hook bundle.
+// Linux has no tray, login item, embedded browser or update channel yet: what only those use is
+// dead there. The macOS and Windows builds, where it all runs, still check for dead code.
+#![cfg_attr(target_os = "linux", allow(dead_code))]
+pub mod app_spec;
+pub mod art;
+pub mod attachments;
+pub mod bot_operations;
+pub mod capabilities;
+pub mod composition;
+pub mod content_host;
+pub mod controller;
+// Phones don't note or send crashes yet; the views they share with the desktop name the switch.
+#[cfg_attr(
+    any(target_os = "ios", target_os = "android"),
+    allow(dead_code, unused_imports)
+)]
+pub mod crashes;
+pub mod desktop;
+pub mod documents;
+#[cfg(any(test, feature = "fixtures"))]
+pub mod fixtures;
+pub mod hooks;
+pub mod liquid;
+mod mail_operations;
+pub mod model;
+pub mod onboarding;
+pub mod presentation;
+mod video;
+// A phone has the one profile, and of this only its name.
+#[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
+pub mod profiles;
+#[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
+pub mod snapshot;
+pub mod theme;
+// Phones don't count yet either; the shared views and dispatch call into it.
+#[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
+pub mod usage;
+pub mod view;
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub mod app;
+
+#[cfg(target_os = "macos")]
+mod loader;
+
+/// Runs the desktop application with the supplied [`hooks::ClientHooks`] bundle.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub fn run_with_hooks(hooks: std::sync::Arc<dyn hooks::ClientHooks>) -> std::process::ExitCode {
+    app::main_with_hooks(hooks).into()
+}
+
+/// What the launcher calls once it has loaded the library it shipped with: the app, its exit
+/// code back. It runs a newer hot-updated library instead when one is staged (`app::launch`).
+/// The name carries the version of this handshake; when it changes, so does the name.
+#[cfg(target_os = "macos")]
+#[unsafe(no_mangle)]
+pub extern "C" fn genmubot_desktop_main_v1() -> i32 {
+    // A panic must not unwind into the launcher's frames, which another std compiled.
+    std::panic::catch_unwind(app::launch).unwrap_or(101)
+}
+
+/// What the shipped library calls in a hot-updated one: this library's app, as it is.
+#[cfg(target_os = "macos")]
+#[unsafe(no_mangle)]
+pub extern "C" fn genmubot_desktop_run_v1() -> i32 {
+    std::panic::catch_unwind(app::main).map_or(101, i32::from)
+}

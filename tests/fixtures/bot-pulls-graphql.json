@@ -1,0 +1,68 @@
+[
+  {
+    "name": "errors-only",
+    "upstream": {
+      "data": null,
+      "errors": [{ "message": "API rate limit exceeded" }]
+    },
+    "response": {
+      "github": "unavailable",
+      "pulls": [
+        { "repo": "org/app", "number": 7, "url": "https://github.com/org/app/pull/7" }
+      ]
+    }
+  },
+  {
+    "name": "partial-data",
+    "upstream": {
+      "data": {
+        "p0": {
+          "pullRequest": {
+            "state": "OPEN", "isDraft": false, "title": "Successful PR",
+            "headRefName": "feature/pulls", "additions": 12, "deletions": 3,
+            "updatedAt": "2026-11-08T00:00:00Z", "mergeable": "MERGEABLE",
+            "reviewDecision": "APPROVED", "statusCheckRollup": { "state": "SUCCESS" }
+          }
+        },
+        "p1": null
+      },
+      "errors": [{ "message": "Could not resolve to a Repository", "path": ["p1"] }]
+    },
+    "response": {
+      "github": "unavailable",
+      "pulls": [
+        {
+          "repo": "org/app", "number": 7, "url": "https://github.com/org/app/pull/7",
+          "state": "open", "title": "Successful PR", "branch": "feature/pulls",
+          "additions": 12, "deletions": 3, "updated_at": "2026-11-08T00:00:00Z",
+          "checks": "passed", "conflict": false, "changes_requested": false
+        },
+        { "repo": "org/private", "number": 5, "url": "https://github.com/org/private/pull/5" }
+      ]
+    }
+  },
+  {
+    "name": "healthy",
+    "upstream": {
+      "data": {
+        "p0": {
+          "pullRequest": {
+            "state": "MERGED", "isDraft": false, "title": "Merged PR",
+            "headRefName": "feature/done", "additions": 1, "deletions": 0,
+            "updatedAt": "2026-11-08T00:00:00Z"
+          }
+        }
+      }
+    },
+    "response": {
+      "github": "ok",
+      "pulls": [
+        {
+          "repo": "org/app", "number": 7, "url": "https://github.com/org/app/pull/7",
+          "state": "merged", "title": "Merged PR", "branch": "feature/done",
+          "additions": 1, "deletions": 0, "updated_at": "2026-11-08T00:00:00Z"
+        }
+      ]
+    }
+  }
+]

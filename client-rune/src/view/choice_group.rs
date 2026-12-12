@@ -1,0 +1,190 @@
+//! A choice group: two to five options on a sunken track, the chosen one tinted glass in the
+//! theme's colour. Radios (or checkboxes with `multiple`); arrow keys move among them.
+use super::*;
+
+type Handler = std::rc::Rc<dyn Fn(&mut State)>;
+
+pub struct Choice {
+    key: String,
+    label: String,
+    /// A small badge after the label (the annual discount).
+    tag: Option<El>,
+    selected: bool,
+    /// This one alone cannot be chosen.
+    disabled: bool,
+    press: Handler,
+}
+
+impl Choice {
+    pub fn new(
+        key: impl Into<String>,
+        label: impl Into<String>,
+        selected: bool,
+        press: impl Fn(&mut State) + 'static,
+    ) -> Self {
+        Self {
+            key: key.into(),
+            label: label.into(),
+            tag: None,
+            selected,
+            disabled: false,
+            press: std::rc::Rc::new(press),
+        }
+    }
+    pub fn tag(mut self, tag: El) -> Self {
+        self.tag = Some(tag);
+        self
+    }
+    pub fn disabled(mut self, off: bool) -> Self {
+        self.disabled = off;
+        self
+    }
+}
+
+pub struct ChoiceGroup {
+    key: String,
+    label: String,
+    multiple: bool,
+    columns: bool,
+    fit_row: bool,
+    disabled: bool,
+    choices: Vec<Choice>,
+}
+
+impl ChoiceGroup {
+    pub fn new(key: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            label: label.into(),
+            multiple: false,
+            columns: false,
+            fit_row: false,
+            disabled: false,
+            choices: Vec::new(),
+        }
+    }
+    pub fn multiple(mut self, on: bool) -> Self {
+        self.multiple = on;
+        self
+    }
+    /// The options side by side in equal shares of the width, a capsule track (engines).
+    pub fn columns(mut self) -> Self {
+        self.columns = true;
+        self.fit_row = false;
+        self
+    }
+    /// Side-by-side capsule track where each option takes its label's natural width so longer
+    /// translations never clip or spill past the track, scrolling sideways on narrow viewports.
+    pub fn fit_row(mut self) -> Self {
+        self.fit_row = true;
+        self.columns = false;
+        self
+    }
+    pub fn disabled(mut self, off: bool) -> Self {
+        self.disabled = off;
+        self
+    }
+    pub fn choice(mut self, choice: Choice) -> Self {
+        self.choices.push(choice);
+        self
+    }
+    pub fn build(self, k: &Kit) -> El {
+        let columns = self.columns;
+        let fit_row = self.fit_row;
+        let capsule = columns || fit_row;
+        let track = if fit_row {
+            row().shrink().min_w(0.0).scroll_x()
+        } else if columns {
+            col().equal_columns(self.choices.len().max(1)).w_full()
+        } else {
+            col().w_full()
+        };
+        let mut track = track
+            .key(self.key)
+            .role(if self.multiple { "group" } else { "radiogroup" })
+            .label(self.label)
+            .focus_group()
+            .gap(2.0)
+            .padding(2.0)
+            .radius(if capsule {
+                crate::theme::radius::XL
+            } else {
+                crate::theme::radius::MD
+            })
+            .fill(crate::theme::well_fill(k))
+            .box_shadow(crate::theme::well_shade(k));
+        for choice in self.choices {
+            let selected = choice.selected;
+            let disabled = self.disabled || choice.disabled;
+            let label_text = text(choice.label.clone())
+                .font(font(k, 13.0, 500.0))
+                .color(if selected {
+                    k.c.text_accent
+                } else {
+                    k.c.text_base
+                })
+                .a11y_hidden();
+            let label_text = if fit_row {
+                label_text.max_lines(1)
+            } else {
+                label_text.wrap_anywhere().min_w(0.0)
+            };
+            let mut option = col()
+                .key(choice.key)
+                .role(if self.multiple { "checkbox" } else { "radio" })
+                .label(choice.label)
+                .checked(selected)
+                .focusable(!disabled)
+                .focus_selected(selected)
+                .disabled(disabled)
+                .min_w(if fit_row { 44.0 } else { 0.0 })
+                .min_h(32.0)
+                .px(if fit_row {
+                    7.0
+                } else if columns {
+                    4.0
+                } else {
+                    10.0
+                })
+                .py(4.0)
+                .justify_center()
+                .radius(if capsule {
+                    crate::theme::radius::LG
+                } else {
+                    crate::theme::radius::SM
+                })
+                .focus_halo(
+                    k,
+                    if capsule {
+                        crate::theme::radius::LG
+                    } else {
+                        crate::theme::radius::SM
+                    },
+                )
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .children(std::iter::once(label_text).chain(choice.tag)),
+                );
+            if capsule {
+                option = option.items_center();
+            }
+            if selected {
+                option = crate::theme::chosen(k, option);
+            } else if !disabled {
+                option = option
+                    .hover(crate::theme::hover_fill(k))
+                    .press(k.c.text_base.alpha(0.05));
+            }
+            option = if disabled {
+                option.opacity(0.45)
+            } else {
+                let press = choice.press;
+                option.on_press(move |s: &mut State| press(s))
+            };
+            track = track.child(option);
+        }
+        track
+    }
+}

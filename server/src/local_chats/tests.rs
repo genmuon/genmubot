@@ -1,0 +1,304 @@
+use super::*;
+
+#[test]
+fn explicit_server_history_home_is_local_absolute_and_does_not_read_user_transcripts() {
+    let home = tempfile::tempdir().unwrap();
+    let expected = home.path().canonicalize().unwrap();
+    let roots = Roots::from_history_home(home.path()).unwrap();
+    assert_eq!(roots.codex, expected.join(".codex"));
+    assert_eq!(roots.claude, expected.join(".claude"));
+    assert!(
+        !roots.codex.exists(),
+        "resolving roots does not create or read a CLI store"
+    );
+    assert!(Roots::from_history_home(FsPath::new("relative-owner-home")).is_err());
+    assert!(Roots::from_history_home(&home.path().join("missing")).is_err());
+    let file = home.path().join("file");
+    fs::write(&file, "not a directory").unwrap();
+    assert!(Roots::from_history_home(&file).is_err());
+    #[cfg(not(windows))]
+    assert!(Roots::from_history_home(FsPath::new(r"C:\Users\owner")).is_err());
+}
+
+#[test]
+fn backend_history_environment_overrides_only_import_roots_in_an_isolated_child() {
+    const CHILD: &str = "GENMUBOT_TEST_HISTORY_ROOT";
+    if let Some(expected) = std::env::var_os(CHILD) {
+        let expected = PathBuf::from(expected).canonicalize().unwrap();
+        let roots = Roots::from_profile(&crate::service::Profile::from_env()).unwrap();
+        assert_eq!(roots.codex, expected.join(".codex"));
+        assert_eq!(roots.claude, expected.join(".claude"));
+        // The import source must not rewrite the backend's execution HOME.
+        assert_ne!(std::env::home_dir().unwrap(), expected);
+        return;
+    }
+    let history = tempfile::tempdir().unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "local_chats::sources::tests::backend_history_environment_overrides_only_import_roots_in_an_isolated_child"])
+        .env(CHILD, history.path())
+        .env("GENMUBOT_LOCAL_CHATS_HOME", history.path())
+        .env("HOME", profile.path())
+        .env("USERPROFILE", profile.path())
+        .env("CODEX_HOME", profile.path().join("ambient-codex"))
+        .env("CLAUDE_CONFIG_DIR", profile.path().join("ambient-claude"))
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+        "isolated history environment test failed: {}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+fn roots(d: &FsPath) -> Roots {
+    Roots {
+        codex: d.join("codex"),
+        claude: d.join("claude"),
+    }
+}
+fn codex_fixture(d: &FsPath) -> PathBuf {
+    let root = d.join("codex");
+    fs::create_dir_all(root.join("sessions")).unwrap();
+    let rollout = root.join("sessions/rollout-a.jsonl");
+    let line = |role: &str, kind: &str, text: &str| {
+        json!({"type":"response_item","payload":{"type":"message","role":role,"content":[{"type":kind,"text":text}]}}).to_string()
+    };
+    fs::write(
+        &rollout,
+        [
+            line("developer", "input_text", "system rules"),
+            line("user", "input_text", "<environment_context>noise"),
+            line("user", "input_text", "看看日志"),
+            line("assistant", "output_text", "日志正常"),
+            json!({"type":"event_msg","payload":{"text":"ignored"}}).to_string(),
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    let c = Connection::open(root.join("state_5.sqlite")).unwrap();
+    c.execute_batch("CREATE TABLE threads(id TEXT,rollout_path TEXT,updated_at INTEGER,source TEXT,thread_source TEXT,cwd TEXT,title TEXT,first_user_message TEXT,archived INTEGER,name TEXT,originator TEXT);").unwrap();
+    for (id, source, origin, archived, path) in [
+        ("real-1", "vscode", "user", 0, rollout.to_str().unwrap()),
+        ("exec-1", "exec", "user", 0, "/etc/passwd"),
+        ("sub-1", "{\"subagent\":{}}", "subagent", 0, "/etc/passwd"),
+        ("old-1", "vscode", "user", 1, "/etc/passwd"),
+    ] {
+        c.execute(
+            "INSERT INTO threads VALUES(?1,?2,100,?3,?4,'/work/app','','排查日志\n第二行',?5,NULL,'Codex Desktop')",
+            params![id, path, source, origin, archived],
+        )
+        .unwrap();
+    }
+    c.execute(
+        "INSERT INTO threads(id,rollout_path,updated_at,source,cwd,archived,originator) VALUES('openbot-1','/etc/passwd',100,'vscode','/work/app',0,'openbot')",
+        [],
+    )
+    .unwrap();
+    rollout
+}
+fn claude_fixture(d: &FsPath) -> PathBuf {
+    let dir = d.join("claude/projects/-work-app");
+    fs::create_dir_all(dir.join("subagents")).unwrap();
+    let file = dir.join("session-1.jsonl");
+    let user = |text: Value, extra: Value| {
+        let mut v = json!({"type":"user","cwd":"/work/app","entrypoint":"claude-desktop","message":{"content":text}});
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        v.to_string()
+    };
+    fs::write(
+        &file,
+        [
+            user(json!("<system-reminder>noise"), json!({})),
+            user(json!("meta"), json!({"isMeta":true})),
+            user(json!("修一下按钮"), json!({})),
+            user(json!([{"type":"tool_result","content":"secret tool output"}]), json!({})),
+            json!({"type":"assistant","cwd":"/work/app","message":{"content":[{"type":"thinking","thinking":"private"},{"type":"text","text":"修好了"}]}}).to_string(),
+            json!({"type":"assistant","isSidechain":true,"message":{"content":[{"type":"text","text":"subagent chatter"}]}}).to_string(),
+            json!({"type":"custom-title","customTitle":"按钮修复"}).to_string(),
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    fs::write(dir.join("subagents/agent.jsonl"), "{}").unwrap();
+    let bot = dir.join("session-2.jsonl");
+    fs::write(
+        bot,
+        user(json!("automated"), json!({"entrypoint":"sdk-ts"})),
+    )
+    .unwrap();
+    file
+}
+#[test]
+fn lists_real_chats_and_hides_automated_runs_by_default() {
+    let d = tempfile::tempdir().unwrap();
+    codex_fixture(d.path());
+    claude_fixture(d.path());
+    let r = roots(d.path());
+    let own = d.path().join("bot-workspaces");
+    let found = listing(&r, &own, "", "", false);
+    let ids: Vec<_> = found["chats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains(&"real-1") && ids.contains(&"session-1"));
+    assert_eq!(found["hidden_automated"], 5);
+    assert_eq!(
+        listing(&r, &own, "", "", true)["chats"]
+            .as_array()
+            .unwrap()
+            .len(),
+        7
+    );
+    let titled = listing(&r, &own, "claude", "按钮", false);
+    assert_eq!(titled["chats"][0]["title"], "按钮修复");
+    let codex = listing(&r, &own, "codex", "", false);
+    assert_eq!(codex["chats"][0]["title"], "排查日志");
+    assert_eq!(
+        listing(&r, &own, "", "没有这个词", false)["chats"],
+        json!([])
+    );
+}
+#[test]
+fn chats_in_the_bots_own_workspaces_count_as_automated() {
+    let d = tempfile::tempdir().unwrap();
+    claude_fixture(d.path());
+    let own = FsPath::new("/work");
+    assert_eq!(
+        listing(&roots(d.path()), own, "claude", "", false)["chats"],
+        json!([])
+    );
+}
+#[test]
+fn a_computer_without_the_stores_just_has_no_chats() {
+    let d = tempfile::tempdir().unwrap();
+    let found = listing(&roots(d.path()), d.path(), "", "", false);
+    assert_eq!(found["chats"], json!([]));
+    assert_eq!(found["errors"], json!([]));
+}
+#[test]
+fn transcripts_keep_only_what_people_said() {
+    let d = tempfile::tempdir().unwrap();
+    codex_fixture(d.path());
+    claude_fixture(d.path());
+    let r = roots(d.path());
+    let codex = transcript(&r, "codex", "real-1", MESSAGE_LIMIT).unwrap();
+    assert_eq!(codex["messages"][0]["text"], "看看日志");
+    assert_eq!(codex["messages"][1]["text"], "日志正常");
+    assert_eq!(codex["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(codex["cwd"], "/work/app");
+    let claude = transcript(&r, "claude", "session-1", MESSAGE_LIMIT).unwrap();
+    assert_eq!(claude["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(claude["messages"][0]["text"], "修一下按钮");
+    assert_eq!(claude["messages"][1]["text"], "修好了");
+    let text = claude.to_string();
+    for private in ["secret tool output", "private", "subagent chatter", "noise"] {
+        assert!(!text.contains(private), "{private}");
+    }
+}
+#[test]
+fn claude_transcripts_accept_json_whitespace() {
+    let d = tempfile::tempdir().unwrap();
+    let file = d.path().join("session.jsonl");
+    fs::write(&file, "{\"type\": \"user\", \"timestamp\": \"2026-11-13T07:19:05.123Z\", \"message\": {\"content\": \"hello\"}}\n{\"type\": \"assistant\", \"message\": {\"content\": [{\"type\": \"text\", \"text\": \"world\"}]}}\n").unwrap();
+    let (messages, _) = read_claude(&file, MESSAGE_LIMIT).unwrap().json();
+    assert_eq!(
+        messages,
+        vec![
+            json!({"role":"user","text":"hello","at":"2026-11-13 07:19"}),
+            json!({"role":"assistant","text":"world","at":""})
+        ]
+    );
+}
+#[test]
+fn injected_blocks_do_not_hide_what_the_person_said() {
+    let reminder = "<system-reminder>\nrules\n</system-reminder>";
+    let split = json!({"message":{"content":[{"type":"text","text":reminder},{"type":"text","text":"修一下"}]}});
+    assert_eq!(claude_user_text(&split).as_deref(), Some("修一下"));
+    let inline = json!({"message":{"content":format!("{reminder}\n修一下")}});
+    assert_eq!(claude_user_text(&inline).as_deref(), Some("修一下"));
+    let files = "\n# Files mentioned by the user:\n\n## a.png: /tmp/a.png\n\nDistinguish.\n\n## My request:\n看看这张图\n";
+    let image = "<image name=[Image #1] path=\"/tmp/a.png\">";
+    assert_eq!(
+        spoken(&[files, image, "</image>"], CODEX_NOISE),
+        "看看这张图"
+    );
+    let reply = "<send_user_message_question_reply>\n[{\"question\":\"删吗\",\"answer\":\"删\"}]\n</send_user_message_question_reply>\n";
+    assert_eq!(spoken(&[reply], CODEX_NOISE), "删");
+    assert_eq!(codex_title("迁移域名", "x", "y"), "迁移域名");
+    assert_eq!(codex_title("", "# Files mentioned", files), "看看这张图");
+    assert_eq!(
+        codex_title("", "<system-reminder>", &format!("{reminder}\n开工")),
+        "开工"
+    );
+}
+#[test]
+fn ids_and_stored_paths_cannot_leave_the_stores() {
+    let d = tempfile::tempdir().unwrap();
+    codex_fixture(d.path());
+    claude_fixture(d.path());
+    let r = roots(d.path());
+    assert!(transcript(&r, "codex", "exec-1", MESSAGE_LIMIT).is_err());
+    assert!(transcript(&r, "claude", "../../etc/passwd", MESSAGE_LIMIT).is_err());
+    assert!(transcript(&r, "claude", "missing", MESSAGE_LIMIT).is_err());
+    assert!(transcript(&r, "other", "x", MESSAGE_LIMIT).is_err());
+}
+#[test]
+fn long_transcripts_keep_the_newest_messages() {
+    let mut t = Transcript::new(MESSAGE_LIMIT);
+    for i in 0..MESSAGE_LIMIT + 2 {
+        t.push(
+            if i % 2 == 0 { "user" } else { "assistant" },
+            i.to_string(),
+            String::new(),
+        );
+    }
+    let (messages, truncated) = t.json();
+    assert!(truncated);
+    assert_eq!(messages.len(), MESSAGE_LIMIT);
+    assert_eq!(messages[0]["text"], "2");
+    let mut t = Transcript::new(MESSAGE_LIMIT);
+    t.push("assistant", "a".into(), "2026-11-13 07:19".into());
+    t.push("assistant", "b".into(), "2026-11-13 07:20".into());
+    assert_eq!(
+        t.json().0,
+        vec![json!({"role":"assistant","text":"a\n\nb","at":"2026-11-13 07:19"})]
+    );
+    assert!(clip(&"中".repeat(TEXT_LIMIT)).len() <= TEXT_LIMIT + 3);
+}
+#[test]
+fn oversized_lines_are_skipped_without_losing_the_rest() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("big.jsonl");
+    let big = "x".repeat(LINE_LIMIT + 10);
+    fs::write(&path, format!("first\n{big}\nlast")).unwrap();
+    let mut seen = Vec::new();
+    each_line(&path, |l| {
+        seen.push(String::from_utf8_lossy(l).into_owned())
+    })
+    .unwrap();
+    assert_eq!(seen, vec!["first", "last"]);
+}
+#[test]
+fn very_long_sessions_are_listed_from_their_two_ends() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().join("claude/projects/p");
+    fs::create_dir_all(&dir).unwrap();
+    let first =
+        json!({"type":"user","cwd":"/work","entrypoint":"cli","message":{"content":"开头"}});
+    let filler = json!({"type":"attachment","x":"y".repeat(1000)}).to_string();
+    let title = json!({"type":"ai-title","aiTitle":"结尾的标题"});
+    let mut body = vec![first.to_string()];
+    body.extend(std::iter::repeat_n(filler, 800));
+    body.push(title.to_string());
+    fs::write(dir.join("long.jsonl"), body.join("\n")).unwrap();
+    let info = claude_head(&dir.join("long.jsonl"));
+    assert_eq!(claude_title(&info), "结尾的标题");
+    assert_eq!(info.first.as_deref(), Some("开头"));
+}

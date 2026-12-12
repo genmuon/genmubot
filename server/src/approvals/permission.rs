@@ -1,0 +1,628 @@
+//! A step the engine would otherwise refuse becomes a card, and the run waits for the answer, as
+//! in the Claude Code and Codex apps: Claude asks through `--permission-prompt-tool`, the Codex
+//! bridge through the same tool when its app server asks for an approval.
+use super::*;
+use crate::runner::Access;
+use std::path::{Component, Path, PathBuf};
+
+pub const CONNECTOR: &str = "permission";
+pub const TOOL: &str = "permission_prompt";
+/// How long a run waits for someone to answer before the step is refused: long enough for someone
+/// away for hours, and half the run's 12 hours (`runner::RUN_LIMIT`), so a card asked midway still
+/// expires before the run is ended. Claude waits as long for the tool (`runner::command::mcp_args`).
+pub const WAIT: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+
+pub fn definition() -> Value {
+    crate::bot_tools::tool(
+        TOOL,
+        "Genmubot 内部用：引擎要做权限外的一步时由它来问用户。不要自己调用。",
+        json!({
+            "type":"object",
+            "required":["tool_name"],
+            "properties":{"tool_name":{"type":"string"},"input":{"type":"object"}}
+        }),
+    )
+}
+
+/// Whether a turn's MCP tool list exposes `permission_prompt`.
+pub fn in_tools(tools: &Value) -> bool {
+    tools
+        .as_array()
+        .is_some_and(|list| list.iter().any(|tool| tool["name"].as_str() == Some(TOOL)))
+}
+
+/// Strict lexical normalization of an absolute path with no `..` components, used to key
+/// remembered grants without traversal or empty-target collapse.
+fn normalize_abs(raw: &str) -> Option<PathBuf> {
+    if raw.is_empty() {
+        return None;
+    }
+    let path = Path::new(raw);
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut clean = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => return None,
+            other => clean.push(other.as_os_str()),
+        }
+    }
+    (!clean.as_os_str().is_empty()).then_some(clean)
+}
+
+fn parent_of_abs(raw: &str) -> Option<String> {
+    let clean = normalize_abs(raw)?;
+    let dir = clean.parent()?;
+    (!dir.as_os_str().is_empty()).then(|| dir.display().to_string())
+}
+
+fn has_at_windows_abs(cmd: &str) -> bool {
+    if cmd.contains(r"@\\") {
+        return true;
+    }
+    cmd.as_bytes().windows(4).any(|w| {
+        w[0] == b'@' && w[1].is_ascii_alphabetic() && w[2] == b':' && matches!(w[3], b'\\' | b'/')
+    })
+}
+
+/// What a remembered yes covers: one command (distinguishing sandboxed vs unsandboxed and `cwd`),
+/// the files of one normalized absolute folder, one site, or an unknown tool. Returns `None`
+/// (allow-once only) when the target is missing, relative, traverses with `..`, or expands sandbox
+/// permissions.
+pub fn rule(tool: &str, input: &Value) -> Option<String> {
+    match tool {
+        "Bash" => {
+            let cmd = input["command"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let unsandboxed = input["dangerouslyDisableSandbox"] == true;
+            // Reject spoofing commands that collide with the `unsandboxed:` tag or `@<cwd>` boundary
+            // so a standing rule stays strictly injective over `(unsandboxed, cmd, cwd)` (allow-once).
+            if (!unsandboxed && cmd.starts_with("unsandboxed:"))
+                || cmd.contains("@/")
+                || has_at_windows_abs(cmd)
+            {
+                return None;
+            }
+            let cwd = match input.get("cwd") {
+                None | Some(Value::Null) => String::new(),
+                Some(Value::String(c)) if c.is_empty() => String::new(),
+                Some(Value::String(c)) => format!("@{}", normalize_abs(c)?.display()),
+                _ => return None,
+            };
+            let tag = if unsandboxed { "unsandboxed:" } else { "" };
+            Some(format!("Bash({tag}{cmd}{cwd})"))
+        }
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => {
+            let path = input["file_path"]
+                .as_str()
+                .or(input["notebook_path"].as_str())?;
+            Some(format!("{tool}({})", parent_of_abs(path)?))
+        }
+        // Codex's file change: every folder it writes in.
+        "Files" => {
+            let items = input["files"]
+                .as_array()
+                .filter(|items| !items.is_empty())?;
+            let mut dirs = items
+                .iter()
+                .map(|v| parent_of_abs(v.as_str()?))
+                .collect::<Option<Vec<_>>>()?;
+            if dirs.iter().any(|d| d.contains(',')) {
+                return None;
+            }
+            dirs.sort();
+            dirs.dedup();
+            Some(format!("Files({})", dirs.join(",")))
+        }
+        "WebFetch" => {
+            let host = input["url"]
+                .as_str()
+                .and_then(|url| reqwest::Url::parse(url).ok())
+                .and_then(|url| url.host_str().map(str::to_owned))
+                .filter(|host| !host.is_empty())?;
+            Some(format!("WebFetch(domain:{host})"))
+        }
+        "Permissions" => None,
+        _ => Some(tool.to_owned()),
+    }
+}
+
+/// Resolves a candidate path against `project` (expanding leading `~` in the person's home,
+/// normalizing `.`/`..`, and checking existing ancestors for symlinks to protected dirs).
+fn resolve_candidate(raw: &str, project: &Path, home: &Path) -> Option<PathBuf> {
+    let expanded = if let Some(relative) = raw.strip_prefix("~/").or((raw == "~").then_some("")) {
+        if !home.is_absolute() {
+            return None;
+        }
+        home.join(relative)
+    } else {
+        let p = Path::new(raw);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            project.join(p)
+        }
+    };
+    let mut normalized = PathBuf::new();
+    for part in expanded.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    let mut existing = normalized.as_path();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            break;
+        };
+        existing = parent;
+    }
+    let mut resolved = existing
+        .canonicalize()
+        .unwrap_or_else(|_| existing.to_path_buf());
+    for part in tail.into_iter().rev() {
+        resolved.push(part);
+    }
+    Some(resolved)
+}
+
+fn collect_input_paths<'a>(input: &'a Value, out: &mut Vec<&'a str>) {
+    for key in ["file_path", "notebook_path", "grant_root", "cwd"] {
+        if let Some(p) = input[key].as_str().filter(|s| !s.is_empty()) {
+            out.push(p);
+        }
+    }
+    if let Some(files) = input["files"].as_array() {
+        for item in files {
+            if let Some(p) = item.as_str().filter(|s| !s.is_empty()) {
+                out.push(p);
+            }
+        }
+    }
+    if let Some(fs) = input["permissions"]["fileSystem"].as_object() {
+        for key in ["read", "write"] {
+            if let Some(list) = fs.get(key).and_then(Value::as_array) {
+                for item in list {
+                    if let Some(p) = item.as_str().filter(|s| !s.is_empty()) {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Hard server-side wall enforcement: protected paths (server data, credentials, other Bots) and
+/// network permission expansions are never allowed via card, grant, or Never ask mode.
+fn hits_wall(a: &App, c: &Connection, bot: &str, tool: &str, input: &Value) -> bool {
+    if tool == "Permissions" && !input["permissions"]["network"].is_null() {
+        return true;
+    }
+    let mut candidates = Vec::new();
+    collect_input_paths(input, &mut candidates);
+    if candidates.is_empty() {
+        return false;
+    }
+    let Ok(project) = c.query_row("SELECT project FROM bots WHERE id=?1", [bot], |r| {
+        r.get::<_, String>(0)
+    }) else {
+        return true;
+    };
+    let project_path = Path::new(&project);
+    let data_dir = a.data_dir();
+    let Ok(protected) = crate::runner::protected_paths(&data_dir, &a.workspace_root, project_path)
+    else {
+        return true;
+    };
+    candidates.into_iter().any(|raw| {
+        resolve_candidate(raw, project_path, &a.profile.home).is_none_or(|resolved| {
+            protected
+                .iter()
+                .any(|wall| resolved.starts_with(wall) || wall.starts_with(&resolved))
+        })
+    })
+}
+
+fn allow(input: Value) -> Value {
+    json!({"behavior":"allow","updatedInput":input})
+}
+fn deny(message: &str) -> Value {
+    json!({"behavior":"deny","message":message})
+}
+/// The scope a yes is kept under: the Bot for good, or one tab of its chat.
+fn scope(c: &Connection, task: &str, thread: bool) -> rusqlite::Result<String> {
+    Ok(if thread {
+        format!("{CONNECTOR}@{}", bot_workbench::thread_of(c, task)?)
+    } else {
+        CONNECTOR.to_owned()
+    })
+}
+fn held(a: &App, c: &Connection, task: &str, rule: Option<&str>) -> rusqlite::Result<bool> {
+    if !standing_allowed(a, c, task, CONNECTOR)? {
+        return Ok(false);
+    }
+    let Some(rule) = rule.filter(|r| !r.is_empty()) else {
+        return Ok(false);
+    };
+    for thread in [false, true] {
+        let request = ConnectorRequest {
+            connector: scope(c, task, thread)?,
+            method: "TOOL".into(),
+            path: rule.into(),
+            query: Default::default(),
+            body: None,
+        };
+        if granted(c, task, &request, "")? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Cancels a pending permission card if the waiting future is dropped before a decision lands.
+struct PendingCardGuard {
+    app: App,
+    id: String,
+    task: String,
+    active: bool,
+}
+
+impl PendingCardGuard {
+    fn cancel_now(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let c = self.app.db.lock().unwrap();
+        let changed = c
+            .execute(
+                "UPDATE connector_actions SET status='cancelled' WHERE id=?1 AND status='pending'",
+                [&self.id],
+            )
+            .unwrap_or(0);
+        if changed == 1 {
+            let _ = action_event(
+                &c,
+                &self.task,
+                "connector_action_finished",
+                json!({"action_id": self.id, "status": "cancelled"}),
+            );
+        }
+    }
+}
+
+impl Drop for PendingCardGuard {
+    fn drop(&mut self) {
+        self.cancel_now();
+    }
+}
+
+fn live_team_write(a: &App, bot: &str, task: &str) -> bool {
+    crate::actor_file_access(a, bot, task).is_ok_and(|access| access >= Access::Workspace)
+}
+
+/// Asks whoever decides this Bot's cards, and waits up to `wait`. Read-only stays read-only:
+/// that refusal has no card. Protected paths and network expansions are also refused without a
+/// card, and sandbox exits never bypass the card under Never ask mode.
+pub async fn ask(
+    a: &App,
+    bot: &str,
+    task: &str,
+    access: Access,
+    arguments: Value,
+    wait: std::time::Duration,
+) -> Result<Value, String> {
+    let tool = arguments["tool_name"]
+        .as_str()
+        .filter(|name| !name.is_empty())
+        .ok_or("Give tool_name")?
+        .to_owned();
+    let input = arguments.get("input").cloned().unwrap_or(json!({}));
+    if a.hooks.policy().capped(a, access) == Access::ReadOnly || !live_team_write(a, bot, task) {
+        return Ok(deny("这个 Bot 是只读权限，不能改文件或运行会写东西的命令。告诉用户需要做什么；要 Bot 自己做，请用户在 Bot 设置里把「文件」调高。"));
+    }
+    let rule = rule(&tool, &input);
+    let escapes_sandbox =
+        (tool == "Bash" && input["dangerouslyDisableSandbox"] == true) || tool == "Permissions";
+    let storage = |_| "Could not save the permission card".to_string();
+    let (id, until) = {
+        let c = a.db.lock().unwrap();
+        if hits_wall(a, &c, bot, &tool, &input) {
+            return Ok(deny("这个位置或网络权限受系统保护，不能放行。"));
+        }
+        if held(a, &c, task, rule.as_deref()).map_err(storage)?
+            || (!escapes_sandbox && never_asks(a, &c, task).map_err(storage)?)
+        {
+            return Ok(allow(input));
+        }
+        let request = ConnectorRequest {
+            connector: CONNECTOR.into(),
+            method: "TOOL".into(),
+            path: format!("/{tool}"),
+            query: Default::default(),
+            body: Some(json!({"input":input,"rule":rule.as_deref().unwrap_or("")})),
+        };
+        let action = create(a, &c, bot, task, &request).map_err(storage)?;
+        let id = action["id"].as_str().unwrap_or_default().to_owned();
+        // The card says how long it waits.
+        let until = now() + wait.as_secs() as i64;
+        c.execute(
+            "UPDATE connector_actions SET expires_at=?2 WHERE id=?1",
+            params![id, until],
+        )
+        .map_err(storage)?;
+        (id, until)
+    };
+    let mut stop = a.stops.lock().unwrap().get(task).map(|tx| tx.subscribe());
+    let mut guard = PendingCardGuard {
+        app: a.clone(),
+        id: id.clone(),
+        task: task.to_owned(),
+        active: true,
+    };
+    // Known limit: polls twice a second; a watch per card if many runs wait at once.
+    loop {
+        if a.shutting_down.load(Ordering::SeqCst) || stop.as_ref().is_some_and(|rx| *rx.borrow()) {
+            guard.cancel_now();
+            return Ok(deny("任务已停止，这一步没有做。"));
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+            _ = async {
+                match &mut stop {
+                    Some(rx) => {
+                        let _ = rx.changed().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                if stop.as_ref().is_some_and(|rx| *rx.borrow()) {
+                    guard.cancel_now();
+                    return Ok(deny("任务已停止，这一步没有做。"));
+                }
+            }
+        }
+        let c = a.db.lock().unwrap();
+        let status: String = c
+            .query_row(
+                "SELECT status FROM connector_actions WHERE id=?1",
+                [&id],
+                |r| r.get(0),
+            )
+            .map_err(storage)?;
+        let outcome = match status.as_str() {
+            "pending" if now() < until => continue,
+            "pending" | "expired" => {
+                if status == "pending" {
+                    close_question(&c, &id, task, "expired").map_err(storage)?;
+                }
+                let minutes = wait.as_secs() / 60;
+                let waited = if minutes >= 60 {
+                    format!("{} 小时", minutes / 60)
+                } else {
+                    format!("{minutes} 分钟")
+                };
+                deny(&format!(
+                    "权限卡片等了 {waited}没人回答，已经过期，这一步没有做。告诉用户卡在哪一步、需要什么权限，用户回来后可以再让你做。"
+                ))
+            }
+            "approved" | "executed" => {
+                drop(c);
+                if live_team_write(a, bot, task) {
+                    allow(input)
+                } else {
+                    deny("任务权限已撤销，这一步没有执行。")
+                }
+            }
+            _ => deny("用户没有允许这一步。换个不需要它的做法，或者问用户怎么办。"),
+        };
+        guard.active = false;
+        return Ok(outcome);
+    }
+}
+
+/// A yes: the waiting run goes on, and Allow for this conversation or Always allow is kept for
+/// the rule. Like Always allow on an MCP tool, only a Bot's own run keeps one: a run handed out
+/// gets this one step.
+pub(super) fn decided(a: &App, action: &Value, always: bool, thread: bool) -> Result<(), ApiError> {
+    let id = action["id"].as_str().unwrap_or_default();
+    let bot = action["bot_id"].as_str().unwrap_or_default();
+    let task = action["task_id"].as_str().unwrap_or_default();
+    let allowed = live_team_write(a, bot, task);
+    let c = a.db.lock().unwrap();
+    if !allowed {
+        c.execute(
+            "UPDATE connector_actions SET status='cancelled' WHERE id=?1 AND status='approved'",
+            [id],
+        )?;
+        action_event(
+            &c,
+            task,
+            "connector_action_finished",
+            json!({"action_id":id,"status":"cancelled"}),
+        )?;
+        return Ok(());
+    }
+    let rule = action["request"]["body"]["rule"]
+        .as_str()
+        .unwrap_or_default();
+    if (always || thread)
+        && !rule.is_empty()
+        && standing_allowed(a, &c, task, CONNECTOR)?
+        && own_run(&c, task, bot)?
+    {
+        c.execute(
+            "INSERT OR REPLACE INTO connector_grants(bot_id,connector,tool,mark) VALUES(?1,?2,?3,'')",
+            params![bot, scope(&c, task, !always)?, rule],
+        )?;
+    }
+    c.execute(
+        "UPDATE connector_actions SET status='executed' WHERE id=?1 AND status='approved'",
+        [id],
+    )?;
+    action_event(
+        &c,
+        task,
+        "connector_action_finished",
+        json!({"action_id":id,"status":"executed"}),
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_yes_covers_one_command_one_folder_or_one_site() {
+        assert_eq!(
+            rule("Bash", &json!({"command":"npm i"})).as_deref(),
+            Some("Bash(npm i)")
+        );
+        assert_eq!(
+            rule(
+                "Bash",
+                &json!({"command":"npm i","dangerouslyDisableSandbox":true,"cwd":"/home/a"})
+            )
+            .as_deref(),
+            Some("Bash(unsandboxed:npm i@/home/a)")
+        );
+        assert_eq!(
+            rule(
+                "Write",
+                &json!({"file_path":"/home/a/x.txt","content":"hi"})
+            )
+            .as_deref(),
+            Some("Write(/home/a)")
+        );
+        // Relative paths, traversal, empty file lists and sandbox permission expansions are allow-once only.
+        assert!(rule("Write", &json!({"file_path":"x.txt"})).is_none());
+        assert!(rule("Write", &json!({"file_path":"/home/a/../etc/passwd"})).is_none());
+        assert!(rule("Files", &json!({"files":[]})).is_none());
+        assert!(rule("Permissions", &json!({"permissions":{}})).is_none());
+        assert_eq!(
+            rule("Files", &json!({"files":["/b/2","/a/1","/b/3"]})).as_deref(),
+            Some("Files(/a,/b)")
+        );
+        assert_eq!(
+            rule("WebFetch", &json!({"url":"https://example.com/a?b"})).as_deref(),
+            Some("WebFetch(domain:example.com)")
+        );
+        assert!(rule("WebFetch", &json!({"url":"not a url"})).is_none());
+        assert_eq!(rule("mcp__x__y", &json!({})).as_deref(), Some("mcp__x__y"));
+        assert!(rule("Bash", &json!({"command": "ls@/work"})).is_none());
+        assert!(rule("Bash", &json!({"command": r"ls@C:\work"})).is_none());
+        assert!(rule("Bash", &json!({"command": "ls@c:/work"})).is_none());
+        assert!(rule("Bash", &json!({"command": r"ls@\\server\share"})).is_none());
+        assert_eq!(
+            rule(
+                "Bash",
+                &json!({"command": "git clone git@github.com:org/repo"})
+            )
+            .as_deref(),
+            Some("Bash(git clone git@github.com:org/repo)")
+        );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn normalize_abs_is_idempotent_and_rejects_relative_or_parent_traversal(
+            segs in proptest::collection::vec("[a-zA-Z0-9._-]{1,10}", 0..6),
+            leading_slash in proptest::bool::ANY,
+            inject_parent in proptest::bool::ANY,
+        ) {
+            let mut parts: Vec<String> = segs;
+            if inject_parent {
+                parts.push("..".into());
+            }
+            let abs_root = if cfg!(windows) { "C:\\" } else { "/" };
+            let sep = if cfg!(windows) { "\\" } else { "/" };
+            let raw = if leading_slash {
+                format!("{abs_root}{}", parts.join(sep))
+            } else {
+                parts.join(sep)
+            };
+            let out = normalize_abs(&raw);
+            let has_parent = Path::new(&raw)
+                .components()
+                .any(|c| matches!(c, Component::ParentDir));
+            if raw.is_empty() || !leading_slash || has_parent {
+                proptest::prop_assert!(out.is_none(), "raw={raw:?} out={out:?}");
+            } else if let Some(clean) = out {
+                proptest::prop_assert!(clean.is_absolute());
+                proptest::prop_assert!(!clean.components().any(|c| matches!(c, Component::CurDir | Component::ParentDir)));
+                let again = normalize_abs(&clean.to_string_lossy());
+                proptest::prop_assert_eq!(again.as_ref(), Some(&clean));
+            }
+        }
+
+        #[test]
+        fn bash_and_files_permission_rules_are_injective_and_separate_sandbox_escapes(
+            cmd1 in "[a-zA-Z0-9 _.:/@\\\\-]{1,24}",
+            cmd2 in "[a-zA-Z0-9 _.:/@\\\\-]{1,24}",
+            u1 in proptest::bool::ANY,
+            u2 in proptest::bool::ANY,
+            cwd1 in proptest::option::of("[a-z]{1,6}"),
+            cwd2 in proptest::option::of("[a-z]{1,6}"),
+            files in proptest::collection::vec(("[a-z0-9,-]{1,6}", "[a-z0-9]{1,6}"), 1..5),
+        ) {
+            let abs_root = if cfg!(windows) { "C:\\" } else { "/" };
+            let sep = if cfg!(windows) { "\\" } else { "/" };
+            let cwd1 = cwd1.map(|s| format!("{abs_root}work{sep}{s}"));
+            let cwd2 = cwd2.map(|s| format!("{abs_root}work{sep}{s}"));
+            let files: Vec<String> = files
+                .into_iter()
+                .map(|(d, f)| format!("{abs_root}{d}{sep}{f}"))
+                .collect();
+            let in1 = json!({"command": cmd1, "dangerouslyDisableSandbox": u1, "cwd": cwd1});
+            let in2 = json!({"command": cmd2, "dangerouslyDisableSandbox": u2, "cwd": cwd2});
+            let r1 = rule("Bash", &in1);
+            let r2 = rule("Bash", &in2);
+            if let (Some(a), Some(b)) = (&r1, &r2) {
+                if a == b {
+                    proptest::prop_assert_eq!(u1, u2, "sandbox escape collision: {} vs {}", in1, in2);
+                    proptest::prop_assert_eq!(cmd1.trim(), cmd2.trim());
+                    proptest::prop_assert_eq!(cwd1, cwd2);
+                }
+            }
+            // Specific regression: sandboxed command prefixed with `unsandboxed:` never collides with unsandboxed.
+            let spoof = rule("Bash", &json!({"command": format!("unsandboxed:{}", cmd1.trim()), "dangerouslyDisableSandbox": false}));
+            let real_unsandboxed = rule("Bash", &json!({"command": cmd1.trim(), "dangerouslyDisableSandbox": true}));
+            if spoof.is_some() {
+                proptest::prop_assert_ne!(spoof, real_unsandboxed);
+            }
+            // Files rule is permutation/duplicate invariant and rejects comma-bearing directories.
+            let mut rev = files.clone();
+            rev.reverse();
+            let mut dup = files.clone();
+            dup.extend(files.iter().cloned());
+            let f1 = rule("Files", &json!({"files": files}));
+            let f2 = rule("Files", &json!({"files": rev}));
+            let f3 = rule("Files", &json!({"files": dup}));
+            proptest::prop_assert_eq!(&f1, &f2);
+            proptest::prop_assert_eq!(&f1, &f3);
+            if files.iter().any(|p| p.contains(',')) {
+                proptest::prop_assert!(f1.is_none());
+            }
+            // Permissions expansion is always allow-once only.
+            let perm_none = rule(
+                "Permissions",
+                &json!({"permissions": {"network": {"hosts": ["example.com"]}}}),
+            )
+            .is_none();
+            proptest::prop_assert!(perm_none);
+        }
+    }
+}

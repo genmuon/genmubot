@@ -1,0 +1,2278 @@
+use super::*;
+use crate::view::market::tests::tap;
+use rune::{Cx, Env, Runtime};
+use serde_json::json;
+
+fn view(s: &State, _: &mut Cx<State>) -> El {
+    let k = crate::theme::kit(false);
+    el().w_full()
+        .h_full()
+        .child(panel(s, &k).w_full().h_full())
+        .children(overlays(s, &k, [820.0, 1200.0]))
+}
+fn mobile_view(s: &State, _: &mut Cx<State>) -> El {
+    panel(s, &crate::theme::kit(false)).w_full().h_full()
+}
+fn state() -> State {
+    let mut s = State {
+        fixture: true,
+        ready: true,
+        selected: Some("other".into()),
+        developer: false,
+        bots: vec![
+            json!({"id":"bot","name":"普通助手","provider":"codex","special":null,"market":null,"main":false,"hidden":false,"can_change_provider":true,"access":"workspace","daily_tokens":null,"backups":[],"connectors":null,"computer_use":false,"computer_grants":[]}),
+            json!({"id":"other","name":"另一个","main":true,"special":null,"can_change_provider":true}),
+        ],
+        boot: json!({"connectors":[{"id":"github","name":"GitHub","status":"connected"},{"id":"gmail","name":"Gmail","status":"configured_unverified"},{"id":"notion","name":"Notion","status":"disconnected"}]}),
+        ..State::default()
+    };
+    open(&mut s, "bot", 390.0);
+    s.bot_details.tab = Some(Tab::Profile);
+    s
+}
+
+#[test]
+fn changing_shared_bot_settings_keeps_the_readers_list_state() {
+    let mut s = state();
+    s.bots[0]["team"] = json!({"role":"admin"});
+    s.bots[0]["unread"] = json!(false);
+    s.bots[0]["pending_actions"] = json!(0);
+    s.bots[0]["last_message_preview"] = json!("自己的对话");
+    apply_result(
+        &mut s,
+        &BotResult {
+            resource: Resource::Bot("bot".into()),
+            value: json!({"id":"bot","name":"updated","unread":true,"pending_actions":3,"last_failed":true}),
+            effect: Effect::Updated,
+            refresh_workbench: true,
+            readback: None,
+        },
+    );
+    assert_eq!(s.bots[0]["name"], "updated");
+    assert_eq!(s.bots[0]["unread"], false);
+    assert_eq!(s.bots[0]["pending_actions"], 0);
+    assert_eq!(s.bots[0]["last_message_preview"], "自己的对话");
+    assert!(s.bots[0].get("last_failed").is_none());
+}
+
+#[test]
+fn phone_bot_settings_can_confirm_deletion_with_files() {
+    let mut rt = Runtime::new(state(), mobile_view, (390.0, 900.0), Env::new(false, 1.0));
+    tap(&mut rt, "bot-details-delete");
+    assert!(matches!(
+        rt.state.bot_details.confirm,
+        Some(Confirmation::DeleteBot { files: false })
+    ));
+    let [x, _, width, _] = rt.presented("bot-confirmation").unwrap().0;
+    assert_eq!((x, x + width), (14.0, 376.0));
+    tap(&mut rt, "bot-delete-files");
+    assert!(
+        rt.state
+            .actions
+            .iter()
+            .filter_map(operation)
+            .all(|action| !action.is_mutation())
+    );
+    tap(&mut rt, "bot-confirm-accept");
+    assert!(rt.state.actions.iter().filter_map(operation).any(|action|matches!(action,BotAction::DeleteBot{bot,intent:Intent::DeleteBot{bot:confirmed,files:true}} if bot=="bot"&&confirmed=="bot")));
+}
+
+#[test]
+fn bot_connections_explain_when_the_project_cannot_show_a_secret_card() {
+    let mut s = state();
+    s.bot_details.tab = Some(Tab::Access);
+    s.bots[0]["provider"] = json!("cursor");
+    s.bots[0]["project_tools_unavailable"] = json!(true);
+    let mut rt = Runtime::new(s, view, (820.0, 720.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    assert!(rt.find("bot-project-tools-unavailable").is_some());
+    assert!(rt.find("bot-open-connections").is_some());
+    rt.update(|s, _| s.bots[0]["project_tools_unavailable"] = json!(false));
+    rt.frame(0.0);
+    assert!(rt.find("bot-project-tools-unavailable").is_none());
+}
+#[test]
+fn a_team_workbench_has_no_computer_use() {
+    let mut s = state();
+    s.bot_details.tab = Some(Tab::Access);
+    s.bots[0]["computer_use"] = json!(true);
+    let mut rt = Runtime::new(s, view, (820.0, 720.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    assert!(rt.find("bot-computer-use").is_some());
+    rt.update(|s, _| s.boot["team"] = json!({"company":"gen12345678","user":"tanaka"}));
+    rt.frame(0.0);
+    assert!(rt.find("bot-computer-use").is_none());
+}
+fn page(rt: &mut Runtime<State>, tab: Tab) {
+    rt.update(|s, _| select_tab(s, tab));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+}
+fn replace(rt: &mut Runtime<State>, key: &str, value: &str) {
+    tap(rt, key);
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Command('a'),
+        mods: rune::Mods {
+            cmd: true,
+            ..Default::default()
+        },
+    });
+    rt.paste(value);
+    rt.frame(0.0);
+}
+fn operation(action: &Action) -> Option<&BotAction> {
+    match action {
+        Action::BotOperation(operation) => Some(operation),
+        Action::Scoped { action, .. } => operation(action),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_page_keeps_its_header_fixed_over_long_content() {
+    let mut s = state();
+    s.bot_details.tab = None;
+    let routines = (0..20)
+        .map(|index| json!({"id":format!("routine-{index}"),"bot_id":"bot","name":"Daily","enabled":true}))
+        .collect::<Vec<_>>();
+    s.panel_cache
+        .insert("/bots/bot/routines".into(), json!({"routines":routines}));
+    let mut rt = Runtime::new(s, view, (820.0, 300.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    let title = |rt: &Runtime<State>| {
+        rt.elements()
+            .into_iter()
+            .find(|item| item.key.as_deref() == Some("bot-details-page-title"))
+            .and_then(|item| item.text)
+    };
+    // The list of pages is under the Bot's name.
+    assert_eq!(title(&rt).as_deref(), Some("普通助手"));
+    tap(&mut rt, "bot-tab-routines");
+    assert_eq!(title(&rt), Some(tr("例行任务")));
+    assert!(rt.find("bot-tab-profile").is_none());
+
+    let header = rt.presented("bot-details-header").unwrap().0;
+    let body = rt.presented("bot-details-body").unwrap().0;
+    let first = rt.find("bot-routine-run-routine-0").unwrap();
+    rt.wheel(body[0] + 40.0, body[1] + 40.0, -180.0);
+    rt.frame(0.0);
+    assert!(rt.find("bot-routine-run-routine-0").unwrap().1 < first.1);
+    assert_eq!(rt.presented("bot-details-header").unwrap().0, header);
+    tap(&mut rt, "bot-details-close");
+    assert!(rt.state.panel.is_none());
+}
+
+#[test]
+fn phone_details_start_on_page_list_and_open_daily_capabilities_without_developer_mode() {
+    let mut s = state();
+    open(&mut s, "bot", 390.0);
+    let mut rt = Runtime::new(s, mobile_view, (390.0, 900.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    assert!(rt.find("bot-name-edit").is_none());
+    tap(&mut rt, "bot-tab-memory");
+    assert!(!rt.state.developer);
+    tap(&mut rt, "bot-details-back");
+    assert!(rt.state.bot_details.tab.is_none());
+    tap(&mut rt, "bot-tab-memory");
+    tap(&mut rt, "bot-note-memory-open");
+    assert_eq!(rt.state.panel.as_deref(), Some(crate::view::space::CARD));
+    assert_eq!(rt.state.space_shown().as_deref(), Some("bots/bot/memory"));
+}
+#[test]
+fn special_cat_profile_allows_name_and_angle_only_but_no_market_or_admin_actions() {
+    let mut s = state();
+    s.bots[0] = json!({
+        "id":"bot","name":"小灰","avatar_shape":"shape_13","avatar_angle":-20,
+        "special":"cat","market":{"paused":true},"main":false,"hidden":true,
+        "can_change_provider":true
+    });
+    s.panel_cache
+        .insert("/bots/bot/telegram".into(), json!({"telegram":null}));
+    s.bot_details.tab = None;
+    let mut rt = Runtime::new(s, view, (820.0, 1200.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    for absent in ["bot-tab-memory", "bot-tab-access", "bot-tab-routines"] {
+        assert!(rt.find(absent).is_none(), "unexpected {absent}");
+    }
+    tap(&mut rt, "bot-tab-profile");
+    rt.update(|s, _| s.bot_details.tab = Some(Tab::Access));
+    rt.frame(0.0);
+    for absent in [
+        "bot-market-resume",
+        "bot-market-network",
+        "telegram-connect",
+        "bot-details-delete",
+        "bot-details-main",
+    ] {
+        assert!(rt.find(absent).is_none(), "unexpected {absent}");
+    }
+    assert!(rt.find("bot-name-edit").is_some());
+    assert!(rt.find("bot-details-restore").is_some());
+    tap(&mut rt, "bot-avatar-edit");
+    assert!(rt.find("bot-avatar-emoji-picker").is_none());
+    assert!(rt.find("bot-avatar-input").is_none());
+    assert!(rt.find("bot-avatar-shape_05").is_none());
+    assert!(rt.find("bot-avatar-body-color").is_none());
+    tap(&mut rt, "bot-avatar-angle");
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Right,
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.0);
+    tap(&mut rt, "bot-avatar-save");
+    assert!(rt.state.actions.iter().any(|action| matches!(
+        action,
+        Action::SaveBot { id, body } if id == "bot" && *body == json!({"avatar_angle":5})
+    )));
+}
+
+#[test]
+fn a_team_bot_is_never_a_main_bot_and_its_admin_renames_and_deletes_it() {
+    let mut s = state();
+    s.bots[0]["team"] =
+        json!({"department":"sales","department_name":"营业部","private":true,"role":"admin"});
+    let mut rt = Runtime::new(s, view, (820.0, 1200.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    assert!(rt.find("bot-details-main").is_none());
+    assert!(rt.find("bot-details-delete").is_some());
+    tap(&mut rt, "bot-name-edit");
+    assert!(rt.state.bot_details.renaming);
+}
+
+#[test]
+fn robot_avatar_edits_preview_and_save_only_changed_fields_on_the_open_bot() {
+    let mut s = state();
+    s.bots[0]["avatar_emoji"] = json!("🦊");
+    s.bots[0]["avatar_angle"] = json!(-15);
+    s.bots[0]["avatar_face"] = json!("#ffeeaa");
+    let mut rt = Runtime::new(s, view, (820.0, 1600.0), Env::new(false, 1.0));
+    tap(&mut rt, "bot-avatar-edit");
+    assert!(rt.find("bot-avatar-angle").is_none());
+    tap(&mut rt, "bot-avatar-shape_08");
+    assert_eq!(rt.state.bot_details.avatar.text, "🤖");
+    // A tap in the middle of the angle slider sets 0°; the right arrow steps it to 5°.
+    tap(&mut rt, "bot-avatar-angle");
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Right,
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.0);
+    tap(&mut rt, "bot-avatar-body-swatch-3");
+    replace(&mut rt, "bot-avatar-face-color", "invalid");
+    tap(&mut rt, "bot-avatar-save");
+    assert!(
+        !rt.state
+            .actions
+            .iter()
+            .any(|action| matches!(action, Action::SaveBot { .. }))
+    );
+    tap(&mut rt, "bot-avatar-face-swatch-0");
+    tap(&mut rt, "bot-avatar-save");
+    assert_eq!(rt.state.selected.as_deref(), Some("other"));
+    assert!(rt.state.actions.iter().any(|action| matches!(action,
+        Action::SaveBot { id, body } if id == "bot" && *body == json!({
+            "avatar_emoji":"🤖", "avatar_shape":"shape_08", "avatar_angle":5,
+            "avatar_body":"#12b5a6", "avatar_face":""
+        })
+    )));
+}
+
+#[test]
+fn rename_is_bound_to_details_target_not_selected_conversation() {
+    let mut rt = Runtime::new(state(), view, (820.0, 1800.0), Env::new(false, 1.0));
+    tap(&mut rt, "bot-name-edit");
+    replace(&mut rt, "bot-name-input", "新名字");
+    tap(&mut rt, "bot-name-save");
+    assert_eq!(rt.state.selected.as_deref(), Some("other"));
+    assert!(
+        rt.state.actions.iter().filter_map(operation).any(
+            |action| matches!(action,BotAction::Rename{bot,name} if bot=="bot"&&name=="新名字")
+        )
+    );
+}
+#[test]
+fn a_company_that_caps_bots_at_read_only_offers_nothing_higher() {
+    let mut s = state();
+    s.bot_details.tab = Some(Tab::Access);
+    s.boot["team"] = json!({"company":"gen12345678","user":"tanaka","access":"read_only"});
+    let mut rt = Runtime::new(s, view, (820.0, 2200.0), Env::new(false, 1.0));
+    tap(&mut rt, "bot-access-trigger");
+    assert!(rt.find("option0").is_some() && rt.find("option1").is_none());
+    let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(!texts.contains(&tr("工作区")), "{texts:?}");
+}
+#[test]
+fn full_access_only_dispatches_from_confirmation_with_explicit_bot_intent() {
+    let mut s = state();
+    s.bot_details.tab = Some(Tab::Access);
+    let mut rt = Runtime::new(s, view, (820.0, 2200.0), Env::new(false, 1.0));
+    tap(&mut rt, "bot-access-trigger");
+    tap(&mut rt, "option2");
+    let scope = tr(
+        "它将不受沙盒限制，能读改主服务器上的任何文件，包括 SSH 密钥和其他项目。只给你信任的 Bot。",
+    );
+    assert!(rt.elements().iter().any(|element| {
+        element
+            .text
+            .as_deref()
+            .is_some_and(|text| text.contains(scope.as_str()))
+    }));
+    assert!(
+        rt.state
+            .actions
+            .iter()
+            .filter_map(operation)
+            .all(|action| !action.is_mutation())
+    );
+    assert!(matches!(
+        rt.state.bot_details.confirm,
+        Some(Confirmation::FullAccess)
+    ));
+    tap(&mut rt, "bot-confirm-accept");
+    assert!(rt.state.actions.iter().filter_map(operation).any(|action|matches!(action,BotAction::SetAccess{bot,access:Access::Full,intent:Intent::FullAccess{bot:confirmed}} if bot=="bot"&&confirmed=="bot")));
+}
+#[test]
+fn access_selects_stay_aligned_after_choosing_a_long_computer_name() {
+    let computer = "mac-0123456789ab";
+    let name = "这是一个很长的工作电脑名称".repeat(16);
+    for (size, narrow) in [((1180.0, 800.0), false), ((320.0, 760.0), true)] {
+        let mut s = state();
+        s.bot_details.tab = Some(Tab::Access);
+        s.bots[0]["backups"] = json!(["claude", "cursor"]);
+        s.panel_cache.insert(
+            "/computers".into(),
+            json!({"computers":[{"id":"mac"},{"id":computer,"name":name,"online":true}]}),
+        );
+        let render: fn(&State, &mut Cx<State>) -> El = if narrow {
+            view
+        } else {
+            s.selected = Some("bot".into());
+            s.panel = None;
+            s.chat_side = true;
+            crate::view::view
+        };
+        let mut rt = Runtime::new(s, render, size, Env::new(false, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let measure = |rt: &Runtime<State>| {
+            [
+                "bot-access-trigger",
+                "bot-computer-trigger",
+                "bot-cap-trigger",
+                "bot-backup-0-trigger",
+                "bot-backup-1-trigger",
+                "bot-backup-2-trigger",
+            ]
+            .map(|key| {
+                let ([left, _, width, height], _) = rt.presented(key).unwrap();
+                [left, width, height]
+            })
+        };
+        let before = measure(&rt);
+        assert!(before.iter().all(|field| *field == before[0]), "{before:?}");
+        let child = |rt: &Runtime<State>, key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|element| element.path.ends_with(key))
+                .unwrap_or_else(|| panic!("missing {key}"))
+        };
+        let value_box = child(&rt, "bot-computer-trigger/value").rect;
+
+        tap(&mut rt, "bot-computer-trigger");
+        tap(&mut rt, "option1");
+        assert!(matches!(
+            &rt.state.bot_details.confirm,
+            Some(Confirmation::MoveComputer(Some(id), label, _)) if id == computer && label == &name
+        ));
+        tap(&mut rt, "bot-confirm-accept");
+        rt.update(|s, _| {
+            s.bot_details.confirm = None;
+            s.bots[0]["computer"] = json!(computer);
+        });
+        rt.settle_all();
+        rt.frame(0.0);
+        assert_eq!(measure(&rt), before);
+        let value = child(&rt, "bot-computer-trigger/value");
+        assert_eq!(value.text.as_deref(), Some(name.as_str()));
+        assert_eq!(
+            value.rect, value_box,
+            "the selected text still gets one line"
+        );
+        let [chevron, ..] = child(&rt, "bot-computer-trigger/chevron").rect;
+        assert!(value.rect[0] + value.rect[2] < chevron);
+    }
+}
+
+#[test]
+fn a_bot_moves_to_another_desktop_only_after_saying_its_folder_stays() {
+    let mut s = state();
+    s.bot_details.tab = Some(Tab::Access);
+    s.panel_cache.insert(
+        "/computers".into(),
+        json!({"computers":[{"id":"mac","name":"这台 Mac"},{"id":"mac-0123456789ab","name":"Studio","online":true}]}),
+    );
+    let mut rt = Runtime::new(s, view, (820.0, 2400.0), Env::new(false, 1.0));
+    tap(&mut rt, "bot-computer-trigger");
+    tap(&mut rt, "option1");
+    assert!(
+        rt.state
+            .actions
+            .iter()
+            .filter_map(operation)
+            .all(|action| !action.is_mutation())
+    );
+    // The folder goes along unless left behind.
+    tap(&mut rt, "bot-move-copy");
+    assert!(matches!(
+        rt.state.bot_details.confirm,
+        Some(Confirmation::MoveComputer(_, _, false))
+    ));
+    tap(&mut rt, "bot-confirm-accept");
+    assert!(rt.state.actions.iter().filter_map(operation).any(|action| matches!(
+        action,
+        BotAction::SetComputer { bot, computer: Some(computer), copy: false } if bot == "bot" && computer == "mac-0123456789ab"
+    )));
+    // Rooms and the cat stay on the primary.
+    rt.update(|s, _| s.bots[0]["special"] = json!("cat"));
+    rt.frame(0.0);
+    assert!(rt.find("bot-computer-trigger").is_none());
+}
+#[test]
+fn a_failed_folder_copy_keeps_the_active_node_and_can_retry_its_target() {
+    let mut s = state();
+    s.bot_details.tab = Some(Tab::Access);
+    s.bots[0]["folder_move"] = json!({
+        "status":"failed", "source":null, "target":"mac-studio", "error":"原节点暂时离线"
+    });
+    s.panel_cache.insert(
+        "/computers".into(),
+        json!({"computers":[{"id":"main","name":"主服务器"},{"id":"mac-studio","name":"Studio","online":true}]}),
+    );
+    let mut rt = Runtime::new(s, view, (820.0, 2400.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    assert!(rt.find("bot-computer-copy-status").is_some());
+    assert!(rt.elements().into_iter().any(|node| {
+        node.text.as_deref() == Some("复制失败 · Studio")
+            && node.path.contains("bot-computer-copy-status")
+    }));
+    tap(&mut rt, "bot-computer-copy-retry");
+    assert!(rt.state.bots[0]["computer"].is_null());
+    assert!(
+        rt.state
+            .actions
+            .iter()
+            .filter_map(operation)
+            .any(|action| matches!(
+                action, BotAction::SetComputer { bot, computer: Some(target), copy: true }
+                    if bot == "bot" && target == "mac-studio"
+            ))
+    );
+}
+
+#[test]
+fn in_a_team_only_admins_move_bots_and_a_team_bot_runs_on_an_admins_computer() {
+    let mut s = state();
+    s.bot_details.tab = Some(Tab::Access);
+    s.boot["team"] = json!({"company": "gen12345678", "user": "tanaka", "admin": false});
+    let mut rt = Runtime::new(s, view, (820.0, 2400.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    assert!(
+        rt.find("bot-computer-trigger").is_none(),
+        "a member does not"
+    );
+    assert!(rt.find("bot-backup-0-trigger").is_none());
+    rt.update(|s, _| {
+        s.boot["team"]["admin"] = json!(true);
+        s.bots[0]["team"] = json!({"role": "admin"});
+        s.panel_cache.insert(
+            "/computers?bot=bot".into(),
+            json!({"computers":[{"id":"dept-bots","name":"团队 Bot"},{"id":"mac-0123456789ab","name":"Studio","online":true}]}),
+        );
+    });
+    rt.frame(0.0);
+    assert!(rt.find("bot-backup-0-trigger").is_none());
+    tap(&mut rt, "bot-computer-trigger");
+    tap(&mut rt, "option1");
+    tap(&mut rt, "bot-confirm-accept");
+    assert!(rt.state.actions.iter().filter_map(operation).any(|action| matches!(
+        action,
+        BotAction::SetComputer { bot, computer: Some(computer), .. } if bot == "bot" && computer == "mac-0123456789ab"
+    )));
+    // There, its models are that computer's.
+    rt.update(|s, _| s.bots[0]["computer"] = json!("mac-0123456789ab"));
+    rt.frame(0.0);
+    assert!(rt.find("bot-backup-0-trigger").is_some());
+    assert_eq!(
+        rt.state.providers_path(Some("bot")),
+        "/providers?bot=bot&computer=mac-0123456789ab"
+    );
+}
+#[test]
+fn execution_node_permission_applies_only_to_a_members_own_personal_bot() {
+    let mut s = state();
+    s.bot_details.tab = Some(Tab::Access);
+    s.boot["team"] =
+        json!({"company":"gen12345678","user":"tanaka","admin":false,"move_personal_bots":true});
+    s.bots[0]["computer"] = json!("mac-studio");
+    let mut rt = Runtime::new(s, view, (820.0, 2400.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    assert!(rt.find("bot-computer-trigger").is_some());
+    assert!(rt.find("bot-backup-0-trigger").is_none());
+    assert!(!rt.state.moves_bots());
+    assert_eq!(rt.state.providers_path(Some("bot")), "/providers");
+    rt.update(|s, _| s.boot["team"]["move_personal_bots"] = json!(false));
+    rt.frame(0.0);
+    assert!(rt.find("bot-computer-trigger").is_none());
+    assert_eq!(rt.state.providers_path(Some("bot")), "/providers");
+    rt.update(|s, _| {
+        s.boot["team"]["move_personal_bots"] = json!(true);
+        s.boot["team"]["guest"] = json!(true);
+    });
+    rt.frame(0.0);
+    assert!(rt.find("bot-computer-trigger").is_none());
+    assert_eq!(rt.state.providers_path(Some("bot")), "/providers");
+    rt.update(|s, _| {
+        s.boot["team"]["guest"] = json!(false);
+        s.bots[0]["team"] = json!({"role":"member"});
+    });
+    assert!(!access::moves(&rt.state, &rt.state.bots[0]));
+    rt.update(|s, _| {
+        s.boot["team"]["admin"] = json!(true);
+        s.boot["team"]["move_personal_bots"] = json!(false);
+        s.bots[0]["team"] = json!({"role":"admin"});
+    });
+    assert!(access::moves(&rt.state, &rt.state.bots[0]));
+    rt.update(|s, _| s.bots[0]["team"] = Value::Null);
+    assert!(!access::moves(&rt.state, &rt.state.bots[0]));
+}
+
+#[test]
+fn revoked_personal_bot_can_only_return_its_folder() {
+    let mut s = state();
+    s.bot_details.tab = Some(Tab::Access);
+    s.boot["team"] =
+        json!({"company":"gen12345678","user":"tanaka","admin":false,"move_personal_bots":false});
+    s.bots[0]["computer"] = json!("mac-studio");
+    s.bots[0]["can_return_to_server"] = json!(true);
+    s.bots[0]["node_stop_pending"] = json!(true);
+    let mut rt = Runtime::new(s, view, (820.0, 2400.0), Env::new(false, 1.0));
+    let shows = |rt: &Runtime<State>, value| {
+        rt.elements()
+            .into_iter()
+            .any(|node| node.text.as_deref() == Some(value))
+    };
+    let returned = |rt: &Runtime<State>| {
+        rt.state.actions.iter().filter_map(operation).any(|action| {
+            matches!(
+                action,
+                BotAction::SetComputer { bot, computer: None, copy: true } if bot == "bot"
+            )
+        })
+    };
+
+    rt.frame(0.0);
+    assert!(shows(&rt, "停止待确认"));
+    assert!(rt.find("bot-computer-trigger").is_none());
+    tap(&mut rt, "bot-computer-return");
+    assert!(!returned(&rt));
+
+    rt.update(|s, _| {
+        s.bots[0]["node_stop_pending"] = json!(false);
+        s.bots[0]["folder_move"] = json!({
+            "status":"failed", "source":"mac-studio", "target":"any-other-node"
+        });
+    });
+    rt.frame(0.0);
+    assert!(shows(&rt, "远程执行已暂停"));
+    assert!(rt.find("bot-computer-copy-retry").is_none());
+    tap(&mut rt, "bot-computer-return");
+    assert!(returned(&rt));
+    assert!(rt.state.bot_details.confirm.is_none());
+
+    rt.update(|s, _| {
+        s.actions.clear();
+        s.bots[0]["folder_move"] = json!({
+            "status":"failed", "source":"mac-studio", "target":null, "error":"原节点暂时离线"
+        });
+    });
+    rt.frame(0.0);
+    assert!(shows(&rt, "复制失败 · 主服务器"));
+    assert!(rt.find("bot-computer-return").is_none());
+    tap(&mut rt, "bot-computer-copy-retry");
+    assert!(returned(&rt));
+
+    rt.update(|s, _| {
+        s.actions.clear();
+        s.bots[0]["folder_move"]["status"] = json!("copying");
+    });
+    rt.frame(0.0);
+    assert!(rt.find("bot-computer-copy-status").is_some());
+    assert!(rt.find("bot-computer-return").is_none());
+    assert!(rt.find("bot-computer-copy-retry").is_none());
+
+    rt.update(|s, _| {
+        s.bots[0]["folder_move"] = Value::Null;
+        s.boot["team"]["guest"] = json!(true);
+    });
+    rt.frame(0.0);
+    assert!(rt.find("bot-computer-return").is_none());
+
+    rt.update(|s, _| {
+        s.boot["team"]["guest"] = json!(false);
+        s.bots[0]["computer"] = Value::Null;
+        s.bots[0]["can_return_to_server"] = json!(false);
+    });
+    rt.frame(0.0);
+    assert!(rt.find("bot-computer-return").is_none());
+    assert!(rt.find("bot-computer-paused").is_none());
+}
+
+#[test]
+fn following_prs_sits_under_github_for_developers() {
+    let mut s = state();
+    s.bot_details.tab = Some(Tab::Access);
+    let mut rt = Runtime::new(s, view, (820.0, 2400.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    assert!(rt.find("bot-connector-github").is_some());
+    assert!(rt.find("bot-follow-pulls").is_none());
+    rt.update(|s, _| s.developer = true);
+    rt.frame(0.0);
+    tap(&mut rt, "bot-follow-pulls");
+    assert!(
+        rt.state
+            .actions
+            .iter()
+            .filter_map(operation)
+            .any(|action| matches!(
+                action,
+                BotAction::SetFollowPulls { bot, enabled: true } if bot == "bot"
+            ))
+    );
+    // Without GitHub it has nothing to follow.
+    rt.update(|s, _| s.bots[0]["connectors"] = json!(["gmail"]));
+    rt.frame(0.0);
+    assert!(rt.find("bot-follow-pulls").is_none());
+}
+
+#[test]
+fn github_repositories_are_chosen_under_github_for_everyone() {
+    let mut s = state();
+    s.developer = true;
+    s.bot_details.tab = Some(Tab::Access);
+    let mut rt = Runtime::new(s, view, (820.0, 2400.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    tap(&mut rt, "bot-github-repos");
+    assert!(rt.state.bot_details.repos_open);
+    // A failed read is asked for again when the list is opened again.
+    rt.update(|s, _| {
+        s.panel_cache.insert(
+            "/project-updates/repositories".into(),
+            json!({"error": "offline"}),
+        );
+    });
+    rt.frame(0.0);
+    tap(&mut rt, "bot-github-repos");
+    tap(&mut rt, "bot-github-repos");
+    assert!(
+        !rt.state
+            .panel_cache
+            .contains_key("/project-updates/repositories")
+    );
+    rt.update(|s, _| {
+        s.panel_cache.insert(
+            "/project-updates/repositories".into(),
+            json!([{"name": "org/one"}, {"name": "org/two"}]),
+        );
+    });
+    rt.frame(0.0);
+    let chose = |rt: &Runtime<State>, want: Option<Vec<&str>>| {
+        rt.state.actions.iter().filter_map(operation).any(|action| matches!(
+            action,
+            BotAction::SetGithubRepos { bot, repos } if bot == "bot"
+                && repos.as_ref().map(|r| r.iter().map(String::as_str).collect::<Vec<_>>()) == want
+        ))
+    };
+    // Every repository to start; turning one off keeps the rest.
+    tap(&mut rt, "bot-github-repo-org/one");
+    assert!(chose(&rt, Some(vec!["org/two"])));
+    // Ticking every shown one stays a list: the read may have missed some.
+    rt.update(|s, _| {
+        s.actions.clear();
+        s.bots[0]["github_repos"] = json!(["org/two"]);
+    });
+    rt.frame(0.0);
+    tap(&mut rt, "bot-github-repo-org/one");
+    assert!(chose(&rt, Some(vec!["org/two", "org/one"])));
+    // Every repository is its own switch, and turning it off lists the shown ones.
+    rt.update(|s, _| s.actions.clear());
+    rt.frame(0.0);
+    tap(&mut rt, "bot-github-repos-all");
+    assert!(chose(&rt, None));
+    rt.update(|s, _| {
+        s.actions.clear();
+        s.bots[0]["github_repos"] = Value::Null;
+    });
+    rt.frame(0.0);
+    tap(&mut rt, "bot-github-repos-all");
+    assert!(chose(&rt, Some(vec!["org/one", "org/two"])));
+    // Without GitHub there are no repositories to choose.
+    rt.update(|s, _| s.bots[0]["connectors"] = json!(["gmail"]));
+    rt.frame(0.0);
+    assert!(rt.find("bot-github-repos").is_none());
+}
+
+#[test]
+fn oversized_github_catalog_can_be_narrowed_to_a_small_selection() {
+    let mut s = state();
+    s.developer = true;
+    s.bot_details.tab = Some(Tab::Access);
+    s.bot_details.repos_open = true;
+    let names: Vec<_> = (0..1002)
+        .map(|index| json!({"name": format!("org/repo{index:04}")}))
+        .collect();
+    s.panel_cache
+        .insert("/project-updates/repositories".into(), json!(names));
+    let mut rt = Runtime::new(s, view, (820.0, 2400.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    let selected = |rt: &Runtime<State>| {
+        rt.state
+            .actions
+            .iter()
+            .filter_map(operation)
+            .find_map(|action| match action {
+                BotAction::SetGithubRepos { repos, .. } => Some(repos.clone()),
+                _ => None,
+            })
+    };
+    tap(&mut rt, "bot-github-repo-org/repo0000");
+    assert_eq!(selected(&rt), None);
+    tap(&mut rt, "bot-github-repos-all");
+    assert_eq!(selected(&rt), Some(Some(vec![])));
+    rt.update(|s, _| {
+        s.actions.clear();
+        s.bots[0]["github_repos"] = json!([]);
+    });
+    rt.frame(0.0);
+    tap(&mut rt, "bot-github-repo-org/repo0000");
+    assert_eq!(selected(&rt), Some(Some(vec!["org/repo0000".into()])));
+
+    rt.update(|s, _| {
+        s.actions.clear();
+        s.bots[0]["github_repos"] = json!(
+            (1..=1000)
+                .map(|index| format!("org/repo{index:04}"))
+                .collect::<Vec<_>>()
+        );
+    });
+    rt.frame(0.0);
+    tap(&mut rt, "bot-github-repo-org/repo0000");
+    assert_eq!(selected(&rt), None);
+    tap(&mut rt, "bot-github-repo-org/repo0001");
+    let picks = selected(&rt).unwrap().unwrap();
+    assert_eq!(picks.len(), 999);
+    assert!(!picks.iter().any(|repo| repo == "org/repo0001"));
+}
+
+#[test]
+fn the_approval_mode_is_no_longer_in_bot_settings() {
+    let mut s = state();
+    s.bot_details.tab = Some(Tab::Access);
+    s.bots[0]["approval"] = json!("auto");
+    let mut rt = Runtime::new(s, view, (820.0, 2400.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    assert!(rt.find("bot-access-trigger").is_some());
+    assert!(rt.find("bot-approval-trigger").is_none());
+}
+
+#[test]
+fn widgets_are_independently_switchable_for_personal_and_team_bots() {
+    for team in [false, true] {
+        let mut s = state();
+        s.bot_details.tab = Some(Tab::Access);
+        if team {
+            s.boot["team"] = json!({"user":"owner","admin":true});
+            s.bots[0]["team"] = json!({"role":"admin"});
+        }
+        let mut rt = Runtime::new(s, view, (820.0, 2400.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        tap(&mut rt, "bot-widgets");
+        assert!(
+            rt.state
+                .actions
+                .iter()
+                .filter_map(operation)
+                .any(|action| matches!(
+                    action, BotAction::SetWidgets { bot, enabled: false } if bot == "bot"
+                ))
+        );
+        rt.update(|s, _| {
+            s.bots[0]["widgets_enabled"] = json!(false);
+            s.actions.clear();
+        });
+        rt.frame(0.0);
+        tap(&mut rt, "bot-widgets");
+        assert!(
+            rt.state
+                .actions
+                .iter()
+                .filter_map(operation)
+                .any(|action| matches!(
+                    action, BotAction::SetWidgets { bot, enabled: true } if bot == "bot"
+                ))
+        );
+    }
+}
+
+#[test]
+fn shared_custom_connector_grants_remain_explicit_and_default_to_off() {
+    const CUSTOM: &str = "custom-0123456789ab";
+    let mut s = state();
+    s.bots[0]["team"] = json!({"role":"admin"});
+    let path = crate::model::team_connectors_for(&s.bots[0]).unwrap();
+    s.panel_cache.insert(
+        path,
+        json!({"connectors":[
+            {"id":"github", "name":"GitHub", "status":"connected"},
+            {"id":CUSTOM, "name":"Internal service", "status":"connected"},
+        ]}),
+    );
+    select_tab(&mut s, Tab::Access);
+    let mut rt = Runtime::new(s, view, (820.0, 1300.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    assert_eq!(
+        choose_connector(&mut rt, CUSTOM),
+        Some(vec!["github".into(), CUSTOM.into()])
+    );
+    rt.update(|s, _| s.bots[0]["connectors"] = json!(["github", CUSTOM]));
+    rt.frame(0.0);
+    assert_eq!(choose_connector(&mut rt, CUSTOM), None);
+}
+
+#[test]
+fn shared_bot_access_only_lists_its_own_workbench_connectors() {
+    let mut s = state();
+    s.boot["team"] = json!({"user":"owner","admin":true});
+    s.bots[0]["team"] = json!({"role":"admin"});
+    select_tab(&mut s, Tab::Access);
+    let path = crate::model::team_connectors_for(&s.bots[0]).unwrap();
+    assert!(
+        s.actions
+            .iter()
+            .any(|action| matches!(action, Action::ReadPanel(read) if read == &path))
+    );
+    let mut rt = Runtime::new(s, view, (820.0, 2400.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    assert!(rt.find("bot-connector-github").is_none());
+    assert!(rt.find("bot-open-connections").is_none());
+    rt.update(|s, _| {
+        s.actions.clear();
+        s.panel_cache.insert(
+            path,
+            json!({"connectors":[
+                {"id":"notion","name":"Notion","status":"connected"}
+            ]}),
+        );
+    });
+    rt.frame(0.0);
+    assert!(rt.find("bot-connector-github").is_none());
+
+    let mut workbench_reply = rt.state.bots[0].clone();
+    workbench_reply.as_object_mut().unwrap().remove("team");
+    for (option, expected) in [("option2", Access::Full), ("option0", Access::ReadOnly)] {
+        tap(&mut rt, "bot-access-trigger");
+        tap(&mut rt, option);
+        if expected == Access::Full {
+            tap(&mut rt, "bot-confirm-accept");
+        }
+        assert!(rt.state.actions.iter().filter_map(operation).any(
+            |action| matches!(action, BotAction::SetAccess { bot, access, .. }
+                    if bot == "bot" && *access == expected)
+        ));
+
+        // The workbench replies before the team entry sends another Bot list.
+        workbench_reply["access"] = json!(expected.as_str());
+        rt.update(|s, _| {
+            s.actions.clear();
+            apply_result(
+                s,
+                &BotResult {
+                    resource: Resource::Bot("bot".into()),
+                    value: workbench_reply.clone(),
+                    effect: Effect::Updated,
+                    readback: None,
+                    refresh_workbench: true,
+                },
+            );
+        });
+        rt.frame(0.0);
+        assert!(rt.find("bot-connector-github").is_none());
+        assert!(rt.find("bot-open-connections").is_none());
+        assert!(rt.find("bot-connector-notion").is_some());
+        assert_eq!(rt.state.bots[0]["access"], expected.as_str());
+    }
+    assert_eq!(choose_connector(&mut rt, "notion"), Some(vec![]));
+}
+
+#[test]
+fn ordinary_access_controls_preserve_disconnected_apps_and_offer_antigravity_caps() {
+    let mut s = state();
+    s.bot_details.tab = Some(Tab::Access);
+    s.bots[0]["connectors"] = json!(["github"]);
+    s.bots[0]["provider"] = json!("antigravity");
+    s.bots[0]["daily_tokens"] = json!(1000000);
+    let mut rt = Runtime::new(s, view, (820.0, 2400.0), Env::new(false, 1.0));
+    // Antigravity counts its tokens now, so it gets every cap.
+    tap(&mut rt, "bot-cap-trigger");
+    assert!(rt.find("option2").is_some());
+    assert!(rt.state.actions.is_empty());
+    tap(&mut rt, "option0");
+    assert!(
+        rt.state
+            .actions
+            .iter()
+            .filter_map(operation)
+            .any(|action| matches!(action, BotAction::SetDailyTokens { tokens: None, .. }))
+    );
+    rt.state.actions.clear();
+    tap(&mut rt, "bot-connector-gmail");
+    let apps = rt
+        .state
+        .actions
+        .iter()
+        .filter_map(operation)
+        .find_map(|action| match action {
+            BotAction::SetConnectors { connectors, .. } => connectors.as_ref(),
+            _ => None,
+        });
+    assert_eq!(apps, Some(&vec!["github".to_owned(), "gmail".to_owned()]));
+    let apps = apps.unwrap().clone();
+    rt.update(|s, _| {
+        s.bots[0]["connectors"] = json!(apps);
+        s.boot["connectors"][2]["status"] = json!("connected");
+        s.actions.clear();
+    });
+    rt.frame(0.0);
+    assert!(rt.find("bot-connector-notion").is_some());
+    assert_eq!(
+        choose_connector(&mut rt, "notion"),
+        None,
+        "reconnected Notion was still off and selecting every known connector restores the default"
+    );
+}
+#[test]
+fn company_closed_connectors_do_not_turn_an_explicit_selection_into_all() {
+    let mut s = connector_selection_state(json!(["github"]));
+    s.boot["connectors"][1]["policy"] = json!("closed");
+    let mut rt = Runtime::new(s, view, (820.0, 2400.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    assert!(rt.find("bot-connector-gmail").is_none());
+
+    let next = choose_connector(&mut rt, "slack");
+    assert_eq!(next, Some(vec!["github".into(), "slack".into()]));
+    rt.update(|s, _| {
+        s.bots[0]["connectors"] = json!(next);
+        s.actions.clear();
+        s.boot["connectors"][1]["policy"] = Value::Null;
+    });
+    rt.frame(0.0);
+    assert!(rt.find("bot-connector-gmail").is_some());
+    assert!(rt.state.actions.is_empty());
+    assert_eq!(
+        choose_connector(&mut rt, "gmail"),
+        Some(vec!["github".into(), "slack".into(), "gmail".into()])
+    );
+}
+
+#[test]
+fn company_closed_connectors_remain_selected_when_a_visible_one_is_disabled() {
+    let mut s = connector_selection_state(Value::Null);
+    s.boot["connectors"][1]["policy"] = json!("closed");
+    let mut rt = Runtime::new(s, view, (820.0, 2400.0), Env::new(false, 1.0));
+    let next = choose_connector(&mut rt, "github");
+    assert_eq!(
+        next,
+        Some(vec!["gmail".into(), "notion".into(), "slack".into()])
+    );
+    rt.update(|s, _| {
+        s.bots[0]["connectors"] = json!(next);
+        s.actions.clear();
+        s.boot["connectors"][1]["policy"] = Value::Null;
+    });
+    rt.frame(0.0);
+    assert!(rt.find("bot-connector-gmail").is_some());
+    assert!(rt.state.actions.is_empty());
+    assert_eq!(
+        choose_connector(&mut rt, "gmail"),
+        Some(vec!["notion".into(), "slack".into()])
+    );
+}
+
+#[test]
+fn company_connector_visibility_changes_leave_bot_choices_untouched() {
+    for chosen in [Value::Null, json!(["github", "gmail", "notion", "old-app"])] {
+        let mut rt = Runtime::new(
+            connector_selection_state(chosen.clone()),
+            view,
+            (820.0, 2400.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        for policy in [json!("closed"), Value::Null] {
+            rt.update(|s, _| s.boot["connectors"][1]["policy"] = policy);
+            rt.frame(0.0);
+            assert_eq!(rt.state.bots[0]["connectors"], chosen);
+            assert!(rt.state.actions.is_empty());
+        }
+    }
+
+    let mut s = connector_selection_state(json!(["github", "gmail", "notion", "old-app"]));
+    s.boot["connectors"][1]["policy"] = json!("closed");
+    let mut rt = Runtime::new(s, view, (820.0, 2400.0), Env::new(false, 1.0));
+    assert_eq!(
+        choose_connector(&mut rt, "github"),
+        Some(vec!["gmail".into(), "notion".into(), "old-app".into()])
+    );
+}
+
+#[test]
+fn company_closed_mail_preserves_grants_until_reopened() {
+    for on in [false, true] {
+        let mut s = state();
+        s.bot_details.tab = Some(Tab::Access);
+        s.boot["team"] = json!({"company":"gen12345678","user":"tanaka","mail_allowed":false});
+        let path = Resource::Mailboxes("bot".into()).path();
+        let grants = json!([{"island":"mailbox","address":"me@example.test","on":on}]);
+        s.panel_cache.insert(path.clone(), grants.clone());
+        let mut rt = Runtime::new(s, view, (820.0, 2400.0), Env::new(false, 1.0));
+        tap(&mut rt, "bot-mailbox-mailbox");
+        assert!(rt.state.actions.is_empty());
+        assert_eq!(rt.state.panel_cache[&path], grants);
+
+        rt.update(|s, _| s.boot["team"]["mail_allowed"] = json!(true));
+        tap(&mut rt, "bot-mailbox-mailbox");
+        assert!(rt.state.actions.iter().filter_map(operation).any(|action| {
+            matches!(action, BotAction::SetMailbox { bot, island, on: next }
+                if bot == "bot" && island == "mailbox" && *next == !on)
+        }));
+    }
+}
+
+#[test]
+fn personal_and_older_team_servers_keep_mail_grant_controls() {
+    for team in [
+        Value::Null,
+        json!({"company":"gen12345678","user":"tanaka"}),
+    ] {
+        let mut s = state();
+        s.bot_details.tab = Some(Tab::Access);
+        s.boot["team"] = team;
+        s.panel_cache.insert(
+            Resource::Mailboxes("bot".into()).path(),
+            json!([{"island":"mailbox","address":"me@example.test","on":false}]),
+        );
+        let mut rt = Runtime::new(s, view, (820.0, 2400.0), Env::new(false, 1.0));
+        tap(&mut rt, "bot-mailbox-mailbox");
+        assert!(rt.state.actions.iter().filter_map(operation).any(|action| {
+            matches!(action, BotAction::SetMailbox { bot, island, on: true }
+                if bot == "bot" && island == "mailbox")
+        }));
+    }
+}
+
+fn connector_selection_state(chosen: Value) -> State {
+    let mut s = state();
+    s.bot_details.tab = Some(Tab::Access);
+    s.boot["team"] = json!({"company":"gen12345678","user":"tanaka"});
+    s.boot["connectors"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"slack","name":"Slack","status":"connected"}));
+    s.bots[0]["connectors"] = chosen;
+    s
+}
+
+fn choose_connector(rt: &mut Runtime<State>, id: &str) -> Option<Vec<String>> {
+    rt.state.actions.clear();
+    tap(rt, &format!("bot-connector-{id}"));
+    rt.state
+        .actions
+        .iter()
+        .filter_map(operation)
+        .find_map(|action| match action {
+            BotAction::SetConnectors { bot, connectors } if bot == "bot" => {
+                Some(connectors.clone())
+            }
+            _ => None,
+        })
+        .expect("clicking a connector must request a Bot selection update")
+}
+
+#[test]
+fn a_standing_tool_yes_is_listed_by_app_and_revoked_one_at_a_time() {
+    let mut s = state();
+    s.bot_details.tab = Some(Tab::Access);
+    let command = "Bash(inspect fixture files in the workspace\nreport the first result\nreport the second result)";
+    s.bots[0]["tool_grants"] = json!([
+        {"connector":"notion","tool":"patch_page"},
+        {"connector":"custom-0123456789ab","tool":"place_order"},
+        {"connector":"permission","tool":command},
+    ]);
+    let mut rt = Runtime::new(s, view, (340.0, 1200.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    let shown = |rt: &Runtime<State>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .and_then(|element| element.text)
+    };
+    assert!(rt.find("bot-tool-grants").is_some());
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|element| element.text.as_deref() == Some("patch_page"))
+    );
+    // The app's name comes from the catalog; one that is not there falls back to its id.
+    assert_eq!(shown(&rt, "bot-tool-app-0").as_deref(), Some("Notion"));
+    assert_eq!(
+        shown(&rt, "bot-tool-app-1").as_deref(),
+        Some("custom-0123456789ab")
+    );
+    let height = |rt: &Runtime<State>, label: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|element| element.text.as_deref() == Some(label))
+            .unwrap()
+            .rect[3]
+    };
+    assert!(height(&rt, command) <= height(&rt, "patch_page") + 1.0);
+    tap(&mut rt, "bot-tool-toggle-2");
+    let body = rt.presented("bot-tool-content-2").unwrap().0;
+    let row = rt.presented("bot-tool-toggle-2").unwrap().0;
+    assert!(body[2] > row[2] && body[3] > height(&rt, "patch_page"));
+    tap(&mut rt, "bot-tool-toggle-2");
+    assert!(rt.find("bot-tool-content-2").is_none());
+    assert!(rt.state.actions.is_empty());
+    tap(&mut rt, "bot-tool-revoke-1");
+    assert!(rt.state.actions.iter().filter_map(operation).any(
+        |action| matches!(action, BotAction::RevokeToolGrant { bot, connector, tool }
+                if bot == "bot" && connector == "custom-0123456789ab" && tool == "place_order")
+    ));
+}
+#[test]
+fn computer_permission_and_handover_requests_require_explicit_buttons() {
+    let mut s = state();
+    s.bot_details.tab = Some(Tab::Access);
+    s.bots[0]["computer_use"] = json!(true);
+    s.panel_cache.insert("/computers".into(),json!({"computers":[{"id":"mac","name":"This Mac","os":"macos","installed":true,"online":true,"control":"bot","permissions":{"accessibility":false,"screen_recording":false}},{"id":"mac-2","name":"iMac","os":"macos","installed":true,"online":true,"control":"bot","owner_only":false,"permissions":{"accessibility":true,"screen_recording":false}},{"id":"mac-3","name":"STUDY-PC","os":"windows","installed":true,"online":true,"screen":true,"control":"bot","owner_only":false},{"id":"mac-4","name":"nas","os":"linux","installed":true,"online":true,"terminal":true,"control":"bot","owner_only":true}]}));
+    let mut rt = Runtime::new(s, view, (820.0, 2400.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    assert!(rt.state.actions.is_empty());
+    // A Linux computer is the owner's shell; no bot is handed it here. Other Macs and PCs are.
+    assert!(rt.find("bot-computer-control-mac-4").is_none());
+    assert!(rt.find("bot-computer-permissions-mac-3").is_none());
+    tap(&mut rt, "bot-computer-control-mac-3");
+    assert!(rt.state.actions.iter().filter_map(operation).any(|action|matches!(action,BotAction::SetComputerControl{computer,held:true,..} if computer=="mac-3")));
+    rt.state.actions.clear();
+    tap(&mut rt, "bot-computer-control-mac-2");
+    assert!(rt.state.actions.iter().filter_map(operation).any(|action|matches!(action,BotAction::SetComputerControl{computer,held:true,..} if computer=="mac-2")));
+    rt.state.actions.clear();
+    // Its prompts open on that Mac, not this one.
+    tap(&mut rt, "bot-computer-permissions-mac-2");
+    assert!(rt.state.actions.iter().filter_map(operation).any(|action|matches!(action,BotAction::RequestComputerPermissions{computer,..} if computer=="mac-2")));
+    rt.state.actions.clear();
+    tap(&mut rt, "bot-computer-permissions-mac");
+    assert!(
+        rt.state.actions.iter().filter_map(operation).any(
+            |action| matches!(action,BotAction::RequestComputerPermissions{bot,computer} if bot=="bot" && computer=="mac")
+        )
+    );
+    rt.state.actions.clear();
+    tap(&mut rt, "bot-computer-control-mac");
+    assert!(rt.state.actions.iter().filter_map(operation).any(|action|matches!(action,BotAction::SetComputerControl{computer,held:true,..} if computer=="mac")));
+}
+#[test]
+fn routine_automatic_pause_requires_resume_and_delete_requires_confirm() {
+    let mut s = state();
+    s.bot_details.tab = Some(Tab::Routines);
+    s.panel_cache.insert("/bots/bot/routines".into(),json!({"routines":[{"id":"daily","bot_id":"bot","name":"Daily","schedule":"0 9 * * *","enabled":false,"quiet":false,"failure_count":3,"last_error":"fixture"}]}));
+    let mut rt = Runtime::new(s, view, (820.0, 1800.0), Env::new(false, 1.0));
+    tap(&mut rt, "bot-routine-run-daily");
+    assert!(rt.state.actions.is_empty());
+    tap(&mut rt, "bot-routine-resume-daily");
+    assert!(
+        rt.state
+            .actions
+            .iter()
+            .filter_map(operation)
+            .any(|action| matches!(action, BotAction::SetRoutineEnabled { enabled: true, .. }))
+    );
+    rt.state.actions.clear();
+    tap(&mut rt, "bot-routine-quiet-daily");
+    assert!(
+        rt.state
+            .actions
+            .iter()
+            .filter_map(operation)
+            .any(|action| matches!(action, BotAction::SetRoutineQuiet { quiet: true, .. }))
+    );
+    rt.state.actions.clear();
+    tap(&mut rt, "bot-routine-runs-daily");
+    assert!(
+        rt.state.actions.iter().filter_map(operation).any(
+            |action| matches!(action,BotAction::ReadRoutineRuns{routine,..} if routine=="daily")
+        )
+    );
+    rt.state.actions.clear();
+    tap(&mut rt, "bot-routine-delete-daily");
+    assert!(rt.state.actions.is_empty());
+    tap(&mut rt, "bot-confirm-accept");
+    assert!(rt.state.actions.iter().filter_map(operation).any(|action|matches!(action,BotAction::DeleteRoutine{bot,routine,intent:Intent::DeleteRoutine{bot:confirmed_bot,routine:confirmed_routine}} if bot==confirmed_bot&&routine==confirmed_routine&&routine=="daily")));
+}
+#[test]
+fn process_stop_is_a_scoped_server_request_and_failed_signal_does_not_claim_exit() {
+    let mut s = state();
+    s.bot_details.tab = Some(Tab::Access);
+    s.panel_cache.insert(
+        "/bots/bot/processes".into(),
+        json!([{"pid":31234,"command":"synthetic fixture command"}]),
+    );
+    let mut rt = Runtime::new(s, view, (820.0, 2200.0), Env::new(false, 1.0));
+    tap(&mut rt, "bot-process-stop-31234");
+    assert!(
+        rt.state
+            .actions
+            .iter()
+            .filter_map(operation)
+            .any(|action| matches!(action,BotAction::StopProcess{bot,pid:31234} if bot=="bot"))
+    );
+    rt.state.actions.clear();
+    apply_error(
+        &mut rt.state,
+        &BotAction::StopProcess {
+            bot: "bot".into(),
+            pid: 31234,
+        },
+        &BotError {
+            message: "fixture signal rejected".into(),
+            mutation_attempted: true,
+            readback: Some(Ok(json!([{"pid":31234,"command":"still running"}]))),
+        },
+    );
+    rt.frame(0.0);
+    assert!(rt.find("bot-process-stop-31234").is_some());
+    assert!(
+        rt.state
+            .bot_details
+            .errors
+            .contains_key("/bots/bot/processes")
+    );
+}
+#[test]
+fn fixtures_never_poll_http_and_session_reset_releases_reads() {
+    let mut s = state();
+    s.bot_details.reading.insert("/bots/bot/routines".into());
+    let mut tx = Tx::default();
+    assert!(!poll(&mut s, &mut tx));
+    assert!(s.actions.is_empty());
+    session_reset(&mut s);
+    assert!(s.bot_details.reading.is_empty());
+}
+
+#[test]
+fn bot_library_reads_only_the_open_bot_and_downloads_the_selected_workspace_file() {
+    let mut s = state();
+    s.bots[0]["project"] = json!("/workspace");
+    s.panel_cache.insert(
+        Resource::LibraryFiles("bot".into()).path(),
+        json!({"attachments":[
+            {"id":"sent","filename":"报告.txt","status":"sent","bot_id":"bot","size_bytes":12},
+            {"id":"draft","filename":"草稿.txt","status":"draft","bot_id":"bot"},
+            {"id":"other","filename":"外部.txt","status":"sent","bot_id":"other"}
+        ]}),
+    );
+    let mut rt = Runtime::new(s, view, (900.0, 660.0), Env::new(false, 1.0));
+    page(&mut rt, Tab::Library);
+    assert!(
+        rt.state
+            .actions
+            .iter()
+            .filter_map(operation)
+            .any(|a| matches!(a, BotAction::ReadLibraryFiles { bot } if bot == "bot"))
+    );
+    assert!(
+        !rt.state
+            .actions
+            .iter()
+            .filter_map(operation)
+            .any(|a| matches!(a, BotAction::ReadLibraryFolder { .. }))
+    );
+    assert!(rt.find("bot-library-sent-sent").is_some());
+    assert!(rt.find("bot-library-sent-draft").is_none());
+    assert!(rt.find("bot-library-sent-other").is_none());
+    tap(&mut rt, "bot-library-sent-sent");
+    assert_eq!(rt.state.panel.as_deref(), Some("content"));
+    super::super::content::close(&mut rt.state);
+    assert_eq!(rt.state.panel.as_deref(), Some("bot-settings"));
+    tap(&mut rt, "bot-library-toggle");
+    assert!(rt.state.actions.iter().filter_map(operation).any(
+        |a| matches!(a, BotAction::ReadLibraryFolder { bot, path } if bot == "bot" && path.is_empty())
+    ));
+    rt.state.panel_cache.insert(
+        Resource::LibraryFolder {
+            bot: "bot".into(),
+            path: "".into(),
+        }
+        .path(),
+        json!({"entries":[
+            {"name":"工作文档","path":"工作文档","directory":true},
+            {"name":"AGENTS.md","path":"AGENTS.md","directory":false},
+            {"name":"穿越.txt","path":"../穿越.txt","directory":false}
+        ]}),
+    );
+    tap(&mut rt, "bot-library-folder-工作文档");
+    assert!(rt.state.actions.iter().filter_map(operation).any(
+        |a| matches!(a, BotAction::ReadLibraryFolder { bot, path } if bot == "bot" && path == "工作文档")
+    ));
+    rt.state.panel_cache.insert(
+        Resource::LibraryFolder {
+            bot: "bot".into(),
+            path: "工作文档".into(),
+        }
+        .path(),
+        json!({"entries":[
+            {"name":"A ? #.txt","path":"工作文档/A ? #.txt","directory":false,"size_bytes":12},
+            {"name":"A ? #.bin","path":"工作文档/A ? #.bin","directory":false,"size_bytes":12}
+        ]}),
+    );
+    // A file a press can show opens its preview; the rest only download.
+    tap(&mut rt, "bot-library-file-工作文档/A ? #.txt");
+    assert!(matches!(
+        rt.state.content.as_ref(),
+        Some(crate::content_host::Request::WorkspaceFile { bot, path, .. })
+            if bot == "bot" && path == "工作文档/A ? #.txt"
+    ));
+    super::super::content::close(&mut rt.state);
+    assert_eq!(rt.state.panel.as_deref(), Some("bot-settings"));
+    tap(&mut rt, "bot-library-file-工作文档/A ? #.bin-download");
+    assert!(rt.state.actions.iter().any(|action| matches!(
+        action, Action::DownloadWorkspaceFile { bot, path, name }
+            if bot == "bot" && path == "工作文档/A ? #.bin" && name == "A ? #.bin"
+    )));
+}
+
+#[test]
+fn text_buttons_hug_their_caption_on_every_page() {
+    // A button dropped straight into a column used to stretch to the panel's width.
+    let mut s = state();
+    s.developer = true;
+    let mut rt = Runtime::new(s, view, (1180.0, 900.0), Env::new(false, 1.0));
+    rt.settle_all();
+    rt.frame(0.0);
+    for tab in [
+        Tab::Profile,
+        Tab::Memory,
+        Tab::Library,
+        Tab::Access,
+        Tab::Routines,
+    ] {
+        page(&mut rt, tab);
+        for e in rt.elements() {
+            let key = e.key.unwrap_or_default();
+            if e.role == "button" {
+                assert!(e.rect[2] < 200.0, "{tab:?}: {key} is {} wide", e.rect[2]);
+            }
+        }
+    }
+}
+#[test]
+fn personality_shows_the_personas_choice_and_sends_a_new_one() {
+    let mut s = state();
+    s.bot_details.tab = Some(Tab::Memory);
+    // A server that doesn't say, or a bought Bot's: no row.
+    let mut rt = Runtime::new(s, view, (820.0, 1200.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    assert!(rt.find("bot-personality-trigger").is_none());
+    let mut s = state();
+    s.bot_details.tab = Some(Tab::Memory);
+    s.bots[0]["personality"] = json!("brief");
+    let mut rt = Runtime::new(s, view, (820.0, 1200.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(texts.contains(&tr("干练简洁")), "{texts:?}");
+    tap(&mut rt, "bot-personality-trigger");
+    tap(&mut rt, "option0");
+    assert!(
+        rt.state
+            .actions
+            .iter()
+            .filter_map(operation)
+            .any(|action| matches!(
+                action,
+                BotAction::SetPersonality { bot, personality: None } if bot == "bot"
+            ))
+    );
+}
+
+#[test]
+fn personal_developer_mode_unlocks_preview_settings_on_personal_route() {
+    let mut s = state();
+    s.developer = true;
+    s.bot_details.tab = Some(Tab::Access);
+    s.bot_details.repos_open = true;
+    s.panel_cache.insert(
+        "/connectors?bot=bot".into(),
+        json!([{"id":"github","name":"GitHub","status":"connected","allowed":true}]),
+    );
+    s.panel_cache.insert(
+        "/project-updates/repositories".into(),
+        json!([{"name":"me/web"}]),
+    );
+    let mut rt = Runtime::new(s, view, (820.0, 1600.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    assert!(rt.find("preview-config-me/web").is_some());
+    tap(&mut rt, "preview-config-me/web");
+    assert!(rt.state.actions.iter().any(|action| matches!(
+        action,
+        Action::ReadPanel(asked) if asked == "/developer/preview-provider?repo=me%2Fweb"
+    )));
+
+    rt.update(|s, _| s.developer = false);
+    rt.frame(0.0);
+    assert!(rt.find("preview-config-me/web").is_none());
+}
+
+#[test]
+fn bot_routines_formats_company_watch_offers_ai_fix_and_jumps_to_thread() {
+    let mut s = state();
+    s.bot_details.tab = Some(Tab::Routines);
+    s.panel_cache.insert(
+        "/bots/bot/routines".into(),
+        json!({
+            "routines": [
+                {
+                    "id": "watch-co",
+                    "bot_id": "bot",
+                    "name": "合同检查",
+                    "schedule": "",
+                    "watch": "files/legal/contracts",
+                    "prompt": "核对合同条款",
+                    "enabled": true,
+                    "quiet": false,
+                    "failure_count": 1,
+                    "last_error": "disk timeout"
+                }
+            ]
+        }),
+    );
+    s.panel_cache.insert(
+        "/routines/watch-co/runs".into(),
+        json!({
+            "runs": [
+                {
+                    "status": "completed",
+                    "at": 1789000000,
+                    "reply": "已完成合同核对",
+                    "task_id": "task-1",
+                    "thread": "thread-legal"
+                }
+            ]
+        }),
+    );
+    let mut rt = Runtime::new(s, view, (820.0, 1800.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("公司空间/legal/contracts")),
+        "{texts:?}"
+    );
+    assert!(rt.find("bot-routines-new").is_some());
+    assert!(rt.find("bot-routines-all").is_some());
+    assert!(rt.find("bot-routine-ai-fix-watch-co").is_some());
+
+    // Expand run history and jump to thread
+    tap(&mut rt, "bot-routine-runs-watch-co");
+    assert!(rt.find("bot-routine-run-jump-watch-co-0").is_some());
+    tap(&mut rt, "bot-routine-run-jump-watch-co-0");
+    assert_eq!(rt.state.panel, None);
+    assert_eq!(rt.state.selected.as_deref(), Some("bot"));
+    assert_eq!(rt.state.thread.as_deref(), Some("thread-legal"));
+
+    rt.state.panel = Some("bot-settings".into());
+    rt.state.composer = TextEdit::new("");
+    rt.frame(0.0);
+    tap(&mut rt, "bot-routine-ai-fix-watch-co");
+    assert_eq!(rt.state.panel, None);
+    assert!(rt.state.composer.text.contains("合同检查"));
+    assert!(rt.state.composer.text.contains("disk timeout"));
+    assert!(rt.state.composer.text.contains("核对合同条款"));
+
+    rt.state.panel = Some("bot-settings".into());
+    rt.frame(0.0);
+    tap(&mut rt, "bot-routines-new");
+    assert_eq!(
+        rt.state.panel.as_deref(),
+        Some(crate::view::panels::routines::PAGE)
+    );
+    let form = rt.state.routines.form.as_ref().expect("builder form open");
+    assert_eq!(form.bot_id, "bot");
+    assert!(form.bot_locked);
+}
+
+#[test]
+fn bot_access_shows_thread_grants_and_revokes_via_revoke_tool_grant() {
+    let mut s = state();
+    s.selected = Some("bot".into());
+    s.bot_details.tab = Some(Tab::Access);
+    s.threads = vec![json!({"id": "t-1", "title": "发布检查"})];
+    s.bots[0]["thread_grants"] = json!([
+        {"connector": "permission@t-1", "thread": "t-1", "tool": "Bash(cargo test)"},
+        {"connector": "permission@abcdef123456", "thread": "abcdef123456", "tool": "Write(src/**)"}
+    ]);
+    let mut rt = Runtime::new(s, view, (820.0, 1200.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+
+    assert!(rt.find("bot-thread-grants").is_some());
+    let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(texts.iter().any(|t| t == "仅单次对话允许"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Bash(cargo test)"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "发布检查"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "对话 abcdef12"), "{texts:?}");
+
+    // Expanding shows full rule copy.
+    tap(&mut rt, "bot-thread-grant-toggle-0");
+    assert!(rt.find("bot-thread-grant-content-0").is_some());
+
+    // Revoking dispatches the exact RevokeToolGrant action with connector + tool.
+    tap(&mut rt, "bot-thread-grant-revoke-0");
+    assert!(
+        rt.state
+            .actions
+            .iter()
+            .filter_map(operation)
+            .any(|action| matches!(
+                action,
+                BotAction::RevokeToolGrant { bot, connector, tool }
+                    if bot == "bot"
+                        && connector == "permission@t-1"
+                        && tool == "Bash(cargo test)"
+            )),
+        "expected RevokeToolGrant for thread grant"
+    );
+}
+
+mod team_connector_properties {
+    use super::*;
+    use proptest::prelude::*;
+    use std::collections::BTreeSet;
+
+    fn connector_id_strategy() -> impl Strategy<Value = String> {
+        prop_oneof![
+            Just("github".to_owned()),
+            Just("gmail".to_owned()),
+            Just("notion".to_owned()),
+            Just("linear".to_owned()),
+            Just("slack".to_owned()),
+            "[a-z]{3,10}".prop_map(|s| format!("app-{s}")),
+        ]
+    }
+
+    fn connector_json(id: &str) -> Value {
+        json!({
+            "id": id,
+            "name": id.to_uppercase(),
+            "status": "connected"
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn team_bot_never_displays_or_retains_personal_connectors_in_details(
+            personal_ids in prop::collection::btree_set(connector_id_strategy(), 1..=5),
+            team_ids in prop::collection::btree_set(connector_id_strategy(), 0..=4),
+            access in prop_oneof![Just("read_only"), Just("workspace"), Just("full")],
+        ) {
+            let personal_only: BTreeSet<String> = personal_ids.difference(&team_ids).cloned().collect();
+            let personal_list: Vec<Value> = personal_ids.iter().map(|id| connector_json(id)).collect();
+            let team_list: Vec<Value> = team_ids.iter().map(|id| connector_json(id)).collect();
+
+            let mut s = state();
+            s.bot_details.tab = Some(Tab::Access);
+            s.bots[0]["team"] = json!({"role": "admin"});
+            s.boot["connectors"] = json!(personal_list.clone());
+            s.panel_cache.insert("/connectors".into(), json!({"connectors": personal_list}));
+            let team_path = crate::model::team_connectors_for(&s.bots[0]).expect("team connectors path");
+            s.panel_cache.insert(team_path, json!({"connectors": team_list}));
+
+            // Simulate a workbench BotResult that omits `team` metadata.
+            let mut reply = s.bots[0].clone();
+            reply.as_object_mut().unwrap().remove("team");
+            reply["access"] = json!(access);
+            apply_result(
+                &mut s,
+                &BotResult {
+                    resource: Resource::Bot("bot".into()),
+                    value: reply,
+                    effect: Effect::Updated,
+                    readback: None,
+                    refresh_workbench: true,
+                },
+            );
+
+            // `team` metadata must survive workbench replies.
+            prop_assert!(s.bots[0]["team"].is_object());
+            prop_assert_eq!(s.bots[0]["access"].as_str(), Some(access));
+
+            // Render Bot Details Access and assert NO personal-only connector appears.
+            let mut rt = Runtime::new(s, view, (820.0, 1200.0), Env::new(false, 1.0));
+            rt.frame(0.0);
+            prop_assert!(rt.find("bot-open-connections").is_none());
+            for pid in &personal_only {
+                prop_assert!(
+                    rt.find(&format!("bot-connector-{pid}")).is_none(),
+                    "team Bot exposed personal-only connector {pid}"
+                );
+            }
+            for tid in &team_ids {
+                prop_assert!(
+                    rt.find(&format!("bot-connector-{tid}")).is_some(),
+                    "team Bot missing its own team connector {tid}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn bot_backups_offer_mixed_cli_and_vendor_candidates_excluding_primary_and_errored() {
+    let mut s = state();
+    s.bot_details.tab = Some(Tab::Access);
+    // Bot runs on Anthropic API vendor; Codex CLI, Claude CLI, Ollama (no key), and OpenRouter are eligible,
+    // while Anthropic (primary vendor) and offline LM Studio (errored) must be excluded.
+    s.bots[0]["provider"] = json!("claude");
+    s.bots[0]["vendor"] = json!("anthropic");
+    s.bots[0]["backups"] = json!([]);
+    s.panel_cache.insert(
+        "/providers".into(),
+        json!({
+            "providers": [],
+            "vendors": [
+                {"id": "anthropic", "name": "Anthropic", "engine": "claude", "has_key": true, "models": [{"id": "claude-sonnet"}]},
+                {"id": "ollama", "name": "Ollama", "engine": "codex", "key_optional": true, "has_key": false, "models": [{"id": "llama3.2"}]},
+                {"id": "openrouter", "name": "OpenRouter", "engine": "codex", "has_key": true, "models": [{"id": "gpt-5"}]},
+                {"id": "lmstudio", "name": "LM Studio", "engine": "codex", "key_optional": true, "has_key": false, "error": "连不上本地模型服务，请先启动 Ollama 或 LM Studio", "models": []}
+            ]
+        }),
+    );
+    let mut rt = Runtime::new(s, view, (820.0, 2200.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    assert!(rt.find("bot-backup-0-trigger").is_some());
+    assert!(rt.find("bot-backup-hint").is_some());
+
+    tap(&mut rt, "bot-backup-0-trigger");
+    let option_texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(
+        option_texts.iter().any(|t| t.contains("Ollama")),
+        "missing Ollama option: {option_texts:?}"
+    );
+    assert!(
+        option_texts.iter().any(|t| t.contains("OpenRouter")),
+        "missing OpenRouter option: {option_texts:?}"
+    );
+    assert!(
+        option_texts.iter().any(|t| t.contains("Claude Code")),
+        "CLI subscription must remain selectable when primary is an API vendor: {option_texts:?}"
+    );
+    assert!(
+        !option_texts.iter().any(|t| t.contains("Anthropic")),
+        "primary vendor must be excluded: {option_texts:?}"
+    );
+    assert!(
+        !option_texts.iter().any(|t| t.contains("LM Studio")),
+        "errored vendor must be excluded: {option_texts:?}"
+    );
+
+    tap(&mut rt, "option6");
+    assert!(
+        rt.state
+            .actions
+            .iter()
+            .filter_map(operation)
+            .any(|action| matches!(
+                action,
+                BotAction::SetBackups { bot, backups } if bot == "bot" && backups == &vec!["vendor:ollama".to_owned()]
+            ))
+    );
+
+    // After saving ["vendor:ollama"], slot 1 opens and lets user append a CLI backup ("claude").
+    rt.update(|s, _| {
+        s.actions.clear();
+        s.bots[0]["backups"] = json!(["vendor:ollama"]);
+    });
+    rt.frame(0.0);
+    tap(&mut rt, "bot-backup-1-trigger");
+    tap(&mut rt, "option2");
+    assert!(
+        rt.state
+            .actions
+            .iter()
+            .filter_map(operation)
+            .any(|action| matches!(
+                action,
+                BotAction::SetBackups { bot, backups }
+                    if bot == "bot" && backups == &vec!["vendor:ollama".to_owned(), "claude".to_owned()]
+            ))
+    );
+}
+
+#[test]
+fn bot_backups_gate_vendors_on_work_computer_and_disable_on_company_policy() {
+    // 1. Work-computer bot offers CLI backups, but omits `vendor:<id>` from remote catalogue.
+    let mut s = state();
+    s.bot_details.tab = Some(Tab::Access);
+    s.bots[0]["provider"] = json!("codex");
+    s.bots[0]["computer"] = json!("mac-2");
+    s.bots[0]["backups"] = json!([]);
+    s.panel_cache.insert(
+        "/providers?computer=mac-2".into(),
+        json!({
+            "providers": [],
+            "vendors": [
+                {"id": "openrouter", "name": "OpenRouter", "engine": "codex", "has_key": true, "models": [{"id": "gpt-5"}]}
+            ]
+        }),
+    );
+    let mut rt = Runtime::new(s, view, (820.0, 2200.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    assert!(rt.find("bot-backup-0-trigger").is_some());
+    tap(&mut rt, "bot-backup-0-trigger");
+    let option_texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(
+        option_texts.iter().any(|t| t.contains("Claude Code")),
+        "work-computer bot should still offer CLI backups: {option_texts:?}"
+    );
+    assert!(
+        !option_texts.iter().any(|t| t.contains("OpenRouter")),
+        "work-computer bot must not offer vendor backups: {option_texts:?}"
+    );
+
+    // 2. Personal bot on primary under company policy disables backups altogether.
+    let mut s = state();
+    s.bot_details.tab = Some(Tab::Access);
+    s.bots[0]["provider"] = json!("codex");
+    s.bots[0]["backups"] = json!([]);
+    s.panel_cache.insert(
+        "/providers".into(),
+        json!({
+            "company": true,
+            "providers": [],
+            "vendors": [
+                {"id": "openrouter", "name": "OpenRouter", "engine": "codex", "has_key": true, "models": [{"id": "gpt-5"}]}
+            ]
+        }),
+    );
+    let mut rt = Runtime::new(s, view, (820.0, 2200.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    assert!(rt.find("bot-backup-0-trigger").is_none());
+    assert!(rt.find("bot-backup-hint").is_none());
+}
+
+#[test]
+fn bot_backups_cap_at_eight_slots_and_tighten_candidate_usability() {
+    let mut s = state();
+    s.bot_details.tab = Some(Tab::Access);
+    s.bots[0]["provider"] = json!("claude");
+    s.bots[0]["vendor"] = json!("anthropic");
+    // 5 CLIs + 5 usable vendors = 10 eligible candidates, plus 3 unusable vendors that must be excluded.
+    let mut vendors = vec![
+        json!({"id": "nokey", "name": "NoKey Cached", "engine": "codex", "has_key": false, "models": [{"id": "m1"}]}),
+        json!({"id": "ollama", "name": "Ollama", "engine": "codex", "key_optional": true, "has_key": false, "models": []}),
+        json!({"id": "hiddenonly", "name": "Hidden Only", "engine": "codex", "has_key": true, "models": [{"id": "m1"}], "hidden": ["m1"]}),
+    ];
+    for i in 0..5 {
+        vendors.push(json!({
+            "id": format!("v{i}"),
+            "name": format!("Vendor {i}"),
+            "engine": "codex",
+            "has_key": true,
+            "models": [{"id": format!("m{i}")}]
+        }));
+    }
+    s.panel_cache.insert(
+        "/providers".into(),
+        json!({
+            "providers": [],
+            "vendors": vendors
+        }),
+    );
+    s.bots[0]["backups"] = json!([]);
+    let mut rt = Runtime::new(s, view, (820.0, 2600.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    tap(&mut rt, "bot-backup-0-trigger");
+    let option_texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(!option_texts.iter().any(|t| t.contains("NoKey Cached")));
+    assert!(!option_texts.iter().any(|t| t.contains("Ollama")));
+    assert!(!option_texts.iter().any(|t| t.contains("Hidden Only")));
+    assert!(option_texts.iter().any(|t| t.contains("Vendor 0")));
+
+    // With 8 configured backups and more eligible candidates remaining, slot 8 must never render.
+    rt.update(|s, _| {
+        s.edits.clear();
+        s.bots[0]["backups"] = json!([
+            "codex",
+            "claude",
+            "cursor",
+            "antigravity",
+            "opencode",
+            "vendor:v0",
+            "vendor:v1",
+            "vendor:v2"
+        ]);
+    });
+    rt.frame(0.0);
+    assert!(rt.find("bot-backup-7-trigger").is_some());
+    assert!(rt.find("bot-backup-8-trigger").is_none());
+}
+
+#[test]
+fn bot_backups_preserve_offline_local_vendor_in_slot_zero_when_editing_slot_one() {
+    let mut s = state();
+    s.bot_details.tab = Some(Tab::Access);
+    s.bots[0]["provider"] = json!("claude");
+    s.bots[0]["vendor"] = json!("anthropic");
+    s.bots[0]["backups"] = json!(["vendor:ollama"]);
+    // Ollama daemon is currently stopped (error set, 0 models), while slot 0 holds `vendor:ollama`.
+    s.panel_cache.insert(
+        "/providers".into(),
+        json!({
+            "providers": [],
+            "vendors": [
+                {"id": "anthropic", "name": "Anthropic", "engine": "claude", "has_key": true, "models": [{"id": "claude-sonnet"}]},
+                {"id": "ollama", "name": "Ollama", "engine": "codex", "key_optional": true, "has_key": false, "error": "连不上本地模型服务，请先启动 Ollama 或 LM Studio", "models": []}
+            ]
+        }),
+    );
+    let mut rt = Runtime::new(s, view, (820.0, 2200.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    assert!(rt.find("bot-backup-0-trigger").is_some());
+    assert!(rt.find("bot-backup-1-trigger").is_some());
+    let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(
+        texts.iter().any(|t| t.contains("Ollama")),
+        "slot 0 must retain offline Ollama display name: {texts:?}"
+    );
+
+    // Editing slot 1 appends `claude` while preserving slot 0's offline `vendor:ollama`.
+    tap(&mut rt, "bot-backup-1-trigger");
+    tap(&mut rt, "option2");
+    assert!(
+        rt.state
+            .actions
+            .iter()
+            .filter_map(operation)
+            .any(|action| matches!(
+                action,
+                BotAction::SetBackups { bot, backups }
+                    if bot == "bot"
+                        && backups == &vec!["vendor:ollama".to_owned(), "claude".to_owned()]
+            ))
+    );
+}
+
+#[test]
+fn access_filter_bar_focuses_each_section_and_resets_on_bot_switch() {
+    let mut s = state();
+    s.bot_details.tab = Some(Tab::Access);
+    s.bots[0]["connectors"] = json!(["github"]);
+    s.bots[0]["tool_grants"] = json!([{"connector": "notion", "tool": "patch_page"}]);
+    s.panel_cache.insert(
+        "/bots/bot/telegram".into(),
+        json!({"telegram": {"username": "helper_bot", "paired": true, "error": null}}),
+    );
+    s.panel_cache
+        .insert("/bots/bot/slack".into(), json!({"slack": null}));
+    s.panel_cache
+        .insert("/bots/bot/discord".into(), json!({"discord": null}));
+    s.panel_cache
+        .insert("/bots/bot/feishu".into(), json!({"feishu": null}));
+    let mut rt = Runtime::new(s, view, (820.0, 2400.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+
+    // Default All view shows every section and live counts on filter tabs.
+    assert!(rt.find("bot-access-filter").is_some());
+    assert!(rt.find("bot-security-card").is_some());
+    assert!(rt.find("bot-runtime-card").is_some());
+    assert!(rt.find("bot-grants-card").is_some());
+    assert!(rt.find("bot-connectors-card").is_some());
+    assert!(rt.find("bot-channels-card").is_some());
+    // The open build has no Feishu channel; a build that adds it tests it there.
+    assert!(rt.find("bot-feishu").is_none());
+    let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(texts.iter().any(|t| t == "应用连接 1/2"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "消息通道 1/3"), "{texts:?}");
+
+    // Clicking a filter tab closes any open select menu so it cannot reopen stale later.
+    rt.update(|s, _| {
+        let open = TextEdit::new("bot-stale-select");
+        s.edits.insert(crate::view::SELECT_OPEN.into(), open);
+    });
+    // Filter: Permissions only.
+    tap(&mut rt, "bot-access-filter-permissions");
+    assert!(!rt.state.edits.contains_key(crate::view::SELECT_OPEN));
+    assert!(rt.find("bot-security-card").is_some());
+    assert!(rt.find("bot-runtime-card").is_some());
+    assert!(rt.find("bot-grants-card").is_some());
+    assert!(rt.find("bot-connectors-card").is_none());
+    assert!(rt.find("bot-channels-card").is_none());
+
+    // Filter: Connectors only.
+    tap(&mut rt, "bot-access-filter-connectors");
+    assert!(rt.find("bot-security-card").is_none());
+    assert!(rt.find("bot-runtime-card").is_none());
+    assert!(rt.find("bot-grants-card").is_none());
+    assert!(rt.find("bot-connectors-card").is_some());
+    assert!(rt.find("bot-channels-card").is_none());
+
+    // Filter: Channels only.
+    tap(&mut rt, "bot-access-filter-channels");
+    assert!(rt.find("bot-security-card").is_none());
+    assert!(rt.find("bot-runtime-card").is_none());
+    assert!(rt.find("bot-grants-card").is_none());
+    assert!(rt.find("bot-connectors-card").is_none());
+    assert!(rt.find("bot-channels-card").is_some());
+
+    // Switching bots resets the filter back to All.
+    rt.update(|s, _| {
+        open(s, "other", 390.0);
+        s.bot_details.tab = Some(Tab::Access);
+    });
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.bot_details.access_filter,
+        access::AccessFilter::All
+    );
+    assert!(rt.find("bot-security-card").is_some());
+    assert!(rt.find("bot-connectors-card").is_some());
+
+    // Session reset and closing the side panel reset access view state as well.
+    rt.update(|s, _| {
+        s.bot_details.access_filter = access::AccessFilter::Connectors;
+        s.bot_details.grants_collapsed = Some(true);
+        s.bot_details.connectors_expanded = true;
+        session_reset(s);
+    });
+    assert_eq!(
+        rt.state.bot_details.access_filter,
+        access::AccessFilter::All
+    );
+    assert_eq!(rt.state.bot_details.grants_collapsed, None);
+    assert!(!rt.state.bot_details.connectors_expanded);
+
+    rt.update(|s, _| {
+        s.panel = None;
+        s.chat_side = true;
+        s.selected = Some("other".into());
+        s.bot_details.bot = Some("other".into());
+        s.bot_details.access_filter = access::AccessFilter::Channels;
+        s.bot_details.grants_collapsed = Some(false);
+        s.bot_details.connectors_expanded = true;
+        side_closed(s);
+    });
+    assert_eq!(
+        rt.state.bot_details.access_filter,
+        access::AccessFilter::All
+    );
+    assert_eq!(rt.state.bot_details.grants_collapsed, None);
+    assert!(!rt.state.bot_details.connectors_expanded);
+    rt.update(|s, _| {
+        s.panel = Some("bot-settings".into());
+    });
+
+    // Room bots do not show the Channels filter tab or card.
+    rt.update(|s, _| {
+        s.bots[1]["members"] = json!(["bot"]);
+    });
+    rt.frame(0.0);
+    assert!(rt.find("bot-access-filter-channels").is_none());
+    assert!(rt.find("bot-channels-card").is_none());
+}
+
+#[test]
+fn unified_channels_card_sorts_active_first_and_opens_one_idle_form_at_a_time() {
+    let mut s = state();
+    s.bot_details.tab = Some(Tab::Access);
+    s.panel_cache
+        .insert("/bots/bot/telegram".into(), json!({"telegram": null}));
+    s.panel_cache.insert(
+        "/bots/bot/slack".into(),
+        json!({"slack": null, "steps": ["在 Slack 创建应用"]}),
+    );
+    s.panel_cache.insert(
+        "/bots/bot/discord".into(),
+        json!({
+            "discord": {"name": "GuildBot", "paired": true, "error": null},
+            "steps": ["在 Discord 创建应用"]
+        }),
+    );
+    s.panel_cache.insert(
+        "/bots/bot/feishu".into(),
+        json!({"feishu": null, "steps": ["在飞书创建应用"]}),
+    );
+    let mut rt = Runtime::new(s, view, (820.0, 2400.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+
+    // One unified card with live connected count across its channels.
+    assert!(rt.find("bot-channels-card").is_some());
+    // The open build has no Feishu channel; a build that adds it tests it there.
+    assert!(rt.find("bot-feishu").is_none());
+    let count_text = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("bot-channels-count"))
+        .and_then(|e| e.label);
+    assert_eq!(count_text.as_deref(), Some("1/3 已连接"));
+
+    // Connected Discord sorts above idle Telegram and Slack (which keep canonical order).
+    let y = |rt: &Runtime<State>, key: &str| rt.presented(key).unwrap().0[1];
+    assert!(y(&rt, "bot-discord") < y(&rt, "bot-telegram"));
+    assert!(y(&rt, "bot-telegram") < y(&rt, "bot-slack"));
+
+    // Connected channel starts expanded with disconnect visible, and collapses via manage toggle
+    // with a channel-specific accessible label.
+    assert!(rt.find("discord-disconnect").is_some());
+    let manage_label = |rt: &Runtime<State>| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("discord-manage"))
+            .and_then(|e| e.label)
+    };
+    assert_eq!(manage_label(&rt).as_deref(), Some("收起 Discord"));
+    tap(&mut rt, "discord-manage");
+    assert!(rt.find("discord-disconnect").is_none());
+    assert_eq!(manage_label(&rt).as_deref(), Some("展开 Discord"));
+    tap(&mut rt, "discord-manage");
+    assert!(rt.find("discord-disconnect").is_some());
+
+    // Idle channels start compact; opening Slack opens its form and moves it above idle Telegram.
+    assert!(rt.find("slack-token").is_none());
+    tap(&mut rt, "slack-connect");
+    assert!(rt.find("slack-token").is_some());
+    assert!(y(&rt, "bot-slack") < y(&rt, "bot-telegram"));
+
+    // When Discord is also idle and opened, Slack's idle form closes so only one setup form stays open.
+    rt.update(|s, _| {
+        s.panel_cache.insert(
+            "/bots/bot/discord".into(),
+            json!({"discord": null, "steps": ["在 Discord 创建应用"]}),
+        );
+    });
+    rt.frame(0.0);
+    assert!(rt.find("slack-token").is_some());
+    tap(&mut rt, "discord-connect");
+    assert!(rt.find("discord-token").is_some());
+    assert!(rt.find("slack-token").is_none());
+    assert!(rt.find("slack-connect").is_some());
+}
+
+#[test]
+fn security_and_runtime_cards_separate_controls_and_hide_empty_runtime_card() {
+    let mut s = state();
+    s.bot_details.tab = Some(Tab::Access);
+    s.bots[0]["backups"] = json!(["claude"]);
+    let mut rt = Runtime::new(s, view, (820.0, 2400.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+
+    let security_path = |key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .map(|e| e.path)
+            .unwrap_or_else(|| panic!("missing {key}"))
+    };
+    assert!(security_path("bot-access-trigger").contains("bot-security-card"));
+    assert!(security_path("bot-widgets").contains("bot-security-card"));
+    assert!(security_path("bot-computer-use").contains("bot-security-card"));
+    assert!(security_path("bot-computer-trigger").contains("bot-runtime-card"));
+    assert!(security_path("bot-cap-trigger").contains("bot-runtime-card"));
+    assert!(security_path("bot-backup-0-trigger").contains("bot-runtime-card"));
+
+    // A room bot has no runtime/quota/backup rows, so bot-runtime-card is omitted.
+    rt.update(|s, _| {
+        s.bots[0]["members"] = json!(["other"]);
+    });
+    rt.frame(0.0);
+    assert!(rt.find("bot-security-card").is_some());
+    assert!(rt.find("bot-runtime-card").is_none());
+}
+
+#[test]
+fn grants_card_auto_collapses_above_four_and_toggles_cleanly() {
+    let mut s = state();
+    s.bot_details.tab = Some(Tab::Access);
+    // 0 grants: card hidden.
+    let mut rt = Runtime::new(s, view, (820.0, 2400.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    assert!(rt.find("bot-grants-card").is_none());
+
+    // 4 grants total (<= 4): auto-expanded.
+    rt.update(|s, _| {
+        s.bots[0]["computer_grants"] = json!([
+            {"computer": "mac", "app": "Finder", "name": "Finder"},
+            {"computer": "mac", "app": "Safari", "name": "Safari"},
+        ]);
+        s.bots[0]["tool_grants"] = json!([
+            {"connector": "notion", "tool": "read_page"},
+            {"connector": "github", "tool": "create_issue"},
+        ]);
+    });
+    rt.frame(0.0);
+    assert!(rt.find("bot-grants-card").is_some());
+    assert!(rt.find("bot-grant-revoke-0").is_some());
+    assert!(rt.find("bot-tool-grants").is_some());
+
+    // 5 grants total (> 4): auto-collapsed until user toggles.
+    rt.update(|s, _| {
+        s.bots[0]["thread_grants"] = json!([
+            {"connector": "permission@t-1", "thread": "t-1", "tool": "Bash(ls)"}
+        ]);
+    });
+    rt.frame(0.0);
+    assert!(rt.find("bot-grants-card").is_some());
+    assert!(rt.find("bot-grant-revoke-0").is_none());
+    assert!(rt.find("bot-tool-grants").is_none());
+    assert!(rt.find("bot-thread-grants").is_none());
+
+    // Clicking bot-grants-toggle expands all sub-lists, clicking again collapses.
+    tap(&mut rt, "bot-grants-toggle");
+    assert!(rt.find("bot-grant-revoke-0").is_some());
+    assert!(rt.find("bot-tool-grants").is_some());
+    assert!(rt.find("bot-thread-grants").is_some());
+    tap(&mut rt, "bot-grants-toggle");
+    assert!(rt.find("bot-grant-revoke-0").is_none());
+    assert!(rt.find("bot-tool-grants").is_none());
+}
+
+#[test]
+fn connectors_sort_enabled_first_and_collapse_overflow_beyond_six_disabled() {
+    let mut s = state();
+    s.bot_details.tab = Some(Tab::Access);
+    let mut catalog = Vec::new();
+    for i in 0..8 {
+        catalog.push(json!({
+            "id": format!("off-{i}"),
+            "name": format!("Disabled {i}"),
+            "status": "connected"
+        }));
+    }
+    catalog.push(json!({"id": "on-a", "name": "Enabled A", "status": "connected"}));
+    catalog.push(json!({"id": "on-b", "name": "Enabled B", "status": "connected"}));
+    s.boot["connectors"] = json!(catalog);
+    s.bots[0]["connectors"] = json!(["on-a", "on-b"]);
+
+    let mut rt = Runtime::new(s, view, (820.0, 2400.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+
+    // Count badge reflects 2/10 enabled.
+    let badge = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("bot-connectors-count"))
+        .and_then(|e| e.label);
+    assert_eq!(badge.as_deref(), Some("2/10 已启用"));
+
+    // Enabled connectors sort above disabled ones while preserving relative order.
+    let y = |rt: &Runtime<State>, key: &str| rt.presented(key).unwrap().0[1];
+    assert!(y(&rt, "bot-connector-on-a") < y(&rt, "bot-connector-on-b"));
+    assert!(y(&rt, "bot-connector-on-b") < y(&rt, "bot-connector-off-0"));
+    assert!(y(&rt, "bot-connector-off-0") < y(&rt, "bot-connector-off-5"));
+
+    // Only 6 disabled connectors are initially visible; 7th and 8th hide behind bot-connectors-more.
+    assert!(rt.find("bot-connector-off-5").is_some());
+    assert!(rt.find("bot-connector-off-6").is_none());
+    assert!(rt.find("bot-connector-off-7").is_none());
+    assert!(rt.find("bot-connectors-more").is_some());
+
+    // Clicking bot-connectors-more expands the remaining 2, and clicking again collapses them.
+    tap(&mut rt, "bot-connectors-more");
+    assert!(rt.find("bot-connector-off-6").is_some());
+    assert!(rt.find("bot-connector-off-7").is_some());
+    tap(&mut rt, "bot-connectors-more");
+    assert!(rt.find("bot-connector-off-6").is_none());
+    assert!(rt.find("bot-connector-off-7").is_none());
+
+    // With <= 6 disabled connectors, all render directly with no overflow toggle.
+    rt.update(|s, _| {
+        let trimmed: Vec<Value> = (0..6)
+            .map(|i| json!({"id": format!("off-{i}"), "name": format!("Disabled {i}"), "status": "connected"}))
+            .chain(std::iter::once(json!({"id": "on-a", "name": "Enabled A", "status": "connected"})))
+            .collect();
+        s.boot["connectors"] = json!(trimmed);
+        s.bots[0]["connectors"] = json!(["on-a"]);
+    });
+    rt.frame(0.0);
+    assert!(rt.find("bot-connector-off-5").is_some());
+    assert!(rt.find("bot-connectors-more").is_none());
+}
+
+#[test]
+fn bot_details_page_title_vertically_aligns_with_back_and_close_buttons() {
+    let mut s = state();
+    s.bot_details.tab = Some(Tab::Profile);
+    let mut rt = Runtime::new(s, view, (390.0, 760.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+
+    let center_y = |key: &str| {
+        let ([_, y, _, h], _) = rt.presented(key).unwrap_or_else(|| panic!("missing {key}"));
+        y + h * 0.5
+    };
+    let title = center_y("bot-details-page-title");
+    let back = center_y("bot-details-back");
+    let close = center_y("bot-details-close");
+    assert!(
+        (title - back).abs() < 0.5,
+        "title center {title} drifted from back center {back}"
+    );
+    assert!(
+        (title - close).abs() < 0.5,
+        "title center {title} drifted from close center {close}"
+    );
+}
+
+#[test]
+fn retry_routine_maps_to_routines_resource_and_refreshes_expanded_runs() {
+    let action = BotAction::RetryRoutine {
+        bot: "bot".into(),
+        routine: "r1".into(),
+    };
+    assert_eq!(
+        resource_for(&action),
+        Some(Resource::Routines("bot".into()))
+    );
+
+    let mut s = state();
+    s.bot_details.runs.insert("r1".into());
+    apply_result(
+        &mut s,
+        &crate::bot_operations::BotResult {
+            resource: Resource::Routines("bot".into()),
+            value: json!({"started": true}),
+            effect: crate::bot_operations::Effect::RoutineChanged {
+                bot: "bot".into(),
+                routine: "r1".into(),
+            },
+            readback: None,
+            refresh_workbench: true,
+        },
+    );
+    assert!(s.actions.iter().filter_map(operation).any(|op| matches!(
+        op,
+        BotAction::ReadRoutineRuns { bot, routine } if bot == "bot" && routine == "r1"
+    )));
+}

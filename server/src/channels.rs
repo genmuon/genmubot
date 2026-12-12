@@ -1,0 +1,2402 @@
+//! Chats outside the app that reach a Bot: the owner's own Telegram bot, Slack app and Discord
+//! bot. Each hears only the private chat that sent its pairing code, and what goes back out is
+//! read off the events, so a restart loses nothing.
+use super::*;
+use rusqlite::OptionalExtension;
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
+
+mod discord;
+mod slack;
+mod telegram;
+use discord::Discord;
+use slack::Slack;
+use telegram::Api;
+
+pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// A connected external channel client (e.g. registered at startup by an external plugin).
+pub trait ExternalChannel: Send + Sync {
+    fn kind(&self) -> &'static str;
+    fn me(&self) -> BoxFuture<'_, Result<Me, ApiError>>;
+    fn text<'a>(&'a self, chat: &'a str, text: &'a str) -> BoxFuture<'a, Result<(), u16>>;
+    fn approval<'a>(
+        &'a self,
+        chat: &'a str,
+        text: &'a str,
+        _action_id: &'a str,
+        _lang: &'a str,
+    ) -> BoxFuture<'a, Result<(), u16>> {
+        self.text(chat, text)
+    }
+    fn file<'a>(
+        &'a self,
+        chat: &'a str,
+        name: &'a str,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'a, Result<(), u16>>;
+    fn typing<'a>(&'a self, _chat: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+    fn download<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Vec<u8>, u16>>;
+    fn missed<'a>(
+        &'a self,
+        _chat: &'a str,
+        _seen: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Heard>, u16>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn spawn_listener(&self, a: App, bot: String, id: String) -> tokio::task::JoinHandle<()>;
+    fn is_duplicate(&self, id: &str, seen: Option<&str>) -> bool {
+        seen == Some(id)
+    }
+    fn map_download_error(&self, status: u16) -> AttachError {
+        match status {
+            401 => AttachError::Broken,
+            _ => AttachError::Refused("文件没能下载下来，请再发一次".into()),
+        }
+    }
+}
+
+/// Descriptor and client factory for a pluggable external channel.
+pub trait ChannelAdapter: Send + Sync {
+    fn kind(&self) -> &'static str;
+    fn create_link(&self, _bot_name: &str) -> String;
+    fn setup_steps(&self) -> &'static [&'static str];
+    fn uses_app_token(&self) -> bool {
+        false
+    }
+    fn conflict_error(&self) -> &'static str;
+    fn room_refused_error(&self) -> &'static str;
+    fn build_client(&self, token: &str, app_token: &str) -> Arc<dyn ExternalChannel>;
+    fn load_client(&self, fields: &BTreeMap<String, String>) -> Option<Arc<dyn ExternalChannel>> {
+        let token = fields.get("token")?;
+        let app_token = if self.uses_app_token() {
+            fields.get("app_token")?.as_str()
+        } else {
+            ""
+        };
+        Some(self.build_client(token, app_token))
+    }
+}
+
+/// Registry of pluggable external channel adapters attached to `App`.
+#[derive(Default)]
+pub struct ChannelRegistry {
+    adapters: Vec<Arc<dyn ChannelAdapter>>,
+}
+
+impl ChannelRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[allow(dead_code)]
+    pub fn register(&mut self, adapter: Arc<dyn ChannelAdapter>) {
+        let kind = adapter.kind();
+        if let Some(existing) = self.adapters.iter_mut().find(|item| item.kind() == kind) {
+            *existing = adapter;
+        } else {
+            self.adapters.push(adapter);
+        }
+    }
+
+    pub fn adapters(&self) -> &[Arc<dyn ChannelAdapter>] {
+        &self.adapters
+    }
+
+    pub fn adapter(&self, kind: &str) -> Option<&Arc<dyn ChannelAdapter>> {
+        self.adapters.iter().find(|adapter| adapter.kind() == kind)
+    }
+
+    pub fn resolve_kind(&self, kind: &str) -> Option<Kind> {
+        match kind {
+            "telegram" => Some(Kind::Telegram),
+            "slack" => Some(Kind::Slack),
+            "discord" => Some(Kind::Discord),
+            other => self
+                .adapter(other)
+                .map(|adapter| Kind::External(adapter.kind())),
+        }
+    }
+
+    pub fn outside(&self, request: &str) -> bool {
+        ["telegram", "slack", "discord"]
+            .into_iter()
+            .chain(self.adapters.iter().map(|adapter| adapter.kind()))
+            .any(|kind| {
+                let prefix = format!("{kind}:");
+                request.starts_with(&prefix)
+                    || request
+                        .strip_prefix("action:ch:")
+                        .is_some_and(|rest| rest.starts_with(&prefix))
+            })
+    }
+}
+
+pub const SPEAK_EVERY: Duration = Duration::from_millis(1500);
+/// Telegram shows "typing…" for about five seconds, Discord for ten.
+const TYPING_LASTS: Duration = Duration::from_secs(4);
+/// How long a quiet socket waits before checking the link is still wanted.
+pub const QUIET: Duration = Duration::from_secs(30);
+pub const FIRST_WAIT: Duration = Duration::from_secs(5);
+const LONGEST_WAIT: Duration = Duration::from_secs(300);
+/// A connection that held this long was healthy, so the next one starts without backing off.
+const HELD: Duration = Duration::from_secs(60);
+pub const WAITING: &str = "⏳ 有一步操作要你在 Genmubot 里批准";
+const ASKED: &str = "❓ Bot 在 Genmubot 里问你一件事，等你回答";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ChannelPhrase {
+    Waiting,
+    Asked,
+    Failed,
+}
+
+pub fn channel_text(lang: &str, key: ChannelPhrase) -> &'static str {
+    match (lang, key) {
+        ("zh", ChannelPhrase::Waiting) => WAITING,
+        ("zh", ChannelPhrase::Asked) => ASKED,
+        ("zh", ChannelPhrase::Failed) => "执行失败",
+
+        ("zh-Hant", ChannelPhrase::Waiting) => "⏳ 有一步操作需要你在 Genmubot 裡批准",
+        ("zh-Hant", ChannelPhrase::Asked) => "❓ Bot 在 Genmubot 裡問你一件事，等你回答",
+        ("zh-Hant", ChannelPhrase::Failed) => "執行失敗",
+
+        ("en", ChannelPhrase::Waiting) => "⏳ An action is waiting for your approval in Genmubot",
+        ("en", ChannelPhrase::Asked) => "❓ Your Bot asked you a question in Genmubot",
+        ("en", ChannelPhrase::Failed) => "Failed",
+
+        ("ja", ChannelPhrase::Waiting) => "⏳ Genmubot で承認待ちの操作があります",
+        ("ja", ChannelPhrase::Asked) => "❓ Bot が Genmubot で質問しています",
+        ("ja", ChannelPhrase::Failed) => "失敗しました",
+
+        ("ko", ChannelPhrase::Waiting) => "⏳ Genmubot에서 승인을 기다리는 작업이 있습니다",
+        ("ko", ChannelPhrase::Asked) => "❓ Bot이 Genmubot에서 답변을 기다리고 있습니다",
+        ("ko", ChannelPhrase::Failed) => "실패했습니다",
+
+        ("de", ChannelPhrase::Waiting) => "⏳ Eine Aktion wartet in Genmubot auf deine Genehmigung",
+        ("de", ChannelPhrase::Asked) => "❓ Dein Bot hat dir in Genmubot eine Frage gestellt",
+        ("de", ChannelPhrase::Failed) => "Fehlgeschlagen",
+
+        ("es", ChannelPhrase::Waiting) => "⏳ Hay una acción esperando tu aprobación en Genmubot",
+        ("es", ChannelPhrase::Asked) => "❓ Tu Bot te hizo una pregunta en Genmubot",
+        ("es", ChannelPhrase::Failed) => "Error",
+
+        ("fr", ChannelPhrase::Waiting) => "⏳ Une action attend votre approbation dans Genmubot",
+        ("fr", ChannelPhrase::Asked) => "❓ Votre Bot vous a posé une question dans Genmubot",
+        ("fr", ChannelPhrase::Failed) => "Échec",
+
+        ("id", ChannelPhrase::Waiting) => "⏳ Ada tindakan yang menunggu persetujuanmu di Genmubot",
+        ("id", ChannelPhrase::Asked) => "❓ Bot mengajukan pertanyaan di Genmubot",
+        ("id", ChannelPhrase::Failed) => "Gagal",
+
+        ("it", ChannelPhrase::Waiting) => "⏳ Un'azione attende la tua approvazione in Genmubot",
+        ("it", ChannelPhrase::Asked) => "❓ Il tuo Bot ti ha fatto una domanda in Genmubot",
+        ("it", ChannelPhrase::Failed) => "Operazione non riuscita",
+
+        ("nl", ChannelPhrase::Waiting) => "⏳ Een actie wacht op je goedkeuring in Genmubot",
+        ("nl", ChannelPhrase::Asked) => "❓ Je Bot heeft je een vraag gesteld in Genmubot",
+        ("nl", ChannelPhrase::Failed) => "Mislukt",
+
+        ("pl", ChannelPhrase::Waiting) => "⏳ Działanie czeka na Twoje zatwierdzenie w Genmubot",
+        ("pl", ChannelPhrase::Asked) => "❓ Twój Bot zadał Ci pytanie w Genmubot",
+        ("pl", ChannelPhrase::Failed) => "Niepowodzenie",
+
+        ("pt", ChannelPhrase::Waiting) => "⏳ Uma ação aguarda sua aprovação no Genmubot",
+        ("pt", ChannelPhrase::Asked) => "❓ Seu Bot fez uma pergunta no Genmubot",
+        ("pt", ChannelPhrase::Failed) => "Falha",
+
+        ("ru", ChannelPhrase::Waiting) => "⏳ Действие ожидает вашего подтверждения в Genmubot",
+        ("ru", ChannelPhrase::Asked) => "❓ Бот задал вам вопрос в Genmubot",
+        ("ru", ChannelPhrase::Failed) => "Ошибка",
+
+        ("tr", ChannelPhrase::Waiting) => "⏳ Genmubot'ta onayını bekleyen bir işlem var",
+        ("tr", ChannelPhrase::Asked) => "❓ Botun Genmubot'ta sana bir soru sordu",
+        ("tr", ChannelPhrase::Failed) => "Başarısız",
+
+        (_, ChannelPhrase::Waiting) => WAITING,
+        (_, ChannelPhrase::Asked) => ASKED,
+        (_, ChannelPhrase::Failed) => "执行失败",
+    }
+}
+
+static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .user_agent("genmubot/0.1")
+        .build()
+        .expect("channel HTTP client")
+});
+
+pub fn init(c: &Connection) -> rusqlite::Result<()> {
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS channel_links(bot_id TEXT NOT NULL REFERENCES bots(id),kind TEXT NOT NULL,id TEXT NOT NULL,account TEXT NOT NULL,name TEXT NOT NULL,open TEXT,code TEXT,chat TEXT,seen TEXT,event_cursor INTEGER NOT NULL DEFAULT 0,error TEXT,look TEXT,PRIMARY KEY(bot_id,kind),UNIQUE(kind,account));
+         CREATE TABLE IF NOT EXISTS channel_approval_messages(link_id TEXT NOT NULL,msg_id TEXT NOT NULL,action_id TEXT NOT NULL,decision TEXT NOT NULL,created_at INTEGER NOT NULL,PRIMARY KEY(link_id,msg_id));",
+    )
+}
+
+pub fn approval_message_recorded(
+    c: &Connection,
+    link_id: &str,
+    msg_id: &str,
+) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM channel_approval_messages WHERE link_id=?1 AND msg_id=?2)",
+        params![link_id, msg_id],
+        |r| r.get(0),
+    )
+}
+
+pub fn record_approval_message(
+    c: &Connection,
+    link_id: &str,
+    msg_id: &str,
+    action_id: &str,
+    decision: &str,
+) -> rusqlite::Result<bool> {
+    Ok(c.execute(
+        "INSERT OR IGNORE INTO channel_approval_messages(link_id,msg_id,action_id,decision,created_at)
+         VALUES(?1,?2,?3,?4,?5)",
+        params![link_id, msg_id, action_id, decision, approvals::now()],
+    )? == 1)
+}
+
+/// Whether a message came in from one of these chats (or a channel-approved continuation) rather than the app.
+pub fn outside(a: &App, request: &str) -> bool {
+    a.channels.outside(request)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Out {
+    Text(String),
+    Approval {
+        text: String,
+        action_id: String,
+    },
+    File {
+        bot: String,
+        id: String,
+        name: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChannelDecisionKind {
+    Approve,
+    Reject,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelDecision {
+    pub kind: ChannelDecisionKind,
+    pub code: Option<String>,
+}
+
+const APPROVAL_SUMMARY_MAX_CHARS: usize = 240;
+
+fn is_valid_action_code_prefix(raw: &str) -> bool {
+    (4..=36).contains(&raw.len())
+        && raw.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+        && raw.bytes().any(|b| b.is_ascii_hexdigit())
+        && !raw.starts_with('-')
+        && !raw.ends_with('-')
+}
+
+/// Parses an explicit short approval/rejection command from a paired private chat.
+/// Only matches exact short decision phrases (plus an optional 4..=36 hex/UUID prefix)
+/// so normal conversation sentences are never hijacked.
+pub fn parse_channel_approval(text: &str) -> Option<ChannelDecision> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    let mut parts = trimmed.split_whitespace();
+    let first = parts.next()?;
+    let second = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    let lower = first.to_ascii_lowercase();
+    let kind = match lower.as_str() {
+        "允许" | "允許" | "批准" | "同意" | "通过" | "通過" | "确认" | "確認" | "yes"
+        | "approve" | "allow" => ChannelDecisionKind::Approve,
+        "拒绝" | "拒絕" | "不同意" | "取消" | "no" | "reject" | "deny" | "cancel" => {
+            ChannelDecisionKind::Reject
+        }
+        _ => return None,
+    };
+    let code = match second {
+        None => None,
+        Some(raw) if is_valid_action_code_prefix(raw) => Some(raw.to_ascii_lowercase()),
+        Some(_) => return None,
+    };
+    Some(ChannelDecision { kind, code })
+}
+
+fn is_explicit_approval_keyword(text: &str) -> bool {
+    let Some(first) = text.split_whitespace().next() else {
+        return false;
+    };
+    matches!(
+        first.to_ascii_lowercase().as_str(),
+        "允许" | "允許" | "批准" | "approve" | "allow" | "拒绝" | "拒絕" | "reject" | "deny"
+    )
+}
+
+pub fn short_action_code(action_id: &str) -> String {
+    action_id
+        .chars()
+        .take(6)
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+pub(super) fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    if max_chars <= 1 {
+        return "…".to_owned();
+    }
+    let mut out: String = text.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
+fn collapse_whitespace(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(APPROVAL_SUMMARY_MAX_CHARS + 16));
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedactedSummary {
+    pub text: String,
+    pub was_redacted: bool,
+}
+
+fn has_url_userinfo(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(idx) = rest.find("://") {
+        let after = &rest[idx + 3..];
+        let authority = after
+            .split(|c: char| {
+                c.is_whitespace() || matches!(c, '/' | '?' | '#' | '\'' | '"' | ')' | ']' | '>')
+            })
+            .next()
+            .unwrap_or("");
+        if let Some((userinfo, host)) = authority.rsplit_once('@') {
+            if !userinfo.is_empty()
+                && !host.is_empty()
+                && (userinfo.contains(':')
+                    || !matches!(userinfo.to_ascii_lowercase().as_str(), "git" | "anonymous"))
+            {
+                return true;
+            }
+        }
+        rest = after;
+    }
+    false
+}
+
+fn has_basic_auth(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let mut offset = 0;
+    while let Some(pos) = lower[offset..].find("basic ") {
+        let abs = offset + pos;
+        let boundary_ok = abs == 0 || !lower.as_bytes()[abs - 1].is_ascii_alphanumeric();
+        let after = text[abs + 6..].trim_start_matches([' ', '\t']);
+        let token = after
+            .split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ';' | ',' | ')' | ']'))
+            .next()
+            .unwrap_or("");
+        let base64_chars = !token.is_empty()
+            && token.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')
+            });
+        let looks_encoded = (token.len() >= 4 && token.ends_with('='))
+            || (token.len() >= 8
+                && ((token.bytes().any(|b| b.is_ascii_uppercase())
+                    && token.bytes().any(|b| b.is_ascii_lowercase()))
+                    || token.bytes().any(|b| b.is_ascii_digit())));
+        if boundary_ok && base64_chars && looks_encoded {
+            return true;
+        }
+        offset = abs + 6;
+    }
+    false
+}
+
+fn has_cli_credential_flag(text: &str) -> bool {
+    let tokens: Vec<String> = text
+        .split_whitespace()
+        .map(|t| {
+            t.trim_matches(|c| matches!(c, '\'' | '"' | ';' | '&' | '|' | '(' | ')'))
+                .to_owned()
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+    let has_http_client = tokens.iter().any(|t| {
+        let base = t.rsplit('/').next().unwrap_or(t).to_ascii_lowercase();
+        matches!(base.as_str(), "curl" | "wget" | "http" | "https")
+    });
+    let has_password_p_cli = tokens.iter().any(|t| {
+        let base = t.rsplit('/').next().unwrap_or(t).to_ascii_lowercase();
+        matches!(base.as_str(), "mysql" | "mysqldump" | "mariadb" | "sshpass")
+    });
+    let has_redis_cli = tokens.iter().any(|t| {
+        let base = t.rsplit('/').next().unwrap_or(t).to_ascii_lowercase();
+        base == "redis-cli"
+    });
+    for (idx, tok) in tokens.iter().enumerate() {
+        let lower = tok.to_ascii_lowercase();
+        if [
+            "--password",
+            "--passwd",
+            "--api-key",
+            "--apikey",
+            "--client-secret",
+            "--auth-token",
+            "--access-token",
+            "--secret",
+            "--token",
+            "--cookie",
+        ]
+        .iter()
+        .any(|flag| lower == *flag || lower.starts_with(&format!("{flag}=")))
+        {
+            return true;
+        }
+        if lower == "-u" || lower == "--user" {
+            let next = tokens.get(idx + 1).map(String::as_str).unwrap_or("");
+            if has_http_client || next.contains(':') {
+                return true;
+            }
+        } else if lower.starts_with("-u")
+            && lower.len() > 2
+            && !lower.starts_with("--")
+            && (has_http_client || lower[2..].contains(':'))
+        {
+            return true;
+        } else if let Some(val) = lower.strip_prefix("--user=") {
+            if has_http_client || val.contains(':') {
+                return true;
+            }
+        }
+        if has_password_p_cli
+            && (lower == "-p" || (lower.starts_with("-p") && !lower.starts_with("--")))
+        {
+            return true;
+        }
+        if has_redis_cli && (lower == "-a" || (lower.starts_with("-a") && !lower.starts_with("--")))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn looks_like_secret_text(text: &str) -> bool {
+    if crate::chat_secrets::contains(text.as_bytes())
+        || has_url_userinfo(text)
+        || has_basic_auth(text)
+        || has_cli_credential_flag(text)
+    {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    [
+        "bearer ",
+        "authorization:",
+        "x-api-key",
+        "cookie:",
+        "set-cookie:",
+        "password=",
+        "passwd=",
+        "secret=",
+        "api_key=",
+        "apikey=",
+        "api-key=",
+        "access_token=",
+        "refresh_token=",
+        "auth_token=",
+        "token=",
+        "mysql_pwd=",
+        "private_key=",
+        "secret_key=",
+        "signing_key=",
+        "access_key=",
+        "session_id=",
+        "sessionid=",
+        "_pass=",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn sanitize_summary(raw: &str, fallback: &str) -> (String, bool) {
+    let cleaned = collapse_whitespace(raw);
+    let redacted = !cleaned.is_empty() && looks_like_secret_text(&cleaned);
+    let safe = if cleaned.is_empty() || redacted {
+        let fb = collapse_whitespace(fallback);
+        if fb.is_empty() || looks_like_secret_text(&fb) {
+            "action".to_owned()
+        } else {
+            fb
+        }
+    } else {
+        cleaned
+    };
+    (truncate_chars(&safe, APPROVAL_SUMMARY_MAX_CHARS), redacted)
+}
+
+/// Builds a concise, secret-free summary of a connector action (<= 240 chars) along with
+/// `was_redacted` indicating whether any secret pattern had to be stripped or hidden.
+/// Never exposes request bodies for arbitrary connectors, mail, SSH keys, or vault secrets.
+pub fn redacted_approval_summary(
+    connector: &str,
+    request_json: &str,
+    event_data: &Value,
+) -> RedactedSummary {
+    let request: Value = serde_json::from_str(request_json).unwrap_or_default();
+    let connector = if !connector.is_empty() {
+        connector
+    } else {
+        request["connector"]
+            .as_str()
+            .or(event_data["connector"].as_str())
+            .unwrap_or("")
+    };
+    let method = request["method"]
+        .as_str()
+        .or(event_data["method"].as_str())
+        .unwrap_or("");
+    let raw_path = request["path"]
+        .as_str()
+        .or(event_data["path"].as_str())
+        .unwrap_or("");
+    // Strip both `?query` and `#fragment` to avoid leaking tokens carried in URLs.
+    let (path, had_query_or_fragment) = match raw_path.split_once(['?', '#']) {
+        Some((clean, rest)) => (clean, !rest.is_empty()),
+        None => (raw_path, false),
+    };
+    let mut was_redacted = had_query_or_fragment && looks_like_secret_text(raw_path);
+    let fallback = if connector.is_empty() {
+        "action".to_owned()
+    } else if !method.is_empty() {
+        format!("{connector} {method}")
+    } else {
+        connector.to_owned()
+    };
+
+    let raw = match connector {
+        approvals::permission::CONNECTOR => {
+            let tool = path.trim_start_matches('/');
+            let input = &request["body"]["input"];
+            match tool {
+                "Bash" => match input["command"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(cmd) if looks_like_secret_text(cmd) => {
+                        was_redacted = true;
+                        "Bash".to_owned()
+                    }
+                    Some(cmd) => format!("Bash: {cmd}"),
+                    None => "Bash".to_owned(),
+                },
+                "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => {
+                    let target = input["file_path"]
+                        .as_str()
+                        .or(input["notebook_path"].as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    match target {
+                        Some(fp) if looks_like_secret_text(fp) => {
+                            was_redacted = true;
+                            tool.to_owned()
+                        }
+                        Some(fp) => format!("{tool}: {fp}"),
+                        None => tool.to_owned(),
+                    }
+                }
+                "WebFetch" => {
+                    if let Some(raw_url) = input["url"].as_str() {
+                        if looks_like_secret_text(raw_url) {
+                            was_redacted = true;
+                        }
+                    }
+                    let host = input["url"]
+                        .as_str()
+                        .and_then(|u| reqwest::Url::parse(u).ok())
+                        .and_then(|u| u.host_str().map(str::to_owned))
+                        .filter(|h| !h.is_empty());
+                    match host {
+                        Some(h) => format!("WebFetch: {h}"),
+                        None => "WebFetch".to_owned(),
+                    }
+                }
+                "Files" => match input["files"].as_array().map(Vec::len) {
+                    Some(n) if n > 0 => format!("Files ({n})"),
+                    _ => "Files".to_owned(),
+                },
+                other if !other.is_empty() => other.to_owned(),
+                _ => "permission".to_owned(),
+            }
+        }
+        bot_tools::deployment::CONNECTOR => {
+            if let Some(node) = request["body"]["node"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                format!("{connector} {method} {path} ({node})")
+            } else {
+                format!("{connector} {method} {path}")
+            }
+        }
+        crate::computer::CONNECTOR => {
+            if let Some(app) = request["body"]["app"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                format!("{connector}: {app}")
+            } else {
+                format!("{connector} {method} {path}")
+            }
+        }
+        mail::CONNECTOR => format!("{connector} {method} {path}"),
+        _ => {
+            if method == "TOOL" && !path.is_empty() {
+                format!("{connector} {}", path.trim_start_matches('/'))
+            } else if !method.is_empty() && !path.is_empty() {
+                format!("{connector} {method} {path}")
+            } else if !connector.is_empty() {
+                connector.to_owned()
+            } else {
+                "action".to_owned()
+            }
+        }
+    };
+    let (text, sanitized_redacted) = sanitize_summary(&raw, &fallback);
+    RedactedSummary {
+        text,
+        was_redacted: was_redacted || sanitized_redacted,
+    }
+}
+
+pub fn channel_locale<'a>(lang: &str, zh: &'a str, zh_hant: &'a str, en: &'a str) -> &'a str {
+    match lang {
+        "zh" => zh,
+        "zh-Hant" => zh_hant,
+        "en" | "ja" | "ko" | "de" | "es" | "fr" | "id" | "it" | "nl" | "pl" | "pt" | "ru"
+        | "tr" => en,
+        _ => zh,
+    }
+}
+
+pub fn format_approval_prompt(lang: &str, summary: &str, code: &str) -> String {
+    match lang {
+        "zh-Hant" => format!(
+            "⏳ 需要你批准：{summary}\n回覆「允許」或「拒絕」（有多條待審批時可回覆「允許 {code}」/「拒絕 {code}」）。"
+        ),
+        "en" | "ja" | "ko" | "de" | "es" | "fr" | "id" | "it" | "nl" | "pl" | "pt" | "ru"
+        | "tr" => format!(
+            "⏳ Approval needed: {summary}\nReply 'approve' or 'reject' (or 'approve {code}' / 'reject {code}')."
+        ),
+        _ => format!(
+            "⏳ 需要你批准：{summary}\n回复「允许」或「拒绝」（有多条待审批时可回复「允许 {code}」/「拒绝 {code}」）。"
+        ),
+    }
+}
+
+enum PendingApprovalState {
+    Waiting(String),
+    AppOnly,
+    Resolved,
+    Missing,
+}
+
+fn pending_approval_summary(
+    a: &App,
+    c: &Connection,
+    action_id: &str,
+    event_data: &Value,
+) -> rusqlite::Result<PendingApprovalState> {
+    let row: Option<(String, String, String, i64)> = c
+        .query_row(
+            "SELECT connector,request,status,expires_at FROM connector_actions WHERE id=?1",
+            [action_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((connector, request, status, expires_at)) = row else {
+        return Ok(PendingApprovalState::Missing);
+    };
+    if connector == approvals::QUESTION || status != "pending" || expires_at <= approvals::now() {
+        return Ok(PendingApprovalState::Resolved);
+    }
+    let request_val: Value = serde_json::from_str(&request).unwrap_or_default();
+    let action_stub = json!({"connector": &connector, "request": request_val});
+    if approvals::channel_inline_refused(a, &action_stub) {
+        return Ok(PendingApprovalState::AppOnly);
+    }
+    let summary = redacted_approval_summary(&connector, &request, event_data);
+    if summary.was_redacted {
+        return Ok(PendingApprovalState::AppOnly);
+    }
+    Ok(PendingApprovalState::Waiting(summary.text))
+}
+pub fn latest_event(c: &Connection) -> rusqlite::Result<i64> {
+    c.query_row("SELECT COALESCE(max(id),0) FROM events", [], |r| r.get(0))
+}
+fn question(c: &Connection, action: &str) -> rusqlite::Result<Option<String>> {
+    let request: Option<String> = c
+        .query_row(
+            "SELECT request FROM connector_actions WHERE id=?1 AND connector=?2",
+            params![action, approvals::QUESTION],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(request) = request.and_then(|text| serde_json::from_str::<Value>(&text).ok()) else {
+        return Ok(None);
+    };
+    let mut text = Vec::new();
+    for item in request
+        .pointer("/body/questions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        text.push(format!("❓ {}", item["question"].as_str().unwrap_or("")));
+        for (number, option) in item["options"].as_array().into_iter().flatten().enumerate() {
+            text.push(format!("{}. {}", number + 1, option.as_str().unwrap_or("")));
+        }
+    }
+    Ok(Some(text.join("\n")))
+}
+fn asked(c: &Connection, task: &str) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM connector_actions WHERE task_id=?1 AND connector=?2)",
+        params![task, approvals::QUESTION],
+        |r| r.get(0),
+    )
+}
+fn card_waiting(c: &Connection, action: &str) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM connector_actions WHERE id=?1 AND status='pending' AND expires_at>?2)",
+        params![action, approvals::now()],
+        |r| r.get(0),
+    )
+}
+/// What belongs in the chat called `from`: answers to its own messages, channel-approved
+/// continuation runs (`action:ch:{from}:{action_id}`), and what routines found. Work the owner
+/// started in the app stays there, but with `cards` a card waiting in it is still announced
+/// without what it says so someone away hears the Bot is waiting on them. Reading events keeps
+/// this right across a restart.
+pub fn pending(
+    a: &App,
+    c: &Connection,
+    bot: &str,
+    from: &str,
+    after: i64,
+    top: i64,
+    cards: bool,
+) -> rusqlite::Result<Vec<(i64, Out)>> {
+    let lang = crate::settings::language(c).map_or("zh", |(code, _)| code);
+    let direct_prefix = format!("{from}:%");
+    let approved_prefix = format!("{}%", approvals::channel_approval_prefix(from));
+    let mut q = c.prepare(
+        "SELECT e.id,e.task_id,e.kind,e.data,x.provider,
+         (m.origin IN ('routine','quiet') OR ((m.request_id LIKE ?4 OR m.request_id LIKE ?5) AND NOT EXISTS(SELECT 1 FROM room_runs rr WHERE rr.task_id=t.id))),
+         ((m.request_id LIKE ?4 OR m.request_id LIKE ?5) AND NOT EXISTS(SELECT 1 FROM room_runs rr WHERE rr.task_id=t.id)),
+         m.request_id
+         FROM events e
+         JOIN tasks t ON t.id=e.task_id
+         JOIN bot_messages m ON m.task_id=t.id
+         JOIN task_context x ON x.task_id=t.id
+         WHERE t.bot_id=?1 AND e.id>?2 AND e.id<=?3
+         AND e.kind IN ('completed','failed','bot_file','connector_action')
+         AND (m.origin IN ('routine','quiet')
+              OR ((m.request_id LIKE ?4 OR m.request_id LIKE ?5) AND NOT EXISTS(SELECT 1 FROM room_runs rr WHERE rr.task_id=t.id))
+              OR (?6 AND e.kind='connector_action'))
+         ORDER BY e.id",
+    )?;
+    let rows = q
+        .query_map(
+            params![bot, after, top, direct_prefix, approved_prefix, cards],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, bool>(5)?,
+                    r.get::<_, bool>(6)?,
+                    r.get::<_, String>(7)?,
+                ))
+            },
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut out = Vec::new();
+    for (id, task, kind, data, provider, here, channel_owned, request_id) in rows {
+        let data: Value = serde_json::from_str(&data).unwrap_or_default();
+        let item = match kind.as_str() {
+            "connector_action" if !here => {
+                let action_id = data["action_id"].as_str().unwrap_or("");
+                if outside(a, &request_id) || !card_waiting(c, action_id)? {
+                    None
+                } else {
+                    Some(Out::Text(
+                        channel_text(
+                            lang,
+                            if data["connector"] == approvals::QUESTION {
+                                ChannelPhrase::Asked
+                            } else {
+                                ChannelPhrase::Waiting
+                            },
+                        )
+                        .to_owned(),
+                    ))
+                }
+            }
+            // As in the chat, the question is the bot's last word.
+            "completed" if asked(c, &task)? => None,
+            "completed" => bot_workbench::last_reply(c, &task, &provider)?
+                .filter(|reply| reply.trim() != routines::SILENT)
+                .map(Out::Text),
+            "failed" if data["routine_alert"] == false => None,
+            "failed" => Some(Out::Text(format!(
+                "⚠️ {}",
+                data["message"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| channel_text(lang, ChannelPhrase::Failed))
+            ))),
+            "bot_file" => Some(Out::File {
+                bot: data["file"]["bot_id"].as_str().unwrap_or(bot).to_owned(),
+                id: data["file"]["id"].as_str().unwrap_or("").to_owned(),
+                name: data["file"]["filename"]
+                    .as_str()
+                    .unwrap_or("file")
+                    .to_owned(),
+            }),
+            "connector_action" => {
+                let action_id = data["action_id"].as_str().unwrap_or("");
+                if let Some(q) = question(c, action_id)? {
+                    Some(Out::Text(q))
+                } else if cards && channel_owned {
+                    match pending_approval_summary(a, c, action_id, &data)? {
+                        PendingApprovalState::Waiting(summary) => Some(Out::Approval {
+                            text: format_approval_prompt(
+                                lang,
+                                &summary,
+                                &short_action_code(action_id),
+                            ),
+                            action_id: action_id.to_owned(),
+                        }),
+                        PendingApprovalState::Resolved => None,
+                        PendingApprovalState::AppOnly | PendingApprovalState::Missing => Some(
+                            Out::Text(channel_text(lang, ChannelPhrase::Waiting).to_owned()),
+                        ),
+                    }
+                } else {
+                    Some(Out::Text(
+                        channel_text(lang, ChannelPhrase::Waiting).to_owned(),
+                    ))
+                }
+            }
+            _ => None,
+        };
+        out.extend(item.map(|item| (id, item)));
+    }
+    Ok(out)
+}
+pub fn replying(c: &Connection, bot: &str, from: &str) -> rusqlite::Result<bool> {
+    let direct_prefix = format!("{from}:%");
+    let approved_prefix = format!("{}%", approvals::channel_approval_prefix(from));
+    c.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM tasks t
+             JOIN bot_messages m ON m.task_id=t.id
+             WHERE t.bot_id=?1 AND t.status='running'
+               AND (m.request_id LIKE ?2 OR m.request_id LIKE ?3)
+               AND NOT EXISTS(SELECT 1 FROM room_runs rr WHERE rr.task_id=t.id)
+         )",
+        params![bot, direct_prefix, approved_prefix],
+        |r| r.get(0),
+    )
+}
+/// The first wait for a chat that takes no more just now; each one after is twice as long.
+pub const BUSY: Duration = Duration::from_millis(if cfg!(any(test, feature = "test-support")) {
+    10
+} else {
+    1000
+});
+const RETRY_MIN: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(60);
+#[cfg(any(test, feature = "test-support"))]
+pub const RETRY_TEST_CAP: Duration = Duration::from_millis(10);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RetryErr {
+    pub status: u16,
+    pub retry_after: Option<Duration>,
+}
+
+impl RetryErr {
+    pub fn status(status: u16) -> Self {
+        Self {
+            status,
+            retry_after: None,
+        }
+    }
+
+    pub fn with_retry_after(status: u16, retry_after: Option<Duration>) -> Self {
+        Self {
+            status,
+            retry_after,
+        }
+    }
+}
+
+fn clamp_retry_after(secs: f64) -> Option<Duration> {
+    if !secs.is_finite() || secs < 0.0 {
+        return None;
+    }
+    let clamped = secs.clamp(RETRY_MIN.as_secs_f64(), RETRY_MAX.as_secs_f64());
+    Some(Duration::from_secs_f64(clamped))
+}
+
+/// Reads a rate-limit wait from HTTP `Retry-After` (seconds), Telegram `parameters.retry_after`,
+/// or Discord `retry_after`, clamped to `1s..=60s`.
+pub fn parse_retry_after(headers: &HeaderMap, body: Option<&Value>) -> Option<Duration> {
+    if let Some(delay) = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .and_then(clamp_retry_after)
+    {
+        return Some(delay);
+    }
+    let body = body?;
+    if let Some(delay) = body
+        .pointer("/parameters/retry_after")
+        .and_then(Value::as_f64)
+        .and_then(clamp_retry_after)
+    {
+        return Some(delay);
+    }
+    body.get("retry_after")
+        .and_then(Value::as_f64)
+        .and_then(clamp_retry_after)
+}
+
+fn retry_delay(wait: Duration, retry_after: Option<Duration>) -> Duration {
+    retry_after.map_or(wait, |after| after.max(wait))
+}
+
+/// One part of a long reply. A part the chat is too busy to take goes again by itself: failing
+/// would send the whole reply over, the parts already there included.
+pub async fn insist<T, F>(send: impl Fn() -> F) -> Result<T, u16>
+where
+    F: std::future::Future<Output = Result<T, RetryErr>>,
+{
+    let mut wait = BUSY;
+    let mut retries = 0;
+    loop {
+        match send().await {
+            Ok(sent) => return Ok(sent),
+            Err(err) if err.status == 429 && retries < 4 => {
+                let delay = retry_delay(wait, err.retry_after);
+                #[cfg(any(test, feature = "test-support"))]
+                let delay = delay.min(RETRY_TEST_CAP);
+                tokio::time::sleep(delay).await;
+                wait *= 2;
+                retries += 1;
+            }
+            Err(err) => return Err(err.status),
+        }
+    }
+}
+/// Parts of at most `limit` UTF-16 units, the way the chats count.
+pub fn split(text: &str, limit: usize) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut part = String::new();
+    let mut units = 0;
+    for ch in text.chars() {
+        if units + ch.len_utf16() > limit {
+            parts.push(std::mem::take(&mut part));
+            units = 0;
+        }
+        part.push(ch);
+        units += ch.len_utf16();
+    }
+    if !part.trim().is_empty() {
+        parts.push(part);
+    }
+    parts
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Telegram,
+    Slack,
+    Discord,
+    External(&'static str),
+}
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Telegram => "telegram",
+            Kind::Slack => "slack",
+            Kind::Discord => "discord",
+            Kind::External(name) => name,
+        }
+    }
+    fn vault(self, bot: &str) -> String {
+        format!("{}:{bot}", self.name())
+    }
+    /// The code alone pairs a chat; Telegram's link sends it as `/start <code>`.
+    fn pairs(self, text: &str, code: &str) -> bool {
+        match self {
+            Kind::Telegram => text.strip_prefix("/start ") == Some(code),
+            _ => text.trim().eq_ignore_ascii_case(code),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum Client {
+    Telegram(Api),
+    Slack(Slack),
+    Discord(Discord),
+    External(Arc<dyn ExternalChannel>),
+}
+impl Client {
+    fn kind(&self) -> Kind {
+        match self {
+            Client::Telegram(_) => Kind::Telegram,
+            Client::Slack(_) => Kind::Slack,
+            Client::Discord(_) => Kind::Discord,
+            Client::External(ch) => Kind::External(ch.kind()),
+        }
+    }
+    async fn text(&self, chat: &str, text: &str) -> Result<(), u16> {
+        match self {
+            Client::Telegram(telegram) => telegram.text(chat, text).await,
+            Client::Slack(slack) => slack.text(chat, text).await,
+            Client::Discord(discord) => discord.text(chat, text).await,
+            Client::External(ch) => ch.text(chat, text).await,
+        }
+    }
+    async fn approval(
+        &self,
+        chat: &str,
+        text: &str,
+        action_id: &str,
+        lang: &str,
+    ) -> Result<(), u16> {
+        match self {
+            // Do not pass raw approval summaries through `telegram::readable`, which strips
+            // Markdown tokens (`**`, `` ` ``, `~~`, `[...](...)`) and would mutate shell globs.
+            Client::Telegram(telegram) => telegram.approval(chat, text, action_id, lang).await,
+            Client::Slack(slack) => slack.text(chat, text).await,
+            Client::Discord(discord) => discord.text(chat, text).await,
+            Client::External(ch) => ch.approval(chat, text, action_id, lang).await,
+        }
+    }
+    async fn file(&self, chat: &str, name: &str, bytes: Vec<u8>) -> Result<(), u16> {
+        match self {
+            Client::Telegram(telegram) => telegram.file(chat, name, bytes).await,
+            Client::Slack(slack) => slack.file(chat, name, bytes).await,
+            Client::Discord(discord) => discord.file(chat, name, bytes).await,
+            Client::External(ch) => ch.file(chat, name, bytes).await,
+        }
+    }
+    async fn typing(&self, chat: &str) {
+        match self {
+            Client::Telegram(telegram) => telegram.typing(chat).await,
+            Client::Slack(_) => {}
+            Client::Discord(discord) => discord.typing(chat).await,
+            Client::External(ch) => ch.typing(chat).await,
+        }
+    }
+    async fn download(&self, url: &str) -> Result<Vec<u8>, u16> {
+        match self {
+            Client::Telegram(telegram) => telegram.download(url).await,
+            Client::Slack(slack) => slack.download(url).await,
+            Client::Discord(discord) => discord.download(url).await,
+            Client::External(ch) => ch.download(url).await,
+        }
+    }
+    /// All the private chat's messages after `seen`, oldest first.
+    async fn missed(&self, chat: &str, seen: &str) -> Result<Vec<Heard>, u16> {
+        let mut heard = match self {
+            // Telegram keeps what was not yet asked for.
+            Client::Telegram(_) => Ok(Vec::new()),
+            Client::Slack(slack) => slack.missed(chat, seen).await,
+            Client::Discord(discord) => discord.missed(chat, seen).await,
+            Client::External(ch) => ch.missed(chat, seen).await,
+        }?;
+        heard.sort_by(|a, b| (a.id.len(), &a.id).cmp(&(b.id.len(), &b.id)));
+        Ok(heard)
+    }
+}
+/// What the owner sent while no socket was open. False when it couldn't be read: the socket is
+/// then left alone, since one live message would move `seen` past everything missed.
+async fn catch_up(a: &App, bot: &str, id: &str, client: &Client) -> bool {
+    let found = link(&a.db(), bot, client.kind());
+    let Some((chat, seen)) = found
+        .ok()
+        .flatten()
+        .and_then(|found| Some((found.chat?, found.seen?)))
+    else {
+        return true;
+    };
+    let missed = match client.missed(&chat, &seen).await {
+        Ok(missed) => missed,
+        Err(401) => {
+            broke(a, id);
+            return false;
+        }
+        Err(_) => return false,
+    };
+    for heard in missed {
+        if !hear_incoming(a, bot, id, client, heard, false).await {
+            return false;
+        }
+    }
+    true
+}
+/// Who the token belongs to there.
+pub struct Me {
+    /// One Slack app or Discord bot answers for one Bot, or both would reply.
+    pub account: String,
+    pub name: String,
+    /// Where the owner finds it to send the code.
+    pub open: Option<String>,
+}
+async fn bytes_of(request: reqwest::RequestBuilder) -> Result<Vec<u8>, u16> {
+    let response = request.send().await.map_err(|_| 0u16)?;
+    if !response.status().is_success() {
+        return Err(response.status().as_u16());
+    }
+    Ok(response.bytes().await.map_err(|_| 0u16)?.to_vec())
+}
+
+struct Link {
+    id: String,
+    code: Option<String>,
+    chat: Option<String>,
+    seen: Option<String>,
+    cursor: i64,
+}
+/// A deleted bot's link stays on file but goes quiet.
+fn link(c: &Connection, bot: &str, kind: Kind) -> rusqlite::Result<Option<Link>> {
+    c.query_row(
+        "SELECT l.id,l.code,l.chat,l.seen,l.event_cursor FROM channel_links l
+         LEFT JOIN bot_metadata m ON m.bot_id=l.bot_id
+         WHERE l.bot_id=?1 AND l.kind=?2 AND l.error IS NULL AND m.deleted_at IS NULL",
+        params![bot, kind.name()],
+        |r| {
+            Ok(Link {
+                id: r.get(0)?,
+                code: r.get(1)?,
+                chat: r.get(2)?,
+                seen: r.get(3)?,
+                cursor: r.get(4)?,
+            })
+        },
+    )
+    .optional()
+}
+/// Whether this run still serves its link: not shut down, replaced, removed or broken.
+pub fn serving(a: &App, bot: &str, kind: Kind, id: &str) -> bool {
+    !a.shutting_down.load(Ordering::SeqCst)
+        && link(&a.db.lock().unwrap(), bot, kind)
+            .map_or(true, |found| found.is_some_and(|found| found.id == id))
+}
+pub fn broke(a: &App, id: &str) {
+    let _ =
+        a.db.lock()
+            .unwrap()
+            .execute("UPDATE channel_links SET error='token' WHERE id=?1", [id]);
+}
+/// Doubles after a connection that didn't hold.
+pub fn backoff(wait: Duration, began: Instant) -> Duration {
+    if began.elapsed() >= HELD {
+        FIRST_WAIT
+    } else {
+        (wait * 2).min(LONGEST_WAIT)
+    }
+}
+/// Message ids there grow with time; a longer one is later.
+fn newer(id: &str, seen: Option<&str>) -> bool {
+    seen.is_none_or(|seen| (id.len(), id) > (seen.len(), seen))
+}
+
+/// A person's message in a private chat there.
+pub struct Heard {
+    pub chat: String,
+    pub id: String,
+    pub text: String,
+    pub files: Vec<Incoming>,
+    /// Unix timestamp (seconds) when the message was created, when supplied by the platform.
+    pub sent_at: Option<i64>,
+}
+pub struct Incoming {
+    pub name: String,
+    pub size: u64,
+    pub url: String,
+}
+/// The owner's messages, each once and in order: a reconnect's catch-up and a redelivered event
+/// both stop at `seen`. Before pairing only the code is listened for. False when the backend
+/// can't take it now: the connection ends there, and the next one catches up from `seen`.
+async fn hear(a: &App, bot: &str, link_id: &str, client: &Client, heard: Heard) -> bool {
+    hear_incoming(a, bot, link_id, client, heard, true).await
+}
+
+pub async fn hear_external(
+    a: &App,
+    bot: &str,
+    link_id: &str,
+    ch: &Arc<dyn ExternalChannel>,
+    heard: Heard,
+) -> bool {
+    let client = Client::External(Arc::clone(ch));
+    hear(a, bot, link_id, &client, heard).await
+}
+
+async fn hear_incoming(
+    a: &App,
+    bot: &str,
+    link_id: &str,
+    client: &Client,
+    heard: Heard,
+    allow_bare_approval: bool,
+) -> bool {
+    if !a.hooks.policy().accepting_work(a) {
+        return false;
+    }
+    let kind = client.kind();
+    let found = link(&a.db(), bot, kind);
+    let Ok(Some(found)) = found else {
+        return true;
+    };
+    if found.id != link_id {
+        return true;
+    }
+    let Some(owner) = found.chat else {
+        // Only the owner is shown the code, so whoever sends it is them.
+        let claimed = found
+            .code
+            .is_some_and(|code| kind.pairs(&heard.text, &code))
+            && a.db
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE channel_links SET chat=?2,code=NULL,seen=?3 WHERE id=?1 AND chat IS NULL",
+                    params![link_id, heard.chat, heard.id],
+                )
+                .is_ok_and(|n| n == 1);
+        if claimed && client.text(&heard.chat, "✅").await == Err(401) {
+            broke(a, link_id);
+            return false;
+        }
+        return true;
+    };
+    // Telegram's poll already hands each update once, and its numbers restart after a quiet week.
+    // External channels define their own duplicate check (e.g. exact match for opaque message IDs).
+    let again = match client {
+        Client::Telegram(_) => false,
+        Client::Slack(_) | Client::Discord(_) => !newer(&heard.id, found.seen.as_deref()),
+        Client::External(ch) => ch.is_duplicate(&heard.id, found.seen.as_deref()),
+    };
+    if owner != heard.chat || again {
+        return true;
+    }
+    // Persisted message-id idempotency: if this message was already processed as a channel
+    // approval before a crash/retirement/HTTP error prevented `seen` from advancing, never
+    // replay it against a newly created action or forward it as a new chat message.
+    if approval_message_recorded(&a.db(), link_id, &heard.id).unwrap_or(false) {
+        let c = a.db();
+        if !a.hooks.policy().accepting_work(a) {
+            return false;
+        }
+        let _ = c.execute(
+            "UPDATE channel_links SET seen=?2 WHERE id=?1",
+            params![link_id, heard.id],
+        );
+        return true;
+    }
+    // Opening the link again, or a made bot's first Start.
+    if kind == Kind::Telegram && heard.text.starts_with("/start") {
+        let _ = client.text(&owner, "✅").await;
+        return true;
+    }
+    let Ok(thread) = a.hooks.policy().central_main_thread(a, bot) else {
+        return false;
+    };
+    // Inline approval / rejection from the already-paired private chat on personal bots only.
+    // Skip interception whenever a pending QUESTION card is open on this bot/thread so the
+    // user's reply reaches `bot_workbench::send` / `approvals::answer_in_chat`.
+    if heard.files.is_empty() && !a.hooks.policy().shared(a) {
+        let has_open_question = {
+            let c = a.db();
+            approvals::workbench_questions(&c, bot, &thread, None)
+                .map(|q| !q.is_empty())
+                .unwrap_or(false)
+        };
+        if !has_open_question {
+            match try_channel_approval(
+                a,
+                bot,
+                link_id,
+                client,
+                &owner,
+                &heard.id,
+                &heard.text,
+                heard.sent_at,
+                allow_bare_approval,
+            )
+            .await
+            {
+                ChannelApprovalOutcome::Handled => {
+                    let c = a.db();
+                    if !a.hooks.policy().accepting_work(a) {
+                        return false;
+                    }
+                    let _ = c.execute(
+                        "UPDATE channel_links SET seen=?2 WHERE id=?1",
+                        params![link_id, heard.id],
+                    );
+                    return true;
+                }
+                ChannelApprovalOutcome::Broken => return false,
+                ChannelApprovalOutcome::NotHandled => {}
+            }
+        }
+    }
+    let request = format!("{}:{}", kind.name(), heard.id);
+    let mut files = Vec::new();
+    let mut refused = None;
+    for (number, file) in heard.files.into_iter().enumerate() {
+        // Telegram has a single attachment. Its upload key already matches the message key.
+        let upload_request = if kind == Kind::Telegram {
+            request.clone()
+        } else {
+            format!("{request}:{number}")
+        };
+        match attach(a, bot, client, &upload_request, &thread, file).await {
+            Ok(id) => files.push(id),
+            Err(AttachError::Broken) => {
+                for file in files {
+                    let _ = attachments::delete(
+                        State(a.clone()),
+                        Path((bot.to_owned(), file)),
+                        HeaderMap::new(),
+                    )
+                    .await;
+                }
+                broke(a, link_id);
+                return false;
+            }
+            Err(AttachError::Refused(reason)) => {
+                refused = Some(reason);
+                break;
+            }
+        }
+    }
+    if refused.is_none() && (!heard.text.trim().is_empty() || !files.is_empty()) {
+        // Same path as typing in the app: steers a running reply and answers an open question.
+        let sent = serde_json::from_value(json!({
+            "content":heard.text,
+            "request_id":request,
+            "attachment_ids":files,
+            "thread":thread,
+        }));
+        if let Ok(sent) = sent {
+            let sent = bot_workbench::send(State(a.clone()), Path(bot.to_owned()), Json(sent));
+            refused = sent.await.err().map(|error| error.1);
+        }
+    }
+    // A backend retiring mid-message leaves it for the next one to hear again.
+    if !a.hooks.policy().accepting_work(a) {
+        return false;
+    }
+    if let Some(reason) = refused {
+        // The files that did arrive have no message to go in, and would fill the composer.
+        for file in files {
+            let _ = attachments::delete(
+                State(a.clone()),
+                Path((bot.to_owned(), file)),
+                HeaderMap::new(),
+            )
+            .await;
+        }
+        if client.text(&owner, &format!("⚠️ {reason}")).await == Err(401) {
+            broke(a, link_id);
+            return false;
+        }
+    }
+    let c = a.db();
+    if !a.hooks.policy().accepting_work(a) {
+        return false;
+    }
+    let _ = c.execute(
+        "UPDATE channel_links SET seen=?2 WHERE id=?1",
+        params![link_id, heard.id],
+    );
+    true
+}
+
+enum ChannelApprovalOutcome {
+    NotHandled,
+    Handled,
+    Broken,
+}
+
+struct PendingActionItem {
+    id: String,
+    summary: String,
+    created_at: i64,
+    inline_refused: bool,
+}
+
+fn pending_approvals_for_channel(
+    a: &App,
+    c: &Connection,
+    bot: &str,
+    channel_kind: &str,
+    link_id: &str,
+) -> rusqlite::Result<Vec<PendingActionItem>> {
+    let direct_prefix = format!("{channel_kind}:%");
+    let approved_prefix = format!("{}%", approvals::channel_approval_prefix(channel_kind));
+    let mut q = c.prepare(
+        "SELECT a.id,a.connector,a.request,COALESCE(CAST(strftime('%s',a.created_at) AS INTEGER),0)
+         FROM connector_actions a
+         JOIN bot_messages m ON m.task_id=a.task_id
+         WHERE a.bot_id=?1
+           AND a.status='pending'
+           AND a.expires_at>?2
+           AND a.connector<>?3
+           AND (m.request_id LIKE ?4 OR m.request_id LIKE ?5)
+           AND NOT EXISTS(SELECT 1 FROM room_runs rr WHERE rr.task_id=a.task_id)
+           AND EXISTS(
+               SELECT 1 FROM events e
+               JOIN channel_links l
+                 ON l.id=?6 AND l.bot_id=a.bot_id AND l.kind=?7
+                    AND l.error IS NULL AND l.chat IS NOT NULL
+               WHERE e.task_id=a.task_id
+                 AND e.kind='connector_action'
+                 AND json_extract(e.data,'$.action_id')=a.id
+                 AND e.id <= l.event_cursor
+           )
+         ORDER BY a.created_at DESC,a.id DESC",
+    )?;
+    let rows = q
+        .query_map(
+            params![
+                bot,
+                approvals::now(),
+                approvals::QUESTION,
+                direct_prefix,
+                approved_prefix,
+                link_id,
+                channel_kind,
+            ],
+            |r| {
+                let id: String = r.get(0)?;
+                let connector: String = r.get(1)?;
+                let request: String = r.get(2)?;
+                let created_at: i64 = r.get(3)?;
+                let request_val: Value = serde_json::from_str(&request).unwrap_or_default();
+                let action_stub = json!({"connector": &connector, "request": request_val});
+                let summary = redacted_approval_summary(&connector, &request, &Value::Null);
+                let inline_refused =
+                    summary.was_redacted || approvals::channel_inline_refused(a, &action_stub);
+                Ok(PendingActionItem {
+                    id,
+                    summary: summary.text,
+                    created_at,
+                    inline_refused,
+                })
+            },
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn non_pending_action_matches_prefix(
+    c: &Connection,
+    bot: &str,
+    channel_kind: &str,
+    prefix: &str,
+) -> rusqlite::Result<bool> {
+    let direct_prefix = format!("{channel_kind}:%");
+    let approved_prefix = format!("{}%", approvals::channel_approval_prefix(channel_kind));
+    let id_like = format!("{}%", prefix.to_ascii_lowercase());
+    c.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM connector_actions a
+             JOIN bot_messages m ON m.task_id=a.task_id
+             WHERE a.bot_id=?1
+               AND a.connector<>?2
+               AND (a.status<>'pending' OR a.expires_at<=?3)
+               AND (m.request_id LIKE ?4 OR m.request_id LIKE ?5)
+               AND NOT EXISTS(SELECT 1 FROM room_runs rr WHERE rr.task_id=a.task_id)
+               AND LOWER(a.id) LIKE ?6
+             LIMIT 1
+         )",
+        params![
+            bot,
+            approvals::QUESTION,
+            approvals::now(),
+            direct_prefix,
+            approved_prefix,
+            id_like,
+        ],
+        |r| r.get(0),
+    )
+}
+
+fn latest_bot_event_was_action_decision(
+    c: &Connection,
+    bot: &str,
+    channel_kind: &str,
+) -> rusqlite::Result<bool> {
+    let direct_prefix = format!("{channel_kind}:%");
+    let approved_prefix = format!("{}%", approvals::channel_approval_prefix(channel_kind));
+    c.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM events e
+             JOIN tasks t ON t.id=e.task_id
+             JOIN bot_messages m ON m.task_id=t.id
+             JOIN connector_actions ca ON ca.id=json_extract(e.data,'$.action_id')
+             WHERE t.bot_id=?1
+               AND (m.request_id LIKE ?2 OR m.request_id LIKE ?3)
+               AND NOT EXISTS(SELECT 1 FROM room_runs rr WHERE rr.task_id=t.id)
+               AND ca.connector<>?4
+               AND e.kind IN ('connector_action_started','connector_action_finished')
+               AND COALESCE(json_extract(e.data,'$.automatic'),0)=0
+               AND COALESCE(json_extract(e.data,'$.status'),'')<>'answered'
+               AND e.created_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now','-60 seconds')
+               AND NOT EXISTS(
+                   SELECT 1 FROM events e2
+                   JOIN tasks t2 ON t2.id=e2.task_id
+                   WHERE t2.bot_id=?1 AND e2.id > e.id AND e2.kind IN ('completed','failed','stopped')
+               )
+         )",
+        params![bot, direct_prefix, approved_prefix, approvals::QUESTION],
+        |r| r.get(0),
+    )
+}
+
+fn format_disambiguation_list(
+    lang: &str,
+    items: &[PendingActionItem],
+    ambiguous_prefix: Option<&str>,
+) -> String {
+    let shown = &items[..items.len().min(5)];
+    let mut code_len = 6usize;
+    if shown.len() > 1 {
+        let prefixes: std::collections::HashSet<String> = shown
+            .iter()
+            .map(|item| {
+                item.id
+                    .chars()
+                    .take(6)
+                    .collect::<String>()
+                    .to_ascii_lowercase()
+            })
+            .collect();
+        if prefixes.len() < shown.len() {
+            code_len = 10;
+        }
+    }
+    let mut lines: Vec<String> = shown
+        .iter()
+        .map(|item| {
+            let code: String = item
+                .id
+                .chars()
+                .take(code_len)
+                .collect::<String>()
+                .to_ascii_lowercase();
+            format!("• {code} — {}", truncate_chars(&item.summary, 80))
+        })
+        .collect();
+    if items.len() > shown.len() {
+        let more = items.len() - shown.len();
+        lines.push(match lang {
+            "zh-Hant" => format!("… 以及另外 {more} 筆（請在 Genmubot 中查看全部）"),
+            "en" | "ja" | "ko" | "de" | "es" | "fr" | "id" | "it" | "nl" | "pl" | "pt" | "ru"
+            | "tr" => format!("… and {more} more (view all in Genmubot)"),
+            _ => format!("… 以及另外 {more} 条（请在 Genmubot 中查看全部）"),
+        });
+    }
+    let list = lines.join("\n");
+    let example_code: String = shown[0]
+        .id
+        .chars()
+        .take(code_len)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    match (lang, ambiguous_prefix) {
+        ("zh-Hant", Some(prefix)) => format!(
+            "編號「{prefix}」符合多筆待審批操作，請提供更長編號：\n{list}\n回覆「允許 {example_code}」或「拒絕 {example_code}」。"
+        ),
+        ("zh-Hant", None) => format!(
+            "目前有 {} 筆待批准操作，請指定編號：\n{list}\n回覆「允許 {example_code}」或「拒絕 {example_code}」。",
+            items.len()
+        ),
+        (
+            "en" | "ja" | "ko" | "de" | "es" | "fr" | "id" | "it" | "nl" | "pl" | "pt" | "ru"
+            | "tr",
+            Some(prefix),
+        ) => format!(
+            "Code '{prefix}' matches multiple pending approvals. Please specify a longer prefix:\n{list}\nReply 'approve {example_code}' or 'reject {example_code}'."
+        ),
+        (
+            "en" | "ja" | "ko" | "de" | "es" | "fr" | "id" | "it" | "nl" | "pl" | "pt" | "ru"
+            | "tr",
+            None,
+        ) => format!(
+            "There are {} pending approvals. Please specify which one:\n{list}\nReply 'approve {example_code}' or 'reject {example_code}'.",
+            items.len()
+        ),
+        (_, Some(prefix)) => format!(
+            "编号「{prefix}」匹配到多条待审批操作，请提供更长编号：\n{list}\n回复「允许 {example_code}」或「拒绝 {example_code}」。"
+        ),
+        (_, None) => format!(
+            "当前有 {} 条待批准操作，请指定编号：\n{list}\n回复「允许 {example_code}」或「拒绝 {example_code}」。",
+            items.len()
+        ),
+    }
+}
+
+async fn send_channel_notice(
+    a: &App,
+    link_id: &str,
+    client: &Client,
+    owner: &str,
+    text: &str,
+) -> ChannelApprovalOutcome {
+    // Notices are plain text (including command summaries) and must not be stripped by `readable`.
+    let sent = client.text(owner, text).await;
+    if sent == Err(401) {
+        broke(a, link_id);
+        ChannelApprovalOutcome::Broken
+    } else {
+        ChannelApprovalOutcome::Handled
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_channel_approval(
+    a: &App,
+    bot: &str,
+    link_id: &str,
+    client: &Client,
+    owner: &str,
+    msg_id: &str,
+    text: &str,
+    sent_at: Option<i64>,
+    allow_bare_approval: bool,
+) -> ChannelApprovalOutcome {
+    let Some(decision) = parse_channel_approval(text) else {
+        return ChannelApprovalOutcome::NotHandled;
+    };
+    // Never apply bare-text approvals (without an explicit action-code ID) during catch-up.
+    if decision.code.is_none() && !allow_bare_approval {
+        return ChannelApprovalOutcome::NotHandled;
+    }
+    let channel_kind = client.kind().name();
+    enum Resolution {
+        NotHandled,
+        Notice(String),
+        Execute(String),
+    }
+    let resolution = {
+        let c = a.db();
+        let lang = crate::settings::language(&c).map_or("zh", |(code, _)| code);
+        let Ok(all_pending) = pending_approvals_for_channel(a, &c, bot, channel_kind, link_id)
+        else {
+            return ChannelApprovalOutcome::NotHandled;
+        };
+        let (refused, mut approvable): (Vec<PendingActionItem>, Vec<PendingActionItem>) =
+            all_pending
+                .into_iter()
+                .partition(|item| item.inline_refused);
+        // Never apply bare-text approvals to actions created AFTER the incoming message timestamp.
+        if decision.code.is_none() {
+            if let Some(msg_ts) = sent_at {
+                approvable.retain(|item| item.created_at <= msg_ts);
+            }
+        }
+        let already_handled = || {
+            channel_locale(
+                lang,
+                "该操作已处理，无需重复操作",
+                "該操作已處理，無需重複操作",
+                "This action has already been handled.",
+            )
+            .to_owned()
+        };
+        let app_only = || {
+            channel_locale(
+                lang,
+                "该操作需要在 Genmubot 中审核批准",
+                "該操作需要在 Genmubot 中審核批准",
+                "This action requires review and approval in Genmubot.",
+            )
+            .to_owned()
+        };
+        let not_found = |prefix: &str| match lang {
+            "zh-Hant" => format!("沒找到編號 {prefix} 對應的待批准操作"),
+            "en" | "ja" | "ko" | "de" | "es" | "fr" | "id" | "it" | "nl" | "pl" | "pt" | "ru"
+            | "tr" => format!("No pending approval found matching '{prefix}'."),
+            _ => format!("没找到编号 {prefix} 对应的待批准操作"),
+        };
+        if approvable.is_empty() {
+            if let Some(prefix) = decision.code.as_deref() {
+                if refused
+                    .iter()
+                    .any(|item| item.id.to_ascii_lowercase().starts_with(prefix))
+                {
+                    Resolution::Notice(app_only())
+                } else if non_pending_action_matches_prefix(&c, bot, channel_kind, prefix)
+                    .unwrap_or(false)
+                {
+                    Resolution::Notice(already_handled())
+                } else {
+                    Resolution::Notice(not_found(prefix))
+                }
+            } else if !refused.is_empty() && is_explicit_approval_keyword(text) {
+                Resolution::Notice(app_only())
+            } else if is_explicit_approval_keyword(text)
+                && latest_bot_event_was_action_decision(&c, bot, channel_kind).unwrap_or(false)
+            {
+                Resolution::Notice(already_handled())
+            } else {
+                Resolution::NotHandled
+            }
+        } else {
+            match decision.code.as_deref() {
+                Some(prefix) => {
+                    let matches: Vec<PendingActionItem> = approvable
+                        .into_iter()
+                        .filter(|item| item.id.to_ascii_lowercase().starts_with(prefix))
+                        .collect();
+                    match matches.as_slice() {
+                        [] => {
+                            if refused
+                                .iter()
+                                .any(|item| item.id.to_ascii_lowercase().starts_with(prefix))
+                            {
+                                Resolution::Notice(app_only())
+                            } else if non_pending_action_matches_prefix(
+                                &c,
+                                bot,
+                                channel_kind,
+                                prefix,
+                            )
+                            .unwrap_or(false)
+                            {
+                                Resolution::Notice(already_handled())
+                            } else {
+                                Resolution::Notice(not_found(prefix))
+                            }
+                        }
+                        [only] => Resolution::Execute(only.id.clone()),
+                        _ => Resolution::Notice(format_disambiguation_list(
+                            lang,
+                            &matches,
+                            Some(prefix),
+                        )),
+                    }
+                }
+                None => match approvable.as_slice() {
+                    [only] => Resolution::Execute(only.id.clone()),
+                    _ => Resolution::Notice(format_disambiguation_list(lang, &approvable, None)),
+                },
+            }
+        }
+    };
+    match resolution {
+        Resolution::NotHandled => ChannelApprovalOutcome::NotHandled,
+        Resolution::Notice(msg) => {
+            if !a.hooks.policy().accepting_work(a) {
+                return ChannelApprovalOutcome::Broken;
+            }
+            let _ = record_approval_message(&a.db(), link_id, msg_id, "", "notice");
+            send_channel_notice(a, link_id, client, owner, &msg).await
+        }
+        Resolution::Execute(action_id) => {
+            if !a.hooks.policy().accepting_work(a) {
+                return ChannelApprovalOutcome::Broken;
+            }
+            let approve = decision.kind == ChannelDecisionKind::Approve;
+            let reply = match approvals::decide_from_channel(
+                a,
+                bot,
+                &action_id,
+                approve,
+                channel_kind,
+                Some((link_id, msg_id)),
+            )
+            .await
+            {
+                Ok(receipt) => receipt,
+                Err(reason) => format!("⚠️ {reason}"),
+            };
+            if !a.hooks.policy().accepting_work(a) {
+                return ChannelApprovalOutcome::Broken;
+            }
+            send_channel_notice(a, link_id, client, owner, &reply).await
+        }
+    }
+}
+pub enum AttachError {
+    Refused(String),
+    Broken,
+}
+async fn attach(
+    a: &App,
+    bot: &str,
+    client: &Client,
+    request: &str,
+    thread: &str,
+    file: Incoming,
+) -> Result<String, AttachError> {
+    if file.size > attachments::FILE_LIMIT as u64 {
+        return Err(AttachError::Refused(
+            "超过 25 MiB 的文件不能发进聊天".into(),
+        ));
+    }
+    let bytes = client
+        .download(&file.url)
+        .await
+        .map_err(|status| match client {
+            Client::Slack(_) if status == 401 => AttachError::Broken,
+            Client::Telegram(_) if status == 400 => {
+                AttachError::Refused("Telegram 只让机器人下载 20 MB 以内的文件".into())
+            }
+            Client::Telegram(_) => {
+                AttachError::Refused("文件没能从 Telegram 下载下来，请再发一次".into())
+            }
+            Client::External(ch) => ch.map_download_error(status),
+            _ => AttachError::Refused("文件没能下载下来，请再发一次".into()),
+        })?;
+    // A Telegram retry must match the name recorded before the channel migration.
+    let name = if client.kind() == Kind::Telegram && attachments::validate_name(&file.name).is_ok()
+    {
+        file.name
+    } else {
+        file_name(&file.name)
+    };
+    let upload =
+        serde_json::from_value(json!({"filename":name,"request_id":request,"thread":thread}))
+            .map_err(|e| AttachError::Refused(e.to_string()))?;
+    let saved = attachments::upload(
+        State(a.clone()),
+        Path(bot.to_owned()),
+        Query(upload),
+        bytes.into(),
+    )
+    .await
+    .map_err(|e| AttachError::Refused(e.1))?;
+    Ok(saved.0["id"].as_str().unwrap_or("").to_owned())
+}
+/// The app takes a bare name of at most 255 bytes.
+fn file_name(name: &str) -> String {
+    let mut kept = String::new();
+    for ch in name.chars() {
+        let ch = if ch.is_control() || ch == '/' || ch == '\\' {
+            '_'
+        } else {
+            ch
+        };
+        if kept.len() + ch.len_utf8() > 200 {
+            break;
+        }
+        kept.push(ch);
+    }
+    match kept.trim() {
+        "" | "." | ".." => "file".into(),
+        _ => kept,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Delivery {
+    Done,
+    Retry,
+    Broken,
+}
+/// A chat refusal is final, or one blocked chat would stall the queue; 401 breaks the link.
+async fn deliver(a: &App, client: &Client, chat: &str, item: Out) -> Delivery {
+    let sent = match item {
+        Out::Text(text) if client.kind() == Kind::Telegram => {
+            client.text(chat, &telegram::readable(&text)).await
+        }
+        Out::Text(text) => client.text(chat, &text).await,
+        Out::Approval { text, action_id } => {
+            let lang =
+                crate::settings::language(&a.db.lock().unwrap()).map_or("zh", |(code, _)| code);
+            client.approval(chat, &text, &action_id, lang).await
+        }
+        Out::File { bot, id, name } => match attachments::bytes(a, &bot, &id).await {
+            Ok(bytes) => client.file(chat, &name, bytes).await,
+            Err(_) => Ok(()),
+        },
+    };
+    match sent {
+        Err(401) => Delivery::Broken,
+        Err(0 | 429 | 500..) => Delivery::Retry,
+        Ok(()) | Err(_) => Delivery::Done,
+    }
+}
+async fn speak_once(
+    a: &App,
+    bot: &str,
+    id: &str,
+    client: &Client,
+    typed: &mut Option<Instant>,
+) -> bool {
+    let kind = client.kind();
+    let work = {
+        let c = a.db.lock().unwrap();
+        link(&c, bot, kind).and_then(|current| {
+            let Some(current) = current else {
+                return Ok(None);
+            };
+            let top = latest_event(&c)?;
+            // The central workbench's cards are for its admins, not whoever linked the chat.
+            let cards = !a.hooks.policy().shared(a);
+            let items = pending(a, &c, bot, kind.name(), current.cursor, top, cards)?;
+            let typing = replying(&c, bot, kind.name())?;
+            Ok(Some((current, top, items, typing)))
+        })
+    };
+    let (current, top, items, typing) = match work {
+        Ok(Some(work)) => work,
+        Ok(None) => return false,
+        Err(_) => return true,
+    };
+    if current.id != id {
+        return false;
+    }
+    let Some(chat) = current.chat else {
+        return true;
+    };
+    if typing && typed.is_none_or(|at| at.elapsed() >= TYPING_LASTS) {
+        *typed = Some(Instant::now());
+        client.typing(&chat).await;
+    }
+    let mut reached = top;
+    let mut delivered = None;
+    for (event, item) in items {
+        if !a.hooks.policy().ready(a) {
+            reached = event - 1;
+            break;
+        }
+        match deliver(a, client, &chat, item).await {
+            Delivery::Done => delivered = Some(event),
+            Delivery::Retry => {
+                reached = event - 1;
+                break;
+            }
+            Delivery::Broken => {
+                broke(a, id);
+                if let Some(last) = delivered {
+                    let _ = a.db.lock().unwrap().execute(
+                        "UPDATE channel_links SET event_cursor=?2 WHERE id=?1",
+                        params![id, last],
+                    );
+                }
+                return false;
+            }
+        }
+    }
+    let _ = a.db.lock().unwrap().execute(
+        "UPDATE channel_links SET event_cursor=?2 WHERE id=?1",
+        params![id, reached],
+    );
+    true
+}
+async fn speak(a: App, bot: String, id: String, client: Client) {
+    let mut typed: Option<Instant> = None;
+    while !a.shutting_down.load(Ordering::SeqCst) {
+        tokio::time::sleep(SPEAK_EVERY).await;
+        if !a.hooks.policy().ready(&a) {
+            continue;
+        }
+        if !speak_once(&a, &bot, &id, &client, &mut typed).await {
+            return;
+        }
+    }
+}
+
+fn start(a: &App, bot: String, id: String, client: Client) {
+    tokio::spawn(speak(a.clone(), bot.clone(), id.clone(), client.clone()));
+    match client {
+        Client::Telegram(api) => tokio::spawn(telegram::listen(a.clone(), bot, id, api)),
+        Client::Slack(slack) => tokio::spawn(slack::listen(a.clone(), bot, id, slack)),
+        Client::Discord(discord) => tokio::spawn(discord::listen(a.clone(), bot, id, discord)),
+        Client::External(ch) => ch.spawn_listener(a.clone(), bot, id),
+    };
+}
+fn client_of(a: &App, bot: &str, kind: Kind) -> Option<Client> {
+    let entry = a.connectors.store.get(&kind.vault(bot))?;
+    Some(match kind {
+        Kind::Telegram => Client::Telegram(Api::new(entry.fields.get("token")?)),
+        Kind::Slack => Client::Slack(Slack::new(
+            entry.fields.get("token")?,
+            entry.fields.get("app_token")?,
+        )),
+        Kind::Discord => Client::Discord(Discord::new(entry.fields.get("token")?)),
+        Kind::External(name) => {
+            Client::External(a.channels.adapter(name)?.load_client(&entry.fields)?)
+        }
+    })
+}
+pub fn spawn_all(a: &App) {
+    let links = {
+        let c = a.db.lock().unwrap();
+        let mut q = c.prepare("SELECT bot_id,kind,id FROM channel_links WHERE error IS NULL");
+        q.as_mut().map_or(Vec::new(), |q| {
+            q.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_or(Vec::new(), |rows| rows.flatten().collect())
+        })
+    };
+    for (bot, kind, id) in links {
+        let Some(kind) = a.channels.resolve_kind(&kind) else {
+            continue;
+        };
+        if let Some(client) = client_of(a, &bot, kind) {
+            start(a, bot, id, client);
+        }
+    }
+}
+
+fn view(
+    registry: &ChannelRegistry,
+    c: &Connection,
+    bot: &str,
+    kind: Kind,
+) -> rusqlite::Result<Value> {
+    let row = c
+        .query_row(
+            "SELECT name,open,code,chat,error,look FROM channel_links WHERE bot_id=?1 AND kind=?2",
+            params![bot, kind.name()],
+            |r| {
+                let (name, code): (String, Option<String>) = (r.get(0)?, r.get(2)?);
+                let paired = r.get::<_, Option<String>>(3)?.is_some();
+                let error: Option<String> = r.get(4)?;
+                Ok(match kind {
+                    // Its code goes in a link, and its bot wears the `look` last sent.
+                    Kind::Telegram => json!({
+                        "username":name,
+                        "link":code.map(|code| format!("https://t.me/{name}?start={code}")),
+                        "paired":paired,
+                        "error":error,
+                        "look":r.get::<_, Option<String>>(5)?,
+                    }),
+                    _ => json!({
+                        "name":name,
+                        "open":r.get::<_, Option<String>>(1)?,
+                        "code":code,
+                        "paired":paired,
+                        "error":error,
+                    }),
+                })
+            },
+        )
+        .optional()?;
+    // Telegram makes its bot in its own window (`telegram::create`), with no steps to show.
+    if kind == Kind::Telegram {
+        return Ok(json!({"telegram":row}));
+    }
+    let name: String = c.query_row("SELECT name FROM bots WHERE id=?1", [bot], |r| r.get(0))?;
+    let (create, steps) = match kind {
+        Kind::Slack => (slack::create_link(&name), slack::STEPS),
+        Kind::Discord => (discord::CREATE.to_owned(), discord::STEPS),
+        Kind::External(id) => match registry.adapter(id) {
+            Some(adapter) => (adapter.create_link(&name), adapter.setup_steps()),
+            None => (String::new(), &[][..]),
+        },
+        Kind::Telegram => unreachable!(),
+    };
+    Ok(json!({kind.name():row,"create":create,"steps":steps}))
+}
+/// A deleted Bot's link only goes quiet; linking the same app again replaces it.
+fn taken(c: &Connection, kind: Kind, account: &str, bot: &str) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM channel_links l LEFT JOIN bot_metadata m ON m.bot_id=l.bot_id
+         WHERE l.kind=?1 AND l.account=?2 AND l.bot_id<>?3 AND m.deleted_at IS NULL)",
+        params![kind.name(), account, bot],
+        |r| r.get(0),
+    )
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Connect {
+    token: String,
+    /// Slack's app-level token, for Socket Mode.
+    #[serde(default)]
+    app_token: String,
+}
+fn save_link(
+    a: &App,
+    bot: &str,
+    kind: Kind,
+    token: &str,
+    app_token: &str,
+    me: Me,
+    owner: Option<String>,
+) -> Result<(String, Value), ApiError> {
+    let replaced: Option<String> = {
+        let c = a.db.lock().unwrap();
+        if taken(&c, kind, &me.account, bot)? {
+            return Err(conflict(match kind {
+                Kind::Telegram => "这个 Telegram 机器人已经连着别的 Bot",
+                Kind::Slack => "这个 Slack 应用已经连着别的 Bot",
+                Kind::Discord => "这个 Discord 机器人已经连着别的 Bot",
+                Kind::External(id) => a
+                    .channels
+                    .adapter(id)
+                    .map_or("已经设置好了", |adapter| adapter.conflict_error()),
+            }));
+        }
+        c.query_row(
+            "SELECT bot_id FROM channel_links WHERE kind=?1 AND account=?2 AND bot_id<>?3",
+            params![kind.name(), me.account, bot],
+            |r| r.get(0),
+        )
+        .optional()?
+    };
+    a.connectors
+        .store
+        .update(&kind.vault(bot), |entry| {
+            entry.fields.insert("token".into(), token.to_owned());
+            let save_app_token = match kind {
+                Kind::Slack => true,
+                Kind::External(id) => a
+                    .channels
+                    .adapter(id)
+                    .is_some_and(|adapter| adapter.uses_app_token()),
+                _ => false,
+            };
+            if save_app_token {
+                entry
+                    .fields
+                    .insert("app_token".into(), app_token.to_owned());
+            }
+        })
+        .map_err(bad)?;
+    if let Some(old) = replaced {
+        a.connectors
+            .store
+            .remove(&[&kind.vault(&old)])
+            .map_err(bad)?;
+    }
+    let id = Uuid::new_v4().to_string();
+    // Anyone can find a Telegram bot by its name, so its code stays whole; the others' is typed.
+    let code = Uuid::new_v4().simple().to_string();
+    let code = match (&owner, kind) {
+        (Some(_), _) => None,
+        (None, Kind::Telegram) => Some(code),
+        (None, _) => Some(code[..8].to_owned()),
+    };
+    let result = {
+        let c = a.db.lock().unwrap();
+        c.execute(
+            "INSERT OR REPLACE INTO channel_links(bot_id,kind,id,account,name,open,code,chat,event_cursor) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![bot, kind.name(), id, me.account, me.name, me.open, code, owner, latest_event(&c)?],
+        )?;
+        view(&a.channels, &c, bot, kind)?
+    };
+    Ok((id, result))
+}
+fn refuse_rooms(a: &App, bot: &str, kind: Kind) -> Result<(), ApiError> {
+    let provider: String =
+        a.db.lock()
+            .unwrap()
+            .query_row("SELECT provider FROM bots WHERE id=?1", [bot], |r| r.get(0))?;
+    if provider == rooms::PROVIDER {
+        return Err(bad(match kind {
+            Kind::Telegram => "群不能连接 Telegram",
+            Kind::Slack => "群不能连接 Slack",
+            Kind::Discord => "群不能连接 Discord",
+            Kind::External(id) => a
+                .channels
+                .adapter(id)
+                .map_or("请求无效", |adapter| adapter.room_refused_error()),
+        }));
+    }
+    Ok(())
+}
+/// `owner` is the chat of whoever made the bot in Telegram's one-tap window: paired from the start.
+async fn connect(
+    a: App,
+    bot: String,
+    kind: Kind,
+    connect: Connect,
+    owner: Option<String>,
+) -> ApiResult {
+    let (token, app_token) = (connect.token.trim(), connect.app_token.trim());
+    let client = match kind {
+        Kind::Telegram => Client::Telegram(Api::new(token)),
+        Kind::Slack => Client::Slack(Slack::new(token, app_token)),
+        Kind::Discord => Client::Discord(Discord::new(token)),
+        Kind::External(id) => {
+            let adapter = a
+                .channels
+                .adapter(id)
+                .ok_or_else(|| unknown("未知的渠道"))?;
+            Client::External(adapter.build_client(token, app_token))
+        }
+    };
+    connect_client(a, bot, client, token, app_token, owner).await
+}
+async fn connect_client(
+    a: App,
+    bot: String,
+    client: Client,
+    token: &str,
+    app_token: &str,
+    owner: Option<String>,
+) -> ApiResult {
+    let kind = client.kind();
+    refuse_rooms(&a, &bot, kind)?;
+    let me = match &client {
+        Client::Telegram(telegram) => telegram.me().await?,
+        Client::Slack(slack) => slack.me().await?,
+        Client::Discord(discord) => discord.me().await?,
+        Client::External(ch) => ch.me().await?,
+    };
+    let (id, result) = save_link(&a, &bot, kind, token, app_token, me, owner)?;
+    if let Client::Telegram(telegram) = &client {
+        telegram.clear_webhook().await;
+    }
+    start(&a, bot, id, client);
+    Ok(Json(result))
+}
+async fn disconnect(a: App, bot: String, kind: Kind) -> ApiResult {
+    a.connectors
+        .store
+        .remove(&[&kind.vault(&bot)])
+        .map_err(bad)?;
+    let c = a.db.lock().unwrap();
+    c.execute(
+        "DELETE FROM channel_approval_messages WHERE link_id IN (SELECT id FROM channel_links WHERE bot_id=?1 AND kind=?2)",
+        params![bot, kind.name()],
+    )?;
+    c.execute(
+        "DELETE FROM channel_links WHERE bot_id=?1 AND kind=?2",
+        params![bot, kind.name()],
+    )?;
+    Ok(Json(view(&a.channels, &c, &bot, kind)?))
+}
+/// Someone leaving a team takes their Telegram bots, Slack apps and Discord bots with them.
+pub fn forget_all(a: &App) -> Result<(), ApiError> {
+    let mut keys: Vec<String> = {
+        let c = a.db.lock().unwrap();
+        let mut q = c.prepare("SELECT kind||':'||bot_id FROM channel_links")?;
+        let rows = q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        rows
+    };
+    keys.extend(a.connectors.store.ids("telegram:"));
+    keys.extend(a.connectors.store.ids("slack:"));
+    keys.extend(a.connectors.store.ids("discord:"));
+    for adapter in a.channels.adapters() {
+        keys.extend(a.connectors.store.ids(&format!("{}:", adapter.kind())));
+    }
+    let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+    if !refs.is_empty() {
+        a.connectors.store.remove(&refs).map_err(bad)?;
+    }
+    let c = a.db.lock().unwrap();
+    c.execute("DELETE FROM channel_approval_messages", [])?;
+    c.execute("DELETE FROM channel_links", [])?;
+    Ok(())
+}
+
+/// What pairs a chat with the Bot is shown to the workbench's own person alone: a guest who
+/// sent it first would be taken for the owner.
+pub fn owners_only(a: &crate::App, headers: &HeaderMap, view: &mut Value, secret: &str) {
+    if a.hooks.policy().guest(a, headers) {
+        if let Some(secret) = view.pointer_mut(secret) {
+            *secret = Value::Null;
+        }
+    }
+}
+
+pub fn routes(registry: &ChannelRegistry) -> Router<App> {
+    fn one(kind: Kind) -> axum::routing::MethodRouter<App> {
+        get(
+            move |State(a): State<App>, headers: HeaderMap, Path(bot): Path<String>| async move {
+                let mut view = view(&a.channels, &a.db.lock().unwrap(), &bot, kind)?;
+                // Telegram's code is inside its link.
+                for secret in ["code", "link"] {
+                    owners_only(
+                        &a,
+                        &headers,
+                        &mut view,
+                        &format!("/{}/{secret}", kind.name()),
+                    );
+                }
+                Ok::<_, ApiError>(Json(view))
+            },
+        )
+        .post(
+            move |State(a): State<App>, Path(bot): Path<String>, Json(body): Json<Connect>| {
+                connect(a, bot, kind, body, None)
+            },
+        )
+        .delete(move |State(a): State<App>, Path(bot): Path<String>| disconnect(a, bot, kind))
+    }
+    let mut router = Router::new()
+        .route("/api/bots/{id}/telegram", one(Kind::Telegram))
+        .route("/api/bots/{id}/telegram/create", post(telegram::create))
+        .route(
+            "/api/bots/{id}/telegram/look",
+            post(telegram::dress_up).layer(DefaultBodyLimit::max(telegram::PHOTO_LIMIT)),
+        )
+        .route("/api/bots/{id}/slack", one(Kind::Slack))
+        .route("/api/bots/{id}/discord", one(Kind::Discord));
+    for adapter in registry.adapters() {
+        let path = format!("/api/bots/{{id}}/{}", adapter.kind());
+        router = router.route(&path, one(Kind::External(adapter.kind())));
+    }
+    router
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,2638 @@
+use super::*;
+#[tokio::test]
+async fn refusals_the_client_acts_on_carry_a_code_beside_their_words() {
+    let body = |error: ApiError| async move {
+        let bytes = error.into_response().into_body().collect().await.unwrap();
+        serde_json::from_slice::<Value>(&bytes.to_bytes()).unwrap()
+    };
+    let out = body(ApiError(
+        StatusCode::UNAUTHORIZED,
+        "请先登录团队账号".into(),
+    ))
+    .await;
+    assert_eq!(
+        out,
+        json!({"error":"请先登录团队账号","code":"team_signed_out"})
+    );
+    let refused = body(ApiError(
+        StatusCode::FORBIDDEN,
+        "没有权限打开这个工作台".into(),
+    ))
+    .await;
+    assert_eq!(refused["code"], "workbench_refused");
+    assert_eq!(body(bad("x")).await, json!({"error":"x"}));
+}
+#[tokio::test]
+async fn a_hosted_connector_sign_in_is_turned_around_to_the_guarded_callback() {
+    use tower::ServiceExt;
+    for desktop in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = test_app();
+        a.desktop = desktop;
+        let app = service_router(a, dir.path()).unwrap();
+        for (uri, expected_location) in [
+            (
+                "/oauth/callback?code=abc&state=xyz",
+                "/api/oauth/callback?code=abc&state=xyz",
+            ),
+            ("/oauth/callback", "/api/oauth/callback"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("host", "localhost:4317")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            assert_eq!(response.headers()["location"], expected_location);
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            assert_eq!(response.headers()["referrer-policy"], "no-referrer");
+        }
+    }
+}
+#[cfg(windows)]
+#[tokio::test]
+async fn the_desktop_listener_refuses_existing_owners_and_forced_port_reuse() {
+    let foreign = bind_listener(false, 0).await.unwrap();
+    assert!(bind_listener(true, foreign.local_addr().unwrap().port())
+        .await
+        .is_err());
+
+    let desktop = bind_listener(true, 0).await.unwrap();
+    let replacement = tokio::net::TcpSocket::new_v4().unwrap();
+    replacement.set_reuseaddr(true).unwrap();
+    assert!(replacement.bind(desktop.local_addr().unwrap()).is_err());
+}
+
+#[test]
+fn a_backup_hears_what_the_spent_engine_already_did() {
+    assert_eq!(done_so_far(&[]), Ok(None));
+    // A sandboxed run's lines come bundled: what they did is handed over all the same.
+    let call = json!({"type":"item.completed","item":{"id":"t","type":"mcp_tool_call","tool":"send_mail","status":"completed","result":"sent"}});
+    let lines = json!({"stream":"output","n":1,"events":[["output",call],["output",{"type":"stream_event"}]]});
+    assert_eq!(
+        handed_over(runner::LINES, &lines),
+        std::slice::from_ref(&call)
+    );
+    assert_eq!(handed_over("output", &call), std::slice::from_ref(&call));
+    // A quick reply reads every event of the bundle, deltas too.
+    assert_eq!(
+        unbundled(runner::LINES, &lines)[0],
+        ("output".into(), call.clone())
+    );
+    assert_eq!(unbundled(runner::LINES, &lines).len(), 2);
+    assert!(done_so_far(&handed_over(runner::LINES, &lines))
+        .unwrap()
+        .unwrap()
+        .contains("send_mail"));
+    let done = done_so_far(&[
+            json!({"type":"assistant","message":{"content":[{"type":"text","text":"先发邮件"},{"type":"tool_use","id":"send-1","name":"mcp__genmubot__gmail_send","input":{"to":"a@b.c"}}]}}),
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"send-1","content":"{\"message_id\":\"mail-123\"}","is_error":false}]}}),
+            json!({"type":"item.completed","item":{"id":"1","type":"reasoning","text":"想一想"}}),
+            json!({"type":"item.started","item":{"id":"2","type":"mcp_tool_call","server":"genmubot","tool":"create_routine","arguments":{"at":"9:00"},"status":"in_progress"}}),
+            json!({"type":"item.completed","item":{"id":"2","type":"mcp_tool_call","status":"completed","result":{"id":"routine-42"}}}),
+            json!({"type":"item.completed","item":{"id":"3","type":"command_execution","command":"ls","aggregated_output":"a\nb","exit_code":0}}),
+            json!({"type":"item.completed","item":{"id":"4","type":"agent_message","text":"邮件发好了"}}),
+        ])
+        .unwrap()
+        .unwrap();
+    for said in [
+        "说：先发邮件",
+        "成功 调用 mcp__genmubot__gmail_send",
+        "a@b.c",
+        "mail-123",
+        "create_routine",
+        "routine-42",
+        "\"command\":\"ls\"",
+        "说：邮件发好了",
+        "不要再做一遍",
+    ] {
+        assert!(done.contains(said), "{said} missing from {done}");
+    }
+    assert!(!done.contains("想一想"));
+    assert!(done.contains("aggregated_output"));
+    assert_eq!(done.matches("routine-42").count(), 1);
+}
+#[test]
+fn fallback_keeps_late_success_and_full_return_ids_ahead_of_old_prose() {
+    let mut seen = vec![
+        json!({"type":"assistant","message":{"content":[{"type":"text","text":"旧进展".repeat(700)}]}});
+        40
+    ];
+    seen.extend([
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"send","name":"send_mail","input":{"to":"recipient@example.test"}}]}}),
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"send","content":format!("{} message_id=mail-at-the-end", "details ".repeat(150)),"is_error":false}]}}),
+            json!({"type":"assistant","message":{"content":[{"type":"text","text":"最新进展"}]}}),
+        ]);
+    let done = done_so_far(&seen).unwrap().unwrap();
+    assert!(done.contains("成功 调用 send_mail") && done.contains("mail-at-the-end"));
+    assert!(done.find("send_mail") < done.find("最新进展"));
+    assert!(done.find("最新进展") < done.find("旧进展"));
+    assert!(done.len() < 9000);
+}
+#[test]
+fn fallback_distinguishes_failed_tools_from_successful_actions() {
+    let done = done_so_far(&[
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"failed","name":"send_mail","input":{}}]}}),
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"failed","is_error":true,"content":"transport failed"}]}}),
+            json!({"type":"item.completed","item":{"id":"cmd","type":"command_execution","command":"send","exit_code":1,"aggregated_output":"request-id-9"}}),
+            json!({"type":"item.completed","item":{"id":"mcp","type":"mcp_tool_call","tool":"create","status":"completed","result":{"content":[{"type":"text","text":"{\"isError\":true,\"status\":503}"}]}}}),
+        ]).unwrap().unwrap();
+    assert!(done.contains("失败 调用 send_mail"));
+    assert!(!done.contains("成功 调用 send_mail"));
+    assert_eq!(done.matches("失败：").count(), 2);
+    assert!(done.contains("request-id-9") && done.contains("transport failed"));
+    assert!(done.contains("失败不代表没有副作用"));
+}
+#[test]
+fn fallback_stops_for_unconfirmed_or_missing_results() {
+    let call = json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"pending","name":"send_mail","input":{}}]}});
+    for seen in [
+        vec![call.clone()],
+        vec![
+            json!({"type":"item.started","item":{"id":"pending","type":"mcp_tool_call","status":"in_progress"}}),
+        ],
+        vec![
+            call,
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"pending","content":[{"type":"text","text":"{\"status\":\"pending_approval\",\"action_id\":\"action-1\"}"}],"is_error":false}]}}),
+        ],
+        vec![
+            json!({"type":"item.completed","item":{"id":"pending","type":"mcp_tool_call","status":"completed","result":{"content":[{"type":"text","text":"{\"status\":\"asked\",\"action_id\":\"question-1\"}"}]}}}),
+        ],
+        vec![
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"missing","content":"done"}]}}),
+        ],
+        vec![
+            json!({"type":"item.completed","item":{"id":"unknown","type":"command_execution","command":"send","exit_code":null}}),
+        ],
+    ] {
+        assert_eq!(done_so_far(&seen).unwrap_err(), UNSAFE_FALLBACK);
+    }
+    assert_eq!(
+        tool_outcome(&json!({"status":"pending_approval"})),
+        "待确认"
+    );
+}
+#[test]
+fn fallback_refuses_replay_when_operation_history_does_not_fit() {
+    let seen: Vec<_> = (0..20).map(|id| json!({"type":"item.completed","item":{"id":format!("tool-{id}"),"type":"mcp_tool_call","tool":"send_mail","status":"completed","result":{"message_id":format!("mail-{id}"),"details":"x".repeat(600)}}})).collect();
+    let error = done_so_far(&seen).unwrap_err();
+    assert!(error.contains("已停止自动切换") && error.contains("不要直接重试原请求"));
+    // Even one result must never be cut to fit: its return ID may be at the end.
+    assert!(done_so_far(&[json!({"type":"item.completed","item":{"id":"one","type":"command_execution","exit_code":0,"aggregated_output":"x".repeat(8000)}})]).is_err());
+}
+#[test]
+fn fallback_stops_when_the_output_stream_lost_records() {
+    for lost in [
+        json!({"text":"partial tool call", "truncated":true}),
+        json!({"text":"Output limit reached; remaining output is drained but not saved"}),
+        json!({"type":"unknown_tool_event","result":"unrecognized operation format"}),
+    ] {
+        assert!(done_so_far(&[lost]).is_err());
+    }
+}
+use http_body_util::BodyExt;
+use tower::ServiceExt;
+fn test_app() -> App {
+    let c = Connection::open_in_memory().unwrap();
+    init_db(&c).unwrap();
+    app(c)
+}
+pub fn with_bot() -> (App, tempfile::TempDir) {
+    let a = test_app();
+    let d = tempfile::tempdir().unwrap();
+    a.db.lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO bots(id,name,provider,project) VALUES('b','Bot','codex',?1)",
+            [d.path().to_str().unwrap()],
+        )
+        .unwrap();
+    (a, d)
+}
+fn get_request(uri: &str) -> Request {
+    Request::builder()
+        .uri(uri)
+        .header("host", "localhost:4317")
+        .body(axum::body::Body::empty())
+        .unwrap()
+}
+#[tokio::test]
+async fn the_page_reads_a_chat_from_its_end_by_query_string() {
+    let (a, _d) = with_bot();
+    for uri in [
+        "/api/bots/b/chat?latest=true",
+        "/api/bots/b/chat?before=5",
+        "/api/bots/b/chat?after=0",
+    ] {
+        let response = router(a.clone()).oneshot(get_request(uri)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+    }
+}
+#[test]
+fn only_a_finished_picture_goes_in_the_chat() {
+    let done = json!({"type":"item.completed","item":{"type":"image_generation","saved_path":"images/a.png"}});
+    assert_eq!(picture("output", &done).as_deref(), Some("images/a.png"));
+    let started = json!({"type":"item.started","item":{"type":"image_generation","saved_path":"images/a.png"}});
+    assert_eq!(picture("output", &started), None);
+    assert_eq!(picture("stderr", &done), None);
+}
+#[tokio::test]
+async fn the_backend_retires_only_while_nothing_runs_and_then_takes_no_work() {
+    let retire = |a: App| async move {
+        // Through the desktop gate and the guard, signed in or not: it is this computer's
+        // own answer.
+        let desktop = workbench_router(a.clone(), desktop_setup::routes()).layer(
+            middleware::from_fn_with_state(a.clone(), desktop_setup::gate),
+        );
+        let response = desktop
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(RETIRE)
+                    .header("host", "localhost:4317")
+                    .header("x-csrf-token", &a.csrf)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice::<Value>(&body).unwrap()["retired"].clone()
+    };
+    let enqueue = |a: &App, request: &str| {
+        bot_workbench::enqueue(
+            a,
+            &mut a.db.lock().unwrap(),
+            "b",
+            request,
+            "hi",
+            "hi",
+            "routine",
+        )
+    };
+    // Signed out, the database has no workbench in it yet: nothing can run.
+    let (mut bare, _d) = with_bot();
+    bare.set_db(Connection::open_in_memory().unwrap());
+    assert_eq!(retire(bare.clone()).await, true);
+    assert!(bare.shutting_down.load(Ordering::SeqCst));
+
+    let (a, _d) = with_bot();
+    for status in ["queued", "running"] {
+        a.db.lock().unwrap().execute(
+                "INSERT OR REPLACE INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','b','hello',?1,'t')",
+                [status],
+            ).unwrap();
+        assert_eq!(retire(a.clone()).await, false, "{status}");
+    }
+    a.db.lock()
+        .unwrap()
+        .execute("UPDATE tasks SET status='completed'", [])
+        .unwrap();
+    // A CLI being installed or signed in is this backend's child too. Refused, the
+    // backend keeps working as before.
+    let (busy, _d) = with_bot();
+    busy.cli.begin("claude", "signing_in").unwrap();
+    assert_eq!(retire(busy.clone()).await, false);
+    assert!(!busy.shutting_down.load(Ordering::SeqCst));
+    enqueue(&busy, "before").unwrap();
+
+    assert_eq!(retire(a.clone()).await, true);
+    // From here to the restart nothing is admitted, whoever asks: a message the server
+    // queues itself, a CLI setup, any other request. Asking again is still answered.
+    assert!(enqueue(&a, "after").is_err());
+    assert!(a.cli.begin("claude", "signing_in").is_err());
+    let refused = router(a.clone())
+        .oneshot(get_request("/api/bots"))
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(retire(a.clone()).await, true);
+    let queued: i64 =
+        a.db.lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM tasks WHERE status IN ('queued','running')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+    assert_eq!(queued, 0);
+}
+#[tokio::test]
+async fn backend_retirement_requires_direct_local_csrf() {
+    let mut a = test_app();
+    a.desktop = true;
+    a.desktop_origin = Some("http://127.0.0.1:49171".into());
+    let desktop = workbench_router(a.clone(), desktop_setup::routes()).layer(
+        middleware::from_fn_with_state(a.clone(), desktop_setup::gate),
+    );
+
+    let local = Request::builder()
+        .method("POST")
+        .uri(RETIRE)
+        .header("host", "127.0.0.1:49171")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = desktop.clone().oneshot(local).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(!a.shutting_down.load(Ordering::SeqCst));
+
+    for (uri, retired) in [
+        (format!("{RETIRE}?status_only=true"), false),
+        (RETIRE.to_owned(), true),
+        (format!("{RETIRE}?status_only=true"), true),
+    ] {
+        let local = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("host", "127.0.0.1:49171")
+            .header("x-csrf-token", &a.csrf)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = desktop.clone().oneshot(local).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["retired"],
+            retired
+        );
+        assert_eq!(a.shutting_down.load(Ordering::SeqCst), retired);
+    }
+}
+#[tokio::test]
+async fn failed_terminal_save_pauses_work_and_reports_storage_error() {
+    let (a, _d) = with_bot();
+    {
+        let c = a.db.lock().unwrap();
+        c.execute_batch("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','b','hello','queued','t');
+                INSERT INTO task_execution_prompts(task_id,prompt) VALUES('t','hello');
+                CREATE TRIGGER fail_terminal BEFORE INSERT ON events WHEN NEW.kind='failed'
+                BEGIN SELECT RAISE(ABORT,'injected terminal write failure'); END;").unwrap();
+    }
+    launch(a.clone(), "t".into());
+    wait_workers(&a).await;
+    // The state and its terminal event must commit together. A failed save must
+    // be visible to the app, even when the database cannot record the error.
+    let response = router(a.clone())
+        .oneshot(get_request("/api/bots"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        body["error"],
+        "任务结果无法保存。工作已暂停；请检查磁盘空间和权限，然后重启 Genmubot。"
+    );
+    let c = a.db.lock().unwrap();
+    let terminal: i64 = c
+        .query_row(
+            "SELECT count(*) FROM tasks WHERE id='t' AND status IN ('completed','failed')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(terminal, 0);
+    assert!(a.shutting_down.load(Ordering::SeqCst));
+}
+#[tokio::test]
+async fn output_write_failure_rolls_back_the_batch_and_fails_the_task() {
+    let (a, _d) = with_bot();
+    {
+        let c = a.db.lock().unwrap();
+        c.execute_batch("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','b','hello','running','t');
+                CREATE TRIGGER fail_output BEFORE INSERT ON events WHEN NEW.kind='output'
+                BEGIN SELECT RAISE(ABORT,'injected output write failure'); END;").unwrap();
+    }
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    tx.send(("warning".into(), json!({"text":"before the failed write"})))
+        .await
+        .unwrap();
+    tx.send(("output".into(), json!({"text":"unsaved result"})))
+        .await
+        .unwrap();
+    drop(tx);
+    let error = persist_output(&a, "t", rx).await.unwrap_err();
+    let c = a.db.lock().unwrap();
+    assert_eq!(
+        c.query_row("SELECT count(*) FROM events", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        finish_task(&a, &c, "t", Err(error.to_string())).unwrap(),
+        Some(("failed", None))
+    );
+    assert_eq!(task(&c, "t").unwrap()["status"], "failed");
+    assert_eq!(
+        c.query_row("SELECT kind FROM events WHERE task_id='t'", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        "failed"
+    );
+}
+#[test]
+fn completion_and_its_event_are_atomic_and_never_overwrite_stop() {
+    let (a, _d) = with_bot();
+    let c = a.db.lock().unwrap();
+    c.execute_batch("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','b','hello','running','t');
+            CREATE TRIGGER fail_complete BEFORE INSERT ON events WHEN NEW.kind='completed'
+            BEGIN SELECT RAISE(ABORT,'injected completion write failure'); END;").unwrap();
+    assert!(finish_task(&a, &c, "t", Ok(())).is_err());
+    assert_eq!(task(&c, "t").unwrap()["status"], "running");
+    c.execute_batch("DROP TRIGGER fail_complete;").unwrap();
+    assert_eq!(
+        finish_task(&a, &c, "t", Ok(())).unwrap(),
+        Some(("completed", None))
+    );
+    assert_eq!(task(&c, "t").unwrap()["status"], "completed");
+    c.execute("UPDATE tasks SET status='stopped' WHERE id='t'", [])
+        .unwrap();
+    assert_eq!(finish_task(&a, &c, "t", Ok(())).unwrap(), None);
+    assert_eq!(task(&c, "t").unwrap()["status"], "stopped");
+    assert_eq!(
+        c.query_row(
+            "SELECT count(*) FROM events WHERE kind='completed'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+}
+#[tokio::test]
+async fn the_sweep_expires_actions_without_a_decision() {
+    let (a, _d) = with_bot();
+    {
+        let c = a.db.lock().unwrap();
+        c.execute("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','b','prompt','completed','key')",[]).unwrap();
+        let request = serde_json::from_value(
+            json!({"connector":"gmail","method":"POST","path":"/users/me/messages/send"}),
+        )
+        .unwrap();
+        approvals::create(&a, &c, "b", "t", &request).unwrap();
+        c.execute("UPDATE connector_actions SET expires_at=0", [])
+            .unwrap();
+    }
+    approvals::sweep_app(&a).unwrap();
+    // The Bot is told and answers; once it has, nothing is left holding it.
+    wait_workers(&a).await;
+    let response = router(a.clone())
+        .oneshot(get_request("/api/bots/b/chat?after=99999"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let data: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(data["actions"][0]["status"], "expired");
+    assert_eq!(data["bot"]["can_change_provider"], true);
+    assert!(a.stops.lock().unwrap().is_empty());
+}
+async fn currency_trace(a: &mut App, trace: Router) -> tokio::task::JoinHandle<()> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    a.currency_trace_url = Some(format!("http://{}/trace", listener.local_addr().unwrap()));
+    tokio::spawn(async move { axum::serve(listener, trace).await.unwrap() })
+}
+
+async fn bootstrap_currency(a: &App) -> Value {
+    let response = router(a.clone())
+        .oneshot(get_request("/api/bootstrap"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice::<Value>(&bytes).unwrap()["currency"].clone()
+}
+
+fn saved_currency(a: &App) -> Option<String> {
+    a.db.lock()
+        .unwrap()
+        .query_row(
+            "SELECT value FROM app_settings WHERE key='currency'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn first_bootstrap_uses_the_currency_from_the_trace() {
+    for (loc, expected) in [("JP", "JPY"), ("CN", "CNY"), ("US", "USD")] {
+        let mut a = test_app();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = calls.clone();
+        let trace = currency_trace(
+            &mut a,
+            Router::new().route(
+                "/trace",
+                get(move || {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                    async move { format!("loc={loc}\n") }
+                }),
+            ),
+        )
+        .await;
+        let (first, concurrent) = tokio::join!(bootstrap_currency(&a), bootstrap_currency(&a));
+        assert_eq!(first, expected);
+        assert_eq!(concurrent, expected);
+        assert_eq!(saved_currency(&a).as_deref(), Some(expected));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        trace.abort();
+    }
+}
+
+#[tokio::test]
+async fn bootstrap_falls_back_without_saving_when_currency_location_fails() {
+    for (status, content_type, body) in [
+        (StatusCode::OK, "text/html", "<html>\nloc=JP\n</html>"),
+        (StatusCode::OK, "text/plain", "loc=XX\n"),
+        (StatusCode::OK, "text/plain", "fl=1\n"),
+        (StatusCode::SERVICE_UNAVAILABLE, "text/plain", "loc=JP\n"),
+    ] {
+        let mut a = test_app();
+        let trace = currency_trace(
+            &mut a,
+            Router::new().route(
+                "/trace",
+                get(move || async move {
+                    (
+                        status,
+                        [(reqwest::header::CONTENT_TYPE, content_type)],
+                        body,
+                    )
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(bootstrap_currency(&a).await, "USD");
+        assert_eq!(saved_currency(&a), None, "{status}: {body}");
+        trace.abort();
+    }
+}
+
+#[tokio::test]
+async fn bootstrap_times_out_location_and_leaves_currency_unset() {
+    let mut a = test_app();
+    let trace = currency_trace(
+        &mut a,
+        Router::new().route(
+            "/trace",
+            get(|| async { std::future::pending::<&'static str>().await }),
+        ),
+    )
+    .await;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(3), bootstrap_currency(&a))
+        .await
+        .unwrap();
+    assert_eq!(result, "USD");
+    assert_eq!(bootstrap_currency(&a).await, "USD");
+    assert_eq!(saved_currency(&a), None);
+    trace.abort();
+}
+
+#[tokio::test]
+async fn a_manual_currency_wins_even_during_first_bootstrap() {
+    let mut a = test_app();
+    let trace_started = Arc::new(tokio::sync::Notify::new());
+    let allow_reply = Arc::new(tokio::sync::Notify::new());
+    let started = trace_started.clone();
+    let reply = allow_reply.clone();
+    let trace = currency_trace(
+        &mut a,
+        Router::new().route(
+            "/trace",
+            get(move || async move {
+                started.notify_one();
+                reply.notified().await;
+                "loc=JP\n"
+            }),
+        ),
+    )
+    .await;
+    let first = tokio::spawn({
+        let a = a.clone();
+        async move { bootstrap_currency(&a).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), trace_started.notified())
+        .await
+        .unwrap();
+    let response = router(a.clone())
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri("/api/settings")
+                .header("host", "localhost:4317")
+                .header("x-csrf-token", &a.csrf)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(r#"{"currency":"CNY"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(bootstrap_currency(&a).await, "CNY");
+    allow_reply.notify_one();
+    assert_eq!(first.await.unwrap(), "CNY");
+    assert_eq!(saved_currency(&a).as_deref(), Some("CNY"));
+    trace.abort();
+}
+
+#[tokio::test]
+async fn bootstrap_omits_all_bot_and_task_content() {
+    let a = test_app();
+    {
+        let c = a.db.lock().unwrap();
+        settings::set(&c, "keep_awake", "1").unwrap();
+        c.execute("INSERT INTO bots(id,name,provider,project) VALUES('hidden-bot','hidden-name','codex','/private/project')", []).unwrap();
+        c.execute("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('hidden-task','hidden-bot','hidden-prompt','failed','key')", []).unwrap();
+    }
+    let response = router(a)
+        .oneshot(get_request("/api/bootstrap"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let data: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(data.as_object().unwrap().len(), 15);
+    assert!(data["node_capabilities"].is_object());
+    assert_eq!(data["node_capabilities"]["terminal"], cfg!(unix));
+    assert_eq!(data["keep_awake"], true);
+    assert_eq!(
+        data["stay_online"], true,
+        "a primary stays reachable unless turned off"
+    );
+    assert_eq!(data["platform"], std::env::consts::OS);
+    assert!(data["requires_full"].is_boolean());
+    assert_eq!(data["entitlements"]["sleeping_bots"], json!([]));
+    assert!(data["csrf_token"].is_string());
+    assert!(data["owner_avatar"].is_null());
+    assert_eq!(data["currency"], "USD");
+    assert_eq!(data["rates"]["JPY"], 155);
+    assert!(data["redirect_uris"][0]
+        .as_str()
+        .unwrap()
+        .ends_with("/api/oauth/callback"));
+    assert!(data["connectors"].is_array());
+    assert!(data["runners"].is_array());
+    assert!(!String::from_utf8_lossy(&bytes).contains("hidden-"));
+    assert!(data.get("tasks").is_none());
+    assert!(data.get("bots").is_none());
+}
+#[tokio::test]
+async fn rejects_dns_rebinding() {
+    let r = router(test_app())
+        .oneshot(
+            Request::builder()
+                .uri("/api/bots")
+                .header("host", "evil.test")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+}
+#[tokio::test]
+async fn rejects_cross_origin() {
+    let r = router(test_app())
+        .oneshot(
+            Request::builder()
+                .uri("/api/bots")
+                .header("host", "localhost:4317")
+                .header("origin", "https://evil.test")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+}
+#[tokio::test]
+async fn rejects_missing_csrf() {
+    let r = router(test_app())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/bots")
+                .header("host", "localhost:4317")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+}
+#[tokio::test]
+async fn only_the_app_that_started_the_backend_gets_the_session() {
+    let mut a = test_app();
+    a.launch = Some("launch".into());
+    let desktop = workbench_router(a.clone(), desktop_setup::routes()).layer(
+        middleware::from_fn_with_state(a.clone(), desktop_setup::gate),
+    );
+    for (token, status) in [
+        (None, StatusCode::FORBIDDEN),
+        (Some("guess"), StatusCode::FORBIDDEN),
+        (Some("launch"), StatusCode::OK),
+    ] {
+        let mut request = Request::builder()
+            .uri("/api/desktop-setup/session")
+            .header("host", "localhost:4317");
+        if let Some(token) = token {
+            request = request.header("x-genmubot-launch", token);
+        }
+        let response = desktop
+            .clone()
+            .oneshot(request.body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{token:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_owners_avatar_is_an_allowed_emoji_or_none() {
+    let a = test_app();
+    let set = |emoji: &str| {
+        let a = a.clone();
+        let changes = serde_json::from_value(json!({ "owner_avatar": emoji })).unwrap();
+        async move { settings::patch(State(a), Json(changes)).await.is_ok() }
+    };
+    let read = || settings::owner_avatar(&a.db.lock().unwrap());
+    assert_eq!(read(), None);
+    assert!(set("🦊").await);
+    assert_eq!(read().as_deref(), Some("🦊"));
+    assert!(!set("<b>").await);
+    assert_eq!(read().as_deref(), Some("🦊"));
+    assert!(set("").await);
+    assert_eq!(read(), None);
+}
+#[tokio::test]
+async fn a_worker_that_panics_leaves_its_bot_free() {
+    let a = test_app();
+    {
+        let c = a.db.lock().unwrap();
+        c.execute(
+            "INSERT INTO bots(id,name,provider,project) VALUES('b','bot','codex','/tmp')",
+            [],
+        )
+        .unwrap();
+        c.execute("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','b','p','running','key')",[]).unwrap();
+    }
+    let app = a.clone();
+    let run = tokio::spawn(async move {
+        let _registration = WorkerRegistration {
+            app,
+            id: "t".into(),
+            bot: "b".into(),
+        };
+        panic!("the worker broke");
+    });
+    assert!(run.await.is_err());
+    assert_eq!(
+        task(&a.db.lock().unwrap(), "t").unwrap()["status"],
+        "failed"
+    );
+}
+#[tokio::test]
+async fn only_page_visits_and_the_vendor_return_may_arrive_cross_site() {
+    let site = |uri: &str, dest: &str| {
+        Request::builder()
+            .uri(uri)
+            .header("host", "localhost:4317")
+            .header("sec-fetch-site", "cross-site")
+            .header("sec-fetch-dest", dest)
+            .header("accept-language", "zh-CN")
+            .body(axum::body::Body::empty())
+            .unwrap()
+    };
+    // Exercise the real guard with an HTML page even before web/dist is built.
+    let app = workbench_router(
+        test_app(),
+        Router::new().route("/", get(|| async { axum::response::Html("test app") })),
+    );
+    for (uri, dest) in [
+        ("/api/bots", "empty"),
+        ("/api/bots", "document"),
+        ("/", "iframe"),
+        ("/", "empty"),
+        ("/api/bootstrap", "iframe"),
+        ("/api/islands/gone/page", "iframe"),
+    ] {
+        let r = app.clone().oneshot(site(uri, dest)).await.unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "{uri} {dest}");
+    }
+    let r = app
+        .clone()
+        .oneshot(site("/api/oauth/callback?code=x&state=forged", "document"))
+        .await
+        .unwrap();
+    // Not a sign-in this machine started: the page says so, and nothing else happens.
+    assert_eq!(r.status(), StatusCode::OK);
+    let page = axum::body::to_bytes(r.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&page).contains("连接未完成"));
+    // Opening the app itself still counts as cross-site and lands on it.
+    let r = app.oneshot(site("/", "document")).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(!r.headers().contains_key("content-security-policy"));
+}
+#[tokio::test]
+async fn a_saved_github_installation_callback_keeps_its_landing_page() {
+    for desktop in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = test_app();
+        a.desktop = desktop;
+        let app = service_router(a, dir.path()).unwrap();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/oauth/github/installed?installation_id=123&setup_action=install")
+                    .header("host", "localhost:4317")
+                    .header("sec-fetch-site", "cross-site")
+                    .header("sec-fetch-dest", "document")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        if desktop {
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+                .await
+                .unwrap();
+            assert!(std::str::from_utf8(&body)
+                .unwrap()
+                .contains("genmubot://open"));
+        } else {
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            assert_eq!(response.headers()["location"], "/?connected=github");
+        }
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/oauth/github/installed")
+                    .header("host", "untrusted.invalid")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/oauth/github/installed")
+                    .header("host", "localhost:4317")
+                    .header("origin", "https://untrusted.invalid")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/oauth/github/installed")
+                    .header("host", "localhost:4317")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(!response.status().is_success());
+        assert!(!response.status().is_redirection());
+    }
+}
+#[tokio::test]
+async fn a_reply_opened_in_a_browser_cannot_run_as_the_app() {
+    let r = router(test_app())
+        .oneshot(
+            Request::builder()
+                .uri("/api/bootstrap")
+                .header("host", "localhost:4317")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.headers()["content-security-policy"], "sandbox");
+}
+#[cfg(unix)]
+// Exercise the worker's model and engine selection. The runner never starts a real CLI in tests.
+async fn worker_launch_events(a: &App, thread: &str, request: &str) -> (Value, Value) {
+    let id = {
+        let c = a.db.lock().unwrap();
+        let message =
+            bot_workbench::enqueue_in(a, &c, "b", request, "fixture", "fixture", "user", None)
+                .unwrap();
+        let id: String = c
+            .query_row(
+                "SELECT task_id FROM bot_messages WHERE id=?1",
+                [message],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if !thread.is_empty() {
+            c.execute(
+                "INSERT INTO thread_tasks(task_id,thread_id) VALUES(?1,?2)",
+                params![id, thread],
+            )
+            .unwrap();
+        }
+        id
+    };
+    run_worker_launch_events(a, &id).await
+}
+
+#[cfg(unix)]
+async fn run_worker_launch_events(a: &App, id: &str) -> (Value, Value) {
+    let (_stop, rx) = watch::channel(false);
+    worker(a, id, "b", rx).await;
+    let c = a.db.lock().unwrap();
+    let running: String = c
+        .query_row(
+            "SELECT data FROM events WHERE task_id=?1 AND kind='running'",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let failed: String = c
+        .query_row(
+            "SELECT data FROM events WHERE task_id=?1 AND kind='failed'",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    (
+        serde_json::from_str(&running).unwrap(),
+        serde_json::from_str(&failed).unwrap(),
+    )
+}
+
+#[test]
+fn only_a_spent_engine_hands_over_and_the_takeover_names_the_key_it_left() {
+    let spent = Err(runner::LIMITED.to_owned());
+    let backup = |to: &str| (to.to_owned(), bot_config::ModelChoice::default());
+    let mut reserve = vec![backup("claude"), backup("cursor")].into_iter();
+    // Another failure, a refused key, a finished turn or a stop: the turn ends where it is.
+    assert!(next_backup(&Err("boom".into()), false, &mut reserve).is_none());
+    assert!(next_backup(&Err(runner::KEY_REFUSED.into()), false, &mut reserve).is_none());
+    assert!(next_backup(&Ok(()), false, &mut reserve).is_none());
+    assert!(next_backup(&spent, true, &mut reserve).is_none());
+    assert_eq!(reserve.len(), 2);
+    // Spent: the owner's next backup, which is on no vendor's key.
+    let (to, choice) = next_backup(&spent, false, &mut reserve).unwrap();
+    assert_eq!(
+        fallback_event("codex", Some("DeepSeek"), &to, None, &choice, "limited"),
+        json!({"from":"codex","from_vendor":"DeepSeek","to":"claude","to_vendor":null,"provider":"claude","model":null,"vendor":null,"reason":"limited"})
+    );
+    // A turn that was on the CLI's own sign-in names none.
+    assert!(fallback_event("codex", None, &to, None, &choice, "limited")["from_vendor"].is_null());
+    // Each one spent in turn, until the owner's list runs out.
+    assert_eq!(
+        next_backup(&spent, false, &mut reserve).unwrap().0,
+        "cursor"
+    );
+    assert!(next_backup(&spent, false, &mut reserve).is_none());
+}
+
+#[test]
+fn failover_error_classifier_covers_transient_and_rejects_permanent_errors() {
+    // Rate-limited / quota cases -> "limited"
+    for err in [
+        runner::LIMITED,
+        "API Error: 429 rate limit exceeded",
+        "HTTP 429 Too Many Requests",
+        "status: 429",
+        "status 429",
+        "error 429",
+        "upstream rate_limit_error occurred",
+        "Too Many Requests from upstream",
+    ] {
+        assert!(is_failover_eligible_error(err), "expected eligible: {err}");
+        assert_eq!(failover_reason(err), Some("limited"), "err={err}");
+    }
+    // Transient upstream 5xx / overload / network timeout -> "upstream_error"
+    for err in [
+        "API Error: 500 internal error",
+        "API Error: 502 bad gateway",
+        "API Error: 503 service unavailable",
+        "API Error: 504 gateway timeout",
+        "API Error: 529 overloaded",
+        "HTTP 502",
+        "status 503",
+        "status: 504",
+        "error 500",
+        "upstream server_error",
+        "overloaded_error: please retry",
+        "502 Bad Gateway",
+        "503 Service Unavailable",
+        "504 Gateway Timeout",
+        "API Error: stream timed out",
+        "API Error: network Upstream request timed out",
+    ] {
+        assert!(is_failover_eligible_error(err), "expected eligible: {err}");
+        assert_eq!(failover_reason(err), Some("upstream_error"), "err={err}");
+    }
+    // Permanent / client / auth / stop / generic errors -> None
+    for err in [
+        runner::STOPPED,
+        runner::KEY_REFUSED,
+        "API Error: 400 bad request",
+        "API Error: 401 unauthorized",
+        "API Error: 403 forbidden",
+        "API Error: 404 model not found",
+        "HTTP 400 invalid input",
+        "invalid_api_key: check your key",
+        "authentication_error: bad token",
+        "permission_error: denied",
+        "context_length_exceeded",
+        "This model's maximum context length is 128000 tokens",
+        "broken",
+        "boom",
+        "line 502 column 429",
+        "error 5000 custom code",
+        "status 5021 unknown",
+        "myerror 502",
+    ] {
+        assert!(
+            !is_failover_eligible_error(err),
+            "expected NOT eligible: {err}"
+        );
+        assert_eq!(failover_reason(err), None, "err={err}");
+    }
+}
+
+proptest::proptest! {
+    #[test]
+    fn failover_error_classifier_proptest_transient_and_non_transient(
+        prefix in proptest::sample::select(vec![
+            "API Error: ", "HTTP ", "status ", "status: ", "error "
+        ]),
+        transient_code in proptest::sample::select(vec!["429", "500", "502", "503", "504", "529"]),
+        permanent_code in proptest::sample::select(vec!["400", "401", "403", "404"]),
+        benign in "[a-zA-Z ]{0,24}",
+        unrelated_num in 1000u32..9999u32,
+    ) {
+        let transient_msg = format!("{prefix}{transient_code} {benign}");
+        let expected_reason = if transient_code == "429" {
+            "limited"
+        } else {
+            "upstream_error"
+        };
+        proptest::prop_assert!(is_failover_eligible_error(&transient_msg));
+        proptest::prop_assert_eq!(failover_reason(&transient_msg), Some(expected_reason));
+
+        let permanent_msg = format!("{prefix}{permanent_code} {benign}");
+        proptest::prop_assert!(!is_failover_eligible_error(&permanent_msg));
+
+        let non_matching_num = format!("record {unrelated_num} {benign}");
+        proptest::prop_assert!(!is_failover_eligible_error(&non_matching_num));
+    }
+
+    #[test]
+    fn failover_reason_never_triggers_on_auth_safety_or_non_transient_http_statuses(
+        status in 100u16..=599u16,
+        exclusion in proptest::sample::select(vec![
+            "content_filter",
+            "response refused",
+            "safety",
+            "invalid_api_key",
+            "unauthorized",
+            "context_length",
+        ]),
+    ) {
+        let msg = format!("HTTP {status} provider error");
+        let expected = match status {
+            429 => Some("limited"),
+            500 | 502 | 503 | 504 | 529 => Some("upstream_error"),
+            _ => None,
+        };
+        proptest::prop_assert_eq!(failover_reason(&msg), expected, "msg={:?}", msg);
+        // Any permanent/safety/auth marker overrides even a 5xx status code.
+        let mixed = format!("API Error: 503 {exclusion}");
+        proptest::prop_assert_eq!(failover_reason(&mixed), None, "mixed={:?}", mixed);
+    }
+
+    #[test]
+    fn done_so_far_for_refuses_handoff_whenever_redacted_capability_appears(
+        prefix in "[a-z0-9 ]{0,16}",
+        suffix in "[a-z0-9 ]{0,16}",
+        in_input in proptest::bool::ANY,
+    ) {
+        let events = if in_input {
+            vec![json!({
+                "type": "assistant",
+                "message": {
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "u1",
+                        "name": "Bash",
+                        "input": {"command": format!("{prefix}[REDACTED_CAPABILITY]{suffix}")}
+                    }]
+                }
+            })]
+        } else {
+            vec![
+                json!({
+                    "type": "assistant",
+                    "message": {
+                        "content": [{
+                            "type": "tool_use",
+                            "id": "u1",
+                            "name": "Bash",
+                            "input": {"command": "ls"}
+                        }]
+                    }
+                }),
+                json!({
+                    "type": "user",
+                    "message": {
+                        "content": [{
+                            "type": "tool_result",
+                            "tool_use_id": "u1",
+                            "content": format!("{prefix}[REDACTED_CAPABILITY]{suffix}")
+                        }]
+                    }
+                }),
+            ]
+        };
+        proptest::prop_assert!(done_so_far_for(&events, "backup").is_err());
+    }
+}
+
+#[tokio::test]
+async fn antigravity_always_acquires_exclusive_project_write_lock_across_all_80_states() {
+    let (a, d) = with_bot();
+    let project = d.path().join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let project_str = project.to_string_lossy().into_owned();
+    let providers = ["claude", "codex", "opencode", "cursor", "antigravity"];
+    for provider in providers {
+        for agy_backup in [false, true] {
+            for background in [false, true] {
+                for parallel_chat in [false, true] {
+                    for personal_parallel in [false, true] {
+                        let meta = WorkerTaskMeta {
+                            provider: provider.to_owned(),
+                            project: project_str.clone(),
+                            parallel_chat,
+                            personal_parallel,
+                            background,
+                            backup_order: if agy_backup {
+                                vec!["antigravity".to_owned()]
+                            } else {
+                                vec!["codex".to_owned()]
+                            },
+                        };
+                        let (_tx, mut stop_rx) = watch::channel(false);
+                        let guard = acquire_project_lock(&a, &meta, &mut stop_rx)
+                            .await
+                            .expect("lock must be acquired");
+                        let expects_write = provider == "antigravity"
+                            || agy_backup
+                            || (!background && !parallel_chat && !personal_parallel);
+                        let expects_none = !(provider == "antigravity" || agy_backup) && background;
+                        match guard {
+                                ProjectLockGuard::Write(_) => assert!(
+                                    expects_write,
+                                    "unexpected Write for provider={provider} agy_backup={agy_backup} bg={background} pc={parallel_chat} pp={personal_parallel}"
+                                ),
+                                ProjectLockGuard::None => assert!(
+                                    expects_none,
+                                    "unexpected None for provider={provider} agy_backup={agy_backup} bg={background} pc={parallel_chat} pp={personal_parallel}"
+                                ),
+                                ProjectLockGuard::Read(_) => assert!(
+                                    !expects_write && !expects_none,
+                                    "unexpected Read for provider={provider} agy_backup={agy_backup} bg={background} pc={parallel_chat} pp={personal_parallel}"
+                                ),
+                            }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn backup_run_resolves_vendor_targets_skips_self_and_carries_to_vendor_and_reason() {
+    let (mut a, _d) = with_bot();
+    a.catalog_override = Some(json!([
+        {"id": "codex", "enabled": runner::enabled("codex"), "installed": true}
+    ]));
+    a.connectors = Arc::new(connectors::Hub::new(credentials::Store::memory()));
+    a.connectors
+        .store
+        .update("vendor:deepseek", |entry| {
+            entry.fields.insert("api_key".into(), "sk-ds-backup".into());
+        })
+        .unwrap();
+    let c = a.db.lock().unwrap();
+    c.execute_batch(
+            "INSERT INTO model_vendors(id,name,engine,base_url,models) VALUES
+             ('v-custom','My Relay','codex','https://relay.example/v1','[{\"id\":\"relay-1\"}]'),
+             ('deepseek','DeepSeek','claude','https://api.deepseek.com/anthropic','[{\"id\":\"deepseek-chat\"},{\"id\":\"deepseek-reasoner\"}]'),
+             ('ollama','Ollama','codex','http://127.0.0.1:11434/v1','[{\"id\":\"llama3.2:latest\"}]');
+             INSERT INTO provider_choices(id,preferred) VALUES('deepseek','deepseek-reasoner');
+             INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','b','reply','running','t');
+             INSERT INTO bot_backups(bot_id,rank,provider) VALUES
+             ('b',0,'vendor:v-custom'),
+             ('b',1,'vendor:deepseek'),
+             ('b',2,'vendor:ollama'),
+             ('b',3,'codex');",
+        )
+        .unwrap();
+
+    let targets = backup_run(
+        &a,
+        &c,
+        "b",
+        "t",
+        "codex",
+        Some("v-custom"),
+        "reply",
+        &bot_workbench::RunPlan::default(),
+        false,
+        None,
+        bot_config::backups(&c, "b"),
+    );
+    // Self-vendor `vendor:v-custom` is skipped; vendor backups + personal CLI codex remain.
+    let expected_cli = usize::from(runner::enabled("codex"));
+    assert_eq!(targets.len(), 2 + expected_cli);
+
+    // Hop 1: DeepSeek API vendor with preferred model and resolved key.
+    assert_eq!(targets[0].provider, "claude");
+    assert_eq!(targets[0].choice.vendor.as_deref(), Some("deepseek"));
+    assert_eq!(
+        targets[0].choice.model.as_deref(),
+        Some("deepseek-reasoner")
+    );
+    assert_eq!(targets[0].vendor_name.as_deref(), Some("DeepSeek"));
+    let v0 = targets[0]
+        .vendor
+        .as_ref()
+        .expect("deepseek vendor attached");
+    assert_eq!(v0.id, "deepseek");
+    assert_eq!(v0.key, "sk-ds-backup");
+
+    // Hop 2: Keyless Ollama local vendor.
+    assert_eq!(targets[1].provider, "codex");
+    assert_eq!(targets[1].choice.vendor.as_deref(), Some("ollama"));
+    assert_eq!(targets[1].choice.model.as_deref(), Some("llama3.2:latest"));
+    assert_eq!(targets[1].vendor_name.as_deref(), Some("Ollama"));
+    let v1 = targets[1].vendor.as_ref().expect("ollama vendor attached");
+    assert_eq!(v1.id, "ollama");
+    assert_eq!(v1.key, "");
+
+    // Hop 3 (when codex CLI is enabled): personal CLI subscription is NOT skipped when primary was a vendor.
+    if expected_cli == 1 {
+        assert_eq!(targets[2].provider, "codex");
+        assert!(targets[2].choice.vendor.is_none());
+        assert!(targets[2].vendor.is_none());
+        assert!(targets[2].vendor_name.is_none());
+    }
+
+    // Verify next_backup + fallback_event across two failover hops (502 upstream_error -> 429 limited).
+    let mut reserve = targets.into_iter();
+    let err_502 = Err("API Error: 502 bad gateway".to_owned());
+    let hop1 = next_backup(&err_502, false, &mut reserve).unwrap();
+    let ev1 = fallback_event(
+        "codex",
+        Some("My Relay"),
+        &hop1.provider,
+        hop1.vendor_name.as_deref(),
+        &hop1.choice,
+        failover_reason(err_502.as_ref().unwrap_err()).unwrap(),
+    );
+    assert_eq!(
+        ev1,
+        json!({
+            "from": "codex",
+            "from_vendor": "My Relay",
+            "to": "claude",
+            "to_vendor": "DeepSeek",
+            "provider": "claude",
+            "model": "deepseek-reasoner",
+            "vendor": "deepseek",
+            "reason": "upstream_error"
+        })
+    );
+
+    let err_429 = Err("API Error: 429 rate_limit_error".to_owned());
+    let hop2 = next_backup(&err_429, false, &mut reserve).unwrap();
+    let ev2 = fallback_event(
+        &hop1.provider,
+        hop1.vendor_name.as_deref(),
+        &hop2.provider,
+        hop2.vendor_name.as_deref(),
+        &hop2.choice,
+        failover_reason(err_429.as_ref().unwrap_err()).unwrap(),
+    );
+    assert_eq!(
+        ev2,
+        json!({
+            "from": "claude",
+            "from_vendor": "DeepSeek",
+            "to": "codex",
+            "to_vendor": "Ollama",
+            "provider": "codex",
+            "model": "llama3.2:latest",
+            "vendor": "ollama",
+            "reason": "limited"
+        })
+    );
+
+    // Zero-CLI machine: uninstalled personal CLI (`claude`) in `["claude", "vendor:ollama"]`
+    // is skipped so failover reaches `vendor:ollama` instead of aborting on NotFound.
+    let mut zero_cli = a.clone();
+    zero_cli.catalog_override = Some(json!([
+        {"id": "claude", "enabled": true, "installed": false},
+        {"id": "codex", "enabled": true, "installed": false}
+    ]));
+    let skipped = backup_run(
+        &zero_cli,
+        &c,
+        "b",
+        "t",
+        "codex",
+        Some("v-custom"),
+        "reply",
+        &bot_workbench::RunPlan::default(),
+        false,
+        None,
+        vec!["claude".into(), "vendor:ollama".into()],
+    );
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0].choice.vendor.as_deref(), Some("ollama"));
+}
+
+#[test]
+fn done_so_far_scopes_tool_ids_per_hop_and_adapts_upstream_error_wording() {
+    // Two separate failover hops both emit deterministic local-model tool ID `call_0`.
+    let seen = vec![
+        json!({"type": "system", "subtype": "init", "session_id": "hop-0"}),
+        json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "call_0", "name": "send_mail", "input": {"to": "a@example.test"}}]}}),
+        json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "call_0", "content": "mail-hop-0", "is_error": false}]}}),
+        json!({"type": "fallback"}),
+        json!({"type": "system", "subtype": "init", "session_id": "hop-1"}),
+        json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "call_0", "name": "create_note", "input": {"title": "hop1"}}]}}),
+        json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "call_0", "content": "note-hop-1", "is_error": false}]}}),
+    ];
+    let done = done_so_far_for(&seen, "upstream_error").unwrap().unwrap();
+    assert!(done.contains("上游临时故障"), "{done}");
+    assert!(!done.contains("额度用完了"), "{done}");
+    assert!(
+        done.contains("send_mail") && done.contains("mail-hop-0"),
+        "{done}"
+    );
+    assert!(
+        done.contains("create_note") && done.contains("note-hop-1"),
+        "{done}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tab_model_requests_merge_and_cli_default_reaches_the_worker() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("workspace.sqlite3");
+    let c = Connection::open(&path).unwrap();
+    init_db(&c).unwrap();
+    c.execute(
+        "INSERT INTO bots(id,name,provider,project) VALUES('b','Bot','codex',?1)",
+        [d.path().to_str().unwrap()],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO bot_metadata(bot_id,model,effort) VALUES('b','bot-model','low')",
+        [],
+    )
+    .unwrap();
+    c.execute("INSERT INTO provider_choices(id,preferred,added) VALUES('codex','preferred-model','[\"bot-model\",\"other-bot-model\",\"preferred-model\"]')", []).unwrap();
+    let mut a = app(c);
+    a.workspace_root = Arc::new(d.path().join("workspaces"));
+    let patch = |body: Value| {
+        router(a.clone()).oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri("/api/bots/b/threads/tab")
+                .header("host", "localhost:4317")
+                .header("x-csrf-token", &a.csrf)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap(),
+        )
+    };
+    // The requests carry no other fields from the UI snapshot. Either commit order must keep both.
+    let (high, fast) = tokio::join!(
+        patch(json!({"effort":"high"})),
+        patch(json!({"speed":"fast"}))
+    );
+    assert_eq!(high.unwrap().status(), StatusCode::OK);
+    assert_eq!(fast.unwrap().status(), StatusCode::OK);
+    {
+        let c = a.db.lock().unwrap();
+        let choice = bot_workbench::thread_choice(&a, &c, "b", "tab");
+        assert_eq!(
+            (
+                choice.model.as_deref(),
+                choice.effort.as_deref(),
+                choice.speed.as_deref()
+            ),
+            (Some("bot-model"), Some("high"), Some("fast"))
+        );
+    }
+    assert_eq!(
+        patch(json!({"model":null,"effort":null,"speed":null}))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    // Reopen the actual database: an explicit CLI default is a saved row, not inheritance.
+    {
+        let c =
+            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(c.query_row("SELECT count(*) FROM thread_models WHERE thread_id='tab' AND model IS NULL AND effort IS NULL AND speed IS NULL", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(
+            bot_workbench::thread_choice(&a, &c, "b", "")
+                .model
+                .as_deref(),
+            Some("bot-model")
+        );
+        assert!(bot_workbench::thread_choice(&a, &c, "b", "tab")
+            .model
+            .is_none());
+    }
+    a.db.lock()
+        .unwrap()
+        .execute(
+            "UPDATE bot_metadata SET model='other-bot-model' WHERE bot_id='b'",
+            [],
+        )
+        .unwrap();
+    async fn run_choice(a: &App, thread: &str, request: &str) -> Value {
+        let (running, failed) = worker_launch_events(a, thread, request).await;
+        assert!(
+            failed
+                .to_string()
+                .contains("Engines never start in unit tests"),
+            "{failed}"
+        );
+        running
+    }
+    assert_eq!(
+        run_choice(&a, "tab", "default-run").await["model"],
+        "preferred-model"
+    );
+    assert_eq!(
+        run_choice(&a, "", "main-run").await["model"],
+        "other-bot-model"
+    );
+    // An empty PATCH explicitly resumes following the bot; null settings never do that.
+    assert_eq!(patch(json!({})).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        run_choice(&a, "tab", "inherited-run").await["model"],
+        "other-bot-model"
+    );
+    assert_eq!(
+        a.db.lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM thread_models", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+#[tokio::test]
+async fn the_app_says_which_language_it_shows() {
+    let a = test_app();
+    let send = |method: &str, language: &str| {
+        Request::builder()
+            .method(method)
+            .uri("/api/settings")
+            .header("host", "localhost:4317")
+            .header("x-csrf-token", &a.csrf)
+            .header("x-genmubot-language", language)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from("{}"))
+            .unwrap()
+    };
+    let language = |a: &App| settings::language(&a.db.lock().unwrap()).map(|(c, _)| c);
+    assert_eq!(language(&a), None);
+    router(a.clone())
+        .oneshot(send("PATCH", "ja"))
+        .await
+        .unwrap();
+    assert_eq!(language(&a), Some("ja"));
+    // Only the app's own languages.
+    router(a.clone())
+        .oneshot(send("PATCH", "sv"))
+        .await
+        .unwrap();
+    assert_eq!(language(&a), Some("ja"));
+    // A switch reaches the server even when the page only polls bootstrap afterwards.
+    router(a.clone()).oneshot(send("GET", "en")).await.unwrap();
+    assert_eq!(language(&a), Some("en"));
+}
+#[tokio::test]
+async fn uploads_get_their_own_limit_and_everything_else_stays_small() {
+    let (a, _d) = with_bot();
+    let post = |uri: &str, size: usize| {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("host", "localhost:4317")
+            .header("x-csrf-token", &a.csrf)
+            .body(axum::body::Body::from(vec![0u8; size]))
+            .unwrap()
+    };
+    let ok = router(a.clone())
+        .oneshot(post(
+            "/api/bots/b/attachments?filename=big.bin",
+            2 * 1024 * 1024,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    let big = router(a.clone())
+        .oneshot(post(
+            "/api/bots/b/attachments?filename=big.bin",
+            attachments::FILE_LIMIT + 1,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let message = router(a.clone())
+        .oneshot(post("/api/bots/b/messages", 65 * 1024))
+        .await
+        .unwrap();
+    assert_ne!(message.status(), StatusCode::OK);
+}
+#[test]
+fn restart_recovers() {
+    let c = Connection::open_in_memory().unwrap();
+    init_db(&c).unwrap();
+    c.execute(
+        "INSERT INTO bots(id,name,provider,project) VALUES('b','b','codex','/tmp')",
+        [],
+    )
+    .unwrap();
+    c.execute("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','b','p','running','k'),('w','b','p','queued','l')",[]).unwrap();
+    init_db(&c).unwrap();
+    assert_eq!(task(&c, "t").unwrap()["status"], "interrupted");
+    assert_eq!(task(&c, "w").unwrap()["status"], "interrupted");
+    let recorded: i64 = c.query_row("SELECT count(*) FROM bot_chat_entries ce JOIN events e ON e.id=ce.event_id WHERE e.kind='interrupted'", [], |r| r.get(0)).unwrap();
+    assert_eq!(recorded, 2);
+    init_db(&c).unwrap();
+
+    assert_eq!(
+        c.query_row("SELECT count(*) FROM events", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+}
+fn project_queue_app(dir: &std::path::Path) -> App {
+    let c = Connection::open(dir.join("queue.sqlite")).unwrap();
+    init_db(&c).unwrap();
+    let mut a = app(c);
+    a.workspace_root = Arc::new(dir.join("workspaces"));
+    a.space = Arc::new(space::Hub::new(dir.join("space"), dir.join("files")));
+    a
+}
+async fn queue_api(a: &App, method: &str, uri: &str, body: Value) -> (StatusCode, Value) {
+    let response = router(a.clone())
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("host", "localhost:4317")
+                .header("x-csrf-token", &a.csrf)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&body).unwrap())
+}
+async fn queue_project_pair(a: &App, project: &std::path::Path) -> [String; 2] {
+    a.db().execute(
+            "INSERT INTO bots(id,name,provider,project) VALUES('first','First','codex',?1),('second','Second','codex',?1)",
+            [project.to_str().unwrap()],
+        ).unwrap();
+    let mut tasks = Vec::new();
+    for bot in ["first", "second"] {
+        let (status, sent) = queue_api(
+            a,
+            "POST",
+            &format!("/api/bots/{bot}/messages"),
+            json!({"request_id":bot,"content":"initial text","queue":true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{sent}");
+        assert_eq!(sent["task"]["status"], "queued");
+        let id = sent["task"]["id"].as_str().unwrap().to_owned();
+        assert!(a.stops.lock().unwrap().contains_key(&id));
+        tasks.push(id);
+    }
+    tasks.try_into().unwrap()
+}
+fn hold_queue_project(
+    a: &App,
+    project: &std::path::Path,
+) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+    let lock = Arc::new(tokio::sync::RwLock::new(()));
+    let held = lock.clone().try_write_owned().unwrap();
+    a.projects
+        .lock()
+        .unwrap()
+        .insert(project_lock_key(project, &a.workspace_root), lock);
+    held
+}
+#[tokio::test]
+async fn project_queue_recovers_an_edited_message_and_freezes_it_on_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = project_queue_app(dir.path());
+    let held = hold_queue_project(&a, dir.path());
+    let [first, second] = queue_project_pair(&a, dir.path()).await;
+    tokio::task::yield_now().await;
+    let (_, chat) = queue_api(&a, "GET", "/api/bots/second/chat", Value::Null).await;
+    assert_eq!(
+        chat["queued"],
+        json!([{"task":second,"text":"initial text","has_attachments":false}])
+    );
+    let uri = format!("/api/bots/second/queued/{second}");
+    let edit = json!({"expected":"initial text","content":"edited text"});
+    assert_eq!(queue_api(&a, "PATCH", &uri, edit).await.0, StatusCode::OK);
+    begin_shutdown(&a);
+    tokio::time::timeout(std::time::Duration::from_secs(5), wait_workers(&a))
+        .await
+        .unwrap();
+    drop(held);
+    drop(a);
+
+    let restarted = project_queue_app(dir.path());
+    {
+        let c = restarted.db();
+        for id in [&first, &second] {
+            assert_eq!(task(&c, id).unwrap()["status"], "queued");
+        }
+        assert!(!c
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM task_execution_prompts WHERE task_id=?1)",
+                [&second],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap());
+    }
+    bot_workbench::resume_waiting(&restarted).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), wait_workers(&restarted))
+        .await
+        .unwrap();
+    let c = restarted.db();
+    let (prompt, starts): (String, i64) = c.query_row(
+            "SELECT p.prompt,(SELECT count(*) FROM events WHERE task_id=p.task_id AND kind='running')
+             FROM task_execution_prompts p WHERE p.task_id=?1",
+            [&second], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+    assert_eq!((prompt.as_str(), starts), ("edited text", 1));
+}
+#[tokio::test]
+async fn project_queue_withdraws_a_registered_message_while_it_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = project_queue_app(dir.path());
+    let held = hold_queue_project(&a, dir.path());
+    let [first, second] = queue_project_pair(&a, dir.path()).await;
+    tokio::task::yield_now().await;
+    let uri = format!("/api/bots/second/queued/{second}");
+    let (_, chat) = queue_api(&a, "GET", "/api/bots/second/chat", Value::Null).await;
+    assert_eq!(chat["queued"][0]["task"], second);
+    assert_eq!(
+        queue_api(&a, "DELETE", &uri, json!({"expected":"initial text"}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (_, chat) = queue_api(&a, "GET", "/api/bots/second/chat", Value::Null).await;
+    assert_eq!(chat["queued"], json!([]));
+    drop(held);
+    tokio::time::timeout(std::time::Duration::from_secs(5), wait_workers(&a))
+        .await
+        .unwrap();
+    let c = a.db();
+    assert_eq!(task(&c, &second).unwrap()["status"], "stopped");
+    let starts = |id: &str| {
+        c.query_row(
+            "SELECT count(*) FROM events WHERE task_id=?1 AND kind='running'",
+            [id],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(starts(&first), 1);
+    assert_eq!(starts(&second), 0);
+    assert!(!c
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_execution_prompts WHERE task_id=?1)",
+            [&second],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap());
+}
+#[test]
+fn fresh_database_records_current_format_and_reopens() {
+    let c = Connection::open_in_memory().unwrap();
+    init_db(&c).unwrap();
+    init_db(&c).unwrap();
+    assert_eq!(
+        c.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        schema::CURRENT
+    );
+    let columns: Vec<String> = c
+        .prepare("SELECT name FROM pragma_table_info('islands')")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    for name in ["code", "manifest", "granted"] {
+        assert!(columns.iter().any(|column| column == name));
+    }
+    let columns: Vec<String> = c
+        .prepare("SELECT name FROM pragma_table_info('thread_models')")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        columns,
+        [
+            "thread_id",
+            "provider",
+            "vendor",
+            "model",
+            "effort",
+            "speed"
+        ]
+    );
+    assert_eq!(
+        c.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='bot_backups'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap(),
+        1
+    );
+}
+#[test]
+fn single_backup_workspace_is_refused_without_changing_the_file() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("schema2.sqlite3");
+    let structure = |c: &Connection| {
+        c.prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    let original_structure = {
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(
+                r#"PRAGMA user_version=2;
+CREATE TABLE bots(id TEXT PRIMARY KEY,name TEXT NOT NULL,provider TEXT NOT NULL,project TEXT NOT NULL,created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));
+INSERT INTO bots(id,name,provider,project) VALUES('fixture','Fixture','codex','/tmp');
+CREATE TABLE tasks(id TEXT PRIMARY KEY,bot_id TEXT NOT NULL REFERENCES bots(id),prompt TEXT NOT NULL,status TEXT NOT NULL,idempotency_key TEXT NOT NULL UNIQUE,created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));
+INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('task','fixture','fixture prompt','running','fixture');
+CREATE TABLE bot_backup(bot_id TEXT PRIMARY KEY REFERENCES bots(id),provider TEXT NOT NULL);
+INSERT INTO bot_backup VALUES('fixture','claude');
+CREATE TABLE islands(id TEXT PRIMARY KEY,bot_id TEXT NOT NULL REFERENCES bots(id),name TEXT NOT NULL,code TEXT NOT NULL,version TEXT NOT NULL,created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),data TEXT,emoji TEXT,pinned INTEGER NOT NULL DEFAULT 0,kind TEXT,manifest TEXT,granted TEXT);
+INSERT INTO islands(id,bot_id,name,code,version,data) VALUES('widget','fixture','Fixture','show(text("fixture"))','fixture','{"saved":7}');"#,
+            )
+            .unwrap();
+        structure(&c)
+    };
+    let before = std::fs::read(&path).unwrap();
+    for read_only in [true, false] {
+        let flags = if read_only {
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+        } else {
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+        };
+        let c = Connection::open_with_flags(&path, flags).unwrap();
+        let error = if read_only {
+            schema::check(&c)
+        } else {
+            init_db(&c)
+        }
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("Unsupported database schema"));
+        assert!(error.contains("new, empty data directory"));
+        assert_eq!(c.total_changes(), 0);
+        assert_eq!(structure(&c), original_structure);
+        assert_eq!(
+            c.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            c.query_row("SELECT bot_id,provider FROM bot_backup", [], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .unwrap(),
+            ("fixture".into(), "claude".into())
+        );
+        assert_eq!(
+            c.query_row("SELECT status FROM tasks", [], |row| row
+                .get::<_, String>(0))
+                .unwrap(),
+            "running"
+        );
+        assert_eq!(
+            c.query_row("SELECT code,data FROM islands", [], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .unwrap(),
+            ("show(text(\"fixture\"))".into(), "{\"saved\":7}".into())
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        for suffix in ["wal", "shm", "journal"] {
+            assert!(!d.path().join(format!("schema2.sqlite3-{suffix}")).exists());
+        }
+        drop(c);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1);
+    }
+}
+#[test]
+fn other_database_formats_are_refused_without_writes() {
+    for version in [0, 1, 2, schema::CURRENT + 1] {
+        let c = Connection::open_in_memory().unwrap();
+        init_db(&c).unwrap();
+        c.execute(
+            "INSERT INTO bots(id,name,provider,project) VALUES('fixture','Fixture','codex','/tmp')",
+            [],
+        )
+        .unwrap();
+        c.execute("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('fixture','fixture','p','running','fixture')", []).unwrap();
+        c.pragma_update(None, "user_version", version).unwrap();
+        let before = c.total_changes();
+        let error = init_db(&c).unwrap_err().to_string();
+        let expected = if version > schema::CURRENT {
+            "newer Genmubot"
+        } else {
+            "Unsupported database schema"
+        };
+        assert!(error.contains(expected), "{error}");
+        assert_eq!(c.total_changes(), before);
+        assert_eq!(task(&c, "fixture").unwrap()["status"], "running");
+        assert_eq!(
+            c.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            version
+        );
+    }
+}
+#[test]
+fn native_session_extracts_provider_ids() {
+    let a = test_app();
+    let c = a.db.lock().unwrap();
+    c.execute(
+        "INSERT INTO bots(id,name,provider,project) VALUES('b','b','codex','/tmp')",
+        [],
+    )
+    .unwrap();
+    c.execute("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','b','p','stopped','k')",[]).unwrap();
+    assert!(native_session(&c, "t").unwrap().is_none());
+    event(
+        &c,
+        "t",
+        "output",
+        json!({"type":"thread.started","thread_id":"--invalid"}),
+    )
+    .unwrap();
+    assert!(native_session(&c, "t").unwrap().is_none());
+    event(
+        &c,
+        "t",
+        "output",
+        json!({"type":"thread.started","thread_id":"abc-123"}),
+    )
+    .unwrap();
+    assert_eq!(native_session(&c, "t").unwrap().as_deref(), Some("abc-123"));
+}
+#[test]
+fn a_session_claude_could_not_find_is_not_resumed_again() {
+    let a = test_app();
+    let c = a.db.lock().unwrap();
+    c.execute(
+        "INSERT INTO bots(id,name,provider,project) VALUES('b','b','claude','/tmp')",
+        [],
+    )
+    .unwrap();
+    c.execute("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','b','p','failed','k')",[]).unwrap();
+    // What `claude --resume` prints for a session that is gone.
+    let lost = json!({"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"session_id":"lost-1"});
+    event(&c, "t", "output", lost.clone()).unwrap();
+    assert!(native_session(&c, "t").unwrap().is_none());
+    // A run that started and then failed still has its session.
+    event(
+        &c,
+        "t",
+        "output",
+        json!({"type":"system","session_id":"live-1"}),
+    )
+    .unwrap();
+    event(&c, "t", "output", lost).unwrap();
+    assert_eq!(native_session(&c, "t").unwrap().as_deref(), Some("live-1"));
+}
+#[tokio::test]
+async fn stopped_before_registration_cannot_launch() {
+    let a = test_app();
+    {
+        let c = a.db.lock().unwrap();
+        c.execute(
+            "INSERT INTO bots(id,name,provider,project) VALUES('b','b','codex','/tmp')",
+            [],
+        )
+        .unwrap();
+        c.execute("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','b','p','stopped','k')",[]).unwrap();
+    }
+    launch(a.clone(), "t".into());
+    assert!(!a.stops.lock().unwrap().contains_key("t"));
+    assert_eq!(
+        task(&a.db.lock().unwrap(), "t").unwrap()["status"],
+        "stopped"
+    );
+}
+#[tokio::test]
+async fn stopping_a_queued_message_lets_the_next_one_run() {
+    let (a, _d) = with_bot();
+    {
+        let c = a.db.lock().unwrap();
+        c.execute("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('one','b','p','queued','one'),('two','b','p','queued','two')",[]).unwrap();
+        c.execute_batch("INSERT INTO task_execution_prompts(task_id,prompt) SELECT id,prompt FROM tasks;
+                INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason,origin) SELECT id,bot_id,id,id,'{}','queued','','user' FROM tasks;").unwrap();
+    }
+    let stopped = stop(State(a.clone()), Path("one".into()), HeaderMap::new())
+        .await
+        .unwrap();
+    assert_eq!(stopped["status"], "stopped");
+    wait_workers(&a).await;
+    let c = a.db.lock().unwrap();
+    // Engines never start in tests, so reaching `failed` shows the worker picked it up.
+    assert_eq!(task(&c, "two").unwrap()["status"], "failed");
+    let default_access = if cfg!(windows) { "read_only" } else { "full" };
+    assert_eq!(task(&c, "two").unwrap()["access"], default_access);
+}
+#[tokio::test]
+async fn bot_creation_retries_are_idempotent() {
+    let a = test_app();
+    let d = tempfile::tempdir().unwrap();
+    let make = || NewBot {
+        purpose: String::new(),
+        avatar_shape: bot_config::shape(),
+        avatar_emoji: bot_config::emoji(),
+        avatar_angle: bot_config::ANGLE,
+        avatar_body: String::new(),
+        avatar_face: String::new(),
+        avatar_material: String::new(),
+        name: "Bot".into(),
+        provider: Some("codex".into()),
+        vendor: None,
+        project: Some(d.path().to_string_lossy().into()),
+        idempotency_key: Some("bot-1".into()),
+    };
+    let first = new_bot(State(a.clone()), Query(Made { quiet: false }), Json(make()))
+        .await
+        .unwrap();
+    let second = new_bot(State(a.clone()), Query(Made { quiet: false }), Json(make()))
+        .await
+        .unwrap();
+    assert_eq!(first["id"], second["id"]);
+    let mut changed = make();
+    changed.name = "different".into();
+    assert_eq!(
+        new_bot(State(a), Query(Made { quiet: false }), Json(changed))
+            .await
+            .unwrap_err()
+            .0,
+        StatusCode::CONFLICT
+    );
+}
+#[tokio::test]
+async fn a_forwarded_request_is_refused() {
+    let a = test_app();
+    let req = Request::builder()
+        .uri("/api/bots")
+        .header("host", format!("127.0.0.1:{}", port()))
+        .header("x-forwarded-host", "mac.example.test")
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-for", "192.0.2.9")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = router(a).oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+#[tokio::test]
+async fn shutdown_cancels_and_waits_for_worker_cleanup() {
+    let a = test_app();
+    {
+        let c = a.db.lock().unwrap();
+        c.execute(
+            "INSERT INTO bots(id,name,provider,project) VALUES('b','bot','codex','/tmp')",
+            [],
+        )
+        .unwrap();
+        c.execute("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','b','p','running','key')",[]).unwrap();
+    }
+    let (tx, mut rx) = watch::channel(false);
+    a.stops.lock().unwrap().insert("t".into(), tx);
+    let registration = WorkerRegistration {
+        app: a.clone(),
+        id: "t".into(),
+        bot: "b".into(),
+    };
+    begin_shutdown(&a);
+    assert!(a.shutting_down.load(Ordering::SeqCst));
+    assert!(*rx.borrow_and_update());
+    assert_eq!(
+        task(&a.db.lock().unwrap(), "t").unwrap()["status"],
+        "interrupted"
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(10), wait_workers(&a))
+            .await
+            .is_err()
+    );
+    drop(registration);
+    tokio::time::timeout(std::time::Duration::from_secs(1), wait_workers(&a))
+        .await
+        .unwrap();
+}
+#[tokio::test]
+async fn shutdown_prevents_late_worker_launch() {
+    let a = test_app();
+    {
+        let c = a.db.lock().unwrap();
+        c.execute(
+            "INSERT INTO bots(id,name,provider,project) VALUES('b','bot','codex','/tmp')",
+            [],
+        )
+        .unwrap();
+        c.execute("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','b','p','queued','key')",[]).unwrap();
+    }
+    begin_shutdown(&a);
+    launch(a.clone(), "t".into());
+    assert!(a.stops.lock().unwrap().is_empty());
+    assert_eq!(
+        task(&a.db.lock().unwrap(), "t").unwrap()["status"],
+        "interrupted"
+    );
+    let response = router(a).oneshot(get_request("/api/bots")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[test]
+fn compact_mode_clamps_local_access_strips_connectors_and_skips_prompt_notes() {
+    let (a, _d) = with_bot();
+    {
+        let c = a.db.lock().unwrap();
+        c.execute(
+            "INSERT OR REPLACE INTO bot_metadata(bot_id, access, connectors, computer_use)
+                 VALUES('b', 'full', '[\"github\",\"notion\"]', 1)",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO tasks(id, bot_id, prompt, status, idempotency_key)
+                 VALUES('t-cmp', 'b', 'raw compact instructions', 'queued', 'k-cmp')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO task_execution_prompts(task_id, prompt)
+                 VALUES('t-cmp', 'raw compact instructions')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+                "INSERT INTO bot_messages(id, bot_id, request_id, task_id, payload, continuation, continuation_reason, origin)
+                 VALUES('bm-cmp', 'b', 'req-cmp', 't-cmp', '{\"compact\":true,\"mode\":\"compact\"}', 'fresh', '', 'compact')",
+                [],
+            )
+            .unwrap();
+        // Even when bot has codex + team vault note, compact turn_prompt must not inject them.
+        let prompt = turn_prompt(
+            &a,
+            &c,
+            "t-cmp",
+            "codex",
+            "raw compact instructions",
+            None,
+            false,
+            false,
+        );
+        assert_eq!(prompt, "raw compact instructions");
+    }
+    let mut meta = load_worker_task_meta(&a, "t-cmp", "b");
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    let claimed = claim_and_plan_turn(&a, "t-cmp", "b", &mut meta, &stop_rx)
+        .expect("compact turn should claim cleanly");
+    assert!(claimed.compact_mode);
+    assert!(!claimed.plan_mode);
+    assert_eq!(claimed.access, runner::Access::ReadOnly);
+    assert_eq!(claimed.connectors, Some(Vec::new()));
+    assert!(!claimed.computer_use);
+}
+
+#[test]
+fn finish_task_respects_runner_stopped_and_preflight_errors_for_compact() {
+    let (a, _d) = with_bot();
+    let c = a.db.lock().unwrap();
+    // Seed one prior completed turn so fallback_compact_summary would succeed if erroneously called.
+    c.execute(
+            "INSERT INTO tasks(id, bot_id, prompt, status, idempotency_key, created_at)
+             VALUES('t-prior', 'b', 'prior prompt', 'completed', 'k-prior', '2026-01-01T00:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+    c.execute(
+            "INSERT INTO bot_messages(id, bot_id, request_id, task_id, payload, continuation, continuation_reason, origin)
+             VALUES('bm-prior', 'b', 'rq-prior', 't-prior', '{}', 'fresh', '', 'user')",
+            [],
+        )
+        .unwrap();
+
+    let seed_compact = |id: &str| {
+        c.execute(
+            "INSERT INTO tasks(id, bot_id, prompt, status, idempotency_key, created_at)
+                 VALUES(?1, 'b', '压缩上下文', 'running', ?1, '2026-01-01T00:01:00.000Z')",
+            [id],
+        )
+        .unwrap();
+        c.execute(
+                "INSERT INTO bot_messages(id, bot_id, request_id, task_id, payload, continuation, continuation_reason, origin)
+                 VALUES(?1, 'b', ?1, ?1, '{\"compact\":true,\"mode\":\"compact\"}', 'fresh', '', 'compact')",
+                [id],
+            )
+            .unwrap();
+    };
+
+    // 1. Explicit runner::STOPPED maps to "stopped" and does NOT emit fallback summary.
+    seed_compact("cmp-stop");
+    assert_eq!(
+        finish_task(&a, &c, "cmp-stop", Err(runner::STOPPED.into())).unwrap(),
+        Some(("stopped", None))
+    );
+    assert_eq!(task(&c, "cmp-stop").unwrap()["status"], "stopped");
+    let stop_outputs: i64 = c
+        .query_row(
+            "SELECT count(*) FROM events WHERE task_id='cmp-stop' AND kind='output'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stop_outputs, 0);
+
+    // 2. Pre-flight error (allow_compact_fallback = false OR policy/offline error) stays "failed".
+    seed_compact("cmp-preflight");
+    assert_eq!(
+        finish_task_with_fallback(
+            &a,
+            &c,
+            "cmp-preflight",
+            Err("平台下架了这个 Bot。要继续用，到 Bot 详情里点继续运行。".into()),
+            false,
+        )
+        .unwrap(),
+        Some(("failed", None))
+    );
+    assert_eq!(task(&c, "cmp-preflight").unwrap()["status"], "failed");
+    let preflight_outputs: i64 = c
+        .query_row(
+            "SELECT count(*) FROM events WHERE task_id='cmp-preflight' AND kind='output'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(preflight_outputs, 0);
+
+    seed_compact("cmp-policy");
+    assert_eq!(
+        finish_task(
+            &a,
+            &c,
+            "cmp-policy",
+            Err(providers::COMPANY_MODEL_REQUIRED.into()),
+        )
+        .unwrap(),
+        Some(("failed", None))
+    );
+    assert_eq!(task(&c, "cmp-policy").unwrap()["status"], "failed");
+
+    // 3. Actual model failure (rate limit / context overflow) degrades to fallback completion.
+    seed_compact("cmp-model-err");
+    assert_eq!(
+        finish_task_with_fallback(
+            &a,
+            &c,
+            "cmp-model-err",
+            Err("upstream rate limit 429".into()),
+            true,
+        )
+        .unwrap(),
+        Some(("completed", None))
+    );
+    assert_eq!(task(&c, "cmp-model-err").unwrap()["status"], "completed");
+    let fallback_flag: Option<i64> = c
+            .query_row(
+                "SELECT json_extract(data, '$.compact_fallback') FROM events WHERE task_id='cmp-model-err' AND kind='output' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+    assert_eq!(fallback_flag, Some(1));
+}
+
+#[test]
+fn parallel_team_chat_includes_member_compact_turns() {
+    let (a, _d) = with_bot();
+    let c = a.db.lock().unwrap();
+    c.execute(
+        "INSERT INTO tasks(id, bot_id, prompt, status, idempotency_key)
+             VALUES('t-mem-cmp', 'b', '压缩上下文', 'queued', 'k-mc'),
+                   ('t-adm-cmp', 'b', '压缩上下文', 'queued', 'k-ac')",
+        [],
+    )
+    .unwrap();
+    c.execute(
+            "INSERT INTO bot_messages(id, bot_id, request_id, task_id, payload, continuation, continuation_reason, origin, author)
+             VALUES('bm-mc', 'b', 'rq-mc', 't-mem-cmp', '{\"compact\":true}', 'fresh', '', 'compact', 'alice'),
+                   ('bm-ac', 'b', 'rq-ac', 't-adm-cmp', '{\"compact\":true,\"team_admin\":true}', 'fresh', '', 'compact', 'owner')",
+            [],
+        )
+        .unwrap();
+    assert!(parallel_team_chat(&c, "t-mem-cmp").unwrap().is_some());
+    assert!(parallel_team_chat(&c, "t-adm-cmp").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn oss_desktop_service_router_serves_workbench_without_genmu_id() {
+    let (mut a, d) = with_bot();
+    a.desktop = true;
+    a.desktop_origin = Some("http://127.0.0.1:48761".into());
+    a.data = Arc::new(d.path().to_path_buf());
+    let router = service_router(a.clone(), d.path()).unwrap();
+
+    let session = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/desktop-setup/session")
+                .header("host", "127.0.0.1:48761")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(session.status(), StatusCode::OK);
+    let session_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(session.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(session_body["local_only"], true);
+    assert_eq!(session_body["csrf_token"], a.csrf);
+
+    let boot = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/desktop-setup/bootstrap")
+                .header("host", "127.0.0.1:48761")
+                .header("x-csrf-token", &a.csrf)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(boot.status(), StatusCode::OK);
+    let boot_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(boot.into_body(), 256 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(boot_body["owner"], "local");
+    assert_eq!(boot_body["primary"], "local");
+    assert_eq!(boot_body["csrf_token"], a.csrf);
+
+    let bots = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/bots")
+                .header("host", "127.0.0.1:48761")
+                .header("x-csrf-token", &a.csrf)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bots.status(), StatusCode::OK);
+
+    let space_folder = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/space/folder")
+                .header("host", "127.0.0.1:48761")
+                .header("x-csrf-token", &a.csrf)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(space_folder.status(), StatusCode::OK);
+
+    let vault = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/vault")
+                .header("host", "127.0.0.1:48761")
+                .header("x-csrf-token", &a.csrf)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(vault.status(), StatusCode::OK);
+}
+
+#[test]
+fn etag_matches_handles_rfc9110_weak_comparison_cases() {
+    let tag = r#"W/"0123456789abcdef0123456789abcdef""#;
+    assert!(etag_matches("*", tag));
+    assert!(etag_matches(" * ", tag));
+    assert!(etag_matches(tag, tag));
+    assert!(etag_matches(r#""0123456789abcdef0123456789abcdef""#, tag));
+    assert!(etag_matches(tag, r#""0123456789abcdef0123456789abcdef""#));
+    assert!(etag_matches(
+        r#""other", W/"0123456789abcdef0123456789abcdef", "another""#,
+        tag
+    ));
+    assert!(etag_matches(r#""a,b", W/"c""#, r#"W/"a,b""#));
+    assert!(!etag_matches(
+        r#"W/"ffffffffffffffffffffffffffffffff""#,
+        tag
+    ));
+    assert!(!etag_matches(
+        r#"w/"0123456789abcdef0123456789abcdef""#,
+        tag
+    ));
+    assert!(!etag_matches("", tag));
+    assert!(!etag_matches(tag, "invalid"));
+}
+
+#[tokio::test]
+async fn conditional_etag_works_for_bots_islands_groups_and_chat_with_zero_staleness() {
+    let (a, _d) = with_bot();
+    let app_router = router(a.clone());
+
+    // Helper to issue a GET with optional If-None-Match.
+    let get_with_inm = |uri: &str, inm: Option<&str>| {
+        let mut b = Request::builder()
+            .method("GET")
+            .uri(uri)
+            .header("host", "127.0.0.1:4317");
+        if let Some(tag) = inm {
+            b = b.header(axum::http::header::IF_NONE_MATCH, tag);
+        }
+        b.body(axum::body::Body::empty()).unwrap()
+    };
+
+    // 1. GET /api/bots: 200 with weak ETag -> 304 on match -> 200 with new ETag after state change.
+    let r1 = app_router
+        .clone()
+        .oneshot(get_with_inm("/api/bots", None))
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    let bots_etag1 = r1
+        .headers()
+        .get(axum::http::header::ETAG)
+        .expect("GET /api/bots must emit ETag")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(bots_etag1.starts_with("W/\"") && bots_etag1.len() == 36);
+
+    let r2 = app_router
+        .clone()
+        .oneshot(get_with_inm("/api/bots", Some(&bots_etag1)))
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        r2.headers()
+            .get(axum::http::header::ETAG)
+            .and_then(|v| v.to_str().ok()),
+        Some(bots_etag1.as_str())
+    );
+    assert!(
+        matches!(
+            r2.headers()
+                .get(axum::http::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            None | Some("0")
+        ),
+        "304 must not keep the 200 Content-Length header"
+    );
+    assert!(r2.headers().get(axum::http::header::CONTENT_TYPE).is_none());
+    assert_eq!(
+        r2.headers()
+            .get(axum::http::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let empty_bytes = axum::body::to_bytes(r2.into_body(), 1024).await.unwrap();
+    assert!(empty_bytes.is_empty());
+
+    a.db()
+        .execute("UPDATE bots SET name='Renamed Bot' WHERE id='b'", [])
+        .unwrap();
+    let r3 = app_router
+        .clone()
+        .oneshot(get_with_inm("/api/bots", Some(&bots_etag1)))
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::OK);
+    let bots_etag2 = r3
+        .headers()
+        .get(axum::http::header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(bots_etag1, bots_etag2);
+
+    // 2. GET /api/islands: 200 -> 304 -> 200 on state change.
+    let i1 = app_router
+        .clone()
+        .oneshot(get_with_inm("/api/islands", None))
+        .await
+        .unwrap();
+    assert_eq!(i1.status(), StatusCode::OK);
+    let islands_etag1 = i1
+        .headers()
+        .get(axum::http::header::ETAG)
+        .expect("GET /api/islands must emit ETag")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let i2 = app_router
+        .clone()
+        .oneshot(get_with_inm("/api/islands", Some(&islands_etag1)))
+        .await
+        .unwrap();
+    assert_eq!(i2.status(), StatusCode::NOT_MODIFIED);
+
+    a.db()
+            .execute(
+                "INSERT INTO islands(id,bot_id,name,code,version,data) VALUES('w1','b','Widget','show(text(\"hi\"))','v1','{}')",
+                [],
+            )
+            .unwrap();
+    let i3 = app_router
+        .clone()
+        .oneshot(get_with_inm("/api/islands", Some(&islands_etag1)))
+        .await
+        .unwrap();
+    assert_eq!(i3.status(), StatusCode::OK);
+    let islands_etag2 = i3
+        .headers()
+        .get(axum::http::header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(islands_etag1, islands_etag2);
+
+    // 3. GET /api/bot-groups: 200 -> 304 -> 200 on state change.
+    let g1 = app_router
+        .clone()
+        .oneshot(get_with_inm("/api/bot-groups", None))
+        .await
+        .unwrap();
+    assert_eq!(g1.status(), StatusCode::OK);
+    let groups_etag1 = g1
+        .headers()
+        .get(axum::http::header::ETAG)
+        .expect("GET /api/bot-groups must emit ETag")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let g2 = app_router
+        .clone()
+        .oneshot(get_with_inm("/api/bot-groups", Some(&groups_etag1)))
+        .await
+        .unwrap();
+    assert_eq!(g2.status(), StatusCode::NOT_MODIFIED);
+
+    a.db()
+        .execute(
+            "INSERT INTO bot_groups(id,name) VALUES('g1','Group One')",
+            [],
+        )
+        .unwrap();
+    let g3 = app_router
+        .clone()
+        .oneshot(get_with_inm("/api/bot-groups", Some(&groups_etag1)))
+        .await
+        .unwrap();
+    assert_eq!(g3.status(), StatusCode::OK);
+    let groups_etag2 = g3
+        .headers()
+        .get(axum::http::header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(groups_etag1, groups_etag2);
+
+    // 4. GET /api/bots/{id}/chat: 200 -> 304 -> 200 on state change.
+    let c1 = app_router
+        .clone()
+        .oneshot(get_with_inm("/api/bots/b/chat", None))
+        .await
+        .unwrap();
+    assert_eq!(c1.status(), StatusCode::OK);
+    let chat_etag1 = c1
+        .headers()
+        .get(axum::http::header::ETAG)
+        .expect("GET /api/bots/{id}/chat must emit ETag")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let c2 = app_router
+        .clone()
+        .oneshot(get_with_inm("/api/bots/b/chat", Some(&chat_etag1)))
+        .await
+        .unwrap();
+    assert_eq!(c2.status(), StatusCode::NOT_MODIFIED);
+
+    a.db()
+            .execute(
+                "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t-etag','b','hello','completed','t-etag')",
+                [],
+            )
+            .unwrap();
+    let c3 = app_router
+        .clone()
+        .oneshot(get_with_inm("/api/bots/b/chat", Some(&chat_etag1)))
+        .await
+        .unwrap();
+    assert_eq!(c3.status(), StatusCode::OK);
+    let chat_etag2 = c3
+        .headers()
+        .get(axum::http::header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(chat_etag1, chat_etag2);
+}

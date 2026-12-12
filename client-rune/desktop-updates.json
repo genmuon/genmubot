@@ -1,0 +1,6 @@
+{
+  "feedUrl": "https://download.genmubot.com/desktop/stable/latest.json",
+  "manifestPublicKey": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAOFz1Gf1ZoHqblVgV+qf56IbjoqSKAPr1C0934Y1qqxA=\n-----END PUBLIC KEY-----\n",
+  "backupPublicKey": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAgkZ0HAJ3rqjyz83EzRKlA853LSxP/Sp++kX9MthvS5s=\n-----END PUBLIC KEY-----\n",
+  "certificateSubject": null
+}

@@ -1,0 +1,200 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=lld
+
+jobs:
+  checks:
+    name: Format, Metadata & Localization
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check Rust formatting
+        run: |
+          cargo fmt --manifest-path widget/Cargo.toml -- --check
+          cargo fmt --manifest-path collab/Cargo.toml -- --check
+          cargo fmt --manifest-path client-core/Cargo.toml -- --check
+          cargo fmt --manifest-path server/Cargo.toml -- --check
+          cargo fmt --manifest-path client-rune/Cargo.toml -- --check
+      - name: Check version sync
+        run: python3 scripts/bump.py --check
+      - name: Check server error localization
+        run: node --test shared/server-errors.test.mjs
+
+  widget-collab-ubuntu:
+    name: Widget, Collab & Client-Core (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            widget -> widget/target
+            collab -> collab/target
+            client-core -> client-core/target
+      - name: Install lld on Linux
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lld
+      - name: Test & Clippy widget
+        run: |
+          cargo test --locked --manifest-path widget/Cargo.toml
+          cargo clippy --locked --manifest-path widget/Cargo.toml --all-targets -- -D warnings
+      - name: Test & Clippy collab
+        run: |
+          cargo test --locked --manifest-path collab/Cargo.toml
+          cargo clippy --locked --manifest-path collab/Cargo.toml --all-targets -- -D warnings
+      - name: Test & Clippy client-core
+        run: |
+          cargo test --locked --manifest-path client-core/Cargo.toml
+          cargo clippy --locked --manifest-path client-core/Cargo.toml --all-targets -- -D warnings
+
+  server-ubuntu:
+    name: Server (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+      - name: Install lld on Linux
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lld
+      - name: Clippy & Test server
+        run: |
+          cargo clippy --locked --manifest-path server/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked --manifest-path server/Cargo.toml
+
+  client-rune-ubuntu:
+    name: Client Rune (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            client-rune -> client-rune/target
+      - name: Install Linux desktop build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            lld libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev \
+            libdbus-1-dev libfontconfig1-dev pkg-config \
+            mesa-vulkan-drivers  # software Vulkan: the runner has no GPU, and the GPU tests need one
+      - name: Clippy & Test client-rune
+        run: |
+          cargo clippy --locked --manifest-path client-rune/Cargo.toml --all-targets -- -D warnings
+          # The cat-ears reference renders blank on lavapipe; the macOS job runs it on a real GPU.
+          cargo test --locked --manifest-path client-rune/Cargo.toml --lib -- --skip gpu_cat_ears_and_halo_match_the_original_unsplit_artwork
+          cargo test --locked --manifest-path client-rune/Cargo.toml --lib localization_tests -- --ignored --test-threads=1
+
+  msrv:
+    name: Minimum Rust 1.98 (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            client-rune -> client-rune/target
+      - name: Install Linux desktop build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            lld libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev \
+            libdbus-1-dev libfontconfig1-dev pkg-config
+      - name: Check every crate builds on the declared rust-version
+        run: |
+          for crate in widget collab client-core server client-rune; do
+            cargo check --locked --all-targets --manifest-path "$crate/Cargo.toml"
+          done
+
+  macos:
+    name: macOS Build & Test (macos-15)
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            widget -> widget/target
+            collab -> collab/target
+            client-core -> client-core/target
+            . -> target
+            client-rune -> client-rune/target
+      - name: Test widget, collab & client-core
+        run: |
+          cargo test --locked --manifest-path widget/Cargo.toml
+          cargo test --locked --manifest-path collab/Cargo.toml
+          cargo test --locked --manifest-path client-core/Cargo.toml
+      - name: Clippy & Test server
+        run: |
+          cargo clippy --locked --manifest-path server/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked --manifest-path server/Cargo.toml
+      - name: Clippy & Test client-rune
+        run: |
+          cargo clippy --locked --manifest-path client-rune/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked --manifest-path client-rune/Cargo.toml --lib
+          cargo test --locked --manifest-path client-rune/Cargo.toml --lib localization_tests -- --ignored --test-threads=1
+
+  windows-check:
+    name: Windows Clippy Check (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            client-rune -> client-rune/target
+      # build.rs compiles the app icon with rc.exe, which a plain runner shell has no path to.
+      - name: Put the Windows resource compiler on PATH
+        shell: pwsh
+        run: |
+          $rc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\rc.exe" |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $rc) { throw "rc.exe not found in the Windows SDK" }
+          Add-Content $env:GITHUB_PATH $rc.DirectoryName
+      - name: Clippy server & client-rune on Windows
+        run: |
+          cargo clippy --locked --manifest-path server/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path client-rune/Cargo.toml --all-targets -- -D warnings

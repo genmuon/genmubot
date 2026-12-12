@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Cloud Hosting, Team Edition & Billing Support
+    url: https://genmubot.com
+    about: Questions about official cloud servers, Team/Enterprise plans, mobile companion apps, or billing.
+  - name: Discussions & Q&A
+    url: https://github.com/genmuon/genmubot/discussions
+    about: Ask usage questions, share widgets/connectors, or discuss ideas with the community.
+  - name: Security Vulnerability Report
+    url: https://github.com/genmuon/genmubot/security/advisories/new
+    about: Privately report a security vulnerability (do not open a public issue).

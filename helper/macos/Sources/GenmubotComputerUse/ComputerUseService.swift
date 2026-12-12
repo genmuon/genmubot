@@ -1,0 +1,137 @@
+import AppKit
+import ApplicationServices
+import Foundation
+
+public final class ComputerUseService {
+    private var snapshotsByApp: [String: AppSnapshot] = [:]
+    private var invalidatedSnapshotAliases: Set<String> = []
+    private var actionReadBack: Bool { actionReadBackEnabled(environment: ProcessInfo.processInfo.environment) }
+
+    public init() {}
+
+    /// An action's result reads the window back, so the app gets a beat to redraw
+    /// first. Without read-back nothing is read, so there is no wait.
+    func pauseBeforeReadBack(_ interval: TimeInterval) {
+        guard actionReadBack else {
+            return
+        }
+
+        Thread.sleep(forTimeInterval: interval)
+    }
+
+    /// The result an action returns: the after-action snapshot, or a short status
+    /// when read-back is off.
+    func actionResult(for query: String) throws -> ToolCallResult {
+        guard actionReadBack else {
+            return .text("ok")
+        }
+
+        return snapshotResult(for: try refreshSnapshot(for: query, recoveryPolicy: .readOnly))
+    }
+
+    public func listApps() -> ToolCallResult {
+        ToolCallResult.text(
+            AppDiscovery.listCatalog()
+                .map(\.renderedLine)
+                .joined(separator: "\n")
+        )
+    }
+
+    public func getAppState(
+        app query: String,
+        textLimit: SnapshotTextLimit = .defaults,
+        treeLimits: AccessibilityTreeLimits = .defaults,
+        observation: SnapshotObservationOptions = .defaults
+    ) throws -> ToolCallResult {
+        try observation.validate()
+        return snapshotResult(for: try refreshSnapshot(for: query, textLimit: textLimit, treeLimits: treeLimits, observation: observation))
+    }
+
+    func currentSnapshot(for query: String) throws -> AppSnapshot {
+        if let snapshot = snapshotsByApp[query.lowercased()] {
+            do {
+                try computerOperation.check(); try requireUsableComputerUseSession()
+            } catch {
+                snapshotsByApp.removeAll()
+                throw error
+            }
+            // Keys go to this pid, and a pid can outlive its app and come back as another one.
+            if NSRunningApplication(processIdentifier: snapshot.app.pid)?.bundleIdentifier == snapshot.app.bundleIdentifier {
+                return snapshot
+            }
+            snapshotsByApp.removeAll()
+            throw ComputerUseError.stateUnavailable("The app has closed or restarted. Call get_app_state again.")
+        }
+
+        if invalidatedSnapshotAliases.contains(query.lowercased()) {
+            throw ComputerUseError.stateUnavailable(SnapshotObservationOptions.accessibilityOmittedNote)
+        }
+        return try refreshSnapshot(for: query, recoveryPolicy: .readOnly)
+    }
+
+    @discardableResult
+    private func refreshSnapshot(
+        for query: String,
+        textLimit: SnapshotTextLimit = .defaults,
+        treeLimits: AccessibilityTreeLimits = .defaults,
+        recoveryPolicy: SnapshotRecoveryPolicy = .allowActivation,
+        observation: SnapshotObservationOptions = .defaults
+    ) throws -> AppSnapshot {
+        // Only get_app_state opens an app or a window. Actions look without: recovery runs
+        // `open`, which after an action that quit the app would bring it straight back.
+        let app = try recoveryPolicy == .allowActivation ? AppDiscovery.resolve(query) : AppDiscovery.resolveRunning(query)
+        let snapshot = try SnapshotBuilder.build(
+            for: app,
+            textLimit: textLimit,
+            treeLimits: treeLimits,
+            recoveryPolicy: recoveryPolicy,
+            observation: observation
+        )
+
+        rememberSnapshot(snapshot, for: query)
+        return snapshot
+    }
+
+    func rememberSnapshot(_ snapshot: AppSnapshot, for query: String) {
+        let app = snapshot.app
+        if !snapshot.observation.includeAX {
+            var pids: Set<Int32> = [app.pid]
+            if let previous = snapshotsByApp[query.lowercased()] { pids.insert(previous.app.pid) }
+            let aliases = snapshotsByApp.compactMap { pids.contains($0.value.app.pid) ? $0.key : nil }
+            for alias in aliases {
+                snapshotsByApp.removeValue(forKey: alias)
+                invalidatedSnapshotAliases.insert(alias)
+            }
+        }
+
+        let keys = Set([
+            query.lowercased(),
+            String(app.pid),
+            app.name.lowercased(),
+            (app.bundleIdentifier ?? "").lowercased(),
+        ].filter { !$0.isEmpty })
+
+        for key in keys {
+            snapshotsByApp[key] = snapshot
+            invalidatedSnapshotAliases.remove(key)
+        }
+
+    }
+
+    func lookupElement(snapshot: AppSnapshot, index: String) throws -> ElementRecord {
+        guard let parsedIndex = Int(index), let record = snapshot.elements[parsedIndex] else {
+            throw ComputerUseError.invalidArguments("unknown element_index '\(index)'")
+        }
+
+        return record
+    }
+
+    private func snapshotResult(for snapshot: AppSnapshot) -> ToolCallResult {
+        var content = [ToolResultContentItem.text(snapshot.renderedText)]
+        if let note = snapshot.screenshotNote { content.append(.text(note)) }
+        if let screenshotData = snapshot.screenshotData {
+            content.append(.screenshotImage(screenshotData))
+        }
+        return ToolCallResult(content: content)
+    }
+}

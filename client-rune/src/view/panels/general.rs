@@ -1,0 +1,1011 @@
+//! General preferences.
+use crate::model::{Action, State};
+use rune::{El, TextEdit, col, row, text};
+use rune_kit::{ButtonVariant, ControlSize, Kit};
+use serde_json::{Value, json};
+
+use super::{note, tr};
+pub(in crate::view) use crate::view::tabs::{choice, choices};
+
+impl State {
+    pub(crate) fn owner_avatar_saved(&mut self, avatar: String) {
+        self.boot["owner_avatar"] = if avatar.is_empty() {
+            Value::Null
+        } else {
+            Value::String(avatar)
+        };
+        clear_avatar_editor(self);
+    }
+}
+
+fn clear_avatar_editor(s: &mut State) {
+    s.edits.remove("general-avatar-open");
+    s.edits.remove("general-avatar");
+}
+
+pub fn label_font(k: &Kit) -> rune::TextStyle {
+    crate::theme::font(k, 13.0, 500.0).lh(crate::theme::line(k, 18.2))
+}
+
+pub fn label(line: &str, k: &Kit) -> El {
+    text(tr(line))
+        .font(label_font(k))
+        .color(k.c.text_base)
+        .wrap()
+}
+
+fn group(k: &Kit) -> El {
+    crate::theme::card(k)
+}
+
+fn divider(k: &Kit) -> El {
+    crate::theme::hairline(k)
+}
+
+fn setting_row(title: &str, trailing: El, k: &Kit) -> El {
+    row()
+        .w_full()
+        .min_h(32.0)
+        .px(10.0)
+        .py(3.0)
+        .gap(8.0)
+        .center_y()
+        .child(label(title, k).grow(1.0).min_w(0.0))
+        .child(trailing)
+}
+
+fn setting_row_hint(title: &str, hint: &str, trailing: El, k: &Kit) -> El {
+    row()
+        .w_full()
+        .min_h(36.0)
+        .px(10.0)
+        .py(6.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(label(title, k))
+                .child(
+                    text(tr(hint))
+                        .font(crate::theme::font(k, 12.0, 400.0))
+                        .color(k.c.text_muted)
+                        .wrap_anywhere(),
+                ),
+        )
+        .child(trailing)
+}
+
+pub(super) fn switch(
+    k: &Kit,
+    key: &str,
+    title: &str,
+    checked: bool,
+    disabled: bool,
+    change: impl Fn(&mut State) + 'static,
+) -> El {
+    crate::theme::Toggle::new(checked)
+        .label(tr(title))
+        .hide_label()
+        .disabled(disabled)
+        .on_toggle(change)
+        .build(k)
+        .key(key)
+}
+
+fn machine(s: &State) -> &Value {
+    s.panel_cache.get("/settings").unwrap_or(&s.panel_data)
+}
+
+fn is_open(s: &State, key: &str) -> bool {
+    s.edits.get(key).is_some_and(|edit| edit.text == "on")
+}
+
+fn toggle_open(s: &mut State, key: &str) {
+    if is_open(s, key) {
+        s.edits.remove(key);
+    } else {
+        s.edits.insert(key.to_owned(), TextEdit::new("on"));
+    }
+}
+
+pub fn current_currency(s: &State) -> &str {
+    let valid = |code: &&str| matches!(*code, "USD" | "JPY" | "CNY");
+    s.boot["currency"]
+        .as_str()
+        .filter(valid)
+        .or_else(|| machine(s)["currency"].as_str().filter(valid))
+        .unwrap_or("USD")
+}
+
+/// The display currencies; new subscriptions are paid in the one picked.
+pub(super) const CURRENCIES: [(&str, &str); 3] =
+    [("USD", "美元"), ("JPY", "日元"), ("CNY", "人民币")];
+
+pub(super) fn set_currency(s: &mut State, code: &str) {
+    s.dispatch(Action::SaveSettings(json!({ "currency": code })));
+}
+
+/// Every language in its own name, in a dropdown: fifteen don't fit a row of tabs. With `layer`
+/// it only mounts the open list there.
+pub(super) fn language_select(s: &State, k: &Kit, layer: Option<&mut Vec<El>>) -> El {
+    use genmubot_client_core::i18n::LANGUAGES;
+    let names = LANGUAGES
+        .iter()
+        .map(|(_, name)| (*name).to_owned())
+        .collect();
+    let current = LANGUAGES
+        .iter()
+        .position(|(code, _)| *code == s.language)
+        .unwrap_or_default();
+    crate::view::select_sm(
+        s,
+        k,
+        "general-language",
+        &tr("语言"),
+        names,
+        current,
+        false,
+        |s, index| s.dispatch(Action::SetLanguage(LANGUAGES[index].0.to_owned())),
+        layer,
+    )
+}
+
+pub(super) fn ask_select(s: &State, k: &Kit, layer: Option<&mut Vec<El>>) -> El {
+    use crate::view::selection_bar::{askable, asks};
+    let mut ids = vec!["ask".to_owned()];
+    let mut names = vec![tr("最常用")];
+    for bot in s.bots.iter().filter(|bot| askable(bot)) {
+        if let (Some(id), Some(name)) = (bot["id"].as_str(), bot["name"].as_str()) {
+            ids.push(format!("bot:{id}"));
+            let mut label = name.to_owned();
+            let mut n = 1;
+            while names.contains(&label) {
+                n += 1;
+                label = format!("{name} ({n})");
+            }
+            names.push(label);
+        }
+    }
+    let current = s
+        .selection_bar
+        .iter()
+        .find(|pick| asks(pick))
+        .and_then(|pick| ids.iter().position(|id| id == pick))
+        .unwrap_or_default();
+    crate::view::select_sm(
+        s,
+        k,
+        "general-selection-ask",
+        &tr("问哪个 Bot"),
+        names,
+        current,
+        false,
+        move |s, index| {
+            if let Some(pick) = s.selection_bar.iter_mut().find(|pick| asks(pick)) {
+                pick.clone_from(&ids[index]);
+            }
+        },
+        layer,
+    )
+}
+
+fn current_keep_awake(s: &State) -> bool {
+    s.boot["keep_awake"] == true
+}
+
+pub(super) fn general(s: &State, k: &Kit) -> El {
+    let machine = machine(s);
+    let currency = current_currency(s);
+    let languages = language_select(s, k, None);
+    let mut currencies = choices(k, "general-currencies", "货币");
+    for (code, name) in CURRENCIES {
+        currencies = currencies.child(choice(
+            k,
+            &format!("general-currency-{code}"),
+            &tr(name),
+            currency == code,
+            !s.ready || s.busy,
+            move |s| set_currency(s, code),
+        ));
+    }
+    let mod_label = if cfg!(target_os = "macos") {
+        "⌘ Enter"
+    } else {
+        "Ctrl Enter"
+    };
+    let send_keys = choices(k, "general-send-keys", "发送消息")
+        .child(choice(
+            k,
+            "general-send-enter",
+            "Enter",
+            s.send_key == "enter",
+            false,
+            |s| s.send_key = "enter".into(),
+        ))
+        .child(choice(
+            k,
+            "general-send-mod",
+            mod_label,
+            s.send_key == "mod",
+            false,
+            |s| s.send_key = "mod".into(),
+        ));
+    let developer_row = setting_row(
+        "开发者模式",
+        switch(
+            k,
+            "general-developer",
+            "开发者模式",
+            s.developer,
+            false,
+            |s| {
+                s.developer = !s.developer;
+                if !s.developer {
+                    crate::view::bot_pulls::dismiss(s);
+                }
+            },
+        ),
+        k,
+    );
+    let notifications = switch(
+        k,
+        "general-notifications",
+        "回复完成或需要你时通知",
+        s.notify,
+        false,
+        |s| {
+            s.notify = !s.notify;
+        },
+    );
+    let basics = group(k)
+        .key("general-preferences")
+        .child(setting_row("语言", languages, k))
+        .child(divider(k))
+        .child(setting_row("货币", currencies, k))
+        .child(divider(k))
+        .child(setting_row("发送消息", send_keys, k));
+    let mut alerts = group(k)
+        .key("general-notifications-group")
+        .child(setting_row("回复完成或需要你时通知", notifications, k));
+    if s.notify {
+        alerts = alerts.child(divider(k)).child(setting_row(
+            "通知中显示消息预览",
+            switch(
+                k,
+                "general-notification-preview",
+                "通知中显示消息预览",
+                s.notification_preview,
+                false,
+                |s| s.notification_preview = !s.notification_preview,
+            ),
+            k,
+        ));
+    }
+    // This computer's own switches, where it keeps its data and how to remove it.
+    let mut computer: Vec<El> = Vec::new();
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        computer.push(setting_row(
+            "侧边用量栏",
+            switch(
+                k,
+                "general-usage-edge",
+                "侧边用量栏",
+                s.usage_edge,
+                false,
+                |s| s.usage_edge = !s.usage_edge,
+            ),
+            k,
+        ));
+        computer.push(setting_row(
+            "灵动岛",
+            switch(
+                k,
+                "general-screen-island",
+                "灵动岛",
+                s.screen_island,
+                false,
+                |s| s.screen_island = !s.screen_island,
+            ),
+            k,
+        ));
+    }
+    if s.autostart_available {
+        let enabled = s.autostart;
+        computer.push(setting_row(
+            "开机启动",
+            switch(
+                k,
+                "general-autostart",
+                "开机启动",
+                enabled,
+                s.busy,
+                move |s| s.dispatch(Action::SetAutostart(!enabled)),
+            ),
+            k,
+        ));
+    }
+    // Power/sleep policies belong with advanced controls so daily desktop settings stay focused.
+    let mut advanced_rows = Vec::new();
+    if let (Some("macos"), Some(stay)) = (machine["os"].as_str(), s.boot["stay_online"].as_bool()) {
+        advanced_rows.push(setting_row_hint(
+            "保持主服务器在线",
+            "常驻阻止电脑休眠，让其他设备和外部消息通道随时可用",
+            switch(
+                k,
+                "general-stay-online",
+                "保持主服务器在线",
+                stay,
+                !s.ready || s.busy,
+                move |s| s.dispatch(Action::SaveSettings(json!({"stay_online": !stay}))),
+            ),
+            k,
+        ));
+    }
+    if machine["os"].as_str() == Some("macos") {
+        let keep_awake = current_keep_awake(s);
+        advanced_rows.push(setting_row_hint(
+            "运行时防止休眠",
+            "仅在有 Bot 执行任务期间阻止电脑自动睡眠",
+            switch(
+                k,
+                "general-keep-awake",
+                "运行时防止休眠",
+                keep_awake,
+                !s.ready || s.busy,
+                move |s| s.dispatch(Action::SaveSettings(json!({"keep_awake": !keep_awake}))),
+            ),
+            k,
+        ));
+    }
+    if s.crash_dir.is_some() {
+        advanced_rows.push(setting_row(
+            "发送错误报告",
+            switch(
+                k,
+                "general-crash-reports",
+                "发送错误报告",
+                s.crash_reports,
+                false,
+                crate::crashes::toggle,
+            ),
+            k,
+        ));
+    }
+    if s.usage_dir.is_some() {
+        advanced_rows.push(setting_row(
+            "发送使用统计",
+            switch(
+                k,
+                "general-usage-stats",
+                "发送使用统计",
+                s.usage_stats,
+                false,
+                crate::usage::toggle,
+            ),
+            k,
+        ));
+    }
+    let has_advanced = !advanced_rows.is_empty();
+    let mut advanced = group(k).key("general-advanced");
+    for (at, line) in advanced_rows.into_iter().enumerate() {
+        if at > 0 {
+            advanced = advanced.child(divider(k));
+        }
+        advanced = advanced.child(line);
+    }
+    // A settings section: 5pt under the heading.
+    let section = |title: &str, card: El| {
+        col()
+            .w_full()
+            .gap(5.0)
+            .child(super::extras::heading(k, title, None))
+            .child(card)
+    };
+    let mut body = col()
+        .w_full()
+        .gap(16.0)
+        .key("general-settings")
+        // The shared memory hangs just under the basics, as one section.
+        .child(section("基本", basics).child(shared_memory(k)))
+        .child(section("通知", alerts));
+    if !computer.is_empty() {
+        let mut card = group(k).key("general-machine");
+        for (at, line) in computer.into_iter().enumerate() {
+            if at > 0 {
+                card = card.child(divider(k));
+            }
+            card = card.child(line);
+        }
+        body = body.child(section("这台电脑", card));
+    }
+    let machine_loaded = s.panel_cache.get("/settings").is_some_and(Value::is_object)
+        || machine["os"].as_str().is_some()
+        || machine["currency"].as_str().is_some();
+    if !machine_loaded {
+        body = body.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    note(
+                        if s.busy {
+                            "正在读取这台电脑的设置…"
+                        } else {
+                            "尚未读取这台电脑的设置"
+                        },
+                        k,
+                    )
+                    .grow(1.0),
+                )
+                .child(
+                    crate::theme::Button::new(tr("重试"))
+                        .control_size(ControlSize::Mini)
+                        .disabled(!s.ready || s.busy)
+                        .on_press(|s: &mut State| s.dispatch(Action::ReadPanel("/settings".into())))
+                        .build(k)
+                        .key("general-machine-retry"),
+                ),
+        );
+    }
+    let developer_card = group(k).key("general-developer-group").child(developer_row);
+    let body = body.child(developer_card);
+    if !has_advanced {
+        return body;
+    }
+    let advanced_open = is_open(s, "general-advanced-open");
+    let advanced_header = row().w_full().gap(6.0).center_y().flex_wrap().child(
+        super::super::quiet_disclosure(k, "general-advanced-toggle", tr("高级设置"), advanced_open)
+            .on_press(|s: &mut State| toggle_open(s, "general-advanced-open")),
+    );
+    let advanced_section = col()
+        .w_full()
+        .gap(6.0)
+        .child(advanced_header)
+        .children(advanced_open.then_some(advanced));
+    body.child(advanced_section)
+}
+
+pub(super) fn avatars(s: &State, k: &Kit) -> El {
+    let owner_avatar = s.boot["owner_avatar"].as_str().unwrap_or("");
+    let mut avatar_actions = row().center_y().gap(4.0);
+    if !owner_avatar.is_empty() {
+        avatar_actions = avatar_actions.child(
+            crate::theme::Button::new(tr("移除"))
+                .control_size(ControlSize::Mini)
+                .variant(ButtonVariant::GhostMuted)
+                .disabled(!s.ready || s.busy)
+                .on_press(|s: &mut State| {
+                    s.dispatch(Action::SaveSettings(json!({"owner_avatar": ""})))
+                })
+                .build(k)
+                .key("general-avatar-remove"),
+        );
+    }
+    avatar_actions = avatar_actions.child(
+        crate::theme::Button::new(tr("更改"))
+            .control_size(ControlSize::Mini)
+            .disabled(!s.ready || s.busy)
+            .on_press(|s: &mut State| {
+                if is_open(s, "general-avatar-open") {
+                    clear_avatar_editor(s);
+                } else {
+                    toggle_open(s, "general-avatar-open");
+                }
+            })
+            .build(k)
+            .key("general-avatar-change"),
+    );
+    let avatar_row = row()
+        .w_full()
+        .min_h(32.0)
+        .px(10.0)
+        .py(3.0)
+        .gap(12.0)
+        .center_y()
+        .child(crate::art::owner_avatar(s, k, 24.0).radius(crate::theme::radius::SM))
+        .child(label("我的头像", k).grow(1.0))
+        .child(avatar_actions);
+    group(k)
+        .key("appearance-avatars")
+        .child(avatar_row)
+        .child(divider(k))
+        .child(setting_row(
+            "对话里显示我的头像",
+            switch(
+                k,
+                "general-owner-avatars",
+                "对话里显示我的头像",
+                s.avatars_owner,
+                false,
+                |s| s.avatars_owner = !s.avatars_owner,
+            ),
+            k,
+        ))
+        .child(divider(k))
+        .child(setting_row(
+            "对话里显示 Bot 头像",
+            switch(
+                k,
+                "general-bot-avatars",
+                "对话里显示 Bot 头像",
+                s.avatars_bot,
+                false,
+                |s| s.avatars_bot = !s.avatars_bot,
+            ),
+            k,
+        ))
+}
+
+pub(in crate::view) fn avatar_dialog(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
+    if !is_open(s, "general-avatar-open") {
+        return Vec::new();
+    }
+    let current = s.boot["owner_avatar"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .unwrap_or("🙂");
+    let chosen = s
+        .edits
+        .get("general-avatar")
+        .map_or(current, |edit| edit.text.as_str())
+        .to_owned();
+    let saved = chosen.clone();
+    let save = super::primary(
+        k,
+        "general-avatar-save",
+        "保存",
+        !s.ready || s.busy,
+        move |s| {
+            s.dispatch(Action::SaveSettings(json!({"owner_avatar": saved.clone()})));
+        },
+    );
+    let sheet = super::dialog_sheet(
+        s,
+        k,
+        "general-avatar-dialog",
+        &tr("更改我的头像"),
+        super::super::emoji_picker::embedded(
+            s,
+            k,
+            super::super::emoji_picker::Target::Owner,
+            &chosen,
+            376.0,
+            s.busy,
+        ),
+        vec![
+            super::action(
+                k,
+                "general-avatar-cancel",
+                "取消",
+                s.busy,
+                clear_avatar_editor,
+            ),
+            save,
+        ],
+        clear_avatar_editor,
+    );
+    vec![super::stacked(
+        s,
+        k,
+        sheet,
+        454.0,
+        view,
+        clear_avatar_editor,
+    )]
+}
+
+fn shared_memory(k: &Kit) -> El {
+    group(k).key("general-shared-memory").child(setting_row(
+        "共享记忆",
+        crate::theme::Button::new(tr("打开"))
+            .control_size(ControlSize::Small)
+            .on_press(|s: &mut State| crate::view::space::reveal(s, "shared"))
+            .build(k)
+            .key("general-memory-open"),
+        k,
+    ))
+}
+
+/// Which buttons the selection toolbar over selected words has: its actions, Ask Bot among them,
+/// under a preview of the bar. None, no bar.
+pub(super) fn selection_picks(s: &State, k: &Kit) -> El {
+    use crate::view::selection_bar::{ACTIONS, asks};
+    let mut picks = row().w_full().flex_wrap().gap(6.0).px(10.0).py(8.0);
+    for (id, name) in ACTIONS {
+        let on = s.selection_bar.iter().any(|pick| match id {
+            "ask" => asks(pick),
+            _ => pick == id,
+        });
+        picks = picks.child(
+            crate::view::checkbox::Checkbox::new(on)
+                .label(tr(name))
+                .on_toggle(move |s: &mut State| {
+                    let had = s.selection_bar.len();
+                    s.selection_bar.retain(|pick| match id {
+                        "ask" => !asks(pick),
+                        _ => pick != id,
+                    });
+                    if s.selection_bar.len() == had {
+                        s.selection_bar.push(id.to_owned());
+                    }
+                })
+                .build(k)
+                .key(format!("selection-pick-{id}")),
+        );
+    }
+    let mut card = group(k).key("general-selection-bar");
+    if let Some(preview) = crate::view::selection_bar::preview(s, k) {
+        card = card.child(preview).child(divider(k));
+    }
+    card = card.child(picks);
+    if s.selection_bar.iter().any(|pick| asks(pick)) {
+        card = card
+            .child(divider(k))
+            .child(setting_row("问哪个 Bot", ask_select(s, k, None), k));
+    }
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        card = card.child(divider(k)).child(setting_row(
+            "在其他应用里也显示",
+            switch(
+                k,
+                "general-selection-anywhere",
+                "在其他应用里也显示",
+                s.selection_anywhere,
+                false,
+                |s| s.selection_anywhere = !s.selection_anywhere,
+            ),
+            k,
+        ));
+        if s.selection_anywhere {
+            card = other_apps(card, s, k);
+        }
+        let shortcut = if cfg!(target_os = "macos") {
+            "Option + Shift + Space"
+        } else {
+            "Alt + Shift + Space"
+        };
+        let quick_ask_row = col()
+            .w_full()
+            .gap(2.0)
+            .child(setting_row(
+                "全局快捷键随时问",
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        crate::view::badge::badge(shortcut, crate::view::badge::Tone::Plain, k)
+                            .key("quick-ask-hotkey-badge"),
+                    )
+                    .child(switch(
+                        k,
+                        "quick-ask-hotkey-toggle",
+                        "全局快捷键随时问",
+                        s.quick_ask_hotkey,
+                        false,
+                        |s| s.quick_ask_hotkey = !s.quick_ask_hotkey,
+                    )),
+                k,
+            ))
+            .child(
+                note("随时呼出浮窗向 Bot 提问，再次按下关闭", k)
+                    .px(12.0)
+                    .pb(8.0),
+            );
+        card = card.child(divider(k)).child(quick_ask_row);
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if s.selection_anywhere && !s.selection_trusted {
+            card = card.child(divider(k)).child(setting_row(
+                "需要辅助功能权限",
+                crate::theme::Button::new(tr("打开系统权限"))
+                    .control_size(ControlSize::Small)
+                    .on_press(|_: &mut State| crate::desktop::anywhere::ask())
+                    .build(k)
+                    .key("general-selection-permission"),
+                k,
+            ));
+        }
+    }
+    card
+}
+
+/// Where the bar opens in other apps: only with ⌥ (Alt) held, or everywhere but the apps listed,
+/// each with its ✕, and Restore defaults once the list is not the one it came with.
+fn other_apps(mut card: El, s: &State, k: &Kit) -> El {
+    use crate::view::selection_bar::Rules;
+    let held = if cfg!(target_os = "macos") {
+        "按住 ⌥ 选中才显示"
+    } else {
+        "按住 Alt 选中才显示"
+    };
+    let rules = &s.selection_rules;
+    card = card.child(divider(k)).child(setting_row(
+        held,
+        switch(k, "general-selection-hold", held, rules.hold, false, |s| {
+            s.selection_rules.hold = !s.selection_rules.hold;
+        }),
+        k,
+    ));
+    if rules.hold {
+        return card;
+    }
+    let mut listed = row().w_full().flex_wrap().gap(6.0).px(10.0).pb(8.0);
+    for (at, (_, name)) in rules.skipped.iter().enumerate() {
+        listed = listed.child(
+            row()
+                .key(format!("selection-skipped-{at}"))
+                .gap(2.0)
+                .pl(8.0)
+                .center_y()
+                .radius(crate::theme::radius::MD)
+                .fill(crate::theme::chosen_fill(k))
+                .child(
+                    text(name.clone())
+                        .font(crate::theme::font(k, 12.0, 400.0))
+                        .color(k.c.text_base),
+                )
+                .child(crate::view::icon_button_off(
+                    format!("selection-unskip-{at}"),
+                    genmubot_client_core::i18n::t("在{0}里也显示", &[name]),
+                    &crate::view::icons::X,
+                    24.0,
+                    k,
+                    false,
+                    move |s| {
+                        if at < s.selection_rules.skipped.len() {
+                            s.selection_rules.skipped.remove(at);
+                        }
+                    },
+                )),
+        );
+    }
+    let mut head = setting_row("不在这些应用里显示", rune::el(), k);
+    if rules.skipped != Rules::default().skipped {
+        head = setting_row(
+            "不在这些应用里显示",
+            crate::theme::Button::new(tr("恢复默认"))
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| s.selection_rules.skipped = Rules::default().skipped)
+                .build(k)
+                .key("general-selection-skip-reset"),
+            k,
+        );
+    }
+    card.child(divider(k)).child(head).child(listed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Key, KeyEvent, Mods, Runtime};
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn other_apps_list_the_apps_left_out_until_the_held_key_is_asked_for() {
+        use crate::view::market::tests::tap;
+        use crate::view::selection_bar::Rules;
+        fn card(s: &State, _: &mut rune::Cx<State>) -> El {
+            selection_picks(s, &crate::theme::kit(false)).w(420.0)
+        }
+        let s = State {
+            selection_anywhere: true,
+            selection_trusted: true,
+            ..State::default()
+        };
+        let mut rt = Runtime::new(s, card, (480.0, 1000.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        let all = Rules::default().skipped.len();
+        assert!(rt.find("general-selection-skip-reset").is_none());
+        tap(&mut rt, "selection-unskip-0");
+        assert_eq!(rt.state.selection_rules.skipped.len(), all - 1);
+        tap(&mut rt, "general-selection-skip-reset");
+        assert_eq!(rt.state.selection_rules, Rules::default());
+        tap(&mut rt, "general-selection-hold");
+        assert!(rt.state.selection_rules.hold);
+        assert!(rt.find("selection-skipped-0").is_none());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn quick_ask_hotkey_toggle_renders_flips_state_without_requiring_accessibility_permission() {
+        use crate::view::market::tests::tap;
+        fn card(s: &State, _: &mut rune::Cx<State>) -> El {
+            selection_picks(s, &crate::theme::kit(false)).w(420.0)
+        }
+        let s = State {
+            selection_anywhere: false,
+            quick_ask_hotkey: false,
+            selection_trusted: false,
+            ..State::default()
+        };
+        let mut rt = Runtime::new(s, card, (480.0, 1000.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("quick-ask-hotkey-toggle").is_some());
+        assert!(rt.find("quick-ask-hotkey-badge").is_some());
+        let expected_shortcut = if cfg!(target_os = "macos") {
+            "Option + Shift + Space"
+        } else {
+            "Alt + Shift + Space"
+        };
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.label.as_deref() == Some(expected_shortcut)),
+            "shortcut badge renders platform hotkey"
+        );
+        assert!(
+            rt.find("general-selection-permission").is_none(),
+            "permission prompt hidden while both global features are off"
+        );
+
+        tap(&mut rt, "quick-ask-hotkey-toggle");
+        assert!(rt.state.quick_ask_hotkey);
+        assert!(
+            rt.find("general-selection-permission").is_none(),
+            "native Quick-Ask hotkey does not require Accessibility permission"
+        );
+
+        tap(&mut rt, "quick-ask-hotkey-toggle");
+        assert!(!rt.state.quick_ask_hotkey);
+        assert!(rt.find("general-selection-permission").is_none());
+
+        rt.update(|s, _| s.selection_anywhere = true);
+        rt.frame(0.0);
+        assert!(
+            rt.find("general-selection-permission").is_some(),
+            "selection-anywhere still prompts for Accessibility permission when untrusted"
+        );
+    }
+
+    #[test]
+    fn shared_currency_tracks_fresh_bootstrap_instead_of_a_cached_settings_snapshot() {
+        let mut state = State::default();
+        state
+            .panel_cache
+            .insert("/settings".into(), json!({"currency":"USD"}));
+        state.boot["currency"] = json!("JPY");
+        assert_eq!(current_currency(&state), "JPY");
+        state.boot["currency"] = json!("CNY");
+        assert_eq!(current_currency(&state), "CNY");
+        state.boot["currency"] = json!("unrecognized");
+        assert_eq!(current_currency(&state), "USD");
+    }
+
+    #[test]
+    fn keep_awake_tracks_the_primary_bootstrap_instead_of_the_old_settings_cache() {
+        let mut s = State::default();
+        s.panel_cache
+            .insert("/settings".into(), json!({"os":"macos","keep_awake":false}));
+        s.boot["keep_awake"] = json!(true);
+        assert!(current_keep_awake(&s));
+        s.boot["keep_awake"] = json!(false);
+        assert!(!current_keep_awake(&s));
+        s.panel_cache
+            .insert("/settings".into(), json!({"os":"macos","keep_awake":true}));
+        s.boot["keep_awake"] = Value::Null;
+        assert!(
+            !current_keep_awake(&s),
+            "an old native DTO must never supply a fallback setting"
+        );
+    }
+
+    #[test]
+    fn the_crash_report_switch_shows_where_notes_are_kept_and_follows_its_file() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = crate::crashes::dir(home.path());
+        let mut rt = Runtime::new(
+            State {
+                ready: true,
+                fixture: true,
+                crash_dir: Some(dir.clone()),
+                ..State::default()
+            },
+            |s, _| general(s, &crate::theme::for_state(s)),
+            (540.0, 1400.0),
+            Env::new(false, 1.0),
+        );
+        rt.settle_all();
+        rt.frame(0.0);
+        // Advanced settings start collapsed so everyday controls stay front and center.
+        assert!(rt.find("general-crash-reports").is_none());
+        let (tx, ty) = rt.find("general-advanced-toggle").unwrap();
+        rt.pointer_down(tx, ty);
+        rt.pointer_up(tx, ty);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let initial = rt.state.crash_reports;
+        let (x, y) = rt.find("general-crash-reports").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.crash_reports, !initial);
+        assert_eq!(crate::crashes::enabled(&dir), !initial);
+        let (x, y) = rt.find("general-crash-reports").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.crash_reports, initial);
+        assert_eq!(crate::crashes::enabled(&dir), initial);
+        // A phone, or a scene with no profile, keeps no notes and shows no switch.
+        rt.update(|s, _| s.crash_dir = None);
+        rt.frame(0.0);
+        assert!(rt.find("general-crash-reports").is_none());
+    }
+
+    fn press(rt: &mut Runtime<State>, key: Key) -> String {
+        rt.key(KeyEvent {
+            key,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        rt.elements()
+            .into_iter()
+            .find(|item| item.focused)
+            .and_then(|item| item.key)
+            .unwrap()
+    }
+
+    #[test]
+    fn owner_avatar_acknowledgment_updates_the_workbench_and_closes_the_editor() {
+        let mut s = State::default();
+        s.edits
+            .insert("general-avatar-open".into(), TextEdit::new("on"));
+        s.edits.insert("general-avatar".into(), TextEdit::new("🤖"));
+        s.owner_avatar_saved("🤖".into());
+        assert_eq!(s.boot["owner_avatar"], "🤖");
+        assert!(!is_open(&s, "general-avatar-open"));
+        assert!(!s.edits.contains_key("general-avatar"));
+        s.owner_avatar_saved(String::new());
+        assert!(s.boot["owner_avatar"].is_null());
+    }
+
+    #[test]
+    fn general_settings_tabs_roam_and_take_one_tab_stop_per_group() {
+        let mut rt = Runtime::new(
+            State {
+                ready: true,
+                fixture: true,
+                language: "ja".into(),
+                send_key: "mod".into(),
+                ..State::default()
+            },
+            |s, _| general(s, &crate::theme::for_state(s)),
+            (540.0, 800.0),
+            Env::new(false, 1.0),
+        );
+        // The controls stay in the Tab order with macOS Keyboard Navigation off.
+        rt.set_full_keyboard_access(false);
+        rt.frame(0.0);
+        let language = rt
+            .elements()
+            .into_iter()
+            .find(|item| item.key.as_deref() == Some("general-language-trigger"))
+            .unwrap();
+        assert_eq!(language.role, "combobox");
+        // Like a native pop-up button, the language menu joins the Tab order only with
+        // Keyboard Navigation on.
+        assert_eq!(press(&mut rt, Key::Tab), "general-currency-USD");
+        assert_eq!(press(&mut rt, Key::End), "general-currency-CNY");
+        assert!(matches!(
+            rt.state.actions.last(),
+            Some(Action::SaveSettings(payload)) if payload["currency"] == "CNY"
+        ));
+        assert_eq!(press(&mut rt, Key::Tab), "general-send-mod");
+        assert_eq!(press(&mut rt, Key::Home), "general-send-enter");
+        assert_eq!(rt.state.send_key, "enter");
+        assert_eq!(press(&mut rt, Key::Enter), "general-send-enter");
+        rt.update(|s, _| s.busy = true);
+        rt.frame(0.0);
+        assert!(rt.elements().iter().all(|item| {
+            !item
+                .key
+                .as_deref()
+                .is_some_and(|key| key.starts_with("general-currency-"))
+                || !item.focusable
+        }));
+    }
+}

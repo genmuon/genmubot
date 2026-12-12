@@ -1,0 +1,242 @@
+//! Parse five-field cron schedules and find their next local-time occurrence.
+
+#[cfg(windows)]
+unsafe extern "C" {
+    fn _mktime64(time: *mut libc::tm) -> i64;
+}
+pub(super) struct Cron {
+    minute: u64,
+    hour: u64,
+    day: u64,
+    month: u64,
+    weekday: u64,
+    any_day: bool,
+    any_weekday: bool,
+}
+fn field(text: &str, low: u32, high: u32) -> Result<u64, String> {
+    let invalid = || format!("Invalid schedule field: {text}");
+    let mut bits = 0u64;
+    for part in text.split(',') {
+        let (range, step) = match part.split_once('/') {
+            Some((range, step)) => (range, step.parse::<u32>().map_err(|_| invalid())?),
+            None => (part, 1),
+        };
+        let (start, end) = if range == "*" {
+            (low, high)
+        } else if let Some((a, b)) = range.split_once('-') {
+            (
+                a.parse().map_err(|_| invalid())?,
+                b.parse().map_err(|_| invalid())?,
+            )
+        } else {
+            let single = range.parse().map_err(|_| invalid())?;
+            (single, if part.contains('/') { high } else { single })
+        };
+        if step == 0 || start < low || end > high || start > end {
+            return Err(invalid());
+        }
+        for value in (start..=end).step_by(step as usize) {
+            bits |= 1 << value;
+        }
+    }
+    Ok(bits)
+}
+pub(super) fn parse(schedule: &str) -> Result<Cron, String> {
+    let parts: Vec<&str> = schedule.split_whitespace().collect();
+    let [minute, hour, day, month, weekday] = parts[..] else {
+        return Err("A schedule has five fields: minute hour day month weekday".into());
+    };
+    let mut weekdays = field(weekday, 0, 7)?;
+    if weekdays & (1 << 7) != 0 {
+        weekdays |= 1; // Cron accepts both 0 and 7 for Sunday.
+    }
+    Ok(Cron {
+        minute: field(minute, 0, 59)?,
+        hour: field(hour, 0, 23)?,
+        day: field(day, 1, 31)?,
+        month: field(month, 1, 12)?,
+        weekday: weekdays,
+        // As in crontab(5): a field starting with * doesn't restrict the other one.
+        any_day: day.starts_with('*'),
+        any_weekday: weekday.starts_with('*'),
+    })
+}
+fn local(epoch: i64) -> libc::tm {
+    // SAFETY: libc::tm is a plain C struct (a null tm_zone is fine), so zeroed is valid; both
+    // pointers refer to live locals, and the reentrant _r/_s variants keep no shared state.
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        let time = epoch as libc::time_t;
+        #[cfg(unix)]
+        libc::localtime_r(&time, &mut tm);
+        #[cfg(windows)]
+        libc::localtime_s(&mut tm, &time);
+        tm
+    }
+}
+/// `YYYY-MM-DD HH:MM` in this machine's time zone, as an epoch.
+pub fn at(text: &str) -> Result<i64, String> {
+    let invalid = || "Write the time as YYYY-MM-DD HH:MM, in this computer's time zone".to_owned();
+    let (date, time) = text.trim().split_once(' ').ok_or_else(invalid)?;
+    let number = |part: Option<&str>| {
+        part.and_then(|v| v.trim().parse::<i32>().ok())
+            .ok_or_else(invalid)
+    };
+    let mut d = date.split('-');
+    let mut t = time.split(':');
+    let (year, month, day) = (number(d.next())?, number(d.next())?, number(d.next())?);
+    let (hour, minute) = (number(t.next())?, number(t.next())?);
+    if d.next().is_some()
+        || t.next().is_some()
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+    {
+        return Err(invalid());
+    }
+    // SAFETY: libc::tm is a plain C struct, so zeroed is valid; mktime only reads and normalizes
+    // the local `tm` it is handed.
+    let epoch = unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        (
+            tm.tm_year,
+            tm.tm_mon,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_isdst,
+        ) = (year - 1900, month - 1, day, hour, minute, -1);
+        #[cfg(unix)]
+        let epoch = libc::mktime(&mut tm) as i64;
+        #[cfg(windows)]
+        let epoch = _mktime64(&mut tm);
+        epoch
+    };
+    // mktime normalizes invalid dates and times skipped by a clock change.
+    let back = local(epoch);
+    if (
+        back.tm_year,
+        back.tm_mon,
+        back.tm_mday,
+        back.tm_hour,
+        back.tm_min,
+    ) != (year - 1900, month - 1, day, hour, minute)
+    {
+        return Err(invalid());
+    }
+    Ok(epoch)
+}
+pub(super) fn clock(epoch: i64) -> String {
+    let t = local(epoch);
+    format!(
+        "{}月{}日 {:02}:{:02}",
+        t.tm_mon + 1,
+        t.tm_mday,
+        t.tm_hour,
+        t.tm_min
+    )
+}
+fn days_in_month(year: i32, month: i32) -> i32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 31,
+    }
+}
+impl Cron {
+    fn date_matches(&self, t: &libc::tm) -> bool {
+        let has = |bits: u64, value: i32| bits & (1 << value) != 0;
+        let day = has(self.day, t.tm_mday);
+        let weekday = has(self.weekday, t.tm_wday);
+        // Standard cron: when both are restricted, either one matching is enough.
+        if self.any_day || self.any_weekday {
+            day && weekday
+        } else {
+            day || weekday
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn matches(&self, t: &libc::tm) -> bool {
+        let has = |bits: u64, value: i32| bits & (1 << value) != 0;
+        has(self.minute, t.tm_min)
+            && has(self.hour, t.tm_hour)
+            && has(self.month, t.tm_mon + 1)
+            && self.date_matches(t)
+    }
+    /// Skips non-matching months, days, and hours with DST-safe margins and probes so even
+    /// impossible schedules like `0 0 31 2 *` fail in a fraction of a millisecond.
+    fn next_after(&self, epoch: i64) -> Option<i64> {
+        let has = |bits: u64, value: i32| bits & (1 << value) != 0;
+        let start = epoch - epoch.rem_euclid(60) + 60;
+        let limit = start + 1500 * 24 * 60 * 60;
+        let mut t = start;
+        while t < limit {
+            let tm = local(t);
+            if !has(self.month, tm.tm_mon + 1) {
+                let rem_days =
+                    (days_in_month(tm.tm_year + 1900, tm.tm_mon + 1) - tm.tm_mday).max(0) as i64;
+                let rem = rem_days * 86400
+                    + (23 - tm.tm_hour as i64) * 3600
+                    + (60 - tm.tm_min as i64) * 60;
+                t += if rem > 7200 {
+                    rem - 7200
+                } else {
+                    [3600, 600]
+                        .into_iter()
+                        .find(|&step| {
+                            let next = local(t + step);
+                            (next.tm_year, next.tm_mon) == (tm.tm_year, tm.tm_mon)
+                        })
+                        .unwrap_or(60)
+                };
+                continue;
+            }
+            if !self.date_matches(&tm) {
+                let rem = (23 - tm.tm_hour as i64) * 3600 + (60 - tm.tm_min as i64) * 60;
+                t += if rem > 7200 {
+                    rem - 7200
+                } else {
+                    [3600, 600]
+                        .into_iter()
+                        .find(|&step| {
+                            let next = local(t + step);
+                            (next.tm_year, next.tm_mon, next.tm_mday)
+                                == (tm.tm_year, tm.tm_mon, tm.tm_mday)
+                        })
+                        .unwrap_or(60)
+                };
+                continue;
+            }
+            if !has(self.hour, tm.tm_hour) {
+                t += [1800, 600]
+                    .into_iter()
+                    .find(|&step| {
+                        let next = local(t + step);
+                        (next.tm_year, next.tm_mon, next.tm_mday, next.tm_hour)
+                            == (tm.tm_year, tm.tm_mon, tm.tm_mday, tm.tm_hour)
+                    })
+                    .unwrap_or(60);
+                continue;
+            }
+            if !has(self.minute, tm.tm_min) {
+                t += 60;
+                continue;
+            }
+            return Some(t);
+        }
+        None
+    }
+}
+pub fn next_after(schedule: &str, epoch: i64) -> Result<i64, String> {
+    parse(schedule)?
+        .next_after(epoch)
+        .ok_or_else(|| "This schedule never fires".into())
+}

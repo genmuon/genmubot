@@ -1,0 +1,30 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          NOTES=$(printf 'Official signed macOS / Windows / Linux installers and optional Cloud Hosting are available at https://genmubot.com.\n\nTo build from source, see [README.md](https://github.com/genmuon/genmubot/blob/%s/README.md).' "${TAG}")
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists"
+          else
+            gh release create "${TAG}" \
+              --title "Genmubot ${TAG}" \
+              --generate-notes \
+              --notes "${NOTES}"
+          fi

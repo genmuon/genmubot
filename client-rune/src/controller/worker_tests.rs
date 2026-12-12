@@ -1,0 +1,763 @@
+use super::*;
+
+#[test]
+fn parse_search_results_supports_legacy_and_unified_responses() {
+    let legacy = json!({
+        "hits": [{"entry_id": 9, "bot_id": "alpha", "text": "hello", "from": "user", "thread": null}]
+    });
+    let parsed = parse_search_results(legacy).expect("legacy payload");
+    assert_eq!(parsed.chat.len(), 1);
+    assert!(parsed.space.is_empty());
+    assert!(parsed.memory.is_empty());
+    assert!(parsed.widgets.is_empty());
+
+    let unified = json!({
+        "hits": [{"entry_id": 1, "bot_id": "alpha", "bot": "A", "from": "bot", "text": "hi", "created_at": "2026-01-01", "thread": "t1"}],
+        "space": [{"path": "mine/notes.md", "name": "notes.md", "kind": "file", "scope": "mine", "snippet": "hello"}],
+        "memory": [{"kind": "shared_memory", "bot_id": null, "bot": null, "name": "共享记忆", "path": "shared", "snippet": "shared"}],
+        "widgets": [{"id": "w1", "name": "行情", "emoji": "📈", "kind": null, "bot_id": "alpha"}]
+    });
+    let parsed = parse_search_results(unified).expect("unified payload");
+    assert_eq!(parsed.chat.len(), 1);
+    assert_eq!(parsed.space.len(), 1);
+    assert_eq!(parsed.space[0].path, "mine/notes.md");
+    assert_eq!(parsed.memory.len(), 1);
+    assert_eq!(parsed.memory[0].kind, "shared_memory");
+    assert_eq!(parsed.widgets.len(), 1);
+    assert_eq!(parsed.widgets[0].id, "w1");
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[test]
+fn cli_confirmation_change_refreshes_the_provider_panel_without_changing_the_stage() {
+    let setup = json!({"cli_jobs":[{"id":"job","stage":"signing_in"}]});
+    let mut confirming = setup.clone();
+    confirming["cli_jobs"][0]["confirming"] = true.into();
+    assert_ne!(cli_stages(&setup), cli_stages(&confirming));
+    confirming["cli_jobs"][0]["confirming"] = false.into();
+    assert_eq!(cli_stages(&setup), cli_stages(&confirming));
+}
+
+#[test]
+fn memory_history_reads_are_session_scoped() {
+    assert!(plain_read("/memory/history?scope=shared"));
+    assert!(plain_read_is_scoped("/memory/history?scope=shared"));
+    assert!(plain_read_is_scoped(
+        "/memory/history?scope=bot%3Amain%3AMEMORY.md"
+    ));
+}
+
+#[test]
+fn nothing_is_swapped_or_installed_under_a_payment() {
+    let control = super::super::lifecycle::Control::default();
+    control.offer_backend("next".into());
+    control.hold_for_payment(true);
+    assert!(Retirement::offered(&control).is_none());
+    control.hold_for_payment(false);
+    assert!(matches!(
+        Retirement::offered(&control),
+        Some(Retirement::HotBackend(_))
+    ));
+}
+
+#[test]
+fn an_entry_refusal_is_known_by_its_code_and_an_older_entry_by_its_words() {
+    let out = ("team_signed_out", "请先登录团队账号");
+    // Whatever the words became after a rewording or in another language.
+    assert!(refused("Sign in again", Some(out.0), out.0, out.1));
+    assert!(!refused("x", Some("workbench_refused"), out.0, out.1));
+    let old = genmubot_client_core::i18n::t_server(out.1);
+    assert!(refused(&old, None, out.0, out.1));
+    assert!(!refused("连不上 Genmubot", None, out.0, out.1));
+    let no_seat = genmubot_client_core::i18n::t_server("这个团队子账号没有有效席位");
+    assert!(team_out(&no_seat, None, true) && !team_out(&no_seat, None, false));
+    assert!(team_out(&old, None, false));
+}
+
+#[test]
+fn remote_codex_setup_follows_initial_and_mid_login_read_errors_until_done() {
+    let now = Instant::now();
+    let mut watch = CliStatusWatch::default();
+    let node = "/providers?computer=demo";
+    let offline = Err("temporary tunnel timeout".into());
+    watch.select(node);
+    watch.started(node, &json!({"job":"fixture"}), now);
+    assert!(watch.due(now));
+
+    // An explicit providers read can fail before any busy response was received.
+    watch.observed(&offline, now);
+    assert!(!watch.due(now));
+    let later = now + CliStatusWatch::RETRY;
+    assert!(watch.due(later));
+    watch.observed(
+        &Ok(json!({"cli_jobs":[{"provider":"codex","id":"fixture","stage":"signing_in"}]})),
+        later,
+    );
+    assert!(watch.due(later));
+
+    // The background refresh uses the same observer, not "no response means done".
+    watch.observed(&offline, later);
+    let done = later + CliStatusWatch::RETRY;
+    assert!(watch.due(done));
+    watch.observed(
+        &Ok(json!({
+            "cli_jobs":[{"provider":"codex","id":"fixture","stage":"done"}],
+            "providers":[{"id":"codex","signed_in":true}],
+        })),
+        done,
+    );
+    assert!(!watch.due(done));
+}
+
+#[test]
+fn remote_cli_watch_is_bounded_and_does_not_follow_another_computer() {
+    let now = Instant::now();
+    let mut watch = CliStatusWatch::default();
+    let node = "/providers?computer=demo";
+    let other = "/providers?computer=other";
+    watch.select(node);
+    watch.started("/providers", &json!({"job":"local"}), now);
+    assert!(!watch.due(now));
+    watch.started(node, &json!({"job":"remote"}), now);
+    assert!(watch.due(now));
+    watch.select(other);
+    watch.started(node, &json!({"job":"old node"}), now);
+    assert!(!watch.due(now));
+
+    watch.started(other, &json!({"job":"new node"}), now);
+    let expired = now + CliStatusWatch::REMOTE_LIMIT;
+    let still_busy = Ok(json!({"cli_jobs":[{"stage":"signing_in"}]}));
+    watch.observed(&still_busy, expired - Duration::from_secs(1));
+    assert!(!watch.due(expired));
+    watch.observed(&Err("offline".into()), expired);
+    assert!(!watch.due(expired));
+}
+
+#[test]
+fn local_cli_terminal_stage_retries_a_failed_provider_read_without_a_second_stage_change() {
+    let now = Instant::now();
+    let mut watch = CliStatusWatch::default();
+    watch.bootstrap_changed(now);
+    watch.observed(&Err("temporary local timeout".into()), now);
+    assert!(!watch.due(now));
+    let later = now + CliStatusWatch::RETRY;
+    assert!(watch.due(later));
+    watch.observed(
+        &Ok(json!({"providers":[{"id":"codex","signed_in":true}]})),
+        later,
+    );
+    assert!(!watch.due(later));
+    watch.bootstrap_changed(later);
+    let expired = later + CliStatusWatch::LOCAL_LIMIT;
+    watch.observed(&Err("still unavailable".into()), expired);
+    assert!(!watch.due(expired));
+}
+
+/// Across the whole client: every page any view reads by a constant or a literal reaches the
+/// backend through one of the worker's arms, not the "page not connected yet" fallback.
+/// A constant resolves in its own file, else in the files named like the module it is read
+/// through, else under every value a constant of that name holds.
+#[test]
+fn every_constant_page_read_anywhere_is_wired_up() {
+    fn sources(dir: &std::path::Path, all: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                sources(&path, all);
+            } else if path.extension().is_some_and(|e| e == "rs")
+                && !path.to_string_lossy().contains("tests")
+            {
+                let text = std::fs::read_to_string(&path).unwrap();
+                all.push((path.to_string_lossy().into_owned(), text));
+            }
+        }
+    }
+    let wired = |path: &str| {
+        crate::view::connector_widget::reads(path)
+            || async_panel_read(path)
+            || usage_read(path)
+            || plain_read(path)
+    };
+    let mut all = vec![];
+    sources(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut all,
+    );
+    let values = |text: &str, name: &str| -> Vec<String> {
+        text.split(&format!("const {name}: &str = \""))
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next())
+            .filter(|value| value.starts_with('/'))
+            .map(str::to_owned)
+            .collect()
+    };
+    let (mut constants, mut literals) = (0, 0);
+    for (file, text) in &all {
+        for read in text.split("Action::ReadPanel(").skip(1) {
+            let read = read.trim_start();
+            if let Some(literal) = read.strip_prefix('"').filter(|l| l.starts_with('/')) {
+                let path = literal.split('"').next().unwrap();
+                literals += 1;
+                assert!(wired(path), "{file}: {path}");
+                continue;
+            }
+            let Some(named) = read
+                .split(".into()")
+                .next()
+                .filter(|named| named.len() < 80 && !named.contains(['(', ' ', '\n']))
+            else {
+                continue;
+            };
+            let mut parts = named.rsplit("::");
+            let name = parts.next().unwrap();
+            if !name
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b == b'_' || b.is_ascii_digit())
+            {
+                continue;
+            }
+            // Read through its module, or imported by `use …::NAME;`, or this file's own.
+            let imported = || {
+                text.lines().find_map(|line| {
+                    line.trim()
+                        .strip_prefix("use ")?
+                        .strip_suffix(&format!("::{name};"))?
+                        .rsplit("::")
+                        .next()
+                })
+            };
+            let module = parts
+                .next()
+                .or_else(imported)
+                .and_then(|module| match module {
+                    // The file's folder is the module above it.
+                    "super" => std::path::Path::new(file).parent()?.file_name()?.to_str(),
+                    "self" | "crate" => None,
+                    module => Some(module),
+                });
+            let mut found = match module {
+                None => values(text, name),
+                Some(module) => all
+                    .iter()
+                    .filter(|(other, _)| {
+                        other.ends_with(&format!("/{module}.rs"))
+                            || other.ends_with(&format!("/{module}/mod.rs"))
+                    })
+                    .flat_map(|(_, other)| values(other, name))
+                    .collect(),
+            };
+            if found.is_empty() {
+                found = all
+                    .iter()
+                    .flat_map(|(_, other)| values(other, name))
+                    .collect();
+            }
+            for path in found {
+                constants += 1;
+                assert!(wired(&path), "{file}: {named} = {path}");
+            }
+        }
+    }
+    assert!(
+        constants >= 20 && literals >= 3,
+        "{constants} constants, {literals} literals"
+    );
+}
+
+fn page(entries: Value, tasks: Value, cursor: i64) -> Value {
+    json!({"entries":entries,"tasks":tasks,"next_cursor":cursor,"has_more":false,"actions":[],"threads":[],"reactions":[]})
+}
+
+fn merge_page(chat: &mut Chat, entries: Value, tasks: Value, cursor: i64) {
+    chat.merge(page(entries, tasks, cursor), false).unwrap();
+}
+
+fn chat_with(entries: Value, tasks: Value, cursor: i64) -> Chat {
+    let mut chat = Chat::default();
+    merge_page(&mut chat, entries, tasks, cursor);
+    chat
+}
+#[test]
+fn a_chat_switched_back_to_shows_at_once_and_reads_on_from_where_it_was() {
+    let mut cache = ChatCache::default();
+    cache.update(
+        Some(1),
+        &json!({"owner":"account","primary":"workbench"}),
+        &[json!({"id":"alpha"}), json!({"id":"beta"})],
+        Some("alpha"),
+    );
+    let mut chat = chat_with(json!([{"id":7,"task_id":"t"}]), json!([]), 7);
+    cache.park(1, &mut chat, Some("alpha"), &None);
+    assert!(chat.body.is_null(), "the next Bot starts from nothing");
+    // A chat never read is not kept.
+    cache.park(1, &mut chat, Some("beta"), &None);
+    assert_eq!(cache.parked.len(), 1);
+    let shown = std::cell::RefCell::new(Vec::new());
+    let emit = |event| shown.borrow_mut().push(event);
+    let other = cache.unpark(1, "alpha", &Some("tab".into()), 3, &emit);
+    assert!(other.body.is_null() && shown.borrow().is_empty());
+    let back = cache.unpark(1, "alpha", &None, 4, &emit);
+    assert_eq!(back.cursor, 7);
+    assert!(cache.parked.is_empty());
+    let shown = shown.into_inner();
+    let [
+        Event::ChatPrepared {
+            view,
+            bot,
+            prepared,
+            ..
+        },
+    ] = shown.as_slice()
+    else {
+        panic!("one chat shown");
+    };
+    assert_eq!((*view, bot.as_str()), (4, "alpha"));
+    assert_eq!(prepared.entries[0]["id"], 7);
+}
+
+#[test]
+fn parked_chats_are_discarded_when_the_session_account_or_workbench_changes() {
+    let bots = [json!({"id":"alpha"})];
+    let original = json!({"owner":"account","primary":"workbench"});
+    for (session, boot) in [
+        (2, original.clone()),
+        (1, json!({"owner":"other","primary":"workbench"})),
+        (1, json!({"owner":"account","primary":"other"})),
+        (
+            1,
+            json!({"owner":"account","primary":"workbench","team":{"admin":false}}),
+        ),
+    ] {
+        let mut cache = ChatCache::default();
+        cache.update(Some(1), &original, &bots, Some("alpha"));
+        let mut chat = chat_with(json!([{"id":7}]), json!([]), 7);
+        cache.park(1, &mut chat, Some("alpha"), &None);
+        assert_eq!(cache.parked.len(), 1);
+        let emit = |_| panic!("another authorization scope cannot see the parked chat");
+        assert_eq!(cache.unpark(2, "alpha", &None, 1, &emit).cursor, 0);
+        assert!(cache.update(Some(session), &boot, &bots, Some("alpha")));
+        assert!(cache.parked.is_empty());
+        let chat = cache.unpark(session, "alpha", &None, 2, &emit);
+        assert!(chat.body.is_null() && chat.cursor == 0);
+    }
+}
+
+#[test]
+fn team_or_unknown_chats_are_never_parked() {
+    for (boot, bot) in [
+        (
+            json!({"owner":"account","primary":"workbench","team":{"admin":false}}),
+            json!({"id":"alpha"}),
+        ),
+        (
+            json!({"owner":"team:company/user","primary":"workbench"}),
+            json!({"id":"alpha"}),
+        ),
+        (
+            json!({"owner":"account","primary":"workbench"}),
+            json!({"id":"alpha","team":{"private":false,"role":"member"}}),
+        ),
+        (
+            json!({"owner":"account","primary":"workbench"}),
+            json!({"id":"different-bot"}),
+        ),
+    ] {
+        let mut cache = ChatCache::default();
+        cache.update(Some(1), &boot, &[bot], Some("alpha"));
+        let mut chat = chat_with(json!([{"id":7}]), json!([]), 7);
+        cache.park(1, &mut chat, Some("alpha"), &None);
+        assert!(cache.parked.is_empty());
+        let back = cache.unpark(1, "alpha", &None, 2, &|_| panic!("not a verified chat"));
+        assert!(back.body.is_null() && back.cursor == 0);
+    }
+}
+
+#[test]
+fn changed_team_role_or_privacy_invalidates_the_open_chat() {
+    let boot = json!({"owner":"account","primary":"workbench","team":{"admin":false}});
+    let mut cache = ChatCache::default();
+    let mut bots = [json!({"id":"alpha","team":{"private":false,"role":"head"}})];
+    cache.update(Some(1), &boot, &bots, Some("alpha"));
+    assert!(!cache.update(Some(1), &boot, &bots, Some("alpha")));
+    bots[0]["team"]["private"] = json!(true);
+    assert!(cache.update(Some(1), &boot, &bots, Some("alpha")));
+    bots[0]["team"]["role"] = json!("member");
+    assert!(cache.update(Some(1), &boot, &bots, Some("alpha")));
+    assert!(cache.update(Some(1), &boot, &[], Some("alpha")));
+}
+
+#[test]
+fn incremental_task_snapshots_update_existing_rows_without_duplicates() {
+    let mut chat = chat_with(
+        json!([{"id":10,"task_id":"t"}]),
+        json!([{"id":"t","status":"running"}]),
+        10,
+    );
+    merge_page(
+        &mut chat,
+        json!([{"id":10,"task_id":"t"},{"id":11,"task_id":"t"}]),
+        json!([{"id":"t","status":"completed"}]),
+        11,
+    );
+    let body = chat.snapshot("b", None, false);
+    assert_eq!(body["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(body["entries"][0]["task"]["status"], "completed");
+    assert_eq!(body["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(chat.cursor, 11);
+    // Underlying `Chat.entries` never duplicates `task` payloads onto each entry.
+    assert!(chat.entries.iter().all(|entry| entry.get("task").is_none()));
+}
+
+#[test]
+fn deduplicated_chat_prepare_matches_embedded_task_output_and_parks_bounded_entries() {
+    let mut chat = Chat::default();
+    let entries: Vec<Value> = (1..=260)
+        .map(|i| {
+            json!({
+                "id": i,
+                "task_id": format!("t-{}", i / 20),
+                "kind": if i % 2 == 1 { "user_message" } else { "assistant_message" },
+                "content": format!("msg-{i}"),
+            })
+        })
+        .collect();
+    let tasks: Vec<Value> = (0..=13)
+        .map(|t| {
+            json!({
+                "id": format!("t-{t}"),
+                "bot_id": "alpha",
+                "status": if t == 13 { "running" } else { "completed" },
+            })
+        })
+        .collect();
+    chat.merge(page(json!(entries), json!(tasks), 260), false)
+        .unwrap();
+    assert!(chat.entries.iter().all(|entry| entry.get("task").is_none()));
+
+    let prepared = chat.prepare("alpha", None, false);
+    let embedded = crate::controller::prepare_chat_from_body(chat.snapshot("alpha", None, false));
+    assert_eq!(prepared.messages, embedded.messages);
+    assert_eq!(prepared.ui_fingerprint, embedded.ui_fingerprint);
+
+    // ChatCache caps parked chats at MAX_PARKED (4) and trims parked entries to MAX_PARKED_ENTRIES (200).
+    let mut cache = ChatCache::default();
+    let boot = json!({"owner": "u1", "primary": "p1"});
+    let bots: Vec<Value> = (0..6).map(|i| json!({"id": format!("bot-{i}")})).collect();
+    cache.update(Some(1), &boot, &bots, Some("bot-0"));
+
+    cache.park(1, &mut chat, Some("bot-0"), &None);
+    let parked_zero = cache.parked.get(&("bot-0".into(), None)).unwrap();
+    assert_eq!(parked_zero.entries.len(), MAX_PARKED_ENTRIES);
+    assert!(parked_zero.older);
+    assert_eq!(parked_zero.entries[0]["id"], 61);
+    assert_eq!(parked_zero.entries.last().unwrap()["id"], 260);
+    // Stale completed tasks only referenced by trimmed entries are pruned.
+    assert!(!parked_zero.tasks.contains_key("t-0"));
+    assert!(parked_zero.tasks.contains_key("t-13"));
+
+    for i in 1..6 {
+        let mut c = chat_with(json!([{"id": i, "task_id": "t"}]), json!([]), i);
+        cache.park(1, &mut c, Some(&format!("bot-{i}")), &None);
+    }
+    assert_eq!(cache.parked.len(), MAX_PARKED);
+    assert!(!cache.parked.contains_key(&("bot-0".into(), None)));
+    assert!(!cache.parked.contains_key(&("bot-1".into(), None)));
+    assert!(cache.parked.contains_key(&("bot-2".into(), None)));
+    assert!(cache.parked.contains_key(&("bot-5".into(), None)));
+}
+#[test]
+fn evict_thread_drops_closed_parked_chat_and_prunes_sibling_thread_lists() {
+    let mut cache = ChatCache::default();
+    let boot = json!({"owner": "u1", "primary": "p1"});
+    let bots = vec![json!({"id": "alpha"}), json!({"id": "beta"})];
+    cache.update(Some(1), &boot, &bots, Some("alpha"));
+
+    let mut alpha_main = chat_with(json!([]), json!([]), 1);
+    alpha_main.body["threads"] = json!([{"id": "t1"}, {"id": "t2"}]);
+    let mut alpha_t1 = chat_with(json!([{"id": 2, "task_id": "a"}]), json!([]), 2);
+    alpha_t1.body["threads"] = json!([{"id": "t1"}, {"id": "t2"}]);
+    let mut beta_t1 = chat_with(json!([{"id": 3, "task_id": "b"}]), json!([]), 3);
+    beta_t1.body["threads"] = json!([{"id": "t1"}]);
+
+    cache.park(1, &mut alpha_main, Some("alpha"), &None);
+    cache.park(1, &mut alpha_t1, Some("alpha"), &Some("t1".into()));
+    cache.park(1, &mut beta_t1, Some("beta"), &Some("t1".into()));
+
+    cache.evict_thread("alpha", "t1");
+
+    assert!(
+        !cache
+            .parked
+            .contains_key(&("alpha".into(), Some("t1".into())))
+    );
+    assert!(
+        cache
+            .parked
+            .contains_key(&("beta".into(), Some("t1".into())))
+    );
+    let main_threads = cache.parked[&("alpha".into(), None)].body["threads"]
+        .as_array()
+        .unwrap();
+    assert_eq!(main_threads, &vec![json!({"id": "t2"})]);
+    let beta_threads = cache.parked[&("beta".into(), Some("t1".into()))].body["threads"]
+        .as_array()
+        .unwrap();
+    assert_eq!(beta_threads, &vec![json!({"id": "t1"})]);
+}
+#[test]
+fn older_pages_preserve_live_cards_tabs_reactions_and_forward_cursor() {
+    let mut chat = Chat::default();
+    let mut latest = page(json!([{"id":30,"task_id":"current"}]), json!([]), 30);
+    latest["older"] = true.into();
+    latest["actions"] = json!([{"id":"live","payload_hash":"latest"}]);
+    latest["threads"] = json!([{"id":"live-tab"}]);
+    latest["reactions"] = json!([{"entry":30,"emoji":"👍"}]);
+    chat.merge(latest, false).unwrap();
+    chat.merge(page(json!([{"id":2,"task_id":"old"}]), json!([]), 2), true)
+        .unwrap();
+    let body = chat.snapshot("b", None, false);
+    assert_eq!(body["entries"][0]["id"], 2);
+    assert_eq!(body["entries"][1]["id"], 30);
+    assert_eq!(body["next_cursor"], 30);
+    assert_eq!(body["actions"][0]["payload_hash"], "latest");
+    assert_eq!(body["threads"][0]["id"], "live-tab");
+    assert_eq!(body["reactions"][0]["emoji"], "👍");
+    assert!(!chat.older);
+}
+#[test]
+fn forgetting_the_last_loaded_turn_resets_to_latest_surviving_history() {
+    let mut chat = chat_with(json!([{"id":90,"task_id":"deleted"}]), json!([]), 90);
+    let mut deleted = page(json!([]), json!([]), 90);
+    deleted["forgotten"] = json!(["deleted"]);
+    chat.merge(deleted, false).unwrap();
+    assert_eq!(chat.cursor, 0);
+    assert!(chat.entries.is_empty());
+    merge_page(
+        &mut chat,
+        json!([{"id":40,"task_id":"survives"}]),
+        json!([]),
+        40,
+    );
+    assert_eq!(chat.entries[0]["task_id"], "survives");
+    assert_eq!(chat.cursor, 40);
+}
+#[test]
+fn stalled_catchup_does_not_change_the_cache() {
+    let mut chat = chat_with(json!([{"id":8,"task_id":"t"}]), json!([]), 8);
+    let prior = chat.body.clone();
+    let mut stalled = page(json!([{"id":9,"task_id":"t"}]), json!([]), 8);
+    stalled["has_more"] = true.into();
+    assert!(chat.merge(stalled, false).is_err());
+    assert_eq!(chat.body, prior);
+    assert_eq!(chat.entries.len(), 1);
+}
+#[test]
+fn unchanged_deltas_skip_history_but_every_live_surface_invalidates_them() {
+    let running = json!([{"id":"t","status":"running","output":"old"}]);
+    let chat = chat_with(json!([{"id":8,"task_id":"t"}]), running.clone(), 8);
+    let unchanged = page(json!([]), running, 8);
+    assert!(chat.unchanged(&unchanged, false));
+    assert!(!chat.unchanged(&unchanged, true));
+    for (key, value) in [
+        (
+            "actions",
+            json!([{"id":"approval","status":"pending","payload_hash":"new"}]),
+        ),
+        ("reactions", json!([{"entry":8,"who":"user","emoji":"👍"}])),
+        ("threads", json!([{"id":"new-tab"}])),
+        ("private_thread", json!("u-tanaka-b")),
+        ("bot", json!({"id":"b","model":"changed"})),
+        ("forgotten", json!(["t"])),
+        (
+            "entries",
+            json!([{"id":9,"task_id":"t","content":"stream delta"}]),
+        ),
+        (
+            "tasks",
+            json!([{"id":"t","status":"completed","output":"old"}]),
+        ),
+        (
+            "tasks",
+            json!([{"id":"t","status":"running","output":"new words"}]),
+        ),
+        ("tasks", json!([{"id":"new","status":"running"}])),
+        ("next_cursor", json!(9)),
+        ("has_more", json!(true)),
+    ] {
+        let mut changed = unchanged.clone();
+        changed[key] = value;
+        assert!(!chat.unchanged(&changed, false), "must refresh {key}");
+    }
+}
+#[test]
+fn an_empty_chat_can_skip_identical_latest_polls_without_missing_its_first_message() {
+    let mut chat = Chat::default();
+    let empty = page(json!([]), json!([]), 0);
+    assert!(!chat.unchanged(&empty, false));
+    chat.merge(empty.clone(), false).unwrap();
+    assert!(chat.unchanged(&empty, false));
+    let first = page(
+        json!([{"id":1,"task_id":"first"}]),
+        json!([{"id":"first","status":"queued"}]),
+        1,
+    );
+    assert!(!chat.unchanged(&first, false));
+}
+#[test]
+fn descendants_and_group_queue_are_scoped_to_the_selected_conversation() {
+    let chat = chat_with(
+        json!([]),
+        json!([
+            {"id":"other-tab","bot_id":"b","thread":"elsewhere","status":"running"},
+            {"id":"descendants","bot_id":"b","status":"waiting_action","active_descendants":2},
+            {"id":"group-queued","bot_id":"member","room":"r","status":"queued"}
+        ]),
+        0,
+    );
+    assert_eq!(
+        chat.replying_task("b", None, false).unwrap()["id"],
+        "descendants"
+    );
+    assert_eq!(
+        chat.replying_task("b", Some("elsewhere"), false).unwrap()["id"],
+        "other-tab"
+    );
+    assert!(chat.replying_task("b", Some("empty"), false).is_none());
+    assert_eq!(
+        chat.replying_task("r", None, true).unwrap()["id"],
+        "group-queued"
+    );
+    assert!(chat.replying_task("r", None, false).is_none());
+    assert_eq!(chat.snapshot("b", None, false)["replying"], true);
+    // One thinking row per replying task, named by the member that runs it.
+    assert_eq!(
+        chat.snapshot("r", None, true)["thinking"],
+        json!([{"id":"group-queued","bot_id":"member","step":null,"plan":[]}])
+    );
+    assert_eq!(
+        chat.snapshot("b", Some("empty"), false)["thinking"],
+        json!([])
+    );
+}
+#[test]
+fn a_turn_waiting_for_a_sandbox_shows_how_many_are_ahead_until_it_starts() {
+    let queued = |id, ahead: u64| json!({"id":id,"task_id":"t","kind":"task_event","event":{"kind":"queued","data":{"ahead":ahead}}});
+    let tasks = json!([{"id":"t","bot_id":"b","status":"queued"}]);
+    // A message waiting behind the running turn has no place in the sandbox line yet.
+    let saved = json!({"id":1,"task_id":"t","kind":"task_event","event":{"kind":"queued","data":{"message":"Bot message saved"}}});
+    let mut chat = chat_with(json!([saved]), tasks.clone(), 1);
+    assert!(chat.replying_task("b", None, false).is_none());
+    merge_page(&mut chat, json!([queued(2, 3), queued(3, 1)]), tasks, 3);
+    assert_eq!(
+        chat.snapshot("b", None, false)["thinking"][0]["step"],
+        "queued:1"
+    );
+    let running =
+        json!({"id":4,"task_id":"t","kind":"task_event","event":{"kind":"running","data":{}}});
+    merge_page(
+        &mut chat,
+        json!([running]),
+        json!([{"id":"t","bot_id":"b","status":"running"}]),
+        4,
+    );
+    assert!(chat.snapshot("b", None, false)["thinking"][0]["step"].is_null());
+}
+#[test]
+fn the_running_checklist_redacts_titles_in_the_chat_snapshot() {
+    let mut chat = Chat::default();
+    let mut initial = page(
+        json!([
+            {"id":1,"task_id":"t","kind":"user_message","content":"Check the connection"},
+            {"id":2,"task_id":"t","kind":"task_event","event":{"kind":"output","data":{"type":"item.updated","item":{"type":"todo_list","items":[
+                {"text":"Check synthetic-action-value and token=synthetic-inline-value","status":"in_progress"},
+                {"text":"Summarize","completed":false}
+            ]}}}}
+        ]),
+        json!([{"id":"t","bot_id":"b","status":"running"}]),
+        2,
+    );
+    initial["actions"] = json!([{"id":"fixture","request":{"api_key":"synthetic-action-value"}}]);
+    chat.merge(initial, false).unwrap();
+    assert_eq!(
+        chat.snapshot("b", None, false)["thinking"][0]["plan"],
+        json!([
+            [
+                "Check [redacted] and token=[redacted]",
+                "in_progress",
+                0,
+                []
+            ],
+            ["Summarize", "pending", 0, []]
+        ])
+    );
+}
+#[test]
+fn navigation_never_restores_another_primary_or_shared_appearance() {
+    let mut prefs = Preferences::default();
+    let scope = genmubot_client_core::PreferenceScope {
+        owner: "me".into(),
+        primary: "mac".into(),
+    };
+    prefs
+        .save_navigation(
+            &scope,
+            &genmubot_client_core::navigation_preferences(
+                &json!({"selected":"bot","drafts":{"bot":"unsent"},"glassMode":"clay"}),
+            ),
+        )
+        .unwrap();
+    let restored = prefs.navigation(&scope);
+    assert_eq!(restored["selected"], "bot");
+    assert_eq!(restored["drafts"]["bot"], "unsent");
+    assert!(restored["glassMode"].is_null());
+    assert_eq!(
+        prefs.navigation(&genmubot_client_core::PreferenceScope {
+            owner: "me".into(),
+            primary: "other".into()
+        }),
+        json!({})
+    );
+}
+#[test]
+fn restored_navigation_keeps_valid_tabs_and_explicit_clear_but_trial_uses_the_test_bot() {
+    let bots = json!({"bots":[{"id":"main"},{"id":"other"}]});
+    let nav = json!({"selected":"other","threadOf":{"other":"thread-1"}});
+    assert_eq!(
+        restored_navigation(&nav, &bots, "main", true),
+        (Some("other".into()), Some("thread-1".into()))
+    );
+    assert_eq!(
+        restored_navigation(&json!({"selectionCleared":true}), &bots, "main", true),
+        (None, None)
+    );
+    assert_eq!(
+        restored_navigation(&nav, &bots, "main", false),
+        (Some("main".into()), None)
+    );
+    assert_eq!(
+        restored_navigation(&json!({"selected":"deleted"}), &bots, "main", true),
+        (Some("main".into()), None)
+    );
+}
+#[test]
+fn read_backoff_is_bounded_and_running_polls_stay_fast() {
+    assert_eq!(backoff(350, 0), Duration::from_millis(350));
+    assert_eq!(backoff(1300, 1), Duration::from_millis(2600));
+    assert_eq!(backoff(2500, 100), Duration::from_secs(30));
+}
+
+#[test]
+fn routine_plain_reads_are_session_scoped() {
+    assert!(plain_read_is_scoped("/routines"));
+    assert!(plain_read_is_scoped("/routines/r-1/runs"));
+    assert!(plain_read_is_scoped("/routines/r-1/runs?bot=team-bot"));
+    assert!(plain_read_is_scoped("/bots/bot-1/routines"));
+    assert!(plain_read("/bots/bot-1/bookmarks"));
+    assert!(plain_read_is_scoped("/bots/bot-1/bookmarks"));
+}
+
+#[test]
+fn backups_and_usage_budget_plain_reads_are_session_scoped() {
+    assert!(plain_read_is_scoped(crate::view::panels::storage::BACKUPS));
+    assert!(plain_read_is_scoped(crate::model::USAGE_BUDGET));
+}

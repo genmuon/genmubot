@@ -1,0 +1,1884 @@
+//! The chat's side panel: beside the chat, the Bot's settings and what this conversation holds
+//! at a glance, as the right-hand panels of other agents' apps have it. The pages of the Bot's
+//! settings (view/bot_details.rs), each opening in the panel, its Space holding the chat's
+//! files; then what waits on the owner, and the task list the Bot is on (else the last it
+//! finished). A chat without those settings lists its files here instead. Opened from the
+//! chat's title bar, the Bot's name there and its face by a message; not on a phone, whose
+//! settings are a sheet.
+use super::*;
+use crate::presentation::Step;
+use std::collections::HashSet;
+
+pub(super) const WIDTH: f32 = 280.0;
+const DEV_TAB_WIDTH: f32 = 460.0;
+const MIN_WIDTH: f32 = 280.0;
+const MAX_WIDTH: f32 = 640.0;
+const MIN_HEIGHT: f32 = 240.0;
+/// How far an edge's grip reaches into the panel; the corner's is 10 square.
+const GRIP: f32 = 6.0;
+const CORNER: f32 = 10.0;
+
+fn resolved_active_tab(
+    s: &State,
+    bot: Option<&Value>,
+    has_meter: bool,
+) -> crate::model::ChatSideTab {
+    use crate::model::ChatSideTab;
+    let show_dev_tabs = crate::capabilities::chat_side_dev_tabs(s)
+        && bot.is_some_and(|bot| !bot["members"].is_array() && bot["special"].is_null());
+    let can_terminal = bot.is_some_and(|bot| terminal_eligible(s, bot));
+    let can_browser = s.virtual_browser_active();
+    match s.chat_side_tab {
+        ChatSideTab::Context if has_meter => ChatSideTab::Context,
+        ChatSideTab::Browser if can_browser => ChatSideTab::Browser,
+        ChatSideTab::Terminal if show_dev_tabs && can_terminal => ChatSideTab::Terminal,
+        ChatSideTab::Changes if show_dev_tabs => ChatSideTab::Changes,
+        _ => ChatSideTab::Overview,
+    }
+}
+
+pub(super) fn width(s: &State) -> f32 {
+    if s.chat_side_width > 0.0 && crate::capabilities::chat_side_resizable(s) {
+        return s.chat_side_width.clamp(MIN_WIDTH, MAX_WIDTH);
+    }
+    let bot = s
+        .bots
+        .iter()
+        .find(|bot| bot["id"].as_str() == s.selected.as_deref());
+    match resolved_active_tab(s, bot, false) {
+        // The code list fits the overview's width: switching to it should not widen the panel.
+        crate::model::ChatSideTab::Overview
+        | crate::model::ChatSideTab::Context
+        | crate::model::ChatSideTab::Changes => WIDTH,
+        crate::model::ChatSideTab::Terminal | crate::model::ChatSideTab::Browser => DEV_TAB_WIDTH,
+    }
+}
+
+pub(crate) fn virtual_browser_bot_id(s: &State) -> Option<String> {
+    if !s.virtual_browser_active() {
+        return None;
+    }
+    let from_surface = s
+        .virtual_browser
+        .as_ref()
+        .and_then(|vb| vb["surface_id"].as_str())
+        .and_then(|id| id.strip_prefix("virtual:"))
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned);
+    from_surface.or_else(|| s.selected.clone().filter(|id| !id.is_empty()))
+}
+
+pub(crate) fn terminal_eligible(s: &State, bot: &Value) -> bool {
+    crate::capabilities::terminal_for_bot(s, bot)
+}
+
+pub(crate) fn terminal_bot_id(s: &State) -> Option<String> {
+    let selected = s.selected.as_deref()?;
+    let bot = s
+        .bots
+        .iter()
+        .find(|bot| bot["id"].as_str() == Some(selected))?;
+    terminal_eligible(s, bot)
+        .then(|| bot["id"].as_str().map(str::to_owned))
+        .flatten()
+}
+
+pub(super) fn close(s: &mut State) {
+    if s.chat_side {
+        super::bot_details::side_closed(s);
+        s.chat_side = false;
+        s.chat_side_drag = None;
+        super::panels::screen::leave_docked(s);
+        super::panels::screen::leave_virtual_browser_docked(s);
+    }
+}
+
+pub(super) fn toggle(s: &mut State) {
+    if s.chat_side {
+        close(s);
+    } else {
+        open(s);
+    }
+}
+
+fn is_overlay_sheet(s: &State) -> bool {
+    if super::island_dock::narrow(s) {
+        return true;
+    }
+    let window_w = super::island_dock::window_width(s);
+    if window_w <= 0.0 {
+        return false;
+    }
+    let dock_w = super::island_dock::width(s);
+    let sidebar_w = if dock_w > 0.0 {
+        super::island_dock::geometry(s).left + dock_w
+    } else {
+        0.0
+    };
+    window_w - sidebar_w - width(s) - 30.0 < 420.0
+}
+
+pub(super) fn open(s: &mut State) {
+    open_tab(s, s.chat_side_tab);
+}
+
+pub(super) fn open_tab(s: &mut State, tab: crate::model::ChatSideTab) {
+    s.chat_side = true;
+    super::bot_details::sync_side_bot(s);
+    match tab {
+        crate::model::ChatSideTab::Terminal => {
+            super::panels::screen::leave_virtual_browser_docked(s);
+            if let Some(bot_id) = terminal_bot_id(s) {
+                s.chat_side_tab = tab;
+                super::panels::screen::show_bot_docked(s, &bot_id);
+            } else {
+                s.chat_side_tab = crate::model::ChatSideTab::Overview;
+                super::panels::screen::leave_docked(s);
+            }
+        }
+        crate::model::ChatSideTab::Browser => {
+            super::panels::screen::leave_docked(s);
+            if let Some(bot_id) = virtual_browser_bot_id(s) {
+                s.chat_side_tab = tab;
+                super::panels::screen::show_virtual_browser_docked(s, &bot_id);
+            } else {
+                s.chat_side_tab = crate::model::ChatSideTab::Overview;
+                super::panels::screen::leave_virtual_browser_docked(s);
+            }
+        }
+        crate::model::ChatSideTab::Overview
+        | crate::model::ChatSideTab::Context
+        | crate::model::ChatSideTab::Changes => {
+            s.chat_side_tab = tab;
+            super::panels::screen::leave_docked(s);
+            super::panels::screen::leave_virtual_browser_docked(s);
+            if tab == crate::model::ChatSideTab::Overview {
+                sync_bookmarks(s);
+            }
+        }
+    }
+}
+
+pub(super) fn open_changes_turn(s: &mut State, task: &str) {
+    open_tab(s, crate::model::ChatSideTab::Changes);
+    if task.is_empty() {
+        return;
+    }
+    let latest_task = super::changes::latest_changes(s)
+        .and_then(|m| m["task_id"].as_str())
+        .unwrap_or_default()
+        .to_owned();
+    let turns: Vec<&Value> = s
+        .messages
+        .iter()
+        .rev()
+        .filter(|m| {
+            m["role"] == "changes" && m["files"].as_array().is_some_and(|files| !files.is_empty())
+        })
+        .collect();
+    if let Some((idx, _)) = turns
+        .iter()
+        .enumerate()
+        .find(|(_, m)| m["task_id"].as_str() == Some(task))
+    {
+        let is_latest = idx == 0 || (!latest_task.is_empty() && task == latest_task);
+        let folded = format!("chat-side-changes-head-{task}-{idx}-folded");
+        if is_latest {
+            s.edits.remove(&folded);
+        } else {
+            s.edits.insert(folded, rune::TextEdit::default());
+        }
+    }
+}
+
+/// The list the Bot is working through, else the last one this chat shows finished.
+fn progress(s: &State) -> Option<(String, Vec<Step>)> {
+    s.thinking
+        .iter()
+        .find_map(|(task, _, _)| Some((task.clone(), s.plans.get(task)?.clone())))
+        .or_else(|| {
+            let m = s.messages.iter().rev().find(|m| m["role"] == "plan")?;
+            let steps = serde_json::from_value(m["steps"].clone()).ok()?;
+            Some((m["task_id"].as_str()?.to_owned(), steps))
+        })
+}
+
+/// The files of this chat, newest first, each once.
+fn files(s: &State) -> Vec<&Value> {
+    let mut seen = HashSet::new();
+    s.messages
+        .iter()
+        .rev()
+        // What the owner attached, and what a Bot sent as a message of its own.
+        .flat_map(|m| {
+            let sent = (m["role"] == "file").then_some(&m["file"]);
+            m["attachments"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain(sent)
+        })
+        .filter(|file| file["id"].as_str().is_some_and(|id| seen.insert(id)))
+        .collect()
+}
+
+pub(super) fn documents(s: &State) -> Vec<String> {
+    let mut found = Vec::new();
+    for m in s.messages.iter().rev() {
+        let said = m["text"].as_str().unwrap_or("");
+        for (at, _) in said.match_indices("genmubot-space:") {
+            let rest = &said[at + "genmubot-space:".len()..];
+            // `<…>` holds spaces and brackets; a bare link ends at the first of either.
+            let end = if said[..at].ends_with('<') {
+                rest.find('>')
+            } else {
+                rest.find(|c: char| c == ')' || c.is_whitespace())
+            };
+            let path = &rest[..end.unwrap_or(rest.len())];
+            if !path.is_empty() && !found.iter().any(|p| p == path) {
+                found.push(path.to_owned());
+            }
+        }
+    }
+    found
+}
+
+/// What waits on the owner, newest first: the question the Bot asked, or what it asked to do.
+fn waiting_entries(s: &State) -> Vec<(Option<i64>, String)> {
+    use super::timeline::approvals::{connector, doing};
+    s.messages
+        .iter()
+        .rev()
+        .filter(|m| matches!(m["role"].as_str(), Some("approval" | "question")))
+        .filter(|m| m["action"]["status"] == "pending")
+        .map(|m| {
+            let entry_id = crate::model::message_entry_id(m);
+            let request = &m["action"]["request"];
+            let label = if m["role"] == "question" {
+                request["body"]["questions"][0]["question"]
+                    .as_str()
+                    .filter(|q| !q.trim().is_empty())
+                    .map_or_else(|| tr("向你提问"), str::to_owned)
+            } else {
+                format!(
+                    "{} · {}",
+                    connector(s, m["action"]["connector"].as_str().unwrap_or("")),
+                    doing(
+                        request["method"].as_str().unwrap_or(""),
+                        request["path"].as_str().unwrap_or("")
+                    )
+                )
+            };
+            (entry_id, label)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+fn waiting(s: &State) -> Vec<String> {
+    waiting_entries(s)
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect()
+}
+
+fn document(k: &Kit, path: String) -> El {
+    let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
+    let key = format!("chat-side-doc-{path}");
+    named(k, key, name, move |s: &mut State| {
+        super::space::go_to(s, &path)
+    })
+}
+
+/// A file of the chat by its name alone: a press opens it as the chat does, else downloads it.
+pub(super) fn attachment(s: &State, k: &Kit, file: &Value, key: &str) -> El {
+    let id = file["id"].as_str().unwrap_or("").to_owned();
+    let name = file["filename"]
+        .as_str()
+        .map_or_else(|| tr("附件"), str::to_owned);
+    let bot = file["bot_id"]
+        .as_str()
+        .or(s.selected.as_deref())
+        .unwrap_or("")
+        .to_owned();
+    let open = crate::attachments::file_kind(&name).is_some();
+    let target = super::context_menu::Target::File {
+        bot: bot.clone(),
+        id: id.clone(),
+        name: name.clone(),
+        open,
+    };
+    let key = format!("{key}-{id}");
+    named(k, key, name.clone(), move |s: &mut State| {
+        if !s.ready || id.is_empty() || bot.is_empty() {
+            return;
+        }
+        if open {
+            super::content::open_file(s, bot.clone(), id.clone(), name.clone());
+        } else {
+            s.dispatch(Action::DownloadFile {
+                bot: bot.clone(),
+                id: id.clone(),
+                name: name.clone(),
+            });
+        }
+    })
+    .on_secondary_press(move |s: &mut State, at, _| {
+        super::context_menu::open(s, target.clone(), at)
+    })
+}
+
+fn named(k: &Kit, key: String, name: String, press: impl Fn(&mut State) + 'static) -> El {
+    let e = row()
+        .key(key)
+        .role("button")
+        .label(format!("{} {name}", tr("打开")))
+        .focusable(true)
+        .h(28.0)
+        .px(6.0)
+        .gap(6.0)
+        .center_y()
+        .radius(crate::theme::radius::MD)
+        .child(super::icons::hover_glyph(
+            &super::panels::icons::FILE_TEXT,
+            16.0,
+            1.8,
+            [k.c.text_muted, k.c.text_accent],
+            false,
+        ))
+        .child(
+            text(name)
+                .font(font(k, 13.0, 400.0))
+                .color(k.c.text_accent)
+                .min_w(0.0)
+                .max_lines(1)
+                .truncate()
+                .shrink(),
+        )
+        .on_press(press);
+    super::list_row::states(k, e, false)
+}
+
+fn ask(s: &State, k: &Kit, i: usize, entry_id: Option<i64>, what: String) -> El {
+    let key = format!("chat-side-waiting-{i}");
+    if let (Some(entry_id), Some(bot_id)) = (entry_id, s.selected.as_deref()) {
+        let hit_bot = bot_id.to_owned();
+        let hit_text = what.clone();
+        return super::list_row::states(
+            k,
+            row()
+                .key(key)
+                .role("button")
+                .label(what.clone())
+                .focusable(true)
+                .w_full()
+                .px(6.0)
+                .py(4.0)
+                .radius(crate::theme::radius::MD)
+                .child(
+                    text(what)
+                        .font(font(k, 13.0, 400.0))
+                        .color(k.c.text_base)
+                        .max_lines(2)
+                        .min_w(0.0)
+                        .grow(1.0),
+                )
+                .on_press(move |s: &mut State| {
+                    super::stage::close(s);
+                    if is_overlay_sheet(s) {
+                        close(s);
+                    }
+                    s.follow_search_hit(&crate::model::SearchHit {
+                        entry_id,
+                        bot_id: hit_bot.clone(),
+                        text: hit_text.clone(),
+                        from: "bot".into(),
+                        thread: s.thread.clone(),
+                    });
+                }),
+            false,
+        );
+    }
+    text(what)
+        .key(key)
+        .font(font(k, 13.0, 400.0))
+        .color(k.c.text_base)
+        .max_lines(2)
+        .py(4.0)
+        .px(6.0)
+}
+
+pub(super) fn sync_bookmarks(s: &mut State) -> bool {
+    if !s.ready || s.fixture {
+        return false;
+    }
+    let Some(bot_id) = s.selected.as_deref() else {
+        return false;
+    };
+    if super::quota::sleeping(s, bot_id) {
+        return false;
+    }
+    let path = crate::model::bookmarks_path(bot_id);
+    if s.panel_cache.contains_key(&path) {
+        return false;
+    }
+    s.panel_cache.insert(path.clone(), Value::Null);
+    s.dispatch(Action::ReadPanel(path));
+    true
+}
+
+fn bookmarks_section(s: &State, k: &Kit) -> Option<El> {
+    let bot_id = s.selected.as_deref()?;
+    let items = s.cached_bookmarks(bot_id)?;
+    let valid: Vec<&Value> = items
+        .iter()
+        .filter(|item| item["entry_id"].as_i64().is_some_and(|id| id > 0))
+        .collect();
+    if valid.is_empty() {
+        return None;
+    }
+    let count = text(valid.len().to_string())
+        .font(crate::theme::tnum(font(k, 12.0, 500.0)))
+        .color(k.c.text_weak);
+    let mut section = col()
+        .key("chat-side-bookmarks")
+        .gap(2.0)
+        .child(super::panels::heading_with(k, "收藏列表", Some(count)).px(6.0));
+    let disabled = !s.ready || s.busy;
+    for item in valid {
+        let Some(entry_id) = item["entry_id"].as_i64() else {
+            continue;
+        };
+        let preview_raw = item["preview"].as_str().unwrap_or("").trim();
+        let preview = if preview_raw.is_empty() {
+            tr("收藏条目")
+        } else {
+            preview_raw.to_owned()
+        };
+        let from = item["from"].as_str().unwrap_or("bot").to_owned();
+        let thread = item["thread"]
+            .as_str()
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned);
+        let hit_bot = bot_id.to_owned();
+        let hit_preview = preview.clone();
+        let del_bot = bot_id.to_owned();
+        let entry_btn = super::list_row::states(
+            k,
+            row()
+                .key(format!("chat-side-bookmark-{entry_id}"))
+                .role("button")
+                .label(preview.clone())
+                .focusable(true)
+                .h(28.0)
+                .px(6.0)
+                .gap(6.0)
+                .center_y()
+                .grow(1.0)
+                .min_w(0.0)
+                .radius(crate::theme::radius::MD)
+                .child(super::icons::hover_glyph(
+                    &icons::BOOKMARK,
+                    14.0,
+                    1.8,
+                    [k.c.text_muted, k.c.text_accent],
+                    false,
+                ))
+                .child(
+                    text(preview)
+                        .font(font(k, 13.0, 400.0))
+                        .color(k.c.text_base)
+                        .max_lines(1)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .on_press(move |s: &mut State| {
+                    super::stage::close(s);
+                    if is_overlay_sheet(s) {
+                        close(s);
+                    }
+                    s.follow_search_hit(&crate::model::SearchHit {
+                        entry_id,
+                        bot_id: hit_bot.clone(),
+                        text: hit_preview.clone(),
+                        from: from.clone(),
+                        thread: thread.clone(),
+                    });
+                }),
+            false,
+        );
+        let remove_btn = icon_button_off(
+            format!("chat-side-bookmark-remove-{entry_id}"),
+            tr("取消收藏"),
+            &icons::X,
+            24.0,
+            k,
+            disabled,
+            move |s: &mut State| {
+                if s.ready && !s.busy {
+                    s.dispatch(Action::ToggleBookmark {
+                        bot: del_bot.clone(),
+                        entry_id,
+                        bookmarked: false,
+                    });
+                }
+            },
+        );
+        section = section.child(
+            row()
+                .w_full()
+                .gap(2.0)
+                .center_y()
+                .child(entry_btn)
+                .child(remove_btn),
+        );
+    }
+    Some(section)
+}
+
+/// The pages of the Bot's settings, then what the conversation holds.
+fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
+    let mut body = col()
+        .key("chat-side-body")
+        .gap(4.0)
+        .min_h(0.0)
+        .on_drawn_layout_tx(|s: &mut State, _, tx| {
+            if !sync_bookmarks(s) {
+                tx.live_only();
+            }
+        });
+    // A group's settings are its own card, and whoever only chats with a team Bot has none.
+    let settings = bot.filter(|bot| super::bot_details::has_side_settings(bot));
+    if let Some(bot) = settings {
+        // A page gone into is all the panel holds, until its way back in the title bar.
+        if let Some((tab, page)) = super::bot_details::side_page(s, k, bot) {
+            let page = page.key("chat-side-page").pt(4.0).pb(8.0);
+            let page = if tab == super::bot_details::Tab::Access {
+                page
+            } else {
+                page.instant_changes()
+            };
+            return body.child(page);
+        }
+        body = body
+            .instant_changes()
+            .child(super::bot_details::side_home(s, k, bot).pb(10.0));
+    } else if let Some(readiness) =
+        bot.and_then(|bot| super::bot_details::development_readiness(s, k, bot))
+    {
+        body = body.instant_changes().child(readiness);
+    } else {
+        body = body.instant_changes();
+    }
+    let waiting = waiting_entries(s);
+    if !waiting.is_empty() {
+        body = body.child(super::panels::heading_with(k, "等你处理", None).px(6.0));
+        for (i, (entry_id, what)) in waiting.into_iter().enumerate() {
+            body = body.child(ask(s, k, i, entry_id, what));
+        }
+    }
+    if let Some((task, steps)) = progress(s) {
+        let done = steps.iter().filter(|step| step.1 == "completed").count();
+        let count = text(format!("{done}/{}", steps.len()))
+            .font(crate::theme::tnum(font(k, 12.0, 500.0)))
+            .color(k.c.text_weak);
+        let (head, open) = fold(s, k, "chat-side-plan", tr("任务清单"), count, true);
+        body = body.child(head);
+        if open {
+            body = body.child(super::conversation::trail(
+                k,
+                &format!("chat-side-plan-{task}"),
+                &steps,
+            ));
+        }
+    }
+    if let Some(bookmarks) = bookmarks_section(s, k) {
+        body = body.child(bookmarks);
+    }
+    let space = settings.is_some_and(|bot| bot["special"].is_null());
+    if !space {
+        let (files, documents) = (files(s), documents(s));
+        if !files.is_empty() || !documents.is_empty() {
+            body = body.child(super::panels::heading_with(k, "文件", None).px(6.0));
+            for item in files {
+                body = body.child(attachment(s, k, item, "chat-side-file"));
+            }
+            for path in documents {
+                body = body.child(document(k, path));
+            }
+        }
+    }
+    body.children(settings.and_then(|bot| super::bot_details::side_delete(s, k, bot)))
+}
+
+/// A section's heading that folds it away, and whether it is open.
+fn fold(s: &State, k: &Kit, key: &str, title: String, extra: El, default_open: bool) -> (El, bool) {
+    let folded = format!("{key}-folded");
+    let open = default_open != s.edits.contains_key(&folded);
+    let head = super::panels::heading_with(
+        k,
+        &title,
+        Some(
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(extra)
+                .child(disclosure_chevron(k, open)),
+        ),
+    )
+    .key(key.to_owned())
+    .role("button")
+    .label(title)
+    .expanded(open)
+    .focusable(true)
+    .px(6.0)
+    .radius(crate::theme::radius::XS)
+    .hover(crate::theme::hover_fill(k))
+    .focus_halo(k, crate::theme::radius::XS)
+    .on_press(move |s: &mut State| {
+        if s.edits.remove(&folded).is_none() {
+            s.edits.insert(folded.clone(), rune::TextEdit::default());
+        }
+    });
+    (head, open)
+}
+
+fn context_category_color(k: &Kit, key: super::conversation::ContextCategoryKey) -> rune::Color {
+    use super::conversation::ContextCategoryKey::*;
+    let hex = match (key, k.dark) {
+        (Messages, false) => "#3B82F6",
+        (Messages, true) => "#60A5FA",
+        (McpTools, false) => "#EA580C",
+        (McpTools, true) => "#FB923C",
+        (SystemTools, false) => "#10B981",
+        (SystemTools, true) => "#34D399",
+        (SystemPrompt, false) => "#F59E0B",
+        (SystemPrompt, true) => "#FBBF24",
+        (Skills, false) => "#6366F1",
+        (Skills, true) => "#818CF8",
+        (Memory, false) => "#64748B",
+        (Memory, true) => "#94A3B8",
+    };
+    crate::theme::parse(hex).unwrap_or(k.c.text_accent)
+}
+
+fn format_context_pct(tokens: u64, max_tokens: u64) -> String {
+    if max_tokens == 0 {
+        return String::new();
+    }
+    let tenths = (u128::from(tokens) * 1000 + u128::from(max_tokens) / 2) / u128::from(max_tokens);
+    if tokens > 0 && tenths == 0 {
+        "<0.1%".into()
+    } else {
+        let whole = tenths / 10;
+        let frac = tenths % 10;
+        format!("{whole}.{frac}%")
+    }
+}
+
+fn context_stacked_bar(
+    k: &Kit,
+    meter: &super::conversation::DevContextMeter,
+    max_tokens: u64,
+    pct: u64,
+    fallback_ink: rune::Color,
+) -> El {
+    let active: Vec<_> = meter
+        .breakdown
+        .iter()
+        .filter(|cat| cat.tokens > 0)
+        .collect();
+    if active.is_empty() {
+        return super::parts::progress(k, pct as f32 / 100.0, fallback_ink, tr("上下文"));
+    }
+    let mut bar = row()
+        .key("chat-side-context-bar")
+        .role("progressbar")
+        .label(tr("上下文"))
+        .range_value(pct as f64, 0.0, 100.0)
+        .w_full()
+        .h(8.0)
+        .gap(1.5)
+        .radius(crate::theme::radius::PILL)
+        .fill(crate::theme::well_fill(k))
+        .box_shadow(crate::theme::well_shade(k));
+    let mut total_used = 0u64;
+    for cat in active {
+        total_used = total_used.saturating_add(cat.tokens);
+        let color = context_category_color(k, cat.key);
+        bar = bar.child(
+            el().key(format!("chat-side-context-seg-{}", cat.key.id()))
+                .grow(cat.tokens as f32)
+                .min_w(3.0)
+                .h_full()
+                .radius(crate::theme::radius::XS)
+                .fill(color)
+                .a11y_hidden(),
+        );
+    }
+    let free = max_tokens.saturating_sub(total_used);
+    if free > 0 {
+        bar = bar.child(el().grow(free as f32).min_w(0.0).h_full().a11y_hidden());
+    }
+    bar
+}
+
+/// The Context tab, showing multi-segment token usage, per-category breakdown, expandable
+/// tool/skill/memory disclosures, and in-place compaction controls.
+fn context_body(s: &State, k: &Kit, meter: &super::conversation::DevContextMeter) -> El {
+    use super::conversation::{ContextTone, format_context_tokens};
+    let ink = match meter.tone() {
+        ContextTone::Normal => k.c.text_accent,
+        ContextTone::Warning => k.c.warning.fg,
+        ContextTone::Danger => crate::theme::danger(k),
+    };
+    let headline = match meter.pct {
+        Some(pct) => genmubot_client_core::i18n::t("已使用 {0}%", &[&pct.to_string()]),
+        None => genmubot_client_core::i18n::t("上下文已用 {0}", &[&meter.label()]),
+    };
+    let amount = s
+        .developer
+        .then(|| {
+            meter.max_tokens.map(|max| {
+                format!(
+                    "{} / {}",
+                    format_context_tokens(meter.used_tokens),
+                    format_context_tokens(max)
+                )
+            })
+        })
+        .flatten();
+    let divider = || el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden();
+    let line = |key: &str, name: String, value: String| {
+        row()
+            .key(key)
+            .gap(8.0)
+            .center_y()
+            .child(
+                text(name)
+                    .font(font(k, 13.0, 400.0))
+                    .color(k.c.text_weak)
+                    .min_w(0.0)
+                    .grow(1.0),
+            )
+            .child(
+                text(value)
+                    .font(crate::theme::tnum(font(k, 13.0, 400.0)))
+                    .color(k.c.text_base)
+                    .max_lines(1)
+                    .min_w(0.0)
+                    .shrink()
+                    .truncate(),
+            )
+    };
+    let breakdown_row = |key: String, swatch: El, name: String, tokens: u64, muted: bool| {
+        let label_color = if muted { k.c.text_weak } else { k.c.text_base };
+        let val_color = if muted { k.c.text_weak } else { k.c.text_base };
+        row()
+            .key(key)
+            .gap(8.0)
+            .center_y()
+            .child(swatch)
+            .child(
+                text(name)
+                    .font(font(k, 13.0, 400.0))
+                    .color(label_color)
+                    .min_w(0.0)
+                    .grow(1.0)
+                    .max_lines(1)
+                    .truncate(),
+            )
+            .child(
+                text(format_context_tokens(tokens))
+                    .font(crate::theme::tnum(font(k, 13.0, 500.0)))
+                    .color(val_color)
+                    .max_lines(1),
+            )
+            .children(meter.max_tokens.map(|max| {
+                row().w(44.0).justify_end().child(
+                    text(format_context_pct(tokens, max))
+                        .font(crate::theme::tnum(font(k, 12.0, 400.0)))
+                        .color(k.c.text_muted)
+                        .max_lines(1),
+                )
+            }))
+    };
+
+    let breakdown_section = (!meter.breakdown.is_empty()).then(|| {
+        let mut list = col()
+            .key("chat-side-context-breakdown")
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0);
+        for cat in &meter.breakdown {
+            if cat.tokens == 0 && cat.items.is_empty() {
+                continue;
+            }
+            let swatch = el()
+                .size(8.0, 8.0)
+                .radius(crate::theme::radius::XS)
+                .fill(context_category_color(k, cat.key))
+                .a11y_hidden();
+            list = list.child(breakdown_row(
+                format!("chat-side-context-cat-{}", cat.key.id()),
+                swatch,
+                tr(cat.key.label_key()),
+                cat.tokens,
+                false,
+            ));
+        }
+        if let Some(free) = meter.free_tokens {
+            let free_swatch = el()
+                .size(8.0, 8.0)
+                .radius(crate::theme::radius::XS)
+                .fill(k.c.text_muted.alpha(0.28))
+                .border(0.5, k.c.border_base)
+                .a11y_hidden();
+            list = list.child(el().h(2.0).a11y_hidden()).child(breakdown_row(
+                "chat-side-context-cat-free".into(),
+                free_swatch,
+                tr("可用空间"),
+                free,
+                true,
+            ));
+        }
+        list
+    });
+
+    let drilldown_cats: Vec<_> = meter
+        .breakdown
+        .iter()
+        .filter(|cat| !cat.items.is_empty())
+        .collect();
+    let drilldown_section = (!drilldown_cats.is_empty()).then(|| {
+        let mut list = col()
+            .key("chat-side-context-details")
+            .w_full()
+            .min_w(0.0)
+            .gap(2.0);
+        for cat in drilldown_cats {
+            let section_id = cat.key.id();
+            let toggle_key = format!("chat-side-context-open-{section_id}");
+            let open = s.edits.contains_key(&toggle_key);
+            let title = tr(cat.key.label_key());
+            let head = row()
+                .key(format!("chat-side-context-section-{section_id}"))
+                .role("button")
+                .label(title.clone())
+                .expanded(open)
+                .focusable(true)
+                .w_full()
+                .h(28.0)
+                .px(4.0)
+                .gap(6.0)
+                .center_y()
+                .radius(crate::theme::radius::SM)
+                .hover(crate::theme::hover_fill(k))
+                .focus_halo(k, crate::theme::radius::SM)
+                .child(disclosure_chevron(k, open))
+                .child(
+                    text(title)
+                        .font(font(k, 13.0, 400.0))
+                        .color(k.c.text_weak)
+                        .min_w(0.0)
+                        .grow(1.0)
+                        .max_lines(1)
+                        .truncate(),
+                )
+                .child(
+                    text(cat.items.len().to_string())
+                        .font(crate::theme::tnum(font(k, 12.0, 400.0)))
+                        .color(k.c.text_muted)
+                        .max_lines(1),
+                )
+                .on_press(move |s: &mut State| {
+                    if s.edits.remove(&toggle_key).is_none() {
+                        s.edits
+                            .insert(toggle_key.clone(), rune::TextEdit::default());
+                    }
+                });
+            list = list.child(head);
+            if open {
+                let mut items_col = col()
+                    .key(format!("chat-side-context-items-{section_id}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .pl(20.0)
+                    .pr(4.0)
+                    .pb(4.0)
+                    .gap(4.0);
+                for (idx, item) in cat.items.iter().enumerate() {
+                    let display_name = match item.name.as_str() {
+                        "Genmubot 运行指令" => tr("Genmubot 运行指令"),
+                        "共享记忆" => tr("共享记忆"),
+                        "公司说明" => tr("公司说明"),
+                        "操作手册" => tr("操作手册"),
+                        other => other.to_owned(),
+                    };
+                    items_col = items_col.child(
+                        row()
+                            .key(format!("chat-side-context-item-{section_id}-{idx}"))
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(6.0)
+                            .center_y()
+                            .child(
+                                text(display_name)
+                                    .font(font(k, 12.0, 400.0))
+                                    .color(k.c.text_base)
+                                    .min_w(0.0)
+                                    .grow(1.0)
+                                    .max_lines(1)
+                                    .truncate(),
+                            )
+                            .children(item.shared.then(|| {
+                                text(tr("共享"))
+                                    .font(font(k, 12.0, 400.0))
+                                    .color(k.c.text_muted)
+                                    .max_lines(1)
+                            }))
+                            .child(
+                                text(format_context_tokens(item.tokens))
+                                    .font(crate::theme::tnum(font(k, 12.0, 400.0)))
+                                    .color(k.c.text_muted)
+                                    .max_lines(1),
+                            ),
+                    );
+                }
+                list = list.child(items_col);
+            }
+        }
+        list
+    });
+
+    let summarizing = s.compact_running();
+    let can_compact = s
+        .selected
+        .as_deref()
+        .is_some_and(|id| s.can_compact_thread(id))
+        && meter.turns > 0;
+    let disabled = !summarizing
+        && (!can_compact || s.handoff_in_flight.is_some() || s.busy || s.running || !s.ready);
+    let disabled_hint = if disabled {
+        if s.running || s.busy {
+            Some(tr("回复完成后可压缩"))
+        } else if meter.turns == 0 {
+            Some(tr("新对话暂无可压缩内容"))
+        } else if !can_compact {
+            Some(tr("当前对话暂不支持压缩"))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let summarize = crate::theme::Button::new(if summarizing {
+        tr("正在压缩…")
+    } else {
+        tr("压缩上下文")
+    })
+    .control_size(rune_kit::ControlSize::Small)
+    .loading(summarizing)
+    .disabled(disabled)
+    .on_press(|s: &mut State| {
+        s.queue_handoff_thread();
+    })
+    .build(k)
+    .key("chat-side-context-handoff");
+
+    let remaining_label = meter.free_tokens.map(|free| {
+        let (label, color) = match meter.tone() {
+            ContextTone::Danger => (tr("上下文接近上限"), crate::theme::danger(k)),
+            ContextTone::Warning => (
+                genmubot_client_core::i18n::t("剩余可用 {0}", &[&format_context_tokens(free)]),
+                k.c.warning.fg,
+            ),
+            ContextTone::Normal => (
+                genmubot_client_core::i18n::t("剩余可用 {0}", &[&format_context_tokens(free)]),
+                k.c.text_weak,
+            ),
+        };
+        text(label)
+            .font(crate::theme::tnum(font(k, 12.0, 400.0)))
+            .color(color)
+            .min_w(0.0)
+            .grow(1.0)
+            .max_lines(1)
+            .truncate()
+    });
+
+    let compacted_note = meter
+        .last_compacted_at
+        .as_deref()
+        .and_then(super::changes::format_relative_time)
+        .map(|rel| {
+            text(genmubot_client_core::i18n::t("{0} 已压缩", &[&rel]))
+                .key("chat-side-context-compacted")
+                .font(font(k, 12.0, 400.0))
+                .color(k.c.text_muted)
+                .max_lines(1)
+        });
+
+    let footer = col()
+        .key("chat-side-context-footer")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(remaining_label.unwrap_or_else(|| el().grow(1.0).a11y_hidden()))
+                .child(summarize),
+        )
+        .children(compacted_note)
+        .children(disabled_hint.map(|hint| {
+            text(hint)
+                .key("chat-side-context-hint")
+                .font(font(k, 12.0, 400.0))
+                .color(k.c.text_muted)
+                .max_lines(2)
+        }));
+
+    let mut body = col()
+        .key("chat-side-context")
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .pt(4.0)
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(headline)
+                        .font(font(k, 15.0, 600.0))
+                        .color(k.c.text_base)
+                        .min_w(0.0)
+                        .grow(1.0),
+                )
+                .children(amount.map(|amount| {
+                    text(amount)
+                        .font(crate::theme::tnum(font(k, 13.0, 400.0)))
+                        .color(k.c.text_weak)
+                        .max_lines(1)
+                })),
+        )
+        .children(
+            meter
+                .max_tokens
+                .zip(meter.pct)
+                .map(|(max, pct)| context_stacked_bar(k, meter, max, pct, ink)),
+        )
+        .children(meter.max_tokens.is_none().then(|| {
+            text(tr("还不知道这个模型的上下文上限，先按对话轮数显示。"))
+                .font(font(k, 12.0, 400.0))
+                .color(k.c.text_muted)
+        }));
+
+    if s.developer {
+        if let Some(breakdown) = breakdown_section {
+            body = body.child(breakdown);
+        }
+        if let Some(drilldown) = drilldown_section {
+            body = body.child(divider()).child(drilldown);
+        }
+    } else if breakdown_section.is_some() || drilldown_section.is_some() {
+        body = body.child(
+            row()
+                .key("chat-side-context-dev-nudge")
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    text(tr("想查看 Token 拆解和系统工具？"))
+                        .font(font(k, 12.0, 400.0))
+                        .color(k.c.text_muted),
+                )
+                .child(super::text_link(
+                    k,
+                    "chat-side-context-enable-dev",
+                    &tr("开启开发者模式"),
+                    |s: &mut State| s.developer = true,
+                )),
+        );
+    }
+    body.child(divider())
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .child(line(
+                    "chat-side-context-turns",
+                    tr("对话轮数"),
+                    meter.turns.to_string(),
+                ))
+                .children(
+                    meter
+                        .model
+                        .clone()
+                        .map(|model| line("chat-side-context-model", tr("当前模型"), model)),
+                ),
+        )
+        .child(divider())
+        .child(footer)
+}
+
+fn changes_body(s: &State, k: &Kit) -> El {
+    let turns: Vec<&Value> = s
+        .messages
+        .iter()
+        .rev()
+        .filter(|m| {
+            m["role"] == "changes" && m["files"].as_array().is_some_and(|files| !files.is_empty())
+        })
+        .collect();
+    if turns.is_empty() {
+        return col()
+            .key("chat-side-changes-empty")
+            .w_full()
+            .py(32.0)
+            .px(12.0)
+            .center()
+            .child(
+                text(tr("本对话还没有代码改动"))
+                    .font(font(k, 13.0, 400.0))
+                    .color(k.c.text_muted),
+            );
+    }
+    let latest_task = super::changes::latest_changes(s)
+        .and_then(|m| m["task_id"].as_str())
+        .unwrap_or_default();
+    let mut body = col().key("chat-side-changes").w_full().min_w(0.0).gap(10.0);
+    for (idx, m) in turns.iter().enumerate() {
+        let task = m["task_id"].as_str().unwrap_or_default();
+        let files = m["files"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let is_latest = idx == 0 || (!latest_task.is_empty() && task == latest_task);
+        let added: i64 = files.iter().filter_map(|f| f["added"].as_i64()).sum();
+        let removed: i64 = files.iter().filter_map(|f| f["removed"].as_i64()).sum();
+        let heading = genmubot_client_core::i18n::t("改了 {0} 个文件", &[&files.len().to_string()]);
+        let snippet = super::changes::turn_prompt_snippet(s, task);
+        let rel_time = super::changes::turn_relative_time(s, m, task);
+        let (header, opened) = fold(
+            s,
+            k,
+            &format!("chat-side-changes-head-{task}-{idx}"),
+            heading,
+            super::diff::counts(k, added, removed),
+            is_latest,
+        );
+        let mut card = col().w_full().min_w(0.0).gap(4.0).child(header);
+        if snippet.is_some() || rel_time.is_some() {
+            let mut meta = row()
+                .key(format!("chat-side-changes-meta-{task}-{idx}"))
+                .w_full()
+                .min_w(0.0)
+                .px(6.0)
+                .gap(8.0)
+                .center_y();
+            if let Some(snippet) = snippet {
+                meta = meta.child(
+                    text(snippet)
+                        .font(font(k, 12.0, 400.0))
+                        .color(k.c.text_weak)
+                        .max_lines(1)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                );
+            }
+            if let Some(rel_time) = rel_time {
+                meta = meta.child(
+                    text(rel_time)
+                        .font(font(k, 12.0, 400.0))
+                        .color(k.c.text_muted)
+                        .max_lines(1),
+                );
+            }
+            card = card.child(meta);
+        }
+        if opened {
+            card = card.child(super::changes::side_list(s, m, k).px(2.0));
+        }
+        body = body.child(card);
+    }
+    body
+}
+
+fn tab_keys(
+    k: &Kit,
+    active: crate::model::ChatSideTab,
+    can_context: bool,
+    show_dev_tabs: bool,
+    can_terminal: bool,
+    can_browser: bool,
+) -> El {
+    use crate::model::ChatSideTab;
+    let tab = |tab: ChatSideTab, key: &str, name: &str, glyph: &'static rune::Icon| {
+        let chosen = active == tab;
+        super::icon_key::round_icon_key_tx(
+            key,
+            tr(name),
+            glyph,
+            28.0,
+            k,
+            if chosen {
+                super::icon_key::Look::secondary()
+            } else {
+                super::icon_key::Look::default()
+            },
+            move |s: &mut State, tx: &mut rune::Tx| {
+                open_tab(s, tab);
+                tx.instant();
+            },
+        )
+        .role("tab")
+        .checked(chosen)
+        .focus_selected(chosen)
+        .help(tr(name))
+    };
+    row()
+        .key("chat-side-tabs")
+        .role("tablist")
+        .label(tr("工作台"))
+        .focus_group()
+        .gap(8.0)
+        .center_y()
+        .child(tab(
+            ChatSideTab::Overview,
+            "chat-side-tab-overview",
+            "概览",
+            &icons::LAYOUT_DASHBOARD,
+        ))
+        .children(can_context.then(|| {
+            tab(
+                ChatSideTab::Context,
+                "chat-side-tab-context",
+                "上下文",
+                &icons::PIE_CHART,
+            )
+        }))
+        .children(show_dev_tabs.then(|| {
+            tab(
+                ChatSideTab::Changes,
+                "chat-side-tab-changes",
+                "代码",
+                &icons::CODE,
+            )
+        }))
+        .children((show_dev_tabs && can_terminal).then(|| {
+            tab(
+                ChatSideTab::Terminal,
+                "chat-side-tab-terminal",
+                "终端",
+                &icons::TERMINAL,
+            )
+        }))
+        .children(can_browser.then(|| {
+            tab(
+                ChatSideTab::Browser,
+                "chat-side-tab-browser",
+                "浏览器",
+                &icons::GLOBE,
+            )
+        }))
+}
+
+/// The height the owner pulled the panel to, inside the `room` the window leaves it; `None`
+/// leaves it to the tab: as tall as the overview holds, the whole room for a shell or a page.
+pub(super) fn height(s: &State, room: f32) -> Option<f32> {
+    (s.chat_side_height > 0.0).then(|| s.chat_side_height.clamp(MIN_HEIGHT.min(room), room))
+}
+
+/// Keeps `[width, height]` pulled from `from` by the edges a grip holds: `x` -1 its left edge,
+/// `y` 1 its bottom. The panel sits against the window's right, so the left edge pulled left
+/// widens it. Only what the grip holds is kept; the other side keeps following its tab.
+fn pull(s: &mut State, from: [f32; 2], [x, y]: [i8; 2], [dx, dy]: [f32; 2], room: f32) {
+    if x != 0 {
+        s.chat_side_width = (from[0] - dx).clamp(MIN_WIDTH, MAX_WIDTH);
+    }
+    if y != 0 {
+        s.chat_side_height = (from[1] + dy).clamp(MIN_HEIGHT.min(room), room);
+    }
+}
+
+/// The left edge, the bottom edge and the corner between them, as a widget's panel has its
+/// edges (island_dock/resize.rs): an edge is a ResizeHandle, a 4 × 40 bar lit under the pointer
+/// or focus, named and moved by the arrow keys (Shift for 40pt), and pressed twice back to what
+/// its tab wants; the corner pulls both with the pointer only.
+fn grips(s: &State, k: &Kit, room: f32, zoom: f32) -> [El; 3] {
+    let start = [width(s), height(s, room).unwrap_or(s.chat_side_drawn)];
+    let grip = |[x, y]: [i8; 2]| {
+        let corner = x != 0 && y != 0;
+        let handle = el()
+            .key(match (x, y) {
+                (_, 0) => "chat-side-resize",
+                (0, _) => "chat-side-resize-bottom",
+                _ => "chat-side-resize-corner",
+            })
+            .cursor(if corner {
+                rune::Cursor::Move
+            } else if x != 0 {
+                rune::Cursor::ResizeColumn
+            } else {
+                rune::Cursor::ResizeRow
+            })
+            .on_drag(move |s: &mut State, drag, tx| {
+                let from = match drag.phase {
+                    rune::Phase::Down => {
+                        s.chat_side_drag = Some((start, [s.chat_side_width, s.chat_side_height]));
+                        return;
+                    }
+                    rune::Phase::Move => s.chat_side_drag,
+                    rune::Phase::Up => s.chat_side_drag.take(),
+                };
+                let Some((from, saved)) = from else { return };
+                if drag.cancelled() {
+                    if x != 0 {
+                        s.chat_side_width = saved[0];
+                    }
+                    if y != 0 {
+                        s.chat_side_height = saved[1];
+                    }
+                } else {
+                    pull(s, from, [x, y], [drag.dx / zoom, drag.dy / zoom], room);
+                }
+                tx.instant();
+            })
+            .on_double_press(move |s: &mut State| {
+                s.chat_side_drag = None;
+                if x != 0 {
+                    s.chat_side_width = 0.0;
+                }
+                if y != 0 {
+                    s.chat_side_height = 0.0;
+                }
+            });
+        let handle = match (x, y) {
+            (_, 0) => handle.absolute(0.0, 0.0).w(GRIP).h_full(),
+            (0, _) => handle.pin(Some(CORNER), None, Some(0.0), Some(0.0)).h(GRIP),
+            _ => handle
+                .pin(Some(0.0), None, None, Some(0.0))
+                .size(CORNER, CORNER),
+        };
+        if corner {
+            return handle.a11y_hidden();
+        }
+        let (value, most) = if x != 0 {
+            (start[0], MAX_WIDTH)
+        } else {
+            (start[1], room)
+        };
+        let edge = tr(if x != 0 { "左" } else { "下" });
+        handle
+            .center()
+            .hover_group()
+            .range_value(f64::from(value), 0.0, f64::from(most.max(value)))
+            .child(super::parts::resize_bar(k, x != 0, false))
+            .role("separator")
+            .label(genmubot_client_core::i18n::t(
+                "调整{0}{1}边",
+                &[&tr("这段对话"), &edge],
+            ))
+            .focusable(true)
+            .focus_halo(k, crate::theme::radius::XS)
+            .on_key(move |s: &mut State, event, tx| {
+                let step = if event.mods.shift { 40.0 } else { 10.0 };
+                let by = match event.key {
+                    rune::Key::Left if x != 0 => [-step, 0.0],
+                    rune::Key::Right if x != 0 => [step, 0.0],
+                    rune::Key::Up if y != 0 => [0.0, -step],
+                    rune::Key::Down if y != 0 => [0.0, step],
+                    _ => return false,
+                };
+                pull(s, start, [x, y], by, room);
+                tx.instant();
+                true
+            })
+    };
+    [grip([-1, 0]), grip([0, 1]), grip([-1, 1])]
+}
+
+/// `room` is how tall the window leaves the panel.
+pub(super) fn panel(s: &State, k: &Kit, room: f32) -> El {
+    use crate::model::ChatSideTab;
+    let bot = s
+        .bots
+        .iter()
+        .find(|bot| bot["id"].as_str() == s.selected.as_deref());
+    let settings = bot.filter(|bot| super::bot_details::has_side_settings(bot));
+    let show_dev_tabs = crate::capabilities::chat_side_dev_tabs(s)
+        && bot.is_some_and(|bot| !bot["members"].is_array() && bot["special"].is_null());
+    let can_terminal = bot.is_some_and(|bot| terminal_eligible(s, bot));
+    let can_browser = s.virtual_browser_active();
+    let meter = super::conversation::context_meter(s);
+    let show_tabs = show_dev_tabs || can_browser || meter.is_some();
+    let active_tab = resolved_active_tab(s, bot, meter.is_some());
+    let page = (active_tab == ChatSideTab::Overview)
+        .then(|| settings.and_then(|bot| super::bot_details::side_tab(s, bot)))
+        .flatten();
+    let title = match active_tab {
+        ChatSideTab::Context => tr("上下文"),
+        ChatSideTab::Changes => tr("代码"),
+        ChatSideTab::Terminal => tr("终端"),
+        ChatSideTab::Browser => tr("浏览器"),
+        ChatSideTab::Overview => match page {
+            Some(tab) => tr(super::bot_details::label(tab)),
+            // When tabs are visible, label the Overview tab; otherwise the name stands under its face.
+            None if settings.is_some() => {
+                if show_tabs {
+                    tr("概览")
+                } else {
+                    String::new()
+                }
+            }
+            None => bot
+                .and_then(|bot| bot["name"].as_str())
+                .map_or_else(|| tr("这段对话"), str::to_owned),
+        },
+    };
+    let back = page.map(|_| {
+        round_icon_button_tx(
+            "chat-side-back",
+            tr("返回"),
+            &icons::ARROW_LEFT,
+            28.0,
+            k,
+            |s, tx| {
+                super::bot_details::back(s);
+                tx.instant();
+            },
+        )
+    });
+    let title_el = if title.is_empty() {
+        el().key("chat-side-title")
+            .min_w(0.0)
+            .grow(1.0)
+            .a11y_hidden()
+    } else {
+        text(title)
+            .key("chat-side-title")
+            .role("heading")
+            .font(font(k, 13.0, 600.0))
+            .color(k.c.text_base)
+            .max_lines(1)
+            .truncate()
+            .min_w(0.0)
+            .grow(1.0)
+    };
+    let header = row()
+        .gap(8.0)
+        .center_y()
+        .pl(if back.is_some() { 0.0 } else { 6.0 })
+        .children(back)
+        .child(title_el)
+        .children(show_tabs.then(|| {
+            tab_keys(
+                k,
+                active_tab,
+                meter.is_some(),
+                show_dev_tabs,
+                can_terminal,
+                can_browser,
+            )
+        }))
+        .child(round_icon_button(
+            "chat-side-close",
+            tr("收起这段对话"),
+            &icons::X,
+            28.0,
+            k,
+            toggle,
+        ));
+    let side_w = width(s);
+    let zoom = crate::theme::zoom(s);
+    let mut inner = col()
+        .key("chat-side")
+        .role("complementary")
+        .label(tr("这段对话"))
+        .w(side_w)
+        .min_h(0.0)
+        .padding(8.0)
+        .gap(6.0)
+        .child(header);
+    let pulled = height(s, room);
+    // A shell or a page takes the room the window has, unless the panel was pulled shorter.
+    let fill = |inner: El| match pulled {
+        Some(h) => inner.h(h),
+        None => inner.h_full().grow(1.0),
+    };
+    inner = match active_tab {
+        ChatSideTab::Terminal => {
+            fill(inner).child(super::panels::screen::terminal_body(s, k).instant_changes())
+        }
+        ChatSideTab::Browser => {
+            let scroll = col()
+                .key("chat-side-browser-scroll")
+                .w_full()
+                .min_w(0.0)
+                .min_h(0.0)
+                .grow(1.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(super::panels::screen::browser_body(s, k).instant_changes());
+            fill(inner).child(super::parts::scrollbar(k, scroll))
+        }
+        ChatSideTab::Changes | ChatSideTab::Context | ChatSideTab::Overview => {
+            let body = match (active_tab, meter) {
+                (ChatSideTab::Changes, _) => changes_body(s, k).instant_changes(),
+                (ChatSideTab::Context, Some(meter)) => context_body(s, k, &meter).instant_changes(),
+                _ => overview(s, k, bot),
+            };
+            // As tall as what it holds, scrolling once that is more than the window has.
+            let scroll = col()
+                .key("chat-side-scroll")
+                .shrink()
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(body.px(4.0).pb(12.0));
+            let inner = inner.shrink();
+            match pulled {
+                Some(h) => inner.h(h),
+                None => inner,
+            }
+            .child(super::parts::scrollbar(k, scroll))
+        }
+    };
+    inner = inner.on_layout(|s: &mut State, [.., h]| s.chat_side_drawn = h);
+    if crate::capabilities::chat_side_resizable(s) || active_tab == ChatSideTab::Browser {
+        inner = inner.children(grips(s, k, room, zoom));
+    }
+    crate::theme::surface(inner, s, k, 18).radius(crate::theme::radius::LG)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn the_panel_gathers_the_chat_s_list_files_documents_and_asks() {
+        let mut s = State {
+            messages: vec![
+                json!({"role":"user","text":"看看","attachments":[{"id":"a","filename":"报价.pdf"}]}),
+                json!({"role":"plan","task_id":"t1","steps":[["查","completed",3,[]],["写","completed",5,[]]]}),
+                json!({"role":"assistant","text":"写在 [周报](<genmubot-space:mine/周报/第47周.md>) 里，见 [周报](<genmubot-space:mine/周报/第47周.md>)","attachments":[{"id":"b","filename":"图.png"},{"id":"a","filename":"报价.pdf"}]}),
+                json!({"role":"approval","action":{"status":"pending","connector":"gmail","request":{"method":"POST","path":"/send"}}}),
+                json!({"role":"question","action":{"status":"executed","connector":"question"}}),
+                json!({"role":"file","file":{"id":"c","filename":"总结.md"}}),
+                json!({"role":"assistant","text":"另见 [季报](<genmubot-space:mine/Quarterly Report (Q3).md>)"}),
+            ],
+            ..Default::default()
+        };
+        let names: Vec<_> = files(&s).iter().map(|f| f["id"].clone()).collect();
+        assert_eq!(names, [json!("c"), json!("b"), json!("a")]);
+        assert_eq!(
+            documents(&s),
+            ["mine/Quarterly Report (Q3).md", "mine/周报/第47周.md"]
+        );
+        let (task, steps) = progress(&s).unwrap();
+        assert_eq!((task.as_str(), steps.len()), ("t1", 2));
+        // Only what still waits, by what it is.
+        let asked = waiting(&s);
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].contains(" · "));
+        s.messages.push(json!({"role":"question","action":{"status":"pending","connector":"question","request":{"body":{"questions":[{"question":"用哪个邮箱发？"}]}}}}));
+        assert_eq!(waiting(&s)[0], "用哪个邮箱发？");
+        // A list being worked on comes before the one finished.
+        s.thinking = vec![("t2".into(), String::new(), String::new())];
+        s.plans.insert(
+            "t2".into(),
+            vec![("读".into(), "in_progress".into(), 0, vec![])],
+        );
+        assert_eq!(progress(&s).unwrap().0, "t2");
+    }
+
+    #[test]
+    fn developer_width_and_tabs_respect_mode_and_eligibility() {
+        use crate::model::ChatSideTab;
+        let mut s = State {
+            selected: Some("b1".into()),
+            bots: vec![json!({"id":"b1","name":"Coder"})],
+            ..State::default()
+        };
+        // Non-developer mode allows custom right-panel width (clamped) while hiding dev tabs.
+        s.chat_side_tab = ChatSideTab::Changes;
+        s.chat_side_width = 500.0;
+        assert_eq!(width(&s), 500.0);
+        assert!(!crate::capabilities::chat_side_dev_tabs(&s));
+
+        // Developer mode uses default per-tab widths when custom width is 0.
+        s.developer = true;
+        s.chat_side_width = 0.0;
+        s.chat_side_tab = ChatSideTab::Overview;
+        assert_eq!(width(&s), 280.0);
+        s.chat_side_tab = ChatSideTab::Changes;
+        assert_eq!(width(&s), 280.0);
+        s.chat_side_tab = ChatSideTab::Context;
+        assert_eq!(width(&s), 280.0);
+        s.chat_side_tab = ChatSideTab::Terminal;
+        assert_eq!(width(&s), 460.0);
+
+        // Custom width clamps to [280, 640].
+        s.chat_side_width = 900.0;
+        assert_eq!(width(&s), 640.0);
+        s.chat_side_width = 100.0;
+        assert_eq!(width(&s), 280.0);
+
+        // Opening Terminal tab attaches docked bot shell without opening modal screen PAGE.
+        open_tab(&mut s, ChatSideTab::Terminal);
+        assert!(s.chat_side);
+        assert_eq!(s.chat_side_tab, ChatSideTab::Terminal);
+        assert_eq!(s.panel, None);
+        assert!(super::panels::screen::for_bot(&s));
+        assert!(super::panels::screen::terminal_active(&s));
+
+        // Switching tab away from Terminal tears down the docked bot shell.
+        open_tab(&mut s, ChatSideTab::Changes);
+        assert_eq!(s.chat_side_tab, ChatSideTab::Changes);
+        assert!(!super::panels::screen::for_bot(&s));
+        assert!(!super::panels::screen::terminal_active(&s));
+
+        // Team bots hide Terminal tab and fall back to Overview without leaving a docked shell.
+        open_tab(&mut s, ChatSideTab::Terminal);
+        assert!(super::panels::screen::for_bot(&s));
+        s.boot = json!({"team": {"company": "c1"}});
+        open_tab(&mut s, ChatSideTab::Terminal);
+        assert_eq!(s.chat_side_tab, ChatSideTab::Overview);
+        assert!(!super::panels::screen::for_bot(&s));
+    }
+
+    #[test]
+    fn overview_reads_bookmarks_renders_list_and_follows_search_hit() {
+        use rune::{Env, Runtime};
+
+        fn unwrap_action(action: &Action) -> &Action {
+            match action {
+                Action::Scoped { action, .. } => action.as_ref(),
+                other => other,
+            }
+        }
+        let s = State {
+            ready: true,
+            backend_session: Some(5),
+            bots: vec![json!({"id": "b1", "name": "助手"})],
+            selected: Some("b1".into()),
+            chat_side: true,
+            ..State::default()
+        };
+        let mut rt = Runtime::new(
+            s,
+            |s, _| {
+                let k = crate::theme::kit(false);
+                panel(s, &k, 960.0)
+            },
+            (320.0, 960.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert!(rt.state.actions.iter().any(|a| matches!(
+            unwrap_action(a),
+            Action::ReadPanel(path) if path == "/bots/b1/bookmarks"
+        )));
+        assert!(rt.find("chat-side-bookmarks").is_none());
+
+        // Populating cached bookmarks renders the section, remove button, and jump handler.
+        rt.update(|s, _| {
+            s.actions.clear();
+            s.panel_cache.insert(
+                crate::model::bookmarks_path("b1"),
+                json!({
+                    "bookmarks": [{
+                        "entry_id": 99,
+                        "thread": "t-design",
+                        "from": "bot",
+                        "preview": "关键决策摘要",
+                        "created_at": "2026-12-08T00:00:00Z"
+                    }]
+                }),
+            );
+        });
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(rt.find("chat-side-bookmarks").is_some());
+        assert!(rt.find("chat-side-bookmark-99").is_some());
+        assert!(rt.find("chat-side-bookmark-remove-99").is_some());
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(texts.iter().any(|t| t == &tr("收藏列表")));
+        assert!(texts.iter().any(|t| t == "关键决策摘要"));
+
+        let (rx, ry) = rt.find("chat-side-bookmark-remove-99").unwrap();
+        rt.pointer_down(rx, ry);
+        rt.pointer_up(rx, ry);
+        rt.frame(0.0);
+        assert!(rt.state.actions.iter().any(|a| matches!(
+            unwrap_action(a),
+            Action::ToggleBookmark {
+                bot,
+                entry_id: 99,
+                bookmarked: false,
+            } if bot == "b1"
+        )));
+
+        let (bx, by) = rt.find("chat-side-bookmark-99").unwrap();
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(0.0);
+        assert_eq!(rt.state.thread.as_deref(), Some("t-design"));
+        let loc = rt
+            .state
+            .search
+            .location
+            .as_ref()
+            .expect("bookmark click should invoke follow_search_hit");
+        assert_eq!(loc.entry_id, 99);
+        assert!(loc.assistant);
+        assert_eq!(loc.scope.conversation.bot, "b1");
+        assert_eq!(loc.scope.conversation.thread, "t-design");
+
+        // Clicking a bookmark closes any open stage page and dismisses overlay/narrow chat_side.
+        rt.update(|s, _| {
+            s.stage.open = Some(crate::view::stage::MARKET);
+            s.chat_side = true;
+            crate::view::island_dock::measure(s, 700.0, 720.0, 10.0, false);
+        });
+        rt.frame(0.0);
+        let (bx, by) = rt.find("chat-side-bookmark-99").unwrap();
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(0.0);
+        assert_eq!(rt.state.stage.open, None);
+        assert!(!rt.state.chat_side);
+    }
+
+    #[test]
+    fn tab_switch_lands_instantly_and_uses_round_tab_keys() {
+        use rune::{Env, Runtime};
+        let s = State {
+            ready: true,
+            developer: true,
+            backend_session: Some(1),
+            bots: vec![json!({"id": "b1", "name": "Coder"})],
+            selected: Some("b1".into()),
+            chat_side: true,
+            ..State::default()
+        };
+        let mut rt = Runtime::new(
+            s,
+            |s, _| {
+                let k = crate::theme::kit(false);
+                panel(s, &k, 800.0)
+            },
+            (500.0, 800.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let (cx, cy) = rt.find("chat-side-tab-changes").unwrap();
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        // Single frame after click: changes content must already be at full opacity (instant).
+        rt.frame(0.0);
+        assert_eq!(rt.state.chat_side_tab, crate::model::ChatSideTab::Changes);
+        let (_, opacity) = rt
+            .presented("chat-side-changes-empty")
+            .expect("changes empty state rendered on first frame");
+        assert_eq!(opacity, 1.0);
+    }
+
+    #[test]
+    fn context_tab_renders_breakdown_disclosures_title_and_footer_hints() {
+        use rune::{Env, Runtime};
+        let mut s = State {
+            ready: true,
+            developer: true,
+            backend_session: Some(1),
+            bots: vec![json!({"id": "b1", "name": "Coder"})],
+            selected: Some("b1".into()),
+            chat_side: true,
+            chat_side_tab: crate::model::ChatSideTab::Context,
+            ..State::default()
+        };
+        let compacted_at = (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+        s.panel_cache.insert(
+            crate::view::dev_context_path("b1", None),
+            json!({
+                "context": {
+                    "used_tokens": 126_400,
+                    "max_tokens": 200_000,
+                    "free_tokens": 73_600,
+                    "turns": 16,
+                    "model": "claude-opus-5-5",
+                    "continuation": true,
+                    "last_compacted_at": compacted_at,
+                    "breakdown": [
+                        {"key": "messages", "tokens": 100_000},
+                        {"key": "mcp_tools", "tokens": 9_400, "items": [{"name": "GitHub", "tokens": 9_400}]},
+                        {"key": "system_tools", "tokens": 6_800, "items": [{"name": "island_save", "tokens": 6_800}]},
+                        {"key": "system_prompt", "tokens": 5_200, "items": [{"name": "AGENTS.md", "tokens": 5_200}]},
+                        {"key": "skills", "tokens": 2_500, "items": [{"name": "code-review", "tokens": 2_500, "shared": true}]},
+                        {"key": "memory", "tokens": 2_500, "items": [
+                            {"name": "MEMORY.md", "tokens": 1_650},
+                            {"name": "共享记忆", "tokens": 850}
+                        ]}
+                    ]
+                }
+            }),
+        );
+        let mut rt = Runtime::new(
+            s,
+            |s, _| {
+                let k = crate::theme::kit(false);
+                panel(s, &k, 900.0)
+            },
+            (320.0, 900.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let title_el = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.path.ends_with("chat-side-title"))
+            .expect("chat-side-title rendered");
+        assert_eq!(title_el.text.as_deref(), Some(tr("上下文").as_str()));
+
+        // Multi-segment bar, breakdown rows, and compacted note render.
+        assert!(rt.find("chat-side-context-bar").is_some());
+        assert!(rt.find("chat-side-context-seg-messages").is_some());
+        assert!(rt.find("chat-side-context-seg-mcp-tools").is_some());
+        assert!(rt.find("chat-side-context-cat-free").is_some());
+        assert!(rt.find("chat-side-context-compacted").is_some());
+        assert!(rt.find("chat-side-context-items-memory").is_none());
+
+        // Clicking the memory disclosure expands its items, clicking again collapses.
+        let (mx, my) = rt.find("chat-side-context-section-memory").unwrap();
+        rt.pointer_down(mx, my);
+        rt.pointer_up(mx, my);
+        rt.frame(0.0);
+        assert!(rt.find("chat-side-context-items-memory").is_some());
+        assert!(rt.find("chat-side-context-item-memory-0").is_some());
+
+        let (mx, my) = rt.find("chat-side-context-section-memory").unwrap();
+        rt.pointer_down(mx, my);
+        rt.pointer_up(mx, my);
+        rt.frame(0.0);
+        assert!(rt.find("chat-side-context-items-memory").is_none());
+
+        // While Bot is running, footer explains why compaction is temporarily disabled.
+        assert!(rt.find("chat-side-context-hint").is_none());
+        rt.update(|s, _| s.running = true);
+        rt.frame(0.0);
+        assert!(rt.find("chat-side-context-hint").is_some());
+    }
+}

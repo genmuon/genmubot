@@ -1,0 +1,1552 @@
+//! Normalize provider output, retain terminal replies, and bound saved stream data.
+use super::*;
+
+// Read in full so the run's outcome and final reply are understood, however long they are.
+pub(super) const MAX_LINE: usize = 1024 * 1024;
+pub(super) const MAX_SAVED_LINE: usize = 64 * 1024;
+pub(super) const MAX_EVENTS: usize = 10_000;
+pub(super) const MAX_STREAM_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Default, Debug)]
+pub(super) struct StreamSummary {
+    pub(super) terminal_success: bool,
+    pub(super) failed: bool,
+    /// A failure that says the plan's usage or the service's rate ran out.
+    pub(super) limited: bool,
+    /// A failure that says the key was turned away.
+    pub(super) refused: bool,
+    /// A transient upstream/network/overload failure eligible for auto-failover.
+    pub(super) upstream_error: bool,
+    pub(super) restriction: Option<&'static str>,
+}
+const SANDBOX_UNAVAILABLE: &str = "执行节点无法启动沙盒，请检查沙盒依赖和系统配置。";
+const FILE_READ_ONLY: &str = "命令尝试写入只读位置，写入已被拒绝。";
+const NETWORK_DENIED: &str = "执行节点的网络规则拒绝了此连接。";
+const CLAUDE_CLI_OUTDATED: &str = "本机 Claude Code 版本过旧，不支持当前模型。请到「设置 › 模型供应商」升级 Claude Code，或在终端运行 claude update 后重试。";
+const TOOL_DENIED: &str = "引擎拒绝了这一步。只读的 Bot 要在 Bot 设置里把「文件」调高才能改文件、跑命令；服务器数据、密钥和别人的文件一直受保护，调高也不行；卡片上没允许的一步也会这样。";
+
+const RESTRICTION_MARKERS: [(&str, &str); 7] = [
+    ("sandbox is required", SANDBOX_UNAVAILABLE),
+    ("sandbox failed to initialize", SANDBOX_UNAVAILABLE),
+    ("sandbox is unavailable", SANDBOX_UNAVAILABLE),
+    ("sandbox-exec: sandbox_apply:", SANDBOX_UNAVAILABLE),
+    ("read-only file system", FILE_READ_ONLY),
+    ("host-not-allowed", NETWORK_DENIED),
+    ("proxy refused to allow connection", NETWORK_DENIED),
+];
+
+pub fn rejection(text: &str) -> Option<&'static str> {
+    let text = text.to_ascii_lowercase();
+    if text.starts_with("bwrap:") || (text.contains("bwrap:") && text.contains("namespace")) {
+        return Some(SANDBOX_UNAVAILABLE);
+    }
+    if text.contains("claude code")
+        && (text.contains("does not support this model") || text.contains("or newer is required"))
+        && text.contains("claude update")
+    {
+        return Some(CLAUDE_CLI_OUTDATED);
+    }
+    RESTRICTION_MARKERS
+        .iter()
+        .find_map(|&(phrase, message)| text.contains(phrase).then_some(message))
+}
+
+fn denied_tool(name: &Value) -> Option<&'static str> {
+    let name = name.as_str()?;
+    if matches!(
+        name.strip_prefix("mcp__genmubot__"),
+        Some("connector_list" | "connector_request" | "connector_tools" | "connector_call")
+    ) {
+        return Some("connector");
+    }
+    [
+        "Bash",
+        "PowerShell",
+        "Read",
+        "Write",
+        "Edit",
+        "Grep",
+        "Glob",
+        "WebSearch",
+        "WebFetch",
+        "Agent",
+        "Task",
+    ]
+    .into_iter()
+    .find(|known| *known == name)
+}
+
+/// A native tool can be denied even when its turn goes on to finish normally.
+fn tool_rejections(value: &Value) -> Vec<(Option<&'static str>, &'static str)> {
+    match value["type"].as_str() {
+        Some("result") => value["permission_denials"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|denial| (denied_tool(&denial["tool_name"]), TOOL_DENIED))
+            .collect(),
+        Some("item.completed")
+            if value["item"]["type"] == "command_execution"
+                && value["item"]["exit_code"]
+                    .as_i64()
+                    .is_some_and(|code| code != 0) =>
+        {
+            value["item"]["aggregated_output"]
+                .as_str()
+                .and_then(rejection)
+                .map(|message| (Some("command"), message))
+                .into_iter()
+                .collect()
+        }
+        Some("user") => value["message"]["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|block| block["type"] == "tool_result" && block["is_error"] == true)
+            .filter_map(|block| {
+                rejection(&block["content"].to_string()).map(|message| (None, message))
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+// Claude repeats the complete tools' input in its terminal result. Replay only needs their names.
+fn trim_denials(value: &mut Value) {
+    if value["type"] == "result" {
+        if let Some(denials) = value
+            .get_mut("permission_denials")
+            .and_then(Value::as_array_mut)
+        {
+            for denial in denials {
+                *denial = if denied_tool(&denial["tool_name"]).is_some() {
+                    json!({"tool_name":denial["tool_name"]})
+                } else {
+                    Value::Null
+                };
+            }
+        }
+    }
+}
+/// How each CLI words a spent plan window or a refused rate.
+pub(super) fn limit_hit(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    [
+        "usage limit",
+        "hit your limit",
+        "limit reached",
+        "rate limit",
+        "rate_limit",
+        "quota",
+        "too many requests",
+        "api error: 429",
+        "resource_exhausted",
+    ]
+    .iter()
+    .any(|said| text.contains(said))
+}
+const KEY_REFUSED_MARKERS: [&str; 9] = [
+    "authentication_failed",
+    "authentication_error",
+    "failed to authenticate",
+    "missing bearer",
+    "invalid_api_key",
+    "invalid x-api-key",
+    "401 unauthorized",
+    "api error: 401",
+    "unexpected status 401",
+];
+
+/// How the CLIs word a key that was explicitly turned away as invalid/unauthenticated: 401 or an
+/// authentication error (generic 403 permission/model/region errors are left as per-request hints
+/// rather than marking the whole vendor key rejected). Only the wording is read; none is kept.
+pub fn key_refused(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    KEY_REFUSED_MARKERS.iter().any(|said| text.contains(said))
+}
+fn has_http_status_indicator(lower: &str, code: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "api error: ",
+        "http ",
+        "status ",
+        "status: ",
+        "status=",
+        "error ",
+        "error: ",
+    ];
+    let bytes = lower.as_bytes();
+    for prefix in PREFIXES {
+        let needle = format!("{prefix}{code}");
+        let mut start = 0;
+        while let Some(pos) = lower[start..].find(&needle) {
+            let abs = start + pos;
+            let before_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
+            let after_idx = abs + needle.len();
+            let after_ok = after_idx == bytes.len() || !bytes[after_idx].is_ascii_digit();
+            if before_ok && after_ok {
+                return true;
+            }
+            start = abs + 1;
+        }
+    }
+    false
+}
+/// Transient upstream/overload/network/timeout failures eligible for automatic failover.
+/// Strictly excludes auth/client 4xx, key refusal, sandbox restrictions, context limits, and
+/// safety/refusal stops.
+pub(super) fn upstream_error_hit(text: &str) -> bool {
+    if key_refused(text) || rejection(text).is_some() {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    const PERMANENT_MARKERS: &[&str] = &[
+        "invalid_api_key",
+        "authentication",
+        "unauthorized",
+        "permission",
+        "context_length",
+        "maximum context",
+        "content_filter",
+        "response refused",
+        "safety",
+    ];
+    if PERMANENT_MARKERS.iter().any(|m| lower.contains(m))
+        || ["400", "401", "403", "404"]
+            .iter()
+            .any(|code| has_http_status_indicator(&lower, code))
+    {
+        return false;
+    }
+    const UPSTREAM_MARKERS: &[&str] = &[
+        "server_error",
+        "overloaded_error",
+        "bad gateway",
+        "service unavailable",
+        "gateway timeout",
+        "stream timed out",
+        "api error: network ",
+    ];
+    UPSTREAM_MARKERS.iter().any(|m| lower.contains(m))
+        || ["500", "502", "503", "504", "529"]
+            .iter()
+            .any(|code| has_http_status_indicator(&lower, code))
+}
+impl StreamSummary {
+    pub(super) fn observe(&mut self, provider: &str, v: &Value) {
+        let failure = v["is_error"] == true
+            || !v["error"].is_null()
+            || ["error", "turn.failed"].contains(&v["type"].as_str().unwrap_or(""))
+            || (v["type"] == "result" && v["subtype"] != "success");
+        if failure {
+            let detail = v.to_string();
+            self.limited |= limit_hit(&detail);
+            self.refused |= key_refused(&detail);
+            self.upstream_error |= upstream_error_hit(&detail);
+            self.restriction = self.restriction.or_else(|| rejection(&detail));
+            if v["permission_denials"]
+                .as_array()
+                .is_some_and(|denials| !denials.is_empty())
+            {
+                self.restriction.get_or_insert(TOOL_DENIED);
+            }
+        }
+        match provider {
+            "codex" => {
+                if v["type"] == "turn.completed" {
+                    self.terminal_success = true;
+                    // A reconnect notice is an `error` too; the turn finishing settles it.
+                    self.failed = false;
+                }
+                if v["type"] == "result" {
+                    if v["subtype"] == "success" && v["is_error"] != true {
+                        self.terminal_success = true;
+                    } else {
+                        self.failed = true;
+                    }
+                }
+                if v["type"] == "turn.failed" || v["type"] == "error" {
+                    self.failed = true;
+                }
+            }
+            _ => {
+                if v["type"] == "result" {
+                    if v["subtype"] == "success" && v["is_error"] != true {
+                        self.terminal_success = true;
+                    } else {
+                        self.failed = true;
+                    }
+                }
+                if v["type"] == "error" {
+                    self.failed = true;
+                }
+            }
+        }
+    }
+}
+
+/// Antigravity and OpenCode each print their own stream. Retold as Claude's, the chat, the session and
+/// the outcome are read the one way the app already reads Claude.
+#[derive(Default)]
+struct Retell {
+    session: Option<String>,
+    /// Antigravity's reply so far, streamed as one message until a tool or the end closes it.
+    text: String,
+    /// Antigravity's tool steps already told, which update more than once.
+    tools: Vec<u64>,
+    message: Option<String>,
+    messages: usize,
+    last: String,
+    error: Option<String>,
+    stopped: bool,
+    ended: bool,
+    /// For a resumed Antigravity session the terminal counters may include earlier turns.
+    agy_steps: std::collections::BTreeMap<u64, Option<AgyUsage>>,
+    agy_steps_incomplete: bool,
+    /// OpenCode's tokens over every step, input then output, told the way Claude tells them.
+    usage: [i64; 2],
+}
+#[derive(Clone, Copy, Default)]
+struct AgyUsage {
+    input: i64,
+    output: i64,
+    cache_read: i64,
+    thinking: i64,
+}
+impl AgyUsage {
+    fn read(metrics: &Value) -> Option<Self> {
+        let count = |key: &str| {
+            metrics[key]
+                .as_i64()
+                .filter(|n| (0..=1_000_000_000).contains(n))
+        };
+        let (input, output) = (count("input_tokens")?, count("output_tokens")?);
+        if metrics["total_tokens"]
+            .as_i64()
+            .is_some_and(|total| total != input + output)
+        {
+            return None;
+        }
+        Some(Self {
+            input,
+            output,
+            cache_read: count("cache_read_tokens").unwrap_or(0),
+            thinking: count("thinking_tokens").unwrap_or(0),
+        })
+    }
+
+    fn add(self, next: Self) -> Self {
+        Self {
+            input: self.input.saturating_add(next.input),
+            output: self.output.saturating_add(next.output),
+            cache_read: self.cache_read.saturating_add(next.cache_read),
+            thinking: self.thinking.saturating_add(next.thinking),
+        }
+    }
+
+    fn event(self) -> Value {
+        // Use Google's input + output as the actual counted total: some cache counts are
+        // larger than input, and thinking is already within the reported output.
+        json!({
+            "input_tokens": self.input, "output_tokens": self.output,
+            "reported_cache_read_tokens": self.cache_read, "thinking_tokens": self.thinking,
+        })
+    }
+}
+impl Retell {
+    fn line(&mut self, provider: &str, line: &[u8]) -> Vec<Vec<u8>> {
+        let value = match provider {
+            "antigravity" | "opencode" => serde_json::from_slice::<Value>(line).ok(),
+            _ => None,
+        };
+        let Some(value) = value else {
+            return vec![line.to_vec()];
+        };
+        // Built-in `api-bridge` runs on `opencode` (e.g. OpenCode Console without external CLI)
+        // already emit normalized stream-json frames; pass them through verbatim.
+        if provider == "opencode"
+            && matches!(
+                value["type"].as_str(),
+                Some("system" | "stream_event" | "assistant" | "user" | "result")
+            )
+        {
+            return vec![line.to_vec()];
+        }
+        let told = if provider == "antigravity" {
+            self.antigravity(&value)
+        } else {
+            self.opencode(&value)
+        };
+        told.iter().map(|v| v.to_string().into_bytes()).collect()
+    }
+    fn delta(event: Value) -> Value {
+        json!({"type":"stream_event","event":event})
+    }
+    fn close(&mut self) -> Vec<Value> {
+        let Some(id) = self.message.take() else {
+            return Vec::new();
+        };
+        let text = std::mem::take(&mut self.text);
+        self.last = text.clone();
+        vec![
+            Self::delta(json!({"type":"content_block_stop","index":0})),
+            Self::delta(json!({"type":"message_stop"})),
+            json!({"type":"assistant","message":{"id":id,"content":[{"type":"text","text":text}]}}),
+        ]
+    }
+    fn tool(id: &Value, name: &Value, input: &Value) -> Value {
+        json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":id,"name":name,"input":input}]}})
+    }
+    fn tool_result(id: &Value, output: &Value, failed: bool) -> Value {
+        json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":id,"content":output,"is_error":failed}]}})
+    }
+    fn result(&mut self, success: bool) -> Value {
+        self.ended = true;
+        let text = if success {
+            self.last.clone()
+        } else {
+            self.error.clone().unwrap_or_default()
+        };
+        json!({
+            "type":"result",
+            "subtype": if success { "success" } else { "error_during_execution" },
+            "is_error": !success,
+            "result": text,
+            "session_id": self.session,
+            "usage": {"input_tokens": self.usage[0], "output_tokens": self.usage[1]},
+        })
+    }
+    fn begin(&mut self, session: &Value) -> Vec<Value> {
+        if self.session.is_some() {
+            return Vec::new();
+        }
+        self.session = session.as_str().map(str::to_owned);
+        vec![json!({"type":"system","subtype":"init","session_id":session})]
+    }
+    fn antigravity(&mut self, v: &Value) -> Vec<Value> {
+        let event = v["event"].as_str();
+        let step = &v["step_update"];
+        let kind = step["step_type"].as_str();
+        if event == Some("step_update") {
+            if kind == Some("user_input") {
+                self.agy_steps.clear();
+                self.agy_steps_incomplete = false;
+            }
+            // Google reports usage for checkpoints as well as model responses. Unmetered
+            // tool updates need no entry, while a response missing counters is incomplete.
+            if step["state"] == "DONE"
+                && (kind == Some("agent_response") || !step["usage"].is_null())
+            {
+                if let Some(index) = step["step_index"].as_u64().filter(|index| {
+                    self.agy_steps.contains_key(index) || self.agy_steps.len() < MAX_EVENTS
+                }) {
+                    let at = self.agy_steps.entry(index).or_default();
+                    *at = AgyUsage::read(&step["usage"]).or(*at);
+                } else {
+                    self.agy_steps_incomplete = true;
+                }
+            }
+        }
+        match (event, kind) {
+            (Some("init"), _) => self.begin(&v["conversation_id"]),
+            (Some("step_update"), Some("agent_response")) => {
+                let piece = step["text_delta"].as_str().unwrap_or_default();
+                let mut out = Vec::new();
+                if piece.is_empty() {
+                    return out;
+                }
+                if self.message.is_none() {
+                    self.messages += 1;
+                    let id = format!("agy-{}", self.messages);
+                    out.push(Self::delta(
+                        json!({"type":"message_start","message":{"id":id}}),
+                    ));
+                    out.push(Self::delta(json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}})));
+                    self.message = Some(id);
+                }
+                self.text.push_str(piece);
+                out.push(Self::delta(json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":piece}})));
+                out
+            }
+            (Some("step_update"), Some("tool")) => {
+                let index = step["step_index"].as_u64().unwrap_or_default();
+                let id = json!(format!("agy-tool-{index}"));
+                let info = &step["tool_info"];
+                let mut out = Vec::new();
+                if !self.tools.contains(&index) {
+                    self.tools.push(index);
+                    out = self.close();
+                    out.push(Self::tool(&id, &step["tool_name"], &info["parameters"]));
+                }
+                match step["state"].as_str() {
+                    Some("DONE") => out.push(Self::tool_result(&id, &info["output"], false)),
+                    Some("ERROR") => {
+                        out.push(Self::tool_result(&id, &info["error"]["message"], true))
+                    }
+                    _ => {}
+                }
+                out
+            }
+            (Some("result"), _) if !self.ended => {
+                let mut out = self.close();
+                let result = &v["result"];
+                self.error = result["error"].as_str().map(str::to_owned);
+                let mut terminal = self.result(result["status"] == "SUCCESS");
+                terminal.as_object_mut().unwrap().remove("usage");
+                let usage = if result["num_turns"].as_u64().unwrap_or(1) > 1 {
+                    // Do not add an already-cumulative result to its steps. Only the completed
+                    // metered steps since this prompt are safe if the result includes earlier turns.
+                    if self.agy_steps_incomplete || self.agy_steps.is_empty() {
+                        None
+                    } else {
+                        self.agy_steps
+                            .values()
+                            .try_fold(AgyUsage::default(), |sum, next| Some(sum.add((*next)?)))
+                    }
+                } else {
+                    AgyUsage::read(&result["usage"])
+                };
+                if let Some(usage) = usage {
+                    terminal["usage"] = usage.event();
+                }
+                out.push(terminal);
+                out
+            }
+            _ => Vec::new(),
+        }
+    }
+    fn opencode(&mut self, v: &Value) -> Vec<Value> {
+        let mut out = self.begin(&v["sessionID"]);
+        let part = &v["part"];
+        match v["type"].as_str() {
+            Some("text") => {
+                let text = part["text"].as_str().unwrap_or_default().to_owned();
+                if !text.trim().is_empty() {
+                    self.last = text.clone();
+                    out.push(json!({"type":"assistant","message":{"id":part["id"],"content":[{"type":"text","text":text}]}}));
+                }
+            }
+            Some("tool_use") => {
+                let state = &part["state"];
+                let failed = state["status"] == "error";
+                let call = part.get("callID").unwrap_or(&part["id"]);
+                out.push(Self::tool(call, &part["tool"], &state["input"]));
+                let output = if failed {
+                    &state["error"]
+                } else {
+                    &state["output"]
+                };
+                out.push(Self::tool_result(call, output, failed));
+            }
+            Some("step_finish") => {
+                self.stopped = part["reason"] != "tool-calls";
+                let n = |path: &str| part.pointer(path).and_then(Value::as_i64).unwrap_or(0);
+                self.usage[0] += n("/tokens/input") + n("/tokens/cache/write");
+                self.usage[1] += n("/tokens/output") + n("/tokens/reasoning");
+            }
+            Some("error") => {
+                self.error = v
+                    .pointer("/error/data/message")
+                    .or(v.pointer("/error/message"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| Some(v["error"].to_string()));
+            }
+            _ => {}
+        }
+        out
+    }
+    /// OpenCode never says it is done; a last step that stopped by itself, with no error, is.
+    fn end(&mut self, provider: &str) -> Vec<Vec<u8>> {
+        if provider != "opencode" || self.ended || self.session.is_none() {
+            return Vec::new();
+        }
+        let success = self.stopped && self.error.is_none();
+        vec![self.result(success).to_string().into_bytes()]
+    }
+}
+
+/// The text a run ended with, used to hand a conversation to another engine.
+pub fn final_reply(provider: &str, v: &Value) -> Option<String> {
+    let text = if provider == "codex" {
+        (v["type"] == "item.completed"
+            && v.pointer("/item/type").and_then(Value::as_str) == Some("agent_message"))
+        .then(|| v.pointer("/item/text").and_then(Value::as_str))
+        .flatten()
+        .or_else(|| {
+            (v["type"] == "result")
+                .then(|| v["result"].as_str())
+                .flatten()
+        })
+    } else {
+        (v["type"] == "result")
+            .then(|| v["result"].as_str())
+            .flatten()
+    };
+    text.filter(|s| !s.trim().is_empty()).map(str::to_owned)
+}
+
+const USAGE_COUNTERS: [&str; 8] = [
+    "input_tokens",
+    "output_tokens",
+    "cached_input_tokens",
+    "cache_write_input_tokens",
+    "cache_creation_input_tokens",
+    "cache_read_input_tokens",
+    "reported_cache_read_tokens",
+    "thinking_tokens",
+];
+
+const USAGE_KEYS: [&str; 9] = [
+    "input_tokens",
+    "output_tokens",
+    "cached_input_tokens",
+    "cache_write_input_tokens",
+    "cache_creation_input_tokens",
+    "cache_read_input_tokens",
+    "reported_cache_read_tokens",
+    "thinking_tokens",
+    "api_bridge",
+];
+
+/// Keep only the protocol name and the numeric counters that the usage ledger reads.
+pub fn terminal_usage(value: &Value) -> Option<Value> {
+    let kind = value["type"].as_str()?;
+    if !matches!(kind, "result" | "turn.completed") {
+        return None;
+    }
+    let usage = &value["usage"];
+    let mut counters: serde_json::Map<String, Value> = USAGE_COUNTERS
+        .into_iter()
+        .filter_map(|key| Some((key.to_owned(), json!(usage[key].as_i64()?.max(0)))))
+        .collect();
+    let has_usage = counters.contains_key("reported_cache_read_tokens")
+        || counters.values().any(|v| v.as_i64().unwrap_or(0) > 0);
+    if has_usage && usage["api_bridge"] == true {
+        counters.insert("api_bridge".to_owned(), json!(true));
+    }
+    has_usage.then(|| json!({"type":kind,"usage":counters}))
+}
+
+fn redact_strings(value: &mut Value, tokens: &[String], position: &str, mask_scalars: bool) {
+    let tag = value["type"].as_str().unwrap_or("").to_owned();
+    // Only these fixed CLI-envelope positions contain public protocol names. A tool's
+    // input/output, arbitrary JSON, stderr and cut lines never inherit this exception.
+    let keys: &[&str] = match (position, tag.as_str()) {
+        ("root", "system") => &["type", "subtype", "session_id"],
+        ("root", "result") => &[
+            "type",
+            "subtype",
+            "is_error",
+            "result",
+            "error",
+            "errors",
+            "session_id",
+            "usage",
+        ],
+        ("root", "assistant" | "user") => &["type", "message", "error", "session_id"],
+        ("root", "stream_event") => &["type", "event"],
+        ("root", "thread.started") => &["type", "thread_id"],
+        ("root", "turn.started" | "turn.completed" | "turn.failed" | "error") => {
+            &["type", "error", "message", "usage"]
+        }
+        ("root", "item.started" | "item.updated" | "item.completed") => &["type", "item"],
+        ("message", _) => &["type", "id", "role", "content"],
+        ("block", "text") => &["type", "text"],
+        ("block", "thinking") => &["type", "thinking", "signature"],
+        ("block", "redacted_thinking") => &["type", "data"],
+        ("block", "tool_use" | "server_tool_use") => &["type", "id", "name", "input"],
+        ("block", "tool_result") => &["type", "tool_use_id", "content", "is_error"],
+        ("item", "agent_message" | "reasoning") => &["type", "id", "text"],
+        ("item", "command_execution") => &[
+            "type",
+            "id",
+            "command",
+            "aggregated_output",
+            "exit_code",
+            "status",
+        ],
+        ("item", "mcp_tool_call") => &[
+            "type",
+            "id",
+            "server",
+            "tool",
+            "arguments",
+            "result",
+            "error",
+            "status",
+        ],
+        ("item", "file_change") => &["type", "id", "changes", "status"],
+        ("item", "web_search") => &["type", "id", "query"],
+        ("item", "todo_list") => &["type", "id", "items"],
+        ("item", "image_generation") => &["type", "id", "saved_path"],
+        ("frame", "message_start") => &["type", "message"],
+        ("frame", "content_block_start") => &["type", "index", "content_block"],
+        ("frame", "content_block_delta") => &["type", "index", "delta"],
+        ("frame", "content_block_stop") => &["type", "index"],
+        ("frame", "message_delta") => &["type", "delta", "usage"],
+        ("frame", "message_stop" | "ping") => &["type"],
+        ("frame", "error") => &["type", "error"],
+        ("delta", "text_delta") => &["type", "text"],
+        ("delta", "thinking_delta") => &["type", "thinking"],
+        ("delta", "signature_delta") => &["type", "signature"],
+        ("delta", "input_json_delta") => &["type", "partial_json"],
+        ("delta", "") => &["stop_reason", "stop_sequence"],
+        ("error", _) => &["message", "code"],
+        ("plain", _) => &["text", "truncated"],
+        ("usage", _) => &USAGE_KEYS,
+        _ => &[],
+    };
+    match value {
+        Value::String(text) => {
+            for token in tokens {
+                *text = text.replace(token, "[REDACTED_CAPABILITY]");
+            }
+        }
+        Value::Number(_) | Value::Bool(_) | Value::Null if mask_scalars => {
+            let scalar = value.to_string();
+            if tokens.iter().any(|token| scalar.contains(token)) {
+                *value = Value::String("[REDACTED_CAPABILITY]".into());
+            }
+        }
+        Value::Array(values) => {
+            for value in values {
+                redact_strings(
+                    value,
+                    tokens,
+                    if position == "blocks" { "block" } else { "" },
+                    mask_scalars,
+                );
+            }
+        }
+        Value::Object(fields) => {
+            for (mut key, mut value) in std::mem::take(fields) {
+                let fixed_key = keys.contains(&key.as_str());
+                let child = if fixed_key {
+                    match (position, tag.as_str(), key.as_str()) {
+                        ("root", "assistant" | "user", "message")
+                        | ("frame", "message_start", "message") => "message",
+                        ("root", "stream_event", "event") => "frame",
+                        ("root", "item.started" | "item.updated" | "item.completed", "item") => {
+                            "item"
+                        }
+                        ("message", _, "content") => "blocks",
+                        ("frame", "content_block_start", "content_block") => "block",
+                        ("frame", "content_block_delta" | "message_delta", "delta") => "delta",
+                        ("root", "result" | "turn.completed", "usage") if mask_scalars => "usage",
+                        ("root" | "frame", _, "error") => "error",
+                        _ => "",
+                    }
+                } else {
+                    ""
+                };
+                // Labels and correlation IDs here come from the CLI, not the prompt or
+                // tool payload. Masking an ID would break resume/result matching. Tool
+                // names, arguments, replies, diagnostics and payload `id` fields still mask.
+                let public_value = fixed_key
+                    && match key.as_str() {
+                        "type" => position != "message" || tag == "message",
+                        "id" | "session_id" | "thread_id" | "tool_use_id" => value.is_string(),
+                        "is_error" => value.is_boolean(),
+                        "exit_code" => value.is_number() || value.is_null(),
+                        "error" => value.is_null(),
+                        "subtype" => matches!(
+                            (tag.as_str(), value.as_str()),
+                            ("system", Some("init"))
+                                | (
+                                    "result",
+                                    Some(
+                                        "success"
+                                            | "error_during_execution"
+                                            | "error_max_turns"
+                                            | "error_max_budget_usd"
+                                            | "error_max_structured_output_retries"
+                                    )
+                                )
+                        ),
+                        "role" => {
+                            position == "message"
+                                && matches!(value.as_str(), Some("assistant" | "user"))
+                        }
+                        "status" => {
+                            position == "item"
+                                && matches!(
+                                    value.as_str(),
+                                    Some("in_progress" | "completed" | "failed")
+                                )
+                        }
+                        _ => {
+                            position == "usage"
+                                && (value.is_number()
+                                    || (key == "api_bridge" && value.is_boolean()))
+                        }
+                    };
+                if !public_value {
+                    redact_strings(&mut value, tokens, child, mask_scalars);
+                }
+                if !fixed_key {
+                    for token in tokens {
+                        key = key.replace(token, "[REDACTED_CAPABILITY]");
+                    }
+                }
+                fields.insert(key, value);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn mask_unparsed(mut text: String, tokens: &[String]) -> String {
+    for token in tokens {
+        let quoted = serde_json::to_string(token).unwrap();
+        let escaped = &quoted[1..quoted.len() - 1];
+        if escaped != token.as_str() {
+            text = text.replace(escaped, "[REDACTED_CAPABILITY]");
+        }
+    }
+    text
+}
+
+/// Claude's progress counter is displayed by its CLI. Usage comes from the terminal event.
+pub fn thinking_counter(value: &Value) -> bool {
+    value["type"] == "system" && value["subtype"] == "thinking_tokens"
+}
+
+/// Scrub the sandbox's durable output before it can be replayed or backed up.
+#[cfg(unix)]
+pub fn redact_journal_line(
+    line: &[u8],
+    cut: bool,
+    stdout: bool,
+    tokens: &[String],
+) -> Option<String> {
+    let text = String::from_utf8_lossy(line).into_owned();
+    let inspect = stdout
+        && (text.contains("\"permission_denials\"")
+            || (!cut && text.contains("\"thinking_tokens\"")));
+    if tokens.is_empty() && !inspect {
+        return Some(text);
+    }
+    // A cut line may end inside a secret. Claude and the Codex bridge both send
+    // whole messages after their incremental stream events.
+    if cut {
+        return Some("[REDACTED_CAPABILITY]".into());
+    }
+    if let Ok(mut value) = serde_json::from_str::<Value>(&text) {
+        if stdout {
+            if thinking_counter(&value) {
+                return None;
+            }
+            trim_denials(&mut value);
+        }
+        if stdout && !tokens.is_empty() && value["type"] == "stream_event" {
+            return None;
+        }
+        if stdout || value.is_array() || value.is_object() || value.is_string() {
+            redact_strings(&mut value, tokens, if stdout { "root" } else { "" }, true);
+            return Some(value.to_string());
+        }
+    }
+    let mut text = mask_unparsed(text, tokens);
+    for token in tokens {
+        text = text.replace(token, "[REDACTED_CAPABILITY]");
+    }
+    Some(text)
+}
+
+fn emit_line(line: &[u8], truncated: bool, kind: &str, redact: &[String]) -> (String, Value) {
+    let text = String::from_utf8_lossy(line).into_owned();
+    let parsed = if truncated {
+        None
+    } else {
+        serde_json::from_str(&text).ok()
+    };
+    let position = if parsed.is_some() {
+        if kind == "output" {
+            "root"
+        } else {
+            ""
+        }
+    } else {
+        "plain"
+    };
+    let mut value = parsed.unwrap_or_else(|| {
+        let text = mask_unparsed(text, redact);
+        if truncated {
+            json!({"text":text,"truncated":true})
+        } else {
+            json!({"text":text})
+        }
+    });
+    // Match decoded strings, since quotes and backslashes are escaped in JSON output.
+    redact_strings(&mut value, redact, position, false);
+    (kind.to_string(), value)
+}
+
+#[derive(Default)]
+struct Allowance {
+    lines: usize,
+    bytes: usize,
+}
+impl Allowance {
+    fn spend(&mut self, size: usize) -> bool {
+        let fits = self.lines < MAX_EVENTS && self.bytes + size <= MAX_STREAM_BYTES;
+        if fits {
+            self.lines += 1;
+            self.bytes += size;
+        }
+        fits
+    }
+}
+/// Where each finished line of a CLI's output goes, within the limits.
+struct Sink {
+    summary: StreamSummary,
+    kind: &'static str,
+    tx: mpsc::Sender<(String, Value)>,
+    provider: String,
+    redact: Vec<String>,
+    // Deltas go when the run completes, so they must not use up the transcript's room.
+    transcript: Allowance,
+    deltas: Allowance,
+    warned: bool,
+    denials_shown: std::collections::HashSet<(Option<&'static str>, &'static str)>,
+    /// A sandboxed run's: what one line of the CLI's said, sent together with its number.
+    bundle: Option<Vec<(String, Value)>>,
+    /// Told once the model has finished its turn ([`pump_noting`]).
+    ended: Option<std::sync::Arc<tokio::sync::Notify>>,
+}
+/// A sandboxed run's lines, each with what it said: `{stream, n, events}`. Saved together, so a
+/// run taken back after a restart replays its journal and skips exactly the lines kept.
+pub const LINES: &str = "__lines";
+/// A desktop's batch of a run's output, `{n, events}`: kept with its number in the same commit,
+/// so the batch sent again after a restart is not kept twice.
+pub const REMOTE_BATCH: &str = "__remote_batch";
+/// A backup engine took over in the same run: its lines count from the start.
+pub const LINES_RESET: &str = "__lines_reset";
+impl Sink {
+    async fn send(&mut self, event: (String, Value)) {
+        match &mut self.bundle {
+            Some(bundle) => bundle.push(event),
+            None => {
+                let _ = self.tx.send(event).await;
+            }
+        }
+    }
+    /// The next saved line can advance past any lines that produced no events.
+    async fn line_done(&mut self, n: u64, kept: u64) {
+        let Some(bundle) = &mut self.bundle else {
+            return;
+        };
+        let events = std::mem::take(bundle);
+        if n > kept && !events.is_empty() {
+            let events: Vec<Value> = events.into_iter().map(|(k, v)| json!([k, v])).collect();
+            let _ = self
+                .tx
+                .send((
+                    LINES.into(),
+                    json!({"stream":self.kind,"n":n,"events":events}),
+                ))
+                .await;
+        }
+    }
+    async fn take(&mut self, mut line: Vec<u8>, truncated: bool) {
+        let mut value = (self.kind == "output" && !truncated)
+            .then(|| serde_json::from_slice::<Value>(&line).ok())
+            .flatten();
+        if let Some(value) = &mut value {
+            if thinking_counter(value) {
+                return;
+            }
+            if value["type"] == "result" && value["permission_denials"].is_array() {
+                trim_denials(value);
+                line = value.to_string().into_bytes();
+            }
+            self.summary.observe(&self.provider, value);
+            if self.summary.terminal_success {
+                if let Some(ended) = &self.ended {
+                    ended.notify_one();
+                }
+            }
+        } else if self.kind == "stderr" {
+            let detail = String::from_utf8_lossy(&line);
+            self.summary.limited |= limit_hit(&detail);
+            self.summary.refused |= key_refused(&detail);
+            self.summary.upstream_error |= upstream_error_hit(&detail);
+            self.summary.restriction = self.summary.restriction.or_else(|| rejection(&detail));
+        }
+        let reply = value
+            .as_ref()
+            .is_some_and(|v| final_reply(&self.provider, v).is_some());
+        let delta = value.as_ref().is_some_and(|v| v["type"] == "stream_event");
+        let size = line.len().min(MAX_SAVED_LINE);
+        let room = if delta {
+            &mut self.deltas
+        } else {
+            &mut self.transcript
+        };
+        // Always keep the final reply and enough of the terminal event to count usage.
+        let allowed = reply || room.spend(size);
+        let cut = !reply && line.len() > size;
+        let usage = (!allowed || cut)
+            .then(|| value.as_ref().and_then(terminal_usage))
+            .flatten();
+        if let Some(usage) = usage {
+            self.send(("output".into(), usage)).await;
+        } else if allowed {
+            if cut {
+                line.truncate(size);
+            }
+            let event = emit_line(&line, truncated || cut, self.kind, &self.redact);
+            self.send(event).await;
+        } else if !delta && !self.warned {
+            self.warned = true;
+            self.send((
+                "warning".into(),
+                json!({"text":"Output limit reached; remaining output is drained but not saved"}),
+            ))
+            .await;
+        }
+        if let Some(value) = &value {
+            for (tool, message) in tool_rejections(value) {
+                if self.denials_shown.insert((tool, message)) {
+                    let mut notice = json!({"reason":"execution_permission", "message":message});
+                    if let Some(tool) = tool {
+                        notice["tool"] = tool.into();
+                    }
+                    self.send(("runner_notice".into(), notice)).await;
+                }
+            }
+        }
+    }
+}
+/// `kept`: a sandboxed run's lines, of which that many were saved before (see [`LINES`]).
+pub(super) async fn pump<R: AsyncRead + Unpin>(
+    stream: R,
+    kind: &'static str,
+    tx: mpsc::Sender<(String, Value)>,
+    provider: String,
+    redact: Vec<String>,
+    kept: Option<u64>,
+) -> Result<StreamSummary, String> {
+    pump_noting(stream, kind, tx, provider, redact, kept, None).await
+}
+/// [`pump`], telling `ended` when the model has finished its turn, which the CLI says before it
+/// exits.
+pub(super) async fn pump_noting<R: AsyncRead + Unpin>(
+    mut stream: R,
+    kind: &'static str,
+    tx: mpsc::Sender<(String, Value)>,
+    provider: String,
+    redact: Vec<String>,
+    kept: Option<u64>,
+    ended: Option<std::sync::Arc<tokio::sync::Notify>>,
+) -> Result<StreamSummary, String> {
+    let mut sink = Sink {
+        ended,
+        summary: StreamSummary::default(),
+        kind,
+        tx,
+        provider: provider.clone(),
+        redact,
+        transcript: Allowance::default(),
+        deltas: Allowance::default(),
+        warned: false,
+        denials_shown: Default::default(),
+        bundle: kept.map(|_| Vec::new()),
+    };
+    let kept = kept.unwrap_or_default();
+    let mut read: u64 = 0;
+    let mut retell = Retell::default();
+    let mut chunk = [0u8; 8192];
+    let mut line = Vec::new();
+    let mut truncated = false;
+    loop {
+        let n = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|_| "CLI output read failed")?;
+        if n == 0 && line.is_empty() {
+            break;
+        }
+        // A last line with no newline ends like any other.
+        for &b in if n == 0 { b"\n" } else { &chunk[..n] } {
+            if b == b'\n' {
+                let lines = if kind == "output" && !truncated {
+                    retell.line(&provider, &line)
+                } else {
+                    vec![std::mem::take(&mut line)]
+                };
+                for told in lines {
+                    sink.take(told, truncated).await;
+                }
+                read += 1;
+                sink.line_done(read, kept).await;
+                line.clear();
+                truncated = false;
+            } else if line.len() < MAX_LINE {
+                line.push(b);
+            } else {
+                truncated = true;
+            }
+        }
+    }
+    if kind == "output" {
+        for told in retell.end(&provider) {
+            sink.take(told, false).await;
+        }
+    }
+    // What the end itself said counts as one more line.
+    sink.line_done(read + 1, kept).await;
+    Ok(sink.summary)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn thinking_counters_leave_room_for_the_reply_when_replaying_a_journal() {
+    let init = json!({"type":"system","subtype":"init","session_id":"session"});
+    let counter = json!({"type":"system","subtype":"thinking_tokens","tokens":3});
+    let tool = json!({"type":"assistant","message":{"content":[
+                {"type":"tool_use","id":"tool","name":"Read","input":{"file_path":"README.md"}}]}});
+    let delta = json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,
+                "delta":{"type":"text_delta","text":"done"}}});
+    let result = json!({"type":"result","subtype":"success","result":"done",
+                "usage":{"input_tokens":4,"output_tokens":7}});
+    let bytes = format!(
+        "{init}\n{}{tool}\n{delta}\n{result}\n",
+        format!("{counter}\n").repeat(MAX_EVENTS + 1)
+    );
+    let (send, mut received) = mpsc::channel(MAX_EVENTS + 16);
+    let summary = pump(
+        bytes.as_bytes(),
+        "output",
+        send,
+        "claude".into(),
+        vec![],
+        Some(1),
+    )
+    .await
+    .unwrap();
+    assert!(summary.terminal_success);
+    for (offset, event) in [tool, delta, result].into_iter().enumerate() {
+        assert_eq!(
+            received.recv().await.unwrap(),
+            (
+                LINES.into(),
+                json!({"stream":"output","n":MAX_EVENTS + 3 + offset,"events":[["output",event]]})
+            )
+        );
+    }
+    assert!(received.recv().await.is_none());
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn vault_fragments_never_reach_the_task_database_or_its_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("genmubot.sqlite3");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    crate::init_db(&conn).unwrap();
+    conn.execute_batch(
+        "INSERT INTO bots(id,name,provider,project) VALUES('b','Bot','claude','/');
+         INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
+         VALUES('t','b','synthetic prompt','running','t')",
+    )
+    .unwrap();
+    let app = crate::app(conn);
+
+    let halves = ["fixture-first-half", "fixture-second-half"];
+    let tokens = vec![halves.concat(), "482917".into()];
+    let out = [
+        json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,
+               "delta":{"type":"text_delta","text":halves[0]}}}),
+        json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,
+               "delta":{"type":"text_delta","text":halves[1]}}}),
+        json!({"type":"assistant","message":{"content":[{"type":"text","text":format!("done {}",tokens[0])}]}}),
+        json!({"type":"result","subtype":"success","result":format!("done {}",tokens[0]),
+               "usage":{"input_tokens":13,"output_tokens":19}}),
+    ].into_iter().filter_map(|event| {
+        redact_journal_line(event.to_string().as_bytes(), false, true, &tokens)
+    }).collect::<Vec<_>>().join("\n");
+    let err = redact_journal_line(b"482917", false, false, &tokens).unwrap();
+    assert_eq!(
+        redact_journal_line(halves[0].as_bytes(), true, false, &tokens).as_deref(),
+        Some("[REDACTED_CAPABILITY]")
+    );
+    assert_eq!(
+        emit_line(br#"{"count":482917}"#, false, "output", &tokens).1,
+        json!({"count":482917})
+    );
+    let (tx, rx) = mpsc::channel(16);
+    let summary = pump(
+        out.as_bytes(),
+        "output",
+        tx.clone(),
+        "claude".into(),
+        vec![],
+        Some(0),
+    )
+    .await
+    .unwrap();
+    assert!(summary.terminal_success);
+    pump(
+        err.as_bytes(),
+        "stderr",
+        tx,
+        "claude".into(),
+        vec![],
+        Some(0),
+    )
+    .await
+    .unwrap();
+    crate::persist_output(&app, "t", rx).await.unwrap();
+    let backup = crate::backup::take(
+        dir.path(),
+        dir.path(),
+        &dir.path().join("backups"),
+        "",
+        crate::backup::Scope::Databases,
+    )
+    .unwrap();
+    let saved = rusqlite::Connection::open(backup.join(db.file_name().unwrap())).unwrap();
+    for conn in [&*app.db(), &saved] {
+        let events: String = conn
+            .query_row(
+                "SELECT group_concat(data,char(10)) FROM events WHERE task_id='t'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(events.contains("done [REDACTED_CAPABILITY]"));
+        assert!(events.contains(r#""output_tokens":19"#));
+        assert!(!events.contains("stream_event"));
+        for raw in halves.into_iter().chain(["482917"]) {
+            assert!(!events.contains(raw));
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_codex_terminal_event_keeps_its_usage_after_the_output_limit() {
+    let (tx, mut rx) = mpsc::channel(1);
+    let mut sink = Sink {
+        summary: StreamSummary::default(),
+        kind: "output",
+        tx,
+        provider: "codex".into(),
+        redact: Vec::new(),
+        transcript: Allowance {
+            lines: MAX_EVENTS,
+            bytes: MAX_STREAM_BYTES,
+        },
+        deltas: Allowance::default(),
+        warned: false,
+        denials_shown: Default::default(),
+        bundle: None,
+        ended: None,
+    };
+    let terminal = json!({
+        "type":"turn.completed","usage":{"input_tokens":91,"cached_input_tokens":30,
+        "output_tokens":8,"other":"private"},"extra":"private",
+    });
+    sink.take(terminal.to_string().into_bytes(), false).await;
+    assert!(sink.summary.terminal_success);
+    assert_eq!(
+        rx.recv().await.unwrap(),
+        (
+            "output".into(),
+            json!({
+                "type":"turn.completed","usage":{"input_tokens":91,"cached_input_tokens":30,"output_tokens":8}
+            })
+        )
+    );
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn claude_reports_distinct_denied_tools_without_their_inputs() {
+    let result = json!({"type":"result","subtype":"success","permission_denials":[
+        {"tool_name":"Bash","tool_input":{"command":"echo 'Read-only file system' private command"}},
+        {"tool_name":"Bash","tool_input":{"command":"another private command"}},
+        {"tool_name":"mcp__genmubot__connector_request","tool_input":{"connector":"github","path":"private repository"}},
+        {"tool_name":"private-custom-name","tool_input":{"password":"private password"}}
+    ]});
+    let input = format!("{result}\n");
+    #[cfg(unix)]
+    for tokens in [vec![], vec!["test-capability".to_owned()]] {
+        let journal = redact_journal_line(input.as_bytes(), false, true, &tokens).unwrap();
+        assert!(!journal.contains("private"));
+        let replay: Value = serde_json::from_str(&journal).unwrap();
+        assert_eq!(tool_rejections(&result), tool_rejections(&replay));
+    }
+    let (send, mut events) = mpsc::channel(16);
+    let result = pump(
+        input.as_bytes(),
+        "output",
+        send,
+        "claude".into(),
+        vec![],
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(result.terminal_success);
+    let mut notices = Vec::new();
+    while let Some((kind, data)) = events.recv().await {
+        assert!(!data.to_string().contains("private"));
+        if kind == "runner_notice" {
+            notices.push(data);
+        }
+    }
+    assert_eq!(notices.len(), 3);
+    assert_eq!(notices[0]["tool"], "Bash");
+    assert_eq!(notices[1]["tool"], "connector");
+    assert!(notices[2]["tool"].is_null());
+    assert!(notices
+        .iter()
+        .all(|notice| notice["message"] == TOOL_DENIED));
+    assert!(!json!(notices).to_string().contains("private"));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_native_command_denial_explains_the_reason_even_if_the_turn_finishes() {
+    let denied = json!({"type":"item.completed","item":{
+        "type":"command_execution", "exit_code":1,
+        "aggregated_output":"cannot write: Read-only file system"
+    }});
+    let input = format!("{denied}\n{denied}\n{{\"type\":\"turn.completed\"}}\n");
+    let (send, mut events) = mpsc::channel(8);
+    let result = pump(
+        input.as_bytes(),
+        "output",
+        send,
+        "codex".into(),
+        Vec::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(result.terminal_success);
+    let mut notices = Vec::new();
+    while let Some((kind, data)) = events.recv().await {
+        if kind == "runner_notice" {
+            notices.push(data);
+        }
+    }
+    assert_eq!(
+        notices,
+        [json!({"reason":"execution_permission","message":FILE_READ_ONLY,"tool":"command"})]
+    );
+    assert_eq!(
+        rejection("bwrap: Creating new namespace failed: Operation not permitted"),
+        Some(SANDBOX_UNAVAILABLE)
+    );
+    assert_eq!(rejection("HTTP 403 from the model provider"), None);
+}
+
+#[cfg(test)]
+mod rejection_properties {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn flip_ascii_case(text: &str, mask: u64) -> String {
+        text.chars()
+            .enumerate()
+            .map(|(i, c)| {
+                if ((mask >> (i % 64)) & 1) == 1 {
+                    c.to_ascii_uppercase()
+                } else {
+                    c.to_ascii_lowercase()
+                }
+            })
+            .collect()
+    }
+
+    fn contains_any_key_refused_marker(text: &str) -> bool {
+        let lower = text.to_ascii_lowercase();
+        KEY_REFUSED_MARKERS.iter().any(|m| lower.contains(m))
+    }
+
+    fn contains_any_restriction_marker(text: &str) -> bool {
+        let lower = text.to_ascii_lowercase();
+        RESTRICTION_MARKERS.iter().any(|(m, _)| lower.contains(m))
+            || lower.starts_with("bwrap:")
+            || (lower.contains("bwrap:") && lower.contains("namespace"))
+    }
+
+    proptest! {
+        #[test]
+        fn vendor_rejection_and_key_refusal_classify_cleanly_without_leaking_secrets(
+            benign in prop_oneof![
+                any::<String>(),
+                Just("HTTP 403 Forbidden: region or model not allowed".to_owned()),
+                Just("permission_denied: model access restricted (403)".to_owned()),
+                Just("rate limit exceeded: too many requests".to_owned()),
+            ],
+            prefix in ".{0,32}",
+            suffix in ".{0,32}",
+            secret in "[A-Za-z0-9]{16,32}",
+            key_marker_idx in 0usize..KEY_REFUSED_MARKERS.len(),
+            restriction_idx in 0usize..RESTRICTION_MARKERS.len(),
+            case_mask in any::<u64>(),
+        ) {
+            if !contains_any_key_refused_marker(&benign) {
+                prop_assert!(!key_refused(&benign));
+            }
+            if !contains_any_restriction_marker(&benign) {
+                prop_assert_eq!(rejection(&benign), None);
+            }
+
+            let secret_token = format!("sk-secret-{secret}");
+
+            // Key-refusal markers classify as refused on failure events, never on normal output.
+            let marker = flip_ascii_case(KEY_REFUSED_MARKERS[key_marker_idx], case_mask);
+            let auth_payload = format!("{prefix} {secret_token} {marker} {suffix}");
+            prop_assert!(key_refused(&auth_payload));
+
+            let mut failed_summary = StreamSummary::default();
+            failed_summary.observe("claude", &json!({"type": "error", "error": auth_payload}));
+            prop_assert!(failed_summary.refused);
+
+            let mut ok_summary = StreamSummary::default();
+            ok_summary.observe(
+                "claude",
+                &json!({"type": "result", "subtype": "success", "is_error": false, "result": auth_payload}),
+            );
+            prop_assert!(!ok_summary.refused);
+
+            // Restriction markers map only to fixed static messages and never echo surrounding secrets.
+            let (raw_marker, expected_msg) = RESTRICTION_MARKERS[restriction_idx];
+            if !contains_any_restriction_marker(&prefix) && !contains_any_restriction_marker(&suffix) {
+                let cased_marker = flip_ascii_case(raw_marker, case_mask);
+                let payload = format!("{prefix} {secret_token} {cased_marker} {suffix}");
+                let classified = rejection(&payload);
+                prop_assert_eq!(classified, Some(expected_msg));
+                prop_assert!(!classified.unwrap().contains(&secret_token));
+            }
+        }
+
+        #[test]
+        fn short_secret_redaction_preserves_protocol_fields_and_strips_secret_from_payloads(
+            secret in prop_oneof![
+                Just("type".to_owned()),
+                Just("id".to_owned()),
+                Just("text".to_owned()),
+                Just("role".to_owned()),
+                Just("user".to_owned()),
+                Just("assistant".to_owned()),
+                Just("result".to_owned()),
+                Just("success".to_owned()),
+                Just("status".to_owned()),
+                Just("item".to_owned()),
+                Just("message".to_owned()),
+                "[a-zA-Z0-9_-]{3,12}",
+            ],
+            body_prefix in "[a-z ]{0,16}",
+            body_suffix in "[a-z ]{0,16}",
+            truncated in proptest::bool::ANY,
+        ) {
+            let tokens = vec![secret.clone()];
+            // Claude assistant tool_use + tool_result + final result envelopes.
+            let assistant = json!({
+                "type": "assistant",
+                "session_id": "sess-1234",
+                "message": {
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "toolu_01ABC",
+                        "name": "Bash",
+                        "input": {"command": format!("echo {body_prefix}{secret}{body_suffix}")}
+                    }]
+                }
+            });
+            let (kind, emitted) = emit_line(
+                assistant.to_string().as_bytes(),
+                truncated,
+                "output",
+                &tokens,
+            );
+            prop_assert_eq!(kind, "output");
+            if truncated {
+                prop_assert_eq!(&emitted["truncated"], &json!(true));
+                prop_assert_eq!(crate::bot_config::display_text(&emitted), None);
+                prop_assert_eq!(final_reply("claude", &emitted), None);
+                let text = emitted["text"].as_str().unwrap_or_default();
+                prop_assert!(
+                    !text.contains(&secret) || "[REDACTED_CAPABILITY]".contains(&secret),
+                    "secret leaked into truncated line: text={:?} secret={:?}",
+                    text,
+                    secret
+                );
+            } else {
+                prop_assert_eq!(&emitted["type"], &json!("assistant"));
+                prop_assert_eq!(&emitted["session_id"], &json!("sess-1234"));
+                prop_assert_eq!(&emitted["message"]["role"], &json!("assistant"));
+                prop_assert_eq!(&emitted["message"]["content"][0]["type"], &json!("tool_use"));
+                prop_assert_eq!(&emitted["message"]["content"][0]["id"], &json!("toolu_01ABC"));
+                if !"Bash".contains(&secret) {
+                    prop_assert_eq!(&emitted["message"]["content"][0]["name"], &json!("Bash"));
+                }
+                let cmd = emitted["message"]["content"][0]["input"]["command"]
+                    .as_str()
+                    .unwrap_or_default();
+                prop_assert!(
+                    !cmd.contains(&secret) || "[REDACTED_CAPABILITY]".contains(&secret),
+                    "secret leaked into tool input: cmd={:?} secret={:?}",
+                    cmd,
+                    secret
+                );
+            }
+
+            // Stderr line must always scrub the secret.
+            let stderr_line = format!("fatal: {body_prefix}{secret}{body_suffix}");
+            let (_, stderr_val) = emit_line(stderr_line.as_bytes(), false, "stderr", &tokens);
+            let out_text = stderr_val["text"].as_str().unwrap_or_default();
+            prop_assert!(
+                !out_text.contains(&secret) || "[REDACTED_CAPABILITY]".contains(&secret),
+                "secret leaked into stderr: {:?}",
+                out_text
+            );
+        }
+
+        #[test]
+        fn upstream_error_hit_classifies_all_http_statuses_and_excludes_auth_or_safety(
+            status in 100u16..=599u16,
+            prefix in prop_oneof![
+                Just("API Error: ".to_owned()),
+                Just("HTTP ".to_owned()),
+                Just("status ".to_owned()),
+            ],
+            exclusion in prop_oneof![
+                Just("content_filter".to_owned()),
+                Just("response refused".to_owned()),
+                Just("safety".to_owned()),
+                Just("invalid_api_key".to_owned()),
+                Just("unauthorized".to_owned()),
+            ],
+        ) {
+            let msg = format!("{prefix}{status} upstream failure");
+            let expected = matches!(status, 500 | 502 | 503 | 504 | 529);
+            prop_assert_eq!(upstream_error_hit(&msg), expected, "msg={:?}", msg);
+
+            // Safety/auth exclusions always suppress upstream classification.
+            let excluded = format!("{prefix}503 {exclusion}");
+            prop_assert!(!upstream_error_hit(&excluded), "excluded={:?}", excluded);
+        }
+    }
+
+    #[test]
+    fn outdated_claude_cli_version_error_is_detected_and_not_retried_as_upstream() {
+        let raw = r#"{"error":{"type":"invalid_request_error","message":"Claude Code 2.1.201 does not support this model; version 2.1.280 or newer is required. Run 'claude update', or update the Claude desktop app, then try again."},"type":"error"}"#;
+        assert_eq!(rejection(raw), Some(CLAUDE_CLI_OUTDATED));
+        assert!(!upstream_error_hit(raw));
+        let mut summary = StreamSummary::default();
+        summary.observe(
+            "claude",
+            &json!({"type":"result","subtype":"error_during_execution","is_error":true,"result":raw}),
+        );
+        assert_eq!(summary.restriction, Some(CLAUDE_CLI_OUTDATED));
+        assert!(!summary.upstream_error);
+    }
+}

@@ -1,0 +1,27 @@
+[workspace]
+members = ["server"]
+# Their own workspaces, so the desktop client can use them too.
+exclude = ["widget", "collab"]
+resolver = "2"
+
+[profile.dev]
+debug = "line-tables-only"
+
+# Optimizing third-party dependencies in dev keeps server/remote fast to rebuild while shrinking
+# dependency debug info & __eh_frame and speeding up linking and test runs.
+[profile.dev.package."*"]
+opt-level = 1
+debug = false
+
+# A widget gets 50 ms of CPU time a call; QuickJS built without optimisation is several times
+# slower than what ships, so tests and debug runs would time out on widgets that are fine.
+[profile.dev.package.rquickjs-sys]
+opt-level = 3
+
+# What ships carries no symbol table (a crash note has the panic's file and line, shared/crash.rs)
+# and uses parallel ThinLTO across default codegen-units so release builds scale across all cores.
+# Not `panic = "abort"`: tasks and a view catch their panics.
+# On a Mac scripts/build-mac.sh strips, since this toolchain's own strip cannot run there.
+[profile.release]
+strip = true
+lto = "thin"

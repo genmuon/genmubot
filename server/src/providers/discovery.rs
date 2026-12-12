@@ -1,0 +1,1188 @@
+//! Discover models and sign-in state from each installed CLI.
+use super::*;
+use crate::service::Profile;
+
+pub(super) const FRESH: Duration = Duration::from_secs(300);
+pub(super) const CLAUDE_INIT: &[u8] =
+    b"{\"type\":\"control_request\",\"request_id\":\"init\",\"request\":{\"subtype\":\"initialize\"}}\n";
+
+/// Where the server's own CLI commands start (discovery, usage, sign-in and setup): an empty
+/// folder in its data, which no bot can write. A CLI reads project settings from the folder it
+/// starts in (Claude Code's hooks, OpenCode's plugins, Codex's project config), and the temp
+/// folder every Workspace bot can write would let a bot run code as the owner at the next start.
+/// Without a private data folder nothing starts.
+fn own_folder(a: &App) -> Option<PathBuf> {
+    // Tests never touch the real data folder.
+    if cfg!(any(test, feature = "test-support")) {
+        return Some(std::env::temp_dir());
+    }
+    let data = if cfg!(windows) {
+        Ok(a.data_dir())
+    } else {
+        crate::service::data_dir()
+    };
+    folder_in(data)
+}
+pub(super) fn folder_in(data: std::io::Result<PathBuf>) -> Option<PathBuf> {
+    let data = data.ok()?;
+    let meta = std::fs::symlink_metadata(&data).ok()?;
+    if !owned_directory(&meta, 0o022) {
+        return None;
+    }
+    let folder = data.join("cli");
+    match crate::service::private_dir(&mut std::fs::DirBuilder::new()).create(&folder) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return None,
+    }
+    let meta = std::fs::symlink_metadata(&folder).ok()?;
+    if !owned_directory(&meta, 0o077) || std::fs::read_dir(&folder).ok()?.next().is_some() {
+        return None;
+    }
+    Some(folder)
+}
+pub(super) fn working_directory(folder: Option<PathBuf>) -> PathBuf {
+    // An invalid OS path makes Command fail before starting a child on every platform.
+    folder.unwrap_or_else(|| PathBuf::from("\0"))
+}
+fn owned_directory(meta: &std::fs::Metadata, forbidden_mode: u32) -> bool {
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions.
+        meta.uid() == unsafe { libc::geteuid() } && meta.mode() & forbidden_mode == 0
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        let _ = forbidden_mode;
+        // Windows inherits the app profile ACL. Do not follow junctions or reparse points.
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+    }
+}
+pub fn cli(a: &crate::App, binary: impl AsRef<std::ffi::OsStr>) -> Command {
+    let private_profile = a.hooks.execution().cli_home(a).is_none();
+    #[cfg(windows)]
+    let binary = windows_executable(binary.as_ref());
+    #[cfg(windows)]
+    let program = &binary;
+    #[cfg(not(windows))]
+    let program = binary.as_ref();
+    let mut command = a
+        .hooks
+        .execution()
+        .workload_command(a, program, None)
+        .map(Command::from)
+        .unwrap_or_else(|error| {
+            eprintln!("Cannot prepare this CLI: {error}");
+            Command::new("\0")
+        });
+    if private_profile {
+        command.current_dir(working_directory(own_folder(a)));
+    }
+    configure_cli(&mut command);
+    #[cfg(not(windows))]
+    if private_profile {
+        // Sign-in and discovery use the same profile as turns. A team's sandbox owns its HOME.
+        let name = std::path::Path::new(program)
+            .file_name()
+            .and_then(|name| name.to_str());
+        computer_cli_environment(&mut command, &a.profile, name.unwrap_or_default());
+    }
+    #[cfg(windows)]
+    configure_windows_cli(&mut command, &a.profile, &binary);
+    command
+}
+
+/// A CLI runs as it does in this computer's terminal: in the account's own home, on the sign-in
+/// that is there. Its folder is named only when it is not the default one in that home: Claude
+/// Code keeps the sign-in of a named `CLAUDE_CONFIG_DIR` in a keychain item of its own, even when
+/// the name spells the default folder.
+#[cfg(not(windows))]
+pub fn computer_cli_environment(command: &mut Command, profile: &Profile, cli: &str) {
+    let home = profile.cli_home();
+    command.env("HOME", home);
+    match cli {
+        "claude" if profile.claude != home.join(".claude") => {
+            command.env("CLAUDE_CONFIG_DIR", &profile.claude);
+        }
+        "codex" if profile.codex != home.join(".codex") => {
+            command.env("CODEX_HOME", &profile.codex);
+        }
+        _ => {}
+    }
+}
+
+pub fn machine_cli_path(profile: &Profile) -> std::ffi::OsString {
+    std::env::join_paths(
+        std::env::split_paths(&crate::service::resolved_path().unwrap_or_default())
+            .filter(|dir| dir.is_absolute())
+            .chain([".local/bin", ".opencode/bin"].map(|dir| profile.home.join(dir))),
+    )
+    .unwrap_or_default()
+}
+
+/// A team's run on this computer: the computer's CLI and sign-in, in an environment of nothing
+/// else of the backend's. Explicit config-dir variables can select different macOS Keychain
+/// entries even when they spell the default directory, so only a non-default one is named.
+pub fn machine_cli_environment(command: &mut Command, profile: &Profile) {
+    command
+        .env_clear()
+        .env("PATH", machine_cli_path(profile))
+        .env("HOME", &profile.home);
+    for name in ["USER", "LOGNAME", "LANG", "LC_CTYPE"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    #[cfg(not(windows))]
+    for (cli, variable, folder) in [
+        ("claude", "CLAUDE_CONFIG_DIR", &profile.claude),
+        ("codex", "CODEX_HOME", &profile.codex),
+    ] {
+        if *folder != profile.home.join(format!(".{cli}")) {
+            command.env(variable, folder);
+        }
+    }
+}
+
+pub struct MachineSubscription {
+    pub installed: bool,
+    pub ready: bool,
+    pub reason: Option<&'static str>,
+    pub codex_auth_store: Option<&'static str>,
+}
+
+const CODEX_CONFIG: &[u8] = b"{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"genmubot\",\"version\":\"0\"}}}\n{\"method\":\"initialized\"}\n{\"id\":2,\"method\":\"config/read\",\"params\":{}}\n";
+
+fn codex_auth_store(reply: &Value) -> Option<&'static str> {
+    let config = reply["result"]["config"].as_object()?;
+    match config.get("cli_auth_credentials_store") {
+        None | Some(Value::Null) => Some("file"),
+        Some(mode) => match mode.as_str()? {
+            "file" => Some("file"),
+            "keyring" => Some("keyring"),
+            "auto" => Some("auto"),
+            _ => None,
+        },
+    }
+}
+
+pub async fn computer_codex_auth_store(a: &App) -> Option<&'static str> {
+    // Keep only the storage mode, so a team's run can leave the owner's other config and rules.
+    codex_auth_store(&codex_control_command(cli(a, "codex"), CODEX_CONFIG).await?)
+}
+
+async fn computer_cli_output(a: &App, binary: &str, args: &[&str]) -> Option<std::process::Output> {
+    let mut command = cli(a, binary);
+    command.args(args).stderr(Stdio::piped());
+    timeout(Duration::from_secs(8), command.output())
+        .await
+        .ok()?
+        .ok()
+}
+
+fn codex_subscription(output: &std::process::Output) -> bool {
+    // The official CLI writes the status to stderr. API-key and token status also exit zero.
+    output.status.success()
+        && [&output.stderr, &output.stdout].iter().any(|bytes| {
+            String::from_utf8_lossy(bytes)
+                .lines()
+                .any(|line| line.trim() == "Logged in using ChatGPT")
+        })
+}
+
+fn claude_subscription(output: &std::process::Output) -> bool {
+    if !output.status.success() {
+        return false;
+    }
+    let status: Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
+    status["loggedIn"] == true && status["authMethod"] == "claude.ai"
+}
+
+/// Whether a team's run here can use this computer's own subscription sign-in of Codex or
+/// Claude Code: the same CLI and sign-in as the owner's terminal and Bots.
+pub async fn machine_subscription(a: &App, provider: &str) -> MachineSubscription {
+    let installed = matches!(provider, "codex" | "claude")
+        && crate::readiness::executable_on_path(
+            provider,
+            crate::service::resolved_path().as_deref(),
+        )
+        .is_some();
+    if !installed {
+        return MachineSubscription {
+            installed: false,
+            ready: false,
+            reason: None,
+            codex_auth_store: None,
+        };
+    }
+    let mut reason = None;
+    let (ready, codex_auth_store) = if provider == "codex" {
+        let (status, store) = tokio::join!(
+            computer_cli_output(a, "codex", &["login", "status"]),
+            computer_codex_auth_store(a),
+        );
+        let signed_in = status.as_ref().is_some_and(codex_subscription);
+        if signed_in && store.is_none() {
+            reason = Some("无法确认这台 Mac 的 Codex 订阅登录。");
+        }
+        (signed_in && store.is_some(), store)
+    } else {
+        let status = computer_cli_output(a, "claude", &["auth", "status", "--json"]).await;
+        (status.as_ref().is_some_and(claude_subscription), None)
+    };
+    MachineSubscription {
+        installed: true,
+        ready,
+        reason,
+        codex_auth_store,
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn native_status_requires_subscriptions() {
+    use std::os::unix::process::ExitStatusExt;
+    let output = |status, stdout: &[u8], stderr: &[u8]| std::process::Output {
+        status: std::process::ExitStatus::from_raw(status),
+        stdout: stdout.to_vec(),
+        stderr: stderr.to_vec(),
+    };
+    assert!(codex_subscription(&output(
+        0,
+        b"",
+        b"Logged in using ChatGPT\n"
+    )));
+    assert!(!codex_subscription(&output(
+        0,
+        b"",
+        b"Logged in using an API key\n"
+    )));
+    assert!(!codex_subscription(&output(
+        256,
+        b"",
+        b"Logged in using ChatGPT\n"
+    )));
+    assert!(claude_subscription(&output(
+        0,
+        br#"{"loggedIn":true,"authMethod":"claude.ai","email":"fixture@example.com"}"#,
+        b"",
+    )));
+    assert!(!claude_subscription(&output(
+        0,
+        br#"{"loggedIn":true,"authMethod":"api_key"}"#,
+        b"",
+    )));
+    assert!(!claude_subscription(&output(
+        0,
+        br#"{"loggedIn":false,"authMethod":"claude.ai"}"#,
+        b"",
+    )));
+}
+
+#[cfg(test)]
+#[test]
+fn native_codex_config_only_selects_a_supported_auth_store() {
+    let reply = |mode| json!({"result":{"config":{"cli_auth_credentials_store":mode}}});
+    assert_eq!(codex_auth_store(&reply(Value::Null)), Some("file"));
+    assert_eq!(codex_auth_store(&reply(json!("keyring"))), Some("keyring"));
+    assert_eq!(codex_auth_store(&reply(json!("auto"))), Some("auto"));
+    assert_eq!(codex_auth_store(&reply(json!("ephemeral"))), None);
+    assert_eq!(codex_auth_store(&json!({"error":"unavailable"})), None);
+}
+
+#[cfg(all(test, not(windows)))]
+#[test]
+fn cli_login_and_probes_use_the_selected_workbenchs_profile() {
+    use std::{ffi::OsStr, sync::Arc};
+
+    let mut app = crate::solo_app();
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    app.profile = Arc::new(Profile {
+        home: root.into(),
+        codex: root.join("this-nodes-codex"),
+        claude: root.join("this-nodes-claude"),
+        history: None,
+    });
+    for (binary, variable, expected) in [
+        ("codex", "CODEX_HOME", &app.profile.codex),
+        ("claude", "CLAUDE_CONFIG_DIR", &app.profile.claude),
+    ] {
+        let command = cli(&app, binary);
+        let found = command
+            .as_std()
+            .get_envs()
+            .find_map(|(key, value)| (key == OsStr::new(variable)).then_some(value).flatten());
+        assert_eq!(found, Some(expected.as_os_str()));
+    }
+}
+
+fn configure_cli(command: &mut Command) {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    runner::remove_private_env(command);
+}
+
+#[cfg(windows)]
+fn windows_executable(binary: &std::ffi::OsStr) -> PathBuf {
+    match binary.to_str() {
+        Some("claude") => readiness::windows_claude().unwrap_or_else(|| "claude.exe".into()),
+        Some("codex") => readiness::windows_codex().unwrap_or_else(|| "codex.exe".into()),
+        Some("opencode") => readiness::windows_opencode().unwrap_or_else(|| "opencode.exe".into()),
+        Some("agent") => readiness::windows_cursor().unwrap_or_else(|| "agent.exe".into()),
+        Some("agy") => readiness::windows_antigravity().unwrap_or_else(|| "agy.exe".into()),
+        _ => PathBuf::from(binary),
+    }
+}
+
+#[cfg(windows)]
+fn configure_windows_cli(command: &mut Command, profile: &Profile, binary: &std::path::Path) {
+    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    match binary.file_name().and_then(std::ffi::OsStr::to_str) {
+        Some("claude.exe") => readiness::configure_windows_claude(command, profile),
+        Some("codex.exe") => {
+            command.env("CODEX_HOME", &profile.codex);
+        }
+        Some("opencode.exe") => readiness::configure_windows_opencode(command, profile, binary),
+        Some("agy.exe") => {
+            command
+                .env("HOME", profile.cli_home())
+                .env("USERPROFILE", profile.cli_home());
+        }
+        _ if readiness::windows_managed_cursor_root()
+            .is_some_and(|root| binary.starts_with(root)) =>
+        {
+            windows_cursor_script(command, binary);
+            command
+                .env("HOME", profile.cli_home())
+                .env("USERPROFILE", profile.cli_home());
+        }
+        _ => {}
+    }
+}
+
+/// What Cursor's own `agent.cmd` runs, without cmd.exe or PowerShell re-parsing the arguments.
+#[cfg(windows)]
+pub fn windows_cursor_script(command: &mut Command, node: &std::path::Path) {
+    command
+        .arg(node.with_file_name("index.js"))
+        .env("CURSOR_INVOKED_AS", "agent.cmd");
+}
+
+/// The contained setup worker already has its launching App's private working directory.
+#[cfg(windows)]
+pub fn windows_setup_cli(profile: &Profile, binary: impl AsRef<std::ffi::OsStr>) -> Command {
+    let binary = windows_executable(binary.as_ref());
+    let mut command = crate::service::tokio_command(&binary);
+    configure_cli(&mut command);
+    configure_windows_cli(&mut command, profile, &binary);
+    command
+}
+/// The list starts with the CLI's own default, shown with what that default currently is.
+pub(super) fn parse_claude(init: &Value) -> Vec<Value> {
+    let response = init.pointer("/response/response").unwrap_or(&Value::Null);
+    response["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|m| {
+            let speeds = if m["supportsFastMode"] == true {
+                json!([{"id":"fast","name":"Fast"}])
+            } else {
+                json!([])
+            };
+            let efforts = if m["supportedEffortLevels"].is_array() {
+                m["supportedEffortLevels"].clone()
+            } else {
+                json!([])
+            };
+            if m["value"] == "default" {
+                model(
+                    Value::Null,
+                    &json!("默认"),
+                    &m["description"],
+                    efforts,
+                    speeds,
+                )
+            } else {
+                model(
+                    m["value"].clone(),
+                    &claude_model_name(m),
+                    &m["description"],
+                    efforts,
+                    speeds,
+                )
+            }
+        })
+        .collect()
+}
+
+/// Claude Code can report bare family names (`Opus`, `Fable`, `Sonnet`, `Haiku`) as `displayName`
+/// while placing the version in `description` (`"Opus 5.5 · ..."`) or `resolvedModel`
+/// (`"claude-opus-5-5"`). Keep already-versioned names as reported; otherwise recover the version.
+pub(super) fn claude_model_name(m: &Value) -> Value {
+    let Some(display) = m["displayName"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return m["displayName"].clone();
+    };
+    let (base, suffix) = match display.find('(') {
+        Some(at) => (display[..at].trim(), Some(display[at..].trim())),
+        None => (display, None),
+    };
+    if base.is_empty() || base.bytes().any(|b| b.is_ascii_digit()) {
+        return json!(display);
+    }
+    let family = strip_ascii_prefix(base, "claude ")
+        .map(str::trim_start)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(base);
+    let version = m["description"]
+        .as_str()
+        .and_then(|desc| claude_version_from_description(desc, family))
+        .or_else(|| {
+            m["resolvedModel"]
+                .as_str()
+                .and_then(|id| claude_version_from_id(id, family))
+        })
+        .or_else(|| {
+            m["value"]
+                .as_str()
+                .and_then(|id| claude_version_from_id(id, family))
+        });
+    match (version, suffix) {
+        (Some(version), Some(suffix)) => json!(format!("{base} {version} {suffix}")),
+        (Some(version), None) => json!(format!("{base} {version}")),
+        (None, _) => json!(display),
+    }
+}
+
+fn strip_ascii_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &text[prefix.len()..])
+}
+
+fn claude_version_from_description(description: &str, family: &str) -> Option<String> {
+    let lead = description
+        .split(['·', '\n'])
+        .next()
+        .unwrap_or(description)
+        .trim();
+    let lead = strip_ascii_prefix(lead, "claude ")
+        .map(str::trim_start)
+        .unwrap_or(lead);
+    let rest = strip_ascii_prefix(lead, family)?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let token = rest.split_whitespace().next()?;
+    let version = token.trim_end_matches(['.', ',', ';', ':', ')']);
+    (!version.is_empty()
+        && version
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())))
+    .then(|| version.to_owned())
+}
+
+fn claude_version_from_id(id: &str, family: &str) -> Option<String> {
+    let id = id.split(['[', '@', ':']).next().unwrap_or(id);
+    let id = id.rsplit(['/', '.']).next().unwrap_or(id);
+    let tokens: Vec<&str> = id.split('-').filter(|t| !t.is_empty()).collect();
+    let pos = tokens.iter().position(|t| t.eq_ignore_ascii_case(family))?;
+    let is_ver = |t: &&str| (1..=2).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_digit());
+    let after: Vec<&str> = tokens[pos + 1..]
+        .iter()
+        .take_while(|t| is_ver(t))
+        .copied()
+        .collect();
+    if !after.is_empty() {
+        return Some(after.join("."));
+    }
+    let mut before: Vec<&str> = tokens[..pos]
+        .iter()
+        .rev()
+        .take_while(|t| is_ver(t))
+        .copied()
+        .collect();
+    before.reverse();
+    (!before.is_empty()).then(|| before.join("."))
+}
+/// Asking takes a second or more, and what a CLI offers rarely changes.
+pub(super) async fn remembered(
+    p: &Probes,
+    provider: &'static str,
+    load: impl std::future::Future<Output = Vec<Value>>,
+) -> Vec<Value> {
+    remembered_in(&p.heard, provider, load).await
+}
+pub(super) async fn remembered_in(
+    cache: &Mutex<Heard>,
+    provider: &'static str,
+    load: impl std::future::Future<Output = Vec<Value>>,
+) -> Vec<Value> {
+    let era = {
+        let heard = cache.lock().unwrap();
+        if let Some((_, models)) = heard
+            .models
+            .get(provider)
+            .filter(|(at, _)| at.elapsed() < FRESH)
+        {
+            return models.clone();
+        }
+        heard.era
+    };
+    let models = load.await;
+    let mut heard = cache.lock().unwrap();
+    if heard.era != era {
+        return Vec::new();
+    }
+    if !models.is_empty() {
+        heard
+            .models
+            .insert(provider, (Instant::now(), models.clone()));
+    }
+    models
+}
+/// One control request to a fresh Claude Code. Its stdin stays open until the answer: closing it
+/// would end the process before a request that needs the network comes back.
+pub async fn claude_control(a: &crate::App, request: &[u8]) -> Option<Value> {
+    let ask = async {
+        let mut child = cli(a, "claude")
+            .args([
+                "-p",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--setting-sources",
+                "project",
+                "--strict-mcp-config",
+            ])
+            .stdin(Stdio::piped())
+            .spawn()
+            .ok()?;
+        let mut stdin = child.stdin.take()?;
+        stdin.write_all(request).await.ok()?;
+        let mut lines = BufReader::new(child.stdout.take()?).lines();
+        while let Some(line) = lines.next_line().await.ok()? {
+            let value: Value = serde_json::from_str(&line).unwrap_or_default();
+            if value["type"] == "control_response" {
+                return Some(value);
+            }
+        }
+        None
+    };
+    timeout(Duration::from_secs(15), ask).await.ok().flatten()
+}
+pub(super) async fn claude_models(a: &crate::App) -> Vec<Value> {
+    claude_control(a, CLAUDE_INIT)
+        .await
+        .map(|value| parse_claude(&value))
+        .unwrap_or_default()
+}
+pub(super) async fn claude_account(a: &crate::App) -> (Option<bool>, Option<String>) {
+    // JSON is the documented default; --text is the opt-in human format.
+    let status = cli(a, "claude").args(["auth", "status"]).output();
+    let Ok(Ok(output)) = timeout(Duration::from_secs(10), status).await else {
+        return (None, None);
+    };
+    claude_status(output.status.code(), &output.stdout)
+}
+
+fn claude_status(code: Option<i32>, stdout: &[u8]) -> (Option<bool>, Option<String>) {
+    let value: Value = serde_json::from_slice(stdout).unwrap_or_default();
+    // Anthropic documents exit 0 for signed in and 1 for signed out. Require the JSON to
+    // agree, so a failing or malformed command cannot confirm the account.
+    match (code, value["loggedIn"].as_bool()) {
+        (Some(0), Some(true)) => (Some(true), account_email(&value, &["email"])),
+        (Some(1), Some(false)) => (Some(false), None),
+        _ => (None, None),
+    }
+}
+fn account_email(value: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        value[*key]
+            .as_str()
+            .map(str::trim)
+            .filter(|email| !email.is_empty())
+            .map(str::to_owned)
+    })
+}
+/// A CLI that lists models also runs with none chosen.
+fn with_default(models: Vec<Value>) -> Vec<Value> {
+    if models.is_empty() {
+        return models;
+    }
+    let default = model(
+        Value::Null,
+        &json!("默认"),
+        &json!(""),
+        json!([]),
+        json!([]),
+    );
+    [vec![default], models].concat()
+}
+/// `agent models` prints one `id - Name` line each, and no JSON form is documented.
+pub(super) fn parse_cursor(text: &str) -> Vec<Value> {
+    let listed = text.lines().filter_map(|line| {
+        let (id, name) = line.trim().split_once(" - ")?;
+        let name = name.split(" (").next()?.trim();
+        bot_config::valid_choice(id)
+            .then(|| model(json!(id), &json!(name), &json!(""), json!([]), json!([])))
+    });
+    with_default(listed.collect())
+}
+pub(super) async fn cursor_models(a: &crate::App) -> Vec<Value> {
+    let listing = cli(a, "agent").arg("models").output();
+    match timeout(Duration::from_secs(15), listing).await {
+        Ok(Ok(output)) => parse_cursor(&String::from_utf8_lossy(&output.stdout)),
+        _ => Vec::new(),
+    }
+}
+/// The efforts `agy --effort` takes, in order.
+const ANTIGRAVITY_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+/// `agy models` lists the available models (`id<TAB>name`), each once per effort
+/// (`gemini-4-neon-high<TAB>Gemini 4 Neon (High)`). Those become one model with its efforts, which
+/// `--model gemini-4-neon --effort high` runs. A successful nonempty listing demonstrates CLI
+/// readiness in this profile, not the kind of account authentication.
+pub(super) fn parse_antigravity(text: &str) -> Vec<Value> {
+    let mut models: Vec<Value> = Vec::new();
+    for line in text.lines() {
+        let Some((id, name)) = line.trim().split_once('\t') else {
+            continue;
+        };
+        let name = name.trim();
+        if !bot_config::valid_choice(id) || name.is_empty() {
+            continue;
+        }
+        let split = name
+            .strip_suffix(')')
+            .and_then(|name| name.rsplit_once(" ("))
+            .and_then(|(base, effort)| {
+                let effort = effort.to_ascii_lowercase();
+                let base_id = id.strip_suffix(&format!("-{effort}"))?;
+                ANTIGRAVITY_EFFORTS
+                    .contains(&effort.as_str())
+                    .then_some((base_id, base, effort))
+            });
+        let Some((base_id, base, effort)) = split else {
+            models.push(model(
+                json!(id),
+                &json!(name),
+                &json!(""),
+                json!([]),
+                json!([]),
+            ));
+            continue;
+        };
+        match models.iter_mut().find(|m| m["id"] == base_id) {
+            Some(listed) => {
+                let efforts = listed["efforts"].as_array_mut().expect("efforts");
+                efforts.push(json!(effort));
+                efforts.sort_by_key(|e| ANTIGRAVITY_EFFORTS.iter().position(|known| e == known));
+            }
+            None => models.push(model(
+                json!(base_id),
+                &json!(base),
+                &json!(""),
+                json!([effort]),
+                json!([]),
+            )),
+        }
+    }
+    with_default(models)
+}
+pub async fn antigravity_models(a: &crate::App) -> Vec<Value> {
+    let listing = cli(a, "agy").arg("models").output();
+    match timeout(Duration::from_secs(15), listing).await {
+        Ok(Ok(output)) => antigravity_model_output(output.status.success(), &output.stdout),
+        _ => Vec::new(),
+    }
+}
+fn antigravity_model_output(success: bool, stdout: &[u8]) -> Vec<Value> {
+    if success {
+        parse_antigravity(&String::from_utf8_lossy(stdout))
+    } else {
+        Vec::new()
+    }
+}
+/// One `provider/model` a line; the free ones need no sign-in.
+#[cfg(not(windows))]
+pub(super) fn parse_opencode(text: &str) -> Vec<Value> {
+    let listed = text
+        .lines()
+        .map(str::trim)
+        .filter(|id| id.contains('/') && bot_config::valid_choice(id))
+        .map(|id| model(json!(id), &json!(id), &json!(""), json!([]), json!([])));
+    with_default(listed.collect())
+}
+/// Some of OpenCode's free models train on what they're sent; a fresh install starts on one whose
+/// provider keeps nothing (opencode.ai/docs/zen). Without one OpenCode keeps its own default.
+pub async fn prefer_private_free_model(a: &App) {
+    let models = opencode_models(a).await;
+    opencode_defaults(&a.db.lock().unwrap(), None, &models);
+}
+/// Until the owner chooses, OpenCode runs and offers only that model: the rest of its long list
+/// often can't build a widget. The owner turns the others on by hand. Returns what it saved.
+/// `computer` is the desktop whose OpenCode these are; `None` is this one.
+pub(super) fn opencode_defaults(
+    c: &Connection,
+    computer: Option<&str>,
+    models: &[Value],
+) -> Option<Value> {
+    let ids = || models.iter().filter_map(|m| m["id"].as_str());
+    let keep = private_free_model(ids())?;
+    let hidden: Vec<&str> = ids().filter(|id| *id != keep).collect();
+    let hidden_text = json!(hidden).to_string();
+    let saved = match computer {
+        None => c.execute(
+            "INSERT INTO provider_choices(id,preferred,hidden) VALUES('opencode',?1,?2) ON CONFLICT(id) DO NOTHING",
+            params![keep, hidden_text],
+        ),
+        Some(computer) => c.execute(
+            "INSERT INTO computer_provider_choices(computer,id,preferred,hidden) VALUES(?1,'opencode',?2,?3) ON CONFLICT(computer,id) DO NOTHING",
+            params![computer, keep, hidden_text],
+        ),
+    };
+    (saved.ok()? == 1).then(|| json!({"preferred": keep, "hidden": hidden, "added": []}))
+}
+// Known limit: names from the zen page; once these offers end the check finds none and changes nothing.
+pub(super) fn private_free_model<'a>(
+    ids: impl Iterator<Item = &'a str> + Clone,
+) -> Option<&'a str> {
+    ["deepseek", "glm"].iter().find_map(|name| {
+        ids.clone()
+            .find(|id| id.starts_with(&format!("opencode/{name}")) && id.ends_with("-free"))
+    })
+}
+#[cfg(not(windows))]
+pub(super) async fn opencode_models(a: &crate::App) -> Vec<Value> {
+    let listing = cli(a, "opencode").arg("models").output();
+    match timeout(Duration::from_secs(20), listing).await {
+        Ok(Ok(output)) => parse_opencode(&String::from_utf8_lossy(&output.stdout)),
+        _ => Vec::new(),
+    }
+}
+#[cfg(windows)]
+pub async fn windows_opencode_ready(a: &App, executable: &std::path::Path) -> bool {
+    let listing = cli(a, executable)
+        .arg("models")
+        .env_remove("OPENCODE_CONFIG_CONTENT")
+        .output();
+    matches!(timeout(Duration::from_secs(20), listing).await, Ok(Ok(output))
+        if output.status.success() && String::from_utf8_lossy(&output.stdout)
+            .lines().any(|line| line.trim() == WINDOWS_OPENCODE_MODEL))
+}
+#[cfg(windows)]
+pub(super) async fn opencode_models(a: &App) -> Vec<Value> {
+    if let Some(path) = readiness::windows_opencode() {
+        if windows_opencode_ready(a, &path).await {
+            return vec![model(
+                json!(WINDOWS_OPENCODE_MODEL),
+                &json!("DeepSeek V4.1 Flash Free"),
+                &json!(""),
+                json!([]),
+                json!([]),
+            )];
+        }
+    }
+    Vec::new()
+}
+/// Free access and environment variables do not establish a saved Console account.
+pub(super) async fn opencode_account(a: &crate::App) -> Option<String> {
+    opencode_account_with(|| cli(a, "opencode")).await
+}
+async fn opencode_account_with(cli: impl Fn() -> Command) -> Option<String> {
+    let listing = cli()
+        .args(["--standalone", "auth", "list", "--format", "json"])
+        .output();
+    let output = timeout(Duration::from_secs(10), listing).await.ok()?.ok()?;
+    let connected =
+        match parse_opencode_accounts(&output.stdout).filter(|_| output.status.success()) {
+            Some(connected) => connected,
+            None => {
+                // V1 only has a human-readable credential list. Env vars are listed separately.
+                let listing = cli()
+                    .args(["auth", "list"])
+                    .env_remove("OPENCODE_AUTH_CONTENT")
+                    .env_remove("OPENCODE_MODELS_PATH")
+                    .env_remove("OPENCODE_MODELS_URL")
+                    .output();
+                let output = timeout(Duration::from_secs(10), listing).await.ok()?.ok()?;
+                output.status.success() && has_legacy_opencode_account(&output.stdout)
+            }
+        };
+    connected.then(|| "OpenCode Console".into())
+}
+
+pub(super) fn parse_opencode_accounts(stdout: &[u8]) -> Option<bool> {
+    let integrations: Vec<Value> = serde_json::from_slice(stdout).ok()?;
+    Some(integrations.iter().any(|integration| {
+        integration["id"] == "opencode"
+            && integration["connections"]
+                .as_array()
+                .is_some_and(|connections| {
+                    connections
+                        .iter()
+                        .any(|connection| connection["type"] == "credential")
+                })
+    }))
+}
+
+pub(super) fn has_legacy_opencode_account(stdout: &[u8]) -> bool {
+    let text = crate::cli_setup::plain(stdout);
+    text.lines()
+        .skip_while(|line| !line.starts_with("┌  Credentials "))
+        .skip(1)
+        .take_while(|line| !line.starts_with('└'))
+        .any(|line| {
+            let Some(row) = line.strip_prefix('●') else {
+                return false;
+            };
+            matches!(
+                row.trim(),
+                "OpenCode api" | "OpenCode Zen api" | "opencode api"
+            )
+        })
+}
+// Cursor's status JSON fields are not a stable public contract. Preserve the known email
+// shapes as positive evidence, and don't assume every other shape means signed out.
+pub(super) async fn cursor_account(a: &crate::App) -> (Option<bool>, Option<String>) {
+    let status = cli(a, "agent")
+        .args(["status", "--format", "json"])
+        .output();
+    let Ok(Ok(output)) = timeout(Duration::from_secs(10), status).await else {
+        return (None, None);
+    };
+    cursor_status(output.status.success(), &output.stdout)
+}
+fn cursor_status(success: bool, stdout: &[u8]) -> (Option<bool>, Option<String>) {
+    let email = success
+        .then(|| serde_json::from_slice::<Value>(stdout).ok())
+        .flatten()
+        .and_then(|value| account_email(&value, &["email", "userEmail"]));
+    (email.as_ref().map(|_| true), email)
+}
+fn codex_profile(a: &crate::App, profile: &Profile) -> PathBuf {
+    a.hooks
+        .execution()
+        .cli_home(a)
+        .map(|home| home.join(".codex"))
+        .unwrap_or_else(|| profile.codex.clone())
+}
+const CODEX_CONFIG_LIMIT: u64 = 1024 * 1024;
+const CODEX_MODELS_LIMIT: u64 = 8 * 1024 * 1024;
+
+#[cfg(unix)]
+fn read_worker_codex_file(path: &std::path::Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+
+    let rejected =
+        || std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid worker Codex file");
+    let file = crate::attachments::open_bounded_regular_file(path, limit).ok_or_else(rejected)?;
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(rejected());
+    }
+    Ok(bytes)
+}
+
+fn codex_read(
+    a: &crate::App,
+    profile: &Profile,
+    file: &str,
+    limit: u64,
+) -> std::io::Result<Vec<u8>> {
+    let path = codex_profile(a, profile).join(file);
+    #[cfg(unix)]
+    if a.hooks.execution().cli_home(a).is_some() {
+        return read_worker_codex_file(&path, limit);
+    }
+    #[cfg(not(unix))]
+    let _ = limit;
+    std::fs::read(path)
+}
+
+pub fn codex_config(a: &crate::App, profile: &Profile) -> std::io::Result<String> {
+    String::from_utf8(codex_read(a, profile, "config.toml", CODEX_CONFIG_LIMIT)?)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
+#[cfg(not(windows))]
+fn codex_auth_available(a: &crate::App, profile: &Profile) -> bool {
+    let path = codex_profile(a, profile).join("auth.json");
+    #[cfg(unix)]
+    if a.hooks.execution().cli_home(a).is_some() {
+        // A sandbox writes its credential as 0600 under its own UID. The shared entry
+        // intentionally cannot read it, but may report that a Codex login was saved.
+        return crate::attachments::workspace_files::has_nonempty_bounded_regular_file(
+            &path,
+            CODEX_CONFIG_LIMIT,
+        );
+    }
+    path.exists()
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn worker_codex_files_accept_regular_data_and_reject_links_and_special_files() {
+    use std::os::unix::{ffi::OsStrExt, fs::symlink};
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let profile = root.join(".codex");
+    std::fs::create_dir(&profile).unwrap();
+    let models = profile.join("models_cache.json");
+    let data = br#"{"models":[]}"#;
+    std::fs::write(&models, data).unwrap();
+    assert_eq!(read_worker_codex_file(&models, 32).unwrap(), data);
+    assert!(read_worker_codex_file(&models, 1).is_err());
+    let outside = root.join("outside");
+    std::fs::write(&outside, "unshared fixture").unwrap();
+    let config = profile.join("config.toml");
+    symlink(&outside, &config).unwrap();
+    assert!(read_worker_codex_file(&config, 32).is_err());
+    let redirect = root.join("redirect");
+    symlink(&profile, &redirect).unwrap();
+    assert!(read_worker_codex_file(&redirect.join("models_cache.json"), 32).is_err());
+    let auth = profile.join("auth.json");
+    let fifo = std::ffi::CString::new(auth.as_os_str().as_bytes()).unwrap();
+    // SAFETY: The named FIFO is inside this test's private temporary directory.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    assert!(read_worker_codex_file(&auth, 32).is_err());
+    assert!(crate::attachments::open_bounded_regular_file(&auth, 32).is_none());
+}
+
+pub(super) fn parse_codex(cache: &Value, config: &str) -> Vec<Value> {
+    let mut listed: Vec<&Value> = cache["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| m["visibility"] == "list")
+        .collect();
+    listed.sort_by_key(|m| m["priority"].as_i64().unwrap_or(i64::MAX));
+    let efforts = |m: &Value| -> Value {
+        m["supported_reasoning_levels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|level| level["effort"].clone())
+            .collect()
+    };
+    let speeds = |m: &Value| -> Value {
+        m["service_tiers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|tier| json!({"id":tier["id"],"name":tier["name"]}))
+            .collect()
+    };
+    // Only the top level: `model` inside a [profiles.x] table is not the default.
+    let configured = config
+        .lines()
+        .take_while(|line| !line.trim_start().starts_with('['))
+        .find_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            (key.trim() == "model").then(|| value.trim().trim_matches('"'))
+        });
+    let default = configured
+        .and_then(|slug| listed.iter().find(|m| m["slug"] == slug))
+        .or(listed.first());
+    default
+        .map(|m| {
+            model(
+                Value::Null,
+                &json!("默认"),
+                &m["display_name"],
+                efforts(m),
+                speeds(m),
+            )
+        })
+        .into_iter()
+        .chain(listed.iter().map(|m| {
+            model(
+                m["slug"].clone(),
+                &m["display_name"],
+                &m["description"],
+                efforts(m),
+                speeds(m),
+            )
+        }))
+        .collect()
+}
+pub(super) fn codex_models(a: &crate::App, profile: &Profile) -> Vec<Value> {
+    let cache = codex_read(a, profile, "models_cache.json", CODEX_MODELS_LIMIT).unwrap_or_default();
+    let config = codex_config(a, profile).unwrap_or_default();
+    parse_codex(&serde_json::from_slice(&cache).unwrap_or_default(), &config)
+}
+const CODEX_LIST: &[u8] = b"{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"genmubot\",\"version\":\"0\"}}}\n{\"method\":\"initialized\"}\n{\"id\":2,\"method\":\"model/list\",\"params\":{}}\n";
+/// A Codex that has just been installed and signed in has no models_cache.json until it has
+/// fetched one in its own time, so ask its app server and read the answer as that cache.
+pub(super) async fn codex_models_now(a: &App) -> Vec<Value> {
+    let (p, profile) = (&*a.probes, &*a.profile);
+    let models = codex_models(a, profile);
+    if !models.is_empty() {
+        return models;
+    }
+    // Known limit: a failed ask (offline) is not remembered, so each listing tries again, up to 15s.
+    let _one = p.codex.lock().await;
+    remembered(p, "codex", async {
+        let config = codex_config(a, profile).unwrap_or_default();
+        codex_control(a, CODEX_LIST)
+            .await
+            .map(|reply| parse_codex(&codex_listed(&reply), &config))
+            .unwrap_or_default()
+    })
+    .await
+}
+/// One request to a fresh Codex app server, answered as id 2. Hold `Probes::codex` while asking.
+pub async fn codex_control(a: &crate::App, request: &[u8]) -> Option<Value> {
+    codex_control_command(cli(a, "codex"), request).await
+}
+
+async fn codex_control_command(mut command: Command, request: &[u8]) -> Option<Value> {
+    let ask = async {
+        let mut child = command
+            .arg("app-server")
+            .stdin(Stdio::piped())
+            .spawn()
+            .ok()?;
+        // Kept open until the answer, like claude_control: closing it ends the server.
+        let mut stdin = child.stdin.take()?;
+        stdin.write_all(request).await.ok()?;
+        let mut lines = BufReader::new(child.stdout.take()?).lines();
+        while let Some(line) = lines.next_line().await.ok()? {
+            let reply: Value = serde_json::from_str(&line).unwrap_or_default();
+            if reply["id"] == 2 {
+                return Some(reply);
+            }
+        }
+        None
+    };
+    timeout(Duration::from_secs(15), ask).await.ok().flatten()
+}
+/// The app server's model/list answer, in the shape of models_cache.json.
+pub(super) fn codex_listed(reply: &Value) -> Value {
+    let models: Vec<Value> = reply["result"]["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .map(|(rank, m)| {
+            json!({
+                "slug": m["id"],
+                "display_name": m["displayName"],
+                "description": m["description"],
+                "visibility": if m["hidden"] == true { "hide" } else { "list" },
+                "priority": rank,
+                "supported_reasoning_levels": m["supportedReasoningEfforts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|level| json!({"effort": level["reasoningEffort"]}))
+                    .collect::<Vec<_>>(),
+                "service_tiers": m["serviceTiers"],
+            })
+        })
+        .collect();
+    json!({ "models": models })
+}
+pub async fn signed_in(a: &App, provider: &str) -> Option<bool> {
+    #[cfg(windows)]
+    let p = &*a.probes;
+    match provider {
+        "claude" => claude_account(a).await.0,
+        "cursor" => cursor_account(a).await.0,
+        "codex" => {
+            #[cfg(not(windows))]
+            if a.hooks.execution().cli_home(a).is_some() {
+                return Some(codex_auth_available(a, &a.profile));
+            }
+            // Desktop Codex can use an OS credential store without writing auth.json.
+            #[cfg(windows)]
+            let executable = readiness::windows_codex()?;
+            #[cfg(not(windows))]
+            let executable = "codex";
+            let status = cli(a, executable)
+                .args(["login", "status"])
+                .stdout(Stdio::null())
+                .status();
+            timeout(Duration::from_secs(10), status)
+                .await
+                .ok()?
+                .ok()
+                .map(|status| status.success())
+        }
+        // A fresh model list is a readiness signal only; API-key or ADC profiles need no OAuth.
+        "antigravity" => (!antigravity_models(a).await.is_empty()).then_some(true),
+        #[cfg(windows)]
+        "opencode" => Some(
+            !remembered(p, "opencode", opencode_models(a))
+                .await
+                .is_empty(),
+        ),
+        // Free models come with it, so it works before any sign-in; `opencode_account` says
+        // whether an account is signed in as well.
+        #[cfg(not(windows))]
+        "opencode" => Some(true),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod login_confirmation_tests {
+    use super::*;
+
+    #[test]
+    fn claude_uses_the_documented_exit_code_and_json_together() {
+        assert_eq!(
+            claude_status(Some(0), br#"{"loggedIn":true}"#).0,
+            Some(true)
+        );
+        assert_eq!(
+            claude_status(Some(1), br#"{"loggedIn":false}"#).0,
+            Some(false)
+        );
+        assert_eq!(claude_status(Some(2), br#"{"loggedIn":true}"#).0, None);
+        assert_eq!(claude_status(Some(0), br#"{"loggedIn":false}"#).0, None);
+        assert_eq!(claude_status(Some(0), b"not JSON").0, None);
+    }
+
+    #[test]
+    fn cursor_requires_a_successful_probe_with_known_nonempty_account_fields() {
+        for json in [
+            br#"{"email":"member@example.test"}"#.as_slice(),
+            br#"{"email":" ","userEmail":"member@example.test"}"#.as_slice(),
+        ] {
+            assert_eq!(cursor_status(true, json).0, Some(true));
+            assert_eq!(cursor_status(false, json), (None, None));
+        }
+        for response in [br#"{"email":" "}"#.as_slice(), b"{}", b"not JSON"] {
+            assert_eq!(cursor_status(true, response), (None, None));
+        }
+    }
+
+    #[test]
+    fn antigravity_models_from_a_failed_or_empty_probe_are_not_login_evidence() {
+        let verified = b"test-model\tTest Model\n";
+        let result = antigravity_model_output(true, verified);
+        assert_eq!(result[1]["id"], "test-model");
+        assert!(antigravity_model_output(false, verified).is_empty());
+        assert!(antigravity_model_output(true, b"").is_empty());
+        assert!(antigravity_model_output(true, b"test-model\t \n").is_empty());
+    }
+}

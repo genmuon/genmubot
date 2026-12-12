@@ -1,0 +1,102 @@
+# Rune client
+
+The Rune client is the only workbench. Its fonts, robot drawings and translations are
+bundled locally. The Rust server, database and execution APIs remain the backend.
+
+## Build and inspect
+
+```sh
+cargo build --locked --manifest-path server/Cargo.toml --bins
+cargo test --manifest-path client-core/Cargo.toml --locked
+cargo test --manifest-path client-rune/Cargo.toml --locked
+cargo build --manifest-path client-rune/Cargo.toml --locked
+
+# Synthetic scenes require `--features fixtures` and run without any backend, accounts or network requests.
+cargo build --manifest-path client-rune/Cargo.toml --locked --features fixtures
+client-rune/target/debug/GenmubotRune --scene chat --snap chat.png --size 1180x800
+client-rune/target/debug/GenmubotRune --scene long-chat --snap long-chat.png
+```
+
+Ordinary launch uses the new `~/.genmubot-rune` profile and loopback port 4438.
+Tests can select an absolute `GENMUBOT_RUNE_HOME` and a separate `GENMUBOT_PORT`.
+The client rejects the old installed home/data directory, linked data files,
+and the standard service ports. The backend must be the exact executable specified
+by `GENMUBOT_SERVER`, or the local server build. No existing listener is adopted.
+The managed `~/.genmubot-rune-2` and later numbered profiles can only be opened through
+account switching in the app. External custom profiles remain available for tests.
+
+Settings › 通用 › 添加账号 signs a second account in beside the first, and 切换 moves the window
+between them (`src/desktop/accounts.rs`). Each account keeps its own profile and backend:
+`~/.genmubot-rune-2` on the port after the first's, then `-3` and so on. Every signed-in
+account's backend runs for as long as the app does, whichever one the window is on.
+The startup page also offers the other accounts, so a failed startup can return to one
+that is running.
+
+For native UI acceptance with offline model stand-ins:
+
+```sh
+python3 client-rune/tests/native-fixture.py \
+  --client client-rune/target/debug/GenmubotRune \
+  --server target/debug/genmubot \
+  --directory /absolute/path/to/new-rune-fixture --port 4429
+```
+
+The launcher deliberately excludes installed provider CLIs and credential environment
+variables. Its directory must be new or previously marked by the launcher. Its model
+responses only prove local protocol integration. They do not prove account login,
+real-provider compatibility or production readiness.
+
+## Genmubot UI 规范
+
+以下为本客户端由测试直接强制执行的底层标尺摘要：
+
+Corners come from `theme::radius`: Genmubot UI's five steps (4, 6, 8, 12, 16) and the pill.
+Every surface follows the scale: the composer and onboarding card are 16, the clay surface 16
+and glass panels 12 (`theme::glass_radius`), the action card and stat slab 8 like every card.
+A test fails on a view that sets a corner with a bare number.
+
+Glass only floats over content that moves behind it: the composer, the chat title, menus and
+the colour card, hover cards, the widget popup, and the phone's back key and bookmarks. Panels
+fixed over the page (the Bot list, the owner bar, widget panes, the update cards)
+and sheets read at length (settings and the other workbench sheets, dialogs on them) are solid:
+the glass sheet made opaque, with its corner and depth.
+`theme::material` lists every surface id with its material, and a test fails on a
+`theme::surface` call whose id is not listed.
+
+The page is one plain ground. Its moving light is only ever the owner's own colours from
+Appearance (`theme::flow_light`): with none chosen nothing is drawn, so there is no default
+violet-to-pink wash, and the first-run pages have no coloured wash either. Genmubot UI rules out
+the look every AI app shares, and `src/scale_tests.rs` (`the_generic_ai_look_stays_out`) fails on
+the old aurora stops, the Inter typeface and slanted interface type.
+
+Sizes written into a view come from Genmubot UI's scales, and `src/scale_tests.rs` fails on one
+that does not: text is 12, 13, 14, 15, 20 or 32; icons 14, 16, 20 or 24 (13, 15, 16 inside a
+key); controls 24, 28, 32 or 36 high. A size off its scale for a reason is a named constant
+with the reason beside it (an emoji's glyph, a bookmark's 30pt, the composer's 34pt keys). The
+first-run pages set their own type. Everything focusable wears `theme::focus_ring`; the same
+file fails on a function that makes something focusable without it.
+
+One piece each: tabs are `view/tabs.rs` (26pt capsules, `compact` for a narrow pane), a text
+link is `link_capsule` in `view.rs`, a pressable row is `view/list_row.rs`.
+
+A page's own tabs (公司's 考勤, 账簿, 客户管理, 团队保险箱 …; 市场's 个人/团队 and 市场/已获取/我的发布)
+stand at the right end of its title row; below 500pt they move to a row under the title, at its
+right. The page's tools (month picker, search, its one primary button) go in the row under the
+title when the page has tabs, in the title row when it has none. The whole layout of these cards
+(公司, 市场) is the Workbench spec in the Genmubot UI design system. Each tab strip is `tabs::named`: a glyph for every tab, the chosen one's name written beside its
+glyph, the others' names on hover. When the page is narrower than `ICONIC` (520pt,
+`view/company.rs`) the chosen one drops its name too, so the row stays one line. Filters of a
+list (全部, 密钥, …) are not page tabs: they stay above the list they filter.
+
+Robot path assets are in `assets/art/`; the bundled fonts and their OFL license are in
+`assets/fonts/`.
+
+The client builds without `web/`. What it shares with the website lives in `shared/`:
+the translations (`shared/locales`), the emoji catalog (`shared/emoji`) and the office
+readers (`shared/officeRead.ts`). Its icons are in `assets/`. The npm packages here are
+only for the document viewer and its browser test:
+
+```sh
+npm --prefix client-rune ci --ignore-scripts
+npm --prefix client-rune run build:documents   # assets/documents/viewer.js, pdf.js and pdf.cmaps.json
+```

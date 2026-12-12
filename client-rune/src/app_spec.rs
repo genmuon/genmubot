@@ -1,0 +1,280 @@
+#[cfg(any(test, feature = "fixtures"))]
+use crate::{fixtures, view::bot_details::Tab};
+use crate::{model::State, view};
+use rune::{AppSpec, Tx};
+
+/// A static: a const is written out again wherever it is used, and the fonts are 11 MB.
+pub(crate) static FONTS: &[&[u8]] = &[
+    include_bytes!("../assets/fonts/Allo.ttf"),
+    // A Mac draws Chinese and Japanese with its own PingFang and Hiragino Sans, which have every
+    // character these two do. An iPhone keeps them: Rune finds no PingFang there.
+    #[cfg(not(target_os = "macos"))]
+    include_bytes!("../assets/fonts/NotoSansSC.ttf"),
+    #[cfg(not(target_os = "macos"))]
+    include_bytes!("../assets/fonts/NotoSansJP.ttf"),
+    include_bytes!("../assets/fonts/GenmuSerifSC.ttf"),
+    include_bytes!("../assets/fonts/GenmuSerifJP.ttf"),
+    // Android 13 and later draw emoji from a COLRv1 font Rune can't paint; the app brings Noto
+    // Color Emoji's bitmap build instead.
+    #[cfg(target_os = "android")]
+    include_bytes!("../assets/fonts/NotoColorEmoji.ttf"),
+];
+
+pub(crate) const MONO: &str = "ui-monospace";
+
+/// Kanji take the first CJK face that has them, so Japanese puts a Japanese face first; in a
+/// Chinese face some kanji come out in Chinese shapes. Rune falls back to Segoe UI Symbol
+/// before Segoe UI Emoji, and Symbol draws the older emoji (😀) as outlines; name the colour
+/// font too. Traditional Chinese takes the system's own face; where there is none, the Japanese
+/// kanji come closer to its shapes than the Simplified ones.
+pub(crate) fn sans(language: &str) -> &'static str {
+    match (language, cfg!(windows)) {
+        ("ja", true) => {
+            "Allo, Yu Gothic UI, Noto Sans JP, PingFang SC, Noto Sans SC, sans-serif, Segoe UI Emoji"
+        }
+        ("ja", false) => "Allo, Hiragino Sans, Noto Sans JP, PingFang SC, Noto Sans SC, sans-serif",
+        ("zh-Hant", true) => {
+            "Allo, Microsoft JhengHei UI, Noto Sans JP, Noto Sans SC, sans-serif, Segoe UI Emoji"
+        }
+        ("zh-Hant", false) => "Allo, PingFang TC, Noto Sans JP, Noto Sans SC, sans-serif",
+        (_, true) => "Allo, PingFang SC, Noto Sans SC, Noto Sans JP, sans-serif, Segoe UI Emoji",
+        (_, false) => "Allo, PingFang SC, Noto Sans SC, Noto Sans JP, sans-serif",
+    }
+}
+
+thread_local! {
+    static CHOSEN: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+}
+
+/// Keeps the fonts on the interface language; a change redraws every window.
+pub(crate) fn follow_language(language: &str, tx: &mut Tx) {
+    let wanted = sans(language);
+    if CHOSEN.replace(wanted) != wanted {
+        tx.set_font_families(wanted, MONO);
+    }
+}
+
+pub fn workbench(poll: fn(&mut State, f64, &mut Tx) -> bool) -> AppSpec<State> {
+    AppSpec {
+        setup: Some(|state, wake| state.images = Some(rune::ImageCache::new(wake))),
+        fonts: FONTS,
+        families: (sans("zh"), MONO),
+        min_size: Some((380.0, 500.0)),
+        poll: Some(poll),
+        #[cfg(not(any(test, feature = "fixtures")))]
+        scenes: &[],
+        #[cfg(any(test, feature = "fixtures"))]
+        scenes: &[
+            ("chat", fixtures::chat),
+            ("tool-permission-notice", fixtures::tool_permission_notice),
+            ("image-region", crate::view::content::image_region::scene),
+            ("groups", fixtures::groups),
+            ("working-room", fixtures::working_room),
+            ("models", fixtures::models),
+            ("model-switch-saving", |s| {
+                fixtures::model_switch(s, crate::model::ModelChangeStatus::Saving(1))
+            }),
+            ("model-switch-failed", |s| {
+                fixtures::model_switch(s, crate::model::ModelChangeStatus::Failed)
+            }),
+            ("settings", fixtures::settings),
+            ("billing", fixtures::billing),
+            ("screen", fixtures::screen),
+            ("terminal", fixtures::terminal),
+            ("pulls", fixtures::pulls),
+            ("questions", fixtures::questions),
+            ("terminal-handoff", fixtures::terminal_handoff),
+            ("plans", fixtures::plans),
+            ("market", |s| fixtures::market(s, "")),
+            ("market-detail", |s| fixtures::market(s, "detail")),
+            ("market-owned", |s| fixtures::market(s, "owned")),
+            ("market-selling", |s| fixtures::market(s, "selling")),
+            ("market-buy", |s| fixtures::market(s, "buy")),
+            ("market-install", |s| fixtures::market(s, "install")),
+            ("market-review", |s| fixtures::market(s, "review")),
+            ("market-publish", |s| fixtures::market(s, "publish")),
+            ("market-listing", |s| fixtures::market(s, "listing")),
+            ("market-profile", |s| fixtures::market(s, "profile")),
+            ("space", |s| fixtures::space(s, "")),
+            ("space-mine", |s| fixtures::space(s, "mine")),
+            ("space-deep", |s| fixtures::space(s, "deep")),
+            ("space-deep-long", |s| fixtures::space(s, "deep-long")),
+            ("space-bot", |s| fixtures::space(s, "bot")),
+            ("space-trash", |s| fixtures::space(s, "trash")),
+            ("space-history", |s| fixtures::space(s, "history")),
+            ("space-search", |s| fixtures::space(s, "search")),
+            ("widgets", fixtures::widgets),
+            ("bot-list", fixtures::bot_list),
+            ("phone-widgets", fixtures::phone_widgets),
+            ("phone-me", fixtures::phone_me),
+            ("phone-space", |s| fixtures::phone_space(s, "")),
+            ("phone-space-mine", |s| fixtures::phone_space(s, "mine")),
+            ("widget-checks", fixtures::widget_checks),
+            ("board-games", fixtures::board_games),
+            ("widget-gallery", fixtures::widget_gallery),
+            ("chat-gallery", fixtures::chat_gallery),
+            ("chat-side", |s| {
+                fixtures::chat_gallery(s);
+                s.chat_side = true;
+            }),
+            ("chat-side-tabs", |s| {
+                fixtures::chat_gallery(s);
+                s.chat_side = true;
+                s.developer = true;
+            }),
+            ("chat-side-profile", |s| {
+                fixtures::chat_side(s, Tab::Profile)
+            }),
+            ("chat-side-memory", |s| fixtures::chat_side(s, Tab::Memory)),
+            ("chat-side-library", |s| {
+                fixtures::chat_side(s, Tab::Library)
+            }),
+            ("chat-side-access", |s| fixtures::chat_side(s, Tab::Access)),
+            ("chat-side-routines", |s| {
+                fixtures::chat_side(s, Tab::Routines)
+            }),
+            ("space-page", |s| fixtures::space_page(s, false)),
+            ("space-page-memory", |s| fixtures::space_page(s, true)),
+            ("space-page-ask", |s| fixtures::space_page_ai(s, true)),
+            ("space-page-changed", |s| fixtures::space_page_ai(s, false)),
+            ("space-page-notes", fixtures::space_page_notes),
+            ("space-card-table", |s| fixtures::space_card_table(s, false)),
+            ("space-card-sheet", crate::view::space::sheet::scene),
+            ("space-card-board", |s| fixtures::space_card_table(s, true)),
+            ("space-card-empty", fixtures::space_card_empty),
+            ("space-card-preview", fixtures::space_card_preview),
+            ("space-card-image", fixtures::space_card_image),
+            ("plan-account", fixtures::plan_account),
+            ("plan-change", fixtures::plan_change),
+            ("pay-paid", fixtures::pay_paid),
+            ("pay-unconfirmed", fixtures::pay_unconfirmed),
+            ("long-chat", fixtures::long_chat),
+            ("animated-chat", fixtures::animated_chat),
+            ("animated-long-chat", fixtures::animated_long_chat),
+            ("update-ready", fixtures::update_ready),
+            ("release-notes", fixtures::release_notes),
+            ("old-data", fixtures::old_data),
+            ("about-history", fixtures::about_history),
+            ("update-downloading", fixtures::update_downloading),
+            ("update-failed", fixtures::update_failed),
+            ("startup-update", fixtures::startup_update),
+            (
+                "startup-update-downloading",
+                fixtures::startup_update_downloading,
+            ),
+            ("startup-update-failed", fixtures::startup_update_failed),
+            ("mail-signin", fixtures::mail_signin),
+            ("github-widget", fixtures::github_widget),
+            ("github-bot-status", fixtures::github_bot_status),
+            ("member-team-github", fixtures::member_team_github),
+            (
+                "member-team-github-coexists",
+                fixtures::member_team_github_coexists,
+            ),
+            ("member-team-github-pull", fixtures::member_team_github_pull),
+            ("pull-card", fixtures::pull_card),
+            ("pull-card-menu", fixtures::pull_card_menu),
+            ("pull-card-bots", fixtures::pull_card_bots),
+            ("github-repositories", fixtures::github_repositories),
+            ("github-widget-new", fixtures::github_widget_new),
+            ("notion-widget", fixtures::notion_widget),
+            ("notion-page", fixtures::notion_page),
+            ("notion-page-edit", fixtures::notion_page_edit),
+            ("notion-page-delete", fixtures::notion_page_delete),
+            ("mail-outlook", fixtures::mail_outlook),
+            ("mail-outlook-wait", fixtures::mail_outlook_wait),
+            ("mail-inbox", fixtures::mail_inbox),
+            ("mail-folders", fixtures::mail_folders),
+            ("mail-grants", fixtures::mail_grants),
+            ("mail-letter", fixtures::mail_letter),
+            ("mail-compose", fixtures::mail_compose),
+            ("mail-confirm", fixtures::mail_confirm),
+            ("starting", fixtures::starting),
+            ("composer-repository", fixtures::composer_repository),
+            ("composer-mentions", fixtures::composer_mentions),
+            ("selection-window", fixtures::selection_window),
+            ("selection-bar", fixtures::selection_bar),
+            ("chat-island-out", fixtures::chat_island_out),
+            ("chat-dev-corner", fixtures::chat_dev_corner),
+            ("screen-island", |s| fixtures::screen_island(s, "news")),
+            ("screen-island-idle", |s| fixtures::screen_island(s, "idle")),
+            ("screen-island-open", |s| fixtures::screen_island(s, "open")),
+            ("screen-island-working", |s| {
+                fixtures::screen_island(s, "working")
+            }),
+            ("screen-island-waiting", |s| {
+                fixtures::screen_island(s, "waiting")
+            }),
+            ("screen-island-question", |s| {
+                fixtures::screen_island(s, "question")
+            }),
+            ("screen-island-approval", |s| {
+                fixtures::screen_island(s, "approval")
+            }),
+            ("screen-island-list", |s| fixtures::screen_island(s, "list")),
+            ("screen-island-delete", |s| {
+                fixtures::screen_island(s, "delete")
+            }),
+            ("connections", fixtures::connections),
+            ("connections-team", fixtures::connections_team),
+            ("skills", |s| fixtures::skills(s, "")),
+            ("skills-github", |s| fixtures::skills(s, "github")),
+            ("github-connector", fixtures::github_connector),
+            ("apple-connector", fixtures::apple_connector),
+            ("usage", fixtures::usage),
+            ("usage-wide", fixtures::usage_wide),
+            ("usage-storage", fixtures::usage_storage),
+            ("usage-empty", fixtures::usage_empty),
+            ("setup-login", fixtures::setup_login),
+            ("setup-language", fixtures::setup_language),
+            ("setup-verify", fixtures::setup_verify),
+            ("setup-servers", fixtures::setup_servers),
+            ("setup-servers-offline", fixtures::setup_servers_offline),
+            ("setup-team", |s| fixtures::setup_team(s, "")),
+            ("setup-team-pending", |s| {
+                fixtures::setup_team(s, "-pending")
+            }),
+            ("owned-teams", fixtures::owned_teams),
+            ("owned-teams-new", fixtures::owned_teams_new),
+            ("owned-teams-edit", fixtures::owned_teams_edit),
+            ("owned-teams-menu", fixtures::owned_teams_menu),
+            ("owned-teams-servers", fixtures::owned_teams_servers),
+            ("team-subscribe", fixtures::team_subscribe),
+            ("team-subscription", fixtures::team_subscription),
+            ("personal-vault", fixtures::personal_vault),
+            ("new-bot", fixtures::new_bot),
+            ("team-shared-chat", fixtures::team_shared_chat),
+            ("setup-models", fixtures::setup_models),
+            ("setup-models-choice", fixtures::setup_models_choice),
+            ("setup-look", fixtures::setup_look),
+            ("setup-bot", fixtures::setup_bot),
+            ("setup-bot-look", fixtures::setup_bot_look),
+            ("setup-bot-details", fixtures::setup_bot_details),
+            ("space-table", fixtures::space_table),
+            ("space-table-menu", fixtures::space_table_menu),
+            ("space-table-view", fixtures::space_table_view),
+            ("space-table-board", fixtures::space_table_board),
+            ("space-table-link", fixtures::space_table_link),
+            ("space-table-person", fixtures::space_table_person),
+        ],
+        on_key: Some(view::window_key),
+        ..AppSpec::new("Genmubot", (1280.0, 860.0), State::default, view::view)
+    }
+}
+
+#[cfg(test)]
+mod font_tests {
+    #[test]
+    fn japanese_puts_a_japanese_face_before_the_chinese_ones() {
+        let at = |list: &str, face: &str| list.find(face).unwrap();
+        let ja = super::sans("ja");
+        assert!(at(ja, "Noto Sans JP") < at(ja, "PingFang SC"));
+        for other in ["zh", "en"] {
+            let list = super::sans(other);
+            assert!(
+                at(list, "PingFang SC") < at(list, "Noto Sans JP"),
+                "{other}"
+            );
+        }
+    }
+}

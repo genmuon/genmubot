@@ -1,0 +1,2649 @@
+//! The owner’s connection catalog and transient authorization state.
+use super::*;
+use crate::view::{button, button_off, icons as glyphs};
+use genmubot_client_core::{Api, i18n::t_server};
+use rune::Tx;
+use rune_kit::ButtonVariant;
+use serde_json::{Map, json};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt,
+    time::{Duration, Instant},
+};
+use url::Url;
+
+pub(crate) mod brands;
+
+pub(crate) const REPOSITORIES: &str = "/connectors/github/repositories";
+const TEAM_REPOSITORIES: &str = "/connectors/github/repositories?shared=1";
+pub const TEAM: &str = "/connectors?shared=1";
+use crate::view::quota::PHONE;
+const WAIT_TIME: Duration = Duration::from_secs(2);
+const AUTH_TIME: Duration = Duration::from_secs(600);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Connect,
+    Save,
+    Verify,
+    /// The CLI a connector runs through, when the machine has none and the owner says yes.
+    Install,
+    Disconnect,
+    Wait,
+    /// A server of the owner's own, by its address or local command. Its id comes back from the server.
+    Add,
+    /// Batch import of personal MCP servers from a Claude Desktop / Cursor JSON config.
+    Import,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum AddMode {
+    #[default]
+    Https,
+    Stdio,
+    Json,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Scope {
+    pub(crate) session: u32,
+    id: String,
+    serial: u64,
+    kind: Kind,
+    team: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct RepositoryRead {
+    pub(crate) session: u32,
+    generation: u64,
+    pub(crate) path: &'static str,
+}
+
+#[derive(Clone)]
+pub struct Request {
+    pub(crate) scope: Scope,
+    credentials: Map<String, Value>,
+    wait_state: Option<String>,
+}
+
+impl fmt::Debug for Request {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectorRequest")
+            .field("scope", &self.scope)
+            .finish_non_exhaustive()
+    }
+}
+
+pub(crate) struct SkippedImport {
+    pub(crate) name: String,
+    pub(crate) reason: String,
+}
+
+pub(crate) enum Answer {
+    Connector(Value),
+    Imported {
+        added: Vec<Value>,
+        skipped: Vec<SkippedImport>,
+    },
+    Authorization {
+        url: Url,
+        state: Option<String>,
+    },
+    Pending,
+    /// An added server is gone from the catalog altogether.
+    Removed,
+}
+
+impl fmt::Debug for Answer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Connector(_) => "Connector(<redacted>)",
+            Self::Imported { .. } => "Imported(<redacted>)",
+            Self::Authorization { .. } => "Authorization(<redacted>)",
+            Self::Pending => "Pending",
+            Self::Removed => "Removed",
+        })
+    }
+}
+
+struct Authorization {
+    url: Url,
+    state: Option<String>,
+    baseline: Value,
+    deadline: Instant,
+    next_wait: Instant,
+}
+
+#[derive(Default)]
+pub(crate) struct ConnectionState {
+    category: Option<String>,
+    selected: Option<String>,
+    /// The form for a server of the owner's own is open in place of the list.
+    adding: bool,
+    add_mode: AddMode,
+    edits: HashMap<String, TextEdit>,
+    disclosure: bool,
+    confirm: bool,
+    invite: bool,
+    error: Option<String>,
+    notice: Option<String>,
+    pending: Option<Scope>,
+    authorization: Option<Authorization>,
+    serial: u64,
+    /// The newest repository read; an older one that lands later is dropped.
+    repositories: u64,
+    team: bool,
+}
+
+fn team_loading(s: &State) -> bool {
+    s.connections.team && team_tab(s) && !s.panel_cache.contains_key(TEAM)
+}
+
+fn catalog(s: &State) -> &[Value] {
+    let list = if s.connections.team {
+        s.panel_cache
+            .get(TEAM)
+            .filter(|_| team_tab(s))
+            .map(|team| &team["connectors"])
+    } else {
+        Some(&s.boot["connectors"])
+    };
+    list.and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+fn rows(s: &mut State, team: bool) -> Option<&mut Vec<Value>> {
+    if team {
+        s.panel_cache.get_mut(TEAM)?["connectors"].as_array_mut()
+    } else {
+        s.boot["connectors"].as_array_mut()
+    }
+}
+
+fn team_tab(s: &State) -> bool {
+    s.hooks.session().is_team_admin(s)
+}
+
+fn show_team(s: &mut State, team: bool) {
+    select(s, None);
+    s.connections.team = team;
+    s.connections.category = None;
+    if team {
+        s.dispatch(Action::ReadPanel(TEAM.into()));
+    }
+}
+
+fn refresh_catalog(s: &mut State) {
+    s.dispatch(if s.connections.team {
+        Action::ReadPanel(TEAM.into())
+    } else {
+        Action::Refresh
+    });
+}
+
+fn item(s: &State) -> Option<&Value> {
+    let id = s.connections.selected.as_deref()?;
+    catalog(s).iter().find(|item| item["id"] == id)
+}
+
+fn active(s: &State) -> bool {
+    crate::view::stage::shows(s, crate::view::stage::MARKET)
+        && s.stage.market == crate::view::market::sheet::APPS
+}
+
+pub(super) fn put_away_questions(s: &mut State) -> bool {
+    if s.connections.confirm && s.connections.pending.is_some() {
+        return true;
+    }
+    std::mem::take(&mut s.connections.confirm) | std::mem::take(&mut s.connections.invite)
+}
+
+pub(crate) fn leave_page(s: &mut State) {
+    if !locked(s) {
+        reset(s);
+    }
+}
+
+fn reset(s: &mut State) {
+    s.connections = ConnectionState {
+        serial: s.connections.serial,
+        pending: s.connections.pending.clone(),
+        repositories: s.connections.repositories,
+        ..Default::default()
+    };
+}
+
+pub(crate) fn reset_session(s: &mut State) {
+    s.connections.pending = None;
+    reset(s);
+}
+
+pub(crate) fn select(s: &mut State, id: Option<String>) {
+    let state = &mut s.connections;
+    state.selected = id;
+    state.adding = false;
+    state.add_mode = AddMode::Https;
+    state.edits.clear();
+    state.authorization = None;
+    state.disclosure = false;
+    state.confirm = false;
+    state.invite = false;
+    state.error = None;
+    state.notice = None;
+    read_repositories(s);
+}
+
+/// Reads GitHub's reachable repositories while its connected detail is open: on opening it and
+/// on coming back from the browser, where they are chosen.
+pub(crate) fn read_repositories(s: &mut State) -> bool {
+    let Some(session) = s.backend_session else {
+        return false;
+    };
+    let path = repository_path(s.connections.team);
+    let queued = s.actions.iter().any(|action| {
+        let action = match action {
+            Action::Scoped { action, .. } => action.as_ref(),
+            action => action,
+        };
+        matches!(action, Action::ReadConnectorRepositories(read)
+            if read.session == session && read.path == path
+                && read.generation == s.connections.repositories)
+    });
+    if !repositories_open(s) || queued {
+        return false;
+    }
+    s.connections.repositories = s.connections.repositories.wrapping_add(1);
+    s.dispatch(Action::ReadConnectorRepositories(RepositoryRead {
+        session,
+        generation: s.connections.repositories,
+        path,
+    }));
+    true
+}
+
+fn repository_path(team: bool) -> &'static str {
+    if team {
+        TEAM_REPOSITORIES
+    } else {
+        REPOSITORIES
+    }
+}
+
+fn repositories_open(s: &State) -> bool {
+    active(s)
+        && s.ready
+        && s.developer
+        && item(s).is_some_and(|item| item["id"] == "github" && item["status"] == "connected")
+}
+
+/// Off the controller worker: GitHub can take its whole timeout across installations.
+pub(crate) fn repositories_read(
+    s: &mut State,
+    read: RepositoryRead,
+    reply: Result<Value, String>,
+) -> bool {
+    if s.backend_session != Some(read.session)
+        || read.generation != s.connections.repositories
+        || read.path != repository_path(s.connections.team)
+        || !repositories_open(s)
+    {
+        return false;
+    }
+    match reply {
+        Ok(value) => {
+            s.panel_cache.insert(read.path.into(), value);
+        }
+        Err(error) => {
+            s.panel_cache.remove(read.path);
+            s.connections.error = Some(error);
+        }
+    }
+    true
+}
+
+fn available(s: &State) -> bool {
+    active(s)
+        && s.ready
+        && !s.fixture
+        && !s.busy
+        && s.backend_session.is_some()
+        && s.connections.pending.is_none()
+        && s.connections.authorization.is_none()
+}
+
+fn allowed_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
+fn keyed(s: &State, item: &Value) -> bool {
+    matches!(item["auth"].as_str(), Some("apple" | "token"))
+        || item["needs_setup"] == true
+        || s.connections.team && item["custom"].is_string()
+}
+
+fn credential_fields(item: &Value) -> &[Value] {
+    item["fields"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+fn oauth_client(item: &Value) -> bool {
+    item["auth"] == "google"
+        || (item["auth"] == "mcp"
+            && credential_fields(item)
+                .iter()
+                .any(|field| field["key"] == "client_id"))
+}
+
+fn typed(s: &State) -> bool {
+    s.connections
+        .edits
+        .values()
+        .any(|edit| !edit.text.trim().is_empty())
+}
+
+fn request(s: &mut State, kind: Kind) {
+    if !available(s) {
+        return;
+    }
+    let (Some(session), Some(item)) = (s.backend_session, item(s)) else {
+        return;
+    };
+    let Some(id) = item["id"].as_str().filter(|id| allowed_id(id)) else {
+        return;
+    };
+    // An app the company has not opened can still be disconnected, never connected: Enter in a
+    // field reaches here without the disabled button.
+    let open = item["policy"] != "closed";
+    let allowed = match kind {
+        // Authorization returns through the client's loopback callback, which a phone lacks.
+        Kind::Connect => open && !PHONE && !keyed(s, item) && !typed(s) && !is_stdio(item),
+        Kind::Save => open && typed(s),
+        Kind::Verify => open && item["status"] == "configured_unverified" && !typed(s),
+        Kind::Install => open && item["cli_missing"] == true,
+        // An added server can be removed whether or not it ever connected.
+        Kind::Disconnect => {
+            s.connections.confirm && (item["status"] != "disconnected" || own(item))
+        }
+        Kind::Wait | Kind::Add | Kind::Import => false,
+    };
+    if !allowed {
+        return;
+    }
+    let credentials: Map<String, Value> = if kind == Kind::Save {
+        credential_fields(item)
+            .iter()
+            .filter_map(|field| {
+                let key = field["key"].as_str()?;
+                let text = s.connections.edits.get(key)?.text.trim();
+                (!text.is_empty()).then(|| (key.to_owned(), Value::String(text.to_owned())))
+            })
+            .collect()
+    } else {
+        Map::new()
+    };
+    if kind == Kind::Save && credentials.is_empty() {
+        return;
+    }
+    if kind == Kind::Save && item["auth"] == "apple" {
+        if credentials
+            .get("private_key")
+            .and_then(Value::as_str)
+            .is_some_and(|key| !valid_apple_key(key))
+        {
+            s.connections.error = Some(tr("这不是密钥文件"));
+            return;
+        }
+        if ["key_id", "private_key"].iter().any(|required| {
+            !credentials.contains_key(*required)
+                && !credential_fields(item).iter().any(|field| {
+                    field["key"].as_str() == Some(*required) && field["filled"] == true
+                })
+        }) {
+            s.connections.error = Some(tr("请一起填写密钥 ID 和 .p8 密钥"));
+            return;
+        }
+    }
+    let id = id.to_owned();
+    let state = &mut s.connections;
+    state.serial = state.serial.wrapping_add(1);
+    let scope = Scope {
+        session,
+        id,
+        serial: state.serial,
+        kind,
+        team: state.team,
+    };
+    state.pending = Some(scope.clone());
+    state.error = None;
+    state.notice = None;
+    s.dispatch(Action::Connector(Request {
+        scope,
+        credentials,
+        wait_state: None,
+    }));
+}
+
+/// What the add form holds for `key`, trimmed.
+fn typed_in(s: &State, key: &str) -> String {
+    s.connections
+        .edits
+        .get(key)
+        .map(|edit| edit.text.trim().to_owned())
+        .unwrap_or_default()
+}
+
+fn may_add(s: &State) -> bool {
+    if !crate::capabilities::custom_mcp(s) {
+        return false;
+    }
+    if s.connections.team {
+        team_tab(s)
+    } else {
+        !s.boot["team"].is_object()
+    }
+}
+
+fn set_add_mode(s: &mut State, mode: AddMode) {
+    if (s.connections.team && mode != AddMode::Https) || (PHONE && mode == AddMode::Stdio) {
+        return;
+    }
+    s.connections.add_mode = mode;
+    s.connections.error = None;
+    s.connections.notice = None;
+}
+
+fn is_stdio(item: &Value) -> bool {
+    item["custom"].is_object()
+        && item["custom"]["transport"] == "stdio"
+        && item["custom"]["command"]
+            .as_str()
+            .is_some_and(|command| !command.is_empty())
+}
+
+fn is_custom(item: &Value) -> bool {
+    item["custom"].is_string() || is_stdio(item)
+}
+
+/// Splits whitespace-separated CLI arguments, preserving single- and double-quoted segments.
+fn parse_cli_args(raw: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            Some('"') => {
+                if ch == '"' {
+                    quote = None;
+                } else if ch == '\\' && matches!(chars.peek(), Some('"' | '\\')) {
+                    current.push(chars.next().expect("peeked"));
+                } else {
+                    current.push(ch);
+                }
+            }
+            Some(_) => unreachable!(),
+            None => {
+                if ch.is_whitespace() {
+                    if in_token {
+                        args.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                } else if matches!(ch, '\'' | '"') {
+                    quote = Some(ch);
+                    in_token = true;
+                } else if ch == '\\'
+                    && chars.peek().is_some_and(|next| {
+                        matches!(next, '\\' | '"' | '\'') || next.is_whitespace()
+                    })
+                {
+                    current.push(chars.next().expect("peeked"));
+                    in_token = true;
+                } else {
+                    current.push(ch);
+                    in_token = true;
+                }
+            }
+        }
+    }
+    if in_token {
+        args.push(current);
+    }
+    args
+}
+
+fn format_cli_args(args: &[&str]) -> String {
+    args.iter()
+        .map(|arg| {
+            if arg.is_empty() || arg.chars().any(char::is_whitespace) {
+                format!("\"{}\"", arg.replace('\\', "\\\\").replace('"', "\\\""))
+            } else {
+                (*arg).to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn valid_env_key(key: &str) -> bool {
+    let mut bytes = key.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Parses `KEY=VALUE` lines for a local Stdio MCP server; blank lines and `#` comments are ignored.
+/// Error messages never include the raw line or value so secrets are never leaked.
+fn parse_env_lines(raw: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut env = BTreeMap::new();
+    for (index, line) in raw.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let line_no = (index + 1).to_string();
+        let Some((raw_key, raw_value)) = trimmed.split_once('=') else {
+            return Err(t("环境变量第 {0} 行格式应为 KEY=VALUE", &[&line_no]));
+        };
+        let key = raw_key.trim();
+        if !valid_env_key(key) {
+            return Err(t("环境变量第 {0} 行的变量名无效", &[&line_no]));
+        }
+        env.insert(key.to_owned(), raw_value.trim().to_owned());
+    }
+    Ok(env)
+}
+
+/// Sends the add form according to the active mode (HTTPS, local Stdio, or batch JSON import).
+fn add(s: &mut State) {
+    if !available(s) || !s.connections.adding || !may_add(s) {
+        return;
+    }
+    let Some(session) = s.backend_session else {
+        return;
+    };
+    let mode = if s.connections.team || (PHONE && s.connections.add_mode == AddMode::Stdio) {
+        AddMode::Https
+    } else {
+        s.connections.add_mode
+    };
+    let (id, kind, credentials) = match mode {
+        AddMode::Https => {
+            let (name, url, key) = (
+                typed_in(s, "name"),
+                typed_in(s, "url"),
+                typed_in(s, "api_token"),
+            );
+            if name.is_empty() {
+                return;
+            }
+            if https(&url).is_none() {
+                s.connections.error = Some(tr("地址要以 https:// 开头"));
+                return;
+            }
+            let mut credentials = Map::new();
+            credentials.insert("name".into(), name.into());
+            credentials.insert("url".into(), url.into());
+            if !key.is_empty() {
+                credentials.insert("key".into(), key.into());
+            }
+            ("new", Kind::Add, credentials)
+        }
+        AddMode::Stdio => {
+            let name = typed_in(s, "name");
+            let command = typed_in(s, "command");
+            if name.is_empty() || command.is_empty() {
+                return;
+            }
+            let args = parse_cli_args(&typed_in(s, "args"));
+            let env = match parse_env_lines(&typed_in(s, "env")) {
+                Ok(env) => env,
+                Err(error) => {
+                    s.connections.error = Some(error);
+                    return;
+                }
+            };
+            let mut credentials = Map::new();
+            credentials.insert("transport".into(), "stdio".into());
+            credentials.insert("name".into(), name.into());
+            credentials.insert("command".into(), command.into());
+            credentials.insert("args".into(), json!(args));
+            credentials.insert("env".into(), json!(env));
+            ("new", Kind::Add, credentials)
+        }
+        AddMode::Json => {
+            let raw = typed_in(s, "json");
+            let valid = !raw.is_empty()
+                && serde_json::from_str::<Value>(&raw)
+                    .ok()
+                    .is_some_and(|value| value.is_object());
+            if !valid {
+                s.connections.error = Some(tr("请输入有效的 JSON 配置"));
+                return;
+            }
+            let mut credentials = Map::new();
+            credentials.insert("json".into(), raw.into());
+            ("import", Kind::Import, credentials)
+        }
+    };
+    let state = &mut s.connections;
+    state.serial = state.serial.wrapping_add(1);
+    let scope = Scope {
+        session,
+        id: id.into(),
+        serial: state.serial,
+        kind,
+        team: state.team,
+    };
+    state.pending = Some(scope.clone());
+    state.error = None;
+    state.notice = None;
+    s.dispatch(Action::Connector(Request {
+        scope,
+        credentials,
+        wait_state: None,
+    }));
+}
+
+fn https(raw: &str) -> Option<Url> {
+    let url = Url::parse(raw).ok()?;
+    (url.scheme() == "https"
+        && url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then_some(url)
+}
+
+fn github_url(raw: &str) -> Option<Url> {
+    https(raw).filter(|url| url.host_str() == Some("github.com") && url.port().is_none())
+}
+
+fn github_state(state: &str) -> bool {
+    state.len() == 32 && state.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn github_authorization(raw: &str, state: &str, team: bool) -> Option<Url> {
+    if team {
+        let url = Url::parse(raw).ok()?;
+        return (url.scheme() == "http"
+            && url.host_str() == Some("127.0.0.1")
+            && url.port_or_known_default().is_some_and(|port| port != 0)
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.path().strip_prefix("/api/oauth/github/team/") == Some(state)
+            && url.query().is_none()
+            && url.fragment().is_none())
+        .then_some(url);
+    }
+    let url = github_url(raw)
+        .filter(|url| url.path() == "/login/oauth/authorize" && url.fragment().is_none())?;
+    {
+        let mut parameters = url.query_pairs().filter(|(key, _)| key == "state");
+        let (_, token) = parameters.next()?;
+        let (nonce, challenge) = token.split_once('.')?;
+        if nonce != state
+            || parameters.next().is_some()
+            || challenge.len() != 64
+            || !challenge.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return None;
+        }
+    }
+    Some(url)
+}
+
+impl Request {
+    pub(crate) fn execute(&self, api: &Api) -> Result<Answer, String> {
+        let Scope {
+            session,
+            id,
+            kind,
+            team,
+            ..
+        } = &self.scope;
+        if api.session() != Some(*session) || !api.is_current() || !allowed_id(id) {
+            return Err(tr("后台已经重启，请检查当前状态后手动重试。"));
+        }
+        let path = format!("/connectors/{id}");
+        // The entry takes these to the team Bots' workbench.
+        let shared = if *team { "?shared=1" } else { "" };
+        let empty = || json!({});
+        let result = match kind {
+            Kind::Connect => api.post_slow(&format!("{path}/connect{shared}"), empty(), 60),
+            Kind::Save => api.post_slow(
+                &format!("{path}/credentials{shared}"),
+                Value::Object(self.credentials.clone()),
+                30,
+            ),
+            Kind::Verify => api.post_slow(&format!("{path}/verify{shared}"), empty(), 60),
+            Kind::Install => api.post_slow(&format!("{path}/install{shared}"), empty(), 180),
+            Kind::Disconnect => api.delete(&format!("{path}/credentials{shared}"), None),
+            Kind::Add => api.post_slow(
+                &format!("/connectors{shared}"),
+                Value::Object(self.credentials.clone()),
+                60,
+            ),
+            Kind::Import => {
+                if *team {
+                    return Err(tr("无法导入配置。"));
+                }
+                api.post_slow(
+                    "/connectors/import",
+                    Value::Object(self.credentials.clone()),
+                    60,
+                )
+            }
+            Kind::Wait => {
+                let state = self
+                    .wait_state
+                    .as_deref()
+                    .filter(|value| github_state(value))
+                    .filter(|_| id == "github")
+                    .ok_or_else(|| tr("授权会话已经改变。"))?;
+                api.post_slow(&format!("{path}/wait/{state}{shared}"), empty(), 30)
+            }
+        };
+        let answer = self.decode(result)?;
+        if *team
+            && id == "github"
+            && let Answer::Authorization { url, .. } = &answer
+            && url.port_or_known_default() != Some(api.port)
+        {
+            return Err(tr("无法读取授权地址。"));
+        }
+        Ok(answer)
+    }
+
+    fn redact(&self, mut text: String) -> String {
+        // An added server's name is how its errors name it; its address, key, and env stay out.
+        // Longest first, so an address that carries the key goes as a whole.
+        let stdio = self.scope.kind == Kind::Add
+            && self.credentials.get("transport").and_then(Value::as_str) == Some("stdio");
+        let mut secrets: Vec<String> = self
+            .credentials
+            .iter()
+            .filter(|(key, _)| {
+                let key = key.as_str();
+                key != "name" && !(stdio && matches!(key, "transport" | "command"))
+            })
+            .filter_map(|(_, value)| value.as_str())
+            .filter(|secret| !secret.is_empty())
+            .map(str::to_owned)
+            .chain(
+                self.wait_state
+                    .as_deref()
+                    .filter(|secret| !secret.is_empty())
+                    .map(str::to_owned),
+            )
+            .collect();
+        if let Some(env) = self.credentials.get("env").and_then(Value::as_object) {
+            secrets.extend(
+                env.values()
+                    .filter_map(Value::as_str)
+                    .filter(|secret| secret.len() >= 4)
+                    .map(str::to_owned),
+            );
+        }
+        if self.scope.kind == Kind::Import
+            && let Some(raw) = self.credentials.get("json").and_then(Value::as_str)
+            && let Ok(parsed) = serde_json::from_str::<Value>(raw)
+        {
+            collect_json_secrets(&parsed, &mut secrets);
+        }
+        secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+        for secret in secrets {
+            text = text.replace(&secret, "[REDACTED]");
+        }
+        text
+    }
+
+    fn decode(&self, result: Result<Value, String>) -> Result<Answer, String> {
+        let Scope { id, kind, team, .. } = &self.scope;
+        let mut value = result.map_err(|error| self.redact(error))?;
+        if *kind == Kind::Wait && value["pending"] == true {
+            return Ok(Answer::Pending);
+        }
+        if *kind == Kind::Import {
+            let Some(rows) = value["added"].as_array() else {
+                return Err(tr("无法读取连接状态。"));
+            };
+            let mut added = Vec::with_capacity(rows.len());
+            for row in rows {
+                if !(is_custom(row) && row["id"].as_str().is_some_and(allowed_id)) {
+                    return Err(tr("无法读取连接状态。"));
+                }
+                let mut row = row.clone();
+                for key in ["account", "error"] {
+                    if let Some(text) = row[key].as_str().map(str::to_owned) {
+                        row[key] = self.redact(text).into();
+                    }
+                }
+                added.push(row);
+            }
+            let skipped = value["skipped"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|entry| SkippedImport {
+                    name: self.redact(entry["name"].as_str().unwrap_or_default().to_owned()),
+                    reason: self.redact(entry["reason"].as_str().unwrap_or_default().to_owned()),
+                })
+                .collect();
+            return Ok(Answer::Imported { added, skipped });
+        }
+        if *kind == Kind::Connect && id == "github" {
+            let state = value["github"]["state"]
+                .as_str()
+                .filter(|state| github_state(state))
+                .ok_or_else(|| tr("无法读取授权地址。"))?;
+            let url = value["github"]["url"]
+                .as_str()
+                .and_then(|url| github_authorization(url, state, *team))
+                .ok_or_else(|| tr("无法读取授权地址。"))?;
+            return Ok(Answer::Authorization {
+                url,
+                state: Some(state.to_owned()),
+            });
+        }
+        if *kind == Kind::Connect
+            && let Some(raw) = value["url"].as_str()
+        {
+            let url = https(raw)
+                .filter(|url| match id.as_str() {
+                    "gmail" | "drive" | "calendar" | "google_play" | "google_ads" => {
+                        url.host_str() == Some("accounts.google.com")
+                            && url.port().is_none()
+                            && url.path() == "/o/oauth2/v2/auth"
+                    }
+                    "x_ads" => {
+                        url.host_str() == Some("x.com")
+                            && url.port().is_none()
+                            && url.path() == "/i/oauth2/authorize"
+                    }
+                    _ => true,
+                })
+                .ok_or_else(|| tr("无法读取授权地址。"))?;
+            return Ok(Answer::Authorization { url, state: None });
+        }
+        if *kind == Kind::Disconnect && value["removed"] == true && value["id"] == id.as_str() {
+            return Ok(Answer::Removed);
+        }
+        if matches!(kind, Kind::Connect | Kind::Wait) {
+            value = value["connector"].take();
+        }
+        let known = if *kind == Kind::Add {
+            // The server names an added app itself; nothing typed here chooses its id.
+            is_custom(&value) && value["id"].as_str().is_some_and(allowed_id)
+        } else {
+            value["id"] == id.as_str()
+        };
+        if !known {
+            return Err(tr("无法读取连接状态。"));
+        }
+        for key in ["account", "error"] {
+            if let Some(text) = value[key].as_str().map(str::to_owned) {
+                value[key] = self.redact(text).into();
+            }
+        }
+        Ok(Answer::Connector(value))
+    }
+}
+
+fn collect_json_secrets(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                let lower = key.to_ascii_lowercase();
+                if matches!(lower.as_str(), "env" | "headers") {
+                    if let Some(entries) = child.as_object() {
+                        for secret in entries.values().filter_map(Value::as_str) {
+                            if secret.len() >= 4 {
+                                out.push(secret.to_owned());
+                            }
+                        }
+                    }
+                } else if matches!(
+                    lower.as_str(),
+                    "key"
+                        | "api_key"
+                        | "apikey"
+                        | "api_token"
+                        | "token"
+                        | "authorization"
+                        | "secret"
+                        | "password"
+                ) {
+                    if let Some(secret) = child.as_str().filter(|secret| secret.len() >= 4) {
+                        out.push(secret.to_owned());
+                    }
+                } else {
+                    collect_json_secrets(child, out);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_json_secrets(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn proof(item: &Value) -> Value {
+    json!([
+        item["status"],
+        item["verified_at"],
+        item["account"],
+        item["error"]
+    ])
+}
+
+pub(crate) fn finish(
+    s: &mut State,
+    scope: &Scope,
+    reply: Result<Answer, String>,
+    now: Instant,
+) -> bool {
+    if s.backend_session != Some(scope.session) || s.connections.pending.as_ref() != Some(scope) {
+        return false;
+    }
+    s.connections.pending = None;
+    if scope.id == "github"
+        && matches!(scope.kind, Kind::Wait | Kind::Disconnect)
+        && matches!(&reply, Ok(Answer::Connector(_)))
+    {
+        s.panel_cache.remove(repository_path(scope.team));
+    }
+    // A write can change other connectors, such as the Google apps sharing one account.
+    // Refresh the team catalog even if the admin has already returned to its list.
+    if scope.team
+        && s.connections.team
+        && team_tab(s)
+        && matches!(&reply, Ok(Answer::Connector(_) | Answer::Removed))
+    {
+        refresh_catalog(s);
+    }
+    if scope.kind == Kind::Import {
+        let shown = active(s) && s.connections.adding;
+        match reply {
+            Ok(Answer::Imported { added, skipped }) => {
+                let first_id = added
+                    .first()
+                    .and_then(|row| row["id"].as_str())
+                    .map(str::to_owned);
+                let added_count = added.len();
+                if let Some(rows) = rows(s, scope.team) {
+                    for connector in added {
+                        if let Some(existing) = connector["id"]
+                            .as_str()
+                            .and_then(|id| rows.iter_mut().find(|row| row["id"] == id))
+                        {
+                            *existing = connector;
+                        } else {
+                            rows.push(connector);
+                        }
+                    }
+                }
+                if added_count > 0 {
+                    if shown {
+                        select(s, first_id);
+                        let count = added_count.to_string();
+                        s.connections.notice = Some(if skipped.is_empty() {
+                            t("已导入 {0} 个 MCP", &[&count])
+                        } else {
+                            t(
+                                "已导入 {0} 个，跳过 {1} 个",
+                                &[&count, &skipped.len().to_string()],
+                            )
+                        });
+                    }
+                    if !scope.team {
+                        s.dispatch(Action::Refresh);
+                    }
+                } else if shown {
+                    s.connections.error = Some(if skipped.is_empty() {
+                        tr("未找到可导入的 MCP 配置")
+                    } else {
+                        let details = skipped
+                            .iter()
+                            .map(|item| {
+                                let reason = t_server(&item.reason);
+                                if item.name.is_empty() {
+                                    reason
+                                } else if reason.is_empty() {
+                                    item.name.clone()
+                                } else {
+                                    format!("{}: {reason}", item.name)
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join("；");
+                        t("未导入任何 MCP（{0}）", &[&details])
+                    });
+                }
+            }
+            Err(error) if shown => s.connections.error = Some(error),
+            _ => {}
+        }
+        return true;
+    }
+    if scope.kind == Kind::Add {
+        // The server has it either way; only the form's own answer waits on the form being open.
+        let shown = active(s) && s.connections.adding;
+        match reply {
+            Ok(Answer::Connector(connector)) => {
+                let id = connector["id"].as_str().map(str::to_owned);
+                if let Some(rows) = rows(s, scope.team) {
+                    rows.push(connector);
+                }
+                if shown {
+                    select(s, id);
+                }
+                if !scope.team {
+                    s.dispatch(Action::Refresh);
+                }
+            }
+            Err(error) if shown => s.connections.error = Some(error),
+            _ => {}
+        }
+        return true;
+    }
+    if !active(s)
+        || s.connections.team != scope.team
+        || s.connections.selected.as_deref() != Some(scope.id.as_str())
+        || (scope.kind == Kind::Wait && s.connections.authorization.is_none())
+    {
+        return true;
+    }
+    let baseline = item(s).map(proof).unwrap_or(Value::Null);
+    let state = &mut s.connections;
+    state.confirm = false;
+    match reply {
+        Ok(Answer::Pending) => {
+            if let Some(auth) = state.authorization.as_mut() {
+                auth.next_wait = now + WAIT_TIME;
+            }
+        }
+        Ok(Answer::Authorization {
+            url,
+            state: wait_state,
+        }) => {
+            state.error = crate::desktop::open_private_url(&url).err();
+            state.edits.clear();
+            state.authorization = Some(Authorization {
+                url,
+                state: wait_state,
+                baseline,
+                deadline: now + AUTH_TIME,
+                next_wait: now + WAIT_TIME,
+            });
+        }
+        Ok(Answer::Connector(connector)) => {
+            state.authorization = None;
+            state.edits.clear();
+            state.error = None;
+            if scope.kind == Kind::Save {
+                state.disclosure = false;
+            }
+            if scope.id == "github" && connector["status"] == "connected" && !s.developer {
+                state.invite = true;
+            }
+            if let Some(entry) = rows(s, scope.team)
+                .and_then(|rows| rows.iter_mut().find(|row| row["id"] == scope.id))
+            {
+                *entry = connector;
+            }
+            if !scope.team {
+                s.dispatch(Action::Refresh);
+            }
+            read_repositories(s);
+        }
+        Ok(Answer::Removed) => {
+            if let Some(rows) = rows(s, scope.team) {
+                rows.retain(|row| row["id"] != scope.id.as_str());
+            }
+            select(s, None);
+            if !scope.team {
+                s.dispatch(Action::Refresh);
+            }
+        }
+        Ok(Answer::Imported { .. }) => {}
+        Err(error) => {
+            state.error = Some(error);
+            if scope.kind == Kind::Wait {
+                state.authorization = None;
+            }
+        }
+    }
+    true
+}
+
+fn cancel_wait(s: &mut State) {
+    let state = &mut s.connections;
+    state.authorization = None;
+    state.error = None;
+}
+
+pub(crate) fn dispatch_error(s: &mut State, action: &Action, message: &str) -> bool {
+    let request = match action {
+        Action::Connector(request) | Action::ConnectorWait(request) => request,
+        _ => return false,
+    };
+    if s.connections.pending.as_ref() != Some(&request.scope) {
+        return false;
+    }
+    s.connections.pending = None;
+    if request.scope.kind == Kind::Wait {
+        cancel_wait(s);
+    } else {
+        s.connections.confirm = false;
+    }
+    s.connections.error = Some(message.into());
+    true
+}
+
+pub(crate) fn poll(s: &mut State, now: Instant, tx: &mut Tx) -> bool {
+    if !team_tab(s) {
+        s.panel_cache.remove(TEAM);
+        s.panel_cache.remove(TEAM_REPOSITORIES);
+        if s.connections.team {
+            show_team(s, false);
+            return true;
+        }
+    }
+    if !active(s) {
+        let changed = s.connections.selected.is_some();
+        if changed {
+            reset(s);
+        }
+        return changed;
+    }
+    let Some(auth) = s.connections.authorization.as_ref() else {
+        return false;
+    };
+    // The vendor sent the owner back refused or failed: say so now.
+    if auth.state.is_none()
+        && item(s).is_some_and(|item| {
+            auth.url.query_pairs().any(|(key, state)| {
+                key == "state"
+                    && item["authorization_failed"]
+                        .as_array()
+                        .is_some_and(|failures| {
+                            failures
+                                .iter()
+                                .any(|failed| failed.as_str() == Some(state.as_ref()))
+                        })
+            })
+        })
+    {
+        cancel_wait(s);
+        s.connections.error = Some(tr("授权没有完成，请再试一次。"));
+        return true;
+    }
+    if auth.state.is_none() && item(s).is_some_and(|item| proof(item) != auth.baseline) {
+        cancel_wait(s);
+        return true;
+    }
+    if now >= auth.deadline {
+        cancel_wait(s);
+        s.connections.error = Some(tr("授权等待超时，请重新连接。"));
+        return true;
+    }
+    let Some(wait_state) = auth.state.as_ref() else {
+        // The owner's own come back with the next refresh; the team Bots' are read again here.
+        if s.connections.team && auth.next_wait <= now {
+            s.connections
+                .authorization
+                .as_mut()
+                .expect("waiting")
+                .next_wait = now + WAIT_TIME;
+            s.dispatch(Action::ReadPanel(TEAM.into()));
+            tx.wake_after(WAIT_TIME);
+            return true;
+        }
+        let wake = if s.connections.team {
+            auth.next_wait
+        } else {
+            auth.deadline
+        };
+        tx.wake_after(wake - now);
+        return false;
+    };
+    if !s.ready || s.connections.pending.is_some() || s.backend_session.is_none() {
+        tx.wake_after(auth.deadline - now);
+        return false;
+    }
+    if auth.next_wait > now {
+        tx.wake_after(auth.next_wait - now);
+        return false;
+    }
+    let wait_state = wait_state.clone();
+    let state = &mut s.connections;
+    state.serial = state.serial.wrapping_add(1);
+    let scope = Scope {
+        session: s.backend_session.expect("checked session"),
+        id: "github".into(),
+        serial: state.serial,
+        kind: Kind::Wait,
+        team: state.team,
+    };
+    state.pending = Some(scope.clone());
+    s.dispatch(Action::ConnectorWait(Request {
+        scope,
+        credentials: Map::new(),
+        wait_state: Some(wait_state),
+    }));
+    true
+}
+
+fn status(item: &Value) -> String {
+    match item["status"].as_str() {
+        Some("connected") => item["account"]
+            .as_str()
+            .filter(|account| !account.is_empty())
+            .map_or_else(|| tr("已连接"), |account| t("已连接 · {0}", &[account])),
+        Some("configured_unverified") => tr("已保存，未通过验证"),
+        _ => tr("未连接"),
+    }
+}
+
+/// A connector's own mark, for an approval card's AppMark.
+pub(crate) fn brand_mark(id: &str, k: &Kit) -> El {
+    brands::mark(id, k)
+}
+
+/// A brand's mark at `size`, such as a mail provider's 16pt logo.
+pub(crate) fn brand_mark_sized(id: &str, size: f32, k: &Kit) -> El {
+    brands::mark_sized(id, size, k)
+}
+
+fn mark(item: &Value, k: &Kit) -> El {
+    el().size(40.0, 40.0)
+        .radius(crate::theme::radius::MD)
+        .fill(k.c.layer_02)
+        .center()
+        .child(brands::mark(item["id"].as_str().unwrap_or_default(), k))
+}
+
+fn app_card(item: &Value, key: String, k: &Kit) -> El {
+    let id = item["id"].as_str().unwrap_or_default().to_owned();
+    let name = t_server(item["name"].as_str().unwrap_or_default());
+    let connected = item["status"] == "connected";
+    // Connected, the badge says so and the line under the name is the account, if any.
+    let caption = if connected {
+        item["account"]
+            .as_str()
+            .filter(|account| !account.is_empty())
+            .map(str::to_owned)
+    } else {
+        Some(status(item))
+    };
+    let card = crate::theme::card(k)
+        .key(key)
+        .role("button")
+        .label(format!("{name}，{}", status(item)))
+        .focusable(true)
+        .grow(1.0)
+        // Every cell of a line as wide as the others, an empty one too.
+        .w(0.0)
+        .min_w(0.0)
+        .padding(8.0)
+        .hover_group()
+        .press(crate::view::menu::sunken(k))
+        .press_scale(0.985)
+        // Under the pointer: a 1pt accent ring inside the edge, as a market listing has.
+        .child(
+            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .radius(crate::theme::radius::MD)
+                .border(1.0, k.c.bg_accent.alpha(0.4))
+                .group_opacity(0.0, 1.0)
+                .a11y_hidden(),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .center_y()
+                .child(mark(item, k))
+                .child(
+                    col()
+                        .min_w(0.0)
+                        .grow(1.0)
+                        .gap(2.0)
+                        .child(copy(name, k).max_lines(1))
+                        .children(caption.map(|line| note(&line, k).max_lines(1))),
+                )
+                .children(connected.then(|| {
+                    crate::view::badge::badge(tr("已连接"), crate::view::badge::Tone::Success, k)
+                }))
+                .children(policy(item, k)),
+        );
+    crate::theme::focus_ring(k, card, crate::theme::radius::MD).on_press(
+        move |s: &mut State, tx: &mut rune::Tx| {
+            select(s, Some(id.clone()));
+            tx.instant();
+        },
+    )
+}
+
+/// What the member's company holds this app to (Teams permissions), said where the app is listed:
+/// a Bot never gets one the company has not opened, and asks every time for one set so.
+fn policy(item: &Value, k: &Kit) -> Option<El> {
+    use crate::view::badge::{Tone, badge};
+    let words = match item["policy"].as_str()? {
+        "closed" => "公司未开放",
+        "ask" => "每次都问",
+        _ => return None,
+    };
+    Some(badge(tr(words), Tone::Plain, k))
+}
+
+/// The narrowest an app card gets before a line takes one fewer.
+const CARD_MIN: f32 = 230.0;
+const CARD_GAP: f32 = 8.0;
+pub(crate) const SEARCH: &str = "connection-search";
+
+/// Cards to a line at `width`: four on a wide page, down to one on a phone.
+fn per_line(width: f32) -> usize {
+    (((width + CARD_GAP) / (CARD_MIN + CARD_GAP)) as usize).clamp(1, 4)
+}
+
+fn query(s: &State) -> String {
+    s.edits
+        .get(SEARCH)
+        .map(|edit| edit.text.trim().to_lowercase())
+        .unwrap_or_default()
+}
+
+fn categories<'a>(s: &State, all: &'a [Value]) -> Vec<&'a str> {
+    let mut seen = Vec::new();
+    for category in all.iter().filter_map(|item| item["category"].as_str()) {
+        if !seen.contains(&category) {
+            seen.push(category);
+        }
+    }
+    if !crate::capabilities::connector_dev_categories_first(s) {
+        let is_dev = |cat: &&str| matches!(*cat, "代码" | "发布" | "自定义");
+        let (dev, everyday): (Vec<_>, Vec<_>) = seen.into_iter().partition(is_dev);
+        seen = everyday.into_iter().chain(dev).collect();
+    }
+    seen
+}
+
+/// Apps as cards, `per` to a line; `prefix` keeps each card's key apart from its other copy.
+fn grid<'a>(items: impl IntoIterator<Item = &'a Value>, k: &Kit, per: usize, prefix: &str) -> El {
+    let items: Vec<_> = items.into_iter().collect();
+    col()
+        .w_full()
+        .gap(CARD_GAP)
+        .children(items.chunks(per).map(|chunk| {
+            let mut line = row()
+                .w_full()
+                .gap(CARD_GAP)
+                .children(chunk.iter().map(|item| {
+                    let id = item["id"].as_str().unwrap_or_default();
+                    app_card(item, format!("{prefix}{id}"), k)
+                }));
+            for _ in chunk.len()..per {
+                // Padded as a card is, which flex counts in its width.
+                line = line.child(el().grow(1.0).w(0.0).min_w(0.0).px(8.0));
+            }
+            line
+        }))
+}
+
+fn section_head(k: &Kit, title: String, count: usize, more: Option<(&str, String)>) -> El {
+    row()
+        .w_full()
+        .min_h(32.0)
+        .gap(6.0)
+        .center_y()
+        .child(
+            text(title)
+                .role("heading")
+                .font(crate::theme::font(k, 13.0, 600.0))
+                .color(k.c.text_base),
+        )
+        .child(
+            text(count.to_string())
+                .font(crate::theme::tnum(crate::theme::font(k, 12.0, 400.0)))
+                .color(k.c.text_muted),
+        )
+        .child(el().grow(1.0))
+        .children(more.map(|(category, owned)| {
+            crate::view::link_capsule(
+                k,
+                &format!("connection-more-{category}"),
+                &tr("查看全部"),
+                k.c.text_accent,
+                None,
+            )
+            .on_press(move |s: &mut State| s.connections.category = Some(owned.clone()))
+        }))
+}
+
+/// Apps: what is connected, then every category's first two lines with See all; one
+/// category's all; or what a search found.
+pub(crate) fn body(s: &State, k: &Kit, width: f32) -> El {
+    if let Some(body) = detail_body(s, k, width) {
+        return body;
+    }
+    if team_loading(s) {
+        return crate::view::empty_note(k, "正在加载…")
+            .key("connection-loading")
+            .role("status");
+    }
+    let all = catalog(s);
+    let per = per_line(width);
+    let query = query(s);
+    // Known limit: every match is built at once; about 220 apps. Virtual rows if that grows.
+    if !query.is_empty() {
+        let found: Vec<_> = all
+            .iter()
+            .filter(|item| {
+                item["name"].as_str().is_some_and(|name| {
+                    // The card shows the translated name, so that is what a search types.
+                    name.to_lowercase().contains(&query)
+                        || t_server(name).to_lowercase().contains(&query)
+                })
+            })
+            .collect();
+        return if found.is_empty() {
+            crate::view::empty_note(k, "没有找到").key("connection-none")
+        } else {
+            grid(found, k, per, "connection-").key("connection-found")
+        };
+    }
+    if let Some(chosen) = s.connections.category.as_deref() {
+        return grid(
+            all.iter().filter(|item| item["category"] == chosen),
+            k,
+            per,
+            "connection-",
+        )
+        .key(format!("connection-category-{chosen}"));
+    }
+    if all.is_empty() {
+        return crate::view::empty_note(k, "没有找到").key("connection-none");
+    }
+    // Two lines a category, never fewer than four apps.
+    let shown = (per * 2).max(4);
+    let connected: Vec<_> = all
+        .iter()
+        .filter(|item| item["status"] == "connected")
+        .collect();
+    col()
+        .key("connection-categories")
+        .w_full()
+        .gap(20.0)
+        .children((!connected.is_empty()).then(|| {
+            col()
+                .key("connection-connected")
+                .w_full()
+                .gap(6.0)
+                .child(section_head(k, tr("已连接"), connected.len(), None))
+                .child(grid(connected.iter().copied(), k, per, "connection-on-"))
+        }))
+        .children(categories(s, all).into_iter().map(|category| {
+            let items: Vec<_> = all
+                .iter()
+                .filter(|item| item["category"] == category)
+                .collect();
+            let more = (items.len() > shown).then(|| (category, category.to_owned()));
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(section_head(k, t_server(category), items.len(), more))
+                .child(grid(items.into_iter().take(shown), k, per, "connection-"))
+        }))
+        .children(
+            (!s.developer && (team_tab(s) || !s.boot["team"].is_object())).then(|| {
+                row()
+                    .key("connections-dev-nudge")
+                    .w_full()
+                    .pt(4.0)
+                    .gap(6.0)
+                    .center_y()
+                    .flex_wrap()
+                    .child(
+                        text(tr("需要添加自定义 MCP？"))
+                            .font(crate::theme::font(k, 12.0, 400.0))
+                            .color(k.c.text_muted),
+                    )
+                    .child(crate::view::text_link(
+                        k,
+                        "connections-enable-developer",
+                        &tr("开启开发者模式"),
+                        |s: &mut State| s.developer = true,
+                    ))
+            }),
+        )
+}
+
+pub(crate) fn crumb(s: &State) -> Option<String> {
+    if s.connections.adding {
+        return Some(tr("添加 MCP"));
+    }
+    if let Some(item) = item(s) {
+        return Some(t_server(item["name"].as_str().unwrap_or_default()));
+    }
+    if !query(s).is_empty() {
+        return None;
+    }
+    s.connections.category.as_deref().map(t_server)
+}
+
+pub(crate) fn locked(s: &State) -> bool {
+    s.connections.confirm && s.connections.pending.is_some()
+}
+
+/// One step back: from an app or the add form to the list, from a category to them all.
+pub(crate) fn back(s: &mut State) -> bool {
+    if locked(s) {
+        return true;
+    }
+    if has_detail(s) {
+        select(s, None);
+        true
+    } else {
+        s.connections.category.take().is_some()
+    }
+}
+
+pub(crate) fn tabs(s: &State, k: &Kit, iconic: bool) -> Option<El> {
+    if !team_tab(s) || has_detail(s) {
+        return None;
+    }
+    let strip = "connection-owners";
+    let team = s.connections.team;
+    Some(
+        crate::view::tabs::choices(k, strip, "连接器归属")
+            .child(crate::view::tabs::named(
+                s,
+                k,
+                strip,
+                "connection-own",
+                &tr("个人连接器"),
+                &crate::view::panels::icons::BOT,
+                iconic,
+                !team,
+                false,
+                |s| show_team(s, false),
+            ))
+            .child(crate::view::tabs::named(
+                s,
+                k,
+                strip,
+                "connection-team",
+                &tr("团队连接器"),
+                &crate::view::panels::icons::USERS_GROUP,
+                iconic,
+                team,
+                false,
+                |s| show_team(s, true),
+            )),
+    )
+}
+
+pub(crate) fn tools(s: &State, k: &Kit) -> Option<El> {
+    if has_detail(s) {
+        return None;
+    }
+    Some(
+        row()
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(
+                super::search_well(s, k, SEARCH, "搜索应用", Vec::new())
+                    .w(300.0)
+                    .min_w(0.0)
+                    .shrink(),
+            )
+            .child(el().grow(1.0))
+            .children(may_add(s).then(|| {
+                super::primary_key(
+                    k,
+                    "connection-add",
+                    "添加 MCP",
+                    &glyphs::PLUS,
+                    false,
+                    |s| {
+                        select(s, None);
+                        s.connections.adding = true;
+                        s.connections.add_mode = AddMode::Https;
+                    },
+                )
+            })),
+    )
+}
+
+fn vendor_steps(item: &Value) -> impl Iterator<Item = &str> {
+    item["steps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+}
+
+fn step_list(item: &Value, phone: bool) -> Vec<String> {
+    // The card shows the translated name and the button its standing's label; the steps say both.
+    let name = &t_server(item["name"].as_str().unwrap_or_default());
+    let connect = tr(if item["status"] == "disconnected" {
+        "点连接"
+    } else {
+        "点重新连接"
+    });
+    if item["needs_setup"] == true {
+        if item["auth"] != "google" {
+            return vendor_steps(item)
+                .map(t_server)
+                .chain(std::iter::once(tr(
+                    "保存 OAuth 客户端 ID 后，点连接完成授权",
+                )))
+                .collect();
+        }
+        return [
+            "在 Google Cloud 新建「网页应用」OAuth 客户端",
+            match item["id"].as_str() {
+                Some("google_ads") => "启用 Google Ads API",
+                Some("google_play") => "启用 Android Publisher 接口",
+                _ => "启用 Gmail、Drive 和 Calendar 接口",
+            },
+            "把下面的重定向地址加进客户端",
+            "发布状态设为正式",
+            "把客户端 ID 和密钥填到下面，点保存",
+        ]
+        .into_iter()
+        .map(tr)
+        .collect();
+    }
+    match item["auth"].as_str() {
+        Some("apple") => vec![
+            tr("打开 App Store Connect，生成一个 API 密钥"),
+            tr("团队密钥填 Issuer ID，个人密钥留空"),
+            tr(if phone {
+                "填密钥 ID，粘贴 .p8 文件内容"
+            } else {
+                "填密钥 ID，选择下载的 .p8 文件"
+            }),
+            tr("点保存并验证"),
+        ],
+        Some("token") => {
+            // A vendor whose key takes more than one page sends its own way there.
+            let mut steps: Vec<_> = vendor_steps(item).map(t_server).collect();
+            if steps.is_empty() {
+                steps.push(t("打开 {0} 的令牌页，生成访问令牌", &[name]));
+            }
+            steps.push(tr("粘到下面，点保存并验证"));
+            steps
+        }
+        Some("1password") => vec![
+            tr("在 1Password 设置 → 开发者里打开「与 1Password CLI 集成」"),
+            connect,
+            tr("在这台 Mac 上批准"),
+        ],
+        Some("github") => vec![connect, tr("在 GitHub 授权，选好仓库后保存")],
+        _ => vec![connect, t("在 {0} 登录并允许", &[name])],
+    }
+}
+
+fn editor<'a>(s: &'a mut State, key: &str) -> &'a mut TextEdit {
+    let public = item(s).is_some_and(|item| {
+        credential_fields(item)
+            .iter()
+            .any(|field| field["key"].as_str() == Some(key) && field["public"] == true)
+    });
+    s.connections
+        .edits
+        .entry(key.to_owned())
+        .or_insert_with(|| credential_edit(public))
+}
+
+fn credential_edit(public: bool) -> TextEdit {
+    let edit = TextEdit::new("");
+    if public { edit } else { edit.secure() }
+}
+
+/// The system's file picker, or Rune's own in fixtures.
+fn pick_key(s: &mut State, tx: &mut Tx, key: String) {
+    if s.file_picker.is_some() {
+        return;
+    }
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        let _ = tx;
+        return crate::view::composer_attachments::native_files(s, false, move |s, files| {
+            if let Some(file) = files.into_iter().next() {
+                take_key(s, &key, &file);
+            }
+        });
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    let title = tr("选择密钥文件");
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    if !s.fixture {
+        let future = rfd::AsyncFileDialog::new().set_title(&title).pick_file();
+        crate::view::composer_attachments::native_picker(
+            s,
+            tx,
+            async move { future.await.map(|file| vec![file.path().to_path_buf()]) },
+            move |s, files| {
+                if let Some(file) = files.into_iter().next() {
+                    take_key(s, &key, &file);
+                }
+            },
+        );
+        return;
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    tx.open_file(
+        rune::FileDialogOptions {
+            title,
+            ..Default::default()
+        },
+        move |s: &mut State, result, _| match result {
+            Ok(Some(file)) => take_key(s, &key, &file),
+            Ok(None) => {}
+            Err(_) => s.connections.error = Some(tr("无法打开文件选择器，请重试。")),
+        },
+    );
+}
+
+/// Accept one complete, unencrypted PKCS#8 P-256 key, as downloaded from Apple.
+fn valid_apple_key(text: &str) -> bool {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use ring::{rand::SystemRandom, signature};
+
+    let mut lines = text.trim().lines();
+    if lines.next() != Some("-----BEGIN PRIVATE KEY-----")
+        || lines.next_back() != Some("-----END PRIVATE KEY-----")
+    {
+        return false;
+    }
+    let body: String = lines
+        .flat_map(str::chars)
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    let Ok(der) = STANDARD.decode(body) else {
+        return false;
+    };
+    signature::EcdsaKeyPair::from_pkcs8(
+        &signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+        &der,
+        &SystemRandom::new(),
+    )
+    .is_ok()
+}
+
+/// A key file is a few hundred bytes of PEM; anything else is the wrong file.
+fn take_key(s: &mut State, key: &str, file: &std::path::Path) {
+    let small = std::fs::metadata(file).is_ok_and(|file| file.len() < 16 * 1024);
+    let text = small.then(|| std::fs::read_to_string(file).ok()).flatten();
+    match text.filter(|text| valid_apple_key(text)) {
+        Some(text) => {
+            *editor(s, key) = TextEdit::new(text.trim()).secure();
+            s.connections.error = None;
+        }
+        None => s.connections.error = Some(tr("这不是密钥文件")),
+    }
+}
+
+fn credential_form(s: &State, k: &Kit, item: &Value, phone: bool) -> El {
+    let mut form = col().w_full().gap(10.0);
+    let locked = s.connections.pending.is_some() || s.connections.authorization.is_some();
+    for field in credential_fields(item) {
+        let Some(key) = field["key"].as_str() else {
+            continue;
+        };
+        let public = field["public"] == true;
+        let value = s
+            .connections
+            .edits
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| credential_edit(public));
+        let label = t_server(field["label"].as_str().unwrap_or(key));
+        let replaces_apple_key = item["auth"] == "apple"
+            && key == "issuer_id"
+            && ["key_id", "private_key"].iter().all(|key| {
+                s.connections
+                    .edits
+                    .get(*key)
+                    .is_some_and(|edit| !edit.text.trim().is_empty())
+            });
+        let placeholder = if field["filled"] == true && !replaces_apple_key {
+            tr("已保存，留空不改")
+        } else {
+            String::new()
+        };
+        let name = format!("connection-field-{key}");
+        let key = key.to_owned();
+        let input = if field["multiline"] == true && phone {
+            crate::view::parts::Textarea::new(&value)
+                .label(label.clone())
+                .placeholder(placeholder)
+                .secure()
+                .rows(3)
+                .disabled(locked)
+                .on_edit(move |s: &mut State| editor(s, &key))
+                .build(k)
+        } else if field["multiline"] == true {
+            // The one credential of many lines is a key the vendor hands over as a file.
+            use crate::view::badge::{Tone, badge};
+            let standing = if !value.text.is_empty() {
+                Some(badge(tr("已选择"), Tone::Success, k))
+            } else if field["filled"] == true {
+                Some(badge(tr("已保存"), Tone::Plain, k))
+            } else {
+                None
+            };
+            let choose = format!("connection-file-{key}");
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    crate::theme::Button::new(tr("选择文件"))
+                        .disabled(locked)
+                        .on_press_tx(move |s: &mut State, tx| pick_key(s, tx, key.clone()))
+                        .build(k)
+                        .key(choose),
+                )
+                .children(standing)
+        } else {
+            let input = TextInput::new(&value)
+                .label(label.clone())
+                .placeholder(placeholder)
+                .width(None)
+                .disabled(locked)
+                .on_edit(move |s: &mut State| editor(s, &key))
+                .on_submit(|s: &mut State, _| request(s, Kind::Save))
+                .plain();
+            let input = if public { input } else { input.secure() };
+            crate::theme::well(k, input.build(k), value.focused)
+        };
+        form = form.child(super::super::field::field(
+            k,
+            label,
+            field["optional"] == true,
+            input.key(name),
+        ));
+    }
+    let label = if oauth_client(item) {
+        "保存"
+    } else {
+        "保存并验证"
+    };
+    let disabled = !available(s) || item["policy"] == "closed" || !typed(s);
+    form.child(
+        crate::theme::Button::new(tr(label))
+            .variant(ButtonVariant::Submit)
+            .disabled(disabled)
+            .on_press(|s| request(s, Kind::Save))
+            .build(k)
+            .key("connection-form-save")
+            .self_start(),
+    )
+}
+
+fn browser_link(k: &Kit, key: &str, label: String, url: Url) -> El {
+    button(key, label, k, move |s| {
+        s.dispatch(Action::OpenUrl(url.to_string()))
+    })
+    .role("link")
+    .self_start()
+}
+
+fn detail(s: &State, k: &Kit, item: &Value) -> El {
+    let state = &s.connections;
+    let name = t_server(item["name"].as_str().unwrap_or_default());
+    let google = item["auth"] == "google";
+    let oauth = oauth_client(item);
+    let editing_oauth = oauth && state.disclosure;
+    let keyed = keyed(s, item);
+    let typed = typed(s);
+    let disconnected = item["status"] == "disconnected";
+    let connected = item["status"] == "connected";
+    let custom = item["custom"].as_str();
+    let stdio = is_stdio(item);
+    let (operation, label) = if keyed || typed || editing_oauth {
+        (Kind::Save, if oauth { "保存" } else { "保存并验证" })
+    } else {
+        (
+            Kind::Connect,
+            if PHONE {
+                "在电脑上连接"
+            } else if disconnected {
+                "连接"
+            } else {
+                "重新连接"
+            },
+        )
+    };
+    let primary = crate::theme::Button::new(tr(label))
+        .variant(ButtonVariant::Submit)
+        .disabled(
+            !available(s)
+                || item["policy"] == "closed"
+                || (operation == Kind::Save && !typed)
+                || (operation == Kind::Connect && PHONE),
+        )
+        .on_press(move |s| request(s, operation))
+        .build(k)
+        .key("connection-primary");
+    // An added server that answers has nothing to sign in to again, nor a key app a form to save.
+    // A local Stdio MCP server never uses URL/OAuth sign-in.
+    let settled =
+        stdio || (connected && (custom.is_some() || (operation == Kind::Save && !editing_oauth)));
+    use crate::view::badge::{Tone, badge};
+    let (standing, tone) = match item["status"].as_str() {
+        Some("connected") => ("已连接", Tone::Success),
+        Some("configured_unverified") => ("已保存，未通过验证", Tone::Warning),
+        _ => ("未连接", Tone::Plain),
+    };
+    let account = item["account"]
+        .as_str()
+        .filter(|account| !account.is_empty() && item["status"] == "connected");
+    // The app's own card: who it is and how it stands, then what the server last knew of it.
+    let mut facts = vec![
+        row()
+            .center_y()
+            .gap(10.0)
+            .padding(10.0)
+            .child(mark(item, k))
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(
+                        // A long name keeps its line and the badge takes the next one.
+                        row()
+                            .gap(6.0)
+                            .center_y()
+                            .flex_wrap()
+                            .child(copy(name.clone(), k).max_lines(1).shrink().min_w(0.0))
+                            .child(badge(tr(standing), tone, k))
+                            .children(policy(item, k)),
+                    )
+                    .children(account.map(|account| note(account, k))),
+            )
+            .children((!settled).then_some(primary))
+            .children((!disconnected || own(item)).then(|| leave(s, k, own(item)))),
+    ];
+    if state.pending.is_some() || state.authorization.is_some() {
+        let message = tr(if state.authorization.is_some() {
+            "等待授权"
+        } else {
+            "正在处理"
+        });
+        facts.push(
+            row()
+                .min_h(32.0)
+                .px(10.0)
+                .gap(6.0)
+                .center_y()
+                .role("status")
+                .label(message.clone())
+                .child(crate::view::parts::spinner(k, 14.0))
+                .child(note(&message, k)),
+        );
+    }
+    if let Some(verified) = item["verified_at"].as_str() {
+        // The server's RFC 3339 instant, in this computer's time.
+        let local = chrono::DateTime::parse_from_rfc3339(verified)
+            .map(|at| {
+                at.with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M")
+                    .to_string()
+            })
+            .unwrap_or_else(|_| verified.to_owned());
+        facts.push(settings_row(
+            "上次验证",
+            text(local)
+                .font(crate::theme::font(k, 13.0, 400.0))
+                .color(k.c.text_muted),
+            k,
+        ));
+    }
+    if let Some(host) = custom {
+        facts.push(settings_row(
+            "地址",
+            text(host)
+                .font(crate::theme::font(k, 13.0, 400.0))
+                .color(k.c.text_muted)
+                .wrap_anywhere(),
+            k,
+        ));
+    } else if stdio {
+        if let Some(command) = item["custom"]["command"].as_str() {
+            facts.push(settings_row(
+                "命令",
+                text(command)
+                    .font(crate::theme::font(k, 13.0, 400.0))
+                    .color(k.c.text_muted)
+                    .wrap_anywhere(),
+                k,
+            ));
+        }
+        let args: Vec<&str> = item["custom"]["args"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if !args.is_empty() {
+            facts.push(settings_row(
+                "启动参数",
+                text(format_cli_args(&args))
+                    .font(crate::theme::font(k, 13.0, 400.0))
+                    .color(k.c.text_muted)
+                    .wrap_anywhere(),
+                k,
+            ));
+        }
+        let env_keys: Vec<&str> = item["custom"]["env_keys"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if !env_keys.is_empty() {
+            facts.push(settings_row(
+                "环境变量",
+                text(env_keys.join(", "))
+                    .font(crate::theme::font(k, 13.0, 400.0))
+                    .color(k.c.text_muted)
+                    .wrap_anywhere(),
+                k,
+            ));
+        }
+    }
+    if item["cli_missing"] == true && item["policy"] != "closed" {
+        let install = button_off("connection-install", tr("安装"), k, !available(s), |s| {
+            request(s, Kind::Install)
+        });
+        facts.push(settings_row("1Password CLI", install, k));
+    }
+    let mut body = col()
+        .w_full()
+        .gap(12.0)
+        .child(list(k, facts).key("connection-card"));
+    if let Some(notice) = state.notice.as_deref() {
+        body = body.child(crate::view::notice::success(k, notice).key("connection-notice"));
+    }
+    for error in [item["error"].as_str(), state.error.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        body = body.child(crate::view::notice::danger(k, error));
+    }
+    if let Some(auth) = &state.authorization {
+        let github = auth.state.is_some();
+        body = body
+            .child(note("请在浏览器完成授权，然后返回这里。", k))
+            .child(
+                row()
+                    .gap(6.0)
+                    .flex_wrap()
+                    .child(
+                        crate::theme::Button::new(tr(if github {
+                            "打开 GitHub"
+                        } else {
+                            "打开浏览器"
+                        }))
+                        .on_press(|s: &mut State| {
+                            if let Some(auth) = &s.connections.authorization {
+                                s.connections.error =
+                                    crate::desktop::open_private_url(&auth.url).err();
+                            }
+                        })
+                        .build(k)
+                        .key("connection-auth-open"),
+                    )
+                    .child(button(
+                        "connection-auth-refresh",
+                        tr("刷新"),
+                        k,
+                        refresh_catalog,
+                    ))
+                    .child(button("connection-auth-cancel", tr("取消"), k, cancel_wait)),
+            );
+    } else if !stdio && item["status"] != "connected" && (keyed || !PHONE) {
+        // A phone cannot start a sign-in and its button says so; steps to press it would not.
+        let ink = |line: String, color| {
+            text(line)
+                .font(crate::theme::font(k, 13.0, 400.0).lh(crate::theme::line(k, 18.2)))
+                .color(color)
+        };
+        let steps = step_list(item, PHONE)
+            .into_iter()
+            .enumerate()
+            .map(|(index, step)| {
+                row()
+                    .min_h(32.0)
+                    .px(10.0)
+                    .py(6.0)
+                    .gap(8.0)
+                    .child(ink((index + 1).to_string(), k.c.text_muted).w(10.0))
+                    .child(
+                        ink(step, k.c.text_base)
+                            .wrap_anywhere()
+                            .grow(1.0)
+                            .min_w(0.0),
+                    )
+            });
+        body = body.child(
+            list(k, steps.collect())
+                .key("connection-steps")
+                .role("list"),
+        );
+    }
+    // The steps begin at the vendor's page, so its link comes before what is filled in after.
+    if ((keyed && !connected) || editing_oauth)
+        && let Some(url) = item["help"].as_str().and_then(https)
+    {
+        let label = if google {
+            tr("打开 Google Cloud 凭据页")
+        } else if item["auth"] == "apple" {
+            tr("打开 App Store Connect")
+        } else if let Some(open) = vendor_steps(item).next() {
+            // Its first step is the page itself, so the button reads as that step does.
+            t_server(open)
+        } else {
+            t("打开 {0} 的令牌页", &[&name])
+        };
+        body = body.child(browser_link(k, "connection-help", label, url));
+    }
+    if (item["needs_setup"] == true || editing_oauth)
+        && let Some(redirects) = s.boot["redirect_uris"].as_array()
+    {
+        for (index, redirect) in redirects.iter().filter_map(Value::as_str).enumerate() {
+            let copy_key = format!("connection-redirect-{index}");
+            body = body.child(col().gap(4.0).child(note("重定向地址", k)).child(
+                crate::view::copy_field::copy_field(s, k, &copy_key, "重定向地址", redirect),
+            ));
+        }
+    }
+    if keyed && !connected {
+        body = body.child(credential_form(s, k, item, PHONE));
+    } else if !stdio && (!connected || oauth) && !credential_fields(item).is_empty() {
+        body = body.child(
+            button(
+                "connection-advanced",
+                tr(if oauth {
+                    "更换 OAuth 客户端"
+                } else if custom.is_some() {
+                    "用 API Key 连接"
+                } else {
+                    "用服务账号令牌"
+                }),
+                k,
+                |s| {
+                    s.connections.disclosure = !s.connections.disclosure;
+                },
+            )
+            .expanded(state.disclosure)
+            .self_start(),
+        );
+        if state.disclosure {
+            body = body.child(credential_form(s, k, item, PHONE));
+        }
+    }
+    if !disconnected {
+        if let Some(url) = item["repositories"]
+            .as_str()
+            .and_then(github_url)
+            .filter(|url| {
+                url.path().starts_with("/apps/") && url.path().ends_with("/installations/new")
+            })
+        {
+            body = body.child(browser_link(
+                k,
+                "connection-repositories",
+                tr("选择仓库"),
+                url,
+            ));
+        }
+        if repositories_open(s) {
+            body = body.child(repositories(s, k));
+        }
+        if item["status"] == "configured_unverified" && !typed {
+            body = body.child(
+                button_off(
+                    "connection-verify",
+                    tr("重新验证"),
+                    k,
+                    !available(s),
+                    |s| request(s, Kind::Verify),
+                )
+                .self_start(),
+            );
+        }
+    }
+    body
+}
+
+/// A server this owner added. One the company added is signed out of like a built-in app, and
+/// only an admin takes it away, on the Permissions page.
+fn own(item: &Value) -> bool {
+    is_custom(item) && item["company"] != true
+}
+
+fn leave(s: &State, k: &Kit, custom: bool) -> El {
+    crate::theme::Button::new(tr(if custom { "移除" } else { "断开" }))
+        .danger_ghost()
+        .disabled(!available(s))
+        .on_press(|s| s.connections.confirm = true)
+        .build(k)
+        .key("connection-disconnect")
+}
+
+struct AddField<'a> {
+    key: &'static str,
+    label: &'a str,
+    placeholder: String,
+    optional: bool,
+    secure: bool,
+}
+
+fn add_text_field(s: &State, k: &Kit, spec: AddField<'_>, locked: bool) -> El {
+    let key = spec.key;
+    let secure = spec.secure;
+    let blank = move || {
+        let edit = TextEdit::new("");
+        if secure { edit.secure() } else { edit }
+    };
+    let value = s.connections.edits.get(key).cloned().unwrap_or_else(blank);
+    let mut input = TextInput::new(&value)
+        .label(tr(spec.label))
+        .placeholder(spec.placeholder)
+        .width(None)
+        .disabled(locked)
+        .on_edit(move |s: &mut State| {
+            s.connections
+                .edits
+                .entry(key.to_owned())
+                .or_insert_with(blank)
+        })
+        .on_submit(|s: &mut State, _| add(s))
+        .plain();
+    if secure {
+        input = input.secure();
+    }
+    super::super::field::field(
+        k,
+        tr(spec.label),
+        spec.optional,
+        crate::theme::well(k, input.build(k), value.focused).key(format!("connection-add-{key}")),
+    )
+}
+
+fn add_textarea_field(s: &State, k: &Kit, spec: AddField<'_>, rows: usize, locked: bool) -> El {
+    let key = spec.key;
+    let value = s
+        .connections
+        .edits
+        .get(key)
+        .cloned()
+        .unwrap_or_else(|| TextEdit::new(""));
+    let input = crate::view::parts::Textarea::new(&value)
+        .label(tr(spec.label))
+        .placeholder(spec.placeholder)
+        .rows(rows)
+        .disabled(locked)
+        .on_edit(move |s: &mut State| {
+            s.connections
+                .edits
+                .entry(key.to_owned())
+                .or_insert_with(|| TextEdit::new(""))
+        })
+        .build(k)
+        .key(format!("connection-add-{key}"));
+    super::super::field::field(k, tr(spec.label), spec.optional, input)
+}
+
+/// A server of the owner's own: remote HTTPS, local Stdio command, or batch JSON import.
+fn add_form(s: &State, k: &Kit, width: f32) -> El {
+    let locked = s.connections.pending.is_some();
+    let mode = if s.connections.team || (PHONE && s.connections.add_mode == AddMode::Stdio) {
+        AddMode::Https
+    } else {
+        s.connections.add_mode
+    };
+    let mut form = col().w_full().gap(10.0).key("connection-add-form");
+    if !s.connections.team {
+        const STRIP: &str = "connection-add-mode";
+        let iconic = width < 260.0 + (s.font_size - 14.0).max(0.0) * 12.0;
+        let mut modes = crate::view::tabs::choices(k, STRIP, "添加方式")
+            .self_start()
+            .child(crate::view::tabs::named(
+                s,
+                k,
+                STRIP,
+                "connection-add-mode-https",
+                &tr("远程 HTTPS"),
+                &crate::view::icons::GLOBE,
+                iconic,
+                mode == AddMode::Https,
+                locked,
+                |s| set_add_mode(s, AddMode::Https),
+            ));
+        if !PHONE {
+            modes = modes.child(crate::view::tabs::named(
+                s,
+                k,
+                STRIP,
+                "connection-add-mode-stdio",
+                &tr("本地命令 (Stdio)"),
+                &crate::view::icons::TERMINAL,
+                iconic,
+                mode == AddMode::Stdio,
+                locked,
+                |s| set_add_mode(s, AddMode::Stdio),
+            ));
+        }
+        modes = modes.child(crate::view::tabs::named(
+            s,
+            k,
+            STRIP,
+            "connection-add-mode-json",
+            &tr("导入 JSON"),
+            &crate::view::icons::UPLOAD,
+            iconic,
+            mode == AddMode::Json,
+            locked,
+            |s| set_add_mode(s, AddMode::Json),
+        ));
+        form = form.child(modes);
+    }
+    let mut fields = col().w_full().gap(10.0).instant_changes();
+    match mode {
+        AddMode::Https => {
+            // The key is the one field that is hidden as it is typed, and the one that may stay empty.
+            for (key, label, placeholder, secure) in [
+                ("name", "名字", "", false),
+                ("url", "地址", "https://", false),
+                ("api_token", "API Key", "", true),
+            ] {
+                fields = fields.child(add_text_field(
+                    s,
+                    k,
+                    AddField {
+                        key,
+                        label,
+                        placeholder: placeholder.into(),
+                        optional: secure,
+                        secure,
+                    },
+                    locked,
+                ));
+            }
+        }
+        AddMode::Stdio => {
+            fields = fields
+                .child(add_text_field(
+                    s,
+                    k,
+                    AddField {
+                        key: "name",
+                        label: "名字",
+                        placeholder: tr("例如 Playwright"),
+                        optional: false,
+                        secure: false,
+                    },
+                    locked,
+                ))
+                .child(add_text_field(
+                    s,
+                    k,
+                    AddField {
+                        key: "command",
+                        label: "命令",
+                        placeholder: tr("例如 npx / uvx / node"),
+                        optional: false,
+                        secure: false,
+                    },
+                    locked,
+                ))
+                .child(add_text_field(
+                    s,
+                    k,
+                    AddField {
+                        key: "args",
+                        label: "启动参数",
+                        placeholder: tr("例如 -y @playwright/mcp@latest"),
+                        optional: true,
+                        secure: false,
+                    },
+                    locked,
+                ))
+                .child(add_textarea_field(
+                    s,
+                    k,
+                    AddField {
+                        key: "env",
+                        label: "环境变量",
+                        placeholder: tr("每行一项，格式 KEY=VALUE（仅本地保存，不上传云端）"),
+                        optional: true,
+                        secure: false,
+                    },
+                    3,
+                    locked,
+                ));
+        }
+        AddMode::Json => {
+            fields = fields
+                .child(add_textarea_field(
+                    s,
+                    k,
+                    AddField {
+                        key: "json",
+                        label: "JSON 配置",
+                        placeholder: tr("粘贴 Claude Desktop / Cursor 格式的 JSON（包含 mcpServers）"),
+                        optional: false,
+                        secure: false,
+                    },
+                    6,
+                    locked,
+                ))
+                .child(
+                    text(r#"{"mcpServers": {"playwright": {"command": "npx", "args": ["-y", "@playwright/mcp@latest"]}}}"#)
+                        .font(crate::theme::font(k, 12.0, 400.0).lh(crate::theme::line(k, 16.8)))
+                        .color(k.c.text_muted)
+                        .wrap_anywhere(),
+                );
+        }
+    }
+    if locked {
+        let message = tr("正在处理");
+        fields = fields.child(
+            row()
+                .min_h(32.0)
+                .gap(6.0)
+                .center_y()
+                .role("status")
+                .label(message.clone())
+                .child(crate::view::parts::spinner(k, 14.0))
+                .child(note(&message, k)),
+        );
+    }
+    if let Some(error) = s.connections.error.as_deref() {
+        fields = fields.child(crate::view::notice::danger(k, error));
+    }
+    let (submit_label, ready) = match mode {
+        AddMode::Https => (
+            "添加",
+            available(s) && !typed_in(s, "name").is_empty() && !typed_in(s, "url").is_empty(),
+        ),
+        AddMode::Stdio => (
+            "添加",
+            available(s) && !typed_in(s, "name").is_empty() && !typed_in(s, "command").is_empty(),
+        ),
+        AddMode::Json => ("导入", available(s) && !typed_in(s, "json").is_empty()),
+    };
+    form.child(fields).child(
+        row().w_full().justify_end().child(
+            crate::theme::Button::new(tr(submit_label))
+                .variant(ButtonVariant::Submit)
+                .disabled(!ready)
+                .on_press(add)
+                .build(k)
+                .key("connection-add-submit"),
+        ),
+    )
+}
+
+/// What the GitHub app can reach, under the button that chooses it.
+fn repositories(s: &State, k: &Kit) -> El {
+    let list = col().key("connection-repository-list").w_full().gap(2.0);
+    let Some(rows) = s.panel_cache.get(repository_path(s.connections.team)) else {
+        return if s.connections.error.is_some() {
+            list
+        } else {
+            list.child(crate::view::loading(k))
+        };
+    };
+    let names: Vec<&str> = rows
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| row["name"].as_str())
+        .collect();
+    if names.is_empty() {
+        return list.child(crate::view::empty_note(k, "还没有选择仓库"));
+    }
+    crate::view::parts::list_box(
+        k,
+        "connection-repository-list",
+        5.5,
+        names.into_iter().map(|name| {
+            row()
+                .key(format!("connection-repository-{name}"))
+                .gap(8.0)
+                .center_y()
+                .child(rune::icon(&glyphs::GITHUB, 14.0).color(k.c.text_muted))
+                .child(copy(name, k).grow(1.0).min_w(0.0).max_lines(1))
+        }),
+    )
+}
+
+fn confirm(s: &State, k: &Kit, item: &Value) -> El {
+    let working = s.connections.pending.is_some();
+    let name = item["name"].as_str().unwrap_or_default();
+    let custom = own(item);
+    let title = t(
+        if custom {
+            "移除 {0}？"
+        } else {
+            "断开 {0}？"
+        },
+        &[name],
+    );
+    let words = tr(if item["vault"] == "google" {
+        "Gmail、云端硬盘和日历会一起断开，主服务器上的授权会删除。"
+    } else {
+        "主服务器上的授权会删除，Bot 不能再用它。"
+    });
+    prompt(
+        k,
+        &title,
+        crate::view::confirm_dialog::Confirm {
+            title: &title,
+            body: crate::view::confirm_dialog::consequence(k, words),
+            confirm: &tr(if custom { "移除" } else { "断开" }),
+            danger: true,
+            busy: working,
+            blocked: !available(s),
+            cancel_key: "connection-disconnect-cancel",
+            confirm_key: "connection-disconnect-confirm",
+        }
+        .build(
+            s,
+            k,
+            |s| s.connections.confirm = false,
+            |s| request(s, Kind::Disconnect),
+        ),
+    )
+}
+
+fn invite(s: &State, k: &Kit) -> El {
+    let title = tr("开启开发者模式？");
+    prompt(
+        k,
+        &title,
+        crate::view::confirm_dialog::Confirm {
+            title: &title,
+            body: crate::view::confirm_dialog::consequence(
+                k,
+                tr("GitHub 已连接。开启后可使用项目短更新、PR 审核和代码工具。"),
+            ),
+            confirm: &tr("开启"),
+            danger: false,
+            busy: false,
+            blocked: false,
+            cancel_key: "connection-invite-no",
+            confirm_key: "connection-invite-yes",
+        }
+        .build(
+            s,
+            k,
+            |s| s.connections.invite = false,
+            |s: &mut State| {
+                s.developer = true;
+                s.connections.invite = false;
+                read_repositories(s);
+            },
+        ),
+    )
+}
+
+/// A question asked inside the panel: the confirm card on a card of its own, as in Bot settings.
+fn prompt(k: &Kit, title: &str, dialog: El) -> El {
+    crate::theme::card(k)
+        .role("alertdialog")
+        .label(title.to_owned())
+        .clip_rounded(crate::theme::radius::MD)
+        .child(dialog)
+}
+
+pub(crate) fn has_detail(s: &State) -> bool {
+    item(s).is_some() || s.connections.adding
+}
+
+fn detail_body(s: &State, k: &Kit, width: f32) -> Option<El> {
+    if s.connections.adding {
+        return Some(add_form(s, k, width));
+    }
+    let item = item(s)?;
+    Some(
+        if s.connections.invite {
+            invite(s, k)
+        } else if s.connections.confirm {
+            confirm(s, k, item)
+        } else {
+            detail(s, k, item)
+        }
+        .instant_changes(),
+    )
+}
+
+#[cfg(test)]
+mod tests;

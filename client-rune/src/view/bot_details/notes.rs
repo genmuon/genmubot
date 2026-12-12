@@ -1,0 +1,91 @@
+//! Persona and memory are edited in Space (docs/space.md): one row each that opens it there,
+//! and Personality, a few lines the server keeps at the end of the persona
+//! (`server/src/personality.rs`).
+use super::*;
+
+const PERSONALITIES: [(&str, &str); 6] = [
+    ("plain", "通俗易懂"),
+    ("brief", "干练简洁"),
+    ("expert", "技术直给"),
+    ("patient", "温和耐心"),
+    ("lively", "活泼幽默"),
+    ("careful", "严谨审慎"),
+];
+
+pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
+    let id = bot["id"].as_str().unwrap_or_default();
+    let market = !bot["market"].is_null();
+    // A bought or rented Bot keeps its seller's persona.
+    let notes: &[(&str, &str)] = if market {
+        &[("记忆", "memory")]
+    } else {
+        &[("人格", "persona"), ("记忆", "memory")]
+    };
+    let mut items: Vec<El> = notes
+        .iter()
+        .map(|(title, part)| {
+            let path = format!("bots/{id}/{part}");
+            line(title, k).child(button(
+                k,
+                format!("bot-note-{part}-open"),
+                tr("打开"),
+                false,
+                move |s| crate::view::space::reveal(s, &path),
+            ))
+        })
+        .collect();
+    if let Some(choice) = personality(s, k, bot, None) {
+        items.insert(1, choice);
+    }
+    col()
+        .w_full()
+        .gap(6.0)
+        .child(rows(k, items))
+        .children(market.then(|| muted(tr("市场 Bot 的人格由创作者维护"), k).wrap_anywhere()))
+        .child(muted(tr("点击「打开」可在资料空间中查看和编辑。"), k).wrap_anywhere())
+}
+
+pub(super) fn layers(s: &State, k: &Kit, bot: &Value) -> Vec<El> {
+    let mut layer = Vec::new();
+    let _ = personality(s, k, bot, Some(&mut layer));
+    layer
+}
+
+/// Only where the server says which one the persona has: one whose persona the owner may change.
+fn personality(s: &State, k: &Kit, bot: &Value, layer: Option<&mut Vec<El>>) -> Option<El> {
+    if !bot["market"].is_null() {
+        return None;
+    }
+    let current = bot.get("personality")?.as_str();
+    let current = PERSONALITIES
+        .iter()
+        .position(|(id, _)| Some(*id) == current)
+        .map_or(0, |index| index + 1);
+    let options = std::iter::once("不设定")
+        .chain(PERSONALITIES.iter().map(|(_, label)| *label))
+        .map(tr)
+        .collect();
+    let target = bot["id"].as_str().unwrap_or_default().to_owned();
+    let field = super::super::select_sm(
+        s,
+        k,
+        "bot-personality",
+        &tr("性格"),
+        options,
+        current,
+        locked(s),
+        move |s, index| {
+            if index != current {
+                queue(
+                    s,
+                    BotAction::SetPersonality {
+                        bot: target.clone(),
+                        personality: index.checked_sub(1).map(|at| PERSONALITIES[at].0),
+                    },
+                );
+            }
+        },
+        layer,
+    );
+    Some(line("性格", k).child(field))
+}

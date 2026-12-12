@@ -1,0 +1,617 @@
+#![cfg(unix)]
+//! Local protocol stand-ins only. Each test owns its temporary home, child and loopback port.
+
+use std::{
+    fs,
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    os::unix::fs::PermissionsExt,
+    sync::{mpsc, Arc},
+    thread,
+    time::{Duration, Instant},
+};
+
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use genmubot_client_core::{collab, i18n, live::Link, Api, Server, State};
+use serde_json::{json, Value};
+use std::sync::Mutex;
+
+struct Owner {
+    server: Arc<Server>,
+    home: tempfile::TempDir,
+}
+
+impl Owner {
+    fn new(port: u16) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let script = home.path().join("backend-fixture");
+        fs::write(
+            &script,
+            concat!(
+                "#!/bin/sh\n",
+                "printf '%s\\n%s\\n' \"$HOME\" \"$USERPROFILE\" > \"$HOME/observed-home\"\n",
+                "printf 'GENMUBOT_DESKTOP_READY\\n'\n",
+                "cat >/dev/null\n",
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let server = Arc::new(Server::start(
+            script,
+            port,
+            home.path().to_owned(),
+            home.path().join("backend.log"),
+            "Fixture failed".into(),
+        ));
+        // Long enough for a machine busy with other builds: 3 seconds failed the release check
+        // two times in three.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !matches!(server.state(), State::Ready(_)) {
+            assert!(Instant::now() < deadline, "fixture: {:?}", server.state());
+            thread::sleep(Duration::from_millis(10));
+        }
+        Self { server, home }
+    }
+
+    fn api(&self, port: u16) -> Api {
+        let State::Ready(session) = self.server.state() else {
+            panic!("fixture not ready")
+        };
+        Api::new(port, self.server.clone(), Some(session))
+    }
+}
+
+fn listener() -> TcpListener {
+    TcpListener::bind(("127.0.0.1", 0)).unwrap()
+}
+
+fn request(stream: &mut TcpStream) -> String {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut bytes = Vec::new();
+    loop {
+        let mut part = [0; 4096];
+        let n = stream.read(&mut part).unwrap();
+        assert_ne!(n, 0, "request ended before its headers");
+        bytes.extend_from_slice(&part[..n]);
+        let Some(end) = bytes.windows(4).position(|s| s == b"\r\n\r\n") else {
+            continue;
+        };
+        let header = String::from_utf8_lossy(&bytes[..end]).to_lowercase();
+        let len = header
+            .lines()
+            .find_map(|s| s.strip_prefix("content-length: "))
+            .map_or(0, |s| s.parse().unwrap());
+        if bytes.len() >= end + 4 + len {
+            break;
+        }
+    }
+    String::from_utf8(bytes).unwrap()
+}
+
+fn serve_once(listener: TcpListener, reply: String) -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = request(&mut stream);
+        stream.write_all(reply.as_bytes()).unwrap();
+        tx.send(request).unwrap();
+    });
+    rx
+}
+
+fn response(status: &str, headers: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n{headers}\r\n{body}",
+        body.len()
+    )
+}
+
+#[test]
+fn explicit_home_is_passed_to_the_owned_backend_on_unix() {
+    let listener = listener();
+    let owner = Owner::new(listener.local_addr().unwrap().port());
+    let observed = fs::read_to_string(owner.home.path().join("observed-home")).unwrap();
+    let home = owner.home.path().display().to_string();
+    assert_eq!(observed, format!("{home}\n{home}\n"));
+}
+
+#[test]
+fn a_preview_body_is_bounded_and_the_exact_boundary_is_not_truncated() {
+    for (body, accepted) in [("abcd", true), ("abcde", false)] {
+        let listener = listener();
+        let port = listener.local_addr().unwrap().port();
+        let owner = Owner::new(port);
+        let request = serve_once(listener, response("200 OK", "", body));
+        let reply = owner.api(port).bytes_limited("/preview", 4);
+        if accepted {
+            assert_eq!(reply.unwrap(), b"abcd");
+        } else {
+            assert!(reply.is_err());
+        }
+        assert!(request
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .starts_with("GET /api/preview "));
+    }
+}
+
+#[test]
+fn a_refused_file_read_says_the_server_s_reason() {
+    let listener = listener();
+    let port = listener.local_addr().unwrap().port();
+    let owner = Owner::new(port);
+    let body = r#"{"error":"文件太大，打不开"}"#;
+    let _request = serve_once(listener, response("400 Bad Request", "", body));
+    assert_eq!(
+        owner.api(port).bytes("/space/file").unwrap_err(),
+        "文件太大，打不开"
+    );
+}
+
+#[test]
+fn http_errors_skip_blank_fields_and_keep_a_status_when_both_are_blank() {
+    for (body, expected) in [
+        (
+            json!({"error":"", "message":"Readable fixture error"}),
+            Some("Readable fixture error"),
+        ),
+        (
+            json!({"error":" \t\n", "message":"Readable fixture error"}),
+            Some("Readable fixture error"),
+        ),
+        (
+            json!({"error":"Preferred fixture error", "message":"Other fixture error"}),
+            Some("Preferred fixture error"),
+        ),
+        (json!({"error":"", "message":""}), None),
+        (json!({"error":" \t\n", "message":" \r\n"}), None),
+    ] {
+        let listener = listener();
+        let port = listener.local_addr().unwrap().port();
+        let owner = Owner::new(port);
+        let captured = serve_once(
+            listener,
+            response(
+                "400 Bad Request",
+                "Content-Type: application/json\r\n",
+                &body.to_string(),
+            ),
+        );
+        let error = owner.api(port).get("/genmu/status").unwrap_err();
+        if let Some(expected) = expected {
+            assert_eq!(error, expected);
+        } else {
+            assert!(!error.trim().is_empty());
+            assert!(error.ends_with("(400)"), "status is missing: {error}");
+        }
+        assert!(captured
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .starts_with("GET /api/genmu/status HTTP/1.1"));
+    }
+}
+
+#[test]
+fn unknown_listener_never_receives_credentials() {
+    let listener = listener();
+    listener.set_nonblocking(true).unwrap();
+    let owner = Arc::new(Server::failed("not our child".into()));
+    let mut api = Api::new(listener.local_addr().unwrap().port(), owner, None);
+    api.csrf = "fixture-token".into();
+    assert!(api.post("/bots", json!({"name": "fixture"})).is_err());
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn retired_session_cannot_send_to_a_replacement_listener() {
+    let listener = listener();
+    let port = listener.local_addr().unwrap().port();
+    let owner = Owner::new(port);
+    let mut api = owner.api(port);
+    api.csrf = "fixture-token".into();
+    owner.server.quit();
+    listener.set_nonblocking(true).unwrap();
+    assert!(!api.is_current());
+    assert!(api.post("/bots", json!({})).is_err());
+    assert!(api.get_slow("/providers", 30).is_err());
+    assert!(api
+        .patch_slow("/vendors/fixture", json!({"api_key":"synthetic-key"}), 60)
+        .is_err());
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn extended_deadline_reads_and_patches_use_the_same_owned_csrf_transport() {
+    let listener = listener();
+    let port = listener.local_addr().unwrap().port();
+    let owner = Owner::new(port);
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let captured = request(&mut stream);
+            stream
+                .write_all(
+                    response(
+                        "200 OK",
+                        "Content-Type: application/json\r\n",
+                        r#"{"ok":true}"#,
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            tx.send(captured).unwrap();
+        }
+    });
+    let mut api = owner.api(port);
+    api.csrf = "fixture-token".into();
+    api.get_slow("/providers", 30).unwrap();
+    api.patch_slow("/vendors/fixture", json!({"api_key":"synthetic-key"}), 60)
+        .unwrap();
+    let read = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(read.starts_with("GET /api/providers HTTP/1.1"));
+    assert!(read
+        .to_lowercase()
+        .contains("x-csrf-token: fixture-token\r\n"));
+    let write = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(write.starts_with("PATCH /api/vendors/fixture HTTP/1.1"));
+    assert!(write
+        .to_lowercase()
+        .contains("x-csrf-token: fixture-token\r\n"));
+    let body: serde_json::Value =
+        serde_json::from_str(write.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(body["api_key"], "synthetic-key");
+}
+
+#[test]
+fn csrf_language_and_manual_retry_id_share_the_single_transport() {
+    i18n::set_language("ja");
+    let listener = listener();
+    let port = listener.local_addr().unwrap().port();
+    let owner = Owner::new(port);
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        for body in [r#"{"csrf_token":"fixture-token"}"#, r#"{"ok":true}"#] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let captured = request(&mut stream);
+            stream
+                .write_all(
+                    response("200 OK", "Content-Type: application/json\r\n", body).as_bytes(),
+                )
+                .unwrap();
+            tx.send(captured).unwrap();
+        }
+    });
+    let mut api = owner.api(port);
+    api.connect().unwrap();
+    api.post(
+        "/bots/fixture-bot/messages",
+        json!({"content":"中文草稿","attachment_ids":[],"request_id":"fixture-stable-id"}),
+    )
+    .unwrap();
+    let bootstrap = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(bootstrap.starts_with("GET /api/bootstrap HTTP/1.1"));
+    let sent = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let lower = sent.to_lowercase();
+    assert!(lower.contains("x-csrf-token: fixture-token\r\n"));
+    assert!(lower.contains("x-genmubot-language: ja\r\n"));
+    let body: serde_json::Value =
+        serde_json::from_str(sent.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(body["request_id"], "fixture-stable-id");
+    assert_eq!(body["content"], "中文草稿");
+}
+
+#[test]
+fn redirects_are_not_followed() {
+    let listener = listener();
+    let destination = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    destination.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let owner = Owner::new(port);
+    let reply = response(
+        "302 Found",
+        &format!(
+            "Location: http://127.0.0.1:{}/stolen\r\n",
+            destination.local_addr().unwrap().port()
+        ),
+        "",
+    );
+    let captured = serve_once(listener, reply);
+    assert!(owner.api(port).get("/bootstrap").is_err());
+    captured.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(
+        destination.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn a_dropped_mutation_response_is_not_replayed() {
+    let listener = listener();
+    let port = listener.local_addr().unwrap().port();
+    let owner = Owner::new(port);
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let captured = request(&mut stream);
+        drop(stream);
+        listener.set_nonblocking(true).unwrap();
+        thread::sleep(Duration::from_millis(150));
+        tx.send((captured, listener.accept().is_err())).unwrap();
+    });
+    let mut api = owner.api(port);
+    api.csrf = "fixture-token".into();
+    assert!(api.post("/bots", json!({"name": "fixture"})).is_err());
+    let (captured, no_repeat) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(captured.starts_with("POST /api/bots HTTP/1.1"));
+    assert!(no_repeat);
+}
+
+#[test]
+fn html_without_the_backend_sandbox_is_rejected() {
+    for headers in [
+        "Content-Type: text/html; charset=utf-8\r\n",
+        "Content-Type: text/html; charset=utf-8\r\nContent-Security-Policy: sandbox allow-scripts; frame-src 'none'\r\n",
+    ] {
+        let listener = listener();
+        let port = listener.local_addr().unwrap().port();
+        let owner = Owner::new(port);
+        let captured = serve_once(listener, response("200 OK", headers, "<html></html>"));
+        assert!(owner.api(port).page("/islands/fixture/content").is_err());
+        captured.recv_timeout(Duration::from_secs(3)).unwrap();
+    }
+}
+
+#[test]
+fn sandboxed_html_keeps_policy_headers_for_the_native_host() {
+    let listener = listener();
+    let port = listener.local_addr().unwrap().port();
+    let owner = Owner::new(port);
+    let headers = "Content-Type: text/html; charset=utf-8\r\nContent-Security-Policy: sandbox allow-scripts; frame-src 'none'\r\nReferrer-Policy: no-referrer\r\n";
+    let captured = serve_once(
+        listener,
+        response("200 OK", headers, "<html>fixture</html>"),
+    );
+    let page = owner.api(port).page("/islands/fixture/content").unwrap();
+    assert!(
+        page.headers
+            .iter()
+            .any(|(key, value)| key == "Content-Security-Policy"
+                && value.contains("frame-src 'none'"))
+    );
+    assert!(page
+        .headers
+        .iter()
+        .any(|(key, value)| key == "Referrer-Policy" && value == "no-referrer"));
+    assert_eq!(page.body, b"<html>fixture</html>");
+    captured.recv_timeout(Duration::from_secs(3)).unwrap();
+}
+
+struct Page {
+    doc: collab::yrs::Doc,
+    generation: u32,
+    b_client: Option<String>,
+    b_closed: Option<mpsc::Receiver<()>>,
+    /// Each line with who sent it; a line's seq is its place plus one.
+    log: Vec<(String, Value)>,
+}
+
+impl Page {
+    fn text(&self) -> String {
+        collab::text(&self.doc, collab::Kind::Page)
+    }
+
+    /// Started again: the same text in a new document, so everyone joins again.
+    fn restart(&mut self) {
+        self.doc = collab::load(collab::Kind::Page, &self.text()).unwrap();
+        self.generation += 1;
+        self.log.clear();
+    }
+
+    fn reply(
+        &mut self,
+        method: &str,
+        target: &str,
+        body: &str,
+        wait_for_close: &mut Option<mpsc::Receiver<()>>,
+    ) -> Value {
+        let url = reqwest::Url::parse(&format!("http://local{target}")).unwrap();
+        let ask = |key: &str| {
+            url.query_pairs()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.into_owned())
+        };
+        let body: Value = serde_json::from_str(body).unwrap_or_default();
+        let client = ask("client")
+            .or_else(|| body["client"].as_str().map(str::to_owned))
+            .unwrap();
+        let generation = self.generation.to_string();
+        let peer =
+            |cursor: &Value| json!({"peer": {"client": client, "name": client, "cursor": cursor}});
+        match (method, url.path()) {
+            ("POST", "/api/space/live/join") => {
+                if body["name"] == "B" {
+                    self.b_client = Some(client.clone());
+                }
+                self.log.push((client.clone(), peer(&Value::Null)));
+                json!({"generation": generation, "kind": "page", "writable": true,
+                    "state": B64.encode(collab::state(&self.doc)), "peers": [], "seq": self.log.len()})
+            }
+            ("GET", "/api/space/live/poll")
+                if ask("generation").as_deref() != Some(&generation) =>
+            {
+                if self.b_client.as_ref() == Some(&client) {
+                    // B has not learned about the restart from polling when it closes.
+                    json!({"lines": [], "seq": ask("after").unwrap().parse::<usize>().unwrap()})
+                } else {
+                    json!({"reset": true})
+                }
+            }
+            ("GET", "/api/space/live/poll") => {
+                let after: usize = ask("after").unwrap().parse().unwrap();
+                let lines: Vec<&Value> = self.log[after..]
+                    .iter()
+                    .filter(|(from, _)| *from != client)
+                    .map(|(_, line)| line)
+                    .collect();
+                json!({"lines": lines, "seq": self.log.len()})
+            }
+            ("POST", "/api/space/live") if body["generation"] != generation => {
+                if self.b_client.as_ref() == Some(&client) {
+                    *wait_for_close = self.b_closed.take();
+                }
+                json!({"reset": true})
+            }
+            ("POST", "/api/space/live") => {
+                if let Some(update) = body["update"].as_str() {
+                    collab::apply(&self.doc, &B64.decode(update).unwrap()).unwrap();
+                    self.log.push((client.clone(), json!({"update": update})));
+                }
+                if !body["cursor"].is_null() {
+                    self.log.push((client.clone(), peer(&body["cursor"])));
+                }
+                json!({"ok": true})
+            }
+            ("POST", "/api/space/live/leave") => {
+                if self.b_client.as_ref() == Some(&client) && body["generation"] != generation {
+                    return json!({"reset": true});
+                }
+                self.log.push((client.clone(), json!({"left": client})));
+                json!({"ok": true})
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}
+
+fn serve_page(listener: TcpListener, page: Arc<Mutex<Page>>) {
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let (Ok(mut stream), page) = (stream, page.clone()) else {
+                return;
+            };
+            thread::spawn(move || {
+                let raw = request(&mut stream);
+                let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+                let mut words = head.split(' ');
+                let (method, target) = (words.next().unwrap(), words.next().unwrap());
+                let mut wait_for_close = None;
+                let reply = page
+                    .lock()
+                    .unwrap()
+                    .reply(method, target, body, &mut wait_for_close);
+                if let Some(closed) = wait_for_close {
+                    closed.recv_timeout(Duration::from_secs(3)).unwrap();
+                }
+                if reply["lines"] == json!([]) {
+                    // A quiet long poll, shortened.
+                    thread::sleep(Duration::from_millis(200));
+                }
+                let json = "Content-Type: application/json\r\n";
+                let _ = stream.write_all(response("200 OK", json, &reply.to_string()).as_bytes());
+            });
+        }
+    });
+}
+
+fn eventually(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "never happened: {what}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn two_links_type_at_once_and_nothing_typed_is_lost() {
+    let listener = listener();
+    let port = listener.local_addr().unwrap().port();
+    let owner = Owner::new(port);
+    let (b_closed, wait_for_close) = mpsc::channel();
+    let page = Arc::new(Mutex::new(Page {
+        doc: collab::load(collab::Kind::Page, "").unwrap(),
+        generation: 1,
+        b_client: None,
+        b_closed: Some(wait_for_close),
+        log: Vec::new(),
+    }));
+    serve_page(listener, page.clone());
+    let mut api = owner.api(port);
+    api.csrf = "fixture-token".into();
+    let (a, b) = (
+        Link::open(api.clone(), "mine/笔记.md", "A"),
+        Link::open(api, "mine/笔记.md", "B"),
+    );
+    let text = |link: &Link| {
+        link.shared
+            .lock()
+            .unwrap()
+            .replica
+            .as_ref()
+            .map(|r| r.text())
+    };
+    let type_in = |link: &Link, words: &str| {
+        let mut s = link.shared.lock().unwrap();
+        let replica = s.replica.as_mut().unwrap();
+        let typed = replica.text() + words;
+        replica.set(&typed).unwrap();
+        let caret = replica.caret(typed.len(), typed.len());
+        drop(s);
+        link.changed(Some(caret));
+    };
+    let server_has = |words: &str| page.lock().unwrap().text().contains(words);
+    eventually("both joined", || text(&a).is_some() && text(&b).is_some());
+
+    type_in(&a, "你好\n");
+    type_in(&b, "world\n");
+    eventually("both see both", || {
+        let all = page.lock().unwrap().text();
+        all.contains("你好")
+            && all.contains("world")
+            && [&a, &b].iter().all(|l| text(l) == Some(all.clone()))
+    });
+    eventually("B sees A's caret", || {
+        let s = b.shared.lock().unwrap();
+        let replica = s.replica.as_ref().unwrap();
+        replica
+            .peers
+            .values()
+            .any(|peer| replica.place(&peer.cursor).is_some())
+    });
+
+    // Typed before this client noticed the server started again: sent once it joins again.
+    page.lock().unwrap().restart();
+    type_in(&a, "again\n");
+    eventually("typing kept across a restart", || server_has("again"));
+
+    // Typed and closed at once: it still arrives, and B leaves after it.
+    type_in(&b, "bye\n");
+    drop(b);
+    // Only now can B get the reset reply to its old-generation post.
+    b_closed.send(()).unwrap();
+    eventually("the last words, then the leave", || {
+        let page = page.lock().unwrap();
+        let b_client = page.b_client.as_ref().unwrap();
+        let leave = page
+            .log
+            .iter()
+            .position(|(from, line)| from == b_client && line["left"] == b_client.as_str());
+        page.text().contains("bye")
+            && leave.is_some_and(|i| {
+                page.log[..i]
+                    .iter()
+                    .any(|(from, line)| from == b_client && line.get("update").is_some())
+            })
+    });
+    eventually("A sees them", || {
+        text(&a).is_some_and(|t| t.contains("bye"))
+    });
+}

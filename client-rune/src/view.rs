@@ -1,0 +1,2574 @@
+//! Rune paints the workbench and owns its input; embedded content is a separate boundary.
+use std::borrow::Cow;
+
+use rune::{Color, Cx, El, GrowthSpec, ScrollSpec, col, el, row, text};
+use rune_kit::{Kit, Markdown, TextInput};
+use serde_json::Value;
+
+use crate::model::{Action, State};
+use crate::theme::{FocusHalo, font, line, tr};
+
+pub mod action_card;
+pub mod badge;
+pub mod bot_avatar;
+pub mod bot_details;
+pub mod bot_menu;
+pub mod bot_pulls;
+mod card_window;
+mod cat_actions;
+pub(crate) mod changes;
+pub(crate) use changes::{github_ci_read, github_preview_answered};
+mod chat_side;
+pub mod checkbox;
+pub mod choice_group;
+mod code_block;
+pub mod composer_attachments;
+pub(crate) mod composer_drag_scroll;
+pub mod confirm_dialog;
+pub(crate) mod connector_widget;
+pub mod content;
+pub(crate) mod context_menu;
+pub(crate) mod conversation;
+pub mod copy_field;
+pub(crate) mod diff;
+pub(crate) mod emoji_picker;
+mod field;
+pub mod icon_key;
+pub mod icons;
+pub mod island_dock;
+pub mod list_row;
+pub(crate) mod local_chats;
+pub mod mail;
+mod markdown;
+pub mod market;
+pub mod menu;
+pub mod money;
+pub(crate) mod motion;
+pub mod notice;
+pub(crate) mod old_data;
+pub mod panels;
+pub mod parts;
+mod progress;
+pub mod quota;
+mod reader;
+pub mod repositories;
+pub(crate) mod rich_links;
+pub(crate) mod room;
+mod run_steps;
+pub(crate) mod selection_bar;
+pub mod sidebar;
+pub mod space;
+pub mod stage;
+pub mod vault;
+pub(crate) use sidebar::ENTRIES as OWNER_ENTRIES;
+pub(crate) mod lens;
+pub mod tabs;
+pub(crate) mod timeline;
+mod update;
+#[cfg(test)]
+pub(crate) use update::parse_releases;
+pub(crate) use update::{Release, release_history};
+pub mod widget;
+use conversation::chat;
+pub(crate) use conversation::{CLOSE_THREAD_PANEL, dev_context_path};
+use sidebar::{owner_bar, sidebar, tab_bar};
+pub(crate) use timeline::message_search_target;
+
+pub use composer_attachments::{FilePicker, OffloadJob};
+pub use motion::MotionState;
+
+// The window buttons sit in the window's own top strip, above the panes and the chat.
+const TRAFFIC_LIGHT_CENTER: f32 = 18.0;
+pub(crate) const TRAFFIC_LIGHT_TOP: f32 = TRAFFIC_LIGHT_CENTER - rune::Chrome::TRAFFIC_LIGHT * 0.5;
+const TRAFFIC_LIGHT_BOTTOM: f32 = TRAFFIC_LIGHT_TOP + rune::Chrome::TRAFFIC_LIGHT;
+
+/// The thin island's height in the window's corner: its 24-point keys.
+const CORNER_HEIGHT: f32 = 32.0;
+/// Its margin from the window's right edge, the side panel's own.
+const CORNER_RIGHT: f32 = 10.0;
+
+/// The thin island's top in the window's top-right corner, in the canvas's points: level with a
+/// Mac's traffic lights, and under Windows' caption keys, where the side panel
+/// starts too.
+fn corner_top(caption: f32, zoom: f32) -> f32 {
+    if caption > 0.0 {
+        (caption + 2.0) / zoom
+    } else {
+        (TRAFFIC_LIGHT_CENTER / zoom - CORNER_HEIGHT * 0.5).max(0.0)
+    }
+}
+
+/// The chat's side panel's top: level with the panels on the left, and under a Windows window's
+/// own buttons, which sit over the top-right corner at their own size whatever the zoom.
+fn side_top(dock_top: f32, caption: f32, zoom: f32) -> f32 {
+    dock_top.max((caption + 2.0) / zoom)
+}
+
+/// Floats a drag preview beside the pointer, using Rune's measured bounds to stay in view.
+fn drag_preview(k: &Kit, key: &str, [x, y]: [f32; 2], face: El) -> [El; 2] {
+    let anchor = format!("{key}-pointer");
+    [
+        el().key(anchor.clone())
+            .size(0.0, 0.0)
+            .absolute(x + 10.0, y)
+            .a11y_hidden(),
+        crate::theme::raise(k, face.key(key).shadow(8.0, 20.0, Color::BLACK.alpha(0.18)))
+            .anchored(anchor, rune::Side::Bottom, rune::Align::Start, 12.0)
+            .raise()
+            .a11y_hidden()
+            .transition(rune::Transition::scale(0.8)),
+    ]
+}
+
+pub fn poll_motion(state: &mut State, time: f64, tx: &mut rune::Tx) -> bool {
+    motion::poll(state, time, tx)
+        | conversation::poll_task_time(state, tx)
+        | composer_drag_scroll::poll(state, time, tx)
+}
+
+pub fn poll_file_picker(s: &mut State, tx: &mut rune::Tx) -> bool {
+    composer_attachments::poll(s, tx) | content::image_region::poll(s, tx)
+}
+
+pub fn poll_copied(s: &mut State) -> bool {
+    copy_field::poll(s)
+}
+
+pub(crate) fn clear_render_caches() {
+    markdown::clear_cache();
+    widget::clear_cache();
+    diff::clear_cache();
+    lens::clear_cache();
+    connector_widget::notion::clear_cache();
+    mail::clear_cache();
+    space::page::clear_cache();
+    space::grid::clear_cache();
+    timeline::clear_cache();
+}
+
+fn primary_command_char(event: &rune::KeyEvent) -> Option<char> {
+    if event.mods.shift || event.mods.alt {
+        return None;
+    }
+    match &event.key {
+        rune::Key::Command(c) => Some(c.to_ascii_lowercase()),
+        rune::Key::Text(t) => {
+            #[cfg(target_os = "macos")]
+            let primary = event.mods.cmd && !event.mods.ctrl && !event.mods.alt;
+            #[cfg(not(target_os = "macos"))]
+            let primary = event.mods.ctrl && !event.mods.cmd && !event.mods.alt;
+            if !primary {
+                return None;
+            }
+            let mut chars = t.chars();
+            let c = chars.next();
+            c.filter(|_| chars.next().is_none())
+                .map(|c| c.to_ascii_lowercase())
+        }
+        _ => None,
+    }
+}
+
+fn has_active_preedit(s: &State) -> bool {
+    s.composer.preedit().is_some()
+        || s.search.input.preedit().is_some()
+        || s.queue_editor
+            .as_ref()
+            .is_some_and(|edit| edit.text.preedit().is_some())
+        || s.thread_rename
+            .as_ref()
+            .is_some_and(|(_, edit)| edit.preedit().is_some())
+        || s.edits.values().any(|edit| edit.preedit().is_some())
+        || s.pages.values().any(|page| {
+            page.edit.preedit().is_some()
+                || page.block.preedit().is_some()
+                || page
+                    .ask
+                    .as_ref()
+                    .is_some_and(|ask| ask.edit.preedit().is_some())
+                || page.notes.edit.preedit().is_some()
+        })
+        || s.bot_details.name.preedit().is_some()
+        || s.bot_details.avatar.preedit().is_some()
+        || s.bot_menu.group_name.preedit().is_some()
+        || s.local_chats.has_active_preedit()
+        || s.repositories.has_active_preedit()
+        || s.connector_widgets.has_active_preedit()
+        || s.grid.has_active_preedit()
+        || s.room.has_active_preedit()
+        || s.new_bot_look.has_active_preedit()
+        || s.screen.has_active_preedit()
+        || s.routines.form.as_ref().is_some_and(|form| {
+            form.name.preedit().is_some()
+                || form.time.preedit().is_some()
+                || form.date.preedit().is_some()
+                || form.watch_path.preedit().is_some()
+                || form.custom_cron.preedit().is_some()
+                || form.prompt.preedit().is_some()
+        })
+        || s.mail.ui.scratch.preedit().is_some()
+        || s.mail.ui.login.address.preedit().is_some()
+        || s.mail.ui.login.user.preedit().is_some()
+        || s.mail.ui.login.password.preedit().is_some()
+        || s.mail.ui.login.incoming.preedit().is_some()
+        || s.mail.ui.login.outgoing.preedit().is_some()
+        || s.mail.drafts.values().any(|draft| {
+            draft.to.preedit().is_some()
+                || draft.cc.preedit().is_some()
+                || draft.subject.preedit().is_some()
+                || draft.text.preedit().is_some()
+        })
+        || s.mail.boxes.values().any(|mb| {
+            mb.search.preedit().is_some()
+                || mb.name.preedit().is_some()
+                || mb.signature.preedit().is_some()
+        })
+        || s.space.has_active_preedit()
+        || s.island_dock.has_active_preedit()
+        || s.market.has_active_preedit()
+        || s.onboarding.has_active_preedit()
+}
+
+fn has_modal_overlay(s: &State) -> bool {
+    s.mail.ui.confirmation.is_some()
+        || s.mail
+            .inactive_ui
+            .values()
+            .any(|ui| ui.confirmation.is_some())
+        || content::pending_link(s).is_some()
+        || s.context_menu.is_some()
+        || context_menu::is_standard_open(s)
+        || s.message_menu.is_some()
+        || s.emoji_picker.is_some()
+        || s.pick_kind.is_some()
+        || s.bot_details.confirm.is_some()
+        || s.routines.confirm_delete.is_some()
+        || update::news_visible(s)
+}
+
+pub(crate) fn has_blocking_overlay(s: &State) -> bool {
+    s.stage.open.is_some() || has_modal_overlay(s)
+}
+
+/// Keys nothing on screen took: global chat shortcuts and Escape closing floating cards.
+pub fn window_key(s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx) -> bool {
+    s.composer_drag_scroll.note_key_or_edit();
+    if event.key == rune::Key::Command('a') {
+        s.selection_keys.0 = true;
+        return false;
+    }
+    if has_active_preedit(s) {
+        return false;
+    }
+    if !s.startup_update && s.fatal.is_none() && !s.onboarding.active() && !s.snapshot_preview {
+        let command_char = primary_command_char(event);
+        match command_char {
+            Some('k') => {
+                if s.panel.as_deref() == Some("search") {
+                    panels::close(s);
+                    return true;
+                }
+                if s.panel.is_none() && !has_modal_overlay(s) {
+                    s.open_search();
+                    return true;
+                }
+            }
+            Some('n') if s.panel.is_none() && !has_blocking_overlay(s) && s.ready => {
+                if conversation::start_new_thread_shortcut(s) {
+                    return true;
+                }
+            }
+            Some('[') if s.panel.is_none() && !has_blocking_overlay(s) => {
+                if conversation::cycle_thread(s, -1) {
+                    return true;
+                }
+            }
+            Some(']') if s.panel.is_none() && !has_blocking_overlay(s) => {
+                if conversation::cycle_thread(s, 1) {
+                    return true;
+                }
+            }
+            Some(digit @ '1'..='9') if s.panel.is_none() && !has_blocking_overlay(s) => {
+                let index = (digit as u8 - b'1') as usize;
+                if conversation::switch_visible_bot(s, index) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if event.key != rune::Key::Escape {
+        return false;
+    }
+    if panels::appearance::has_open_colour_card(s) {
+        panels::appearance::close_colour_card(s);
+        return true;
+    }
+    if s.selection.take().is_some() {
+        return true;
+    }
+    if context_menu::dismiss_standard(s) {
+        return true;
+    }
+    if update::close_news(s) {
+        return true;
+    }
+    // A card over the workbench with nothing over it.
+    if s.panel.is_none() && stage::shows(s, stage::MARKET) {
+        if !market::sheet::step_back(s) {
+            stage::close(s);
+        }
+        return true;
+    }
+    if s.panel.is_none() && stage::shows(s, stage::COMPANY) {
+        if s.hooks.navigation().company_management_page(s).is_none() || !panels::step_back(s) {
+            stage::close(s);
+        }
+        return true;
+    }
+    false
+}
+
+pub fn open_link(s: &mut State, url: &str) {
+    open_link_from(s, url, None)
+}
+
+const COMPANY_LINK: &str = "genmubot-company:";
+const COMPANY_LINK_NOTICE: &str = "company-link-notice";
+
+pub fn active_company(s: &State) -> Option<&str> {
+    s.team()?["company"].as_str().filter(|id| !id.is_empty())
+}
+
+pub fn active_company_name(s: &State) -> Option<&str> {
+    let id = active_company(s)?;
+    let me = s
+        .hooks
+        .session()
+        .company_me_path()
+        .and_then(|path| s.panel_cache.get(path))
+        .filter(|me| me["company"] == id);
+    let status = s
+        .hooks
+        .runtime()
+        .team_status_path()
+        .and_then(|path| s.panel_cache.get(path))
+        .filter(|status| status["company"] == id);
+    let directory = s.panel_cache.get(panels::OWNED_TEAMS);
+    let directory_name = directory
+        .and_then(|directory| directory["teams"].as_array())
+        .and_then(|teams| teams.iter().find(|team| team["id"] == id))
+        .and_then(|team| team["name"].as_str())
+        .filter(|name| !name.trim().is_empty());
+    me.and_then(|me| me["team_name"].as_str())
+        .or_else(|| status.and_then(|status| status["team_name"].as_str()))
+        .or(directory_name)
+}
+
+pub fn company_link(s: &State, path: &str) -> Option<String> {
+    Some(format!("{COMPANY_LINK}team/{}/{path}", active_company(s)?))
+}
+
+pub fn append_company_link(words: &mut String, s: &State, path: &str) {
+    if let Some(link) = company_link(s, path) {
+        words.push_str(&format!("\n<{link}>"));
+    }
+}
+
+fn open_company_record(s: &mut State, path: &str) {
+    let hooks = std::sync::Arc::clone(&s.hooks);
+    if !hooks.navigation().open_company_record(s, path) {
+        company_link_notice(s, tr("无法打开这条公司单据链接。"));
+    }
+}
+
+fn company_link_notice(s: &mut State, words: String) {
+    s.edits
+        .insert(COMPANY_LINK_NOTICE.into(), rune::TextEdit::new(words));
+}
+
+fn open_company_link(s: &mut State, path: &str) {
+    s.edits.remove(COMPANY_LINK_NOTICE);
+    let Some((team, record)) = path
+        .strip_prefix("team/")
+        .and_then(|path| path.split_once('/'))
+        .filter(|(team, _)| {
+            team.len() == 11
+                && team.as_bytes()[..3].iter().all(u8::is_ascii_lowercase)
+                && team.as_bytes()[3..].iter().all(u8::is_ascii_digit)
+        })
+    else {
+        company_link_notice(s, tr("无法打开这条公司单据链接。"));
+        return;
+    };
+    if active_company(s) == Some(team) {
+        open_company_record(s, record);
+    } else {
+        company_link_notice(
+            s,
+            genmubot_client_core::i18n::t(
+                "这条单据链接属于团队 {0}。请切换到该团队后重新打开。",
+                &[team],
+            ),
+        );
+    }
+}
+
+/// `from`: the Bot whose words hold the link, else the chat's.
+fn open_link_from(s: &mut State, url: &str, from: Option<&str>) {
+    if let Some(path) = url.strip_prefix("genmubot-space:") {
+        space::go_to(s, path);
+    } else if let Some(path) = url.strip_prefix(COMPANY_LINK) {
+        open_company_link(s, path);
+    } else if !connector_widget::pull::open_link(s, url) && !content::open_bot_file(s, url, from) {
+        s.dispatch(Action::OpenUrl(url.to_owned()));
+    }
+}
+
+fn track_window_pointer(s: &mut State, point: rune::PointerEvent, tx: &mut rune::Tx) {
+    s.selection_keys = (false, None);
+    let down_known = crate::desktop::primary_pointer_down_known();
+    crate::art::pointer(
+        s,
+        Some([point.window_x, point.window_y]),
+        down_known.unwrap_or(false),
+    );
+    composer_drag_scroll::pointer_move(s, [point.window_x, point.window_y], down_known);
+    tx.wake_after(std::time::Duration::ZERO);
+    tx.live_only();
+}
+
+pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+    lens::begin(s);
+    panels::begin_reply_models();
+    #[cfg(all(target_os = "macos", not(test)))]
+    crate::desktop::follow_theme(&s.theme_mode);
+    let k = crate::theme::with_system(s, cx.system_dark());
+    let _ask_cat = notice::scope_ask_cat(sidebar::can_ask_cat(s));
+    #[cfg(windows)]
+    use crate::desktop::windows_chrome;
+    #[cfg(windows)]
+    let caption_height = if !s.fixture && !cfg!(test) {
+        windows_chrome::HEIGHT
+    } else {
+        0.0
+    };
+    #[cfg(not(windows))]
+    let caption_height = 0.0;
+    // Before any screen returns: the startup Bots count a frame here, or each redraw makes new ones.
+    let zoom = crate::theme::zoom(s);
+    let measured = cx.layout_size("window");
+    let physical = measured.unwrap_or([1180.0, 800.0]);
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos", windows)))]
+    if let Some(size) = measured.filter(|_| !s.fixture) {
+        crate::desktop::window_size::observe(size);
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let ([canvas_left, canvas_top], physical) = crate::hooks::default_hooks()
+        .mobile()
+        .safe_viewport(physical);
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let [canvas_left, canvas_top] = [0.0, 0.0];
+    crate::art::observe(s, cx.is_reduced_motion(), physical);
+    crate::art::sharpness(s, cx.env().scale * zoom);
+    if s.startup_update {
+        let [width, height] = cx.layout_size("window").unwrap_or([1180.0, 800.0]);
+        let window = el()
+            .key("window")
+            .role("window")
+            .label("Genmubot")
+            .w_full()
+            .h_full()
+            .fill(k.c.page)
+            .child(
+                update::startup(s, &k, width, height, cx.is_reduced_motion()).pt(caption_height),
+            );
+        #[cfg(windows)]
+        let window = if caption_height > 0.0 {
+            window.child(windows_chrome::controls(s, &k))
+        } else {
+            window
+        };
+        return window.children(context_menu::text_layer(
+            s,
+            &k,
+            [width, height],
+            1.0,
+            [0.0, 0.0],
+        ));
+    }
+    if let Some(message) = &s.fatal {
+        let [width, height] = cx.layout_size("window").unwrap_or([390.0, 844.0]);
+        let card_width = (width - 32.0).clamp(0.0, 456.0);
+        let card = col()
+            .w(card_width)
+            .padding(28.0)
+            .gap(12.0)
+            .child(
+                text(tr("需要更新"))
+                    .font(font(&k, 20.0, 600.0))
+                    .color(k.c.text_base),
+            )
+            .child(
+                text(message.clone())
+                    .font(font(&k, 15.0, 400.0).lh(line(&k, 22.0)))
+                    .color(k.c.text_muted)
+                    .wrap_anywhere(),
+            );
+        return col()
+            .key("window")
+            .role("alert")
+            .label(tr("需要更新"))
+            .w_full()
+            .h_full()
+            .fill(k.c.page)
+            .child(crate::theme::aurora(s, &k, width, height))
+            .child(crate::liquid::page_probe().key("page"))
+            .child(
+                col()
+                    .w_full()
+                    .h_full()
+                    .center()
+                    .padding(16.0)
+                    .child(crate::theme::surface(card, s, &k, 15)),
+            );
+    }
+    if let Some(mut view) = crate::onboarding::view(s, &k, cx.is_reduced_motion()) {
+        let [width, height] = cx.layout_size("window").unwrap_or([1180.0, 800.0]);
+        let notice_width = (width - 24.0).clamp(0.0, 520.0);
+        if let Some(notice) = update::notice(s, &k, notice_width, cx.is_reduced_motion()) {
+            view = view.pb(96.0).child(notice.pin(
+                Some((width - notice_width) * 0.5),
+                None,
+                None,
+                Some(12.0),
+            ));
+        }
+        // Keyed like every other screen, so the window's size is measured here too.
+        let window = el()
+            .key("window")
+            .w_full()
+            .h_full()
+            .child(view.pt(caption_height));
+        #[cfg(windows)]
+        let window = if caption_height > 0.0 {
+            window
+                .role("window")
+                .label("Genmubot")
+                .child(windows_chrome::controls(s, &k))
+        } else {
+            window
+        };
+        return window.children(context_menu::text_layer(
+            s,
+            &k,
+            [width, height],
+            1.0,
+            [0.0, 0.0],
+        ));
+    }
+    crate::usage::look(s);
+    let width = physical[0] / zoom;
+    let height = physical[1] / zoom;
+    motion::observe(s, width, cx.is_reduced_motion());
+    // CSS media queries use the viewport, independently of Appearance's page zoom.
+    let narrow = physical[0] <= 760.0;
+    let titlebar_inset = if cfg!(target_os = "macos") {
+        cx.titlebar_inset()
+    } else {
+        0.0
+    };
+    // Desktop titlebar switcher: right of macOS traffic lights, left of Windows minimize (mounted
+    // inside `windows_chrome::buttons`), or top-left titlebar strip on Linux desktop. Mobile and
+    // narrow non-desktop layouts mount the switcher inside the Bot list header instead.
+    let titlebar_switcher = if cfg!(target_os = "macos")
+        || (!narrow && !cfg!(any(windows, target_os = "ios", target_os = "android")))
+    {
+        s.hooks.navigation().team_switcher_trigger(s, &k, false)
+    } else {
+        None
+    };
+    let chrome_clearance = if titlebar_inset > 0.0 {
+        (TRAFFIC_LIGHT_BOTTOM + 8.0) / zoom
+    } else if titlebar_switcher.is_some() {
+        34.0 / zoom
+    } else {
+        0.0
+    };
+    let narrow_title_inset = if narrow { chrome_clearance } else { 0.0 };
+    let narrow_shelf_top = (narrow_title_inset + 8.0).max(chrome_clearance);
+    island_dock::measure(
+        s,
+        width,
+        height,
+        (10.0 + narrow_title_inset).max(chrome_clearance),
+        narrow,
+    );
+    let bot_panel_visible = island_dock::is_shown(s, island_dock::BOT);
+    if !bot_panel_visible {
+        motion::clear_pins(s);
+    }
+    let dock_box = island_dock::geometry(s);
+    let dock_width = if narrow { 0.0 } else { island_dock::width(s) };
+    let dock_left = if dock_width > 0.0 {
+        dock_box.left
+    } else {
+        10.0
+    };
+    let sidebar_width = if dock_width > 0.0 {
+        dock_left + dock_width
+    } else {
+        0.0
+    };
+    let stage_alone = narrow && stage::available(s) && s.stage.open.is_some();
+    let list_only = narrow && s.selected.is_none() && s.panel.is_none() && !stage_alone;
+    let mut body = row()
+        .key("workbench")
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(10.0)
+        // At 760px and narrower the bot list runs edge to edge.
+        .pl(if list_only { 0.0 } else { dock_left })
+        .pr(if list_only { 0.0 } else { 10.0 })
+        .pt(if list_only { 0.0 } else { 10.0 })
+        .pb(10.0);
+    if let Some(panels) = island_dock::panels(
+        s,
+        &k,
+        narrow,
+        if list_only {
+            width
+        } else {
+            (width - 20.0).max(0.0)
+        },
+    )
+    .filter(|_| !stage_alone)
+    {
+        let (top, bottom) = if narrow {
+            // Off the Bot list, the widget bookmarks run along the top.
+            let top = if bot_panel_visible {
+                narrow_title_inset
+            } else {
+                narrow_shelf_top + 36.0
+            };
+            (top, island_dock::PANEL_FLOOR)
+        } else {
+            (dock_box.top - 10.0, dock_box.bottom)
+        };
+        body = body.child(
+            panels
+                .w(if list_only {
+                    width
+                } else if narrow {
+                    (width - 20.0).max(0.0)
+                } else {
+                    dock_width
+                })
+                .pt(top)
+                .pb((bottom - 10.0).max(0.0)),
+        );
+    }
+    if stage_alone {
+        body = body.children(stage::page(s, &k, true).map(|stage| {
+            stage
+                .w((width - 20.0).max(0.0))
+                .h_full()
+                .pt(narrow_title_inset)
+                .pb((island_dock::PANEL_FLOOR - 10.0).max(0.0))
+        }));
+    }
+    let mut side_over = None;
+    let mut corner = None;
+    if (!narrow || s.selected.is_some()) && !stage_alone {
+        let mut chat_top = if !narrow || s.selected.is_some() && dock_width == 0.0 {
+            (chrome_clearance - 10.0).max(0.0)
+        } else {
+            0.0
+        };
+        // The thin island in the window's top-right corner: the chat and its side panel start
+        // under it.
+        let mut clear = 0.0_f32;
+        let (top, right) = (corner_top(caption_height, zoom), CORNER_RIGHT);
+        let room = width - sidebar_width - right - 20.0;
+        // Beside the chat while that leaves the chat 420pt, over its right edge in less.
+        let side_open = !narrow && s.chat_side && s.selected.is_some();
+        let side_w = chat_side::width(s);
+        if !narrow && let Some(mut thin) = conversation::corner_island(s, &k, width * zoom, room) {
+            clear = top + CORNER_HEIGHT + 4.0;
+            chat_top = chat_top.max(clear - 10.0);
+            // With the side panel open, the island is as wide as the panel under it.
+            if side_open {
+                thin = thin.min_w(side_w);
+            }
+            corner = Some(thin.pin(None, Some(top), Some(right), None));
+        }
+        let side = side_open && width - sidebar_width - side_w - 30.0 >= 420.0;
+        // Under the thin island when it is in the corner; the panel's height is what is left.
+        let side_top = side_top(dock_box.top, caption_height, zoom).max(clear);
+        let side_room = height - side_top - 10.0;
+        let taken = sidebar_width + if side { side_w + 10.0 } else { 0.0 };
+        body = body.child(
+            chat(s, &k, narrow, width, height, taken)
+                .pt(chat_top)
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0),
+        );
+        if side {
+            body = body.child(
+                col()
+                    .h_full()
+                    .min_h(0.0)
+                    .pt(side_top - 10.0)
+                    .child(chat_side::panel(s, &k, side_room)),
+            );
+        } else if side_open {
+            side_over = Some(
+                col()
+                    .absolute(width - side_w - 10.0, side_top)
+                    .h(side_room)
+                    .child(chat_side::panel(s, &k, side_room)),
+            );
+        }
+    }
+    let mut window = col()
+        .key("workbench-canvas")
+        .absolute(canvas_left, canvas_top)
+        .size(width, height)
+        .origin(0.0, 0.0)
+        .scale(zoom)
+        .min_w(0.0);
+    // A phone's backdrop runs under the system bars too; see the end of this function.
+    if caption_height == 0.0 && !cfg!(any(target_os = "android", target_os = "ios")) {
+        window = window
+            .fill(k.c.page)
+            .child(crate::theme::aurora(s, &k, width, height))
+            .child(crate::liquid::page_probe().key("page"));
+    }
+    if caption_height == 0.0 {
+        window = window.child(
+            row()
+                .key("titlebar")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h(34.0_f32.max(chrome_clearance * zoom) / zoom)
+                .window_drag(),
+        );
+    }
+    window = window.child(body).children(side_over).children(corner);
+    if let Some(trigger) = titlebar_switcher {
+        let left = if titlebar_inset > 0.0 {
+            86.0 / zoom
+        } else {
+            12.0
+        };
+        let top = if titlebar_inset > 0.0 {
+            (TRAFFIC_LIGHT_CENTER / zoom - 12.0).max(2.0)
+        } else {
+            (34.0 / zoom - 24.0).max(0.0) * 0.5
+        };
+        window = window.child(trigger.absolute(left, top));
+    }
+    if !narrow {
+        let shelf_top = if dock_width == 0.0 {
+            (dock_box.top + 12.0).max(chrome_clearance)
+        } else {
+            dock_box.top + 12.0
+        };
+        window = window.child(
+            island_dock::shelf(s, &k, false, height - shelf_top - dock_box.bottom - 12.0)
+                .absolute(dock_left + dock_width, shelf_top),
+        );
+        if dock_width > 0.0 && physical[0] > 900.0 {
+            window = window.children(island_dock::grips(s, &k));
+        }
+        window = window.children(island_dock::drop_indicator(s, &k));
+    }
+    // Company floats over the workbench as a card, under the chips a drag carries: the chat
+    // behind it still takes words and drops.
+    if !narrow {
+        window = window.children(stage::card(s, &k, [width, height], zoom));
+    }
+    window = window.children(widget::overlays(s, &k));
+    let preview_width = (width - 16.0 / zoom).clamp(0.0, 220.0);
+    window = window.children(widget::carried(s, &k, preview_width).into_iter().flatten());
+    window = window.children(mail::drag_chip(s, &k, preview_width).into_iter().flatten());
+    if !narrow {
+        window = window.child(
+            owner_bar(s, &k)
+                .pin(Some(10.0), None, None, Some(10.0))
+                .w(island_dock::OWNER_WIDTH),
+        );
+    } else if s.selected.is_none() {
+        window = window.child(
+            tab_bar(s, &k)
+                .pin(Some(10.0), None, Some(10.0), Some(8.0))
+                .w(width - 20.0),
+        );
+        if s.panel.is_none() && !bot_panel_visible && !stage_alone {
+            window = window.child(
+                island_dock::shelf(s, &k, true, 36.0)
+                    .absolute(12.0, narrow_shelf_top)
+                    .w((width - 24.0).max(0.0)),
+            );
+        }
+    }
+    if update::unhidden(s) && s.selected.is_none() {
+        let left = if narrow { 10.0 } else { sidebar_width + 10.0 };
+        let available = (width - left - 10.0).max(0.0);
+        let notice_width = available.min(520.0);
+        if let Some(notice) = update::notice(s, &k, notice_width, cx.is_reduced_motion()) {
+            window = window.child(notice.pin(
+                Some(left + (available - notice_width) * 0.5),
+                None,
+                None,
+                Some(112.0),
+            ));
+        }
+    }
+    let layer = menu_layer(
+        s,
+        &k,
+        [width, height],
+        zoom,
+        [canvas_left, canvas_top],
+        cx.is_reduced_motion(),
+        narrow,
+    );
+    // Menus belonging to a card leave it in place below the window-level glass.
+    let panel = if layer.is_some()
+        && !matches!(
+            s.panel.as_deref(),
+            Some(vault::PERSONAL_PAGE | panels::OWNED_TEAMS_PAGE)
+        ) {
+        s.panel
+            .as_deref()
+            .filter(|panel| {
+                matches!(
+                    *panel,
+                    context_menu::PANEL | connector_widget::pull::BOT_MENU
+                )
+            })
+            .and(s.menu_over.as_deref())
+    } else {
+        s.panel.as_deref().filter(|panel| {
+            !matches!(
+                *panel,
+                conversation::ROOM_MODE_MENU
+                    | conversation::ROOM_SUMMARIZE_MENU
+                    | connector_widget::MENU
+                    | connector_widget::TEAM_MENU
+                    | connector_widget::pull::BOT_MENU
+            )
+        })
+    };
+    if let Some(panel) = panel {
+        let bot_delete = panel == "bot-menu" && s.bot_menu.deleting;
+        let menu = matches!(panel, "bot-menu" | "repository-picker") && !bot_delete;
+        let (w, h, left, top) = if panel == "repository-picker" {
+            let w = 280.0_f32.min(width - 24.0);
+            let h = 380.0_f32.min(height - 40.0);
+            (
+                w,
+                h,
+                (sidebar_width + 16.0).min(width - w - 12.0),
+                (height - 110.0 - h).max(10.0),
+            )
+        } else if panel == "emoji-picker" {
+            let w = 480.0_f32.min(width - 24.0);
+            let h = 390.0_f32.min(height - 24.0);
+            (w, h, (width - w) * 0.5, (height - h) * 0.5)
+        } else if panel == "room" || panel == quota::KEEP {
+            let w = 400.0_f32.min(width - 24.0);
+            let h = 436.0_f32.min(height - 24.0);
+            (w, h, (width - w) * 0.5, (height - h) * 0.5)
+        } else if bot_delete {
+            let w = 400.0_f32.min(width - 24.0);
+            let h = bot_menu::delete_height(s, &k, w).min(height - 24.0);
+            (w, h, (width - w) * 0.5, (height - h) * 0.5)
+        } else if menu {
+            let w = 260.0_f32.min(width - 24.0);
+            let h = if s.bot_menu.moving {
+                480.0_f32
+            } else {
+                360.0_f32
+            }
+            .min(height - 40.0);
+            (w, h, 12.0_f32.min(width - w - 12.0), (height - h) * 0.5)
+        } else if panel == conversation::CLOSE_THREAD_PANEL {
+            // ConfirmDialog is Dialog sm: 400 wide.
+            let w = 400.0_f32.min(width - 16.0);
+            let h = (confirm_dialog::height(
+                s,
+                &k,
+                &tr(conversation::CLOSE_THREAD_TITLE),
+                &tr(conversation::CLOSE_THREAD_DETAILS),
+                w,
+            ) + if s.error.is_some() { 46.0 } else { 0.0 })
+            .min(height - 16.0);
+            (w, h, (width - w) * 0.5, (height - h) * 0.5)
+        } else if panel == "message-tools" {
+            let deleting = s.message_menu.as_ref().is_some_and(|m| m.confirm_delete);
+            let w = (if deleting { 400.0_f32 } else { 330.0 }).min(width - 16.0);
+            let h = if deleting {
+                confirm_dialog::height(
+                    s,
+                    &k,
+                    &tr(timeline::DELETE_TITLE),
+                    &tr(timeline::DELETE_DETAILS),
+                    w,
+                )
+            } else {
+                170.0_f32
+            }
+            .min(height - 16.0);
+            (w, h, (width - w) * 0.5, (height - h) * 0.5)
+        } else if panel == "search" {
+            let w = 480.0_f32.min(width - 16.0);
+            // The scrim is padded 16pt; the search sheet drops 8% of the height more.
+            let top = if narrow { 8.0 } else { 16.0 + height * 0.08 };
+            let h = panels::search_height(s, &k, w).min(height - top - 16.0);
+            (w, h, (width - w) * 0.5, top)
+        } else {
+            // Settings, a letter, a file and a remote screen are CardWindows: sized below.
+            let w = if narrow {
+                width
+            } else if panel == "new-bot" {
+                bot_avatar::SHEET_W.min(width - 40.0)
+            } else if panel == "usage" {
+                panels::usage::sheet(s).min(width - 40.0)
+            } else {
+                760.0_f32.min(width - 40.0)
+            };
+            let h = if narrow {
+                // A dialog on a phone: a sheet risen from the bottom, 8pt under the top.
+                height - 8.0
+            } else if panel == "usage" {
+                760.0_f32.min(height - 32.0)
+            } else if panel == panels::routines::PAGE {
+                680.0_f32.min(height - 48.0)
+            } else if panel == "new-bot" {
+                panels::new_bot_height(s).min(760.0).min(height - 32.0)
+            } else if s.hooks.navigation().account_pay_open(s) {
+                // The ways to pay and the pay page under them: room for the page to fit whole.
+                760.0_f32.min(height - 64.0)
+            } else {
+                560.0_f32.min(height - 64.0)
+            };
+            (
+                w,
+                h,
+                (width - w) * 0.5,
+                if narrow { 8.0 } else { (height - h) * 0.5 },
+            )
+        };
+        // A dialog on a desktop goes where it is dragged, keeping 48pt of it in the window; a
+        // CardWindow has its own rules (`view/card_window.rs`).
+        let card = (!narrow)
+            .then(|| card_window::frame(s, panel, [width, height], zoom))
+            .flatten();
+        let (w, h, left, top) = match card {
+            Some([left, top, w, h]) => (w, h, left, top),
+            None => (w, h, left, top),
+        };
+        let pinned = matches!(panel, "content" | mail::CARD | space::CARD);
+        let movable = !menu && !narrow && card.is_none();
+        let centred = [left, top];
+        let [left, top] = if movable {
+            moved(
+                s.panel_moves.get(moves_with(panel)).copied(),
+                centred,
+                [w, width, height],
+            )
+        } else {
+            centred
+        };
+        let reduced = cx.is_reduced_motion();
+        if !menu {
+            window = window.child(
+                el().key("modal-shade")
+                    .absolute(0.0, 0.0)
+                    .size(width, height)
+                    .fill(crate::theme::scrim(s, &k))
+                    .backdrop_blur(4.0)
+                    .a11y_hidden()
+                    .transition(motion::overlay_transition(
+                        rune::Transition::opacity(),
+                        false,
+                        reduced,
+                    )),
+            );
+            window = window.child(crate::liquid::page_probe());
+        }
+        let sheet_motion = if pinned && !reduced {
+            // Native WebView and PDF previews keep their final host rectangle.
+            rune::Transition::opacity()
+        } else {
+            motion::anchored_overlay(
+                s,
+                panel,
+                [left, top, w, h],
+                reduced,
+                menu,
+                [canvas_left, canvas_top],
+            )
+        };
+        let mut sheet = if panel == "content" {
+            content::panel(s, &k)
+        } else if panel == space::CARD {
+            space::card(s, &k)
+        } else if panel == mail::CARD {
+            mail::card(s, &k)
+        } else if panel == connector_widget::pull::CARD {
+            connector_widget::pull::card(s, &k)
+        } else if panel == connector_widget::notion::CARD {
+            connector_widget::notion::card(s, &k)
+        } else if panel == connector_widget::calendar::CARD {
+            connector_widget::calendar::card(s, &k)
+        } else {
+            panels::panel(s, &k, physical[0])
+        };
+        if panels::is_settings_page(panel)
+            && let Some(notice) = update::content(s, &k, (w - 24.0).max(0.0))
+        {
+            sheet = col()
+                .w_full()
+                .h_full()
+                .child(sheet.grow(1.0).min_h(0.0))
+                .child(notice.mx(12.0).mb(8.0));
+        }
+        let corner = if narrow
+            && !menu
+            && !matches!(
+                panel,
+                "content"
+                    | "search"
+                    | "message-tools"
+                    | "room"
+                    | quota::KEEP
+                    | "emoji-picker"
+                    | "bot-menu"
+                    | conversation::CLOSE_THREAD_PANEL
+            ) {
+            let r = crate::theme::glass_radius(s);
+            [r, r, 0.0, 0.0]
+        } else {
+            [crate::theme::corner(s, if menu { 10 } else { 5 }); 4]
+        };
+        let surface =
+            crate::theme::surface(clip_inside(sheet, corner), s, &k, if menu { 10 } else { 5 });
+        let surface = match card {
+            Some(rect) => card_window::drag(surface, panel, rect, [width, height], zoom),
+            None => drag_sheet(surface, movable, panel, zoom, centred, [w, width, height]),
+        };
+        let sheet = surface
+            .corners(corner)
+            .key(if menu || bot_delete {
+                "workbench-menu"
+            } else if panel == "search" {
+                "search-modal"
+            } else if panel == "emoji-picker" {
+                "emoji-modal"
+            } else {
+                "settings-modal"
+            })
+            .role(if menu {
+                "menu"
+            } else if panel == conversation::CLOSE_THREAD_PANEL || bot_delete {
+                "alertdialog"
+            } else {
+                "dialog"
+            })
+            .label(if bot_delete {
+                bot_menu::delete_title(s)
+            } else {
+                tr(if panel == "repository-picker" {
+                    "GitHub 仓库"
+                } else if menu {
+                    "菜单"
+                } else if panel == "content" {
+                    "附件预览"
+                } else if panel == mail::CARD {
+                    "邮件"
+                } else if panel == connector_widget::pull::CARD {
+                    "PR"
+                } else if panel == connector_widget::notion::CARD {
+                    "Notion"
+                } else if panel == connector_widget::calendar::CARD {
+                    "Google 日历"
+                } else if panel == space::CARD {
+                    "资料空间"
+                } else if panel == "search" {
+                    "搜索"
+                } else if panel == "room" {
+                    room::title(s)
+                } else if panel == quota::KEEP {
+                    "选择保留的 Bot 和群聊"
+                } else if panel == "emoji-picker" {
+                    "Emoji 头像选择器"
+                } else if panel == conversation::CLOSE_THREAD_PANEL {
+                    conversation::CLOSE_THREAD_TITLE
+                } else if panel == "message-tools" {
+                    "消息操作"
+                } else if panel == "usage" {
+                    "用量"
+                } else if panel == panels::routines::PAGE {
+                    "自动化中心"
+                } else if panel == panels::screen::PAGE {
+                    "远程屏幕"
+                } else if panel == conversation::READINESS_PANEL {
+                    "检查开发环境"
+                } else if panel == conversation::COMPUTER_GRANTS_PANEL {
+                    conversation::COMPUTER_GRANTS_TITLE
+                } else {
+                    "设置"
+                })
+            });
+        let sheet = if matches!(
+            panel,
+            conversation::READINESS_PANEL | conversation::COMPUTER_GRANTS_PANEL
+        ) {
+            sheet.focus_return(conversation::MORE_MENU)
+        } else {
+            sheet
+        };
+        let sheet = if pinned
+            || panel == connector_widget::pull::CARD
+            || panel == connector_widget::notion::CARD
+        {
+            context_menu::on_card(sheet, panel)
+        } else {
+            sheet
+        };
+        // Read only while the bar shows: a drag moves the boxes every frame.
+        let boxes: Vec<[f32; 4]> = match s.selection {
+            Some(_) => cx
+                .selection_rects()
+                .into_iter()
+                .map(|[x, y, w, h]| [x - canvas_left, y - canvas_top, w, h])
+                .collect(),
+            None => Vec::new(),
+        };
+        let (sheet, origin) = match card {
+            // The card and the grips just outside its rim are one modal: a press on a grip
+            // resizes it rather than closing it. They enter together.
+            Some(rect) => (
+                card_window::hold(sheet, s, &k, panel, rect, [width, height], zoom),
+                [rect[0] - card_window::OUT, rect[1] - card_window::OUT],
+            ),
+            None => (
+                el().absolute(left, top).size(w, h).child(sheet.size(w, h)),
+                [left, top],
+            ),
+        };
+        let sheet = sheet
+            .children(selection_bar::layer_in(
+                s,
+                &k,
+                [width, height],
+                &boxes,
+                origin,
+            ))
+            // A modal owns both selection events and the pointer the characters follow.
+            .on_pointer_move_local(track_window_pointer)
+            .on_selection_change(|s: &mut State, change, _| selection_bar::heard(s, change))
+            .transition(sheet_motion);
+        // A press beside the remote screen is one that missed it, not a wish to leave.
+        window = window.child(
+            sheet
+                .on_key(|s: &mut State, event, _| {
+                    event.key == rune::Key::Escape && has_active_preedit(s)
+                })
+                .modal(panel != panels::screen::PAGE, |s: &mut State| {
+                    if panels::step_back(s) {
+                        return;
+                    }
+                    if s.panel.as_deref() == Some("content") {
+                        content::close(s);
+                    } else if s.panel.as_deref() == Some(connector_widget::calendar::CARD) {
+                        connector_widget::calendar::close(s);
+                    } else if s.panel.as_deref() == Some("bot-menu") && s.bot_menu.deleting {
+                        bot_menu::cancel_delete(s);
+                    } else {
+                        panels::close(s);
+                    }
+                }),
+        );
+    }
+    window = window.children(update::news_layer(
+        s,
+        &k,
+        [width, height],
+        cx.is_reduced_motion(),
+    ));
+    window = window.children(layer);
+    if s.panel.as_deref() != Some("emoji-picker")
+        && let Some(popup) = island_dock::popup(s, &k, width, height)
+    {
+        window = window.child(popup);
+    }
+    window = window.children(space::layer(s, &k, [width, height]));
+    window = window.children(connector_widget::notion::layer(s, &k, [width, height]));
+    window = window.children(panels::overlays(s, &k, [width, height]));
+    window = window.children(mail::confirm_layer(
+        s,
+        &k,
+        [width, height],
+        cx.is_reduced_motion(),
+    ));
+    window = window.children(content::link_layer(
+        s,
+        &k,
+        [width, height],
+        cx.is_reduced_motion(),
+    ));
+    window = window.children(icon_key::name_layer(s, &k, [width, height]));
+    if let Some(notice) = s.edits.get(COMPANY_LINK_NOTICE) {
+        window = window.child(
+            parts::toast(&k, COMPANY_LINK_NOTICE, &notice.text, |s| {
+                s.edits.remove(COMPANY_LINK_NOTICE);
+            })
+            .pin(Some(16.0), Some(16.0), None, Some(60.0)),
+        );
+    }
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        window = window.children(composer_attachments::kind_layer(
+            s,
+            &k,
+            [width, height],
+            cx.is_reduced_motion(),
+        ));
+    }
+    // When a modal sheet is open, the floating selection bar rides inside that modal so Rune's
+    // modal hit-isolation keeps its buttons clickable without dismissing the sheet.
+    if s.panel.is_none() {
+        let boxes: Vec<[f32; 4]> = match s.selection {
+            Some(_) => cx
+                .selection_rects()
+                .into_iter()
+                .map(|[x, y, w, h]| [x - canvas_left, y - canvas_top, w, h])
+                .collect(),
+            None => Vec::new(),
+        };
+        window = window.children(selection_bar::layer(s, &k, [width, height], &boxes));
+    }
+    if let Some(arrival) = crate::art::cat_arrival(s, width, height) {
+        window = window.child(arrival);
+    }
+    window = window.children(lens::glass(s, [canvas_left, canvas_top], zoom));
+    window = window.children(context_menu::text_layer(
+        s,
+        &k,
+        [width, height],
+        zoom,
+        [canvas_left, canvas_top],
+    ));
+    let frame = el()
+        .key("window")
+        .role("window")
+        .label("Genmubot")
+        .w_full()
+        .h_full()
+        .clip_rounded(0.0)
+        .fill(k.c.page)
+        .on_pointer_move_local(track_window_pointer)
+        .on_hover_change(|s: &mut State, inside, tx| {
+            if !inside {
+                crate::art::pointer(s, None, false);
+                tx.wake_after(std::time::Duration::ZERO);
+            }
+            tx.live_only();
+        })
+        .on_selection_change(|s: &mut State, change, tx| {
+            selection_bar::heard(s, change);
+            composer_drag_scroll::selection_change(s, change, tx);
+        })
+        .on_window_focus(|s: &mut State, focused, _| {
+            if !focused {
+                s.selection = None;
+                composer_drag_scroll::reset(s);
+            }
+        });
+    #[cfg(windows)]
+    if caption_height > 0.0 {
+        return frame
+            .child(
+                crate::theme::aurora(s, &k, width, physical[1] / zoom)
+                    .origin(0.0, 0.0)
+                    .scale(zoom),
+            )
+            .child(crate::liquid::page_probe().key("page"))
+            .child(windows_chrome::drag())
+            .child(window)
+            .child(windows_chrome::buttons(s, &k));
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let [full_width, full_height] = cx.layout_size("window").unwrap_or(physical);
+        return frame
+            .child(
+                crate::theme::aurora(s, &k, full_width / zoom, full_height / zoom)
+                    .origin(0.0, 0.0)
+                    .scale(zoom),
+            )
+            .child(crate::liquid::page_probe().key("page"))
+            .child(window);
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    frame.child(window)
+}
+
+/// Button.css `secondary` at md: the one button, drawn by `theme::Button`.
+fn button(
+    key: impl Into<String>,
+    caption: impl Into<String>,
+    k: &Kit,
+    action: impl Fn(&mut State) + 'static,
+) -> El {
+    button_off(key, caption, k, false, action)
+}
+
+/// `button` that may be unavailable: dimmed, out of the focus order, and its press does nothing.
+fn button_off(
+    key: impl Into<String>,
+    caption: impl Into<String>,
+    k: &Kit,
+    off: bool,
+    action: impl Fn(&mut State) + 'static,
+) -> El {
+    crate::theme::Button::new(caption)
+        .disabled(off)
+        .on_press(action)
+        .build(k)
+        .key(key)
+}
+
+/// EmptyState: a well waiting to be filled, its mark on a raised key over a serif title.
+/// `small` is data-size="sm".
+/// A choice key's mark: Solar's check when chosen, an empty ring otherwise (no text glyphs).
+fn check_mark(k: &Kit, checked: bool) -> El {
+    if checked {
+        rune::icon(&icons::CHECK, 16.0)
+            .color(k.c.text_accent)
+            .a11y_hidden()
+    } else {
+        el().size(14.0, 14.0)
+            .radius(crate::theme::radius::PILL)
+            .border(1.5, k.c.text_faint)
+            .a11y_hidden()
+    }
+}
+
+pub fn empty_state(s: &State, k: &Kit, glyph: &'static rune::Icon, title: &str, small: bool) -> El {
+    let (py, px) = if small { (8.0, 10.0) } else { (16.0, 12.0) };
+    col()
+        .w_full()
+        .gap(6.0)
+        .pt(py)
+        .pb(py)
+        .px(px)
+        .items_center()
+        .radius(crate::theme::radius::MD)
+        .fill(crate::theme::well_fill(k))
+        .box_shadow(crate::theme::well_shade(k))
+        .child(
+            crate::theme::raise_on(k, el(), crate::theme::face_fill(k))
+                .size(32.0, 32.0)
+                .radius(crate::theme::radius::MD)
+                .center()
+                .child(rune::icon(glyph, 24.0).color(k.c.text_accent))
+                .a11y_hidden(),
+        )
+        .child(
+            text(title.to_owned())
+                .font(crate::theme::title_font(s, k).lh(crate::theme::line(k, 23.8)))
+                .color(k.c.text_base),
+        )
+}
+
+/// EmptyState size="sm" holding only a line of text: every list with nothing in it says so here.
+pub fn empty_note(k: &Kit, line: &str) -> El {
+    row()
+        // Its own element: unkeyed, a card it replaces (or that replaces it) turns into it, and
+        // the raised shadow runs into this sunken one as a dark block.
+        .key(format!("empty-note-{line}"))
+        .w_full()
+        .py(8.0)
+        .px(10.0)
+        .center()
+        .radius(crate::theme::radius::MD)
+        .fill(crate::theme::well_fill(k))
+        .box_shadow(crate::theme::well_shade(k))
+        .child(
+            text(tr(line))
+                .font(crate::theme::font(k, 13.0, 400.0).lh(crate::theme::line(k, 18.2)))
+                .color(k.c.text_muted),
+        )
+}
+
+/// What every read shows until it answers.
+pub fn loading(k: &Kit) -> El {
+    empty_note(k, "加载中").role("status")
+}
+
+/// Muted 13pt body line, wrapping anywhere.
+pub fn muted(line: impl Into<String>, k: &Kit) -> El {
+    text(line.into())
+        .font(font(k, 13.0, 400.0))
+        .color(k.c.text_muted)
+        .wrap_anywhere()
+}
+
+/// Muted 13pt selectable line that shrinks inside flex rows.
+pub fn muted_selectable(line: impl Into<String>, k: &Kit) -> El {
+    text(line.into())
+        .font(font(k, 13.0, 400.0))
+        .color(k.c.text_muted)
+        .min_w(0.0)
+        .selectable(true)
+}
+
+/// Shared loading placeholder that keeps a stable slot key and hides itself when an error is shown.
+pub fn reading(s: &State, k: &Kit) -> El {
+    // An anonymous loading label can otherwise become the first data card at the same slot.
+    // The card grows immediately while its face is still transparent over its painted shadow.
+    if s.error.is_some() {
+        return el().key("company-reading");
+    }
+    muted(tr("正在读取"), k).key("company-reading")
+}
+
+/// A paragraph of body copy: 13pt in the base ink, wrapping anywhere.
+pub fn copy(value: impl Into<String>, k: &Kit) -> El {
+    text(value)
+        .font(crate::theme::font(k, 13.0, 400.0).lh(crate::theme::line(k, 20.0)))
+        .color(k.c.text_base)
+        .wrap_anywhere()
+}
+
+/// A slider (see `parts::Slider`). `set` gets the stepped value as the key moves.
+#[allow(clippy::too_many_arguments)]
+fn slider(
+    k: &Kit,
+    key: &str,
+    label: &str,
+    value: f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: f32,
+    width: f32,
+    value_text: &str,
+    set: impl Fn(&mut State, f32) + Clone + 'static,
+) -> El {
+    let (min, max) = range.into_inner();
+    parts::Slider {
+        key: key.to_owned(),
+        label: label.to_owned(),
+        value,
+        min,
+        max,
+        step,
+        width,
+        value_text: value_text.to_owned(),
+        ticks: None,
+        disabled: false,
+    }
+    .build(k, set, |_: &mut State, _| {})
+}
+
+/// A dialog's side navigation row: the current one `theme::chosen`, its icon the Bold Duotone
+/// drawing, which every other row takes under the pointer (`icons::hover_glyph`).
+pub fn nav_row(
+    k: &Kit,
+    key: impl Into<String>,
+    title: &str,
+    glyph: &'static rune::Icon,
+    current: bool,
+    height: f32,
+) -> El {
+    // The chosen row's words take the accent, as a chosen tab's do.
+    let ink = if current {
+        k.c.text_accent
+    } else {
+        k.c.text_base
+    };
+    let over = icons::action_hover_ink(k, ink);
+    let over = if over == ink { k.c.text_weak } else { over };
+    let symbol = icons::hover_glyph(glyph, 15.0, 1.8, [ink, over], current);
+    let entry = row()
+        .key(key)
+        .label(title)
+        .focusable(true)
+        .w_full()
+        .h(height)
+        .px(8.0)
+        .gap(8.0)
+        .center_y()
+        .radius(crate::theme::radius::MD)
+        .hover_group()
+        .hover(crate::theme::hover_fill(k));
+    let entry = crate::theme::focus_ring(k, entry, crate::theme::radius::MD);
+    let entry = if current {
+        crate::theme::chosen(k, entry)
+    } else {
+        entry
+    };
+    entry
+        .child(if current {
+            symbol.group_color(over)
+        } else {
+            symbol
+        })
+        .child(
+            text(title.to_owned())
+                .font(crate::theme::font(k, 13.0, 500.0))
+                .color(ink)
+                .truncate(),
+        )
+}
+
+fn calendar_locale(language: &str) -> chrono::Locale {
+    genmubot_client_core::i18n::locale_for(language)
+        .replace('-', "_")
+        .parse()
+        .unwrap_or(chrono::Locale::en_US)
+}
+
+/// A day in a chat heading (with year) or a compact mail row (without it).
+fn written_day(date: chrono::NaiveDate, language: &str, with_year: bool) -> String {
+    let (full, short) = match language {
+        "zh" | "zh-Hant" | "ja" => ("%Y年%-m月%-d日", "%-m月%-d日"),
+        "ko" => ("%Y년 %-m월 %-d일", "%-m월 %-d일"),
+        "en" => ("%B %-d, %Y", "%b %-d"),
+        "de" => ("%-d. %B %Y", "%-d. %b"),
+        "es" | "pt" => ("%-d de %B de %Y", "%-d %b"),
+        _ => ("%-d %B %Y", "%-d %b"),
+    };
+    date.format_localized(
+        if with_year { full } else { short },
+        calendar_locale(language),
+    )
+    .to_string()
+}
+
+/// A numeric calendar day, in the order used by the selected language.
+pub fn day(s: &State, date: chrono::NaiveDate) -> String {
+    match s.language.as_str() {
+        "en" => date.format("%-m/%-d/%Y").to_string(),
+        "zh" | "zh-Hant" | "ja" => date.format("%Y/%-m/%-d").to_string(),
+        language => date
+            .format_localized("%x", calendar_locale(language))
+            .to_string(),
+    }
+}
+
+/// A select: a raised 32pt field, its value on the left and a chevron at the end.
+pub fn select_field(
+    k: &Kit,
+    key: &str,
+    label: &str,
+    value: &str,
+    open: bool,
+    disabled: bool,
+    toggle: impl Fn(&mut State) + 'static,
+) -> El {
+    let field = crate::theme::raise_on(
+        k,
+        row()
+            .key(key)
+            .role("combobox")
+            .label(label)
+            .expanded(open)
+            .focusable(!disabled)
+            .disabled(disabled)
+            .w_full()
+            .h(32.0)
+            .pl(10.0)
+            .pr(8.0)
+            .gap(6.0)
+            .center_y()
+            .radius(crate::theme::radius::MD),
+        select_fill(k, open),
+    )
+    .focus_halo(k, crate::theme::radius::MD)
+    // Input.css: hover lifts the key to the solid neutral-25.
+    .hover(crate::theme::key_hover(k))
+    .child(
+        text(value.to_owned())
+            .font(crate::theme::font(k, 13.0, 400.0))
+            .color(k.c.text_base)
+            .max_lines(1)
+            .grow(1.0)
+            .min_w(0.0),
+    )
+    .child(rune::icon(&icons::CHEVRON_DOWN, 14.0).color(k.c.text_weak))
+    .on_press(toggle);
+    if disabled { field.opacity(0.45) } else { field }
+}
+
+/// Input.css .ui-select: --gm-raised-fill. While its list is open the key keeps the fill it had
+/// under the pointer: the list's scrim takes the pointer, and the key would fade back the moment
+/// it is pressed.
+fn select_fill(k: &Kit, open: bool) -> Color {
+    if open {
+        crate::theme::key_hover(k)
+    } else {
+        crate::theme::face_fill(k)
+    }
+}
+
+pub const SELECT_OPEN: &str = "select-sm-open";
+
+/// An open select's list on the menu glass (Menu.tsx), hung under `{key}-trigger`: a scrim that
+/// closes it, then the menu. `current` is ticked; picking one closes it and calls `choose`.
+#[allow(clippy::too_many_arguments)]
+pub fn select_menu(
+    s: &State,
+    k: &Kit,
+    key: &str,
+    label: &str,
+    options: &[String],
+    current: Option<usize>,
+    min_width: f32,
+    choose: impl Fn(&mut State, usize, &mut rune::Tx) + Clone + 'static,
+) -> [El; 2] {
+    let list = options
+        .iter()
+        .enumerate()
+        .fold(menu::Menu::new(368.0), |list, (i, option)| {
+            let choose = choose.clone();
+            list.item_tx(format!("option{i}"), option.clone(), move |s, tx| {
+                s.edits.remove(SELECT_OPEN);
+                choose(s, i, tx);
+            })
+            .checked(current == Some(i))
+        });
+    hung_menu(s, k, key, label, list, min_width)
+}
+
+/// Whether the list hung under `{key}-trigger` is open: one is at a time.
+pub(crate) fn select_open(s: &State, key: &str) -> bool {
+    s.edits
+        .get(SELECT_OPEN)
+        .is_some_and(|edit| edit.text == key)
+}
+
+/// Opens the list under `{key}-trigger`, or closes it when it is the open one.
+pub(crate) fn toggle_select(s: &mut State, key: &str) {
+    if select_open(s, key) {
+        s.edits.remove(SELECT_OPEN);
+    } else {
+        s.edits.insert(SELECT_OPEN.into(), rune::TextEdit::new(key));
+    }
+}
+
+/// Any `list` hung as [`select_menu`] hangs its own, for a list whose rows carry more than a
+/// name. Its items close it themselves (`toggle_select`).
+pub(crate) fn hung_menu(
+    s: &State,
+    k: &Kit,
+    key: &str,
+    label: &str,
+    list: menu::Menu<State>,
+    min_width: f32,
+) -> [El; 2] {
+    let close = |s: &mut State| {
+        s.edits.remove(SELECT_OPEN);
+    };
+    let [w, h] = list.size(k);
+    let scrolled = parts::bare_scrollbar(
+        k,
+        col()
+            .w_full()
+            .h_full()
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(list.build(k)),
+    );
+    let anchor = format!("{key}-trigger");
+    [
+        rune_kit::scrim(format!("{key}-scrim"), close),
+        crate::theme::surface(
+            clip_inside(scrolled, [crate::theme::corner(s, 10); 4]),
+            s,
+            k,
+            10,
+        )
+        .key(format!("{key}-content"))
+        .role("menu")
+        .label(label.to_owned())
+        // As wide as its trigger, at most Menu's cap: a long name is cut, not the window.
+        .w(w.max(min_width).min(368.0))
+        // About seven rows, so a longer list shows it scrolls.
+        .h(h.min(240.0))
+        .anchored_fit(anchor.clone(), rune::Side::Bottom, rune::Align::Start, 4.0)
+        .focus_return(anchor)
+        .modal(true, close),
+    ]
+}
+
+/// Select size="sm": a 28pt key whose width defaults to its longest choice.
+/// With `layer` it only mounts the open menu there (the trigger stays in the page).
+#[allow(clippy::too_many_arguments)]
+pub fn select_sm(
+    s: &State,
+    k: &Kit,
+    key: &str,
+    label: &str,
+    options: Vec<String>,
+    current: usize,
+    disabled: bool,
+    choose: impl Fn(&mut State, usize) + Clone + 'static,
+    layer: Option<&mut Vec<El>>,
+) -> El {
+    let open = s
+        .edits
+        .get(SELECT_OPEN)
+        .is_some_and(|edit| edit.text == key);
+    let shown = options.get(current).cloned().unwrap_or_default();
+    let face = crate::theme::font(k, 13.0, 400.0);
+    let widest = options
+        .iter()
+        .map(|option| rune::text::measure(option, &[], face, None).0)
+        .fold(0.0, f32::max);
+    // A native select is never narrower than 112pt.
+    let width = (widest + 38.0).ceil().max(112.0);
+    let mine = key.to_owned();
+    let toggle = move |s: &mut State| {
+        if s.edits
+            .get(SELECT_OPEN)
+            .is_some_and(|edit| edit.text == mine)
+        {
+            s.edits.remove(SELECT_OPEN);
+        } else {
+            s.edits
+                .insert(SELECT_OPEN.into(), rune::TextEdit::new(&mine));
+        }
+    };
+    if let Some(layer) = layer {
+        if open && !disabled {
+            layer.extend(select_menu(
+                s,
+                k,
+                key,
+                label,
+                &options,
+                Some(current),
+                width.max(132.0),
+                move |s, index, _| choose(s, index),
+            ));
+        }
+        return el();
+    }
+    let field = crate::theme::raise_on(
+        k,
+        row()
+            .key(format!("{key}-trigger"))
+            .role("combobox")
+            .label(label)
+            .a11y_value(shown.clone())
+            .expanded(open)
+            .focusable(!disabled)
+            .disabled(disabled)
+            .w(width)
+            .h(32.0)
+            .pl(10.0)
+            .pr(8.0)
+            .gap(6.0)
+            .center_y()
+            .radius(crate::theme::radius::MD),
+        select_fill(k, open),
+    )
+    .focus_halo(k, crate::theme::radius::MD)
+    .hover(crate::theme::key_hover(k))
+    .child(
+        text(shown)
+            .key("value")
+            .font(face)
+            .color(k.c.text_base)
+            .truncate()
+            .grow(1.0),
+    )
+    .child(
+        rune::icon(&icons::CHEVRON_DOWN, 14.0)
+            .key("chevron")
+            .color(k.c.text_weak),
+    )
+    .on_press(toggle);
+    if disabled { field.opacity(0.45) } else { field }
+}
+
+/// TextLink with words only.
+fn text_link(k: &Kit, key: &str, label: &str, press: impl Fn(&mut State) + 'static) -> El {
+    tinted_link(k, key, label, k.c.text_accent, press)
+}
+
+/// TextLink in any tone (tone="danger" is the danger ink).
+fn tinted_link(
+    k: &Kit,
+    key: &str,
+    label: &str,
+    ink: Color,
+    press: impl Fn(&mut State) + 'static,
+) -> El {
+    link_capsule(k, key, label, ink, None).on_press(press)
+}
+
+/// TextLink with an icon before the words.
+fn link_button(
+    k: &Kit,
+    key: &str,
+    label: &str,
+    glyph: &'static rune::Icon,
+    press: impl Fn(&mut State) + 'static,
+) -> El {
+    link_capsule(k, key, label, k.c.text_accent, Some(glyph)).on_press(press)
+}
+
+/// TextLink, before its action: a 24pt capsule of `ink` words over a 7% wash of it, 12% under
+/// the pointer, with the keyboard's focus ring. Every text link in the app is this one.
+fn link_capsule(
+    k: &Kit,
+    key: &str,
+    label: &str,
+    ink: Color,
+    glyph: Option<&'static rune::Icon>,
+) -> El {
+    let link = row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .h(24.0)
+        .center_y()
+        .radius(crate::theme::radius::PILL)
+        .focus_halo(k, crate::theme::radius::PILL)
+        .fill(ink.alpha(0.07))
+        .hover(ink.alpha(0.12));
+    let link = match glyph {
+        // TextLink.css `:has(svg:last-child)`: the label is a bare text node, so the glyph is
+        // the last element and the right padding drops to 3.
+        Some(glyph) => link
+            .pl(10.0)
+            .pr(3.0)
+            .gap(2.0)
+            .child(rune::icon(glyph, 14.0).color(ink)),
+        None => link.px(10.0),
+    };
+    link.child(
+        text(label.to_owned())
+            .font(crate::theme::font(k, 12.0, 500.0))
+            .color(ink)
+            .max_lines(1),
+    )
+}
+
+/// Disclosure.css: the chevron (stroke 2.4) turns a quarter round as the body opens.
+pub fn disclosure_chevron(k: &Kit, open: bool) -> El {
+    rune::icon(icons::stroked(&icons::CHEVRON_RIGHT, 2.4), 14.0)
+        .color(k.c.text_muted)
+        .rotate(if open {
+            std::f32::consts::FRAC_PI_2
+        } else {
+            0.0
+        })
+        .rotate_motion(motion::CONTROL_SPRING)
+        .a11y_hidden()
+}
+
+/// Disclosure.css: a 28pt summary, the title then a chevron that turns down when open.
+fn disclosure_head(k: &Kit, key: impl Into<String>, title: String, open: bool) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(title.clone())
+        .expanded(open)
+        .focusable(true)
+        .w_full()
+        .min_h(28.0)
+        .px(10.0)
+        .gap(8.0)
+        .center_y()
+        .radius(crate::theme::radius::MD)
+        .hover(crate::theme::hover_fill(k))
+        .focus_halo(k, crate::theme::radius::MD)
+        .child(
+            text(title)
+                .font(font(k, 13.0, 500.0))
+                .color(k.c.text_base)
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(disclosure_chevron(k, open))
+}
+
+/// Disclosure.css: one raised block; the 28pt bar keeps its place (the summary, a caption
+/// `meta`, the chevron) and the content opens in a well under it.
+pub fn disclosure(
+    k: &Kit,
+    key: impl Into<String>,
+    summary: El,
+    meta: Option<String>,
+    open: bool,
+    toggle: impl Fn(&mut State) + 'static,
+    content: impl FnOnce() -> El,
+) -> El {
+    let mut bar = row()
+        .key(key)
+        .role("button")
+        .expanded(open)
+        .focusable(true)
+        .w_full()
+        .min_h(28.0)
+        .pl(10.0)
+        .pr(8.0)
+        .gap(6.0)
+        .center_y()
+        .hover(crate::theme::hover_fill(k))
+        .focus_halo(k, crate::theme::radius::MD)
+        .child(summary.grow(1.0).min_w(0.0));
+    if let Some(meta) = meta {
+        bar = bar.child(
+            text(meta)
+                .font(font(k, 12.0, 400.0))
+                .color(k.c.text_muted)
+                .wrap_anywhere(),
+        );
+    }
+    bar = bar.child(disclosure_chevron(k, open)).on_press(toggle);
+    let mut block = crate::theme::card(k)
+        .clip_rounded(crate::theme::radius::MD)
+        .child(bar);
+    if open {
+        block = block.child(crate::theme::hairline(k)).child(
+            col()
+                .w_full()
+                .gap(8.0)
+                .py(8.0)
+                .px(10.0)
+                .fill(crate::theme::well_fill(k))
+                .child(content()),
+        );
+    }
+    block
+}
+
+/// Disclosure quiet: a 24pt caption with its chevron turning down when open.
+pub fn quiet_disclosure(k: &Kit, key: impl Into<String>, title: String, open: bool) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(title.clone())
+        .expanded(open)
+        .focusable(true)
+        .min_w(0.0)
+        .shrink()
+        .min_h(24.0)
+        .px(6.0)
+        .py(2.0)
+        .gap(6.0)
+        .center_y()
+        .radius(crate::theme::radius::SM)
+        .hover(crate::theme::hover_fill(k))
+        .focus_halo(k, crate::theme::radius::SM)
+        .child(
+            text(title)
+                .font(font(k, 12.0, 400.0))
+                .color(k.c.text_weak)
+                .min_w(0.0)
+                .shrink()
+                .wrap_anywhere(),
+        )
+        .child(disclosure_chevron(k, open))
+}
+
+/// ListRow: a leading glyph, a title over a muted subtitle, and something at the end.
+fn list_row(
+    k: &Kit,
+    key: impl Into<String>,
+    lead: El,
+    title: &str,
+    ink: Color,
+    subtitle: Option<String>,
+    trailing: Option<El>,
+) -> El {
+    row_lines(k, key, lead, title, ink, subtitle, trailing, 1.4)
+}
+
+/// ListRow where the page sets line-height 1.6 (Bot settings).
+fn list_row_loose(
+    k: &Kit,
+    key: impl Into<String>,
+    lead: El,
+    title: &str,
+    ink: Color,
+    subtitle: Option<String>,
+    trailing: Option<El>,
+) -> El {
+    row_lines(k, key, lead, title, ink, subtitle, trailing, 1.6)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn row_lines(
+    k: &Kit,
+    key: impl Into<String>,
+    lead: El,
+    title: &str,
+    ink: Color,
+    subtitle: Option<String>,
+    trailing: Option<El>,
+    leading: f32,
+) -> El {
+    let mut words = col().grow(1.0).min_w(0.0).child(
+        text(title.to_owned())
+            .font(font(k, 13.0, 500.0).lh(crate::theme::line(k, 13.0 * leading)))
+            .color(ink)
+            .max_lines(1),
+    );
+    if let Some(subtitle) = subtitle {
+        words = words.child(
+            text(subtitle)
+                .font(font(k, 12.0, 400.0).lh(crate::theme::line(k, 12.0 * leading)))
+                .color(k.c.text_muted)
+                .max_lines(1),
+        );
+    }
+    let mut line = row()
+        .key(key)
+        .w_full()
+        .min_h(44.0)
+        .py(4.0)
+        .gap(8.0)
+        .center_y()
+        .radius(crate::theme::radius::MD)
+        .child(lead)
+        .child(words);
+    if let Some(trailing) = trailing {
+        line = line.child(trailing);
+    }
+    line
+}
+
+/// List divided: rows with a hairline between them, on no surface of their own.
+fn divided(k: &Kit, rows: Vec<El>) -> El {
+    let mut list = col().w_full().role("list");
+    for (index, line) in rows.into_iter().enumerate() {
+        if index > 0 {
+            list = list.child(crate::theme::hairline(k));
+        }
+        list = list.child(line);
+    }
+    list
+}
+
+fn full_key(s: &State, k: &Kit) -> El {
+    let (label, glyph) = if s.card_full {
+        ("还原", &icons::MINIMIZE2)
+    } else {
+        ("放大", &icons::MAXIMIZE2)
+    };
+    icon_button("card-full", tr(label), glyph, 28.0, k, |s| {
+        s.card_full = !s.card_full
+    })
+}
+
+pub fn icon_button(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    glyph: &'static rune::Icon,
+    size: f32,
+    k: &Kit,
+    action: impl Fn(&mut State) + 'static,
+) -> El {
+    icon_key::icon_key(
+        key,
+        label,
+        glyph,
+        size,
+        k,
+        icon_key::Look::default(),
+        action,
+    )
+}
+
+fn round_icon_button(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    glyph: &'static rune::Icon,
+    size: f32,
+    k: &Kit,
+    action: impl Fn(&mut State) + 'static,
+) -> El {
+    icon_key::round_icon_key(
+        key,
+        label,
+        glyph,
+        size,
+        k,
+        icon_key::Look::default(),
+        action,
+    )
+}
+
+fn round_icon_button_tx(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    glyph: &'static rune::Icon,
+    size: f32,
+    k: &Kit,
+    action: impl Fn(&mut State, &mut rune::Tx) + 'static,
+) -> El {
+    icon_key::round_icon_key_tx(
+        key,
+        label,
+        glyph,
+        size,
+        k,
+        icon_key::Look::default(),
+        action,
+    )
+}
+
+/// An IconButton that may be disabled: dimmed, with no hover and no press.
+pub fn icon_button_off(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    glyph: &'static rune::Icon,
+    size: f32,
+    k: &Kit,
+    disabled: bool,
+    action: impl Fn(&mut State) + 'static,
+) -> El {
+    let look = icon_key::Look::default().disabled(disabled);
+    icon_key::icon_key(key, label, glyph, size, k, look, action)
+}
+
+/// Menu.tsx: a dismiss layer over the whole window, the menu (and a submenu) on it. A menu taller
+/// than the room it hangs in scrolls inside; on a phone, one opened at a point (a right-click or
+/// a long press) is an action sheet along the bottom edge, its submenu a sheet over it.
+fn menu_layer(
+    s: &State,
+    k: &Kit,
+    view: [f32; 2],
+    zoom: f32,
+    origin: [f32; 2],
+    reduced: bool,
+    narrow: bool,
+) -> Option<El> {
+    let switcher_menu = s.hooks.navigation().team_switcher_active_menu(s);
+    let vault_menu = s.hooks.navigation().company_active_menu(s);
+    let team_card_menu = s.hooks.navigation().team_cards_active_menu(s);
+    let panel = switcher_menu
+        .or(vault_menu)
+        .or(team_card_menu)
+        .or(s.panel.as_deref())?;
+    let (list, anchor, label) = match panel {
+        menu if switcher_menu == Some(menu) => (
+            s.hooks.navigation().team_switcher_menu(s, k)?,
+            s.hooks.navigation().team_switcher_menu_trigger(s),
+            "切换团队",
+        ),
+        vault if vault_menu == Some(vault) => {
+            let (list, label) = s.hooks.navigation().company_menu(s, vault)?;
+            let anchor = s.hooks.navigation().company_menu_trigger(s, vault);
+            (list, anchor, label)
+        }
+        menu if team_card_menu == Some(menu) => (
+            s.hooks.navigation().team_cards_menu(s)?,
+            s.hooks.navigation().team_cards_menu_trigger(s),
+            "更多操作",
+        ),
+        "bot-add" => (sidebar::add_menu(s), Some("new-bot".to_owned()), "新建"),
+        sidebar::OWNER_MENU => (
+            sidebar::owner_menu(s, k),
+            Some("settings-entry".to_owned()),
+            "我",
+        ),
+        "composer-tools" => (
+            panels::tools_menu(s),
+            Some("composer".to_owned()),
+            "消息选项",
+        ),
+        "bot-menu" => (
+            bot_menu::menu(s, k)?,
+            s.menu_at
+                .is_none()
+                .then(|| format!("bot-{}", s.bot_menu.bot.as_deref().unwrap_or(""))),
+            "Bot 菜单",
+        ),
+        "message-tools" => (
+            timeline::tools_menu(s, k)?,
+            timeline::tools_anchor(s),
+            if s.message_menu.as_ref().is_some_and(|m| m.reactions_only) {
+                "贴表情"
+            } else {
+                "更多操作"
+            },
+        ),
+        "composer-model" => (
+            panels::model_menu(s, k),
+            panels::model_anchor(s),
+            "模型选项",
+        ),
+        bot_details::APPROVAL_MENU => (
+            bot_details::composer_approval_menu(s, k)?,
+            Some(panel.to_owned()),
+            "批准方式",
+        ),
+        "composer-speed" => (
+            panels::composer_speed_menu(s),
+            Some(panel.to_owned()),
+            "速度",
+        ),
+        conversation::THREAD_MENU => (
+            conversation::thread_menu(s, k)?,
+            Some(panel.to_owned()),
+            "切换对话",
+        ),
+        conversation::MORE_MENU => (
+            conversation::more_menu(s, view[0] * zoom, narrow)?,
+            Some(panel.to_owned()),
+            "更多操作",
+        ),
+        conversation::CONTEXT_MENU => (
+            conversation::context_menu(s, k)?,
+            Some(panel.to_owned()),
+            "压缩上下文",
+        ),
+        conversation::ROOM_MODE_MENU => (
+            conversation::room_mode_menu(s)?,
+            Some(conversation::ROOM_MODE_PILL.to_owned()),
+            "发言模式",
+        ),
+        conversation::ROOM_SUMMARIZE_MENU => (
+            conversation::room_summarize_menu(s, k)?,
+            Some(conversation::ROOM_SUMMARIZE_BTN.to_owned()),
+            "总结沉淀",
+        ),
+        conversation::SEND_MENU => (conversation::send_menu(s), None, "发送选项"),
+        context_menu::PANEL => (context_menu::menu(s, k)?, None, "菜单"),
+        island_dock::MENU => (island_dock::bookmark_menu(s)?, None, "挂件菜单"),
+        space::MENU => (space::item_menu(s)?, space::menu_anchor(s), "菜单"),
+        space::ADD => (space::add_menu(s), Some(space::ADD.to_owned()), "新建"),
+        space::CRUMBS => (
+            space::crumbs_menu(s),
+            Some(space::CRUMBS.to_owned()),
+            "上一级",
+        ),
+        mail::FOLDERS_MENU => (
+            mail::folders_menu(s, k)?,
+            mail::folders_anchor(s),
+            "其他文件夹",
+        ),
+        connector_widget::MENU | connector_widget::TEAM_MENU => (
+            connector_widget::menu(s, k)?,
+            connector_widget::menu_anchor(s),
+            "选择仓库",
+        ),
+        connector_widget::pull::BOT_MENU => (
+            connector_widget::pull::bot_menu(s)?,
+            connector_widget::pull::bot_menu_anchor(s),
+            "交给 Bot 处理",
+        ),
+        _ => return None,
+    };
+    // The control that opened it, which takes focus back when it closes.
+    let trigger = match panel {
+        "bot-add" => Some("new-bot".to_owned()),
+        sidebar::OWNER_MENU => Some("settings-entry".to_owned()),
+        "composer-tools" => Some("composer-plus".to_owned()),
+        bot_details::APPROVAL_MENU
+        | "composer-speed"
+        | conversation::THREAD_MENU
+        | conversation::MORE_MENU
+        | conversation::CONTEXT_MENU => Some(panel.to_owned()),
+        conversation::ROOM_MODE_MENU => Some(conversation::ROOM_MODE_PILL.to_owned()),
+        conversation::ROOM_SUMMARIZE_MENU => Some(conversation::ROOM_SUMMARIZE_BTN.to_owned()),
+        conversation::SEND_MENU => Some(
+            if s.composer.text.trim().is_empty()
+                && s.selected_attachments().is_empty()
+                && s.selected_repositories().is_empty()
+                && !s.attachment_busy()
+                && s.may_stop()
+            {
+                "stop".to_owned()
+            } else {
+                "send".to_owned()
+            },
+        ),
+        "bot-menu" => s.bot_menu.bot.as_ref().map(|id| format!("bot-{id}")),
+        "message-tools" => timeline::tools_anchor(s),
+        island_dock::MENU => island_dock::menu_trigger(s),
+        space::MENU => space::menu_anchor(s),
+        space::ADD | space::CRUMBS => Some(panel.to_owned()),
+        mail::FOLDERS_MENU => mail::folders_anchor(s),
+        connector_widget::MENU | connector_widget::TEAM_MENU => connector_widget::menu_anchor(s),
+        connector_widget::pull::BOT_MENU => connector_widget::pull::bot_menu_anchor(s),
+        _ if switcher_menu == Some(panel) => s.hooks.navigation().team_switcher_menu_trigger(s),
+        _ if team_card_menu == Some(panel) => s.hooks.navigation().team_cards_menu_trigger(s),
+        _ => s.hooks.navigation().company_menu_trigger(s, panel),
+    };
+    let canvas = |[x, y]: [f32; 2]| [(x - origin[0]) / zoom, (y - origin[1]) / zoom];
+    let hang = match anchor.and_then(|key| s.motion.anchor(&key)) {
+        Some([x, y, w, h]) => {
+            let [x, y] = canvas([x, y]);
+            menu::Anchor::Rect([x, y, w / zoom, h / zoom])
+        }
+        None => menu::Anchor::Point(
+            s.menu_at
+                .map(canvas)
+                .unwrap_or([view[0] * 0.5, view[1] * 0.4]),
+        ),
+    };
+    let sheet = narrow
+        && (matches!(
+            panel,
+            bot_details::APPROVAL_MENU
+                | conversation::THREAD_MENU
+                | conversation::MORE_MENU
+                | conversation::ROOM_MODE_MENU
+                | conversation::ROOM_SUMMARIZE_MENU
+        ) || matches!(hang, menu::Anchor::Point(_)));
+    let list = list.sheet(sheet);
+    let size = list.size(k);
+    let [left, top, w, h] = if sheet {
+        menu::sheet_frame(size, view)
+    } else {
+        let size = [size[0], menu::room(hang, size, view)];
+        // Menus at the end of a toolbar share their trigger's right edge.
+        let aligned = (switcher_menu.is_some() && cfg!(windows))
+            || vault_menu.is_some()
+            || team_card_menu.is_some()
+            || matches!(
+                panel,
+                "composer-model"
+                    | "composer-speed"
+                    | bot_details::APPROVAL_MENU
+                    | conversation::MORE_MENU
+                    | conversation::CONTEXT_MENU
+                    | conversation::ROOM_MODE_MENU
+                    | conversation::ROOM_SUMMARIZE_MENU
+            );
+        let [left, top] = menu::place(hang, size, view, aligned);
+        [left, top, size[0], size[1]]
+    };
+    let moving = if panel == "bot-menu" {
+        list.row_top(bot_menu::aside_row(s).0)
+    } else {
+        None
+    };
+    let scrolled = |list: menu::Menu| {
+        parts::bare_scrollbar(
+            k,
+            col()
+                .w_full()
+                .h_full()
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(list.build(k)),
+        )
+    };
+    let sheet_motion = || {
+        motion::overlay_transition(
+            rune::Transition::offset(0.0, 24.0).combined(rune::Transition::opacity()),
+            true,
+            reduced,
+        )
+    };
+    let close: fn(&mut State) = if switcher_menu.is_some() {
+        |s: &mut State| {
+            let hooks = std::sync::Arc::clone(&s.hooks);
+            hooks.navigation().team_switcher_close_menu(s);
+        }
+    } else if vault_menu.is_some() {
+        |s: &mut State| {
+            let hooks = std::sync::Arc::clone(&s.hooks);
+            hooks.navigation().company_close_menu(s);
+        }
+    } else if team_card_menu.is_some() {
+        |s: &mut State| {
+            let hooks = std::sync::Arc::clone(&s.hooks);
+            hooks.navigation().team_cards_close_menu(s);
+        }
+    } else {
+        panels::close
+    };
+    let mut surface = crate::theme::surface(
+        clip_inside(scrolled(list), [crate::theme::corner(s, 10); 4]),
+        s,
+        k,
+        10,
+    )
+    .key("workbench-menu")
+    .role("menu")
+    .label(tr(label))
+    .absolute(left, top)
+    .size(w, h)
+    .transition(if sheet {
+        sheet_motion()
+    } else {
+        motion::anchored_overlay(s, panel, [left, top, w, h], reduced, true, origin)
+    });
+    if let Some(trigger) = trigger {
+        surface = surface.focus_return(trigger);
+    }
+    if panel == "bot-menu" {
+        // SubMenu: → on its row opens it.
+        surface = surface.on_key(|s: &mut State, event, tx| {
+            if event.key != rune::Key::Right || s.bot_menu.moving {
+                return false;
+            }
+            tx.focused()
+                .is_some_and(|focused| bot_menu::open_focused(s, focused))
+        });
+    }
+    let mut layer = el()
+        .key("menu-layer")
+        .absolute(0.0, 0.0)
+        .size(view[0], view[1])
+        .on_press(close)
+        .on_key(|s: &mut State, event, _| event.key == rune::Key::Escape && has_active_preedit(s))
+        .modal(true, close)
+        .child(surface);
+    if let (Some(row), Some(groups)) = (moving, bot_menu::submenu(s, k)) {
+        let groups = groups.sheet(sheet);
+        let sub = groups.size(k);
+        let [x, y, sw, sh] = if sheet {
+            menu::sheet_frame(sub, view)
+        } else {
+            let [x, y] = menu::place_beside([left + 4.0, top + row, w - 8.0, 28.0], sub, view);
+            [x, y, sub[0], sub[1].min(view[1] - y - 8.0)]
+        };
+        layer = layer.child(
+            crate::theme::surface(
+                clip_inside(scrolled(groups), [crate::theme::corner(s, 12); 4]),
+                s,
+                k,
+                12,
+            )
+            .key("workbench-submenu")
+            .role("menu")
+            .label(tr(bot_menu::aside_row(s).1))
+            .absolute(x, y)
+            .size(sw, sh)
+            // ← closes only the submenu.
+            .on_key(|s: &mut State, event, _| {
+                if event.key != rune::Key::Left {
+                    return false;
+                }
+                s.bot_menu.moving = false;
+                s.bot_menu.confirm_delete_group = None;
+                true
+            }),
+        );
+    }
+    Some(layer)
+}
+
+/// A floating sheet's content, clipped to the glass's corners from inside it, so the clip
+/// leaves the glass's own drop shadow (Glass.css) whole.
+pub(crate) fn clip_inside(content: El, corners: [f32; 4]) -> El {
+    col()
+        .w_full()
+        .h_full()
+        .clip_corners(corners)
+        .child(content.w_full().h_full())
+}
+
+fn open_panel(s: &mut State, panel: &str, path: Option<&str>) {
+    bot_pulls::dismiss(s);
+    s.mail.cancel_assistant();
+    s.edits.remove(sidebar::SIGN_OUT_CONFIRM);
+    {
+        let hooks = std::sync::Arc::clone(&s.hooks);
+        if hooks.navigation().account_plan_page(s) && s.panel.as_deref() != Some(panel) {
+            hooks.session().account_reset(s);
+        }
+        if s.panel.as_deref() == Some(panels::OWNED_TEAMS_PAGE) && panel != panels::OWNED_TEAMS_PAGE
+        {
+            hooks.navigation().team_cards_put_away(s);
+        }
+    }
+    s.panel = Some(panel.to_owned());
+    s.panel_data = Value::Null;
+    if panel == "settings" {
+        s.edits.remove("settings-mobile-reading");
+        let hooks = std::sync::Arc::clone(&s.hooks);
+        hooks.navigation().on_mobile_settings_opened(s);
+    }
+    if panel == "providers" && s.moves_bots() {
+        // Opened on the primary's CLIs, with a tab for each of the owner's other computers.
+        panels::providers::clear_node_edits(s);
+        s.providers_computer = None;
+        s.providers_computers_checked = Some(std::time::Instant::now());
+        s.dispatch(Action::ReadPanel("/computers".into()));
+    }
+    if let Some(path) = path {
+        s.dispatch(Action::ReadPanel(path.to_owned()));
+    }
+}
+
+#[cfg(test)]
+#[path = "scale_tests.rs"]
+mod scale_tests;
+#[cfg(test)]
+#[path = "ui_tests.rs"]
+pub(crate) mod tests;
+
+#[cfg(test)]
+#[path = "perf_ime_stress_tests.rs"]
+mod perf_ime_stress_tests;
+
+/// The sheet's place once moved: its centred place plus where it was dragged, held so 48pt of
+/// it stays in the window and its top never leaves it.
+fn moved(by: Option<[f32; 2]>, [left, top]: [f32; 2], [w, width, height]: [f32; 3]) -> [f32; 2] {
+    let [dx, dy] = by.unwrap_or_default();
+    [
+        (left + dx).clamp(48.0 - w, (width - 48.0).max(48.0 - w)),
+        (top + dy).clamp(0.0, (height - 48.0).max(0.0)),
+    ]
+}
+
+/// Which sheet's place a panel shares: the settings pages are one window, so switching page
+/// keeps it where it was dragged.
+fn moves_with(panel: &str) -> &str {
+    if panels::is_settings_page(panel) {
+        "settings"
+    } else {
+        panel
+    }
+}
+
+/// Dragging a sheet by any part that is not a control of its own moves it: a press on a key,
+/// field or list still goes to that one.
+fn drag_sheet(
+    sheet: El,
+    movable: bool,
+    panel: &str,
+    zoom: f32,
+    centred: [f32; 2],
+    frame: [f32; 3],
+) -> El {
+    if !movable {
+        return sheet;
+    }
+    let panel = moves_with(panel).to_owned();
+    sheet.on_drag(move |s: &mut State, drag, tx| match drag.phase {
+        rune::Phase::Down => {
+            s.panel_grab = s.panel_moves.get(&panel).copied().unwrap_or_default();
+        }
+        rune::Phase::Up if drag.cancelled() => {
+            s.panel_moves.insert(panel.clone(), s.panel_grab);
+        }
+        _ => {
+            let [gx, gy] = s.panel_grab;
+            let to = [gx + drag.dx / zoom, gy + drag.dy / zoom];
+            let [left, top] = moved(Some(to), centred, frame);
+            s.panel_moves
+                .insert(panel.clone(), [left - centred[0], top - centred[1]]);
+            tx.instant();
+        }
+    })
+}

@@ -1,0 +1,544 @@
+//! Independent attachment IO; slow uploads never hold the main worker's mutation slot.
+//! No job is replayed automatically.
+use super::{Action, Event};
+use crate::{
+    attachments::{self, UploadFile},
+    model::AttachmentScope,
+};
+use genmubot_client_core::Api;
+use std::{
+    collections::{HashMap, hash_map::DefaultHasher},
+    hash::{Hash, Hasher},
+    sync::{Arc, mpsc},
+};
+
+pub(super) struct Uploads {
+    jobs: mpsc::Sender<(Action, Result<Api, String>, Arc<()>)>,
+    // Jobs hold a clone from submission until their last write and receipt finish.
+    writes: Arc<()>,
+    replies: mpsc::Receiver<Event>,
+    results: mpsc::Sender<Event>,
+}
+
+impl Uploads {
+    pub(super) fn new() -> Self {
+        let (jobs, receive) = mpsc::channel();
+        let (results, replies) = mpsc::channel();
+        let output = results.clone();
+        std::thread::spawn(move || {
+            let mut attempts = HashMap::<(String, String), String>::new();
+            while let Ok((action, api, _write)) = receive.recv() {
+                upload(action, api, &output, &mut attempts);
+            }
+        });
+        Self {
+            jobs,
+            writes: Arc::new(()),
+            replies,
+            results,
+        }
+    }
+    pub(super) fn has_pending_writes(&self) -> bool {
+        Arc::strong_count(&self.writes) > 1
+    }
+
+    pub(super) fn submit(&self, action: Action, api: Result<Api, String>) {
+        match action {
+            Action::LoadMentionFiles { scope, path, read } => {
+                let output = self.results.clone();
+                std::thread::spawn(move || {
+                    let reply = api.and_then(|api| {
+                        if api.session() != Some(scope.session) || !api.is_current() {
+                            return Err("后台已经重启，请重新读取文件。".into());
+                        }
+                        let request = crate::composition::listing_request(&scope, &path)?;
+                        api.get(&request.path)
+                    });
+                    let _ = output.send(Event::MentionFiles {
+                        scope,
+                        path,
+                        read,
+                        reply,
+                    });
+                });
+            }
+            Action::AttachWorkspaceFile {
+                scope,
+                key,
+                path,
+                size,
+            } => {
+                let output = self.results.clone();
+                let write = self.writes.clone();
+                std::thread::spawn(move || {
+                    let _write = write;
+                    let reply = api.and_then(|api| {
+                        current(&api, &scope)?;
+                        let context = crate::composition::Scope::new(
+                            scope.session,
+                            scope.bot.clone(),
+                            scope.thread.as_deref(),
+                        );
+                        let request = crate::composition::attach_workspace(&context, &path, size)?;
+                        let uploaded = api.post(
+                            &request.path,
+                            request.body.unwrap_or_else(|| serde_json::json!({})),
+                        )?;
+                        // Reuse the attachment module's exact metadata allowlist. Never expose
+                        // the raw workspace response (which includes server storage paths).
+                        let drafts =
+                            attachments::load_drafts(&api, &scope.bot, scope.thread.as_deref())?;
+                        drafts
+                            .into_iter()
+                            .find(|file| file["id"] == uploaded["id"])
+                            .ok_or_else(|| "文件可能已附上，请重新读取附件草稿确认。".into())
+                    });
+                    let _ = output.send(Event::Uploaded { scope, key, reply });
+                });
+            }
+            Action::LoadDrafts {
+                scope,
+                revision,
+                read,
+            } => {
+                let output = self.results.clone();
+                std::thread::spawn(move || {
+                    let reply = api.and_then(|api| {
+                        current(&api, &scope).and_then(|_| {
+                            attachments::load_drafts(&api, &scope.bot, scope.thread.as_deref())
+                        })
+                    });
+                    let _ = output.send(Event::Drafts {
+                        scope,
+                        revision,
+                        read,
+                        reply,
+                    });
+                });
+            }
+            Action::RemoveAttachment { scope, id } => {
+                let output = self.results.clone();
+                let write = self.writes.clone();
+                std::thread::spawn(move || {
+                    let _write = write;
+                    let reply = api.and_then(|api| {
+                        current(&api, &scope)
+                            .and_then(|_| attachments::remove(&api, &scope.bot, &id))
+                    });
+                    let _ = output.send(Event::AttachmentRemoved { scope, id, reply });
+                });
+            }
+            action => {
+                let _ = self.jobs.send((action, api, self.writes.clone()));
+            }
+        }
+    }
+
+    pub(super) fn space(&self, request: crate::view::space::Request, api: Result<Api, String>) {
+        let output = self.results.clone();
+        std::thread::spawn(move || {
+            let reply = api.and_then(|client| crate::view::space::run(&client, &request.op));
+            let _ = output.send(Event::Space { request, reply });
+        });
+    }
+
+    pub(super) fn read_market(&self, read: crate::view::market::Read, api: Result<Api, String>) {
+        let output = self.results.clone();
+        std::thread::spawn(move || {
+            let reply = api.and_then(|client| {
+                if client.session() != Some(read.session) || !client.is_current() {
+                    return Err("后台已经重启，请重新读取市场。".into());
+                }
+                client.get_slow(&read.path()?, 30)
+            });
+            let _ = output.send(Event::MarketRead { read, reply });
+        });
+    }
+
+    pub(super) fn read_background(
+        &self,
+        read: crate::view::bot_details::background::Read,
+        api: Result<Api, String>,
+    ) {
+        let output = self.results.clone();
+        std::thread::spawn(move || {
+            let result =
+                api.and_then(|client| crate::view::bot_details::background::fetch(&client, &read));
+            let _ = output.send(Event::BackgroundRead { read, result });
+        });
+    }
+
+    pub(super) fn drain(&self, mut emit: impl FnMut(Event)) {
+        for reply in self.replies.try_iter() {
+            emit(reply);
+        }
+    }
+
+    pub(super) fn move_computer(
+        &self,
+        api: Result<Api, String>,
+        session: u32,
+        operation: u64,
+        action: crate::bot_operations::BotAction,
+    ) {
+        let output = self.results.clone();
+        let write = self.writes.clone();
+        std::thread::spawn(move || {
+            let _write = write;
+            let result = api
+                .map_err(|message| crate::bot_operations::BotError {
+                    message,
+                    mutation_attempted: false,
+                    readback: None,
+                })
+                .and_then(|api| crate::bot_operations::execute(&api, &action));
+            let _ = output.send(Event::BotOperation {
+                action: super::CapturedBotAction(action),
+                result,
+                move_receipt: Some((session, operation)),
+            });
+        });
+    }
+
+    pub(super) fn read_local_chats(
+        &self,
+        read: crate::view::local_chats::Read,
+        api: Result<Api, String>,
+    ) {
+        let output = self.results.clone();
+        std::thread::spawn(move || {
+            let reply = api.and_then(|client| crate::view::local_chats::fetch(&client, &read));
+            let _ = output.send(Event::LocalChatsRead { read, reply });
+        });
+    }
+
+    pub(super) fn read_connector_widget(
+        &self,
+        session: u32,
+        path: String,
+        api: Result<Api, String>,
+    ) {
+        let output = self.results.clone();
+        std::thread::spawn(move || {
+            let value = api.and_then(|client| crate::view::connector_widget::fetch(&client, &path));
+            let _ = output.send(Event::ConnectorWidgetRead {
+                session,
+                path,
+                value,
+            });
+        });
+    }
+
+    /// A Notion page saved or deleted: as slow as Notion is, and answered as a read is.
+    pub(super) fn write_connector_widget(
+        &self,
+        session: u32,
+        path: String,
+        body: serde_json::Value,
+        api: Result<Api, String>,
+    ) {
+        let output = self.results.clone();
+        std::thread::spawn(move || {
+            let value = api.and_then(|client| client.post_slow(&path, body, 60));
+            let _ = output.send(Event::ConnectorWidgetRead {
+                session,
+                path,
+                value,
+            });
+        });
+    }
+
+    pub(super) fn read_chat_models(
+        &self,
+        session: u32,
+        path: String,
+        read: u64,
+        api: Result<Api, String>,
+    ) {
+        let output = self.results.clone();
+        std::thread::spawn(move || {
+            let value = api.and_then(|client| client.get_slow(&path, 55));
+            let _ = output.send(Event::ChatModels {
+                session,
+                path,
+                read,
+                value,
+            });
+        });
+    }
+
+    pub(super) fn read_panel(&self, session: u32, path: String, api: Result<Api, String>) {
+        let output = self.results.clone();
+        std::thread::spawn(move || {
+            let value = api.and_then(|client| client.get_slow(&path, 30));
+            let _ = output.send(Event::PanelFor {
+                session,
+                path,
+                value,
+            });
+        });
+    }
+
+    pub(super) fn export_thread_copy(&self, session: u32, path: String, api: Result<Api, String>) {
+        let output = self.results.clone();
+        std::thread::spawn(move || {
+            let result = api
+                .and_then(|client| client.get_slow(&path, 30))
+                .and_then(|value| {
+                    value["markdown"]
+                        .as_str()
+                        .filter(|md| !md.is_empty())
+                        .map(str::to_owned)
+                        .ok_or_else(|| genmubot_client_core::i18n::t("导出内容为空。", &[]))
+                });
+            let _ = output.send(Event::ThreadExportCopied { session, result });
+        });
+    }
+
+    pub(super) fn read_github_preview(
+        &self,
+        session: u32,
+        read: crate::model::GithubPreviewRead,
+        api: Result<Api, String>,
+    ) {
+        let output = self.results.clone();
+        std::thread::spawn(move || {
+            let value = api.and_then(|client| client.get_slow(&read.path, 30));
+            let _ = output.send(Event::GithubPreviewRead {
+                session,
+                read,
+                value,
+            });
+        });
+    }
+
+    pub(super) fn read_vault_item(
+        &self,
+        session: u32,
+        path: String,
+        ticket: String,
+        api: Result<Api, String>,
+    ) {
+        let output = self.results.clone();
+        std::thread::spawn(move || {
+            let value = api.and_then(|client| client.get_slow(&path, 30));
+            let _ = output.send(Event::VaultItem {
+                session,
+                path,
+                ticket,
+                value,
+            });
+        });
+    }
+
+    pub(super) fn read_repositories(
+        &self,
+        read: crate::view::repositories::Read,
+        api: Result<Api, String>,
+    ) {
+        let output = self.results.clone();
+        std::thread::spawn(move || {
+            let reply = api.and_then(|client| crate::view::repositories::fetch(&client, &read));
+            let _ = output.send(Event::RepositoryRead { read, reply });
+        });
+    }
+
+    pub(super) fn read_connector_repositories(
+        &self,
+        read: crate::view::panels::connections::RepositoryRead,
+        api: Result<Api, String>,
+    ) {
+        let output = self.results.clone();
+        std::thread::spawn(move || {
+            let reply = api.and_then(|client| client.get_slow(read.path, 30));
+            let _ = output.send(Event::ConnectorRepositories { read, reply });
+        });
+    }
+
+    pub(super) fn read_bot_pulls(
+        &self,
+        read: crate::view::bot_pulls::Read,
+        api: Result<Api, String>,
+    ) {
+        let output = self.results.clone();
+        std::thread::spawn(move || {
+            let reply = api.and_then(|client| {
+                crate::view::bot_pulls::fetch(&client, &read, |links| {
+                    let _ = output.send(Event::BotPullsRead {
+                        read: read.clone(),
+                        reply: Ok(links),
+                    });
+                })
+            });
+            let _ = output.send(Event::BotPullsRead { read, reply });
+        });
+    }
+
+    pub(super) fn screen(
+        &self,
+        request: crate::view::panels::screen::Request,
+        api: Result<Api, String>,
+    ) {
+        let output = self.results.clone();
+        std::thread::spawn(move || {
+            let reply =
+                api.and_then(|client| crate::view::panels::screen::fetch(&client, &request));
+            let _ = output.send(Event::Screen { request, reply });
+        });
+    }
+
+    pub(super) fn wait_connector(
+        &self,
+        request: crate::view::panels::connections::Request,
+        api: Result<Api, String>,
+    ) {
+        let output = self.results.clone();
+        std::thread::spawn(move || {
+            let reply = api.and_then(|api| request.execute(&api));
+            let _ = output.send(Event::Connector {
+                scope: request.scope,
+                reply,
+            });
+        });
+    }
+}
+
+fn current(api: &Api, scope: &AttachmentScope) -> Result<(), String> {
+    if api.session() == Some(scope.session) && api.is_current() {
+        Ok(())
+    } else {
+        Err("后台已经重启，请重新读取附件草稿后手动重试。".into())
+    }
+}
+
+fn upload(
+    action: Action,
+    api: Result<Api, String>,
+    output: &mpsc::Sender<Event>,
+    attempts: &mut HashMap<(String, String), String>,
+) {
+    match action {
+        Action::UploadFiles { scope, files } => {
+            // Validate the entire selected batch against the 25 MiB limit before sending its
+            // first file. Disk reads and metadata probes stay off UI frames.
+            let prepared = files
+                .iter()
+                .map(|(_, path)| attachments::signature(path))
+                .collect::<Result<Vec<_>, _>>();
+            let mut error = api
+                .as_ref()
+                .err()
+                .cloned()
+                .or_else(|| prepared.as_ref().err().cloned());
+            for (index, (key, path)) in files.into_iter().enumerate() {
+                let reply = if let Some(error) = &error {
+                    Err(error.clone())
+                } else {
+                    let api = api.as_ref().expect("checked connection");
+                    let signature = (
+                        scope.key.clone(),
+                        prepared.as_ref().expect("validated files")[index].clone(),
+                    );
+                    let request_id = attempts
+                        .entry(signature.clone())
+                        .or_insert_with(Api::request_id)
+                        .clone();
+                    let reply = current(api, &scope).and_then(|_| {
+                        attachments::upload(
+                            api,
+                            &scope.bot,
+                            scope.thread.as_deref(),
+                            &UploadFile { path, request_id },
+                        )
+                    });
+                    if reply.is_ok() {
+                        attempts.remove(&signature);
+                    }
+                    reply
+                };
+                if let Err(message) = &reply {
+                    error = Some(message.clone());
+                }
+                let _ = output.send(Event::Uploaded {
+                    scope: scope.clone(),
+                    key,
+                    reply,
+                });
+            }
+        }
+        Action::UploadBytes {
+            scope,
+            key,
+            name,
+            bytes,
+        } => {
+            let mut hash = DefaultHasher::new();
+            (&name, &bytes).hash(&mut hash);
+            let signature = (scope.key.clone(), format!("bytes-{:016x}", hash.finish()));
+            let request_id = attempts
+                .entry(signature.clone())
+                .or_insert_with(Api::request_id)
+                .clone();
+            let reply = api.and_then(|api| {
+                current(&api, &scope).and_then(|_| {
+                    attachments::upload_bytes(
+                        &api,
+                        &scope.bot,
+                        scope.thread.as_deref(),
+                        &name,
+                        &request_id,
+                        bytes,
+                    )
+                })
+            });
+            if reply.is_ok() {
+                attempts.remove(&signature);
+            }
+            let _ = output.send(Event::Uploaded { scope, key, reply });
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connector_widget_read_error_keeps_its_session() {
+        let uploads = Uploads::new();
+        uploads.read_connector_widget(
+            7,
+            "/connector-widgets/calendar".into(),
+            Err("previous session ended".into()),
+        );
+        let event = uploads
+            .replies
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        assert!(matches!(event,
+            Event::ConnectorWidgetRead { session: 7, path, value: Err(error) }
+            if path == "/connector-widgets/calendar" && error == "previous session ended"));
+    }
+
+    #[test]
+    fn export_thread_copy_runs_off_worker_and_keeps_its_session() {
+        let uploads = Uploads::new();
+        uploads.export_thread_copy(
+            9,
+            "/bots/b1/export".into(),
+            Err("previous session ended".into()),
+        );
+        let event = uploads
+            .replies
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        assert!(matches!(
+            event,
+            Event::ThreadExportCopied {
+                session: 9,
+                result: Err(error),
+            } if error == "previous session ended"
+        ));
+    }
+}

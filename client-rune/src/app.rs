@@ -1,0 +1,416 @@
+//! The desktop app: what `GenmubotRune` runs, built into this library so the macOS launcher
+//! can load it from its bundle (`launcher` feature) and a development build can call it directly.
+#[cfg(any(test, feature = "fixtures"))]
+use crate::fixtures;
+use crate::{
+    app_spec, controller, crashes, desktop, liquid, mail_operations, model, onboarding, usage, view,
+};
+use desktop::{configuration::Arguments, instance::Claim};
+use model::State;
+use rune::{App, Chrome, Tx};
+
+fn poll(state: &mut State, time: f64, tx: &mut Tx) -> bool {
+    let motion = view::poll_motion(state, time, tx);
+    let data = controller::poll(state, time, tx);
+    let pay = {
+        let hooks = std::sync::Arc::clone(&state.hooks);
+        hooks.runtime().poll_pay(state, tx)
+    };
+    let content = desktop::content::poll(state, tx) | pay;
+    let widgets = !state.fixture && view::widget::pump(state, tx);
+    let downloads =
+        desktop::downloads::poll(state, tx) | desktop::downloads::poll_thumbnails(state, tx);
+    desktop::poll(state, tx) || motion || downloads || content || widgets || data
+}
+
+fn release_window_caches(state: &mut State) {
+    crate::view::clear_render_caches();
+    crate::presentation::clear_gmail_preview_cache();
+    {
+        let mut artwork = state.artwork.borrow_mut();
+        artwork.clear();
+        artwork.shrink_to_fit();
+    }
+    desktop::downloads::clear_thumbs();
+    state.panel_cache.trim_for_background();
+}
+
+fn close(state: &mut State, tx: &mut Tx) {
+    mail_operations::invalidate();
+    state.mail.clear_transient();
+    controller::flush_preferences(state);
+    controller::save_snapshot_if_ready(state);
+    desktop::on_close(state, tx);
+    release_window_caches(state);
+    // Linux has no tray to come back from or quit with: closing the window quits.
+    if state.bridge.is_none() || cfg!(target_os = "linux") {
+        tx.quit();
+    }
+}
+
+/// What the launcher starts: the newest verified hot-updated UI library staged for this
+/// version, or else the app in this one.
+#[cfg(target_os = "macos")]
+pub fn launch() -> i32 {
+    if desktop::updater::CLIENT_HOT_PREVIEW {
+        desktop::updater::wait_for_previous();
+        if let Some(code) = hot() {
+            return code;
+        }
+    }
+    main().into()
+}
+
+/// Runs a staged hot UI library. One that cannot be loaded is refused at once, and this
+/// library's app runs instead; one that never gets going is refused at the next launch.
+#[cfg(target_os = "macos")]
+fn hot() -> Option<i32> {
+    use desktop::updater;
+    let arguments = Arguments::parse_from(std::env::args_os().skip(1)).ok()?;
+    let tooling = rune::tooling::Args::parse_from(arguments.rune_args().to_vec());
+    if tooling.headless() || tooling.scene.is_some() {
+        return None;
+    }
+    let config = controller::configuration(&arguments).ok()?;
+    let profile = config.profile();
+    let version = option_env!("GENMUBOT_DESKTOP_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
+    let library =
+        desktop::instance::before_claim(profile, || updater::staged_client(profile, version))?;
+    match crate::loader::entry(&library.file, "genmubot_desktop_run_v1") {
+        Ok(run) => Some(run()),
+        Err(error) => {
+            eprintln!("Hot UI library refused: {error}");
+            updater::refuse_client(profile);
+            None
+        }
+    }
+}
+
+/// The process's exit code using the currently installed default hooks.
+pub fn main() -> u8 {
+    main_with_hooks(crate::hooks::default_hooks())
+}
+
+/// Runs the desktop application with the provided extension hook bundle.
+pub fn main_with_hooks(hooks: std::sync::Arc<dyn crate::hooks::ClientHooks>) -> u8 {
+    crate::hooks::install_hooks(std::sync::Arc::clone(&hooks));
+    #[cfg(all(windows, not(test)))]
+    let _ = desktop::log_window_startup();
+    match run_with_hooks(hooks) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("{error}");
+            1
+        }
+    }
+}
+
+fn run_with_hooks(hooks: std::sync::Arc<dyn crate::hooks::ClientHooks>) -> Result<(), String> {
+    let arguments = Arguments::parse_from(std::env::args_os().skip(1))?;
+    let rune_args = arguments.rune_args().to_vec();
+    let tooling = rune::tooling::Args::parse_from(rune_args.clone());
+    #[cfg(not(any(test, feature = "fixtures")))]
+    if tooling.scene.is_some() {
+        return Err("Scenes require building with `--features fixtures`.".into());
+    }
+    let fixture = tooling.headless() || tooling.scene.is_some();
+    let configuration = (!fixture).then(|| controller::configuration(&arguments));
+    let mut startup_error = configuration
+        .as_ref()
+        .and_then(|result| result.as_ref().err())
+        .cloned();
+    #[cfg(all(target_os = "windows", not(test)))]
+    if !fixture && let Err(error) = desktop::notifications::native::set_process_identity() {
+        startup_error.get_or_insert(error);
+    }
+    let mut configuration = configuration.and_then(Result::ok);
+    let mut spec = app_spec::workbench(poll);
+    #[cfg(any(test, feature = "fixtures"))]
+    if tooling.scene.is_some() {
+        spec.view = fixtures::window;
+    }
+    // Keep the old size-only setting; native placement is applied when the window exists.
+    if let Some(config) = &configuration
+        && let Some(size) =
+            desktop::window_size::restore(config.profile(), spec.min_size.unwrap_or_default())
+    {
+        spec.size = size;
+    }
+    // Linux matches the window to genmubot.desktop by this id: its icon and its place in the dock.
+    rune::set_app_id("genmubot");
+    // Rune ends the process the moment the app quits unless told otherwise; the update
+    // installer, the backend's shutdown and the window size all run after `try_run` returns.
+    rune::orderly_exit();
+    let mut app = App::new(spec)
+        .args(rune_args)
+        .chrome(Chrome {
+            full_size_content: true,
+            traffic_lights: Some((22.0, view::TRAFFIC_LIGHT_TOP)),
+            drag_regions: true,
+        })
+        .compositor(liquid::Liquid::default())
+        .in_window_popup_menus(true)
+        .on_popup_menu(view::context_menu::open_popup);
+    let handle = app.handle();
+    // macOS hands links over as Apple events, to the running app.
+    // A URL event doesn't show a hidden window, so an invite brings it forward.
+    app = app.on_open_url(|state, link, _| {
+        if state.onboarding.team_link(link) {
+            desktop::return_to_window();
+        }
+    });
+    // Claim the canonical, isolated profile before creating any worker or owned server.
+    let _instance = if let Some(config) = &configuration {
+        let wake = handle.clone();
+        // Windows starts a new process with the link: it leaves it in the profile for the
+        // window it wakes, or for its own.
+        let inbox = config.profile().join("team-link");
+        if let Some(link) = arguments.link() {
+            let _ = std::fs::write(&inbox, link);
+        }
+        let take = move |handle: &rune::AppHandle<State>| {
+            if let Ok(link) = std::fs::read_to_string(&inbox) {
+                let _ = std::fs::remove_file(&inbox);
+                handle.update(move |state, _| {
+                    state.onboarding.team_link(&link);
+                });
+            }
+        };
+        let claim = desktop::instance::claim(config.profile(), {
+            let take = take.clone();
+            move || {
+                wake.open();
+                take(&wake);
+            }
+        });
+        if matches!(claim, Ok(Claim::Primary(_))) {
+            take(&handle);
+        }
+        match claim {
+            Ok(Claim::Primary(instance)) => Some(instance),
+            Ok(Claim::Existing) => return Ok(()),
+            Err(error) => {
+                startup_error = Some(error);
+                configuration = None;
+                None
+            }
+        }
+    } else {
+        None
+    };
+    // Once it's the only Genmubot; the moved copy opens after it lets go of the profile.
+    #[cfg(target_os = "macos")]
+    if let Some(config) = configuration.as_ref().filter(|config| !config.background())
+        && _instance.is_some()
+        && !arguments.custom_location(&desktop::configuration::Environment::capture())
+        && let Some(moved) = desktop::applications::offer(config.profile())
+    {
+        drop(_instance);
+        desktop::applications::reopen(&moved)?;
+        return Ok(());
+    }
+    #[cfg(all(windows, not(test)))]
+    if !fixture {
+        // Use Rune's Win32 CustomFrame so DWM strips the native titlebar (WM_NCCALCSIZE /
+        // WM_NCACTIVATE) while preserving Aero Snap, rounded corners, and native resize edges.
+        // Our own caption strip draws the controls alongside the team switcher.
+        app = app.titlebar(rune::Titlebar::new(desktop::windows_chrome::HEIGHT).controls(false));
+    }
+    app = app.window_options(
+        rune::WindowOptions::default().visible(
+            !configuration
+                .as_ref()
+                .is_some_and(|config| config.background()),
+        ),
+    );
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    if let Some(config) = &configuration {
+        desktop::install_edge(&mut app, handle.clone(), config.profile());
+    }
+    if configuration.is_some() {
+        app = app
+            .keep_running()
+            .release_gpu_when_closed()
+            .on_focus(desktop::on_focus)
+            .on_close(close);
+    }
+    hooks.register_locales();
+    let startup_update = hooks.session().startup_updates_enabled()
+        && desktop::updates_expected()
+        && !fixture
+        && configuration.is_some();
+    let root_profile = configuration
+        .as_ref()
+        .map(|config| config.profile().to_path_buf());
+    let profile = configuration.as_ref().map(desktop::accounts::last);
+    let crash_dir = configuration
+        .as_ref()
+        .map(|config| crashes::dir(config.profile()));
+    // A debug build's panics are the developer's own.
+    let usage_dir = configuration
+        .as_ref()
+        .map(|config| usage::dir(config.profile()));
+    let version = option_env!("GENMUBOT_DESKTOP_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
+    if let Some(dir) = crash_dir.clone().filter(|_| !cfg!(debug_assertions)) {
+        crashes::install("rune", version, dir);
+    }
+    app = app.init(move || {
+        genmubot_client_core::i18n::init(None);
+        let mut state = State {
+            fixture,
+            crash_reports: crash_dir.as_deref().is_some_and(crashes::enabled),
+            crash_dir,
+            usage_stats: usage_dir.as_deref().is_some_and(usage::enabled),
+            usage_dir,
+            startup_update,
+            update_notice: startup_update.then_some(model::UpdateNotice::Checking),
+            onboarding: if fixture {
+                Default::default()
+            } else {
+                onboarding::Onboarding::desktop()
+            },
+            ..State::default()
+        };
+        if let Some(root) = &root_profile {
+            let hooks = std::sync::Arc::clone(&state.hooks);
+            hooks.session().on_app_init(&mut state, root);
+        }
+        if let Some(profile) = &profile {
+            controller::restore_look(&mut state, profile);
+            state.onboarding.language_first = !fixture && onboarding::first_run(profile);
+            if !fixture && !state.onboarding.language_first && startup_error.is_none() {
+                controller::restore_snapshot(&mut state, profile);
+            }
+        }
+        if let Some(error) = startup_error {
+            state.status = error.clone();
+            state.error = Some(error);
+        }
+        state
+    });
+    #[cfg(target_os = "macos")]
+    let trial_profile = _instance
+        .as_ref()
+        .and(configuration.as_ref())
+        .map(|config| config.profile().to_path_buf());
+    #[cfg(windows)]
+    let caption_handle = handle.clone();
+    let result = app
+        .on_window(move |window| {
+            #[cfg(windows)]
+            {
+                desktop::set_window_icon(window);
+                if !cfg!(test) && !fixture {
+                    desktop::windows_chrome::install(window);
+                    let window = window.clone();
+                    caption_handle.update(move |state, _| state.caption_window = Some(window));
+                }
+            }
+            if !fixture {
+                desktop::on_window(window);
+                desktop::content::on_window(window);
+            }
+        })
+        .on_ready(move |_window| {
+            let Some(config) = configuration.clone() else {
+                return;
+            };
+            #[cfg(any(target_os = "macos", windows))]
+            desktop::window_size::on_show(_window);
+            match desktop::init(handle.clone(), &config) {
+                #[cfg(windows)]
+                Err(error) => {
+                    let _ = rfd::MessageDialog::new()
+                        .set_title("Genmubot")
+                        .set_description(format!(
+                            "{}\n{}",
+                            genmubot_client_core::i18n::t(&error, &[]),
+                            genmubot_client_core::i18n::t("请重新打开应用以重试。", &[])
+                        ))
+                        .set_level(rfd::MessageLevel::Error)
+                        .show();
+                    handle.update(|_, tx| tx.quit());
+                }
+                #[cfg(not(windows))]
+                Err(error) => {
+                    handle.open();
+                    handle.update(move |state, _| {
+                        // No updater runs without the desktop, so the gate would never lift.
+                        state.startup_update = false;
+                        state.status = error.clone();
+                        state.error = Some(error);
+                    });
+                }
+                // With an update channel the desktop poll starts the backend once the
+                // startup check allows it.
+                #[cfg(updates)]
+                Ok(()) => {}
+                #[cfg(not(updates))]
+                Ok(()) => {
+                    handle.update(|state, _| {
+                        if !state.fixture {
+                            desktop::start(state);
+                        }
+                    });
+                }
+            }
+        })
+        .standard_menus()
+        .try_run();
+    // AppKit can close the native window before Rune delivers the quit hook.
+    desktop::window_size::save();
+    desktop::shutdown();
+    #[cfg(target_os = "macos")]
+    if desktop::updater::CLIENT_HOT_PREVIEW
+        && result.is_ok()
+        && let Some(profile) = trial_profile
+    {
+        desktop::updater::client_ran(&profile);
+    }
+    drop(_instance);
+    result?;
+    #[cfg(updates)]
+    desktop::finish_update()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    #[test]
+    fn release_window_caches_clears_reconstructible_caches_and_keeps_tray_keys() {
+        let mut state = State::default();
+        let cache = rune::ImageCache::new(Arc::new(|| {}));
+        let image = cache.rgba(1, 1, Arc::<[u8]>::from([0, 0, 0, 255]));
+        assert_eq!(image.wait(), Ok([1, 1]));
+        state
+            .artwork
+            .borrow_mut()
+            .insert("bot-avatar".into(), image);
+        desktop::downloads::seed_picture("bot/close-test");
+        state
+            .panel_cache
+            .insert(model::USAGE_LIMITS.into(), json!({"ok": true}));
+        state
+            .panel_cache
+            .insert("/genmu/plan".into(), json!({"tier": "pro"}));
+        state
+            .panel_cache
+            .insert("/storage".into(), json!({"bytes": 999}));
+        state
+            .panel_cache
+            .insert("/market".into(), json!({"items": [1, 2, 3]}));
+
+        release_window_caches(&mut state);
+
+        assert!(state.artwork.borrow().is_empty());
+        assert!(desktop::downloads::picture("bot/close-test").is_none());
+        assert!(state.panel_cache.contains_key(model::USAGE_LIMITS));
+        assert!(state.panel_cache.contains_key("/genmu/plan"));
+        assert!(!state.panel_cache.contains_key("/storage"));
+        assert!(!state.panel_cache.contains_key("/market"));
+    }
+}

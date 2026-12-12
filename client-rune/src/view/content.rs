@@ -1,0 +1,745 @@
+//! File viewer chrome for native previews and the restricted document webview.
+use super::*;
+use crate::{content_host::ContentSpec, desktop::content::Request};
+
+pub(crate) mod image_region;
+
+pub(super) fn open_file(s: &mut State, bot: String, id: String, name: String) {
+    open(s, Request::File { bot, id, name });
+}
+
+/// A Bot's link to a file in its folder, as Codex and Claude write them: the full path, a
+/// `file://` one, or a path from the folder, maybe with `:12` or `#L12` after it. It opens as the
+/// library's files do, or downloads; anything else is not a file of a Bot's.
+pub(super) fn open_bot_file(s: &mut State, link: &str, from: Option<&str>) -> bool {
+    let Some((bot, path)) = bot_file(s, link, from) else {
+        return false;
+    };
+    let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
+    if crate::attachments::file_kind(&name).is_some() {
+        open(s, Request::WorkspaceFile { bot, path, name });
+    } else {
+        s.dispatch(Action::DownloadWorkspaceFile { bot, path, name });
+    }
+    true
+}
+
+/// One spelling of a path: `/` between parts, and on Windows no `\\?\` before the drive (a Bot's
+/// folder is kept canonical, with it) and no `/` before it (`file:///C:/…`).
+fn plain(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    // `\\?\UNC\server\share` is the share `\\server\share`.
+    if let Some(share) = path.strip_prefix("//?/UNC/") {
+        return format!("//{share}");
+    }
+    let path = path.strip_prefix("//?/").unwrap_or(&path);
+    match path.strip_prefix('/') {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.to_owned(),
+        _ => path.to_owned(),
+    }
+}
+
+fn bot_file(s: &State, link: &str, from: Option<&str>) -> Option<(String, String)> {
+    // `notes.md:12`, `notes.md:12:3` or `notes.md#L12`: the file, whatever line it points at.
+    // Taken off first, or `notes.md` would read as a scheme.
+    let mut bare = link.split('#').next()?;
+    for _ in 0..2 {
+        if let Some((file, line)) = bare.rsplit_once(':')
+            && !line.is_empty()
+            && line.bytes().all(|b| b.is_ascii_digit())
+        {
+            bare = file;
+        }
+    }
+    let parsed = url::Url::parse(bare);
+    let (path, host) = match &parsed {
+        // The file is on the backend. An authority is part of a Windows UNC path.
+        Ok(url) if url.scheme() == "file" => (url.path(), url.host_str()),
+        // A Windows drive reads as a one-letter scheme.
+        Ok(url) if url.scheme().len() > 1 => return None,
+        _ => (bare, None),
+    };
+    // `Mac%20SSH.md` is the file `Mac SSH.md`.
+    let path = percent_encoding::percent_decode_str(path)
+        .decode_utf8()
+        .ok()?;
+    let path = match host {
+        Some(host) => plain(&format!("//{host}{path}")),
+        None => plain(&path),
+    };
+    let path = path.as_str();
+    let windows = s.boot["platform"] == "windows";
+    let ours = |bot: &Value| {
+        let folder = plain(bot["project"].as_str()?);
+        // A group has no folder of its own: "" would hold every path.
+        let folder = Some(folder.trim_end_matches('/')).filter(|f| !f.is_empty())?;
+        // Match the backend's case rules and keep the spelling of the requested file.
+        let rest = if windows {
+            let (prefix, rest) = path.split_at_checked(folder.len())?;
+            prefix.eq_ignore_ascii_case(folder).then_some(rest)?
+        } else {
+            path.strip_prefix(folder)?
+        };
+        let rest = rest.strip_prefix('/')?;
+        Some((bot["id"].as_str()?.to_owned(), rest.to_owned()))
+    };
+    let selected = s
+        .bots
+        .iter()
+        .find(|b| b["id"].as_str() == from.or(s.selected.as_deref()));
+    let (bot, path) = if path.starts_with('/') || path.as_bytes().get(1) == Some(&b':') {
+        // The Bot that wrote it first, else the chat's; a group's members each have their own.
+        selected
+            .and_then(ours)
+            .or_else(|| s.bots.iter().find_map(ours))?
+    } else {
+        (
+            selected?["id"].as_str()?.to_owned(),
+            path.trim_start_matches("./").to_owned(),
+        )
+    };
+    crate::composition::workspace_path(&path, false).then_some((bot, path))
+}
+
+pub fn open(s: &mut State, request: Request) {
+    let image = image_region::open(s, &request);
+    // A phone has no web view to preview in: the file comes down and its shell shows it.
+    if cfg!(any(target_os = "ios", target_os = "android"))
+        && image.is_none()
+        && let Some(action) = on_phone(s, &request)
+    {
+        return s.dispatch(action);
+    }
+    super::bot_details::take_library_preview(s);
+    s.content_status = (image.is_none() && super::space::sheet::attachment(&request).is_none())
+        .then(|| tr("正在读取…"));
+    s.image_region = image;
+    s.content = Some(request);
+    s.content_link = None;
+    s.panel = Some("content".into());
+}
+
+pub fn close(s: &mut State) {
+    s.panel = super::bot_details::take_library_preview(s).then(|| "bot-settings".into());
+    s.content = None;
+    s.content_status = None;
+    s.content_link = None;
+    s.image_region = None;
+}
+
+pub(super) fn panel(s: &State, k: &Kit) -> El {
+    pane(s, k, None)
+}
+
+pub(super) fn widget(s: &State, k: &Kit, id: &str) -> El {
+    pane(s, k, Some(id))
+}
+
+fn take_link(s: &mut State, widget: Option<&str>) -> Option<String> {
+    match widget {
+        Some(id) if super::island_dock::is_shown(s, id) => {
+            s.island_dock.feedback.get_mut(id)?.link.take()
+        }
+        Some(_) => None,
+        None => s.content_link.take(),
+    }
+}
+
+/// What a phone, with no web view to preview in, does with a file that is not a picture.
+fn on_phone(s: &State, request: &Request) -> Option<Action> {
+    match request {
+        Request::CompanyFile { route, name } => s
+            .hooks
+            .runtime()
+            .view_company_file_action(route.clone(), name.clone()),
+        _ => download_of(s, request).map(|(_, action)| action),
+    }
+}
+
+/// What downloads the file a request previews, and the file's name.
+fn download_of<'a>(s: &State, request: &'a Request) -> Option<(&'a str, Action)> {
+    Some(match request {
+        Request::File { bot, id, name } => (
+            name,
+            Action::DownloadFile {
+                bot: bot.clone(),
+                id: id.clone(),
+                name: name.clone(),
+            },
+        ),
+        Request::WorkspaceFile { bot, path, name } => (
+            name,
+            Action::DownloadWorkspaceFile {
+                bot: bot.clone(),
+                path: path.clone(),
+                name: name.clone(),
+            },
+        ),
+        Request::SpaceFile { path, name } => (
+            name,
+            Action::DownloadSpaceFile {
+                path: path.clone(),
+                name: name.clone(),
+            },
+        ),
+        Request::Receipt { id, name } => (
+            name,
+            s.hooks
+                .runtime()
+                .download_receipt_action(*id, name.clone())?,
+        ),
+        Request::Page(_) | Request::CompanyFile { .. } | Request::CodePreview { .. } => {
+            return None;
+        }
+    })
+}
+
+fn download(s: &State, k: &Kit) -> Option<El> {
+    let (name, action) = download_of(s, s.content.as_ref()?)?;
+    Some(icon_button_off(
+        "content-download",
+        genmubot_client_core::i18n::t("下载 {0}", &[name]),
+        &icons::DOWNLOAD,
+        28.0,
+        k,
+        !s.ready,
+        move |s| s.dispatch(action.clone()),
+    ))
+}
+
+fn pane(s: &State, k: &Kit, widget: Option<&str>) -> El {
+    let item = widget.and_then(|id| s.islands.iter().find(|item| item["id"] == id));
+    let read_only = item.is_some_and(super::connector_widget::read_only);
+    let title = match widget {
+        Some(_) => item
+            .and_then(super::connector_widget::name)
+            .unwrap_or_else(|| tr("挂件")),
+        None => match s.content.as_ref() {
+            Some(
+                Request::File { name, .. }
+                | Request::WorkspaceFile { name, .. }
+                | Request::SpaceFile { name, .. }
+                | Request::Receipt { name, .. }
+                | Request::CompanyFile { name, .. },
+            ) => name.clone(),
+            Some(Request::Page(ContentSpec::Mail { .. })) => tr("邮件"),
+            Some(Request::CodePreview { title, .. }) => title.clone(),
+            _ => tr("附件"),
+        },
+    };
+    let ice = widget.is_some_and(|id| super::quota::frozen(s, id));
+    let connector = item
+        .filter(|_| !ice)
+        .and_then(super::connector_widget::kind);
+    // The sheet's own preview and a letter's page keep the reading layout's sides; a file's
+    // preview page sets its own (documents.rs, viewer.css).
+    let bleed = widget.is_none()
+        && s.content.as_ref().is_some_and(|request| {
+            super::space::sheet::attachment(request).is_some()
+                || matches!(request, Request::Page(_))
+        });
+    let slot = if ice {
+        super::quota::frozen_body(k)
+    } else if let Some(kind) = connector {
+        super::connector_widget::body(s, k, widget.unwrap_or_default(), kind)
+    } else if let Some(id) = widget {
+        super::widget::body(s, k, id)
+    } else if let Some(image) = image_region::current(s) {
+        image_region::panel(s, k, image)
+    } else if s
+        .content
+        .as_ref()
+        .and_then(super::space::sheet::attachment)
+        .is_some()
+    {
+        super::space::sheet::view(s, k, super::space::sheet::PREVIEW, false)
+    } else {
+        slot(s, k, None)
+    };
+    let widget_id = widget.map(str::to_owned);
+    let close_key = widget
+        .map(|id| format!("island-minimize-{id}"))
+        .unwrap_or_else(|| "content-close".into());
+    // A widget's pane keeps the dock's own bar; a file reads as every reading card does.
+    let header = match widget {
+        Some(_) => row()
+            .key("content-header")
+            .min_h(36.0)
+            .pl(12.0)
+            .pr(6.0)
+            .pt(6.0)
+            .pb(4.0)
+            .gap(2.0)
+            .center_y()
+            .child(
+                text(title)
+                    .font(crate::theme::title_font(s, k))
+                    .color(k.c.text_base)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .max_lines(1),
+            )
+            .children(item.and_then(|item| super::connector_widget::team_mark(item, k))),
+        None => super::reader::bar("content-header").child(super::reader::title(
+            s,
+            k,
+            "content-title",
+            title,
+        )),
+    }
+    .children(
+        widget
+            .zip(connector)
+            .filter(|(_, kind)| !read_only && super::connector_widget::app(kind) == "github")
+            .map(|(id, kind)| super::connector_widget::repositories_key(s, k, id, kind)),
+    )
+    .children(
+        widget
+            .zip(connector)
+            .map(|(id, kind)| super::connector_widget::refresh_key(s, k, id, kind)),
+    )
+    .children(
+        widget
+            .filter(|_| !ice && connector.is_none())
+            .and_then(|id| super::widget::refresh_key(s, k, id)),
+    )
+    .children(widget.filter(|_| !ice && connector.is_none()).map(|id| {
+        let id = id.to_owned();
+        icon_button_off(
+            format!("island-edit-{id}"),
+            tr("让 AI 改"),
+            &icons::SPARKLES,
+            24.0,
+            k,
+            !s.ready || s.busy,
+            move |s| super::island_dock::open_ask(s, &id),
+        )
+    }))
+    .children(widget.filter(|_| !ice && !read_only).map(|id| {
+        let id = id.to_owned();
+        let anchor = format!("island-more-{id}");
+        s.motion.mark_mounted_anchor(&anchor);
+        let open_id = id.clone();
+        icon_button_off(
+            anchor.clone(),
+            tr("更多操作"),
+            &icons::DOTS,
+            24.0,
+            k,
+            !s.ready || s.busy,
+            move |s| super::island_dock::open_header_menu(s, &open_id),
+        )
+        .on_drawn_layout_tx(move |s: &mut State, rect, tx| {
+            s.motion.record_anchor(&anchor, rect);
+            tx.live_only();
+        })
+    }))
+    .children(
+        widget
+            .is_none()
+            .then(|| image_region::select_button(s, k))
+            .flatten(),
+    )
+    .children(widget.is_none().then(|| download(s, k)).flatten())
+    .children(widget.is_none().then(|| super::full_key(s, k)))
+    .children(widget.filter(|_| !read_only).map(|id| {
+        let id = id.to_owned();
+        icon_button_off(
+            format!("island-delete-{id}"),
+            tr("删除"),
+            &icons::TRASH_2,
+            24.0,
+            k,
+            !s.ready || s.busy,
+            move |s| super::island_dock::open_delete(s, &id),
+        )
+    }))
+    .child(icon_button(
+        close_key,
+        tr(if widget.is_some() {
+            "最小化"
+        } else {
+            "关闭面板"
+        }),
+        if widget.is_some() {
+            &icons::MINIMIZE2
+        } else {
+            &icons::X
+        },
+        if widget.is_some() { 24.0 } else { 28.0 },
+        k,
+        move |s| match widget_id.as_deref() {
+            Some(id) => super::island_dock::minimize(s, id),
+            None => close(s),
+        },
+    ));
+    let header = match widget {
+        Some(id) => super::island_dock::drag_header(s, header, id),
+        None => super::reader::head(k, header),
+    };
+    let side = if widget.is_some() {
+        12.0
+    } else if bleed {
+        super::reader::SIDE
+    } else {
+        0.0
+    };
+    let body = col()
+        .key("content-dialog")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(header)
+        .child(
+            col()
+                .key("content-body")
+                .grow(1.0)
+                .min_h(0.0)
+                .px(side)
+                .pt(if bleed { super::reader::TOP } else { 0.0 })
+                // The card's lower corners are rounded: the preview stops above them.
+                .pb(12.0)
+                .child(slot),
+        );
+    if widget.is_some() {
+        return body;
+    }
+    body.child(feedback(s, k, None))
+}
+
+fn feedback(s: &State, k: &Kit, widget: Option<&str>) -> El {
+    let mut body = col().w_full();
+    let status = match widget {
+        Some(id) => s
+            .island_dock
+            .feedback
+            .get(id)
+            .and_then(|f| f.status.as_deref()),
+        None => s.content_status.as_deref(),
+    };
+    if let Some(status) = status {
+        body = body.child(
+            text(genmubot_client_core::i18n::t_server(status))
+                .key("content-status")
+                .font(font(k, 12.0, 400.0))
+                .color(k.c.text_muted)
+                .wrap_anywhere()
+                .px(if widget.is_some() {
+                    12.0
+                } else {
+                    super::reader::SIDE
+                })
+                .pb(10.0),
+        );
+    }
+    body
+}
+
+/// The link waiting for its answer and the widget it came from, the panel's before a docked
+/// letter's. A page that is no longer in front asks nothing.
+pub(super) fn pending_link(s: &State) -> Option<(Option<&str>, &str)> {
+    if s.panel.as_deref() == Some("content")
+        && let Some(url) = s.content_link.as_deref()
+    {
+        return Some((None, url));
+    }
+    s.island_dock
+        .feedback
+        .iter()
+        .filter_map(|(id, feedback)| Some((id.as_str(), feedback.link.as_deref()?)))
+        .filter(|(id, _)| super::island_dock::is_shown(s, id))
+        .min_by_key(|(id, _)| *id)
+        .map(|(id, url)| (Some(id), url))
+}
+
+/// Where a link leads, without the rest of it: the site, or who a mailto writes to. Cut at 253
+/// characters, the longest a name that resolves can be, so the card keeps its keys in view.
+fn destination(url: &str) -> String {
+    let Ok(url) = url::Url::parse(url) else {
+        return String::new();
+    };
+    let leads = url.host_str().unwrap_or(url.path());
+    match leads.char_indices().nth(253) {
+        Some((cut, _)) => format!("{}…", &leads[..cut]),
+        None => leads.to_owned(),
+    }
+}
+
+/// The question a link asks before it opens, as ConfirmDialog over the whole window. It names
+/// only where the link leads: a whole address runs to thousands of characters.
+pub(super) fn link_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> Vec<El> {
+    let Some((widget, url)) = pending_link(s) else {
+        return Vec::new();
+    };
+    let title = tr("在浏览器中打开此链接？");
+    let leads = destination(url);
+    let link = url.to_owned();
+    let cancel = widget.map(str::to_owned);
+    let (confirm, dismiss) = (cancel.clone(), cancel.clone());
+    let dialog = super::confirm_dialog::Confirm {
+        title: &title,
+        body: super::confirm_dialog::consequence(k, leads.clone()),
+        confirm: &tr("打开"),
+        danger: false,
+        busy: false,
+        blocked: false,
+        cancel_key: "content-link-cancel",
+        confirm_key: "content-link-open",
+    }
+    .build(
+        s,
+        k,
+        move |s| {
+            take_link(s, cancel.as_deref());
+        },
+        move |s| {
+            if take_link(s, confirm.as_deref()).as_deref() == Some(link.as_str()) {
+                s.dispatch(Action::OpenUrl(link.clone()));
+            }
+        },
+    );
+    // As mail's own confirmations: a blurred scrim, then the solid sheet risen into place.
+    let radius = crate::theme::glass_radius(s);
+    let w = 400.0_f32.min(view[0] - 32.0);
+    let h = super::confirm_dialog::height(s, k, &title, &leads, w).min(view[1] - 32.0);
+    let (left, top) = ((view[0] - w) * 0.5, (view[1] - h) * 0.5);
+    let shade = el()
+        .key("content-link-shade")
+        .absolute(0.0, 0.0)
+        .size(view[0], view[1])
+        .fill(crate::theme::scrim(s, k))
+        .backdrop_blur(4.0)
+        .a11y_hidden()
+        .transition(super::motion::overlay_transition(
+            rune::Transition::opacity(),
+            false,
+            reduced,
+        ));
+    let sheet = crate::theme::surface(super::clip_inside(dialog, [radius; 4]), s, k, 13)
+        .corners([radius; 4])
+        .key("content-link-confirmation")
+        .role("alertdialog")
+        .label(title)
+        .absolute(left, top)
+        .size(w, h)
+        .transition(super::motion::anchored_overlay(
+            s,
+            "content-link",
+            [left, top, w, h],
+            reduced,
+            false,
+            [0.0, 0.0],
+        ))
+        .modal(true, move |s: &mut State| {
+            take_link(s, dismiss.as_deref());
+        });
+    vec![shade, crate::liquid::page_probe(), sheet]
+}
+
+/// True when any modal, overlay, or delete confirmation sits above the Mail WebView slot so
+/// both layout-time placement and desktop poll keep the native pane occluded consistently.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub(crate) fn mail_covered(s: &State) -> bool {
+    let card = s.panel.as_deref() == Some(super::mail::CARD);
+    (s.panel.is_some() && !card)
+        || s.stage.open.is_some()
+        || s.space.deleting.is_some()
+        || s.connector_widgets.notion.deleting
+        || super::island_dock::covers_content(s)
+        || s.mail.confirming()
+        || pending_link(s).is_some()
+}
+
+#[cfg_attr(any(target_os = "ios", target_os = "android"), allow(unused_variables))]
+fn slot(s: &State, k: &Kit, widget: Option<&str>) -> El {
+    let slot = el().key("content-slot").w_full().grow(1.0).min_h(0.0);
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    let slot = {
+        let dark = k.dark;
+        let font_size = s.font_size;
+        let id = widget.map(str::to_owned);
+        slot.on_drawn_layout_tx(move |s: &mut State, rect, tx| {
+            if let Some(id) = id.as_deref() {
+                // Only a mail letter's HTML still uses the restricted child view.
+                if !s.fixture && super::island_dock::is_shown(s, id) {
+                    // A card's letter is drawn over the dock, so the dock does not clip it.
+                    let card = s.panel.as_deref() == Some(super::mail::CARD);
+                    let covered = mail_covered(s);
+                    let rect = if card {
+                        rect
+                    } else {
+                        super::island_dock::clip_content(s, id, rect)
+                    };
+                    crate::desktop::content::place_mail(id, rect, dark, font_size, covered);
+                }
+            } else {
+                crate::desktop::content::place(
+                    rect,
+                    dark,
+                    font_size,
+                    super::island_dock::covers_content(s),
+                );
+            }
+            tx.live_only();
+        })
+    };
+    slot
+}
+
+pub(super) fn mail(s: &State, k: &Kit, id: &str) -> El {
+    // The native body covers Rune overlays. Keep the actions in their own row above it.
+    let mut actions = row().w_full().center_y();
+    if !s.selection_bar.is_empty() {
+        actions = actions.h(36.0);
+        if let Some(words) = s
+            .island_dock
+            .feedback
+            .get(id)
+            .and_then(|f| f.mail_selection.as_deref())
+            && let Some(bar) = super::selection_bar::bar(s, k, words, None, Vec::new())
+        {
+            actions = actions.child(bar);
+        }
+    }
+    col()
+        .key("mail-html-preview")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(actions)
+        .child(slot(s, k, Some(id)))
+        .child(feedback(s, k, Some(id)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{State, mail};
+
+    #[test]
+    fn html_mail_selection_uses_the_existing_copy_bar_and_clears_when_collapsed() {
+        let mut rt = rune::Runtime::new(
+            State {
+                fixture: true,
+                selection_bar: vec!["copy".into()],
+                ..State::default()
+            },
+            |state, _| {
+                let k = crate::theme::with_system(state, false);
+                mail(state, &k, "inbox")
+            },
+            (400.0, 340.0),
+            rune::Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("selection-copy").is_none());
+        rt.update(|s, _| {
+            s.island_dock
+                .feedback
+                .entry("inbox".into())
+                .or_default()
+                .mail_selection = Some("select these words".into());
+        });
+        rt.frame(0.0);
+        assert!(rt.find("selection-copy").is_some());
+        rt.update(|s, _| {
+            s.island_dock
+                .feedback
+                .get_mut("inbox")
+                .unwrap()
+                .mail_selection = None;
+        });
+        rt.frame(0.0);
+        assert!(rt.find("selection-copy").is_none());
+    }
+
+    #[test]
+    fn space_file_preview_shows_download_button_and_dispatches_download_space_file() {
+        use super::{Action, Request, download_of, panel};
+        let request = Request::SpaceFile {
+            path: "reports/q4-summary.pdf".into(),
+            name: "q4-summary.pdf".into(),
+        };
+        let state = State::default();
+        assert!(matches!(
+            download_of(&state, &request),
+            Some(("q4-summary.pdf", Action::DownloadSpaceFile { path, name }))
+                if path == "reports/q4-summary.pdf" && name == "q4-summary.pdf"
+        ));
+
+        let mut rt = rune::Runtime::new(
+            State {
+                fixture: true,
+                ready: true,
+                panel: Some("content".into()),
+                content: Some(request),
+                ..State::default()
+            },
+            |state, _| {
+                let k = crate::theme::with_system(state, false);
+                panel(state, &k)
+            },
+            (720.0, 520.0),
+            rune::Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let (x, y) = rt
+            .find("content-download")
+            .expect("missing content-download");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(matches!(
+            rt.state.actions.as_slice(),
+            [Action::DownloadSpaceFile { path, name }]
+                if path == "reports/q4-summary.pdf" && name == "q4-summary.pdf"
+        ));
+    }
+
+    #[test]
+    fn a_link_is_named_by_where_it_leads_and_nothing_else() {
+        let leads = super::destination;
+        assert_eq!(
+            leads("https://user.example.com:8443/a?b=c#d"),
+            "user.example.com"
+        );
+        // A name in another script shows as it resolves, not as it was drawn.
+        assert_eq!(leads("https://例え.jp/"), "xn--r8jz45g.jp");
+        assert_eq!(
+            leads("mailto:someone@example.com?subject=hi"),
+            "someone@example.com"
+        );
+        let long = leads(&format!("mailto:{}", "a".repeat(300)));
+        assert_eq!(long.chars().count(), 254);
+    }
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[test]
+    fn mail_covered_tracks_stage_delete_modals_confirm_and_pending_link() {
+        let mut s = State::default();
+        assert!(!super::mail_covered(&s));
+
+        s.panel = Some(crate::view::mail::CARD.into());
+        assert!(
+            !super::mail_covered(&s),
+            "mail card itself does not cover mail"
+        );
+
+        s.panel = Some("settings".into());
+        assert!(super::mail_covered(&s), "other panels cover mail");
+        s.panel = None;
+
+        s.stage.open = Some("company");
+        assert!(super::mail_covered(&s), "stage card covers mail");
+        s.stage.open = None;
+
+        s.space.deleting = Some(serde_json::json!({"path": "doc-1"}));
+        assert!(super::mail_covered(&s), "space delete dialog covers mail");
+        s.space.deleting = None;
+
+        s.connector_widgets.notion.deleting = true;
+        assert!(super::mail_covered(&s), "notion delete dialog covers mail");
+        s.connector_widgets.notion.deleting = false;
+
+        assert!(!super::mail_covered(&s));
+    }
+}

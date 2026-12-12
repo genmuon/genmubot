@@ -1,0 +1,1777 @@
+//! Typed vault items. Lists carry only display metadata; the payload is authenticated at rest.
+use crate::{bad, ApiError, ApiResult, App};
+use axum::{
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path, State},
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse as _, Response},
+    routing::{get, put},
+    Json, Router,
+};
+use ring::{
+    aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN},
+    rand::{SecureRandom, SystemRandom},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{self, Write},
+    path::{Path as FsPath, PathBuf},
+};
+use uuid::Uuid;
+
+pub const VALUE_LIMIT: usize = 64 * 1024;
+pub const BODY_LIMIT: usize = VALUE_LIMIT * 6 + 4096;
+const ROUTE: &str = "/api/vault";
+const PERSONAL_DOMAIN: &str = "personal-vault";
+
+pub fn personal_path(data: &FsPath) -> PathBuf {
+    data.join("vault-items")
+}
+
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Kind {
+    Key,
+    Login,
+    Card,
+    Contact,
+}
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SshTarget {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub host_key: String,
+    // Read old vaults without granting a remote shell based on a publish script.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub script: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub shell: bool,
+    // Omission on edit keeps an existing target's policy. False explicitly clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub production: Option<bool>,
+}
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SshDeployment {
+    pub name: String,
+    pub target: SshTarget,
+}
+
+#[cfg(unix)]
+impl SshDeployment {
+    pub fn same_connection(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.target.host == other.target.host
+            && self.target.port == other.target.port
+            && self.target.user == other.target.user
+            && self.target.host_key == other.target.host_key
+            && self.target.shell == other.target.shell
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SshAccess {
+    pub read: bool,
+    pub upload: bool,
+    pub command: bool,
+}
+
+impl SshAccess {
+    #[cfg(unix)]
+    pub fn any(self) -> bool {
+        self.read || self.upload || self.command
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
+struct SshGrant {
+    id: Uuid,
+    access: SshAccess,
+}
+
+/// The target identity changes when its connection changes. Each Bot receives its own
+/// approval identity so revocation followed by a grant cannot revive an old approval.
+type SshAccessByTarget = BTreeMap<Uuid, BTreeMap<String, SshGrant>>;
+
+#[cfg(unix)]
+pub struct SshKeyTarget<'a> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub key_id: &'a str,
+    pub key_title: &'a str,
+    pub id: Uuid,
+    pub deployment: &'a SshDeployment,
+    pub secret: &'a str,
+    pub grant: Option<(Uuid, SshAccess)>,
+}
+
+pub fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn provided_deployments<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<SshDeployment>>, D::Error> {
+    Vec::deserialize(deserializer).map(Some)
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Item {
+    kind: Kind,
+    title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    username: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    website: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    holder: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expiry: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    email: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    phone: Option<String>,
+    // An empty list keeps the key reserved for deployment. Omission preserves the
+    // saved list when, for example, an administrator rotates the private key.
+    #[serde(
+        default,
+        deserialize_with = "provided_deployments",
+        skip_serializing_if = "Option::is_none"
+    )]
+    ssh: Option<Vec<SshDeployment>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    public_key: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    ssh_grants: BTreeMap<String, Uuid>,
+    // Only existing saved entries can lack this field. They keep their previous Bot's access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ssh_access: Option<SshAccessByTarget>,
+}
+
+impl Item {
+    pub fn parse(body: &[u8]) -> Result<Self, ApiError> {
+        // A deserializer's error can include the input.
+        let item: Self = serde_json::from_slice(body).map_err(|_| bad("保险箱项目格式无效"))?;
+        if !item.ssh_grants.is_empty() || item.public_key.is_some() || item.ssh_access.is_some() {
+            return Err(bad("保险箱项目格式无效"));
+        }
+        Ok(item)
+    }
+
+    pub fn parse_ordinary(body: &[u8]) -> Result<Self, ApiError> {
+        let item = Self::parse(body)?;
+        if item.ssh.is_some() {
+            return Err(bad("保险箱项目格式无效"));
+        }
+        Ok(item)
+    }
+
+    #[cfg(unix)]
+    pub fn parse_team_edit(body: &[u8]) -> Result<(Self, Option<Vec<SshDeployment>>), ApiError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Edit {
+            ssh_before: Option<Vec<SshDeployment>>,
+            #[serde(flatten)]
+            item: Item,
+        }
+        let Edit { ssh_before, item } =
+            serde_json::from_slice(body).map_err(|_| bad("保险箱项目格式无效"))?;
+        if item.ssh.is_some() != ssh_before.is_some()
+            || !item.ssh_grants.is_empty()
+            || item.public_key.is_some()
+            || item.ssh_access.is_some()
+        {
+            return Err(bad("保险箱项目格式无效"));
+        }
+        Ok((item, ssh_before))
+    }
+
+    pub fn secret(title: &str, value: &str) -> Self {
+        Self {
+            kind: Kind::Key,
+            title: title.to_owned(),
+            value: Some(value.to_owned()),
+            username: None,
+            website: None,
+            holder: None,
+            expiry: None,
+            email: None,
+            phone: None,
+            ssh: None,
+            public_key: None,
+            ssh_grants: BTreeMap::new(),
+            ssh_access: None,
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn reserve_private_deployment(&mut self) {
+        if self
+            .ordinary_secret()
+            .is_some_and(|value| crate::chat_secrets::private_key(value.as_bytes()))
+        {
+            self.ssh = Some(Vec::new());
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn deployment_key(title: &str, value: &str, targets: Vec<SshDeployment>) -> Self {
+        Self {
+            ssh: Some(targets),
+            ..Self::secret(title, value)
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn generated_deployment_key(title: &str, private: &str, public: String) -> Self {
+        Self {
+            public_key: Some(public),
+            ..Self::deployment_key(title, private, Vec::new())
+        }
+    }
+
+    pub fn checked(mut self, saved: Option<&Self>) -> Result<Self, ApiError> {
+        if let Some(saved) = saved {
+            if saved.kind != self.kind {
+                return Err(bad("不能更改保险箱项目的类型"));
+            }
+            if saved.public_key.is_some() && self.value.is_some() {
+                return Err(bad("请生成新的 SSH 部署密钥来轮换"));
+            }
+            self.value = self.value.or_else(|| saved.value.clone());
+            self.username = self.username.or_else(|| saved.username.clone());
+            self.website = self.website.or_else(|| saved.website.clone());
+            self.holder = self.holder.or_else(|| saved.holder.clone());
+            self.expiry = self.expiry.or_else(|| saved.expiry.clone());
+            self.email = self.email.or_else(|| saved.email.clone());
+            self.phone = self.phone.or_else(|| saved.phone.clone());
+            self.ssh = self.ssh.or_else(|| saved.ssh.clone());
+            self.public_key = saved.public_key.clone();
+        }
+        if self.ssh.is_some() && self.kind != Kind::Key {
+            return Err(bad("保险箱项目格式无效"));
+        }
+        // The SSH identity file writes each line with a newline.
+        let credential_changed = self.ssh.is_some()
+            && saved.is_some_and(|item| {
+                let current = self.value.as_deref().unwrap_or_default();
+                let previous = item.value.as_deref().unwrap_or_default();
+                !current.lines().eq(previous.lines())
+            });
+        self.ssh_grants.clear();
+        for deployment in self.ssh.iter_mut().flatten() {
+            deployment.name = deployment.name.trim().to_owned();
+            deployment.target.host_key = deployment.target.host_key.trim_end().to_owned();
+            if deployment.name.is_empty()
+                || deployment.name.chars().count() > 80
+                || deployment.name.chars().any(char::is_control)
+            {
+                return Err(bad("SSH 部署目标需要有效的名称"));
+            }
+            let prior = saved.and_then(|item| {
+                item.deployments()
+                    .iter()
+                    .find(|old| old.name == deployment.name)
+            });
+            deployment.target.production = deployment
+                .target
+                .production
+                .or_else(|| prior.and_then(|old| old.target.production))
+                .filter(|marked| *marked);
+            // A production approval also covers the saved credential.
+            let grant = saved
+                .filter(|item| {
+                    item.deployments().contains(deployment)
+                        && (deployment.target.production != Some(true) || !credential_changed)
+                })
+                .and_then(|item| item.ssh_grants.get(&deployment.name))
+                .copied()
+                .unwrap_or_else(Uuid::new_v4);
+            if self
+                .ssh_grants
+                .insert(deployment.name.clone(), grant)
+                .is_some()
+            {
+                return Err(bad("这个 Bot 已有同名 SSH 部署目标"));
+            }
+        }
+        self.title = self.title.trim().to_owned();
+        if self.title.is_empty()
+            || self.title.len() > 256
+            || self.title.chars().any(char::is_control)
+        {
+            return Err(bad("保险箱项目需要有效的名称"));
+        }
+        if self
+            .value
+            .as_ref()
+            .is_some_and(|value| value.len() > VALUE_LIMIT || value.contains('\0'))
+        {
+            return Err(bad("保险箱项目的值最多 64 KB"));
+        }
+        for field in [
+            &mut self.username,
+            &mut self.website,
+            &mut self.holder,
+            &mut self.expiry,
+            &mut self.email,
+            &mut self.phone,
+        ] {
+            if let Some(value) = field {
+                let value = value.trim();
+                if value.len() > 512 || value.chars().any(char::is_control) {
+                    return Err(bad("保险箱项目字段格式无效"));
+                }
+                *field = (!value.is_empty()).then(|| value.to_owned());
+            }
+        }
+        self.value = self.value.filter(|value| !value.trim().is_empty());
+        let login = self.username.is_some() || self.website.is_some();
+        let card = self.holder.is_some() || self.expiry.is_some();
+        let contact = self.email.is_some() || self.phone.is_some();
+        match self.kind {
+            Kind::Key if self.value.is_some() && !login && !card && !contact => {}
+            Kind::Login if (self.value.is_some() || login) && !card && !contact => {}
+            Kind::Card if !login && !contact => {
+                let number: String = self
+                    .value
+                    .as_deref()
+                    .unwrap_or_default()
+                    .chars()
+                    .filter(|c| !matches!(c, ' ' | '-' | '　'))
+                    .collect();
+                if !(12..=19).contains(&number.len()) || !number.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return Err(bad("卡号须为 12–19 位数字"));
+                }
+                self.value = Some(number);
+            }
+            Kind::Contact if contact && self.value.is_none() && !login && !card => {}
+            _ => return Err(bad("请填写此类保险箱项目对应的字段")),
+        }
+        let title_contains =
+            |raw: &str| self.title == raw || (raw.len() >= 8 && self.title.contains(raw));
+        let card_in_title = self.kind == Kind::Card
+            && self.value.as_ref().is_some_and(|number| {
+                self.title
+                    .chars()
+                    .filter(char::is_ascii_digit)
+                    .collect::<String>()
+                    .contains(number)
+            });
+        if card_in_title
+            || [&self.value, &self.email, &self.phone]
+                .into_iter()
+                .flatten()
+                .any(|value| title_contains(value))
+        {
+            return Err(bad("请勿将私密字段填在项目名称里"));
+        }
+        Ok(self)
+    }
+
+    fn summary(&self, id: &str) -> Value {
+        let subtitle = match self.kind {
+            Kind::Card => self.value.as_ref().map_or_else(String::new, |number| {
+                format!(
+                    "•••• {}",
+                    number
+                        .get(number.len().saturating_sub(4)..)
+                        .unwrap_or_default()
+                )
+            }),
+            Kind::Contact if self.email.is_some() && self.phone.is_some() => {
+                "••••@•••• · ••••".into()
+            }
+            Kind::Contact if self.email.is_some() => "••••@••••".into(),
+            Kind::Contact => "••••".into(),
+            Kind::Key | Kind::Login => String::new(),
+        };
+        let mut summary = json!({"id":id,"kind":self.kind,"title":self.title,"subtitle":subtitle});
+        if let Some(ssh) = &self.ssh {
+            summary["ssh"] = json!(ssh);
+        }
+        if let Some(public_key) = &self.public_key {
+            summary["public_key"] = json!(public_key);
+        }
+        summary
+    }
+
+    pub fn deployments(&self) -> &[SshDeployment] {
+        self.ssh.as_deref().unwrap_or_default()
+    }
+
+    #[cfg(unix)]
+    pub fn ssh_bindings_changed(&self, candidate: &Self) -> bool {
+        self.ssh_grants != candidate.ssh_grants
+    }
+
+    #[cfg(unix)]
+    fn access(&self, owner: &str) -> SshAccessByTarget {
+        self.ssh_access.clone().unwrap_or_else(|| {
+            self.deployments()
+                .iter()
+                .filter_map(|target| {
+                    let id = *self.ssh_grants.get(&target.name)?;
+                    let grant = SshGrant {
+                        id,
+                        access: SshAccess {
+                            read: true,
+                            upload: true,
+                            command: target.target.shell,
+                        },
+                    };
+                    Some((id, BTreeMap::from([(owner.to_owned(), grant)])))
+                })
+                .collect()
+        })
+    }
+
+    #[cfg(unix)]
+    fn target_grant(
+        &self,
+        owner: &str,
+        bot: &str,
+        id: Uuid,
+        target: &SshTarget,
+    ) -> Option<(Uuid, SshAccess)> {
+        let (grant, mut access) = if let Some(grants) = &self.ssh_access {
+            let grant = grants.get(&id)?.get(bot)?;
+            (grant.id, grant.access)
+        } else if owner == bot {
+            (
+                id,
+                SshAccess {
+                    read: true,
+                    upload: true,
+                    command: target.shell,
+                },
+            )
+        } else {
+            return None;
+        };
+        access.command &= target.shell;
+        access.any().then_some((grant, access))
+    }
+
+    #[cfg(unix)]
+    pub fn generated_for(&self, title: &str) -> bool {
+        self.public_key.is_some() && self.title == title
+    }
+
+    pub fn key_title(&self) -> Option<&str> {
+        (self.kind == Kind::Key).then_some(self.title.as_str())
+    }
+
+    pub fn ordinary_secret(&self) -> Option<&str> {
+        if self.ssh.is_some() {
+            return None;
+        }
+        self.key_title()?;
+        self.value.as_deref()
+    }
+
+    #[cfg(unix)]
+    pub fn deployment_secret(&self) -> Option<&str> {
+        self.ssh.as_ref()?;
+        self.value.as_deref()
+    }
+}
+
+fn unavailable() -> ApiError {
+    ApiError(StatusCode::INTERNAL_SERVER_ERROR, "保险箱暂不可用".into())
+}
+
+pub fn id(raw: &str) -> Result<String, ApiError> {
+    let parsed = Uuid::try_parse(raw).map_err(|_| bad("保险箱项目编号无效"))?;
+    Ok(parsed.simple().to_string())
+}
+
+pub fn path_is_personal(path: &str) -> bool {
+    path == ROUTE
+        || path
+            .strip_prefix(ROUTE)
+            .is_some_and(|tail| tail.starts_with('/'))
+}
+
+type Items = BTreeMap<String, BTreeMap<String, Item>>;
+
+/// Open and modify the store while holding its workbench or entry database lock.
+pub struct Vault {
+    base: PathBuf,
+    domain: &'static str,
+    items: Items,
+}
+
+impl Vault {
+    pub fn open_personal(data: &FsPath) -> Result<Self, ApiError> {
+        Self::open(personal_path(data), PERSONAL_DOMAIN)
+    }
+
+    /// Prepare the authenticated payload using the destination key before replacing local data.
+    pub fn prepare_personal_restore(
+        mut self,
+        data: &FsPath,
+    ) -> Result<tempfile::NamedTempFile, ApiError> {
+        self.base = personal_path(data);
+        self.prepare_payload()
+    }
+
+    pub fn open(base: PathBuf, domain: &'static str) -> Result<Self, ApiError> {
+        let mut store = Self {
+            base,
+            domain,
+            items: BTreeMap::new(),
+        };
+        let mut sealed = match fs::read(store.base.with_extension("bin")) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(store),
+            Err(_) => return Err(unavailable()),
+        };
+        if sealed.len() < NONCE_LEN {
+            return Err(unavailable());
+        }
+        let (nonce, contents) = sealed.split_at_mut(NONCE_LEN);
+        let nonce = Nonce::try_assume_unique_for_key(nonce).map_err(|_| unavailable())?;
+        let contents = store
+            .key(false)?
+            .open_in_place(nonce, Aad::from(domain.as_bytes()), contents)
+            .map_err(|_| unavailable())?;
+        store.items = serde_json::from_slice(contents).map_err(|_| unavailable())?;
+        Ok(store)
+    }
+
+    fn key(&self, create: bool) -> Result<LessSafeKey, ApiError> {
+        let path = self.base.with_extension("key");
+        let bytes: [u8; 32] = match fs::read(&path) {
+            Ok(bytes) => bytes.try_into().map_err(|_| unavailable())?,
+            Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
+                let mut bytes = [0; 32];
+                SystemRandom::new()
+                    .fill(&mut bytes)
+                    .map_err(|_| unavailable())?;
+                let mut file =
+                    tempfile::NamedTempFile::new_in(path.parent().ok_or_else(unavailable)?)
+                        .map_err(|_| unavailable())?;
+                file.write_all(&bytes)
+                    .and_then(|()| file.as_file().sync_all())
+                    .map_err(|_| unavailable())?;
+                file.persist_noclobber(&path).map_err(|_| unavailable())?;
+                #[cfg(unix)]
+                fs::File::open(path.parent().ok_or_else(unavailable)?)
+                    .and_then(|dir| dir.sync_all())
+                    .map_err(|_| unavailable())?;
+                bytes
+            }
+            Err(_) => return Err(unavailable()),
+        };
+        Ok(LessSafeKey::new(
+            UnboundKey::new(&AES_256_GCM, &bytes).map_err(|_| unavailable())?,
+        ))
+    }
+
+    fn persist(&self) -> Result<(), ApiError> {
+        self.prepare_payload()?
+            .persist(self.base.with_extension("bin"))
+            .map_err(|_| unavailable())?;
+        Ok(())
+    }
+
+    fn prepare_payload(&self) -> Result<tempfile::NamedTempFile, ApiError> {
+        let mut sealed = serde_json::to_vec(&self.items).map_err(|_| unavailable())?;
+        let mut nonce = [0; NONCE_LEN];
+        SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| unavailable())?;
+        self.key(true)?
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(self.domain.as_bytes()),
+                &mut sealed,
+            )
+            .map_err(|_| unavailable())?;
+        let path = self.base.with_extension("bin");
+        let mut file = tempfile::NamedTempFile::new_in(path.parent().ok_or_else(unavailable)?)
+            .map_err(|_| unavailable())?;
+        file.write_all(&nonce)
+            .and_then(|()| file.write_all(&sealed))
+            .and_then(|()| file.as_file().sync_all())
+            .map_err(|_| unavailable())?;
+        Ok(file)
+    }
+
+    pub fn list(&self, owner: &str) -> Vec<Value> {
+        self.items
+            .get(owner)
+            .into_iter()
+            .flatten()
+            .map(|(id, item)| {
+                let summary = item.summary(id);
+                #[cfg(unix)]
+                if item.ssh.is_some() {
+                    let mut summary = summary;
+                    let access = item.access(owner);
+                    summary["ssh_authorizations"] = json!(item
+                        .deployments()
+                        .iter()
+                        .filter_map(|deployment| {
+                            let target = item.ssh_grants.get(&deployment.name)?;
+                            let bots = access.get(target);
+                            Some((
+                                &deployment.name,
+                                bots.into_iter()
+                                    .flat_map(|bots| bots.keys())
+                                    .collect::<Vec<_>>(),
+                            ))
+                        })
+                        .collect::<BTreeMap<_, _>>());
+                    return summary;
+                }
+                summary
+            })
+            .collect()
+    }
+
+    pub fn detail(&self, owner: &str, id: &str) -> Result<Response, ApiError> {
+        let item = self
+            .item(owner, id)
+            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "没有这个保险箱项目".into()))?;
+        let mut item = if item.ssh.is_some() {
+            item.summary(id)
+        } else {
+            serde_json::to_value(item).map_err(|_| unavailable())?
+        };
+        item["id"] = json!(id);
+        Ok((
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({"item":item})),
+        )
+            .into_response())
+    }
+
+    pub fn item(&self, owner: &str, id: &str) -> Option<&Item> {
+        self.items.get(owner)?.get(id)
+    }
+
+    #[cfg(unix)]
+    pub fn keys(&self, owner: &str) -> impl Iterator<Item = (&str, &str, &str)> {
+        self.items
+            .get(owner)
+            .into_iter()
+            .flatten()
+            .filter_map(|(id, item)| Some((id.as_str(), item.key_title()?, item.value.as_deref()?)))
+    }
+
+    pub fn run_keys(&self, owner: &str) -> impl Iterator<Item = (&str, &str)> {
+        self.items
+            .get(owner)
+            .into_iter()
+            .flat_map(|items| items.values())
+            .filter_map(|item| Some((item.key_title()?, item.ordinary_secret()?)))
+    }
+
+    #[cfg(unix)]
+    pub fn ssh_key(&self, owner: &str, id: &str) -> Option<&str> {
+        self.items.get(owner)?.get(id)?.deployment_secret()
+    }
+
+    #[cfg(unix)]
+    pub fn check_deployment_edit(
+        &self,
+        owner: &str,
+        id: &str,
+        before: &[SshDeployment],
+    ) -> Result<(), ApiError> {
+        let current = self
+            .items
+            .get(owner)
+            .and_then(|items| items.get(id))
+            .map_or(&[][..], Item::deployments);
+        if current.len() != before.len()
+            || !current.iter().zip(before).all(|(a, b)| {
+                a.same_connection(b)
+                    && (a.target.production == Some(true)) == (b.target.production == Some(true))
+            })
+        {
+            return Err(crate::conflict(
+                "SSH 部署目标已被修改，请重新打开密钥后保存",
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    pub fn deployments(
+        &self,
+        owner: &str,
+    ) -> impl Iterator<Item = (&str, Uuid, &SshDeployment, &str)> {
+        self.items
+            .get(owner)
+            .into_iter()
+            .flatten()
+            .flat_map(|(id, item)| {
+                item.deployments().iter().filter_map(move |deployment| {
+                    Some((
+                        id.as_str(),
+                        *item.ssh_grants.get(&deployment.name)?,
+                        deployment,
+                        item.value.as_deref()?,
+                    ))
+                })
+            })
+    }
+
+    #[cfg(unix)]
+    pub fn ssh_targets<'a>(&'a self, bot: &'a str) -> impl Iterator<Item = SshKeyTarget<'a>> + 'a {
+        self.items.get(bot).into_iter().flat_map(move |items| {
+            #[cfg(any(test, feature = "test-support"))]
+            let entries = items.iter();
+            #[cfg(not(any(test, feature = "test-support")))]
+            let entries = items.values().map(|item| ((), item));
+            entries.flat_map(move |(_key_id, item)| {
+                item.deployments().iter().filter_map(move |deployment| {
+                    let id = *item.ssh_grants.get(&deployment.name)?;
+                    Some(SshKeyTarget {
+                        #[cfg(any(test, feature = "test-support"))]
+                        key_id: _key_id,
+                        key_title: &item.title,
+                        id,
+                        deployment,
+                        secret: item.deployment_secret()?,
+                        grant: item.target_grant(bot, bot, id, &deployment.target),
+                    })
+                })
+            })
+        })
+    }
+
+    #[cfg(unix)]
+    pub fn set_ssh_access(
+        &mut self,
+        bot: &str,
+        target: Uuid,
+        access: SshAccess,
+    ) -> Result<bool, ApiError> {
+        let (name, current, can_command) = self
+            .ssh_targets(bot)
+            .find(|entry| entry.id == target)
+            .map(|entry| {
+                (
+                    entry.deployment.name.as_str(),
+                    entry.grant.map(|(_, access)| access).unwrap_or_default(),
+                    entry.deployment.target.shell,
+                )
+            })
+            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "找不到这个 SSH 部署目标".into()))?;
+        if access.command && !can_command {
+            return Err(bad("这个连接只允许 SFTP 文件操作。"));
+        }
+        if access == current {
+            return Ok(false);
+        }
+        if access.any()
+            && self.ssh_targets(bot).any(|entry| {
+                entry.id != target && entry.grant.is_some() && entry.deployment.name == name
+            })
+        {
+            return Err(crate::conflict("这个 Bot 已有同名 SSH 部署目标"));
+        }
+        let item = self
+            .items
+            .get_mut(bot)
+            .and_then(|items| {
+                items
+                    .values_mut()
+                    .find(|item| item.ssh_grants.values().any(|id| *id == target))
+            })
+            .ok_or_else(unavailable)?;
+        let mut grants = item.access(bot);
+        let by_bot = grants.entry(target).or_default();
+        if access.any() {
+            by_bot.insert(
+                bot.to_owned(),
+                SshGrant {
+                    id: Uuid::new_v4(),
+                    access,
+                },
+            );
+        } else {
+            by_bot.remove(bot);
+        }
+        grants.retain(|_, grants| !grants.is_empty());
+        item.ssh_access = Some(grants);
+        self.persist()?;
+        Ok(true)
+    }
+
+    pub fn put(
+        &mut self,
+        owner: &str,
+        id: &str,
+        item: Item,
+        validate: impl FnOnce(&Item, Option<&Item>) -> Result<(), ApiError>,
+    ) -> Result<(), ApiError> {
+        let saved = self.items.get(owner).and_then(|items| items.get(id));
+        #[allow(unused_mut)]
+        let mut item = item.checked(saved)?;
+        #[cfg(unix)]
+        if !item.deployments().is_empty() {
+            let mut access = saved.map_or_else(BTreeMap::new, |saved| saved.access(owner));
+            if let Some(saved) = saved {
+                for deployment in item.deployments() {
+                    let binding = item.ssh_grants[&deployment.name];
+                    // A policy change or production key rotation invalidates approvals
+                    // while keeping the Bots already authorized for this connection.
+                    let prior = saved.deployments().iter().find(|prior| {
+                        prior.same_connection(deployment)
+                            && prior.target.script == deployment.target.script
+                    });
+                    let Some(previous) = prior
+                        .and_then(|prior| saved.ssh_grants.get(&prior.name))
+                        .filter(|previous| **previous != binding)
+                    else {
+                        continue;
+                    };
+                    if let Some(mut grants) = access.remove(previous) {
+                        for grant in grants.values_mut() {
+                            grant.id = Uuid::new_v4();
+                        }
+                        access.insert(binding, grants);
+                    }
+                }
+            }
+            access.retain(|target, _| item.ssh_grants.values().any(|id| id == target));
+            item.ssh_access = Some(access);
+        }
+        validate(&item, saved)?;
+        if saved == Some(&item) {
+            return Ok(());
+        }
+        self.store(owner, id, item)
+    }
+
+    #[cfg(unix)]
+    pub fn put_imported_ssh(
+        &mut self,
+        bot: &str,
+        id: &str,
+        item: Item,
+        access: SshAccess,
+    ) -> Result<(), ApiError> {
+        if self.item(bot, id).is_some() {
+            return Err(crate::conflict("这个保险箱项目已存在"));
+        }
+        let mut item = item.checked(None)?;
+        let [deployment] = item.deployments() else {
+            return Err(bad("保险箱项目格式无效"));
+        };
+        if access.command && !deployment.target.shell {
+            return Err(bad("这个连接只允许 SFTP 文件操作。"));
+        }
+        if self
+            .ssh_targets(bot)
+            .any(|target| target.grant.is_some() && target.deployment.name == deployment.name)
+        {
+            return Err(crate::conflict("这个 Bot 已有同名 SSH 部署目标"));
+        }
+        let binding = item.ssh_grants[&deployment.name];
+        item.ssh_access = Some(BTreeMap::from([(
+            binding,
+            BTreeMap::from([(
+                bot.to_owned(),
+                SshGrant {
+                    id: Uuid::new_v4(),
+                    access,
+                },
+            )]),
+        )]));
+        self.store(bot, id, item)
+    }
+
+    fn store(&mut self, owner: &str, id: &str, item: Item) -> Result<(), ApiError> {
+        self.items
+            .entry(owner.to_owned())
+            .or_default()
+            .insert(id.to_owned(), item);
+        self.persist()
+    }
+
+    pub fn insert_card_key(
+        &mut self,
+        owner: &str,
+        raw_id: &str,
+        item: Item,
+        validate: impl FnOnce(&Item) -> Result<(), ApiError>,
+    ) -> Result<bool, ApiError> {
+        let id = id(raw_id)?;
+        let item = item.checked(None)?;
+        if let Some(saved) = self.items.get(owner).and_then(|items| items.get(&id)) {
+            if saved == &item {
+                return Ok(false);
+            }
+            return Err(crate::conflict("保险箱已有此项目"));
+        }
+        self.put(owner, &id, item, |item, _| validate(item))?;
+        Ok(true)
+    }
+
+    fn check_key_name(&self, scope: &str, id: &str, item: &Item) -> Result<(), ApiError> {
+        if item.kind == Kind::Key
+            && self.items.get(scope).is_some_and(|items| {
+                items.iter().any(|(other, value)| {
+                    other != id
+                        && value.kind == Kind::Key
+                        && value.title.eq_ignore_ascii_case(item.title.trim())
+                })
+            })
+        {
+            return Err(crate::conflict("这个 Bot 已有同名密钥"));
+        }
+        Ok(())
+    }
+
+    /// Only a historical answered card can link an account item to a specific workspace copy.
+    fn consolidate_card_keys(
+        &mut self,
+        a: &App,
+        db: &rusqlite::Connection,
+        account: &str,
+        only_bot: Option<&str>,
+    ) -> Result<(), ApiError> {
+        let bots: std::collections::BTreeSet<_> = personal_bots(db, only_bot)?
+            .into_iter()
+            .map(|(bot, _)| bot)
+            .collect();
+        if !self.items.contains_key(account)
+            && !bots
+                .iter()
+                .any(|bot| self.items.contains_key(&bot_scope(account, bot)))
+        {
+            return Ok(());
+        }
+        let mut query = db.prepare(
+            "SELECT action.id,action.bot_id,context.project,
+                    json_extract(action.request,'$.body.questions[0].secret')
+             FROM connector_actions action JOIN task_context context ON context.task_id=action.task_id
+             WHERE action.connector=?1 AND action.status='answered'
+               AND json_type(action.request,'$.body.questions[0].secret')='text'
+               AND (?2 IS NULL OR action.bot_id=?2) ORDER BY action.rowid DESC",
+        )?;
+        let mut rows = query.query(rusqlite::params![crate::approvals::QUESTION, only_bot])?;
+        let mut changed = false;
+        let mut copies = Vec::new();
+        while let Some(row) = rows.next()? {
+            let Ok(key) = id(&row.get::<_, String>(0)?) else {
+                continue;
+            };
+            let bot: String = row.get(1)?;
+            let project: String = row.get(2)?;
+            let name: String = row.get(3)?;
+            if project.is_empty() || !bots.contains(&bot) || !valid_key_name(&name) {
+                continue;
+            }
+            let scope = bot_scope(account, &bot);
+            let already_bound = self.item(&scope, &key).is_some();
+            let Some(item) = self
+                .item(&scope, &key)
+                .or_else(|| self.item(account, &key))
+                .filter(|item| item.kind == Kind::Key && item.title == name)
+                .cloned()
+            else {
+                continue;
+            };
+            let Some(value) = item.value.as_deref() else {
+                continue;
+            };
+            if a.hooks.policy().in_team(a)
+                && FsPath::new(&project).try_exists().unwrap_or(true)
+                && a.hooks
+                    .execution()
+                    .bot_of(a, FsPath::new(&project))
+                    .ok()
+                    .as_ref()
+                    != Some(&bot)
+            {
+                return Err(bad("无法核对工作目录里的旧密钥"));
+            }
+            if !crate::upgrade::has_matching_value(&project, &name, value)
+                .map_err(|_| bad("无法核对工作目录里的旧密钥"))?
+            {
+                continue;
+            }
+            if !already_bound {
+                if self.check_key_name(&scope, &key, &item).is_err() {
+                    continue;
+                }
+                self.items.get_mut(account).unwrap().remove(&key);
+                self.items
+                    .entry(scope)
+                    .or_default()
+                    .insert(key, item.clone());
+                changed = true;
+            }
+            copies.push((project, name, value.to_owned()));
+        }
+        // If interrupted, the same card and its now-bound value still identify the copy.
+        if changed {
+            self.persist()?;
+        }
+        for (project, name, value) in copies {
+            crate::upgrade::remove_matching_value(a, &project, &name, &value)
+                .map_err(|_| bad("无法移除工作目录里的旧密钥"))?;
+        }
+        Ok(())
+    }
+
+    pub fn remove(&mut self, owner: &str, id: &str) -> Result<(), ApiError> {
+        if let Some(items) = self.items.get_mut(owner) {
+            if items.remove(id).is_some() {
+                if items.is_empty() {
+                    self.items.remove(owner);
+                }
+                self.persist()?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    pub fn remove_owner(&mut self, owner: &str) -> Result<(), ApiError> {
+        let mut changed = self.items.remove(owner).is_some();
+        for item in self.items.values_mut().flat_map(|items| items.values_mut()) {
+            if let Some(targets) = &mut item.ssh_access {
+                for grants in targets.values_mut() {
+                    changed |= grants.remove(owner).is_some();
+                }
+                targets.retain(|_, grants| !grants.is_empty());
+            }
+        }
+        if changed {
+            self.persist()?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    pub fn erase(base: PathBuf) -> Result<(), ApiError> {
+        for ext in ["bin", "key"] {
+            match fs::remove_file(base.with_extension(ext)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => return Err(unavailable()),
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn personal_owner(a: &App) -> Result<String, ApiError> {
+    if a.hooks.policy().shared(a) {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "不能打开其他账号的保险箱".into(),
+        ));
+    }
+    a.hooks.lifecycle().personal_vault_owner(a)
+}
+
+fn personal(a: &App) -> Result<String, ApiError> {
+    personal_owner(a)
+}
+
+fn owner(a: &App, headers: &HeaderMap) -> Result<String, ApiError> {
+    if a.hooks.policy().workbench_guest(a, headers) == Some(true) {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "不能打开其他账号的保险箱".into(),
+        ));
+    }
+    personal(a)
+}
+
+fn store(a: &App) -> Result<Vault, ApiError> {
+    Vault::open_personal(&a.data_dir())
+}
+
+/// The approval handler holds the workbench DB lock for the save and any rollback.
+pub fn save_key_for_bot(
+    a: &App,
+    c: &rusqlite::Connection,
+    owner: &str,
+    bot: &str,
+    raw_id: &str,
+    title: &str,
+    value: &str,
+) -> Result<bool, ApiError> {
+    if personal(a)? != owner || (!a.hooks.policy().in_team(a) && owner.starts_with("team:")) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "保险箱账号已切换".into()));
+    }
+    require_personal_bot(c, bot)?;
+    let scope = bot_scope(owner, bot);
+    let mut vault = store(a)?;
+    vault.consolidate_card_keys(a, c, owner, Some(bot))?;
+    let id = id(raw_id)?;
+    let item = Item::secret(title, value);
+    vault.check_key_name(&scope, &id, &item)?;
+    let inserted = vault.insert_card_key(&scope, &id, item, |_| Ok(()))?;
+    a.warm_pool.evict_all();
+    Ok(inserted)
+}
+
+pub fn remove_saved_key(a: &App, owner: &str, bot: &str, raw_id: &str) -> Result<(), ApiError> {
+    store(a)?.remove(&bot_scope(owner, bot), &id(raw_id)?)
+}
+
+pub fn personal_task_authorized(c: &rusqlite::Connection, task: &str) -> rusqlite::Result<bool> {
+    let lineage = crate::fleet::lineage(c, task)?;
+    if lineage.is_empty() {
+        return Ok(false);
+    }
+    for (task, _) in lineage {
+        if crate::default_policy_hooks().workbench_guest_for_task(c, &task)? != Some(false) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub fn bot_keys(a: &App, bot: &str, task: &str) -> Result<BTreeMap<String, String>, ApiError> {
+    let Ok(owner) = personal_owner(a) else {
+        return Ok(BTreeMap::new());
+    };
+    if !a.hooks.policy().in_team(a) && owner.starts_with("team:") {
+        return Ok(BTreeMap::new());
+    }
+    let db = a.db();
+    if crate::task_bot(&db, task)?.as_deref() != Some(bot)
+        || personal_bots(&db, Some(bot))?.is_empty()
+    {
+        return Ok(BTreeMap::new());
+    }
+    let mut vault = store(a)?;
+    vault.consolidate_card_keys(a, &db, &owner, Some(bot))?;
+    if a.hooks.policy().in_team(a) && !personal_task_authorized(&db, task)? {
+        return Ok(BTreeMap::new());
+    }
+    // Older scoped vaults allowed duplicate titles. Never choose between ambiguous filenames.
+    let mut names = BTreeMap::new();
+    for (name, value) in vault.run_keys(&bot_scope(&owner, bot)) {
+        if valid_key_name(name) {
+            names
+                .entry(name.to_ascii_lowercase())
+                .and_modify(|key| *key = None)
+                .or_insert_with(|| Some((name.to_owned(), value.to_owned())));
+        }
+    }
+    Ok(names.into_values().flatten().collect())
+}
+
+pub fn valid_key_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    name.len() <= 64
+        && bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// Write the authorized keys to this run's own directory. Sandboxed runs mount it read-only.
+pub fn stage_keys(
+    dir: &FsPath,
+    keys: &BTreeMap<String, String>,
+    sandbox_group: bool,
+) -> io::Result<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(
+        &mut fs::DirBuilder::new(),
+        if sandbox_group { 0o750 } else { 0o700 },
+    )
+    .create(dir)?;
+    #[cfg(windows)]
+    {
+        let _ = sandbox_group;
+        fs::create_dir(dir)?;
+    }
+    for (name, value) in keys {
+        if !valid_key_name(name) {
+            return Err(io::Error::other("Invalid vault key name"));
+        }
+        let path = dir.join(name);
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .mode(if sandbox_group { 0o440 } else { 0o400 })
+                .write(true)
+                .create_new(true)
+                .open(&path)?
+        };
+        #[cfg(windows)]
+        let mut file = crate::upgrade::create_private_file(&path)?;
+        file.write_all(value.as_bytes())?;
+    }
+    Ok(())
+}
+
+pub fn routes() -> Router<App> {
+    Router::new()
+        .route(ROUTE, get(list))
+        .route(
+            "/api/vault/{id}",
+            put(save)
+                .get(detail)
+                .delete(remove)
+                .layer(DefaultBodyLimit::max(BODY_LIMIT)),
+        )
+        .route(
+            "/api/vault/bots/{bot}/items/{id}",
+            put(save_bot_item)
+                .get(bot_item_detail)
+                .delete(remove_bot_item)
+                .layer(DefaultBodyLimit::max(BODY_LIMIT)),
+        )
+}
+
+// The workbench database belongs to the current account's Bot list. A grouped conversation
+// has no credentials of its own, and a deleted or built-in Bot must not have a writable vault.
+fn personal_bots(
+    c: &rusqlite::Connection,
+    bot: Option<&str>,
+) -> rusqlite::Result<Vec<(String, String)>> {
+    let special = crate::cat::id(c)?;
+    let mut statement = c.prepare(
+        "SELECT b.id,b.name FROM bots b LEFT JOIN bot_metadata m ON m.bot_id=b.id
+         WHERE m.deleted_at IS NULL AND (?1 IS NULL OR b.id=?1) AND b.provider<>?2
+           AND (?3 IS NULL OR b.id<>?3) ORDER BY b.created_at,b.rowid",
+    )?;
+    let rows = statement.query_map(
+        rusqlite::params![bot, crate::rooms::PROVIDER, special],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    rows.collect()
+}
+
+fn bot_scope(account: &str, bot: &str) -> String {
+    // Prefix with a NUL to keep these keys separate from the existing account keys.
+    // Length-prefix the account so different account/Bot pairs cannot share a key.
+    format!("\0{}:{account}{bot}", account.len())
+}
+
+fn require_personal_bot(c: &rusqlite::Connection, bot: &str) -> Result<(), ApiError> {
+    if personal_bots(c, Some(bot))?.is_empty() {
+        return Err(ApiError(StatusCode::NOT_FOUND, "找不到这个 Bot".into()));
+    }
+    Ok(())
+}
+
+fn bot_owner(
+    a: &App,
+    c: &rusqlite::Connection,
+    headers: &HeaderMap,
+    bot: &str,
+) -> Result<String, ApiError> {
+    let account = owner(a, headers)?;
+    if !a.hooks.policy().in_team(a) && account.starts_with("team:") {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "不能打开其他账号的保险箱".into(),
+        ));
+    }
+    require_personal_bot(c, bot)?;
+    Ok(bot_scope(&account, bot))
+}
+
+pub async fn list(State(a): State<App>, headers: HeaderMap) -> ApiResult {
+    let c = a.db();
+    let owner = owner(&a, &headers)?;
+    let mut vault = store(&a)?;
+    if a.hooks.policy().in_team(&a) || !owner.starts_with("team:") {
+        vault.consolidate_card_keys(&a, &c, &owner, None)?;
+    }
+    let bots: Vec<_> = if !a.hooks.policy().in_team(&a) && owner.starts_with("team:") {
+        Vec::new()
+    } else {
+        personal_bots(&c, None)?
+        .into_iter()
+        .map(|(bot, name)| {
+            json!({"id":bot,"name":name,"items":vault.list(&bot_scope(&owner, &bot))})
+        })
+        .collect()
+    };
+    Ok(Json(json!({"items":vault.list(&owner),"bots":bots})))
+}
+
+async fn bot_item_detail(
+    State(a): State<App>,
+    headers: HeaderMap,
+    Path((bot, raw_id)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let c = a.db();
+    let owner = bot_owner(&a, &c, &headers, &bot)?;
+    store(&a)?.detail(&owner, &id(&raw_id)?)
+}
+
+async fn save_bot_item(
+    State(a): State<App>,
+    headers: HeaderMap,
+    Path((bot, raw_id)): Path<(String, String)>,
+    body: Bytes,
+) -> ApiResult {
+    let c = a.db();
+    let owner = bot_owner(&a, &c, &headers, &bot)?;
+    let item = Item::parse_ordinary(&body)?;
+    let id = id(&raw_id)?;
+    let mut vault = store(&a)?;
+    vault.consolidate_card_keys(&a, &c, &personal(&a)?, Some(&bot))?;
+    vault.check_key_name(&owner, &id, &item)?;
+    vault.put(&owner, &id, item, |_, _| Ok(()))?;
+    drop(c);
+    a.warm_pool.evict_all();
+    Ok(Json(json!({"ok":true})))
+}
+
+async fn remove_bot_item(
+    State(a): State<App>,
+    headers: HeaderMap,
+    Path((bot, raw_id)): Path<(String, String)>,
+) -> ApiResult {
+    let c = a.db();
+    let owner = bot_owner(&a, &c, &headers, &bot)?;
+    let mut vault = store(&a)?;
+    vault.consolidate_card_keys(&a, &c, &personal(&a)?, Some(&bot))?;
+    vault.remove(&owner, &id(&raw_id)?)?;
+    Ok(Json(json!({"ok":true})))
+}
+
+async fn detail(
+    State(a): State<App>,
+    headers: HeaderMap,
+    Path(raw_id): Path<String>,
+) -> Result<Response, ApiError> {
+    let _guard = a.db();
+    let owner = owner(&a, &headers)?;
+    store(&a)?.detail(&owner, &id(&raw_id)?)
+}
+
+async fn save(
+    State(a): State<App>,
+    headers: HeaderMap,
+    Path(raw_id): Path<String>,
+    body: Bytes,
+) -> ApiResult {
+    let c = a.db();
+    let owner = owner(&a, &headers)?;
+    let item = Item::parse_ordinary(&body)?;
+    let mut vault = store(&a)?;
+    vault.consolidate_card_keys(&a, &c, &owner, None)?;
+    vault.put(&owner, &id(&raw_id)?, item, |_, _| Ok(()))?;
+    drop(c);
+    a.warm_pool.evict_all();
+    Ok(Json(json!({"ok":true})))
+}
+
+async fn remove(State(a): State<App>, headers: HeaderMap, Path(raw_id): Path<String>) -> ApiResult {
+    let c = a.db();
+    let owner = owner(&a, &headers)?;
+    let mut vault = store(&a)?;
+    vault.consolidate_card_keys(&a, &c, &owner, None)?;
+    vault.remove(&owner, &id(&raw_id)?)?;
+    Ok(Json(json!({"ok":true})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        body::{to_bytes, Body},
+        http::{Method, Request},
+    };
+    use tower::ServiceExt as _;
+
+    const ID: &str = "a4b4267cc9d441b7b5781639939c5401";
+    const ROUTE_ID: &str = "/api/vault/a4b4267cc9d441b7b5781639939c5401";
+    const VALUE: &str = "synthetic-private-password";
+
+    fn login(a: &App, owner: &str) {
+        a.connectors
+            .store
+            .update("genmu", |entry| {
+                entry
+                    .fields
+                    .insert("refresh_token".into(), "synthetic".into());
+                entry.fields.insert("genmu_id".into(), owner.into());
+            })
+            .unwrap();
+    }
+
+    async fn request(
+        a: &App,
+        method: Method,
+        path: &str,
+        body: Value,
+        guest: Option<&str>,
+    ) -> (StatusCode, Value) {
+        let mut req = Request::builder().method(method.clone()).uri(path);
+        if let Some(guest) = guest {
+            req = req.header(crate::hooks::TEAM_USER_HEADER, guest);
+        }
+        let response = routes()
+            .with_state(a.clone())
+            .oneshot(req.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap();
+        if method == Method::GET && path != ROUTE && response.status() == StatusCode::OK {
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        }
+        let (parts, body) = response.into_parts();
+        let bytes = to_bytes(body, 4096).await.unwrap();
+        let body = serde_json::from_slice(&bytes).unwrap();
+        (parts.status, body)
+    }
+
+    fn bot_fixture(data: &FsPath) -> App {
+        let c = crate::Connection::open_in_memory().unwrap();
+        crate::init_db(&c).unwrap();
+        c.execute_batch(
+            "INSERT INTO bots(id,name,provider,project) VALUES
+             ('alpha','First Bot','codex','/fixture'),
+             ('beta','Second Bot','claude','/fixture'),
+             ('room','Group chat','room','/fixture'),
+             ('cat','Built-in cat','codex','/fixture');
+             INSERT INTO app_settings(key,value) VALUES('cat_bot','cat');",
+        )
+        .unwrap();
+        let mut app = crate::app(c);
+        app.data = std::sync::Arc::new(data.to_path_buf());
+        app
+    }
+
+    #[tokio::test]
+    async fn only_live_personal_bots_have_a_personal_bot_vault() {
+        let data = tempfile::tempdir().unwrap();
+        let a = bot_fixture(data.path());
+        login(&a, "gen11111111");
+        let item = json!({"kind":"login","title":"Vault item","value":VALUE});
+        let alpha = format!("/api/vault/bots/alpha/items/{ID}");
+        assert_eq!(
+            request(&a, Method::PUT, &alpha, item.clone(), None).await.0,
+            StatusCode::OK
+        );
+        a.db()
+            .execute(
+                "INSERT INTO bot_metadata(bot_id,deleted_at) VALUES('alpha','2026-12-04')",
+                [],
+            )
+            .unwrap();
+        for bot in ["alpha", "room", "cat", "missing"] {
+            let path = format!("/api/vault/bots/{bot}/items/{ID}");
+            for method in [Method::GET, Method::PUT, Method::DELETE] {
+                assert_eq!(
+                    request(&a, method, &path, item.clone(), None).await.0,
+                    StatusCode::NOT_FOUND,
+                    "{bot} must not have an accessible vault"
+                );
+            }
+        }
+        assert_eq!(
+            request(&a, Method::GET, ROUTE, Value::Null, None).await.1["bots"],
+            json!([{"id":"beta","name":"Second Bot","items":[]}])
+        );
+    }
+
+    #[test]
+    fn matching_old_card_copy_is_retracted_without_losing_other_values() {
+        let data = tempfile::tempdir().unwrap();
+        let a = bot_fixture(data.path());
+        login(&a, "gen11111111");
+        let account = personal(&a).unwrap();
+        let account = account.as_str();
+        let project = fs::canonicalize(data.path()).unwrap().join("workspace");
+        let private = project.join(".genmubot");
+        fs::create_dir_all(&private).unwrap();
+        fs::write(private.join(".gitignore"), "*\n").unwrap();
+        let legacy = "export API_KEY='synthetic-current'\nexport DESTINATION='synthetic-other'\n";
+        fs::write(private.join("secrets.env"), legacy).unwrap();
+        let id = {
+            let c = a.db();
+            c.execute("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('task','alpha','','done','fixture')", []).unwrap();
+            c.execute(
+                "INSERT OR REPLACE INTO task_context VALUES('task','codex',?1,0)",
+                [project.to_str().unwrap()],
+            )
+            .unwrap();
+            let card = crate::approvals::ask(&a, &c, "alpha", "task",
+                json!([{"question":"A fixture key","options":[],"multiple":false,"secret":"API_KEY"}])).unwrap();
+            let id = card["id"].as_str().unwrap();
+            c.execute(
+                "UPDATE connector_actions SET status='answered' WHERE id=?1",
+                [id],
+            )
+            .unwrap();
+            let key = super::id(id).unwrap();
+            let mut vault = store(&a).unwrap();
+            vault
+                .put(
+                    account,
+                    &key,
+                    Item::secret("API_KEY", "synthetic-current"),
+                    |_, _| Ok(()),
+                )
+                .unwrap();
+            key
+        };
+        assert_eq!(
+            bot_keys(&a, "alpha", "task").unwrap()["API_KEY"],
+            "synthetic-current"
+        );
+        assert_eq!(
+            fs::read_to_string(private.join("secrets.env")).unwrap(),
+            "export DESTINATION='synthetic-other'\n"
+        );
+        assert!(store(&a).unwrap().item(account, &id).is_none());
+        assert_eq!(
+            store(&a)
+                .unwrap()
+                .item(&bot_scope(account, "alpha"), &id)
+                .unwrap()
+                .value
+                .as_deref(),
+            Some("synthetic-current")
+        );
+        assert!(bot_keys(&a, "beta", "task").unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn saving_vault_secrets_evicts_idle_warm_pool_processes() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = bot_fixture(dir.path());
+        login(&a, "gen11111111");
+
+        // 1. PUT /api/vault/{id} (`save`) evicts idle warm processes.
+        let _pid1 = a.warm_pool.seed_for_test(dir.path()).await;
+        assert_eq!(a.warm_pool.len(), 1);
+        let item = json!({"kind":"login","title":"Account secret","value":VALUE});
+        assert_eq!(
+            request(&a, Method::PUT, ROUTE_ID, item, None).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(a.warm_pool.len(), 0);
+
+        // 2. PUT /api/vault/bots/{bot}/items/{id} (`save_bot_item`) evicts idle warm processes.
+        let _pid2 = a.warm_pool.seed_for_test(dir.path()).await;
+        assert_eq!(a.warm_pool.len(), 1);
+        let bot_path = format!("/api/vault/bots/alpha/items/{ID}");
+        let bot_item = json!({"kind":"key","title":"BOT_SECRET","value":VALUE});
+        assert_eq!(
+            request(&a, Method::PUT, &bot_path, bot_item, None).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(a.warm_pool.len(), 0);
+
+        // 3. `save_key_for_bot` (approval card secret save) evicts idle warm processes.
+        let _pid3 = a.warm_pool.seed_for_test(dir.path()).await;
+        assert_eq!(a.warm_pool.len(), 1);
+        let card_id = "917d73d4c8364129b7e110394467b485";
+        let owner = personal(&a).unwrap();
+        {
+            let c = a.db();
+            save_key_for_bot(&a, &c, &owner, "alpha", card_id, "CARD_KEY", VALUE).unwrap();
+        }
+        assert_eq!(a.warm_pool.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn oss_personal_vault_works_without_genmu_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = bot_fixture(dir.path());
+        let item =
+            json!({"kind":"login","title":"OSS Personal","value":VALUE,"username":"local-user"});
+        assert_eq!(
+            request(&a, Method::PUT, ROUTE_ID, item, None).await.0,
+            StatusCode::OK
+        );
+        let (status, listing) = request(&a, Method::GET, ROUTE, Value::Null, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(listing["items"][0]["title"], "OSS Personal");
+        assert_eq!(
+            request(&a, Method::GET, ROUTE_ID, Value::Null, None)
+                .await
+                .1["item"]["value"],
+            VALUE
+        );
+        let alpha = format!("/api/vault/bots/alpha/items/{ID}");
+        assert_eq!(
+            request(
+                &a,
+                Method::PUT,
+                &alpha,
+                json!({"kind":"key","title":"API_KEY","value":VALUE}),
+                None
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            request(&a, Method::GET, &alpha, Value::Null, None).await.1["item"]["value"],
+            VALUE
+        );
+        assert_eq!(
+            request(&a, Method::DELETE, &alpha, Value::Null, None)
+                .await
+                .0,
+            StatusCode::OK
+        );
+    }
+
+    mod multiline_secret_properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn multiline_secret_strategy() -> impl Strategy<Value = String> {
+            prop_oneof![
+                // PEM-like multiline private key blocks
+                "[A-Za-z0-9+/=]{12,48}".prop_map(|body| format!(
+                    "-----BEGIN PRIVATE KEY-----\n{body}\n{body}\n-----END PRIVATE KEY-----\n"
+                )),
+                // Arbitrary multiline UTF-8 with CRLF, quotes, leading/trailing spaces, Unicode
+                prop::collection::vec(
+                    prop_oneof![
+                        "[^\0]{1,24}",
+                        Just("  leading & trailing  ".to_owned()),
+                        Just("'single' and \"double\" quotes".to_owned()),
+                        Just("export FAKE='1'".to_owned()),
+                        Just("中文密钥🔑".to_owned()),
+                    ],
+                    1..=5,
+                )
+                .prop_flat_map(|lines| {
+                    prop_oneof![Just("\n"), Just("\r\n")].prop_map(move |sep| lines.join(sep))
+                })
+                .prop_filter("must contain non-whitespace", |s| !s.trim().is_empty()),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(64))]
+
+            #[test]
+            fn vault_multiline_secret_encrypts_and_roundtrips_byte_for_byte(
+                secret in multiline_secret_strategy(),
+            ) {
+                let dir = tempfile::tempdir().unwrap();
+                let title = "MULTILINE_PROP_KEY";
+                prop_assume!(secret != title && !title.contains(secret.as_str()));
+
+                let body = serde_json::to_vec(&json!({
+                    "kind": "key",
+                    "title": title,
+                    "value": secret,
+                }))
+                .unwrap();
+                let item = Item::parse_ordinary(&body).unwrap().checked(None).unwrap();
+
+                let mut vault = Vault::open_personal(dir.path()).unwrap();
+                vault
+                    .put("owner-1", ID, item, |_, _| Ok(()))
+                    .unwrap();
+                drop(vault);
+
+                let reopened = Vault::open_personal(dir.path()).unwrap();
+                let loaded = reopened.item("owner-1", ID).expect("saved vault item");
+                prop_assert_eq!(loaded.value.as_deref(), Some(secret.as_str()));
+                prop_assert_eq!(loaded.ordinary_secret(), Some(secret.as_str()));
+
+                // Metadata listing must never expose the secret value.
+                let listed = serde_json::to_string(&reopened.list("owner-1")).unwrap();
+                if secret.len() >= 8 {
+                    prop_assert!(!listed.contains(&secret));
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_targets_and_grants_are_strictly_isolated_per_bot() {
+        use base64::Engine as _;
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::open_personal(dir.path()).unwrap();
+        let mut host_key = vec![0, 0, 0, 11];
+        host_key.extend_from_slice(b"ssh-ed25519");
+        host_key.extend_from_slice(&[0, 0, 0, 32]);
+        host_key.extend_from_slice(&[7; 32]);
+        let host_key_b64 = base64::engine::general_purpose::STANDARD.encode(host_key);
+
+        let body = serde_json::to_vec(&json!({
+            "kind": "key",
+            "title": "BOT_A_KEY",
+            "value": "private-key-a",
+            "ssh": [{
+                "name": "prod-a",
+                "target": {
+                    "host": "a.example.invalid",
+                    "port": 22,
+                    "user": "deploy_a",
+                    "host_key": format!("ssh-ed25519 {host_key_b64}"),
+                    "shell": true
+                }
+            }]
+        }))
+        .unwrap();
+        let item = Item::parse(&body).unwrap().checked(None).unwrap();
+        vault.put("bot-a", ID, item, |_, _| Ok(())).unwrap();
+
+        // Bot A sees its own SSH server; Bot B must NEVER see or grant Bot A's SSH server.
+        let a_targets: Vec<_> = vault.ssh_targets("bot-a").collect();
+        assert_eq!(a_targets.len(), 1);
+        assert_eq!(a_targets[0].deployment.name, "prod-a");
+        let a_target_id = a_targets[0].id;
+
+        assert_eq!(vault.ssh_targets("bot-b").count(), 0);
+        let err = vault
+            .set_ssh_access(
+                "bot-b",
+                a_target_id,
+                SshAccess {
+                    read: true,
+                    upload: false,
+                    command: false,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+
+        // Bot A can grant itself access, and removing Bot A deletes the key completely.
+        assert!(vault
+            .set_ssh_access(
+                "bot-a",
+                a_target_id,
+                SshAccess {
+                    read: true,
+                    upload: true,
+                    command: true,
+                },
+            )
+            .unwrap());
+        vault.remove_owner("bot-a").unwrap();
+        assert_eq!(vault.ssh_targets("bot-a").count(), 0);
+        assert_eq!(vault.ssh_targets("bot-b").count(), 0);
+        assert!(vault.list("bot-b").is_empty());
+    }
+}

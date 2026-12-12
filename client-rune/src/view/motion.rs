@@ -1,0 +1,836 @@
+//! Desktop chat motion and the web aurora's independent 15 Hz step animations.
+use crate::model::State;
+use rune::{Curve, Easing, El, Live, Spring, SpringPair, Transition, Tx};
+use std::{
+    cell::{Cell, RefCell},
+    collections::{HashMap, HashSet, VecDeque},
+    time::Duration,
+};
+
+const MAX_ANCHORS: usize = 256;
+
+const HZ: f64 = 15.0;
+const STEPS: [u64; 2] = [540, 810];
+/// flow.css --ui-flow-time: 9s a loop, on the aurora's 15 Hz steps.
+const BAND_STEPS: u64 = 135;
+/// One band tile; the web's tile is the key's own width, so this is a typical key.
+pub(crate) const BAND_TILE: f32 = 160.0;
+
+/// How far the primary keys' light band has drifted: -BAND_TILE to 0, shared by every key on
+/// the UI thread.
+pub(crate) fn band() -> Live<[f32; 2]> {
+    thread_local!(static BAND: Live<[f32; 2]> = Live::new([0.0, 0.0]));
+    BAND.with(Live::clone)
+}
+pub(crate) const CONTROL_SPRING: Curve = Curve::tween(0.26, Easing::cubic(0.2, 1.12, 0.32, 1.0));
+
+#[derive(Default)]
+struct PageSlide {
+    previous: RefCell<Option<String>>,
+    switched: Cell<bool>,
+}
+
+impl PageSlide {
+    fn observe(&self, page: Option<&str>) {
+        let mut previous = self.previous.borrow_mut();
+        if previous.as_deref() != page {
+            // The first page of a newly opened surface needs no entrance.
+            self.switched.set(previous.is_some() && page.is_some());
+            *previous = page.map(str::to_owned);
+        }
+    }
+
+    fn transition(&self, reduced: bool) -> Transition {
+        if self.switched.get() && !reduced {
+            Transition::offset(0.0, 10.0)
+                .combined(Transition::opacity())
+                .springs(SpringPair::new(
+                    Spring::from_motion(0.32, 0.0),
+                    Spring::NONE,
+                ))
+        } else {
+            Transition::none()
+        }
+    }
+}
+
+#[derive(Default)]
+struct PinArrivals {
+    known: Option<HashSet<String>>,
+    incoming: HashSet<String>,
+    commit: u64,
+}
+
+#[derive(Default)]
+struct AnchorCache {
+    rects: HashMap<String, [f32; 4]>,
+    mounted: HashMap<String, u64>,
+    order: VecDeque<String>,
+    current_commit: u64,
+}
+
+pub struct MotionState {
+    pub offsets: [Live<[f32; 2]>; 2],
+    settings: PageSlide,
+    pins: RefCell<PinArrivals>,
+    width: Cell<f32>,
+    enabled: Cell<bool>,
+    reduced: Cell<bool>,
+    epoch: Option<f64>,
+    sampled: Option<(u64, u32)>,
+    scheduled: Option<u64>,
+    paused_at: Option<f64>,
+    glass: RefCell<HashMap<u32, f64>>,
+    glass_time: f64,
+    glass_paused: Option<f64>,
+    anchors: RefCell<AnchorCache>,
+}
+impl Default for MotionState {
+    fn default() -> Self {
+        Self {
+            offsets: [Live::new([0.0, 0.0]), Live::new([0.0, 0.0])],
+            settings: PageSlide::default(),
+            pins: RefCell::new(PinArrivals::default()),
+            width: Cell::new(0.0),
+            enabled: Cell::new(false),
+            reduced: Cell::new(false),
+            epoch: None,
+            sampled: None,
+            scheduled: None,
+            paused_at: None,
+            glass: RefCell::new(HashMap::new()),
+            glass_time: 0.0,
+            glass_paused: None,
+            anchors: RefCell::new(AnchorCache::default()),
+        }
+    }
+}
+impl MotionState {
+    pub(crate) fn anchor(&self, key: &str) -> Option<[f32; 4]> {
+        self.anchors.borrow().rects.get(key).copied()
+    }
+    /// Marks `key` as mounted in the current view commit so bounded eviction never drops live
+    /// chrome triggers (e.g. `settings-entry`, `new-bot`, `composer`) while unmounted scroll rows
+    /// churn past `MAX_ANCHORS`.
+    pub fn mark_mounted_anchor(&self, key: &str) {
+        let commit = rune::commit_generation();
+        let mut anchors = self.anchors.borrow_mut();
+        if commit > anchors.current_commit {
+            anchors.current_commit = commit;
+        }
+        anchors.mounted.insert(key.to_owned(), commit);
+    }
+    /// Marks `key` mounted for the current view commit and records its drawn rect when layout runs.
+    pub fn track_anchor(&self, el: El, key: impl Into<String>) -> El {
+        let key = key.into();
+        self.mark_mounted_anchor(&key);
+        el.on_drawn_layout_tx(move |s: &mut State, rect, tx| {
+            s.motion.record_anchor(&key, rect);
+            tx.live_only();
+        })
+    }
+    pub fn record_anchor(&self, key: &str, rect: [f32; 4]) {
+        if rect.iter().all(|v| v.is_finite()) && rect[2] > 0.0 && rect[3] > 0.0 {
+            let mut anchors = self.anchors.borrow_mut();
+            if anchors.rects.contains_key(key)
+                && let Some(pos) = anchors.order.iter().position(|k| k == key)
+            {
+                anchors.order.remove(pos);
+            }
+            anchors.order.push_back(key.to_owned());
+            anchors.rects.insert(key.to_owned(), rect);
+            let commit = anchors.current_commit;
+            while anchors.rects.len() > MAX_ANCHORS {
+                let Some(pos) = anchors.order.iter().position(|candidate| {
+                    if commit == 0 {
+                        !anchors.mounted.contains_key(candidate)
+                    } else {
+                        anchors
+                            .mounted
+                            .get(candidate)
+                            .is_none_or(|&seen| seen.saturating_add(1) < commit)
+                    }
+                }) else {
+                    break;
+                };
+                let Some(evicted) = anchors.order.remove(pos) else {
+                    break;
+                };
+                anchors.rects.remove(&evicted);
+                anchors.mounted.remove(&evicted);
+            }
+            if anchors.mounted.len() > MAX_ANCHORS * 2 && commit > 0 {
+                anchors
+                    .mounted
+                    .retain(|_, &mut seen| seen.saturating_add(1) >= commit);
+            }
+        }
+    }
+    pub fn observe(&self, width: f32, enabled: bool, reduced: bool) {
+        self.width.set(if width.is_finite() {
+            width.max(0.0)
+        } else {
+            0.0
+        });
+        self.enabled.set(enabled);
+        self.reduced.set(reduced);
+    }
+    pub fn reduced_motion(&self) -> bool {
+        self.reduced.get()
+    }
+    pub(crate) fn hover_glass(&self, id: u32, hovered: bool, tx: &mut Tx) {
+        if hovered {
+            self.glass.borrow_mut().entry(id).or_insert(self.glass_time);
+            tx.wake_after(Duration::ZERO);
+        } else {
+            self.glass.borrow_mut().remove(&id);
+        }
+    }
+    pub(crate) fn retain_glass(&self, mounted: &HashSet<u32>) {
+        self.glass.borrow_mut().retain(|id, _| mounted.contains(id));
+    }
+    /// Glass.css's six-second, 90-step edge. Reduced motion shows the resting edge.
+    pub(crate) fn glass_edge(&self, id: u32) -> [f32; 2] {
+        let Some(start) = self.glass.borrow().get(&id).copied() else {
+            return [0.0; 2];
+        };
+        if self.reduced.get() {
+            return [0.0, 1.0];
+        }
+        let elapsed = (self.glass_time - start).max(0.0);
+        [
+            ((elapsed * HZ).floor() % 90.0 / 90.0) as f32,
+            (elapsed / 0.26).min(1.0) as f32,
+        ]
+    }
+    // Flow always mounts the two Live-offset aurora sheets, including over a
+    // custom background. Their 15 Hz publication already requests paint; the
+    // compositor reads this clock without a second wake or a view commit.
+    fn step_glass(&mut self, now: f64, visible: bool) {
+        if !now.is_finite() {
+            return;
+        }
+        self.glass_time = now;
+        if !visible {
+            self.glass_paused.get_or_insert(now);
+            return;
+        }
+        if let Some(paused) = self.glass_paused.take() {
+            for started in self.glass.borrow_mut().values_mut() {
+                *started += (now - paused).max(0.0);
+            }
+        }
+    }
+    pub fn trigger_key(&self) -> String {
+        format!(
+            "aurora-clock-{}-{}-{}",
+            self.width.get().to_bits(),
+            self.enabled.get(),
+            self.reduced.get()
+        )
+    }
+    /// Publishes new offsets at CSS step boundaries. Returns only a newly needed wake.
+    fn step(&mut self, now: f64, visible: bool) -> Option<Duration> {
+        if !self.enabled.get() || self.reduced.get() || self.width.get() <= 0.0 {
+            self.epoch = None;
+            self.sampled = None;
+            self.scheduled = None;
+            self.paused_at = None;
+            for offset in &self.offsets {
+                offset.set([0.0, 0.0]);
+            }
+            band().set([0.0, 0.0]);
+            return None;
+        }
+        if !visible || !now.is_finite() {
+            if now.is_finite() {
+                self.paused_at.get_or_insert(now);
+            }
+            self.scheduled = None;
+            return None;
+        }
+        if let Some(paused) = self.paused_at.take()
+            && let Some(epoch) = self.epoch.as_mut()
+        {
+            *epoch += (now - paused).max(0.0);
+        }
+        let epoch = *self.epoch.get_or_insert(now);
+        let elapsed = (now - epoch).max(0.0);
+        let tick = (elapsed * HZ + 1e-8).floor() as u64;
+        let width = self.width.get();
+        if self.sampled != Some((tick, width.to_bits())) {
+            for (i, steps) in STEPS.iter().enumerate() {
+                let progress = (tick % steps) as f64 / *steps as f64;
+                self.offsets[i].set([((progress - 1.0) * f64::from(width) * 1.6) as f32, 0.0]);
+            }
+            let progress = (tick % BAND_STEPS) as f32 / BAND_STEPS as f32;
+            band().set([(progress - 1.0) * BAND_TILE, 0.0]);
+            self.sampled = Some((tick, width.to_bits()));
+        }
+        let next = tick.saturating_add(1);
+        if self.scheduled == Some(next) {
+            return None;
+        }
+        self.scheduled = Some(next);
+        Some(Duration::from_secs_f64(
+            ((next as f64 / HZ) - elapsed).max(0.000_001),
+        ))
+    }
+}
+
+pub(super) fn observe(s: &State, width: f32, reduced: bool) {
+    s.motion.observe(
+        width,
+        s.glass_mode == "flow" && (!s.fixture || s.boot["_rune_fixture_animation"] == true),
+        reduced,
+    );
+    if !s
+        .panel
+        .as_deref()
+        .is_some_and(super::panels::is_settings_page)
+    {
+        s.motion.settings.observe(None);
+    }
+}
+
+pub(super) fn settings_page(s: &State, page: &str, content: El, desktop: bool) -> El {
+    s.motion.settings.observe(desktop.then_some(page));
+    if desktop {
+        content
+            .key(format!("settings-page-{page}"))
+            .transition(s.motion.settings.transition(s.motion.reduced.get()))
+    } else {
+        content
+    }
+}
+
+pub(super) fn clear_pins(s: &State) {
+    s.motion.pins.replace(PinArrivals::default());
+}
+
+pub(super) fn observe_pins<'a>(s: &State, ids: impl Iterator<Item = &'a str> + Clone) {
+    let mut pins = s.motion.pins.borrow_mut();
+    let commit = rune::commit_generation();
+    if pins.commit != commit {
+        pins.incoming.clear();
+        pins.commit = commit;
+    }
+    if !s.bots_loaded {
+        return;
+    }
+    if let Some(known) = &pins.known {
+        let mut count = 0;
+        if ids.clone().all(|id| {
+            count += 1;
+            known.contains(id)
+        }) && count == known.len()
+        {
+            return;
+        }
+    }
+    let current: HashSet<String> = ids.map(str::to_owned).collect();
+    if let Some(known) = pins.known.take() {
+        pins.incoming.retain(|id| current.contains(id));
+        pins.incoming.extend(current.difference(&known).cloned());
+    }
+    pins.known = Some(current);
+}
+
+pub(super) fn pinned_avatar(s: &State, id: &str, content: El) -> El {
+    let transition = if !s.motion.reduced.get() && s.motion.pins.borrow().incoming.contains(id) {
+        // The tile drops only its avatar 40% of its own height. Rune's presentation
+        // transform keeps the tile and all surrounding layout at their final positions.
+        Transition::offset(0.0, -22.4)
+            .combined(Transition::scale_anchor(1.10, rune::Vec2::new(0.5, 0.0)))
+            .springs(SpringPair::new(Spring::from_motion(0.8, 0.0), Spring::NONE))
+    } else {
+        Transition::none()
+    };
+    content
+        .key(format!("pinned-avatar-{id}"))
+        .transition(transition)
+}
+
+/// Web useEmerge's centered fade/scale fallback on native, without clipping the glass.
+/// A dialog comes up in 260ms and goes at once (callers drop it straight from
+/// state, so a fade-out would outlive what it shows).
+pub(super) fn overlay_transition(effect: Transition, menu: bool, reduced: bool) -> Transition {
+    if reduced {
+        Transition::none()
+    } else if menu {
+        // Menu.css: a menu opens over --ui-motion-menu (180ms) and closes over
+        // --ui-motion-exit (120ms).
+        effect.springs(SpringPair::with_exit_ratio(
+            Spring::from_motion(0.18, 0.0),
+            0.12 / 0.18,
+        ))
+    } else {
+        Transition::asymmetric(
+            effect.springs(SpringPair::with_exit_ratio(
+                Spring::from_motion(0.26, 0.0),
+                0.8,
+            )),
+            Transition::none(),
+        )
+    }
+}
+
+/// The surface scales about the actual opener's drawn box, with a centered fallback.
+/// Only the presentation changes; focus, requests and hit targets remain live.
+pub(super) fn anchored_overlay(
+    s: &State,
+    panel: &str,
+    bounds: [f32; 4],
+    reduced: bool,
+    menu: bool,
+    origin: [f32; 2],
+) -> Transition {
+    let target = super::sidebar::bar_key(s, panel)
+        .map(str::to_owned)
+        .or_else(|| match panel {
+            "bot-menu" => s.bot_menu.bot.as_ref().map(|id| format!("bot-{id}")),
+            "bot-add" | "new-bot" => Some("new-bot".into()),
+            "composer-tools" => Some("composer-plus".into()),
+            "composer-model" => super::panels::model_anchor(s),
+            super::bot_details::APPROVAL_MENU | "composer-speed" => Some(panel.into()),
+            super::conversation::THREAD_MENU
+            | super::conversation::MORE_MENU
+            | super::conversation::CONTEXT_MENU => Some(panel.into()),
+            super::conversation::ROOM_MODE_MENU => Some(super::conversation::ROOM_MODE_PILL.into()),
+            super::conversation::ROOM_SUMMARIZE_MENU => {
+                Some(super::conversation::ROOM_SUMMARIZE_BTN.into())
+            }
+            "settings"
+            | "appearance"
+            | "providers"
+            | "mail"
+            | "account"
+            | "about"
+            | "owner-menu"
+            | "usage"
+            | super::panels::screen::PAGE => Some("settings-entry".into()),
+            _ => s.hooks.navigation().company_menu_trigger(s, panel),
+        });
+    let anchor = target.and_then(|key| s.motion.anchor(&key));
+    let pivot = anchor.map_or([0.5, 0.5], |rect| {
+        anchor_pivot(rect, bounds, crate::theme::zoom(s), origin)
+    });
+    let effect = if menu {
+        // Menu.css @starting-style: 4pt off toward its opener and at 98%, fading.
+        let toward = if pivot[1] <= 0.5 { -4.0 } else { 4.0 };
+        Transition::scale_anchor(0.98, rune::Vec2::new(pivot[0], pivot[1]))
+            .combined(Transition::offset(0.0, toward))
+    } else {
+        // A dialog also rises the last 8pt into place.
+        Transition::scale_anchor(0.97, rune::Vec2::new(pivot[0], pivot[1]))
+            .combined(Transition::offset(0.0, 8.0))
+    };
+    overlay_transition(effect, menu, reduced)
+}
+
+fn anchor_pivot(source: [f32; 4], bounds: [f32; 4], zoom: f32, origin: [f32; 2]) -> [f32; 2] {
+    [
+        ((source[0] + source[2] * 0.5 - origin[0]) / zoom - bounds[0]) / bounds[2],
+        ((source[1] + source[3] * 0.5 - origin[1]) / zoom - bounds[1]) / bounds[3],
+    ]
+}
+
+pub fn poll(s: &mut State, time: f64, tx: &mut Tx) -> bool {
+    let visible =
+        (s.fixture && s.boot["_rune_fixture_animation"] == true) || crate::desktop::visible();
+    s.motion.step_glass(time, visible);
+    if let Some(wait) = s.motion.step(time, visible) {
+        tx.wake_after(wait);
+    }
+    // Live publication wakes paint without committing a new view or limiting input frames.
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Ime, Runtime};
+    use serde_json::json;
+
+    #[test]
+    fn opener_anchor_accounts_for_zoom_and_the_canvas_origin() {
+        let pivot = anchor_pivot(
+            [92.0, 173.5, 20.0, 20.0],
+            [20.0, 40.0, 200.0, 100.0],
+            1.3,
+            [11.0, 34.0],
+        );
+        assert!((pivot[0] - 0.25).abs() < 0.00001);
+        assert!((pivot[1] - 0.75).abs() < 0.00001);
+        let plain = anchor_pivot(
+            [60.0, 105.0, 20.0, 20.0],
+            [20.0, 40.0, 200.0, 100.0],
+            1.0,
+            [0.0, 0.0],
+        );
+        assert_eq!(plain, [0.25, 0.75]);
+    }
+
+    #[test]
+    fn glass_edge_has_css_steps_and_reduced_hidden_or_unmounted_surfaces_do_not_loop() {
+        let mut s = MotionState::default();
+        let mut tx = Tx::default();
+        s.observe(1000.0, true, false);
+        s.hover_glass(4, true, &mut tx);
+        s.step_glass(0.26, true);
+        assert_eq!(s.glass_edge(4)[1], 1.0);
+        s.step_glass(3.0, true);
+        assert_eq!(s.glass_edge(4), [0.5, 1.0]);
+        s.step_glass(3.0, false);
+        s.step_glass(30.0, false);
+        s.step_glass(33.0, true);
+        assert_eq!(s.glass_edge(4), [0.5, 1.0]);
+        s.observe(1000.0, true, true);
+        s.step_glass(34.0, true);
+        assert_eq!(s.glass_edge(4), [0.0, 1.0]);
+        s.retain_glass(&HashSet::new());
+        assert_eq!(s.glass_edge(4), [0.0, 0.0]);
+        s.step_glass(35.0, true);
+    }
+
+    #[test]
+    fn aurora_resumes_at_its_paused_position() {
+        let mut s = MotionState::default();
+        s.observe(1000.0, true, false);
+        s.step(0.0, true);
+        s.step(3.0, true);
+        let before = s.offsets[0].get();
+        s.step(3.0, false);
+        s.step(30.0, false);
+        s.step(33.0, true);
+        assert_eq!(s.offsets[0].get(), before);
+    }
+
+    fn chat_runtime(reduced: bool) -> Runtime<State> {
+        let s = State {
+            fixture: true,
+            ready: true,
+            selected: Some("alpha".into()),
+            bots: vec![
+                json!({"id":"alpha","name":"First","provider":"codex"}),
+                json!({"id":"beta","name":"Second","provider":"codex"}),
+            ],
+            ..State::default()
+        };
+        let mut rt = Runtime::new(s, crate::view::view, (1180.0, 800.0), Env::new(false, 1.0));
+        rt.set_system_reduced_motion(reduced);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        rt
+    }
+
+    #[test]
+    fn switching_bots_shows_the_chat_immediately_and_keeps_the_composer_in_place() {
+        for reduced in [false, true] {
+            let mut rt = chat_runtime(reduced);
+            let before = rt.presented("chat-page-alpha").unwrap();
+            let composer = rt.presented("composer-zone").unwrap();
+
+            let (x, y) = rt.find("bot-beta").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+            assert_eq!(rt.state.selected.as_deref(), Some("beta"));
+            assert_eq!(rt.presented("chat-page-beta").unwrap(), before);
+            assert_eq!(rt.presented("composer-zone").unwrap(), composer);
+            assert!(rt.find("chat-page-alpha").is_none());
+
+            let (x, y) = rt.find("composer-input/scroll/input").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+            rt.ime(Ime::Commit("中".into()));
+            rt.frame(0.0);
+            assert_eq!(rt.state.composer.text, "中");
+        }
+    }
+
+    #[test]
+    fn composer_tools_rotate_the_icon_without_moving_its_button() {
+        let mut rt = chat_runtime(false);
+        // The menu is there once it has a second thing to offer.
+        rt.update(|s, _| {
+            s.developer = true;
+            s.boot = serde_json::json!({"connectors":[{"id":"github","status":"connected"}]});
+        });
+        rt.frame(0.0);
+        let (before, _) = rt.presented("composer-plus").unwrap();
+        let (icon, _) = rt.presented("composer-plus-icon").unwrap();
+        let (x, y) = rt.find("composer-plus").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        rt.frame(0.1);
+        assert_eq!(rt.state.panel.as_deref(), Some("composer-tools"));
+        assert_eq!(rt.presented("composer-plus").unwrap().0, before);
+        assert!(rt.presented("composer-plus-icon").unwrap().0[2] > icon[2]);
+    }
+
+    #[test]
+    fn a_dialog_dismisses_and_releases_input_while_it_is_entering() {
+        for reduced in [false, true] {
+            let mut rt = chat_runtime(reduced);
+            let (x, y) = rt.find("settings-entry").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.settle_all();
+            rt.frame(0.0);
+            let (x, y) = rt.find("owner-menu-settings").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+            rt.frame(0.04);
+            let (sheet, opacity) = rt.presented("settings-modal").unwrap();
+            assert_eq!(rt.state.panel.as_deref(), Some("settings"));
+            if reduced {
+                assert_eq!(sheet[2], 760.0);
+                assert_eq!(opacity, 1.0);
+            } else {
+                assert!(sheet[2] < 760.0);
+                assert!(opacity < 1.0);
+            }
+
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Escape,
+                mods: Default::default(),
+            });
+            rt.frame(0.0);
+            assert!(rt.state.panel.is_none());
+            assert!(rt.find("settings-modal").is_none());
+
+            let (x, y) = rt.find("composer-input/scroll/input").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+            rt.ime(Ime::Commit("中".into()));
+            rt.frame(0.0);
+            assert_eq!(rt.state.composer.text, "中");
+        }
+    }
+
+    #[test]
+    fn desktop_settings_moves_only_the_incoming_page() {
+        for reduced in [false, true] {
+            let mut rt = chat_runtime(reduced);
+            rt.update(|s, _| s.panel = Some("settings".into()));
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let nav = rt.presented("settings-navigation").unwrap();
+            let previous = rt.presented("settings-page-settings").unwrap().0;
+            let (x, y) = rt.find("settings-appearance").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+            rt.frame(0.04);
+            let (page, opacity) = rt.presented("settings-page-appearance").unwrap();
+            assert_eq!(rt.state.panel.as_deref(), Some("appearance"));
+            assert_eq!(rt.presented("settings-navigation").unwrap(), nav);
+            assert!(rt.find("settings-page-settings").is_none());
+            if reduced {
+                assert_eq!(page, previous);
+                assert_eq!(opacity, 1.0);
+            } else {
+                assert!(page[1] > previous[1]);
+                assert!(opacity < 1.0);
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_new_pin_animates_its_avatar_and_the_tile_is_ready_to_click() {
+        for reduced in [false, true] {
+            let mut rt = chat_runtime(reduced);
+            rt.update(|s, tx| {
+                s.bots_loaded = true;
+                s.bots[0]["pinned"] = true.into();
+                tx.animated();
+            });
+            rt.frame(0.0);
+            rt.frame(0.04);
+            assert_eq!(rt.presented("pinned-avatar-alpha").unwrap().1, 1.0);
+            rt.update(|s, tx| {
+                s.bots[1]["pinned"] = true.into();
+                tx.animated();
+            });
+            rt.frame(0.0);
+            rt.frame(0.04);
+            assert_eq!(rt.presented("pinned-avatar-alpha").unwrap().1, 1.0);
+            let opacity = rt.presented("pinned-avatar-beta").unwrap().1;
+            if reduced {
+                assert_eq!(opacity, 1.0);
+            } else {
+                assert!(opacity < 1.0);
+            }
+            let (x, y) = rt.find("bot-beta").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+            assert_eq!(rt.state.selected.as_deref(), Some("beta"));
+        }
+    }
+
+    #[test]
+    fn only_fifteen_samples_are_requested_per_second_at_sixty_hz() {
+        let mut s = MotionState::default();
+        s.observe(1180.0, true, false);
+        let mut wakes = 0;
+        let mut changes = 0;
+        let mut previous = s.offsets[0].get();
+        for frame in 0..60 {
+            if s.step(frame as f64 / 60.0, true).is_some() {
+                wakes += 1;
+            }
+            let current = s.offsets[0].get();
+            if current != previous {
+                changes += 1;
+            }
+            previous = current;
+        }
+        assert_eq!(wakes, 15);
+        assert_eq!(changes, 15);
+    }
+    #[test]
+    fn offsets_match_both_css_periods_and_steps() {
+        let mut s = MotionState::default();
+        s.observe(1000.0, true, false);
+        s.step(0.0, true);
+        assert_eq!(s.offsets[0].get(), [-1600.0, 0.0]);
+        s.step(18.0, true);
+        assert!((s.offsets[0].get()[0] + 800.0).abs() < 0.001);
+        s.step(36.0, true);
+        assert!((s.offsets[0].get()[0] + 1600.0).abs() < 0.001);
+        s.step(54.0, true);
+        assert!((s.offsets[1].get()[0] + 1600.0).abs() < 0.001);
+        // flow.css ui-flow: the primary keys' band crosses one tile in 9s.
+        s.step(54.0 + 4.5, true);
+        assert!((band().get()[0] + BAND_TILE / 2.0).abs() < BAND_TILE / BAND_STEPS as f32);
+        s.step(63.0, true);
+        assert_eq!(band().get(), [-BAND_TILE, 0.0]);
+        s.observe(1000.0, true, true);
+        s.step(64.0, true);
+        assert_eq!(band().get(), [0.0, 0.0]);
+    }
+    #[test]
+    fn hidden_reduce_motion_and_disabled_surfaces_do_not_schedule_animation() {
+        let mut s = MotionState::default();
+        s.observe(1000.0, true, false);
+        s.step(0.0, true);
+        let before = s.offsets[0].get();
+        assert!(s.step(1.0, false).is_none());
+        assert_eq!(before, s.offsets[0].get());
+        s.observe(1000.0, true, true);
+        assert!(s.step(2.0, true).is_none());
+        assert_eq!(s.offsets[0].get(), [0.0, 0.0]);
+        s.observe(1000.0, false, false);
+        assert!(s.step(3.0, true).is_none());
+    }
+
+    #[test]
+    fn a_fifteen_hz_background_does_not_throttle_sixty_input_commits() {
+        let mut s = State {
+            fixture: true,
+            ready: true,
+            selected: Some("motion-test".into()),
+            ..State::default()
+        };
+        s.bots = vec![json!({"id":"motion-test","name":"合成助手","provider":"codex"})];
+        s.boot = json!({"_rune_fixture_animation":true});
+        let mut rt = Runtime::new(s, crate::view::view, (1180.0, 800.0), Env::new(false, 1.0));
+        for _ in 0..4 {
+            rt.frame(0.0);
+        }
+        rt.settle_all();
+        rt.frame(0.0);
+        let (x, y) = rt.find("composer-input/scroll/input").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        let before = rt.stats.commits;
+        for frame in 0..60 {
+            rt.update_if(move |s, tx| poll(s, frame as f64 / 60.0, tx));
+            rt.ime(Ime::Commit("中".into()));
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.state.composer.text.chars().count(), 60);
+        assert_eq!(rt.stats.commits - before, 60);
+    }
+
+    #[test]
+    fn anchor_cache_caps_entries_and_evicts_oldest() {
+        let motion = MotionState::default();
+        for i in 0..(MAX_ANCHORS + 16) {
+            motion.record_anchor(&format!("anchor-{i}"), [i as f32, 0.0, 20.0, 20.0]);
+        }
+        assert_eq!(motion.anchors.borrow().rects.len(), MAX_ANCHORS);
+        assert!(motion.anchor("anchor-0").is_none());
+        assert!(motion.anchor("anchor-15").is_none());
+        assert!(motion.anchor("anchor-16").is_some());
+        assert!(
+            motion
+                .anchor(&format!("anchor-{}", MAX_ANCHORS + 15))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn mounted_anchors_survive_eviction_of_unmounted_churn() {
+        let motion = MotionState::default();
+        motion.mark_mounted_anchor("settings-entry");
+        motion.record_anchor("settings-entry", [16.0, 792.0, 36.0, 36.0]);
+        for i in 0..(MAX_ANCHORS * 3) {
+            motion.record_anchor(&format!("msg-{i}"), [400.0, i as f32, 24.0, 24.0]);
+        }
+        assert_eq!(
+            motion.anchor("settings-entry"),
+            Some([16.0, 792.0, 36.0, 36.0])
+        );
+        assert!(motion.anchors.borrow().rects.len() <= MAX_ANCHORS + 1);
+        assert!(motion.anchor("msg-0").is_none());
+    }
+
+    #[test]
+    fn owner_menu_stays_anchored_to_avatar_after_many_ephemeral_anchors() {
+        let mut state = State::default();
+        crate::fixtures::chat(&mut state);
+        let mut rt = Runtime::new(
+            state,
+            crate::view::view,
+            (1280.0, 860.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let (avatar_x, avatar_y) = rt.find("settings-entry").expect("avatar button mounted");
+        assert!(
+            avatar_x < 120.0 && avatar_y > 700.0,
+            "avatar at ({avatar_x}, {avatar_y})"
+        );
+
+        // Simulate hundreds of scrolled-off message/tool anchors recorded during a long chat.
+        for i in 0..(MAX_ANCHORS + 128) {
+            rt.state
+                .motion
+                .record_anchor(&format!("ephemeral-msg-{i}"), [600.0, 200.0, 24.0, 24.0]);
+        }
+        // Commit a fresh view frame (without resizing the window, so settings-entry does not move).
+        rt.pointer_down(avatar_x, avatar_y);
+        rt.pointer_up(avatar_x, avatar_y);
+        rt.frame(0.0);
+
+        assert_eq!(rt.state.panel.as_deref(), Some("owner-menu"));
+        let (menu_x, menu_y) = rt
+            .find("owner-menu-settings")
+            .expect("owner menu item rendered");
+        // Menu must hang directly above the bottom-left avatar, never centered at (640, 344).
+        assert!(
+            menu_x < 260.0 && menu_y > 380.0,
+            "owner menu drifted away from avatar to ({menu_x}, {menu_y})"
+        );
+    }
+}

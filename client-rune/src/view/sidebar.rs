@@ -1,0 +1,2390 @@
+//! Floating Bot panel and the independent owner bar.
+use super::*;
+
+pub fn open_new_bot(s: &mut State) {
+    if super::quota::at_limit(s, "bots") {
+        return super::quota::open_upgrade(s);
+    }
+    s.error = None;
+    open_panel(s, "new-bot", None);
+    // NewBotDialog's name field takes the keys as the dialog opens.
+    let mut name = rune::TextEdit::new("");
+    name.focused = true;
+    s.edits.insert("new-bot-name".into(), name);
+}
+
+/// The avatar's menu, hung over the avatar.
+pub(super) const OWNER_MENU: &str = "owner-menu";
+
+/// The sidebar group of the company's team Bots.
+const TEAM_GROUP: &str = "team";
+
+/// The owner's avatar: who is signed in, the other accounts on this computer, the Genmu
+/// account, Settings and Sign out.
+fn open_owner_menu(s: &mut State) {
+    s.menu_at = None;
+    s.edits.remove(SIGN_OUT_CONFIRM);
+    s.panel = Some(OWNER_MENU.into());
+    let hooks = std::sync::Arc::clone(&s.hooks);
+    hooks.navigation().on_owner_menu_opened(s);
+}
+
+pub(super) const SIGN_OUT_CONFIRM: &str = "signout-confirm";
+
+/// Whoever is signed in here can leave: a Genmu account or a team sub-account. A team's
+/// guest has no sign-in of their own.
+pub(super) fn can_sign_out(s: &State) -> bool {
+    match s.team() {
+        Some(team) => team["guest"] != true,
+        None => s.hooks.session().signed_in_account(s).is_some(),
+    }
+}
+
+pub(super) fn sign_out_name(s: &State) -> String {
+    tr(if s.edits.contains_key(SIGN_OUT_CONFIRM) {
+        "退出登录？"
+    } else {
+        "退出登录"
+    })
+}
+
+pub(super) fn sign_out(s: &mut State) {
+    if s.edits.remove(SIGN_OUT_CONFIRM).is_none() {
+        s.edits
+            .insert(SIGN_OUT_CONFIRM.into(), rune::TextEdit::new("on"));
+        return;
+    }
+    if s.panel.as_deref() == Some(OWNER_MENU) {
+        s.panel = None;
+    }
+    s.dispatch(crate::model::Action::AccountSignOut);
+}
+
+/// The account identifier shown and copied by the avatar menu.
+fn signed_in_as(s: &State) -> Option<&str> {
+    match s.team() {
+        Some(_) => s.hooks.session().team_account_label(s),
+        None => s.hooks.session().account_email(s),
+    }
+}
+
+/// The owner's pages: id, name, and the key of its button on the bar. Every one is in the
+/// avatar's menu; Appearance picks which are also on the bar.
+pub(crate) const ENTRIES: [(&str, &str, &str); 7] = [
+    ("usage", "用量", "usage-entry"),
+    ("screen", "远程屏幕", "screen-entry"),
+    ("cat", "问小猫", "ask-cat"),
+    ("space", "资料空间", "space-entry"),
+    ("market", "市场", "market-entry"),
+    ("account", "订阅", "account-entry"),
+    ("settings", "设置", "settings-key"),
+];
+
+/// Remote screen follows node capability; team members have no personal Genmu subscription.
+pub(super) fn has_entry(s: &State, id: &str) -> bool {
+    match id {
+        "screen" => crate::capabilities::node_remote_screen(s),
+        "account" => s.hooks.navigation().shows_account_entry() && s.team().is_none(),
+        _ => true,
+    }
+}
+
+pub(super) fn entry_off(s: &State, id: &str) -> bool {
+    id == "cat" && !can_ask_cat(s)
+}
+
+fn on_bar(s: &State, id: &str) -> bool {
+    has_entry(s, id) && s.owner_bar.iter().any(|on| on == id)
+}
+
+/// A team's own key beside the avatar: Company (Mine for someone who manages nothing). It opens
+/// the company card, and closes it again.
+fn team_key(s: &State, k: &Kit, size: f32) -> Option<El> {
+    if !s.hooks.navigation().shows_company_stage() {
+        return None;
+    }
+    s.team()?;
+    let name = s.hooks.navigation().company_stage_title(s);
+    let mut company = stage_key(
+        s,
+        k,
+        "stage-company-key",
+        name,
+        &panels::icons::BUILDINGS,
+        size,
+    );
+    // Requests waiting on them show on the key, as a Bot's approvals show on its avatar.
+    let waiting = s.hooks.navigation().company_waiting_count(s);
+    if waiting > 0 {
+        company = rune::el()
+            .key("stage-company-key-wrap")
+            .child(company)
+            .child(
+                super::badge::badge(waiting.to_string(), super::badge::Tone::Danger, k)
+                    .key("stage-company-waiting")
+                    .label(genmubot_client_core::i18n::t(
+                        "有 {0} 条等你批",
+                        &[&waiting.to_string()],
+                    ))
+                    .pin(None, Some(-4.0), Some(-4.0), None),
+            );
+    }
+    Some(company)
+}
+
+fn stage_key(
+    s: &State,
+    k: &Kit,
+    key: &str,
+    name: &str,
+    glyph: &'static rune::Icon,
+    size: f32,
+) -> El {
+    let button = icon_button_off(key, tr(name), glyph, size, k, !s.ready, |s| {
+        let hooks = std::sync::Arc::clone(&s.hooks);
+        hooks.navigation().press_company_key(s);
+    })
+    .label(tr(name));
+    if super::stage::shows(s, super::stage::COMPANY) {
+        crate::theme::chosen(k, button)
+    } else {
+        button
+    }
+}
+
+/// The bar button a page opens from, when the owner keeps one there.
+pub(super) fn bar_key(s: &State, panel: &str) -> Option<&'static str> {
+    let id = match panel {
+        panels::screen::PAGE => "screen",
+        "usage" | "account" | "settings" => panel,
+        _ => return None,
+    };
+    let entry = ENTRIES.iter().find(|entry| entry.0 == id)?;
+    on_bar(s, id).then_some(entry.2)
+}
+
+pub(super) fn entry_icon(id: &str) -> &'static rune::Icon {
+    match id {
+        "usage" => &icons::CHART_COLUMN,
+        "screen" => &action_card::MONITOR,
+        "cat" => &icons::PAW,
+        "space" => &panels::icons::FOLDER,
+        "market" => &icons::STORE,
+        "account" => &icons::CARD,
+        _ => &icons::SLIDERS_HORIZONTAL,
+    }
+}
+
+pub(super) fn open_entry(s: &mut State, id: &str) {
+    // What went wrong where the owner was is not the next page's to show.
+    s.error = None;
+    match id {
+        "usage" => s.open_usage(),
+        "screen" => panels::screen::show(s),
+        "cat" => ask_cat(s, None),
+        "space" => {
+            panels::close(s);
+            super::island_dock::show_space(s)
+        }
+        "market" => super::market::sheet::press(s),
+        "account" => super::panels::open_account(s),
+        _ => open_panel(s, "settings", Some("/settings")),
+    }
+}
+
+pub(super) fn owner_menu(s: &State, k: &Kit) -> super::menu::Menu {
+    use crate::model::AccountRequest;
+    let mut menu = super::menu::Menu::new(320.0);
+    let me = signed_in_as(s);
+    let team_account = tr("子账号");
+    if let Some(caption) = me.or_else(|| s.team().map(|_| team_account.as_str())) {
+        const KEY: &str = "owner-menu-email";
+        let face = font(k, 12.0, 400.0);
+        let text_width = 240.0;
+        let (w, h) = rune::text::measure(caption, &[], face, Some(text_width));
+        let mut identity = row()
+            .key(KEY)
+            .gap(8.0)
+            .center_y()
+            .px(8.0)
+            .py(4.0)
+            .child(crate::art::owner_avatar(s, k, 20.0))
+            .child(
+                text(caption)
+                    .font(face)
+                    .color(k.c.text_muted)
+                    .wrap_anywhere()
+                    .min_w(0.0)
+                    .grow(1.0),
+            );
+        if let Some(me) = me {
+            let copied = s.copied(KEY);
+            let action = tr(if copied { "已复制" } else { "复制" });
+            let value = me.to_owned();
+            let radius = crate::theme::radius::MD;
+            identity = identity
+                .role("button")
+                .label(format!("{action} {me}"))
+                .focusable(true)
+                .radius(radius)
+                .hover(crate::theme::hover_fill(k))
+                .focus_halo(k, radius)
+                .child(
+                    rune::icon(if copied { &icons::CHECK } else { &icons::COPY }, 14.0)
+                        .color(if copied {
+                            k.c.success.fg
+                        } else {
+                            k.c.text_muted
+                        })
+                        .a11y_hidden(),
+                )
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                    if signed_in_as(s) == Some(value.as_str()) {
+                        tx.copy(value.clone());
+                        s.mark_copied(KEY);
+                        tx.wake_after(std::time::Duration::from_secs(2));
+                    }
+                });
+        }
+        menu = menu
+            .raw(identity, w.min(text_width) + 66.0, h.max(20.0) + 8.0)
+            .sep();
+    }
+    if s.hooks.navigation().shows_multi_account_switcher()
+        && let Some(others) = &s.accounts
+    {
+        for (number, name, avatar) in others {
+            let number = *number;
+            menu = menu
+                .item(
+                    format!("owner-menu-switch-{number}"),
+                    name.clone(),
+                    move |s| {
+                        s.panel = None;
+                        s.account_request = Some(AccountRequest::Switch(number))
+                    },
+                )
+                .lead(crate::art::account_avatar(s, k, avatar.as_deref(), 20.0))
+                .disabled(s.busy);
+        }
+        menu = menu
+            .item("owner-menu-add", tr("添加账号"), |s| {
+                s.panel = None;
+                s.account_request = Some(AccountRequest::Add)
+            })
+            .icon(&icons::PLUS)
+            .disabled(s.busy)
+            .sep();
+    }
+    if !cfg!(any(target_os = "ios", target_os = "android"))
+        && s.ready
+        && s.team().is_none()
+        && panels::shows_owned_team_management(s)
+    {
+        menu = menu
+            .item("owner-menu-teams", tr("管理团队"), panels::open_owned_teams)
+            .icon(&panels::icons::USERS_GROUP)
+            .disabled(s.busy)
+            .sep();
+    }
+    for &(id, name, _) in ENTRIES.iter().filter(|entry| has_entry(s, entry.0)) {
+        menu = menu
+            .item(format!("owner-menu-{id}"), tr(name), move |s| {
+                open_entry(s, id)
+            })
+            .icon(entry_icon(id))
+            .disabled(id == "cat" && !can_ask_cat(s));
+        if id == "usage" {
+            menu = menu
+                .item(
+                    "owner-menu-routines",
+                    tr("自动化中心"),
+                    panels::routines::open,
+                )
+                .icon(&panels::icons::CALENDAR_CLOCK)
+                .disabled(!s.ready);
+        }
+        if id == "market" {
+            menu = menu.sep();
+        }
+    }
+    if !can_sign_out(s) {
+        return menu;
+    }
+    menu.sep()
+        .item("owner-menu-signout", sign_out_name(s), sign_out)
+        .icon(&icons::LOG_OUT)
+        .danger()
+        .disabled(!s.ready || s.busy)
+}
+
+pub(super) fn add_menu(s: &State) -> super::menu::Menu {
+    let mut menu =
+        super::menu::Menu::new(200.0).item("bot-add-new", tr("创建新 Bot"), open_new_bot);
+    if s.hooks.session().can_create_team_bot(s) {
+        menu = menu.item("bot-add-team", tr("创建团队 Bot"), |s| {
+            let hooks = std::sync::Arc::clone(&s.hooks);
+            hooks.navigation().open_new_team_bot(s);
+        });
+    }
+    menu.item("bot-add-room", tr("拉群"), |s| {
+        if super::quota::at_limit(s, "groups") {
+            return super::quota::open_upgrade(s);
+        }
+        super::room::open(s, None)
+    })
+    .disabled(!super::room::can_create(s))
+}
+
+/// What a heading keeps clear on the right, as the rows under it do (`list_row::pressable`):
+/// the scrollbar's thumb runs down that edge, over anything set flush against it.
+const HEADING_END: f32 = 8.0;
+
+#[derive(Clone)]
+enum Contact {
+    Heading(String, String),
+    /// A group that folds: its id, name, hidden unread news and hidden approval count.
+    Group(String, String, bool, u64),
+    Team {
+        rows: Vec<Contact>,
+        pinned: Vec<usize>,
+    },
+    Bot(usize),
+    Asleep,
+    Sleeping(usize),
+    HiddenGroup(usize),
+    Hidden(usize),
+    /// A waiting approval (its place in `State::waiting`) and whether its Bot's row is above it.
+    Card(usize, bool),
+    /// Desktop cross-bot waiting approvals quick tray (indices into `State::waiting`).
+    WaitingTray(Vec<usize>),
+}
+
+/// The sidebar group key that collapses the desktop waiting approvals tray.
+const WAITING_TRAY_GROUP: &str = "waiting-approvals-tray";
+
+pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
+    let mut bots: Vec<usize> = s
+        .bots
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| {
+            b["hidden"] != true && !super::quota::sleeping(s, b["id"].as_str().unwrap_or_default())
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let asleep: Vec<usize> = (0..s.bots.len())
+        .filter(|&i| {
+            s.bots[i]["hidden"] != true
+                && super::quota::sleeping(s, s.bots[i]["id"].as_str().unwrap_or_default())
+        })
+        .collect();
+    let hidden: Vec<usize> = (0..s.bots.len())
+        .filter(|&i| s.bots[i]["hidden"] == true)
+        .collect();
+    // Every Bot hidden reads as none: the list still offers to make one.
+    let empty = bots.is_empty() && asleep.is_empty();
+    // Every awake Bot the list shows, pinned ones included.
+    let visible = bots.len();
+    bots.sort_by_key(|i| s.bots[*i]["main"] != true);
+    let pinned: Vec<usize> = bots
+        .iter()
+        .copied()
+        .filter(|i| s.bots[*i]["pinned"] == true)
+        .collect();
+    super::motion::observe_pins(s, pinned.iter().filter_map(|&i| s.bots[i]["id"].as_str()));
+    bots.retain(|i| !pinned.contains(i));
+    let needs = |i: &usize| {
+        pending_count(&s.bots[*i]) > 0
+            || (s.bots[*i]["unread"] == true
+                && s.bots[*i]["unread_failed"].as_bool().unwrap_or_else(|| {
+                    !s.bots[*i]["team"].is_object() && s.bots[*i]["last_failed"] == true
+                }))
+    };
+    let is_team = |i: &usize| s.bots[*i]["team"].is_object();
+    let (team_pinned, pinned): (Vec<_>, Vec<_>) = pinned.into_iter().partition(is_team);
+    let (team_asleep, asleep): (Vec<_>, Vec<_>) = asleep.into_iter().partition(is_team);
+    let (mut team, personal): (Vec<_>, Vec<_>) = bots.into_iter().partition(is_team);
+    team.extend(team_asleep.iter().copied());
+    let (waiting, normal): (Vec<_>, Vec<_>) = personal.into_iter().partition(needs);
+    let mut contacts_rows = Vec::new();
+    // A phone decides where it lands: each waiting approval sits under the Bot whose row leads
+    // to it. If its Bot is elsewhere in the list, the card comes first and names the Bot.
+    let home = |n: usize| s.waiting[n]["home"].as_str().unwrap_or("");
+    let rowed = |n: usize| waiting.iter().any(|i| s.bots[*i]["id"] == home(n));
+    // A head decides a private team Bot's cards here too: they are in others' conversations.
+    let elsewhere = |n: &usize| {
+        let action = &s.waiting[*n];
+        !action["author"].is_null()
+            && s.bots.iter().any(|bot| {
+                bot["id"] == action["bot_id"]
+                    && bot["team"]["private"] == true
+                    && crate::model::chat_only(bot)
+            })
+    };
+    let cards: Vec<usize> = (0..s.waiting.len())
+        .filter(|n| narrow || elsewhere(n))
+        .collect();
+    let tray_items: Vec<usize> = if narrow {
+        Vec::new()
+    } else {
+        (0..s.waiting.len())
+            .filter(|n| {
+                let action = &s.waiting[*n];
+                let target_home = home(*n);
+                !elsewhere(n)
+                    && action["connector"] != "question"
+                    && action["status"].as_str().is_none_or(|st| st == "pending")
+                    && action["id"].as_str().is_some_and(|id| !id.is_empty())
+                    && !target_home.is_empty()
+                    && !s
+                        .bots
+                        .iter()
+                        .any(|b| b["id"] == target_home && b["hidden"] == true)
+            })
+            .collect()
+    };
+    if !waiting.is_empty() || !cards.is_empty() || !tray_items.is_empty() {
+        contacts_rows.push(Contact::Heading("waiting".into(), tr("需要你")));
+        if !tray_items.is_empty() {
+            contacts_rows.push(Contact::WaitingTray(tray_items));
+        }
+        contacts_rows.extend(
+            cards
+                .iter()
+                .filter(|n| !rowed(**n))
+                .map(|n| Contact::Card(*n, false)),
+        );
+        for i in &waiting {
+            contacts_rows.push(Contact::Bot(*i));
+            contacts_rows.extend(
+                cards
+                    .iter()
+                    .filter(|n| s.bots[*i]["id"] == home(**n))
+                    .map(|n| Contact::Card(*n, true)),
+            );
+        }
+    }
+    // Team Bots stay above personal groups. With multiple scopes, Whole company comes first
+    // and Not shared (admins only) comes last.
+    if !team.is_empty() || !team_pinned.is_empty() {
+        let of = |i: &usize| {
+            let team = &s.bots[*i]["team"];
+            let id = team["department"].as_str().map(str::to_owned);
+            let name = team["department_name"].as_str().unwrap_or_default();
+            (id, name.to_owned())
+        };
+        let mut departments: Vec<(Option<String>, String)> = team.iter().map(of).collect();
+        departments.sort_by_key(|(id, _)| (id.is_none(), id.clone()));
+        departments.dedup_by(|a, b| a.0 == b.0);
+        let unread = |members: &[usize]| members.iter().any(|i| s.bots[*i]["unread"] == true);
+        let pending = |members: &[usize]| {
+            members
+                .iter()
+                .map(|i| pending_count(&s.bots[*i]))
+                .sum::<u64>()
+        };
+        let folded = s.folded_groups.contains(TEAM_GROUP);
+        let news = folded && (unread(&team) || unread(&team_pinned));
+        let approvals = if folded {
+            pending(&team) + pending(&team_pinned)
+        } else {
+            0
+        };
+        let mut rows = vec![Contact::Group(
+            TEAM_GROUP.into(),
+            tr("团队 Bot"),
+            news,
+            approvals,
+        )];
+        for (department, name) in departments.iter().filter(|_| !folded) {
+            let members: Vec<usize> = team
+                .iter()
+                .copied()
+                .filter(|i| of(i).0 == *department)
+                .collect();
+            let id = format!("{TEAM_GROUP}-{}", department.as_deref().unwrap_or("none"));
+            let folded = departments.len() > 1 && s.folded_groups.contains(&id);
+            if departments.len() > 1 {
+                let name = match department.as_deref() {
+                    Some("") => tr("全公司"),
+                    Some(_) if !name.is_empty() => name.clone(),
+                    _ => tr("不共享"),
+                };
+                let approvals = if folded { pending(&members) } else { 0 };
+                rows.push(Contact::Group(
+                    id,
+                    name,
+                    folded && unread(&members),
+                    approvals,
+                ));
+            }
+            if !folded {
+                rows.extend(members.into_iter().map(|i| {
+                    if team_asleep.contains(&i) {
+                        Contact::Sleeping(i)
+                    } else {
+                        Contact::Bot(i)
+                    }
+                }));
+            }
+        }
+        contacts_rows.push(Contact::Team {
+            rows,
+            pinned: team_pinned,
+        });
+    }
+    let mut groups = vec![(None, tr("未分组"))];
+    groups.extend(s.groups.iter().filter_map(|g| {
+        Some((
+            Some(g["id"].as_str()?.to_owned()),
+            g["name"].as_str().unwrap_or("").to_owned(),
+        ))
+    }));
+    for (id, name) in groups {
+        let members: Vec<usize> = normal
+            .iter()
+            .copied()
+            .filter(|i| s.bots[*i]["group_id"].as_str().filter(|v| !v.is_empty()) == id.as_deref())
+            .collect();
+        let carrying = s.bot_carried.is_some();
+        if members.is_empty() && !carrying {
+            continue;
+        }
+        let id = id.unwrap_or_else(|| "none".into());
+        // Only under a heading: without one there would be nothing to open them again with.
+        let headed = carrying || id != "none" || members.len() < visible;
+        let folded = headed && s.folded_groups.contains(&id);
+        if headed {
+            let news = folded && members.iter().any(|i| s.bots[*i]["unread"] == true);
+            contacts_rows.push(Contact::Group(id, name, news, 0));
+        }
+        if !folded {
+            contacts_rows.extend(members.into_iter().map(Contact::Bot));
+        }
+    }
+    if !asleep.is_empty() || super::quota::can_choose(s) {
+        contacts_rows.push(Contact::Asleep);
+        contacts_rows.extend(asleep.iter().copied().map(Contact::Sleeping));
+    }
+    if !hidden.is_empty() {
+        contacts_rows.push(Contact::HiddenGroup(hidden.len()));
+        if s.hidden_bots_open {
+            contacts_rows.extend(hidden.iter().copied().map(Contact::Hidden));
+        }
+    }
+    let count = contacts_rows.len();
+    let contacts_rows = std::rc::Rc::new(contacts_rows);
+    let keys = std::rc::Rc::clone(&contacts_rows);
+    let shown = std::rc::Rc::clone(&contacts_rows);
+    let row_kit = k.clone();
+    let list = col()
+        .key("bot-rows")
+        .growth(GrowthSpec::default())
+        .gap(2.0)
+        .virtual_rows(
+            count,
+            44.0,
+            move |s: &State, i| Cow::Owned(contact_key(s, &keys[i])),
+            move |s: &State, i| contact_row(s, &row_kit, narrow, width, &contacts_rows[i]),
+        );
+    // An offscreen heading keeps the rect it was last drawn at; only those in view take a drop.
+    let list = list.on_visible_rows(move |s: &mut State, rows| {
+        s.bot_groups_shown = shown[rows.start.min(shown.len())..rows.end.min(shown.len())]
+            .iter()
+            .filter_map(|row| match row {
+                Contact::Group(id, ..) => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        false
+    });
+    let contacts = col()
+        .key("contacts")
+        .grow(1.0)
+        .min_h(0.0)
+        .px(8.0)
+        .pb(8.0)
+        .child(super::parts::scrollbar(
+            k,
+            col()
+                .key("bot-scroll")
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .children(pinned_grid(s, k, width, &pinned))
+                .child(list),
+        ));
+    let header_switcher = (narrow && !cfg!(any(target_os = "macos", windows)))
+        .then(|| s.hooks.navigation().team_switcher_trigger(s, k, true))
+        .flatten();
+    let head = row()
+        .key("bot-panel-header")
+        .min_h(36.0)
+        .pl(12.0)
+        .pr(6.0)
+        .pt(6.0)
+        .pb(12.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text("Bot")
+                        .font(crate::theme::title_font(s, k))
+                        .color(k.c.text_base),
+                )
+                .children(header_switcher),
+        )
+        .child(
+            icon_button(
+                "sidebar-search",
+                tr("搜索 Bot 和聊天记录"),
+                &icons::SEARCH,
+                32.0,
+                k,
+                State::open_search,
+            )
+            .size(32.0, 32.0),
+        );
+    s.motion.mark_mounted_anchor("new-bot");
+    let head = head.child(
+        icon_button("new-bot", tr("新建"), &icons::PLUS, 32.0, k, |s| {
+            open_panel(s, "bot-add", None)
+        })
+        .size(32.0, 32.0)
+        .label(tr("新建")),
+    );
+    let head = if narrow {
+        head
+    } else {
+        head.child(
+            icon_button(
+                "sidebar-minimize",
+                tr("最小化"),
+                &icons::MINIMIZE2,
+                32.0,
+                k,
+                |s| super::island_dock::minimize(s, super::island_dock::BOT),
+            )
+            .size(32.0, 32.0)
+            .label(tr("最小化 Bot 面板")),
+        )
+    };
+    let mut bot_panel =
+        col()
+            .key("bot-panel")
+            .grow(1.0)
+            .min_h(0.0)
+            .child(super::island_dock::drag_header(
+                s,
+                head,
+                super::island_dock::BOT,
+            ));
+    if narrow
+        && s.selected.is_none()
+        && let Some(error) = &s.error
+    {
+        bot_panel = bot_panel.child(
+            super::parts::toast(k, "bot-error-toast", error, |s| s.error = None)
+                .self_center()
+                .mx(12.0)
+                .mb(8.0),
+        );
+    }
+    let bot_panel = bot_panel.child(contacts);
+    let bot_panel = if narrow {
+        bot_panel
+    } else {
+        crate::theme::surface(bot_panel, s, k, 1)
+    };
+    let mut dock = col()
+        .key("sidebar")
+        .h_full()
+        .min_h(0.0)
+        .min_w(if narrow { 0.0 } else { 230.0 })
+        .child(bot_panel);
+    if empty {
+        // The empty state with its one action.
+        dock = dock.child(
+            col().w_full().padding(8.0).child(
+                empty_state(s, k, &panels::icons::BOT, &tr("还没有 Bot"), true).child(
+                    crate::theme::Button::new(tr("创建新 Bot"))
+                        .on_press(open_new_bot)
+                        .build(k)
+                        .key("sidebar-empty-new")
+                        .mt(4.0),
+                ),
+            ),
+        );
+    }
+    dock
+}
+
+fn contact_key(s: &State, contact: &Contact) -> String {
+    match contact {
+        Contact::Heading(id, _) | Contact::Group(id, ..) => format!("group-{id}"),
+        Contact::Team { .. } => "team-bot-bubble".into(),
+        Contact::Asleep => "group-sleeping".into(),
+        Contact::HiddenGroup(_) => "group-hidden".into(),
+        Contact::Bot(index) | Contact::Sleeping(index) => {
+            format!("bot-{}", s.bots[*index]["id"].as_str().unwrap_or(""))
+        }
+        Contact::Hidden(index) => {
+            format!("bot-hidden-{}", s.bots[*index]["id"].as_str().unwrap_or(""))
+        }
+        Contact::Card(n, _) => {
+            format!("waiting-row-{}", s.waiting[*n]["id"].as_str().unwrap_or(""))
+        }
+        Contact::WaitingTray(_) => WAITING_TRAY_GROUP.into(),
+    }
+}
+
+fn contact_row(s: &State, k: &Kit, narrow: bool, width: f32, contact: &Contact) -> El {
+    match contact {
+        Contact::Team { rows, pinned } => {
+            let folded = s.folded_groups.contains(TEAM_GROUP);
+            let mut card = col()
+                .role("group")
+                .label(tr("团队 Bot"))
+                .w_full()
+                .px(2.0)
+                .gap(2.0)
+                .radius(crate::theme::radius::SM)
+                .fill(k.c.bg_accent.alpha(if folded { 0.14 } else { 0.10 }))
+                .border(1.0, k.c.bg_accent.alpha(0.42));
+            let mut rows = rows
+                .iter()
+                .map(|row| contact_row(s, k, narrow, width, row).key(contact_key(s, row)));
+            card = card.children(rows.next());
+            if !folded {
+                card = card
+                    .pb(2.0)
+                    .children(
+                        pinned_grid(s, k, width - 4.0, pinned)
+                            .map(|grid| grid.key("team-pinned-bots")),
+                    )
+                    .children(rows);
+            }
+            card
+        }
+        Contact::Bot(index) => bot_row(s, &s.bots[*index], k, !narrow),
+        Contact::Card(n, rowed) => {
+            let action = &s.waiting[*n];
+            let from = (!rowed)
+                .then(|| s.bots.iter().find(|bot| bot["id"] == action["home"]))
+                .flatten()
+                .and_then(|bot| bot["name"].as_str());
+            col()
+                .w_full()
+                .px(8.0)
+                .pb(6.0)
+                .child(super::timeline::waiting_card(s, action, from, k))
+        }
+        Contact::WaitingTray(indices) => waiting_tray(s, k, indices),
+        Contact::Sleeping(index) => sleeping_row(s, &s.bots[*index], k),
+        Contact::HiddenGroup(count) => hidden_group_row(s, *count, k),
+        Contact::Hidden(index) => hidden_row(s, &s.bots[*index], k),
+        // SectionHeading: the shared 12/500 heading with its hairline.
+        Contact::Asleep => super::panels::heading_with(
+            k,
+            "沉睡",
+            (super::quota::can_choose(s)).then(|| {
+                super::panels::small_action(
+                    k,
+                    "quota-choose",
+                    "选择保留",
+                    s.busy,
+                    super::quota::open_keep,
+                )
+            }),
+        )
+        .h(24.0)
+        .pr(HEADING_END),
+        Contact::Heading(_, name) => super::panels::heading_with(k, name, None)
+            .h(24.0)
+            .pr(HEADING_END),
+        Contact::Group(id, name, news, approvals) => {
+            let open = !s.folded_groups.contains(id);
+            let id = id.clone();
+            let dot =
+                news.then(|| super::badge::dot(tr("未读"), k).key(format!("group-news-{id}")));
+            let end = row()
+                .key(format!("group-end-{id}"))
+                .gap(6.0)
+                .center_y()
+                .children(dot)
+                .children(
+                    approval_badge(*approvals, k)
+                        .map(|badge| badge.key(format!("group-approvals-{id}"))),
+                )
+                .child(super::disclosure_chevron(k, open));
+            let heading = if id == TEAM_GROUP {
+                row()
+                    .w_full()
+                    .h(28.0)
+                    .pl(6.0)
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        rune::icon(&icons::USERS, 15.0)
+                            .key("team-group-icon")
+                            .color(k.c.text_accent)
+                            .a11y_hidden(),
+                    )
+                    .child(
+                        text(name)
+                            .font(font(k, 12.0, 600.0))
+                            .color(k.c.text_accent)
+                            .max_lines(1)
+                            .grow(1.0),
+                    )
+                    .child(end)
+            } else if !id.starts_with(TEAM_GROUP) {
+                let target = s.bot_carried.as_ref().and_then(|(at, ..)| landing(s, *at));
+                let drawn = format!("group-{id}");
+                s.motion.mark_mounted_anchor(&drawn);
+                let heading = super::panels::heading_with(k, name, Some(end))
+                    .h(24.0)
+                    .radius(crate::theme::radius::SM)
+                    .on_drawn_layout_tx(move |s: &mut State, rect, tx| {
+                        s.motion.record_anchor(&drawn, rect);
+                        tx.live_only();
+                    });
+                if target.as_deref() == Some(id.as_str()) {
+                    heading.fill(k.c.bg_accent.alpha(0.14))
+                } else {
+                    heading
+                }
+            } else {
+                super::panels::heading_with(k, name, Some(end))
+                    .h(24.0)
+                    .pl(12.0)
+            };
+            heading
+                .pr(HEADING_END)
+                .radius(crate::theme::radius::SM)
+                .hover(crate::theme::hover_fill(k))
+                .role("button")
+                .label(name.clone())
+                .expanded(open)
+                .focusable(true)
+                .focus_halo(k, crate::theme::radius::SM)
+                .on_press(move |s: &mut State| {
+                    if !s.folded_groups.remove(&id) {
+                        s.folded_groups.insert(id.clone());
+                    }
+                })
+        }
+    }
+}
+
+pub(crate) fn tray_action_summary(s: &State, action: &Value) -> String {
+    let connector = action["connector"].as_str().unwrap_or("");
+    let request = &action["request"];
+    let path = request["path"].as_str().unwrap_or("");
+    if connector == "permission" {
+        let tool = path.trim_start_matches('/');
+        return genmubot_client_core::i18n::t("Bot 想用 {0}", &[tool]);
+    }
+    if connector == "computer" {
+        let app = request["body"]["app"].as_str().unwrap_or("");
+        if app == "shell" || app.starts_with("shell:") {
+            return tr("运行命令和读写文件");
+        }
+        let name = request["body"]["name"].as_str().unwrap_or(app);
+        return genmubot_client_core::i18n::t("操作 {0}", &[name]);
+    }
+    let name = action["connector_name"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| super::timeline::approvals::connector(s, connector));
+    let doing = super::timeline::approvals::doing(request["method"].as_str().unwrap_or(""), path);
+    if name.is_empty() {
+        doing
+    } else {
+        format!("{name} · {doing}")
+    }
+}
+
+fn company_needs_record_preview(path: &str) -> bool {
+    if let Some(user) = path.strip_prefix("/company/people/") {
+        return !user.is_empty() && !user.contains('/');
+    }
+    [
+        "/company/clients",
+        "/company/contracts",
+        "/company/costs",
+        "/company/petty-cash",
+    ]
+    .iter()
+    .any(|base| {
+        path.strip_prefix(base).is_some_and(|rest| {
+            rest.is_empty()
+                || rest
+                    .strip_prefix('/')
+                    .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+        })
+    })
+}
+
+/// High-risk and preview-gated cards stay per-card explicit approval and are excluded from batch
+/// approve (matching `server/src/approvals.rs::batch_approve_refused`).
+pub(crate) fn batch_approve_eligible(action: &Value) -> bool {
+    let connector = action["connector"].as_str().unwrap_or_default();
+    let request = &action["request"];
+    let method = request["method"].as_str().unwrap_or_default();
+    let path = request["path"].as_str().unwrap_or_default();
+    let body = &request["body"];
+    match connector {
+        "question" | "ssh-deploy" | "computer" | "mail" | "room_invite" => false,
+        "company" => !company_needs_record_preview(path),
+        "permission" => {
+            path.trim_start_matches('/') != "Permissions"
+                && body["input"]["dangerouslyDisableSandbox"] != true
+        }
+        "github" => {
+            let lower = path.to_ascii_lowercase();
+            !(method == "PUSH"
+                || method == "DELETE"
+                || body["force"] == true
+                || ["delete", "remove", "destroy", "merge", "transfer"]
+                    .iter()
+                    .any(|word| lower.contains(word)))
+        }
+        _ => true,
+    }
+}
+
+fn waiting_tray(s: &State, k: &Kit, indices: &[usize]) -> El {
+    let open = !s.folded_groups.contains(WAITING_TRAY_GROUP);
+    let count = indices.len();
+    let title = genmubot_client_core::i18n::t("待审批 ({0})", &[&count.to_string()]);
+    let header = row()
+        .key("waiting-tray-toggle")
+        .role("button")
+        .label(title.clone())
+        .expanded(open)
+        .focusable(true)
+        .w_full()
+        .min_h(32.0)
+        .px(10.0)
+        .gap(6.0)
+        .center_y()
+        .hover(crate::theme::hover_fill(k))
+        .focus_halo(k, crate::theme::radius::SM)
+        .child(
+            text(title)
+                .font(font(k, 12.0, 600.0))
+                .color(k.c.text_accent)
+                .max_lines(1)
+                .grow(1.0),
+        )
+        .child(super::disclosure_chevron(k, open))
+        .on_press(|s: &mut State| {
+            if !s.folded_groups.remove(WAITING_TRAY_GROUP) {
+                s.folded_groups.insert(WAITING_TRAY_GROUP.into());
+                s.waiting_batch_confirm = None;
+            }
+        });
+    let mut card = crate::theme::card(k)
+        .w_full()
+        .clip_rounded(crate::theme::radius::MD)
+        .child(header);
+    if !open {
+        return col().w_full().pr(HEADING_END).pb(4.0).child(card);
+    }
+    let mut decidable_reject_items = Vec::new();
+    let mut decidable_approve_items = Vec::new();
+    for &idx in indices {
+        let Some(action) = s.waiting.get(idx) else {
+            continue;
+        };
+        let id = action["id"].as_str().unwrap_or("").to_owned();
+        let payload_hash = action["payload_hash"].as_str().unwrap_or("").to_owned();
+        let home = action["home"]
+            .as_str()
+            .filter(|h| !h.is_empty())
+            .or_else(|| action["bot_id"].as_str())
+            .unwrap_or("")
+            .to_owned();
+        let action_bot = action["bot_id"]
+            .as_str()
+            .filter(|b| !b.is_empty())
+            .unwrap_or(&home);
+        let team_bot = s
+            .bots
+            .iter()
+            .any(|b| b["id"] == action_bot && b["team"].is_object())
+            .then(|| action_bot.to_owned());
+        if action["can_decide"] != false
+            && !id.is_empty()
+            && !payload_hash.is_empty()
+            && action["connector"] != "question"
+        {
+            let item = crate::model::BatchActionItem {
+                id: id.clone(),
+                payload_hash,
+                bot: team_bot,
+            };
+            if batch_approve_eligible(action) && !super::timeline::approvals::is_expired(action) {
+                decidable_approve_items.push(item.clone());
+            }
+            decidable_reject_items.push(item);
+        }
+        let thread = action["thread"]
+            .as_str()
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned);
+        let bot_name = s
+            .bots
+            .iter()
+            .find(|b| b["id"] == home.as_str())
+            .and_then(|b| b["name"].as_str())
+            .unwrap_or("Bot")
+            .to_owned();
+        let summary = tray_action_summary(s, action);
+        let a11y_label = format!("{bot_name}: {summary}");
+        card = card.child(crate::theme::hairline(k)).child(
+            col()
+                .key(format!("waiting-tray-item-{id}"))
+                .role("button")
+                .label(a11y_label)
+                .focusable(true)
+                .w_full()
+                .min_h(28.0)
+                .px(10.0)
+                .py(6.0)
+                .gap(2.0)
+                .hover(crate::theme::hover_fill(k))
+                .press(k.c.pressed)
+                .focus_halo(k, crate::theme::radius::SM)
+                .child(
+                    text(bot_name)
+                        .font(font(k, 12.0, 600.0))
+                        .color(k.c.text_base)
+                        .max_lines(1),
+                )
+                .child(
+                    text(summary)
+                        .font(font(k, 12.0, 400.0))
+                        .color(k.c.text_muted)
+                        .max_lines(1),
+                )
+                .on_press(move |s: &mut State| {
+                    s.select_bot_and_thread(&home, thread.as_deref().filter(|t| !t.is_empty()));
+                }),
+        );
+    }
+    if decidable_reject_items.len() >= 2 {
+        let disabled = !s.ready || s.busy;
+        let confirm = s.waiting_batch_confirm.as_ref().filter(|(mode, items)| {
+            matches!(mode.as_str(), "approve" | "reject") && !items.is_empty()
+        });
+        card = card.child(crate::theme::hairline(k));
+        if let Some((mode, snapshot_items)) = confirm {
+            let approve = mode == "approve";
+            let prompt = if approve {
+                genmubot_client_core::i18n::t(
+                    "确认全部批准 {0} 项？",
+                    &[&snapshot_items.len().to_string()],
+                )
+            } else {
+                genmubot_client_core::i18n::t(
+                    "确认全部拒绝 {0} 项？",
+                    &[&snapshot_items.len().to_string()],
+                )
+            };
+            card = card.child(
+                col()
+                    .key("waiting-batch-confirm-bar")
+                    .w_full()
+                    .px(10.0)
+                    .py(8.0)
+                    .gap(6.0)
+                    .child(
+                        text(prompt)
+                            .key("waiting-batch-confirm-prompt")
+                            .font(font(k, 12.0, 500.0))
+                            .color(if approve {
+                                k.c.text_base
+                            } else {
+                                crate::theme::danger(k)
+                            })
+                            .wrap_anywhere(),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .justify_end()
+                            .child(super::panels::small_action(
+                                k,
+                                "waiting-batch-cancel",
+                                "取消",
+                                disabled,
+                                |s| {
+                                    s.waiting_batch_confirm = None;
+                                },
+                            ))
+                            .child(if approve {
+                                super::panels::small_primary(
+                                    k,
+                                    "waiting-batch-confirm",
+                                    "确认",
+                                    disabled,
+                                    |s| {
+                                        let Some((mode, items)) = s.waiting_batch_confirm.take()
+                                        else {
+                                            return;
+                                        };
+                                        if s.ready && !s.busy && !items.is_empty() {
+                                            s.dispatch(Action::BatchActions {
+                                                items,
+                                                approve: mode == "approve",
+                                            });
+                                        }
+                                    },
+                                )
+                            } else {
+                                super::panels::small_action(
+                                    k,
+                                    "waiting-batch-confirm",
+                                    "确认",
+                                    disabled,
+                                    |s| {
+                                        let Some((mode, items)) = s.waiting_batch_confirm.take()
+                                        else {
+                                            return;
+                                        };
+                                        if s.ready && !s.busy && !items.is_empty() {
+                                            s.dispatch(Action::BatchActions {
+                                                items,
+                                                approve: mode == "approve",
+                                            });
+                                        }
+                                    },
+                                )
+                            }),
+                    ),
+            );
+        } else {
+            let reject_items = decidable_reject_items;
+            let mut actions_row = row()
+                .key("waiting-batch-actions")
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .gap(6.0)
+                .justify_end()
+                .child(super::panels::small_action(
+                    k,
+                    "waiting-batch-reject",
+                    "全部拒绝",
+                    disabled,
+                    move |s| {
+                        s.waiting_batch_confirm = Some(("reject".into(), reject_items.clone()));
+                    },
+                ));
+            if decidable_approve_items.len() >= 2 {
+                let approve_items = decidable_approve_items;
+                actions_row = actions_row.child(super::panels::small_primary(
+                    k,
+                    "waiting-batch-approve",
+                    "全部批准",
+                    disabled,
+                    move |s| {
+                        s.waiting_batch_confirm = Some(("approve".into(), approve_items.clone()));
+                    },
+                ));
+            }
+            card = card.child(actions_row);
+        }
+    }
+    col().w_full().pr(HEADING_END).pb(4.0).child(card)
+}
+
+fn pinned_grid(s: &State, k: &Kit, width: f32, pinned: &[usize]) -> Option<El> {
+    (!pinned.is_empty()).then(|| {
+        let mut grid = row()
+            .key("pinned-bots")
+            .gap(2.0)
+            .pb(6.0)
+            .flex_wrap()
+            .transition(rune::Transition::none());
+        for &i in pinned {
+            let bot = &s.bots[i];
+            let id = bot["id"].as_str().unwrap_or("").to_owned();
+            let menu_id = id.clone();
+            let hover_id = format!("sidebar:{id}:56");
+            let name = bot["name"].as_str().unwrap_or("Bot");
+            let chosen = s.selected.as_deref() == Some(&id);
+            grid = grid.child(
+                col()
+                    .key(format!("bot-{id}"))
+                    .on_hover_change(move |s: &mut State, inside, tx| {
+                        crate::art::hover_control(s, &hover_id, inside);
+                        tx.wake_after(std::time::Duration::ZERO);
+                        tx.live_only();
+                    })
+                    .role("button")
+                    .label(name)
+                    .focusable(true)
+                    .w(((width - 20.0) / 3.0).max(0.0))
+                    .min_h(88.0)
+                    .pt(6.0)
+                    .pb(4.0)
+                    // gap 4, plus the 6pt of line box around the inline avatar.
+                    .gap(10.0)
+                    .items_center()
+                    .radius(crate::theme::radius::MD)
+                    .fill(Color::TRANSPARENT)
+                    .transition(rune::Transition::none())
+                    .hover(crate::theme::hover_fill(k))
+                    .press(k.c.pressed)
+                    .focus_halo(k, crate::theme::radius::MD)
+                    .child(super::motion::pinned_avatar(
+                        s,
+                        &id,
+                        super::bot_pulls::watch(s, el().size(56.0, 56.0), &id)
+                            .child(face(s, bot, 56.0, k))
+                            .children(avatar_badge(bot, 56.0, k))
+                            .children(node_badge(s, bot, k))
+                            .children(pending_badge(bot, k).map(|badge| badge.absolute(42.0, 0.0)))
+                            .children(working(s, bot, 56.0, k)),
+                    ))
+                    .child(
+                        row()
+                            .gap(4.0)
+                            .center_y()
+                            .child(
+                                text(name)
+                                    .font(font(k, 12.0, 500.0))
+                                    .color(if chosen {
+                                        // A chosen tile's name is --ui-accent.
+                                        k.c.bg_accent
+                                    } else {
+                                        k.c.text_base
+                                    })
+                                    .max_lines(1)
+                                    .max_w(74.0),
+                            )
+                            .children(unread_dot(bot, k)),
+                    )
+                    .on_press(move |s: &mut State| {
+                        s.panel = None;
+                        s.select_bot(id.clone());
+                    })
+                    .on_secondary_press(move |s: &mut State, p, _| {
+                        super::bot_menu::open(s, &menu_id);
+                        s.menu_at = Some([p.x, p.y]);
+                    }),
+            );
+        }
+        grid
+    })
+}
+
+/// A contact's face, 1.3 times the list row's old 32pt, and the row that holds it.
+const AVATAR: f32 = 42.0;
+
+/// The same corner badge on list rows and pinned tiles. Only the team mark sits on a disc; the
+/// main star and the cat's paw are bare glyphs on the face.
+fn avatar_badge(bot: &Value, avatar: f32, k: &Kit) -> Option<El> {
+    const SIZE: f32 = 20.0;
+    let at = avatar - SIZE + 2.0;
+    let badge = el().size(SIZE, SIZE).absolute(at, at).center();
+    if bot["team"].is_object() {
+        Some(
+            badge
+                .key("contact-team-mark")
+                .label(tr("团队 Bot"))
+                .radius(crate::theme::radius::PILL)
+                .border(1.5, k.c.page)
+                .fill(k.c.bg_accent)
+                .child(rune::icon(&icons::USERS, 13.0).color(k.c.page)),
+        )
+    } else if bot["main"] == true {
+        Some(
+            badge
+                .key("contact-main-mark")
+                .label(tr("主 Bot"))
+                .child(icons::main_star(k, SIZE)),
+        )
+    } else if bot["special"] == "cat" {
+        Some(
+            badge.key("cat-avatar-mark").a11y_hidden().child(
+                rune::icon(&icons::PAW_FILLED, SIZE)
+                    .color(crate::theme::parse(crate::theme::palette::CORAL_300).unwrap()),
+            ),
+        )
+    } else {
+        None
+    }
+}
+
+/// A Bot set to run on another computer (an execution node) wears a screen on its top-left
+/// corner, apart from the bottom-right one, which a team or main Bot may wear as well. Dark on
+/// light and light on dark, so it doesn't pass for the accent-coloured team mark.
+fn node_badge(s: &State, bot: &Value, k: &Kit) -> Option<El> {
+    const SIZE: f32 = 20.0;
+    let id = bot["computer"].as_str()?;
+    let name = s
+        .panel_cache
+        .get(&crate::model::computers_for(bot))
+        .and_then(|found| found["computers"].as_array())
+        .into_iter()
+        .flatten()
+        .find(|computer| computer["id"] == id)
+        .and_then(|computer| computer["name"].as_str());
+    let label = match name {
+        Some(name) => genmubot_client_core::i18n::t("运行在 {0}", &[name]),
+        None => tr("运行在别的电脑上"),
+    };
+    Some(
+        el().key("contact-node-mark")
+            .label(label)
+            .size(SIZE, SIZE)
+            .absolute(-2.0, -2.0)
+            .radius(crate::theme::radius::PILL)
+            .border(1.5, k.c.page)
+            .fill(k.c.text_base)
+            .center()
+            .child(rune::icon(&super::action_card::MONITOR, 13.0).color(k.c.page)),
+    )
+}
+
+const ROW: f32 = 58.0;
+
+/// A bot at work dances: its face hops on every beat while swaying side to side. The cat naps
+/// (its z's under the face), and with reduced motion the still dots stand in for the dance.
+fn working(s: &State, bot: &Value, size: f32, k: &Kit) -> Option<El> {
+    let cat = bot["avatar_shape"] == "shape_13";
+    (busy(bot) && (cat || s.motion.reduced_motion())).then(|| {
+        // ThinkingDots is 28 wide and 20 tall with its dots in the middle 6.
+        super::parts::thinking_dots(k, cat, s.motion.reduced_motion())
+            .key("bot-working")
+            .absolute((size - 28.0) / 2.0, size - 9.0)
+    })
+}
+
+fn busy(bot: &Value) -> bool {
+    bot["working"]
+        .as_bool()
+        .unwrap_or(bot["can_change_provider"] == false)
+}
+
+/// One hop a beat, and a sway that crosses from one side to the other every two.
+static DANCE_HOP: [[f32; 2]; 4] = [[0.0, 0.0], [0.35, 1.0], [0.7, 0.0], [1.0, 0.0]];
+static DANCE_SWAY: [[f32; 2]; 5] = [[0.0, 0.5], [0.25, 1.0], [0.5, 0.5], [0.75, 0.0], [1.0, 0.5]];
+
+fn face(s: &State, bot: &Value, size: f32, k: &Kit) -> El {
+    let face = crate::art::sidebar_avatar(s, bot, size, k.dark);
+    if !busy(bot) || bot["avatar_shape"] == "shape_13" || s.motion.reduced_motion() {
+        return face;
+    }
+    dance(face, size)
+}
+
+/// A working Bot's dance for a `face` of `size`, wherever that face is drawn.
+pub(crate) fn dance(face: El, size: f32) -> El {
+    let step =
+        |period: f64, from: [f32; 2], to: [f32; 2], easing: &'static [[f32; 2]]| rune::LoopSpec {
+            period,
+            delay: 0.0,
+            kind: rune::LoopKind::SlideEased {
+                from,
+                to,
+                easing: rune::Easing::Piecewise(easing),
+            },
+        };
+    let (hop, sway) = (size * 0.2, size * 0.14);
+    el().key("bot-dancing")
+        .child(
+            el().child(face)
+                .looping(step(0.6, [0.0, 0.0], [0.0, -hop / size], &DANCE_HOP)),
+        )
+        .looping(step(
+            1.2,
+            [-sway / size, 0.0],
+            [sway / size, 0.0],
+            &DANCE_SWAY,
+        ))
+}
+
+/// The personal group under `at` (window points) a carried Bot would land in: its id, or "none"
+/// for Ungrouped.
+fn landing(s: &State, at: [f32; 2]) -> Option<String> {
+    let zoom = crate::theme::zoom(s);
+    let ids = s
+        .groups
+        .iter()
+        .filter_map(|g| g["id"].as_str())
+        .chain(["none"]);
+    let shown = |id: &String| s.bot_groups_shown.contains(id);
+    ids.map(str::to_owned).filter(shown).find(|id| {
+        s.motion
+            .anchor(&format!("group-{id}"))
+            .is_some_and(|[x, y, w, h]| {
+                let [x, y, w, h] = [x / zoom, y / zoom, w / zoom, h / zoom];
+                (x..x + w).contains(&at[0]) && (y..y + h).contains(&at[1])
+            })
+    })
+}
+
+/// A personal Bot's row dragged onto a group heading moves the Bot into that group.
+fn carry(line: El, bot: &Value) -> El {
+    let id = bot["id"].as_str().unwrap_or("").to_owned();
+    let name = bot["name"].as_str().unwrap_or("Bot").to_owned();
+    let now = bot["group_id"]
+        .as_str()
+        .filter(|g| !g.is_empty())
+        .unwrap_or("none")
+        .to_owned();
+    line.on_drag(
+        move |s: &mut State, d: &mut rune::Drag, tx: &mut rune::Tx| {
+            let zoom = crate::theme::zoom(s);
+            let at = s
+                .motion
+                .anchor(&format!("bot-{id}"))
+                .map(|r| [r[0] / zoom + d.x, r[1] / zoom + d.y]);
+            match d.phase {
+                rune::Phase::Down => {}
+                rune::Phase::Move => {
+                    if d.dx.hypot(d.dy) >= 6.0 || s.bot_carried.is_some() {
+                        s.bot_carried = at.map(|at| (at, id.clone(), name.clone()));
+                        tx.instant();
+                    } else {
+                        tx.live_only();
+                    }
+                }
+                rune::Phase::Up => {
+                    let carried = s.bot_carried.take();
+                    let Some((at, ..)) = carried.filter(|_| !d.cancelled()) else {
+                        return;
+                    };
+                    let Some(group) = landing(s, at).filter(|g| *g != now) else {
+                        return;
+                    };
+                    if !super::bot_details::operations_locked(s) {
+                        s.dispatch(Action::BotOperation(
+                            crate::bot_operations::BotAction::MoveToGroup {
+                                bot: id.clone(),
+                                group: (group != "none").then_some(group),
+                            },
+                        ));
+                    }
+                }
+            }
+        },
+    )
+}
+
+fn bot_row(s: &State, bot: &Value, k: &Kit, draggable: bool) -> El {
+    let id = bot["id"].as_str().unwrap_or("").to_owned();
+    let menu_id = id.clone();
+    let hover_id = format!("sidebar:{id}:{AVATAR}");
+    let anchor_id = format!("bot-{id}");
+    let selected = s.selected.as_deref() == Some(&id);
+    let name = bot["name"].as_str().unwrap_or("Bot");
+    let subtitle = if let Some(message) = bot["last_message_preview"].as_str() {
+        Cow::Owned(if message.is_empty() {
+            tr("还没有消息")
+        } else {
+            crate::presentation::redact_text(message, &[])
+        })
+    } else if bot["team"]["private"] == true {
+        // Older workbenches only supply the shared conversation's preview.
+        Cow::Owned(tr("还没有消息"))
+    } else if let Some(words) = bot["work_preview"].as_str().filter(|text| !text.is_empty()) {
+        Cow::Borrowed(words)
+    } else if busy(bot) && bot["sleeping"] != true {
+        Cow::Owned(tr("工作中"))
+    } else if bot["last_failed"] == true {
+        Cow::Owned(tr("没有完成，点开看看"))
+    } else {
+        bot["last_preview"]
+            .as_str()
+            .filter(|preview| !preview.is_empty())
+            .map(Cow::Borrowed)
+            .unwrap_or_else(|| Cow::Owned(tr("还没有消息")))
+    };
+    let avatar = super::bot_pulls::watch(
+        s,
+        el().size(AVATAR, AVATAR)
+            .child(face(s, bot, AVATAR, k))
+            .children(avatar_badge(bot, AVATAR, k))
+            .children(node_badge(s, bot, k))
+            .children(working(s, bot, AVATAR, k)),
+        &id,
+    );
+    s.motion.mark_mounted_anchor(&anchor_id);
+    let line = super::list_row::pressable(k, selected)
+        .on_hover_change(move |s: &mut State, inside, tx| {
+            crate::art::hover_control(s, &hover_id, inside);
+            tx.wake_after(std::time::Duration::ZERO);
+            tx.live_only();
+        })
+        .on_drawn_layout_tx(move |s: &mut State, rect, tx| {
+            s.motion.record_anchor(&anchor_id, rect);
+            tx.live_only();
+        })
+        .label(name)
+        .h(ROW)
+        .child(avatar)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(0.0)
+                .child(
+                    text(name)
+                        .font(font(k, 13.0, 500.0).lh(line(k, 18.2)))
+                        .color(k.c.text_base)
+                        .max_lines(1),
+                )
+                .child(
+                    text(subtitle.as_ref())
+                        .font(font(k, 12.0, 400.0).lh(line(k, 16.8)))
+                        .color(k.c.text_muted)
+                        .max_lines(1),
+                ),
+        )
+        .on_press(move |s: &mut State| {
+            s.panel = None;
+            s.select_bot(id.clone());
+        })
+        .on_secondary_press(move |s: &mut State, p, _| {
+            super::bot_menu::open(s, &menu_id);
+            s.menu_at = Some([p.x, p.y]);
+        })
+        .children(unread_dot(bot, k))
+        .children(pending_badge(bot, k));
+    // A phone's finger scrolls the list; it moves a Bot from the Bot's menu.
+    if draggable && !bot["team"].is_object() {
+        carry(line, bot)
+    } else {
+        line
+    }
+}
+
+fn sleeping_row(s: &State, bot: &Value, k: &Kit) -> El {
+    let id = bot["id"].as_str().unwrap_or("").to_owned();
+    let name = bot["name"].as_str().unwrap_or("Bot");
+    super::list_row::pressable(k, false)
+        .label(name)
+        .h(ROW)
+        .child(
+            el().size(AVATAR, AVATAR)
+                .child(crate::art::sidebar_avatar(s, bot, AVATAR, k.dark))
+                .children(avatar_badge(bot, AVATAR, k))
+                .children(node_badge(s, bot, k)),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .child(
+                    text(name)
+                        .font(font(k, 13.0, 500.0).lh(line(k, 18.2)))
+                        .color(k.c.text_muted)
+                        .max_lines(1),
+                )
+                .child(
+                    text(tr("升级后可唤醒"))
+                        .font(font(k, 12.0, 400.0).lh(line(k, 16.8)))
+                        .color(k.c.text_faint)
+                        .max_lines(1),
+                ),
+        )
+        .on_press(super::quota::open_upgrade)
+        .on_secondary_press(move |s: &mut State, p, _| {
+            super::bot_menu::open(s, &id);
+            s.menu_at = Some([p.x, p.y]);
+        })
+}
+
+fn hidden_group_row(s: &State, count: usize, k: &Kit) -> El {
+    let title = genmubot_client_core::i18n::t("已隐藏（{0}）", &[&count.to_string()]);
+    let open = s.hidden_bots_open;
+    row()
+        .key("sidebar-hidden-toggle")
+        .role("button")
+        .label(title.clone())
+        .expanded(open)
+        .focusable(true)
+        .focus_halo(k, crate::theme::radius::SM)
+        .w_full()
+        .h(28.0)
+        .px(8.0)
+        .pr(HEADING_END)
+        .gap(6.0)
+        .center_y()
+        .radius(crate::theme::radius::SM)
+        .hover(crate::theme::hover_fill(k))
+        .press(k.c.pressed)
+        .on_press(|s: &mut State| s.hidden_bots_open = !s.hidden_bots_open)
+        .child(
+            text(title)
+                .font(font(k, 12.0, 500.0))
+                .color(k.c.text_muted)
+                .grow(1.0),
+        )
+        .child(super::disclosure_chevron(k, open))
+}
+
+fn hidden_row(s: &State, bot: &Value, k: &Kit) -> El {
+    let id = bot["id"].as_str().unwrap_or("").to_owned();
+    let open_id = id.clone();
+    let restore_id = id.clone();
+    let name = bot["name"].as_str().unwrap_or("Bot");
+    let active = s.selected.as_deref() == Some(id.as_str());
+    let restore_btn = super::icon_button_off(
+        format!("sidebar-unhide-{id}"),
+        tr("放回侧边栏"),
+        &super::icons::PLUS,
+        28.0,
+        k,
+        s.busy || !s.ready,
+        move |s| {
+            s.dispatch(Action::BotOperation(
+                crate::bot_operations::BotAction::SetHidden {
+                    bot: restore_id.clone(),
+                    hidden: false,
+                },
+            ));
+        },
+    )
+    .help(tr("放回侧边栏"));
+    row()
+        .w_full()
+        .h(ROW)
+        .gap(4.0)
+        .center_y()
+        .child(
+            super::list_row::pressable(k, active)
+                .grow(1.0)
+                .min_w(0.0)
+                .label(name)
+                .h(ROW)
+                .child(
+                    el().size(AVATAR, AVATAR)
+                        .child(crate::art::sidebar_avatar(s, bot, AVATAR, k.dark)),
+                )
+                .child(
+                    text(name)
+                        .font(font(k, 13.0, 500.0).lh(line(k, 18.2)))
+                        .color(if active {
+                            k.c.text_base
+                        } else {
+                            k.c.text_muted
+                        })
+                        .max_lines(1)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .on_press(move |s: &mut State| {
+                    if open_id.is_empty() {
+                        return;
+                    }
+                    if super::quota::sleeping(s, &open_id) {
+                        super::quota::open_upgrade(s);
+                    } else {
+                        s.select_bot(open_id.clone());
+                    }
+                }),
+        )
+        .child(restore_btn)
+}
+
+pub(super) fn unread_dot(bot: &Value, k: &Kit) -> Option<El> {
+    (bot["unread"] == true).then(|| super::badge::dot(tr("未读"), k))
+}
+
+fn pending_count(bot: &Value) -> u64 {
+    bot["pending_actions"].as_u64().unwrap_or(0)
+}
+
+pub(super) fn pending_badge(bot: &Value, k: &Kit) -> Option<El> {
+    approval_badge(pending_count(bot), k)
+}
+
+fn approval_badge(count: u64, k: &Kit) -> Option<El> {
+    (count > 0).then(|| {
+        super::badge::badge(count.to_string(), super::badge::Tone::Iris, k).label(
+            genmubot_client_core::i18n::t("{0} 个操作等你批准", &[&count.to_string()]),
+        )
+    })
+}
+
+/// Whether any awake Bot has news, and how many approvals wait: what the Bot list's own
+/// bookmark and tab carry while the list is out of sight. Sleeping Bots cannot be opened, so
+/// they add nothing.
+pub(super) fn news(s: &State) -> Value {
+    let awake = || {
+        s.bots.iter().filter(|b| {
+            b["id"]
+                .as_str()
+                .is_none_or(|id| !super::quota::sleeping(s, id))
+        })
+    };
+    serde_json::json!({
+        "unread": awake().any(|b| b["unread"] == true),
+        "pending_actions": awake().filter_map(|b| b["pending_actions"].as_u64()).sum::<u64>(),
+    })
+}
+
+/// The phone's bar is a thumb's: 48pt tabs with 4pt of glass around them.
+const TAB_BAR: f32 = 56.0;
+const TAB: f32 = 48.0;
+
+/// The phone's bottom bar, where the desktop has the owner bar: the Bot list, the widgets and
+/// the owner's own pages, each one tap from anywhere.
+pub(super) fn tab_bar(s: &State, k: &Kit) -> El {
+    let company = super::stage::shows(s, super::stage::COMPANY);
+    let bots = !company && super::island_dock::is_shown(s, super::island_dock::BOT);
+    let news = news(s);
+    let mut bar = row()
+        .key("tab-bar")
+        .role("tablist")
+        .label(tr("主导航"))
+        .focus_group()
+        .h(TAB_BAR)
+        .padding(4.0)
+        .center_y()
+        .child(tab(
+            k,
+            "tab-bots",
+            "Bot",
+            &panels::icons::BOT,
+            bots,
+            // Approvals outrank plain news: one mark, the more urgent one.
+            pending_badge(&news, k).or_else(|| unread_dot(&news, k)),
+            |s| {
+                super::stage::close(s);
+                super::island_dock::show_bots(s)
+            },
+        ))
+        .child(tab(
+            k,
+            "tab-widgets",
+            &tr("挂件"),
+            &icons::LAYOUT_DASHBOARD,
+            !bots && !company,
+            None,
+            |s| {
+                super::stage::close(s);
+                super::island_dock::show_widgets(s)
+            },
+        ));
+    if s.hooks.navigation().shows_company_stage() && s.team().is_some() {
+        let name = s.hooks.navigation().company_stage_title(s);
+        bar = bar.child(tab(
+            k,
+            "tab-company",
+            &tr(name),
+            &panels::icons::BUILDINGS,
+            company,
+            None,
+            |s| {
+                s.deselect_bot();
+                super::stage::open(s, super::stage::COMPANY)
+            },
+        ));
+    }
+    let bar = bar.child(tab(
+        k,
+        "tab-me",
+        &tr("我"),
+        &icons::USER,
+        false,
+        None,
+        |s| open_panel(s, "settings", Some("/settings")),
+    ));
+    crate::theme::surface(bar, s, k, 8).radius(crate::theme::radius::PILL)
+}
+
+fn tab(
+    k: &Kit,
+    key: &str,
+    name: &str,
+    glyph: &'static rune::Icon,
+    selected: bool,
+    mark: Option<El>,
+    choose: impl Fn(&mut State) + 'static,
+) -> El {
+    let choose: std::rc::Rc<dyn Fn(&mut State)> = std::rc::Rc::new(choose);
+    let press = choose.clone();
+    let ink = if selected {
+        k.c.text_accent
+    } else {
+        k.c.text_weak
+    };
+    let tab = col()
+        .key(key)
+        .role("tab")
+        .label(name.to_owned())
+        .focusable(true)
+        .checked(selected)
+        .grow(1.0)
+        .min_w(0.0)
+        .h(TAB)
+        .gap(2.0)
+        .center()
+        .radius(crate::theme::radius::PILL)
+        .focus_halo(k, crate::theme::radius::PILL)
+        .hover_group()
+        .child(
+            // The mark hangs off the glyph's shoulder without pushing it off centre.
+            row()
+                .size(24.0, 24.0)
+                .child(
+                    icons::hover_glyph(glyph, 24.0, 1.8, [ink, k.c.text_accent], selected)
+                        .a11y_hidden(),
+                )
+                .children(mark.map(|mark| mark.absolute(18.0, -4.0))),
+        )
+        .child(
+            text(name.to_owned())
+                .font(font(k, 12.0, 500.0))
+                .color(ink)
+                .max_lines(1),
+        )
+        .on_press(move |s: &mut State| press(s))
+        .press_scale(0.96);
+    let tab = if selected && !super::lens::lifted(key) {
+        // The chosen tab, as Tabs draws it.
+        crate::theme::chosen(k, tab)
+    } else if !selected {
+        tab.hover(crate::theme::hover_fill(k))
+    } else {
+        tab
+    };
+    super::lens::hold(tab, key, choose)
+}
+
+pub(super) fn owner_bar(s: &State, k: &Kit) -> El {
+    s.motion.mark_mounted_anchor("settings-entry");
+    let mut owner = row()
+        .key("owner-bar")
+        .h(52.0)
+        .px(8.0)
+        .py(6.0)
+        .gap(2.0)
+        .center_y()
+        .child(
+            row()
+                .key("settings-entry")
+                .on_hover_change(|s: &mut State, inside, tx| {
+                    crate::art::hover_control(s, "owner:32", inside);
+                    tx.wake_after(std::time::Duration::ZERO);
+                    tx.live_only();
+                })
+                .on_drawn_layout_tx(|s: &mut State, rect, tx| {
+                    s.motion.record_anchor("settings-entry", rect);
+                    tx.live_only();
+                })
+                .role("button")
+                .label(tr("我"))
+                .focusable(true)
+                .focus_halo(k, crate::theme::radius::MD)
+                .size(36.0, 36.0)
+                .center()
+                .radius(crate::theme::radius::MD)
+                .hover(crate::theme::hover_fill(k))
+                .child(crate::art::owner_bar_avatar(s, k, 32.0).radius(crate::theme::radius::MD))
+                .on_press(open_owner_menu),
+        );
+    let upgrade = super::panels::cli_upgrade_button(s, k);
+    let shown: Vec<_> = ENTRIES.iter().filter(|entry| on_bar(s, entry.0)).collect();
+    let fixed = usize::from(s.hooks.navigation().shows_company_stage() && s.team().is_some());
+    // Seven keys beside the avatar are 16pt wider than the bar; at 28pt they fit, eight at 24pt.
+    let size = match shown.len() + fixed + usize::from(upgrade.is_some()) {
+        ..=6 => 32.0,
+        7 => 28.0,
+        _ => 24.0,
+    };
+    owner = owner.children(team_key(s, k, size)).child(el().grow(1.0));
+    owner = owner.children(upgrade);
+    for &&(id, name, key) in &shown {
+        let off = id == "cat" && !can_ask_cat(s);
+        let mut button = icon_button_off(key, tr(name), entry_icon(id), size, k, off, move |s| {
+            open_entry(s, id)
+        })
+        .label(tr(name));
+        if id == "usage" {
+            // The peek waits 250ms for a resting pointer; Escape puts it away.
+            button = button
+                .on_hover_change(super::panels::usage_hover)
+                .hover_delays(
+                    std::time::Duration::from_millis(250),
+                    std::time::Duration::ZERO,
+                )
+                .on_key(|s: &mut State, event, _| {
+                    if event.key == rune::Key::Escape && s.usage.peek {
+                        s.usage.peek = false;
+                        return true;
+                    }
+                    false
+                });
+        }
+        if id == "market" && super::market::sheet::shown(s) {
+            button = crate::theme::chosen(k, button);
+        }
+        owner = owner.child(button);
+    }
+    let owner = crate::theme::surface(owner, s, k, 2).radius(crate::theme::radius::LG);
+    if !super::island_dock::owner_even(s) {
+        return owner;
+    }
+    owner.border(2.0, k.c.text_accent).child(
+        row()
+            .key("owner-even-tip")
+            .pin(Some(0.0), None, Some(0.0), Some(68.0))
+            .center()
+            .child(super::badge::badge(
+                tr("与设置栏同宽"),
+                super::badge::Tone::Iris,
+                k,
+            )),
+    )
+}
+
+fn visible_cat(s: &State) -> Option<String> {
+    s.bots
+        .iter()
+        .find(|bot| bot["special"] == "cat" && bot["hidden"] != true)
+        .and_then(|bot| bot["id"].as_str())
+        .map(str::to_owned)
+}
+
+/// The cat can be opened at once, or brought (back) once nothing else is being saved.
+pub(super) fn can_ask_cat(s: &State) -> bool {
+    s.bots_loaded && (visible_cat(s).is_some() || !super::bot_details::operations_locked(s))
+}
+
+/// Opens the cat's chat, bringing the cat first when there is none or it was hidden. With a
+/// question, it waits in the composer for the owner to send.
+pub(super) fn ask_cat(s: &mut State, question: Option<String>) {
+    if !can_ask_cat(s) {
+        return;
+    }
+    if s.panel.is_some() {
+        super::panels::close(s);
+    }
+    super::island_dock::close_popup(s);
+    super::stage::close(s);
+    match visible_cat(s) {
+        Some(id) => {
+            if s.selected.as_deref() != Some(&id) {
+                s.select_bot(id);
+            }
+            if let Some(question) = question {
+                s.ask_in_composer(&question);
+            }
+        }
+        None => {
+            s.cat_question = question;
+            s.dispatch(Action::ClaimCat { name: tr("小猫") });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Runtime};
+    use serde_json::json;
+
+    fn tap(rt: &mut Runtime<State>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+    }
+
+    fn waiting_state() -> State {
+        let mut s = State {
+            fixture: true,
+            ready: true,
+            bots_loaded: true,
+            bots: vec![
+                json!({"id":"alpha","name":"小助手","pending_actions":1,"main":true}),
+                json!({"id":"beta","name":"研发","pending_actions":1}),
+            ],
+            ..State::default()
+        };
+        s.waiting = crate::presentation::waiting(&json!([
+            {
+                "id": "a1",
+                "payload_hash": "h1",
+                "bot_id": "alpha",
+                "home": "alpha",
+                "thread": "",
+                "connector": "permission",
+                "status": "pending",
+                "request": {"method": "TOOL", "path": "/Bash", "body": {"rule": "Bash(cargo test)", "input": {}}}
+            },
+            {
+                "id": "a2",
+                "payload_hash": "h2",
+                "bot_id": "beta",
+                "home": "beta",
+                "thread": "thread-42",
+                "connector": "github",
+                "connector_name": "GitHub",
+                "status": "pending",
+                "request": {"method": "POST", "path": "/repos/o/r/issues", "body": {}}
+            },
+            {
+                "id": "q1",
+                "payload_hash": "hq",
+                "bot_id": "beta",
+                "home": "beta",
+                "connector": "question",
+                "status": "pending",
+                "request": {"body": {"questions": []}}
+            }
+        ]));
+        s
+    }
+
+    #[test]
+    fn desktop_waiting_approvals_tray_jumps_to_thread_and_confirms_batch_actions() {
+        let mut rt = Runtime::new(
+            waiting_state(),
+            |s, _| {
+                let k = crate::theme::kit(false);
+                sidebar(s, &k, false, 280.0).w_full().h_full()
+            },
+            (280.0, 720.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+
+        assert!(rt.find("waiting-approvals-tray").is_some());
+        assert!(rt.find("waiting-tray-item-a1").is_some());
+        assert!(rt.find("waiting-tray-item-a2").is_some());
+        assert!(rt.find("waiting-tray-item-q1").is_none());
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("待审批 (2)"))
+        );
+
+        // Clicking an item jumps directly to its Bot and thread.
+        tap(&mut rt, "waiting-tray-item-a2");
+        assert_eq!(rt.state.selected.as_deref(), Some("beta"));
+        assert_eq!(rt.state.thread.as_deref(), Some("thread-42"));
+        rt.state.actions.clear();
+
+        tap(&mut rt, "waiting-batch-approve");
+        assert!(rt.state.actions.is_empty());
+        let prompt = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("waiting-batch-confirm-prompt"))
+            .and_then(|e| e.text);
+        assert_eq!(prompt.as_deref(), Some("确认全部批准 2 项？"));
+
+        tap(&mut rt, "waiting-batch-cancel");
+        assert!(rt.find("waiting-batch-confirm-bar").is_none());
+
+        tap(&mut rt, "waiting-batch-reject");
+        let reject_prompt = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("waiting-batch-confirm-prompt"))
+            .and_then(|e| e.text);
+        assert_eq!(reject_prompt.as_deref(), Some("确认全部拒绝 2 项？"));
+        tap(&mut rt, "waiting-batch-confirm");
+        let expected_items = vec![
+            crate::model::BatchActionItem {
+                id: "a1".into(),
+                payload_hash: "h1".into(),
+                bot: None,
+            },
+            crate::model::BatchActionItem {
+                id: "a2".into(),
+                payload_hash: "h2".into(),
+                bot: None,
+            },
+        ];
+        assert!(matches!(
+            rt.state.actions.last(),
+            Some(Action::BatchActions { items, approve: false }) if items == &expected_items
+        ));
+
+        rt.state.actions.clear();
+        tap(&mut rt, "waiting-batch-approve");
+        // Newly arrived card after arming confirm must never enter the frozen snapshot.
+        rt.state.waiting.push(
+            crate::presentation::waiting(&json!([{
+                "id": "a3",
+                "payload_hash": "h3",
+                "bot_id": "alpha",
+                "home": "alpha",
+                "connector": "permission",
+                "status": "pending",
+                "request": {"method": "TOOL", "path": "/Bash", "body": {"rule": "Bash(pwd)", "input": {}}}
+            }]))
+            .pop()
+            .unwrap(),
+        );
+        rt.frame(0.0);
+        tap(&mut rt, "waiting-batch-confirm");
+        assert!(matches!(
+            rt.state.actions.last(),
+            Some(Action::BatchActions { items, approve: true }) if items == &expected_items
+        ));
+
+        // Collapsing hides the tray items.
+        tap(&mut rt, "waiting-tray-toggle");
+        assert!(rt.find("waiting-tray-item-a1").is_none());
+
+        // Narrow/mobile view keeps inline waiting cards and does not render the desktop tray.
+        let mut mobile = Runtime::new(
+            waiting_state(),
+            |s, _| {
+                let k = crate::theme::kit(false);
+                sidebar(s, &k, true, 390.0).w_full().h_full()
+            },
+            (390.0, 720.0),
+            Env::new(false, 1.0),
+        );
+        mobile.frame(0.0);
+        assert!(mobile.find("waiting-approvals-tray").is_none());
+    }
+
+    #[test]
+    fn waiting_tray_excludes_high_risk_from_batch_approve_and_tags_team_bots() {
+        let mut s = State {
+            fixture: true,
+            ready: true,
+            bots_loaded: true,
+            bots: vec![
+                json!({"id":"alpha","name":"小助手","pending_actions":2,"main":true}),
+                json!({"id":"tb1","name":"团队客服","pending_actions":1,"team":{"role":"admin","private":false}}),
+            ],
+            ..State::default()
+        };
+        s.waiting = crate::presentation::waiting(&json!([
+            {
+                "id": "safe-personal",
+                "payload_hash": "h-safe-p",
+                "bot_id": "alpha",
+                "home": "alpha",
+                "connector": "permission",
+                "status": "pending",
+                "request": {"method": "TOOL", "path": "/Bash", "body": {"rule": "Bash(ls)", "input": {"command": "ls"}}}
+            },
+            {
+                "id": "safe-team",
+                "payload_hash": "h-safe-t",
+                "bot_id": "tb1",
+                "home": "tb1",
+                "connector": "github",
+                "status": "pending",
+                "request": {"method": "POST", "path": "/repos/o/r/issues", "body": {}}
+            },
+            {
+                "id": "risky-ssh",
+                "payload_hash": "h-ssh",
+                "bot_id": "alpha",
+                "home": "alpha",
+                "connector": "ssh-deploy",
+                "status": "pending",
+                "request": {"method": "SSH", "path": "/ssh", "body": {"target": "prod"}}
+            },
+            {
+                "id": "risky-unsandboxed",
+                "payload_hash": "h-unsand",
+                "bot_id": "alpha",
+                "home": "alpha",
+                "connector": "permission",
+                "status": "pending",
+                "request": {"method": "TOOL", "path": "/Bash", "body": {"input": {"command": "id", "dangerouslyDisableSandbox": true}}}
+            },
+            {
+                "id": "risky-push",
+                "payload_hash": "h-push",
+                "bot_id": "alpha",
+                "home": "alpha",
+                "connector": "github",
+                "status": "pending",
+                "request": {"method": "PUSH", "path": "/repos/o/r/git/push", "body": {}}
+            }
+        ]));
+        let mut rt = Runtime::new(
+            s,
+            |s, _| {
+                let k = crate::theme::kit(false);
+                sidebar(s, &k, false, 280.0).w_full().h_full()
+            },
+            (280.0, 720.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+
+        // Batch approve includes ONLY the 2 safe items, with team bot tagged as Some("tb1").
+        tap(&mut rt, "waiting-batch-approve");
+        let prompt = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("waiting-batch-confirm-prompt"))
+            .and_then(|e| e.text);
+        assert_eq!(prompt.as_deref(), Some("确认全部批准 2 项？"));
+        tap(&mut rt, "waiting-batch-confirm");
+        assert!(matches!(
+            rt.state.actions.last(),
+            Some(Action::BatchActions { items, approve: true })
+                if items == &vec![
+                    crate::model::BatchActionItem {
+                        id: "safe-personal".into(),
+                        payload_hash: "h-safe-p".into(),
+                        bot: None,
+                    },
+                    crate::model::BatchActionItem {
+                        id: "safe-team".into(),
+                        payload_hash: "h-safe-t".into(),
+                        bot: Some("tb1".into()),
+                    },
+                ]
+        ));
+
+        // Batch reject still includes all 5 decidable items.
+        rt.state.actions.clear();
+        tap(&mut rt, "waiting-batch-reject");
+        let reject_prompt = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("waiting-batch-confirm-prompt"))
+            .and_then(|e| e.text);
+        assert_eq!(reject_prompt.as_deref(), Some("确认全部拒绝 5 项？"));
+        tap(&mut rt, "waiting-batch-confirm");
+        assert!(matches!(
+            rt.state.actions.last(),
+            Some(Action::BatchActions { items, approve: false }) if items.len() == 5
+        ));
+    }
+
+    #[test]
+    fn hidden_bots_section_expands_unhides_with_icon_button_and_guards_sleeping_bots() {
+        let s = State {
+            ready: true,
+            backend_session: Some(1),
+            bots_loaded: true,
+            bots: vec![
+                json!({"id": "main", "name": "主助手", "main": true}),
+                json!({"id": "h1", "name": "隐藏助手", "hidden": true}),
+                json!({"id": "h-sleep", "name": "沉睡助手", "hidden": true}),
+            ],
+            boot: json!({"entitlements": {"sleeping_bots": ["h-sleep"]}}),
+            selected: Some("main".into()),
+            ..State::default()
+        };
+        let mut rt = Runtime::new(
+            s,
+            |s, _| {
+                let k = crate::theme::kit(false);
+                sidebar(s, &k, false, 230.0).w_full().h_full()
+            },
+            (230.0, 720.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.0);
+
+        // Collapsed by default.
+        assert!(rt.find("group-hidden").is_some());
+        assert!(rt.find("sidebar-unhide-h1").is_none());
+
+        // Expand hidden section -> compact 28pt icon button fits cleanly inside 230pt sidebar.
+        tap(&mut rt, "group-hidden");
+        rt.frame(0.0);
+        assert!(rt.state.hidden_bots_open);
+        let unhide_el = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("sidebar-unhide-h1"))
+            .expect("compact unhide icon button rendered");
+        assert!(
+            (unhide_el.rect[2] - 28.0).abs() < 1.0 && (unhide_el.rect[3] - 28.0).abs() < 1.0,
+            "sidebar unhide button must be a compact 28pt icon button, got {:?}",
+            unhide_el.rect
+        );
+        assert_eq!(unhide_el.label.as_deref(), Some("放回侧边栏"));
+
+        // Clicking unhide dispatches SetHidden { bot: "h1", hidden: false }.
+        tap(&mut rt, "sidebar-unhide-h1");
+        assert!(rt.state.actions.iter().any(|a| {
+            let inner = match a {
+                Action::Scoped { action, .. } => action.as_ref(),
+                other => other,
+            };
+            matches!(
+                inner,
+                Action::BotOperation(crate::bot_operations::BotAction::SetHidden {
+                    bot,
+                    hidden: false,
+                }) if bot == "h1"
+            )
+        }));
+
+        // Personal bots never sleep, so legacy sleeping_bots does not block selecting a hidden bot.
+        let sleep_el = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.label.as_deref() == Some("沉睡助手"))
+            .expect("hidden bot row rendered");
+        let sx = sleep_el.rect[0] + sleep_el.rect[2] * 0.5;
+        let sy = sleep_el.rect[1] + sleep_el.rect[3] * 0.5;
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(0.0);
+        assert_eq!(rt.state.selected.as_deref(), Some("h-sleep"));
+    }
+
+    #[test]
+    fn legacy_can_choose_entitlement_never_renders_asleep_header_or_choose_button() {
+        let s = State {
+            ready: true,
+            backend_session: Some(1),
+            bots_loaded: true,
+            bots: vec![
+                json!({"id": "main", "name": "主助手", "main": true}),
+                json!({"id": "b1", "name": "工作助手"}),
+            ],
+            boot: json!({"entitlements": {"can_choose": true, "sleeping_bots": ["b1"]}}),
+            selected: Some("main".into()),
+            ..State::default()
+        };
+        let mut rt = Runtime::new(
+            s,
+            |s, _| {
+                let k = crate::theme::kit(false);
+                sidebar(s, &k, false, 230.0).w_full().h_full()
+            },
+            (230.0, 720.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.0);
+
+        assert!(rt.find("quota-choose").is_none());
+        assert!(
+            rt.elements()
+                .into_iter()
+                .all(|e| e.text.as_deref() != Some("沉睡"))
+        );
+    }
+}

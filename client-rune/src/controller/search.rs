@@ -1,0 +1,554 @@
+//! Search requests and history reads are limited to the currently visible scope.
+use crate::model::{Action, SearchRead, SearchResults, State};
+use crate::presentation::{entry_ids, has_entry};
+use rune::Tx;
+use serde_json::Value;
+use std::time::{Duration, Instant};
+
+const DEBOUNCE: Duration = Duration::from_millis(250);
+const HIGHLIGHT: Duration = Duration::from_millis(1800);
+
+pub(super) fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
+    let mut changed = false;
+    if let Some((_, until)) = state.search.highlight {
+        let remaining = until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            state.search.highlight = None;
+            changed = true;
+        }
+    }
+    if state.panel.as_deref() != Some("search") {
+        return changed;
+    }
+    let words = state.search.input.text.trim();
+    let session = state.backend_session.filter(|_| state.ready);
+    let Some(session) = session.filter(|_| !words.is_empty() && words.len() <= 200) else {
+        if state.search.read.is_some() {
+            state.search.clear_results();
+            changed = true;
+        }
+        return changed;
+    };
+    if state
+        .search
+        .read
+        .as_ref()
+        .is_none_or(|read| read.session != session || read.words != words)
+    {
+        let words = words.to_owned();
+        state.search.clear_results();
+        // Reopening the same query must not accept the old dialog's response.
+        state.search.serial = state.search.serial.wrapping_add(1);
+        state.search.read = Some(SearchRead {
+            session,
+            serial: state.search.serial,
+            words,
+        });
+        state.search.loading = true;
+        state.search.due = Some(now + DEBOUNCE.as_secs_f64());
+        changed = true;
+    }
+    if let Some(due) = state.search.due {
+        let remaining = due - now;
+        if remaining > 0.0 {
+            tx.wake_after(Duration::from_secs_f64(remaining));
+        } else if let Some(read) = state.search.read.clone() {
+            state.search.due = None;
+            state.dispatch(Action::SearchChats(read));
+        }
+    }
+    changed
+}
+
+pub(super) fn receive(
+    state: &mut State,
+    read: SearchRead,
+    reply: Result<SearchResults, String>,
+) -> bool {
+    if state.panel.as_deref() != Some("search")
+        || state.backend_session != Some(read.session)
+        || state.search.read.as_ref() != Some(&read)
+        || state.search.input.text.trim() != read.words
+    {
+        return false;
+    }
+    state.search.loading = false;
+    match reply {
+        Ok(results) => {
+            state.search.hits = results
+                .chat
+                .into_iter()
+                .filter(|hit| hit.entry_id > 0)
+                .collect();
+            state.search.space_hits = results
+                .space
+                .into_iter()
+                .filter(|hit| !hit.path.is_empty())
+                .collect();
+            state.search.memory_hits = results.memory;
+            state.search.widget_hits = results
+                .widgets
+                .into_iter()
+                .filter(|hit| !hit.id.is_empty())
+                .collect();
+            state.search.selected_index = 0;
+        }
+        Err(error) => state.search.error = Some(error),
+    }
+    true
+}
+
+pub(super) fn after_chat(state: &mut State, entries: &[Value], tx: &mut Tx) -> bool {
+    let Some(location) = state.search.location.as_ref() else {
+        return false;
+    };
+    if state.composition_scope().as_ref() != Some(&location.scope) {
+        return false;
+    }
+    let entry_id = location.entry_id;
+    let row = state
+        .messages
+        .iter()
+        .position(|message| has_entry(message, entry_id))
+        .map(|index| (index, entry_id));
+    // Presentation can coalesce a spoken stream event into the final message of its turn.
+    let row = row.or_else(|| {
+        let entry = entries
+            .iter()
+            .find(|entry| entry["id"].as_i64() == Some(entry_id))?;
+        let task = entry["task_id"].as_str().filter(|task| !task.is_empty())?;
+        let role = if location.assistant {
+            "assistant"
+        } else {
+            "user"
+        };
+        state
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| message["task_id"] == task && message["role"] == role)
+            .flat_map(|(index, message)| {
+                entry_ids(message)
+                    .chain(message["id"].as_i64())
+                    .map(move |id| (index, id))
+            })
+            .min_by_key(|(_, id)| id.abs_diff(entry_id))
+    });
+    if let Some((index, entry)) = row {
+        let key = crate::view::message_search_target(state, index, entry);
+        state.search.location = None;
+        state.search.reading_history = false;
+        state.search.highlight = Some((entry, Instant::now() + HIGHLIGHT));
+        tx.instant();
+        tx.scroll_center_in_instant("chat-scroll", key);
+        tx.wake_after(HIGHLIGHT);
+        return true;
+    }
+    if state.older.is_some_and(|first| entry_id < first) {
+        if !state.search.reading_history {
+            let location = location.clone();
+            state.search.reading_history = true;
+            state.dispatch(Action::FindOlder(location));
+        }
+        false
+    } else {
+        missing(state)
+    }
+}
+
+pub(super) fn missing(state: &mut State) -> bool {
+    state.search.location = None;
+    state.search.reading_history = false;
+    state.error = Some(genmubot_client_core::i18n::t(
+        "这条聊天记录已无法定位。",
+        &[],
+    ));
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::controller::{Event, apply};
+    use crate::model::{MemorySearchHit, SearchHit, SpaceSearchHit, WidgetSearchHit};
+    use rune::{Env, Runtime, TextEdit};
+    use serde_json::json;
+
+    fn search_ready() -> State {
+        let mut state = State {
+            ready: true,
+            bots: vec![json!({"id": "alpha", "name": "合成助手"})],
+            ..State::default()
+        };
+        state.backend_session = Some(17);
+        state
+    }
+
+    fn hit() -> SearchHit {
+        SearchHit {
+            entry_id: 5,
+            bot_id: "alpha".into(),
+            text: "东京天气".into(),
+            from: "user".into(),
+            thread: Some("old-tab".into()),
+        }
+    }
+
+    #[test]
+    fn search_debounces_committed_words_and_drops_responses_for_an_old_query_or_dialog() {
+        let mut state = search_ready();
+        state.open_search();
+        state.search.input = TextEdit::new(" 天气 ");
+        assert!(poll(&mut state, 0.0, &mut Tx::default()));
+        assert!(!poll(&mut state, 0.2, &mut Tx::default()));
+        assert!(state.actions.is_empty());
+        poll(&mut state, 0.25, &mut Tx::default());
+        assert_eq!(state.actions.len(), 1);
+        let Some(Action::Scoped {
+            session: 17,
+            action,
+        }) = state.actions.pop()
+        else {
+            panic!("missing session-scoped debounced search");
+        };
+        let Action::SearchChats(old) = *action else {
+            panic!("expected debounced search")
+        };
+        assert_eq!(old.session, 17);
+        assert_eq!(old.words, "天气");
+        state.search.input = TextEdit::new("东京");
+        assert!(!receive(
+            &mut state,
+            old.clone(),
+            Ok(SearchResults {
+                chat: vec![hit()],
+                ..Default::default()
+            })
+        ));
+        poll(&mut state, 0.3, &mut Tx::default());
+        poll(&mut state, 0.55, &mut Tx::default());
+        assert_eq!(state.actions.len(), 1);
+        let Some(Action::Scoped {
+            session: 17,
+            action,
+        }) = state.actions.pop()
+        else {
+            panic!("missing session-scoped new search");
+        };
+        let Action::SearchChats(current) = *action else {
+            panic!("expected new search")
+        };
+        assert_eq!(current.session, 17);
+        assert!(receive(
+            &mut state,
+            current.clone(),
+            Ok(SearchResults {
+                chat: vec![hit()],
+                ..Default::default()
+            })
+        ));
+        assert_eq!(state.search.hits.len(), 1);
+        state.close_search();
+        state.open_search();
+        state.search.input = TextEdit::new("东京");
+        poll(&mut state, 0.6, &mut Tx::default());
+        assert!(!receive(
+            &mut state,
+            current,
+            Ok(SearchResults {
+                chat: vec![hit()],
+                ..Default::default()
+            })
+        ));
+        assert!(state.search.hits.is_empty());
+    }
+
+    #[test]
+    fn search_result_loads_the_correct_thread_pages_and_centers_the_virtual_message() {
+        let mut state = search_ready();
+        state.follow_search_hit(&hit());
+        assert_eq!(state.selected.as_deref(), Some("alpha"));
+        assert_eq!(state.thread.as_deref(), Some("old-tab"));
+        state.actions.clear();
+        let location = state.search.location.clone().unwrap();
+        let later = (100..165).map(entry).collect::<Vec<_>>();
+        let mut rt = Runtime::new(
+            state,
+            crate::view::view,
+            (1180.0, 800.0),
+            Env::new(false, 1.0),
+        );
+        rt.update_if(|state, tx| {
+            let view = state.chat_view;
+            apply(
+                state,
+                Event::Chat {
+                    view,
+                    bot: "alpha".into(),
+                    thread: Some("old-tab".into()),
+                    body: json!({"entries": later, "older": true}),
+                },
+                tx,
+            )
+        });
+        rt.frame(0.0);
+        assert!(
+            matches!(rt.state.actions.as_slice(), [Action::Scoped {session:17,action}]
+                if matches!(action.as_ref(),Action::FindOlder(next) if next==&location))
+        );
+        assert!(rt.find("message-5").is_none());
+        let mut loaded = vec![entry(5)];
+        loaded.extend((100..165).map(entry));
+        rt.update_if(|state, tx| {
+            apply(
+                state,
+                Event::SearchPage {
+                    location,
+                    reply: Ok(Some(json!({"entries": loaded, "older": false}))),
+                },
+                tx,
+            )
+        });
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.search.location.is_none());
+        assert!(rt.state.search.highlight.is_some_and(|(id, _)| id == 5));
+        assert_visible_hit(&rt, "message-5");
+    }
+
+    #[test]
+    fn searching_a_long_virtual_reply_reveals_and_highlights_the_matching_part() {
+        const FIRST: i64 = 60;
+        const LAST: i64 = 68;
+        const ROW: &str = "message-reply:t:0";
+        let words = |id: i64, text: &str| {
+            json!({
+                "id":id,"kind":"task_event","task_id":"t","event":{"kind":"output",
+                "data":{"type":"item.completed","item":{"type":"agent_message","id":format!("a{id}"),"text":text}}}
+            })
+        };
+        let mut history = (1..45).map(entry).collect::<Vec<_>>();
+        history.push(json!({"id":49,"task_id":"t","kind":"user_message","content":"请分段回答"}));
+        history.push(words(FIRST, "开头的短段"));
+        for id in FIRST + 1..LAST {
+            history.push(words(
+                id,
+                "核对一项。\n\n记录一项。\n\n说明一项。\n\n验证一项。\n\n汇报一项。",
+            ));
+        }
+        history.push(words(LAST, "最后的短段"));
+        history.extend((100..145).map(entry));
+
+        let mut state = search_ready();
+        state.select_bot("alpha".into());
+        state.select_thread(Some("old-tab".into()));
+        let mut rt = Runtime::new(
+            state,
+            crate::view::view,
+            (1180.0, 620.0),
+            Env::new(false, 1.0),
+        );
+        let load = |rt: &mut Runtime<State>| {
+            rt.update_if(|state, tx| {
+                let view = state.chat_view;
+                apply(
+                    state,
+                    Event::Chat {
+                        view,
+                        bot: "alpha".into(),
+                        thread: Some("old-tab".into()),
+                        body: json!({"entries": &history}),
+                    },
+                    tx,
+                )
+            });
+            for _ in 0..10 {
+                rt.frame(1.0 / 60.0);
+            }
+        };
+        load(&mut rt);
+        assert!(
+            rt.elements()
+                .iter()
+                .all(|node| node.key.as_deref() != Some(ROW))
+        );
+
+        for (id, query, other) in [
+            (LAST, "最后的短段", FIRST),
+            (FIRST, "开头的短段", LAST),
+            (LAST, "最后的短段", FIRST),
+        ] {
+            rt.update(|state, _| {
+                state.open_search();
+                state.search.input = TextEdit::new(query);
+                let read = SearchRead {
+                    session: 17,
+                    serial: state.search.serial,
+                    words: query.into(),
+                };
+                state.search.read = Some(read.clone());
+                assert!(receive(
+                    state,
+                    read,
+                    Ok(SearchResults {
+                        chat: vec![SearchHit {
+                            entry_id: id,
+                            text: query.into(),
+                            from: "bot".into(),
+                            ..hit()
+                        }],
+                        ..Default::default()
+                    })
+                ));
+            });
+            rt.settle_all();
+            rt.frame(0.0);
+            let (x, y) = rt.find(&format!("search-hit-{id}")).expect("search result");
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+            assert_eq!(
+                rt.state.search.location.as_ref().map(|loc| loc.entry_id),
+                Some(id)
+            );
+            load(&mut rt);
+
+            assert!(rt.state.search.location.is_none());
+            assert!(
+                rt.state
+                    .search
+                    .highlight
+                    .is_some_and(|(entry, _)| entry == id)
+            );
+            let part = format!("message-{id}");
+            assert_visible_hit(&rt, &part);
+            assert!(element(&rt, &part).path.contains(&format!("{ROW}/")));
+            let row = element(&rt, ROW);
+            let viewport = rt.presented("chat-scroll").unwrap().0[3];
+            assert!(row.rect[3] > viewport, "fixture must exceed one viewport");
+            assert_eq!(row.fill, rune::Color::TRANSPARENT);
+            let other = element(&rt, &format!("message-{other}"));
+            assert_eq!(other.fill, rune::Color::TRANSPARENT);
+            assert!(
+                other.visible[3] < 0.5,
+                "the other short part should be outside the viewport"
+            );
+        }
+    }
+
+    fn element(rt: &Runtime<State>, key: &str) -> rune::ElementInfo {
+        rt.elements()
+            .into_iter()
+            .find(|node| !node.exiting && node.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"))
+    }
+
+    fn assert_visible_hit(rt: &Runtime<State>, key: &str) {
+        let node = element(rt, key);
+        let [_, top, _, height] = rt.presented("chat-scroll").unwrap().0;
+        assert!(
+            node.rect[3] > 0.0
+                && node.rect[1] >= top - 0.5
+                && node.rect[1] + node.rect[3] <= top + height + 0.5
+                && node.visible[3] >= node.rect[3] - 0.5,
+            "{key}: box {:?}, visible {:?}, viewport {top}..{}",
+            node.rect,
+            node.visible,
+            top + height
+        );
+        assert_ne!(node.fill, rune::Color::TRANSPARENT, "{key} is highlighted");
+    }
+
+    #[test]
+    fn search_history_page_cannot_take_over_another_tab() {
+        let mut state = search_ready();
+        state.follow_search_hit(&hit());
+        let location = state.search.location.clone().unwrap();
+        state.select_thread(Some("another-tab".into()));
+        let changed = apply(
+            &mut state,
+            Event::SearchPage {
+                location,
+                reply: Ok(Some(json!({"entries": [entry(5)]}))),
+            },
+            &mut Tx::default(),
+        );
+        assert!(!changed);
+        assert!(state.messages.is_empty());
+        assert!(state.search.highlight.is_none());
+    }
+
+    #[test]
+    fn receive_populates_and_clears_all_four_search_categories() {
+        let mut state = search_ready();
+        state.open_search();
+        state.search.input = TextEdit::new("部署");
+        let read = SearchRead {
+            session: 17,
+            serial: state.search.serial,
+            words: "部署".into(),
+        };
+        state.search.read = Some(read.clone());
+        state.search.selected_index = 3;
+        assert!(receive(
+            &mut state,
+            read,
+            Ok(SearchResults {
+                chat: vec![
+                    hit(),
+                    SearchHit {
+                        entry_id: 0,
+                        ..hit()
+                    },
+                ],
+                space: vec![
+                    SpaceSearchHit {
+                        path: "mine/deploy.md".into(),
+                        name: "deploy.md".into(),
+                        kind: "file".into(),
+                        scope: "mine".into(),
+                        snippet: Some("自动部署说明".into()),
+                    },
+                    SpaceSearchHit {
+                        path: String::new(),
+                        name: "empty".into(),
+                        kind: "file".into(),
+                        scope: "mine".into(),
+                        snippet: None,
+                    },
+                ],
+                memory: vec![MemorySearchHit {
+                    kind: "skill".into(),
+                    bot_id: Some("alpha".into()),
+                    bot: Some("合成助手".into()),
+                    name: "deploy".into(),
+                    path: "bots/alpha/skills/deploy.md".into(),
+                    snippet: Some("一键部署".into()),
+                }],
+                widgets: vec![WidgetSearchHit {
+                    id: "w-deploy".into(),
+                    name: "部署看板".into(),
+                    emoji: Some("🚀".into()),
+                    kind: None,
+                    bot_id: Some("alpha".into()),
+                }],
+            })
+        ));
+        assert_eq!(state.search.hits.len(), 1);
+        assert_eq!(state.search.space_hits.len(), 1);
+        assert_eq!(state.search.memory_hits.len(), 1);
+        assert_eq!(state.search.widget_hits.len(), 1);
+        assert_eq!(state.search.selected_index, 0);
+
+        state.close_search();
+        assert!(state.search.hits.is_empty());
+        assert!(state.search.space_hits.is_empty());
+        assert!(state.search.memory_hits.is_empty());
+        assert!(state.search.widget_hits.is_empty());
+    }
+
+    fn entry(id: i64) -> Value {
+        json!({"id": id, "task_id": format!("task-{id}"), "kind": "user_message", "content": "东京天气"})
+    }
+}

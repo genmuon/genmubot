@@ -1,0 +1,2443 @@
+//! Personal, shared team, and Bot vaults share metadata and secure detail handling.
+use rune::{El, Icon, TextEdit, col, row, text};
+use rune_kit::{ButtonVariant, ControlSize, Kit, TextInput};
+use serde_json::{Value, json};
+
+use crate::model::{Action, State, TeamChange, segment};
+use crate::theme::{self, font, tr};
+use crate::view::{
+    icons, muted, panels,
+    panels::{field_with, small_action, small_primary, value},
+    reading, stage, tabs,
+};
+
+fn set_text(s: &mut State, key: &str, text: &str) {
+    s.edits.insert(key.into(), TextEdit::new(text));
+}
+
+fn clear_edits(s: &mut State, keys: &[&str], prefixes: &[&str]) {
+    s.edits.retain(|key, _| {
+        !keys.contains(&key.as_str()) && !prefixes.iter().any(|prefix| key.starts_with(prefix))
+    });
+}
+
+fn value_list(value: &Value) -> &[Value] {
+    value.as_array().map_or(&[], Vec::as_slice)
+}
+
+pub const PAGE: &str = "vault";
+pub const PATH: &str = "/team/vault";
+const SAVED: &str = "/team/company/vault-saved";
+pub const SHARED_PATH: &str = "/team/company-vault";
+const SHARED_ITEMS: &str = "/team/company-vault/items";
+const SHARED_SAVED: &str = "/team/company/vault-shared-saved";
+const SSH_TEST_RESULT: &str = "/team/company/vault-ssh-tested";
+const SSH_GENERATED: &str = "/team/company/vault-ssh-generated";
+pub(crate) const PERSONAL_PAGE: &str = "personal-vault";
+pub(crate) const PERSONAL_PATH: &str = "/vault";
+const PERSONAL_SAVED: &str = "/vault-saved";
+const BOT: &str = "company-vault-bot";
+const SCOPE: &str = "vault-scope";
+const SHARED_EDIT: &str = "vault-shared-edit";
+const FILTER: &str = "vault-category";
+const SEARCH: &str = "vault-search";
+const ADD_MENU: &str = "vault-new-menu";
+const EDIT: &str = "company-vault-edit";
+const EDIT_SCOPE: &str = "vault-edit-scope";
+const CHAT_ENTRY: &str = "vault-chat-entry";
+const KIND: &str = "vault-draft-kind";
+const EXISTING: &str = "vault-draft-existing";
+const LEGACY: &str = "vault-draft-legacy";
+const NAME: &str = "company-vault-name";
+const SECRET: &str = "company-vault-value";
+const DELETE: &str = "company-vault-delete";
+const PRIVATE_FIELD: &str = "vault-private-";
+const VIEW_FIELD: &str = "vault-read-";
+const VIEW_TICKET: &str = "vault-detail-ticket";
+const VIEWED: &str = "vault-detail-open";
+const SSH_ACTIVE: &str = "vault-ssh-active";
+const SSH_ORIGINAL: &str = "vault-ssh-original";
+const SSH_PENDING: &str = "vault-ssh-test-pending";
+const SSH_GENERATE: &str = "vault-ssh-generate";
+const SSH_GENERATE_PENDING: &str = "vault-ssh-generate-pending";
+const SSH_PUBLIC_KEY: &str = "vault-ssh-public-key";
+const SSH_ROW: &str = "vault-ssh-row-";
+const SSH_FIELDS: [(&str, &str, &str); 4] = [
+    ("host", "服务器地址", ""),
+    ("port", "端口", "22"),
+    ("user", "SSH 登录账号", ""),
+    ("host_key", "主机公钥", ""),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Key,
+    Login,
+    Card,
+    Contact,
+}
+
+impl Kind {
+    const ALL: [Self; 4] = [Self::Key, Self::Login, Self::Card, Self::Contact];
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Key => "key",
+            Self::Login => "login",
+            Self::Card => "card",
+            Self::Contact => "contact",
+        }
+    }
+
+    fn read(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.id() == id)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Key => "密钥",
+            Self::Login => "登录信息",
+            Self::Card => "银行卡",
+            Self::Contact => "联系信息",
+        }
+    }
+
+    fn glyph(self) -> &'static Icon {
+        match self {
+            Self::Key => &panels::icons::SHIELD_CHECK,
+            Self::Login => &icons::LINK,
+            Self::Card => &icons::CARD,
+            Self::Contact => &icons::USER,
+        }
+    }
+
+    fn private_fields(self) -> impl Iterator<Item = (&'static str, &'static str)> {
+        let fields: &'static [(&str, &str)] = match self {
+            Self::Key => &[("value", "密钥")],
+            Self::Login => &[
+                ("username", "用户名"),
+                ("website", "网站"),
+                ("value", "密码"),
+            ],
+            Self::Card => &[
+                ("holder", "持卡人"),
+                ("expiry", "有效期"),
+                ("value", "卡号"),
+            ],
+            Self::Contact => &[("email", "邮箱"), ("phone", "电话")],
+        };
+        fields.iter().copied()
+    }
+}
+
+struct Item<'a> {
+    id: &'a str,
+    kind: Kind,
+    title: &'a str,
+    subtitle: Option<&'a str>,
+    legacy: bool,
+    ssh: Option<&'a Value>,
+    public_key: Option<&'a str>,
+}
+
+impl<'a> Item<'a> {
+    fn read(item: &'a Value) -> Option<Self> {
+        Some(Self {
+            id: item["id"].as_str()?,
+            kind: Kind::read(item["kind"].as_str()?)?,
+            title: item["title"].as_str()?,
+            subtitle: item["subtitle"].as_str().filter(|line| !line.is_empty()),
+            legacy: false,
+            ssh: item.get("ssh").filter(|ssh| ssh.is_array()),
+            public_key: item["public_key"]
+                .as_str()
+                .filter(|key| key.starts_with("ssh-ed25519 ")),
+        })
+    }
+}
+
+fn items(answer: &Value) -> Vec<Item<'_>> {
+    let array = |key| answer[key].as_array().into_iter().flatten();
+    array("items")
+        .filter_map(Item::read)
+        .chain(array("secrets").filter_map(|item| {
+            let name = item["name"].as_str()?;
+            Some(Item {
+                id: name,
+                kind: Kind::Key,
+                title: name,
+                subtitle: None,
+                legacy: true,
+                ssh: None,
+                public_key: None,
+            })
+        }))
+        .collect()
+}
+
+pub fn team_vault_available(s: &State) -> bool {
+    s.hooks.decorators().team_vault_available()
+        && s.team().is_some_and(|team| team["guest"] != true)
+}
+
+fn team_shown(s: &State) -> bool {
+    team_vault_available(s) && stage::shows(s, stage::COMPANY) && s.stage.page == PAGE
+}
+
+pub(crate) fn personal_available(s: &State) -> bool {
+    s.team().is_none_or(|team| team["guest"] != true)
+}
+
+fn personal_shown(s: &State) -> bool {
+    personal_available(s)
+        && s.panel.as_deref() == Some(PERSONAL_PAGE)
+        && s.edits.contains_key("settings-mobile-reading")
+}
+
+fn bot_scope_selected(s: &State) -> bool {
+    s.edits.get(SCOPE).is_some_and(|scope| scope.text == "bots")
+}
+
+fn selected_bot<'a>(s: &'a State, answer: &'a Value) -> Option<&'a Value> {
+    let bots = answer["bots"].as_array()?;
+    if let Some(selected) = s.edits.get(BOT) {
+        bots.iter().find(|bot| bot["id"] == selected.text)
+    } else {
+        bots.first()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VaultScope<Id> {
+    Personal,
+    Shared,
+    Bot(Id),
+    PersonalBot(Id),
+}
+
+type Scope<'a> = VaultScope<&'a str>;
+
+impl<'a> Scope<'a> {
+    fn bot(self) -> Option<&'a str> {
+        match self {
+            Self::Bot(bot) | Self::PersonalBot(bot) => Some(bot),
+            Self::Personal | Self::Shared => None,
+        }
+    }
+
+    fn current(s: &'a State) -> Option<Self> {
+        if team_shown(s) {
+            if s.hooks.session().is_team_admin(s) && bot_scope_selected(s) {
+                let bot = selected_bot(s, s.panel_cache.get(PATH)?)?;
+                Some(Self::Bot(bot["id"].as_str()?))
+            } else {
+                s.panel_cache.get(SHARED_PATH)?;
+                Some(Self::Shared)
+            }
+        } else if personal_shown(s) {
+            if bot_scope_selected(s) {
+                let bot = selected_bot(s, s.panel_cache.get(PERSONAL_PATH)?)?;
+                Some(Self::PersonalBot(bot["id"].as_str()?))
+            } else {
+                Some(Self::Personal)
+            }
+        } else {
+            None
+        }
+    }
+
+    fn may_view(self, s: &State) -> bool {
+        s.ready && !s.busy && Scope::current(s) == Some(self)
+    }
+
+    fn can_manage(self, s: &State) -> bool {
+        self != Self::Shared || s.hooks.session().is_team_admin(s)
+    }
+
+    fn may_manage(self, s: &State) -> bool {
+        self.may_view(s) && self.can_manage(s)
+    }
+
+    fn owned(self) -> VaultScope<String> {
+        match self {
+            Self::Personal => VaultScope::Personal,
+            Self::Shared => VaultScope::Shared,
+            Self::Bot(bot) => VaultScope::Bot(bot.to_owned()),
+            Self::PersonalBot(bot) => VaultScope::PersonalBot(bot.to_owned()),
+        }
+    }
+
+    fn bind(self, s: &mut State) {
+        if let Some(bot) = self.bot() {
+            set_text(s, BOT, bot);
+        }
+    }
+
+    fn collection(self) -> std::borrow::Cow<'static, str> {
+        match self {
+            Self::Personal => PERSONAL_PATH.into(),
+            Self::Shared => SHARED_ITEMS.into(),
+            Self::Bot(bot) => format!("{PATH}/{}/items", segment(bot)).into(),
+            Self::PersonalBot(bot) => format!("{PERSONAL_PATH}/bots/{}/items", segment(bot)).into(),
+        }
+    }
+}
+
+impl VaultScope<String> {
+    fn borrowed(&self) -> Scope<'_> {
+        match self {
+            Self::Personal => Scope::Personal,
+            Self::Shared => Scope::Shared,
+            Self::Bot(bot) => Scope::Bot(bot),
+            Self::PersonalBot(bot) => Scope::PersonalBot(bot),
+        }
+    }
+}
+
+fn team_list_path(s: &State) -> &'static str {
+    if s.hooks.session().is_team_admin(s) && bot_scope_selected(s) {
+        PATH
+    } else {
+        SHARED_PATH
+    }
+}
+
+pub fn read(s: &mut State) {
+    if team_vault_available(s) {
+        s.dispatch(Action::ReadPanel(team_list_path(s).into()));
+    }
+}
+
+pub(crate) fn replies(path: &str) -> bool {
+    matches!(
+        path,
+        PATH | SAVED
+            | SSH_TEST_RESULT
+            | SSH_GENERATED
+            | SHARED_PATH
+            | SHARED_SAVED
+            | PERSONAL_PATH
+            | PERSONAL_SAVED
+    )
+}
+
+pub(crate) fn answered(s: &mut State, path: &str, result: Result<Value, String>) -> bool {
+    let (shown, list) = match path {
+        PATH | SAVED | SSH_TEST_RESULT | SSH_GENERATED => {
+            (team_shown(s) && s.hooks.session().is_team_admin(s), PATH)
+        }
+        SHARED_PATH => (team_shown(s), SHARED_PATH),
+        SHARED_SAVED => (
+            team_shown(s) && s.hooks.session().is_team_admin(s),
+            SHARED_PATH,
+        ),
+        PERSONAL_PATH | PERSONAL_SAVED => (personal_shown(s), PERSONAL_PATH),
+        _ => return false,
+    };
+    if !shown {
+        return false;
+    }
+    let active = list == PERSONAL_PATH || list == team_list_path(s);
+    if path == SSH_GENERATED {
+        if !active {
+            return false;
+        }
+        let Some((bot, id)) = s
+            .edits
+            .remove(SSH_GENERATE_PENDING)
+            .and_then(|edit| serde_json::from_str::<(String, String)>(&edit.text).ok())
+        else {
+            return false;
+        };
+        if !s.edits.get(BOT).is_some_and(|entry| entry.text == bot)
+            || !s.edits.get(EDIT).is_some_and(|entry| entry.text == id)
+        {
+            return false;
+        }
+        match result {
+            Ok(reply) => {
+                let Some(item) = Item::read(&reply["item"]).filter(|item| {
+                    item.id == id
+                        && item.kind == Kind::Key
+                        && item.ssh.is_some()
+                        && item.public_key.is_some()
+                }) else {
+                    s.error = Some(tr("无法读取项目"));
+                    return true;
+                };
+                start_form(s, Scope::Bot(&bot), item, true);
+                add_ssh_target(s);
+                s.dispatch(Action::ReadPanel(list.into()));
+            }
+            Err(error) => s.error = Some(error),
+        }
+        return true;
+    }
+    if path == SSH_TEST_RESULT {
+        if !active {
+            return false;
+        }
+        let Some((row, tested)) = s
+            .edits
+            .remove(SSH_PENDING)
+            .and_then(|pending| serde_json::from_str::<(usize, Value)>(&pending.text).ok())
+        else {
+            return false;
+        };
+        match result {
+            Ok(_) => set_text(s, &ssh_field(row, "tested"), &tested.to_string()),
+            Err(error) => s.error = Some(error),
+        }
+        return true;
+    }
+    match result {
+        Ok(reply) if path == list => {
+            if list != SHARED_PATH && s.edits.contains_key(BOT) && selected_bot(s, &reply).is_none()
+            {
+                s.edits.remove(BOT);
+                if active && bot_scope_selected(s) {
+                    close_form(s);
+                }
+            }
+            s.panel_cache.insert(list.into(), reply);
+        }
+        Ok(_) if active => {
+            close_form(s);
+            s.dispatch(Action::ReadPanel(list.into()));
+        }
+        Ok(_) => {
+            s.panel_cache.remove(list);
+        }
+        Err(error) => {
+            if path == list {
+                s.panel_cache.remove(list);
+                if active {
+                    close_form(s);
+                }
+            }
+            if active {
+                s.error = Some(error);
+            }
+        }
+    }
+    true
+}
+
+fn hide_details(s: &mut State) {
+    s.edits.remove(VIEW_TICKET);
+    s.edits.remove(VIEWED);
+    s.edits.retain(|key, _| !key.starts_with(VIEW_FIELD));
+}
+
+fn close_form(s: &mut State) {
+    hide_details(s);
+    clear_edits(
+        s,
+        &[
+            ADD_MENU,
+            BOT_MENU,
+            FILTER_MENU,
+            EDIT,
+            EDIT_SCOPE,
+            CHAT_ENTRY,
+            KIND,
+            EXISTING,
+            LEGACY,
+            NAME,
+            SECRET,
+            DELETE,
+            SHARED_EDIT,
+        ],
+        &[PRIVATE_FIELD, "vault-ssh-"],
+    );
+}
+
+pub(crate) fn dismiss_personal_form(s: &mut State) -> bool {
+    if !personal_shown(s) || !(s.edits.contains_key(ADD_MENU) || s.edits.contains_key(EDIT)) {
+        return false;
+    }
+    close_form(s);
+    true
+}
+
+fn discard_page(s: &mut State, path: &str) {
+    close_form(s);
+    for key in [BOT, FILTER, SEARCH, SCOPE] {
+        s.edits.remove(key);
+    }
+    s.panel_cache.remove(path);
+}
+
+pub fn discard(s: &mut State) {
+    discard_page(s, PATH);
+    s.panel_cache.remove(SHARED_PATH);
+}
+
+pub fn revoke_bot_scope(s: &mut State) {
+    s.panel_cache.remove(PATH);
+    if bot_scope_selected(s) {
+        s.edits.remove(SCOPE);
+        s.edits.remove(BOT);
+        s.edits.remove(FILTER);
+        s.edits.remove(SEARCH);
+        close_form(s);
+        if team_shown(s) && !s.panel_cache.contains_key(SHARED_PATH) {
+            read(s);
+        }
+    } else if s
+        .edits
+        .get(EDIT_SCOPE)
+        .is_some_and(|edit| edit.text == SHARED_ITEMS)
+        && (s.edits.contains_key(SHARED_EDIT) || !s.edits.contains_key(EXISTING))
+    {
+        close_form(s);
+    }
+}
+
+pub(crate) fn discard_personal(s: &mut State) {
+    discard_page(s, PERSONAL_PATH);
+}
+
+fn start_form(s: &mut State, scope: Scope<'_>, item: Item<'_>, existing: bool) {
+    close_form(s);
+    s.error = None;
+    set_text(s, EDIT, item.id);
+    set_text(s, EDIT_SCOPE, &scope.collection());
+    set_text(s, KIND, item.kind.id());
+    set_text(s, NAME, item.title);
+    if existing {
+        set_text(s, EXISTING, "1");
+    }
+    if item.legacy {
+        set_text(s, LEGACY, "1");
+    }
+    if let Some(key) = item.public_key {
+        set_text(s, SSH_PUBLIC_KEY, key);
+    } else if item.kind != Kind::Contact {
+        s.edits.insert(SECRET.into(), TextEdit::new("").secure());
+    }
+    if let Some(ssh) = item.ssh {
+        for (row, entry) in ssh.as_array().into_iter().flatten().enumerate() {
+            set_text(
+                s,
+                &ssh_field(row, "name"),
+                entry["name"].as_str().unwrap_or_default(),
+            );
+            set_text(
+                s,
+                &ssh_field(row, "shell"),
+                if entry["target"]["shell"] == true {
+                    "true"
+                } else {
+                    "false"
+                },
+            );
+            if entry["target"]["production"] == true {
+                set_text(s, &ssh_field(row, "production"), "true");
+            }
+            for (property, _, _) in SSH_FIELDS {
+                let saved = &entry["target"][property];
+                let key = ssh_field(row, property);
+                if let Some(text) = saved.as_str() {
+                    set_text(s, &key, text);
+                } else if let Some(port) = saved.as_u64() {
+                    set_text(s, &key, &port.to_string());
+                }
+            }
+        }
+        set_text(s, SSH_ORIGINAL, &ssh.to_string());
+    }
+}
+
+fn random_id() -> Option<String> {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).ok()?;
+    Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn new_item(s: &mut State, scope: Scope<'_>, kind: Kind) {
+    let Some(id) = random_id() else {
+        close_form(s);
+        s.error = Some(tr("无法创建新项目"));
+        return;
+    };
+    s.edits.remove(SEARCH);
+    if s.edits
+        .get(FILTER)
+        .is_some_and(|edit| Kind::read(&edit.text).is_some())
+    {
+        set_text(s, FILTER, kind.id());
+    }
+    start_form(
+        s,
+        scope,
+        Item {
+            id: &id,
+            kind,
+            title: "",
+            subtitle: None,
+            legacy: false,
+            ssh: None,
+            public_key: None,
+        },
+        false,
+    );
+}
+
+fn new_ssh_item(s: &mut State, scope: Scope<'_>) {
+    if !s.developer {
+        return;
+    }
+    new_item(s, scope, Kind::Key);
+    if s.edits.contains_key(EDIT) {
+        set_text(s, SSH_GENERATE, "1");
+        s.edits.remove(SECRET);
+    }
+}
+
+fn begin_item(s: &mut State, scope: Scope<'_>, kind: Kind) {
+    if !scope.may_manage(s) {
+        return;
+    }
+    let chat_key = kind == Kind::Key && s.edits.contains_key(CHAT_ENTRY);
+    scope.bind(s);
+    new_item(s, scope, kind);
+    if chat_key {
+        set_text(s, CHAT_ENTRY, "1");
+    }
+}
+
+fn open_item(s: &mut State, scope: Scope<'_>, item: Item<'_>) {
+    if !scope.may_view(s) {
+        return;
+    }
+    scope.bind(s);
+    start_form(s, scope, item, true);
+    if scope == Scope::Shared
+        && let Some(draft) = Draft::read(s, scope)
+    {
+        request_details(s, scope, &draft);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Destination {
+    Personal,
+    Team,
+}
+
+pub(crate) fn chat_destination(s: &State, bot: &str) -> Option<Destination> {
+    let entry = s
+        .bots
+        .iter()
+        .find(|entry| entry["id"] == bot && entry["provider"] != "room")?;
+    if entry["team"].is_object() {
+        s.hooks
+            .session()
+            .can_create_team_bot(s)
+            .then_some(Destination::Team)
+    } else {
+        personal_available(s).then_some(Destination::Personal)
+    }
+}
+
+pub(crate) fn chat_available(s: &State, bot: &str) -> bool {
+    s.ready && !s.busy && chat_destination(s, bot).is_some()
+}
+
+pub(crate) fn open_chat_form(s: &mut State, bot: &str, kind: Option<Kind>) {
+    if !s.ready || s.busy {
+        return;
+    }
+    let scope = match chat_destination(s, bot) {
+        Some(Destination::Team) => {
+            if !s.hooks.decorators().team_vault_available() {
+                return;
+            }
+            let hooks = std::sync::Arc::clone(&s.hooks);
+            hooks.decorators().open_team_vault(s);
+            set_text(s, SCOPE, "bots");
+            set_text(s, BOT, bot);
+            read(s);
+            Scope::Bot(bot)
+        }
+        Some(Destination::Personal) => {
+            panels::open_personal_vault(s);
+            if kind.is_none_or(|kind| kind == Kind::Key) {
+                set_text(s, SCOPE, "bots");
+                set_text(s, BOT, bot);
+                Scope::PersonalBot(bot)
+            } else {
+                s.edits.remove(SCOPE);
+                s.edits.remove(BOT);
+                Scope::Personal
+            }
+        }
+        None => return,
+    };
+    if let Some(kind) = kind {
+        new_item(s, scope, kind);
+    } else {
+        close_form(s);
+        set_text(s, ADD_MENU, "1");
+    }
+    if matches!(scope, Scope::PersonalBot(_)) {
+        set_text(s, CHAT_ENTRY, "1");
+    }
+}
+
+pub(crate) fn open_ssh_form(s: &mut State, bot: &str) {
+    if s.developer && s.ready && !s.busy && chat_destination(s, bot) == Some(Destination::Team) {
+        open_chat_form(s, bot, None);
+        new_ssh_item(s, Scope::Bot(bot));
+    }
+}
+
+pub(crate) fn seed_chat_value(s: &mut State, value: String) {
+    if (personal_shown(s) || team_shown(s))
+        && let Some(edit) = s.edits.get_mut(SECRET)
+    {
+        *edit = TextEdit::new(value).secure();
+    }
+}
+
+#[derive(Clone)]
+struct Draft {
+    // A legacy Team key keeps its name as the route component.
+    id: String,
+    kind: Kind,
+    existing: bool,
+    legacy: bool,
+}
+
+impl Draft {
+    fn read(s: &State, scope: Scope<'_>) -> Option<Self> {
+        if s.edits.get(EDIT_SCOPE)?.text != scope.collection() {
+            return None;
+        }
+        Some(Self {
+            id: s.edits.get(EDIT)?.text.clone(),
+            kind: Kind::read(&s.edits.get(KIND)?.text)?,
+            existing: s.edits.contains_key(EXISTING),
+            legacy: s.edits.contains_key(LEGACY),
+        })
+    }
+
+    fn request(&self, scope: Scope<'_>) -> (String, &'static str) {
+        let id = segment(&self.id);
+        if let Scope::Bot(bot) = scope
+            && self.legacy
+        {
+            return (format!("{PATH}/{}/{id}", segment(bot)), SAVED);
+        }
+        let reply = match scope {
+            Scope::Bot(_) => SAVED,
+            Scope::Shared => SHARED_SAVED,
+            Scope::Personal | Scope::PersonalBot(_) => PERSONAL_SAVED,
+        };
+        (format!("{}/{id}", scope.collection()), reply)
+    }
+
+    fn is_open(&self, s: &State, scope: Scope<'_>) -> bool {
+        s.edits
+            .get(EDIT_SCOPE)
+            .is_some_and(|edit| edit.text == scope.collection())
+            && s.edits.get(EDIT).is_some_and(|edit| edit.text == self.id)
+    }
+
+    fn credential_editable(&self, s: &State, scope: Scope<'_>) -> bool {
+        self.ssh_available(s, scope)
+            || !matches!(scope, Scope::Bot(_))
+            || saved_ssh_targets(s).is_empty()
+    }
+
+    fn ssh_available(&self, s: &State, scope: Scope<'_>) -> bool {
+        crate::capabilities::ssh_deployment(s)
+            && matches!(scope, Scope::Bot(_))
+            && self.kind == Kind::Key
+    }
+}
+
+fn request_details(s: &mut State, scope: Scope<'_>, draft: &Draft) {
+    if !scope.may_view(s) || !draft.is_open(s, scope) || !draft.existing || draft.legacy {
+        return;
+    }
+    let Some(ticket) = random_id() else {
+        s.error = Some(tr("无法读取项目"));
+        return;
+    };
+    hide_details(s);
+    set_text(s, VIEW_TICKET, &ticket);
+    s.error = None;
+    s.dispatch(Action::ReadVaultItem {
+        path: draft.request(scope).0,
+        ticket,
+    });
+}
+
+pub(crate) fn detail_answered(
+    s: &mut State,
+    path: &str,
+    ticket: &str,
+    result: Result<Value, String>,
+) -> bool {
+    let Some(scope) = Scope::current(s) else {
+        return false;
+    };
+    let Some(draft) = Draft::read(s, scope) else {
+        return false;
+    };
+    if draft.legacy
+        || s.edits.contains_key(SSH_ORIGINAL)
+        || !draft.existing
+        || draft.request(scope).0 != path
+        || s.edits
+            .get(VIEW_TICKET)
+            .is_none_or(|current| current.text != ticket)
+    {
+        return false;
+    }
+    hide_details(s);
+    match result {
+        Ok(mut response) => {
+            let Some(item) = response
+                .get_mut("item")
+                .filter(|item| item["id"] == draft.id && item["kind"] == draft.kind.id())
+            else {
+                s.error = Some(tr("无法读取项目"));
+                return true;
+            };
+            for (key, _) in draft.kind.private_fields() {
+                if let Value::String(value) = item[key].take() {
+                    s.edits
+                        .insert(format!("{VIEW_FIELD}{key}"), TextEdit::new(value).secure());
+                }
+            }
+            set_text(s, VIEWED, "1");
+        }
+        Err(error) => s.error = Some(error),
+    }
+    true
+}
+
+fn input_key(key: &str) -> String {
+    if key == "value" {
+        SECRET.into()
+    } else {
+        format!("{PRIVATE_FIELD}{key}")
+    }
+}
+
+fn entered<'a>(s: &'a State, key: &str) -> Option<&'a str> {
+    s.edits
+        .get(&input_key(key))
+        .map(|edit| edit.text.as_str())
+        .filter(|text| !text.trim().is_empty())
+}
+
+fn valid_team_key(name: &str) -> bool {
+    let mut letters = name.bytes();
+    name.len() <= 64
+        && letters
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+        && letters.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
+fn save(s: &mut State, scope: Scope<'_>, draft: &Draft) {
+    if !scope.may_manage(s) || !draft.is_open(s, scope) {
+        return;
+    }
+    let title = value(s, NAME, "");
+    let title = title.trim();
+    if s.edits.contains_key(SSH_GENERATE) {
+        let Scope::Bot(bot) = scope else {
+            return;
+        };
+        if !crate::capabilities::ssh_deployment(s)
+            || draft.kind != Kind::Key
+            || draft.existing
+            || draft.legacy
+            || !valid_team_key(title)
+            || s.edits.contains_key(SSH_GENERATE_PENDING)
+        {
+            return;
+        }
+        let body = json!({"title":title});
+        let (path, _) = draft.request(scope);
+        set_text(s, SSH_GENERATE_PENDING, &json!([bot, draft.id]).to_string());
+        s.error = None;
+        s.dispatch(Action::team_page(
+            format!("{path}/ssh-generate"),
+            TeamChange::Post(body),
+            SSH_GENERATED,
+        ));
+        return;
+    }
+    let managed = s.edits.contains_key(SSH_PUBLIC_KEY);
+    let deployment = if draft.ssh_available(s, scope) {
+        let Some(targets) = ssh_targets(s, &ssh_rows(s)) else {
+            return;
+        };
+        if !targets.is_empty()
+            && draft.existing
+            && !s.edits.contains_key(SSH_ORIGINAL)
+            && entered(s, "value").is_none()
+        {
+            return;
+        }
+        let saved = saved_ssh_targets(s);
+        (saved != targets).then_some((saved, targets))
+    } else {
+        None
+    };
+    let credential_editable = draft.credential_editable(s, scope);
+    let mut body = if draft.legacy {
+        if !credential_editable {
+            return;
+        }
+        match entered(s, "value") {
+            Some(secret) => json!({"value":secret}),
+            None => return,
+        }
+    } else {
+        json!({"kind":draft.kind.id(),"title":title})
+    };
+    if !draft.legacy && credential_editable {
+        for (key, _) in draft.kind.private_fields() {
+            if !(managed && key == "value")
+                && let Some(text) = entered(s, key)
+            {
+                body[key] = json!(text);
+            }
+        }
+    }
+    if let Some((saved, targets)) = deployment {
+        body["ssh"] = Value::Array(targets);
+        if !draft.legacy {
+            body["ssh_before"] = Value::Array(saved);
+        }
+    }
+    hide_details(s);
+    s.error = None;
+    let (path, reply) = draft.request(scope);
+    s.dispatch(Action::team_page(path, TeamChange::Put(body), reply));
+}
+
+fn secure_edit<'a>(s: &'a mut State, key: &str) -> &'a mut TextEdit {
+    let edit = s.edit_mut(key);
+    edit.set_secure(true);
+    edit
+}
+
+pub(crate) fn key_input(
+    s: &State,
+    k: &Kit,
+    key: &str,
+    label: &str,
+    placeholder: &str,
+    disabled: bool,
+    submit: impl Fn(&mut State, &mut rune::Tx) + 'static,
+) -> El {
+    let edit = s.edit(key).secure();
+    let bind = key.to_owned();
+    let paste = bind.clone();
+    let field = rune::text_input(&edit, font(k, 13.0, 400.0).lh(18.0))
+        .key("input")
+        .w_full()
+        .label(label)
+        .placeholder(placeholder, k.c.text_faint)
+        .color(k.c.text_base)
+        .caret(k.c.text_base, k.selection())
+        .disabled(disabled)
+        .on_edit(move |s: &mut State| secure_edit(s, &bind))
+        .on_input_paste(move |s: &mut State, content, _| {
+            let text = content.text();
+            if text.is_empty() {
+                return false;
+            }
+            let edit = secure_edit(s, &paste);
+            let (start, end) = edit.range();
+            let len = edit.text.len();
+            edit.set_selection(if start == end { len } else { 0 }, len);
+            // Rune's default paste normalizes line endings before it inserts the text.
+            edit.insert(text);
+            true
+        })
+        .on_submit(submit);
+    theme::well_state(
+        k,
+        col()
+            .w_full()
+            .padding(8.0)
+            .child(rune::auto_grow(field, 1, 8)),
+        theme::Field::new(edit.focused).disabled(disabled),
+    )
+    .key(key)
+}
+
+fn secret_input(
+    s: &State,
+    k: &Kit,
+    key: &str,
+    label: &str,
+    disabled: bool,
+    existing: bool,
+    submit: impl Fn(&mut State, &mut rune::Tx) + 'static,
+) -> El {
+    let key = input_key(key);
+    let edit = s.edit(&key);
+    let bind = key.clone();
+    let label = tr(label);
+    let placeholder = if existing {
+        tr("留空保留原值")
+    } else {
+        String::new()
+    };
+    let input = if key == SECRET && s.edits.get(KIND).is_some_and(|kind| kind.text == "key") {
+        key_input(s, k, &key, &label, &placeholder, disabled, submit)
+    } else {
+        theme::well(
+            k,
+            TextInput::new(&edit)
+                .secure()
+                .label(&label)
+                .placeholder(&placeholder)
+                .width(None)
+                .disabled(disabled)
+                .on_edit(move |s: &mut State| secure_edit(s, &bind))
+                .on_submit(submit)
+                .plain()
+                .build(k),
+            edit.focused,
+        )
+    };
+    crate::view::field::field(k, label, false, input.key(key))
+}
+
+fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -> El {
+    if scope == Scope::Shared
+        && draft.existing
+        && (!s.edits.contains_key(SHARED_EDIT) || !s.hooks.session().is_team_admin(s))
+    {
+        return shared_details(s, k, draft);
+    }
+    let title = value(s, NAME, "");
+    let title = title.trim();
+    let generating = s.edits.contains_key(SSH_GENERATE);
+    let generate_pending = s.edits.contains_key(SSH_GENERATE_PENDING);
+    let public_key = s.edits.get(SSH_PUBLIC_KEY);
+    let disabled = !scope.may_manage(s) || generate_pending;
+    let name_needed = draft.kind == Kind::Key
+        && (matches!(scope, Scope::Bot(_))
+            || matches!(scope, Scope::PersonalBot(_)) && s.edits.contains_key(CHAT_ENTRY));
+    let duplicate = name_needed
+        && rows.iter().any(|item| {
+            item.kind == Kind::Key
+                && (item.title == title
+                    || matches!(scope, Scope::PersonalBot(_))
+                        && item.title.eq_ignore_ascii_case(title))
+                && (item.id != draft.id || item.legacy != draft.legacy)
+        });
+    let bad_name = name_needed && !title.is_empty() && !valid_team_key(title);
+    let ssh = !generating && draft.ssh_available(s, scope);
+    let ssh_rows = if ssh { ssh_rows(s) } else { Vec::new() };
+    let converting = draft.existing && !ssh_rows.is_empty() && !s.edits.contains_key(SSH_ORIGINAL);
+    let missing_card_number =
+        !generating && draft.kind == Kind::Card && !draft.existing && entered(s, "value").is_none();
+    let missing_value = !generating
+        && ((draft.legacy || !draft.existing || converting)
+            && !draft
+                .kind
+                .private_fields()
+                .any(|(key, _)| entered(s, key).is_some())
+            || missing_card_number);
+    let targets = ssh.then(|| ssh_targets(s, &ssh_rows));
+    let invalid_ssh = matches!(targets, Some(None));
+    let checks_ssh = targets.flatten().is_some_and(|targets| {
+        !targets.is_empty()
+            && (ssh_connections(targets) != ssh_connections(saved_ssh_targets(s))
+                || entered(s, "value").is_some())
+    });
+    let credential_editable = draft.credential_editable(s, scope);
+    let save_disabled = disabled
+        || title.is_empty()
+        || duplicate
+        || bad_name
+        || missing_value
+        || invalid_ssh
+        || (draft.legacy && !credential_editable);
+    let target = scope.owned();
+    let (path, reply) = draft.request(scope);
+    let save_draft = draft.clone();
+    let del_target = target.clone();
+    let detail_target = target.clone();
+    let submit = move |s: &mut State| save(s, target.borrowed(), &save_draft);
+    let details = draft.existing && !draft.legacy && !s.edits.contains_key(SSH_ORIGINAL);
+    let visible = s.edits.contains_key(VIEWED);
+    let view_button = (details && scope != Scope::Shared).then(|| {
+        let pending = s.edits.contains_key(VIEW_TICKET);
+        let detail_draft = draft.clone();
+        theme::Button::new(tr(if visible { "隐藏" } else { "查看" }))
+            .control_size(ControlSize::Small)
+            .variant(ButtonVariant::Ghost)
+            .disabled(!visible && disabled)
+            .loading(pending)
+            .on_press(move |s| {
+                if visible {
+                    hide_details(s);
+                } else {
+                    request_details(s, detail_target.borrowed(), &detail_draft);
+                }
+            })
+            .build(k)
+            .key("vault-view")
+    });
+    let delete_button = draft.existing.then(|| {
+        let confirm = s.edits.contains_key(DELETE);
+        let del_draft = draft.clone();
+        theme::Button::new(tr(if confirm { "确认删除" } else { "删除" }))
+            .control_size(ControlSize::Small)
+            .variant(if confirm {
+                ButtonVariant::Danger
+            } else {
+                ButtonVariant::Ghost
+            })
+            .disabled(disabled)
+            .on_press(move |s| {
+                let scope = del_target.borrowed();
+                if !scope.may_manage(s) || !del_draft.is_open(s, scope) {
+                    return;
+                }
+                if confirm && s.edits.contains_key(DELETE) {
+                    close_form(s);
+                    s.error = None;
+                    s.dispatch(Action::team_page(path.clone(), TeamChange::Delete, reply));
+                } else {
+                    set_text(s, DELETE, "1");
+                }
+            })
+            .build(k)
+            .key(DELETE)
+    });
+    let name_field = if draft.legacy {
+        muted(draft.id.as_str(), k)
+    } else {
+        field_with(s, k, NAME, "名称", "", |input| {
+            if generating {
+                input.on_submit(panels::on_submit(!save_disabled, submit.clone()))
+            } else {
+                input
+            }
+            .disabled(disabled)
+        })
+    };
+    let single_key_secret = !details
+        && !generating
+        && public_key.is_none()
+        && credential_editable
+        && !draft.legacy
+        && draft.kind == Kind::Key;
+    let mut body = theme::card(k)
+        .key("vault-editor")
+        .w_full()
+        .max_w(660.0)
+        .padding(16.0)
+        .gap(14.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text(tr(if generating {
+                        "生成 SSH 密钥"
+                    } else {
+                        draft.kind.label()
+                    }))
+                    .font(font(k, 15.0, 600.0))
+                    .color(k.c.text_base)
+                    .min_w(0.0)
+                    .grow(1.0),
+                )
+                .children(view_button),
+        );
+    if single_key_secret {
+        let mut private = draft.kind.private_fields();
+        let secret_el = private.next().map(|(key, label)| {
+            secret_input(
+                s,
+                k,
+                key,
+                label,
+                disabled,
+                draft.existing && !converting,
+                panels::on_submit(!save_disabled, submit.clone()),
+            )
+        });
+        body = body.child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .child(name_field.w(0.0).min_w(0.0).grow(1.0))
+                .children(secret_el.map(|el| el.w(0.0).min_w(0.0).grow(1.0))),
+        );
+    } else {
+        body = body.child(name_field);
+    }
+    body = body
+        .children(duplicate.then(|| {
+            text(tr("已经有同名的了"))
+                .font(font(k, 12.0, 400.0))
+                .color(k.c.text_muted)
+        }))
+        .children(bad_name.then(|| {
+            text(tr(
+                "密钥名须以字母或下划线开头，最多 64 个字母、数字、下划线、点或连字符",
+            ))
+            .font(font(k, 12.0, 400.0))
+            .color(k.c.text_muted)
+            .wrap_anywhere()
+        }));
+    if details && visible {
+        body = body.child(detail_fields(s, k, draft.kind));
+    } else if !single_key_secret && !generating && public_key.is_none() && credential_editable {
+        for (key, label) in draft.kind.private_fields() {
+            body = body.child(secret_input(
+                s,
+                k,
+                key,
+                label,
+                disabled,
+                draft.existing && !converting,
+                panels::on_submit(!save_disabled, submit.clone()),
+            ));
+        }
+        if missing_card_number {
+            body = body.child(
+                text(tr("卡号为必填项"))
+                    .key("vault-card-number-hint")
+                    .font(font(k, 12.0, 400.0))
+                    .color(k.c.text_muted)
+                    .wrap_anywhere(),
+            );
+        }
+    }
+    if let Some(key) = public_key {
+        body = body.child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    text(tr("SSH 公钥"))
+                        .font(font(k, 12.0, 500.0))
+                        .color(k.c.text_muted),
+                )
+                .child(crate::view::copy_field::copy_field(
+                    s,
+                    k,
+                    "vault-copy-deployment-public-key",
+                    "SSH 公钥",
+                    &key.text,
+                ))
+                .child(
+                    text(tr(
+                        "将这把公钥添加到目标服务器的登录账号后，再保存 SSH 服务器。",
+                    ))
+                    .font(font(k, 12.0, 400.0))
+                    .color(k.c.text_muted)
+                    .wrap_anywhere(),
+                ),
+        );
+    }
+    if let Some(authorizations) = ssh_authorizations(s, k, scope, &draft) {
+        body = body.child(authorizations);
+    }
+    if ssh {
+        body = body
+            .child(theme::hairline(k))
+            .child(ssh_settings(s, k, scope, &draft, &ssh_rows, disabled));
+        if invalid_ssh && let Some((hint, is_error)) = ssh_validation_hint(s, &ssh_rows) {
+            body = body.child(
+                text(hint)
+                    .key("vault-ssh-validation-hint")
+                    .font(font(k, 12.0, 400.0))
+                    .color(if is_error {
+                        theme::danger(k)
+                    } else {
+                        k.c.text_muted
+                    })
+                    .wrap_anywhere(),
+            );
+        }
+    }
+    let cancel_button = theme::Button::new(tr("取消"))
+        .control_size(ControlSize::Small)
+        .variant(ButtonVariant::Ghost)
+        .disabled(s.busy || generate_pending)
+        .on_press(close_form)
+        .build(k)
+        .key("company-vault-cancel");
+    let save_button = small_primary(
+        k,
+        "company-vault-save",
+        if generating {
+            "生成 SSH 密钥"
+        } else if checks_ssh {
+            "保存并测试连接"
+        } else {
+            "保存"
+        },
+        save_disabled,
+        submit,
+    );
+    body.child(theme::hairline(k)).child(
+        row()
+            .w_full()
+            .center_y()
+            .gap(8.0)
+            .children(delete_button)
+            .child(rune::el().grow(1.0))
+            .child(cancel_button)
+            .child(save_button),
+    )
+}
+
+fn detail_fields(s: &State, k: &Kit, kind: Kind) -> El {
+    col()
+        .w_full()
+        .gap(6.0)
+        .key("vault-details")
+        .instant_changes()
+        .children(
+            kind.private_fields()
+                .filter_map(|(key, label)| detail_line(s, k, key, label)),
+        )
+}
+
+fn shared_details(s: &State, k: &Kit, draft: Draft) -> El {
+    let kind = draft.kind;
+    let visible = s.edits.contains_key(VIEWED);
+    let pending = s.edits.contains_key(VIEW_TICKET);
+    let back = theme::Button::new(tr("返回"))
+        .control_size(ControlSize::Small)
+        .variant(ButtonVariant::Ghost)
+        .on_press(close_form)
+        .build(k)
+        .key("company-vault-cancel");
+    let mut right = row().center_y().gap(6.0);
+    if !visible && !pending {
+        right = right.child(
+            theme::Button::new(tr("查看"))
+                .control_size(ControlSize::Small)
+                .variant(ButtonVariant::Ghost)
+                .disabled(!Scope::Shared.may_view(s))
+                .on_press(move |s| request_details(s, Scope::Shared, &draft))
+                .build(k)
+                .key("vault-view"),
+        );
+    }
+    if s.hooks.session().is_team_admin(s) {
+        right = right.child(small_action(
+            k,
+            "vault-edit-shared",
+            "编辑",
+            !Scope::Shared.may_manage(s),
+            |s| {
+                if Scope::Shared.may_manage(s) {
+                    hide_details(s);
+                    set_text(s, SHARED_EDIT, "1");
+                }
+            },
+        ));
+    }
+    theme::card(k)
+        .key("vault-editor")
+        .w_full()
+        .max_w(660.0)
+        .padding(16.0)
+        .gap(12.0)
+        .child(
+            col()
+                .w_full()
+                .gap(2.0)
+                .child(
+                    text(value(s, NAME, ""))
+                        .font(font(k, 15.0, 600.0))
+                        .color(k.c.text_base),
+                )
+                .child(
+                    text(tr(kind.label()))
+                        .font(font(k, 12.0, 400.0))
+                        .color(k.c.text_muted),
+                ),
+        )
+        .children(pending.then(|| reading(s, k)))
+        .children(visible.then(|| detail_fields(s, k, kind)))
+        .child(theme::hairline(k))
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(back)
+                .child(rune::el().grow(1.0))
+                .child(right),
+        )
+}
+
+fn ssh_field(row: usize, field: &str) -> String {
+    format!("{SSH_ROW}{row}-{field}")
+}
+
+fn ssh_rows(s: &State) -> Vec<usize> {
+    let mut rows = s
+        .edits
+        .keys()
+        .filter_map(|key| {
+            key.strip_prefix(SSH_ROW)?
+                .strip_suffix("-name")?
+                .parse()
+                .ok()
+        })
+        .collect::<Vec<_>>();
+    rows.sort_unstable();
+    rows
+}
+
+fn add_ssh_target(s: &mut State) {
+    let row = ssh_rows(s).last().map_or(0, |row| row + 1);
+    set_text(s, &ssh_field(row, "name"), "");
+    set_text(s, SSH_ACTIVE, &row.to_string());
+}
+
+fn saved_ssh_targets(s: &State) -> Vec<Value> {
+    let mut saved: Vec<Value> = s
+        .edits
+        .get(SSH_ORIGINAL)
+        .and_then(|saved| serde_json::from_str(&saved.text).ok())
+        .unwrap_or_default();
+    for connection in &mut saved {
+        if let Some(target) = connection["target"].as_object_mut() {
+            target.remove("script");
+            if target.get("shell") == Some(&Value::Bool(false)) {
+                target.remove("shell");
+            }
+        }
+    }
+    saved
+}
+
+fn ssh_connections(mut targets: Vec<Value>) -> Vec<Value> {
+    for connection in &mut targets {
+        if let Some(target) = connection["target"].as_object_mut() {
+            target.remove("production");
+        }
+    }
+    targets
+}
+
+fn ssh_connection(s: &State, row: usize) -> Option<Value> {
+    let mut target = json!({});
+    for (property, _, initial) in SSH_FIELDS {
+        let entered = value(s, &ssh_field(row, property), initial);
+        let entered = entered.trim();
+        target[property] = match property {
+            "port" => json!(entered.parse::<u16>().ok().filter(|port| *port > 0)?),
+            _ if entered.is_empty() => return None,
+            _ => json!(entered),
+        };
+    }
+    if value(s, &ssh_field(row, "shell"), "") == "true" {
+        target["shell"] = json!(true);
+    }
+    Some(target)
+}
+
+fn ssh_validation_hint(s: &State, rows: &[usize]) -> Option<(String, bool)> {
+    for &row in rows {
+        if value(s, &ssh_field(row, "name"), "").trim().is_empty() {
+            return Some((tr("请填写 SSH 连接名称"), false));
+        }
+        let port = value(s, &ssh_field(row, "port"), "22");
+        let port = port.trim();
+        if !port.is_empty() && port.parse::<u16>().ok().filter(|p| *p > 0).is_none() {
+            return Some((tr("端口须为 1–65535 的数字"), true));
+        }
+        for (property, _, initial) in SSH_FIELDS {
+            let entered = value(s, &ssh_field(row, property), initial);
+            if entered.trim().is_empty() {
+                return Some((
+                    tr("请完整填写服务器地址、端口、SSH 登录账号和主机公钥"),
+                    false,
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn ssh_targets(s: &State, rows: &[usize]) -> Option<Vec<Value>> {
+    let mut targets = Vec::with_capacity(rows.len());
+    for &row in rows {
+        let name = value(s, &ssh_field(row, "name"), "");
+        let name = name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        let mut target = ssh_connection(s, row)?;
+        match value(s, &ssh_field(row, "production"), "").as_str() {
+            "true" => target["production"] = json!(true),
+            "false" => target["production"] = json!(false),
+            _ => {}
+        }
+        targets.push(json!({"name":name,"target":target}));
+    }
+    Some(targets)
+}
+
+fn ssh_authorizations(s: &State, k: &Kit, scope: Scope<'_>, draft: &Draft) -> Option<El> {
+    let Scope::Bot(owner) = scope else {
+        return None;
+    };
+    let answer = s.panel_cache.get(PATH)?;
+    let (_, owner) = bot_entries(answer).find(|(id, _)| *id == owner)?;
+    let item = owner["items"]
+        .as_array()?
+        .iter()
+        .find(|item| item["id"] == draft.id)?;
+    let targets = item["ssh_authorizations"]
+        .as_object()
+        .filter(|targets| !targets.is_empty())?;
+    Some(
+        col()
+            .key("vault-ssh-authorizations")
+            .w_full()
+            .px(10.0)
+            .py(8.0)
+            .gap(4.0)
+            .radius(theme::radius::SM)
+            .fill(theme::well_fill(k))
+            .child(
+                text(tr("已授权的 Bot"))
+                    .font(font(k, 12.0, 500.0))
+                    .color(k.c.text_muted),
+            )
+            .children(targets.iter().filter_map(|(name, ids)| {
+                let ids = ids.as_array()?;
+                let bots = bot_entries(answer)
+                    .filter(|(id, _)| ids.iter().any(|granted| granted.as_str() == Some(*id)))
+                    .filter_map(|(_, bot)| bot["name"].as_str())
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                let bots = if bots.is_empty() { tr("无") } else { bots };
+                Some(
+                    text(format!("{name} · {bots}"))
+                        .font(font(k, 12.0, 400.0))
+                        .color(k.c.text_weak)
+                        .wrap_anywhere(),
+                )
+            })),
+    )
+}
+
+fn ssh_setting_row(k: &Kit, title: String, caption: String, control: El) -> El {
+    row()
+        .w_full()
+        .center_y()
+        .gap(12.0)
+        .child(
+            col()
+                .min_w(0.0)
+                .grow(1.0)
+                .gap(2.0)
+                .child(text(title).font(font(k, 13.0, 500.0)).color(k.c.text_base))
+                .child(
+                    text(caption)
+                        .font(font(k, 12.0, 400.0))
+                        .color(k.c.text_muted)
+                        .wrap_anywhere(),
+                ),
+        )
+        .child(control)
+}
+
+fn ssh_settings(
+    s: &State,
+    k: &Kit,
+    scope: Scope<'_>,
+    draft: &Draft,
+    rows: &[usize],
+    disabled: bool,
+) -> El {
+    let active = value(s, SSH_ACTIVE, "")
+        .parse::<usize>()
+        .ok()
+        .filter(|row| rows.contains(row))
+        .or_else(|| rows.first().copied());
+    let add_label = tr(if rows.is_empty() {
+        "添加 SSH 连接"
+    } else {
+        "添加连接"
+    });
+    let add_text = add_label.clone();
+    let add_button = theme::Button::new(add_label)
+        .control_size(ControlSize::Small)
+        .variant(ButtonVariant::Ghost)
+        .disabled(disabled)
+        .on_press(add_ssh_target)
+        .label_with(move |style, color| {
+            row()
+                .center_y()
+                .gap(4.0)
+                .child(rune::icon(&icons::PLUS, 14.0).color(color).a11y_hidden())
+                .child(text(add_text).font(style).color(color).a11y_hidden())
+        })
+        .build(k)
+        .key("vault-ssh-add");
+    let mut block = col().w_full().gap(10.0).key("vault-ssh-settings").child(
+        row()
+            .w_full()
+            .center_y()
+            .gap(8.0)
+            .child(
+                text(tr("SSH / SFTP"))
+                    .font(font(k, 13.0, 600.0))
+                    .color(k.c.text_base)
+                    .min_w(0.0)
+                    .grow(1.0),
+            )
+            .child(add_button),
+    );
+    if rows.len() > 1 {
+        let choices =
+            tabs::choices(k, "vault-ssh-targets", "SSH / SFTP").children(rows.iter().map(|&row| {
+                let name = value(s, &ssh_field(row, "name"), "");
+                let label = if name.trim().is_empty() {
+                    tr("SSH 服务器")
+                } else {
+                    name
+                };
+                tabs::choice(
+                    k,
+                    &ssh_field(row, "choose"),
+                    &label,
+                    active == Some(row),
+                    disabled,
+                    move |s| set_text(s, SSH_ACTIVE, &row.to_string()),
+                )
+            }));
+        block = block.child(row().w_full().min_w(0.0).scroll_x().child(choices));
+    }
+    let Some(active) = active else {
+        return block;
+    };
+    if draft.existing && !s.edits.contains_key(SSH_ORIGINAL) {
+        block = block.child(
+            text(tr(
+                "请填入新生成的部署专用私钥，并在目标服务器撤销旧公钥授权。",
+            ))
+            .font(font(k, 12.0, 400.0))
+            .color(k.c.text_muted)
+            .wrap_anywhere(),
+        );
+    }
+    let [host, port, user, remaining @ ..] = SSH_FIELDS;
+    let field = |(property, label, initial)| {
+        field_with(
+            s,
+            k,
+            &ssh_field(active, property),
+            label,
+            initial,
+            |input| input.disabled(disabled),
+        )
+    };
+    let active_name = value(s, &ssh_field(active, "name"), "");
+    let active_title = if active_name.trim().is_empty() {
+        tr("未命名连接")
+    } else {
+        active_name
+    };
+    let mut sub_actions = row().center_y().gap(4.0);
+    if draft.existing && s.edits.contains_key(SSH_ORIGINAL) && entered(s, "value").is_none() {
+        let target = ssh_connection(s, active);
+        let testing = s.edits.contains_key(SSH_PENDING);
+        let tested = target.as_ref().is_some_and(|target| {
+            s.edits
+                .get(&ssh_field(active, "tested"))
+                .and_then(|edit| serde_json::from_str::<Value>(&edit.text).ok())
+                .as_ref()
+                == Some(target)
+        });
+        let item = draft.clone();
+        let target_scope = scope.owned();
+        if tested {
+            sub_actions = sub_actions.child(crate::view::badge::state(
+                tr("SSH 连接成功"),
+                crate::view::badge::Tone::Success,
+                k,
+            ));
+        }
+        sub_actions = sub_actions.child(
+            theme::Button::new(tr("测试连接"))
+                .control_size(ControlSize::Small)
+                .variant(ButtonVariant::Ghost)
+                .disabled(disabled || target.is_none() || testing)
+                .loading(testing)
+                .on_press(move |s| {
+                    let scope = target_scope.borrowed();
+                    if !scope.may_manage(s)
+                        || !item.ssh_available(s, scope)
+                        || !s.edits.contains_key(SSH_ORIGINAL)
+                        || !s.edits.contains_key(&ssh_field(active, "name"))
+                        || !item.is_open(s, scope)
+                        || entered(s, "value").is_some()
+                        || s.edits.contains_key(SSH_PENDING)
+                    {
+                        return;
+                    }
+                    let Some(target) = ssh_connection(s, active) else {
+                        return;
+                    };
+                    let (path, _) = item.request(scope);
+                    set_text(s, SSH_PENDING, &json!([active, target]).to_string());
+                    s.edits.remove(&ssh_field(active, "tested"));
+                    s.error = None;
+                    s.dispatch(Action::team_page(
+                        format!("{path}/ssh-test"),
+                        TeamChange::Post(target),
+                        SSH_TEST_RESULT,
+                    ));
+                })
+                .build(k)
+                .key("vault-ssh-test"),
+        );
+    }
+    sub_actions = sub_actions.child(
+        theme::Button::new(tr("移除"))
+            .control_size(ControlSize::Small)
+            .variant(ButtonVariant::Ghost)
+            .disabled(disabled)
+            .on_press(move |s| {
+                let prefix = ssh_field(active, "");
+                s.edits.retain(|key, _| !key.starts_with(&prefix));
+                s.edits.remove(SSH_ACTIVE);
+            })
+            .build(k)
+            .key("vault-ssh-remove")
+            .help(tr("移除 SSH 连接")),
+    );
+    let shell_field = ssh_field(active, "shell");
+    let shell_on = value(s, &shell_field, "") == "true";
+    let shell_row = ssh_setting_row(
+        k,
+        tr("允许 SSH 远程命令"),
+        if shell_on {
+            tr("当前为 SSH + SFTP 模式，支持远程命令与文件传输。")
+        } else {
+            tr("当前为仅 SFTP 模式，仅允许文件上传与下载。")
+        },
+        theme::Toggle::new(shell_on)
+            .label(tr("允许 SSH 远程命令"))
+            .hide_label()
+            .disabled(disabled)
+            .on_toggle(move |s| set_text(s, &shell_field, if shell_on { "false" } else { "true" }))
+            .build(k)
+            .key("vault-ssh-shell"),
+    );
+    let production_field = ssh_field(active, "production");
+    let production = value(s, &production_field, "") == "true";
+    let production_row = ssh_setting_row(
+        k,
+        tr("正式环境"),
+        if production {
+            tr("正式环境的 SSH 命令和 SFTP 上传需要管理员批准。")
+        } else {
+            tr("关闭后，SSH 命令和 SFTP 上传按 Bot 的批准方式执行。设为「不问」时可自动执行。")
+        },
+        theme::Toggle::new(production)
+            .label(tr("正式环境"))
+            .hide_label()
+            .disabled(disabled)
+            .on_toggle(move |s| {
+                set_text(
+                    s,
+                    &production_field,
+                    if production { "false" } else { "true" },
+                )
+            })
+            .build(k)
+            .key("vault-ssh-production"),
+    );
+    let connection_card = col()
+        .w_full()
+        .padding(12.0)
+        .gap(10.0)
+        .radius(theme::radius::MD)
+        .border(0.5, k.c.border_muted)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text(active_title)
+                        .font(font(k, 13.0, 500.0))
+                        .color(k.c.text_weak)
+                        .truncate()
+                        .min_w(0.0)
+                        .grow(1.0),
+                )
+                .child(sub_actions),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .child(
+                    field(("name", "服务器名称", ""))
+                        .w(0.0)
+                        .min_w(0.0)
+                        .grow(1.0),
+                )
+                .child(field(user).w(0.0).min_w(0.0).grow(1.0)),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .child(field(host).w(0.0).min_w(0.0).grow(1.0))
+                .child(field(port).w(84.0)),
+        )
+        .children(remaining.into_iter().map(field))
+        .child(theme::hairline(k))
+        .child(shell_row)
+        .child(theme::hairline(k))
+        .child(production_row);
+    block.child(connection_card)
+}
+
+fn detail_line(s: &State, k: &Kit, field: &str, label: &str) -> Option<El> {
+    let key = format!("{VIEW_FIELD}{field}");
+    let value = s.edits.get(&key)?;
+    let copy = theme::Button::new(tr("复制"))
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s, tx| {
+            if let Some(value) = s.edits.get(&key) {
+                let _ = tx.copy_secret(value.text.clone(), std::time::Duration::from_secs(30));
+            }
+        })
+        .build(k)
+        .key(format!("vault-copy-{field}"));
+    Some(
+        row()
+            .w_full()
+            .center_y()
+            .gap(8.0)
+            .child(
+                col()
+                    .gap(2.0)
+                    .min_w(0.0)
+                    .grow(1.0)
+                    .child(
+                        text(tr(label))
+                            .font(font(k, 12.0, 500.0))
+                            .color(k.c.text_muted),
+                    )
+                    .child(
+                        text(&value.text)
+                            .secure()
+                            .revealed(true)
+                            .font(font(k, 14.0, 400.0))
+                            .color(k.c.text_base)
+                            .wrap_anywhere(),
+                    ),
+            )
+            .child(copy),
+    )
+}
+
+const ADD_TRIGGER: &str = "company-vault-add";
+const FILTER_MENU: &str = "vault-category-menu";
+const FILTER_TRIGGER: &str = "vault-categories";
+pub(in crate::view) const BOT_MENU: &str = "vault-bot-menu";
+const BOT_TRIGGER: &str = "vault-bot-picker";
+
+fn bot_entries(answer: &Value) -> impl Iterator<Item = (&str, &Value)> {
+    value_list(&answer["bots"])
+        .iter()
+        .filter_map(|bot| Some((bot["id"].as_str().filter(|id| !id.is_empty())?, bot)))
+}
+
+fn showing_bots(s: &State, team_page: bool) -> bool {
+    (!team_page || s.hooks.session().is_team_admin(s)) && bot_scope_selected(s)
+}
+
+fn current_workspace(s: &State) -> Option<(bool, &Value)> {
+    if personal_shown(s) {
+        return Some((false, s.panel_cache.get(PERSONAL_PATH)?));
+    }
+    if team_shown(s) {
+        let path = if showing_bots(s, true) {
+            PATH
+        } else {
+            SHARED_PATH
+        };
+        return Some((true, s.panel_cache.get(path)?));
+    }
+    None
+}
+
+fn workspace_scope<'a>(s: &'a State, answer: &'a Value) -> Option<(Scope<'a>, &'a Value)> {
+    let scope = Scope::current(s)?;
+    let selected = if scope.bot().is_some() {
+        selected_bot(s, answer)?
+    } else {
+        answer
+    };
+    Some((scope, selected))
+}
+
+pub fn active_menu(s: &State) -> Option<&'static str> {
+    let (team_page, answer) = current_workspace(s)?;
+    if s.edits.contains_key(BOT_MENU)
+        && showing_bots(s, team_page)
+        && selected_bot(s, answer).is_some()
+    {
+        return Some(BOT_MENU);
+    }
+    let (scope, _) = workspace_scope(s, answer)?;
+    if Draft::read(s, scope).is_some() {
+        return None;
+    }
+    if s.edits.contains_key(FILTER_MENU) {
+        return Some(FILTER_MENU);
+    }
+    (s.edits.contains_key(ADD_MENU) && scope.can_manage(s)).then_some(ADD_MENU)
+}
+
+pub fn menu_trigger(menu: &str) -> Option<&'static str> {
+    match menu {
+        ADD_MENU => Some(ADD_TRIGGER),
+        BOT_MENU => Some(BOT_TRIGGER),
+        FILTER_MENU => Some(FILTER_TRIGGER),
+        _ => None,
+    }
+}
+
+pub fn close_menu(s: &mut State) {
+    s.edits.remove(ADD_MENU);
+    s.edits.remove(BOT_MENU);
+    s.edits.remove(FILTER_MENU);
+}
+
+pub fn menu(s: &State, name: &str) -> Option<(crate::view::menu::Menu, &'static str)> {
+    let (_, answer) = current_workspace(s)?;
+    let disabled = s.busy || !s.ready;
+    let menu = crate::view::menu::Menu::new(230.0);
+    if name == FILTER_MENU {
+        let (_, selected) = workspace_scope(s, answer)?;
+        let items = items(selected);
+        let active = value(s, FILTER, "");
+        let menu = CATEGORIES.into_iter().fold(menu, |menu, category| {
+            let id = category.map_or("", Kind::id);
+            menu.item(
+                format!("vault-category-{}", category.map_or("all", Kind::id)),
+                category_label(category, &items),
+                move |s| {
+                    close_menu(s);
+                    set_text(s, FILTER, id);
+                },
+            )
+            .checked(active == id)
+        });
+        return Some((menu, "分类"));
+    }
+    if name == ADD_MENU {
+        let (scope, _) = workspace_scope(s, answer)?;
+        if !scope.can_manage(s) {
+            return None;
+        }
+        let menu = if crate::capabilities::ssh_deployment(s)
+            && let Scope::Bot(bot) = scope
+        {
+            let bot = bot.to_owned();
+            menu.item("vault-new-ssh-key", tr("生成 SSH 密钥"), move |s| {
+                close_menu(s);
+                let scope = Scope::Bot(&bot);
+                if scope.may_manage(s) {
+                    scope.bind(s);
+                    new_ssh_item(s, scope);
+                }
+            })
+            .icon(Kind::Key.glyph())
+            .disabled(disabled)
+        } else {
+            menu
+        };
+        let scope = scope.owned();
+        let menu = Kind::ALL.into_iter().fold(menu, |menu, kind| {
+            let scope = scope.clone();
+            menu.item(
+                format!("vault-new-{}", kind.id()),
+                tr(kind.label()),
+                move |s| {
+                    close_menu(s);
+                    begin_item(s, scope.borrowed(), kind);
+                },
+            )
+            .icon(kind.glyph())
+            .disabled(disabled)
+        });
+        return Some((menu, "新项目"));
+    }
+    let selected = selected_bot(s, answer)?["id"].as_str()?;
+    let menu = bot_entries(answer).fold(menu, |menu, (id, bot)| {
+        let selected = id == selected;
+        let id = id.to_owned();
+        menu.item(
+            format!("{BOT}-{id}"),
+            bot["name"].as_str().unwrap_or("Bot"),
+            move |s| {
+                close_menu(s);
+                if !selected && !s.busy {
+                    reset_workspace(s);
+                    set_text(s, BOT, &id);
+                }
+            },
+        )
+        .checked(selected)
+        .disabled(disabled)
+    });
+    Some((menu, "选择 Bot"))
+}
+
+fn reset_workspace(s: &mut State) {
+    close_form(s);
+    close_menu(s);
+    s.edits.remove(FILTER);
+    s.edits.remove(SEARCH);
+    s.error = None;
+}
+
+fn menu_button(k: &Kit, trigger: &'static str, menu: &'static str, button: theme::Button) -> El {
+    button
+        .on_press(move |s| {
+            let open = s.edits.contains_key(menu);
+            close_menu(s);
+            if !open {
+                set_text(s, menu, "on");
+            }
+        })
+        .build(k)
+        .key(trigger)
+        .on_drawn_layout_tx(move |s: &mut State, rect, tx| {
+            s.motion.record_anchor(trigger, rect);
+            tx.live_only();
+        })
+}
+
+fn item_line(s: &State, k: &Kit, item: &Item<'_>, scope: Scope<'_>) -> El {
+    let id = item.id.to_owned();
+    let kind = item.kind;
+    let title = item.title.to_owned();
+    let legacy = item.legacy;
+    let ssh = item.ssh.cloned();
+    let public_key = item.public_key.map(str::to_owned);
+    let target = scope.owned();
+    let enabled = scope.may_view(s) && s.ready && !s.busy;
+    let action = if matches!(scope, Scope::Shared) {
+        "查看"
+    } else {
+        "管理"
+    };
+    let lead = row()
+        .size(28.0, 28.0)
+        .center()
+        .radius(theme::radius::MD)
+        .fill(k.c.bg_accent.alpha(0.12))
+        .child(rune::icon(kind.glyph(), 16.0).color(k.c.text_accent))
+        .a11y_hidden();
+    let label = item
+        .subtitle
+        .map(str::to_owned)
+        .unwrap_or_else(|| tr(kind.label()));
+    let open = move |s: &mut State| {
+        open_item(
+            s,
+            target.borrowed(),
+            Item {
+                id: &id,
+                kind,
+                title: &title,
+                subtitle: None,
+                legacy,
+                ssh: ssh.as_ref(),
+                public_key: public_key.as_deref(),
+            },
+        );
+    };
+    crate::view::list_row(
+        k,
+        format!("vault-item-{}", item.id),
+        lead,
+        item.title,
+        k.c.text_base,
+        Some(label),
+        Some(small_action(
+            k,
+            &format!("company-vault-edit-{}", item.id),
+            action,
+            !enabled,
+            open.clone(),
+        )),
+    )
+    .px(10.0)
+    .hover(theme::hover_fill(k))
+    .on_press(move |s: &mut State| {
+        if enabled {
+            open(s);
+        }
+    })
+}
+
+const CATEGORIES: [Option<Kind>; 5] = [
+    None,
+    Some(Kind::Key),
+    Some(Kind::Login),
+    Some(Kind::Card),
+    Some(Kind::Contact),
+];
+
+fn category_label(category: Option<Kind>, items: &[Item<'_>]) -> String {
+    let count = items
+        .iter()
+        .filter(|item| category.is_none_or(|kind| item.kind == kind))
+        .count();
+    let label = category.map_or("全部", |kind| {
+        if kind == Kind::Card {
+            "支付"
+        } else {
+            kind.label()
+        }
+    });
+    format!("{} {count}", tr(label))
+}
+
+fn list(s: &State, k: &Kit, scope: Scope<'_>, items: &[Item<'_>], left: Vec<El>) -> El {
+    let active = value(s, FILTER, "");
+    let shown = category_label(Kind::read(&active), items);
+    // The categories ride at the search's end, quiet: searching and filtering are one thing.
+    let categories = menu_button(
+        k,
+        FILTER_TRIGGER,
+        FILTER_MENU,
+        theme::Button::new(shown.clone())
+            .control_size(ControlSize::Small)
+            .variant(ButtonVariant::Ghost)
+            .label_with(move |style, ink| {
+                row()
+                    .gap(4.0)
+                    .center_y()
+                    .child(text(shown.clone()).font(style).color(ink))
+                    .child(
+                        rune::icon(&icons::CHEVRON_DOWN, 14.0)
+                            .color(ink)
+                            .a11y_hidden(),
+                    )
+            }),
+    )
+    .expanded(s.edits.contains_key(FILTER_MENU));
+    let search = s.edit(SEARCH);
+    let action = scope.can_manage(s).then(|| {
+        panels::primary_key(
+            k,
+            ADD_TRIGGER,
+            "新项目",
+            &icons::PLUS,
+            !scope.may_manage(s),
+            |s| {
+                let open = s.edits.contains_key(ADD_MENU);
+                close_menu(s);
+                if !open {
+                    set_text(s, ADD_MENU, "on");
+                }
+            },
+        )
+        .expanded(s.edits.contains_key(ADD_MENU))
+    });
+    let field = TextInput::new(&search)
+        .width(None)
+        .label(tr("搜索保险箱"))
+        .placeholder(tr("搜索保险箱"))
+        .on_edit(|s: &mut State| s.edit_mut(SEARCH))
+        .on_key(|s: &mut State, event, _| theme::escape_clears(s.edit_mut(SEARCH), event))
+        .leading_icon(&crate::view::icons::SEARCH)
+        .height(panels::TOOLBAR)
+        .plain()
+        .build(k);
+    // Whose vault at the left, as the list's own title; the search and + at the right. Too narrow
+    // for one line (a phone's sheet, a long Bot name), the search and + wrap under it.
+    let toolbar = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .children(left)
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(240.0)
+                .gap(8.0)
+                .center_y()
+                .justify_end()
+                .child(
+                    panels::filter_well(k, field, search.focused, vec![categories])
+                        .key(SEARCH)
+                        .w(300.0)
+                        .min_w(0.0)
+                        .shrink(),
+                )
+                .children(action),
+        );
+    let query = search.text.trim().to_lowercase();
+    let kind = Kind::read(&active);
+    let matching: Vec<_> = items
+        .iter()
+        .filter(|item| {
+            kind.is_none_or(|kind| item.kind == kind)
+                && (query.is_empty()
+                    || item.title.to_lowercase().contains(&query)
+                    || item
+                        .subtitle
+                        .is_some_and(|subtitle| subtitle.to_lowercase().contains(&query)))
+        })
+        .map(|item| item_line(s, k, item, scope))
+        .collect();
+    let has_filter = !query.is_empty() || kind.is_some();
+    col()
+        .key("vault-list")
+        .w_full()
+        .gap(8.0)
+        .instant_changes()
+        .child(toolbar)
+        .child(if matching.is_empty() {
+            panels::list(
+                k,
+                vec![
+                    row().w_full().h(96.0).center().px(12.0).child(
+                        text(tr(if has_filter {
+                            "没有匹配的项目"
+                        } else {
+                            "还没有保存任何项目"
+                        }))
+                        .font(font(k, 13.0, 400.0))
+                        .color(k.c.text_muted)
+                        .min_w(0.0)
+                        .wrap_anywhere(),
+                    ),
+                ],
+            )
+            .key("vault-items")
+        } else {
+            panels::list(k, matching).key("vault-items")
+        })
+}
+
+fn choose_shared(s: &mut State, team_page: bool) {
+    if bot_scope_selected(s) {
+        reset_workspace(s);
+        s.edits.remove(SCOPE);
+        if team_page {
+            read(s);
+        }
+    }
+}
+
+fn choose_bots(s: &mut State, team_page: bool) {
+    if !bot_scope_selected(s) {
+        reset_workspace(s);
+        set_text(s, SCOPE, "bots");
+        if team_page {
+            read(s);
+        }
+    }
+}
+
+/// Team vault's tabs, at the right of the title row as every company page's are. Only an admin
+/// has a second one to switch to.
+pub fn tools(s: &State, k: &Kit, iconic: bool) -> Option<El> {
+    s.hooks
+        .session()
+        .is_team_admin(s)
+        .then(|| scope_tabs(s, k, true, iconic))
+}
+
+pub(in crate::view) fn personal_tools(s: &State, k: &Kit, iconic: bool) -> El {
+    scope_tabs(s, k, false, iconic)
+}
+
+fn scope_tabs(s: &State, k: &Kit, team_page: bool, iconic: bool) -> El {
+    let bot_tab = showing_bots(s, team_page);
+    let (label, glyph) = if team_page {
+        ("全员共享", &panels::icons::USERS_GROUP)
+    } else {
+        ("个人保险箱", &icons::USER)
+    };
+    tabs::choices(k, "vault-scopes", "保险箱")
+        .child(tabs::named(
+            s,
+            k,
+            "vault-scopes",
+            "vault-scope-shared",
+            &tr(label),
+            glyph,
+            iconic,
+            !bot_tab,
+            s.busy,
+            move |s| choose_shared(s, team_page),
+        ))
+        .child(tabs::named(
+            s,
+            k,
+            "vault-scopes",
+            "vault-scope-bots",
+            &tr(if team_page {
+                "团队 Bot 密钥"
+            } else {
+                "个人 Bot 密钥"
+            }),
+            &panels::icons::BOT,
+            iconic,
+            bot_tab,
+            s.busy,
+            move |s| choose_bots(s, team_page),
+        ))
+}
+
+fn workspace(s: &State, k: &Kit, team_page: bool, answer: Option<&Value>) -> El {
+    let bot_tab = showing_bots(s, team_page);
+    let bot_picker = bot_tab
+        .then(|| selected_bot(s, answer?))
+        .flatten()
+        .map(|bot| {
+            let title = bot["name"].as_str().unwrap_or("Bot").to_owned();
+            menu_button(
+                k,
+                BOT_TRIGGER,
+                BOT_MENU,
+                theme::Button::new(title.clone())
+                    .control_size(ControlSize::Small)
+                    .variant(ButtonVariant::Ghost)
+                    .disabled(s.busy || !s.ready)
+                    .label_with(move |style, ink| {
+                        row()
+                            .gap(6.0)
+                            .center_y()
+                            .child(text(title).font(style).color(ink).truncate().max_w(170.0))
+                            .child(
+                                rune::icon(&icons::CHEVRON_DOWN, 14.0)
+                                    .color(ink)
+                                    .a11y_hidden(),
+                            )
+                    }),
+            )
+            .expanded(s.edits.contains_key(BOT_MENU))
+        });
+    // Whose vault leads the list's toolbar; over a draft's form it keeps a row.
+    let mut left: Vec<El> = bot_picker.into_iter().collect();
+    let body = if let Some(answer) = answer {
+        if let Some((scope, selected)) = workspace_scope(s, answer) {
+            let items = items(selected);
+            if let Some(draft) = Draft::read(s, scope) {
+                form(s, k, scope, &items, draft)
+            } else {
+                list(s, k, scope, &items, std::mem::take(&mut left))
+            }
+        } else {
+            muted(tr("还没有 Bot"), k)
+        }
+    } else if s.error.is_some() {
+        row().w_full().child(small_action(
+            k,
+            "vault-retry",
+            "重试",
+            !s.ready || s.busy,
+            move |s| {
+                s.error = None;
+                if team_page {
+                    read(s);
+                } else {
+                    s.dispatch(Action::ReadPanel(PERSONAL_PATH.into()));
+                }
+            },
+        ))
+    } else if !s.ready {
+        crate::view::notice::caution(k, tr("后台尚未连接。"))
+    } else {
+        reading(s, k)
+    };
+    let bar = (!left.is_empty()).then(|| {
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .children(left)
+    });
+    col()
+        .w_full()
+        .gap(10.0)
+        .transition(rune::Transition::none())
+        .children(bar)
+        .child(body)
+}
+
+pub fn page(s: &State, k: &Kit) -> El {
+    let path = if showing_bots(s, true) {
+        PATH
+    } else {
+        SHARED_PATH
+    };
+    workspace(s, k, true, s.panel_cache.get(path)).key("team-vault")
+}
+
+pub(in crate::view) fn personal_page(s: &State, k: &Kit) -> El {
+    if !personal_available(s) {
+        return rune::el();
+    }
+    workspace(s, k, false, s.panel_cache.get(PERSONAL_PATH)).key("personal-vault")
+}
+
+#[cfg(test)]
+mod oss_tests {
+    use super::*;
+
+    #[test]
+    fn personal_vault_menus_open_and_close_via_company_router() {
+        let mut s = State {
+            ready: true,
+            panel: Some(PERSONAL_PAGE.into()),
+            ..State::default()
+        };
+        s.panel_cache.insert(
+            PERSONAL_PATH.into(),
+            json!({"items": [], "bots": [{"id": "main", "name": "Main", "items": []}]}),
+        );
+        set_text(&mut s, "settings-mobile-reading", "1");
+        set_text(&mut s, ADD_MENU, "1");
+        assert_eq!(s.hooks.navigation().company_active_menu(&s), Some(ADD_MENU));
+        assert!(s.hooks.navigation().company_menu(&s, ADD_MENU).is_some());
+        assert!(
+            s.hooks
+                .navigation()
+                .company_menu_trigger(&s, ADD_MENU)
+                .is_some()
+        );
+        let hooks = std::sync::Arc::clone(&s.hooks);
+        hooks.navigation().company_close_menu(&mut s);
+        assert_eq!(s.hooks.navigation().company_active_menu(&s), None);
+    }
+}

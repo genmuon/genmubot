@@ -1,0 +1,322 @@
+use super::*;
+use rune::{
+    Cx, Env, Runtime, el,
+    render::{Gpu, Offscreen, Renderer},
+};
+
+fn rgb(value: u32) -> rune::Color {
+    let channel = |shift: u32| {
+        let encoded = ((value >> shift) & 255u32) as f32 / 255.0;
+        if encoded <= 0.04045 {
+            encoded / 12.92
+        } else {
+            ((encoded + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    rune::Color {
+        r: channel(16),
+        g: channel(8),
+        b: channel(0),
+        a: 1.0,
+    }
+}
+
+fn checker(_: &State, _: &mut Cx<State>) -> El {
+    let mut root = el().size(160.0, 110.0).fill(rgb(0xeff0f4));
+    for y in 0..14 {
+        for x in 0..20 {
+            root = root.child(
+                el().absolute(x as f32 * 8.0, y as f32 * 8.0)
+                    .size(8.0, 8.0)
+                    .fill(if (x + y) % 2 == 0 {
+                        rgb(0x102050)
+                    } else {
+                        rgb(0xf8d088)
+                    }),
+            );
+        }
+    }
+    root.child(slot(
+        el().absolute(12.0, 12.0).size(112.0, 80.0).radius(16.0),
+        1,
+        Weight::Panel,
+        0.0,
+    ))
+    .child(
+        el().absolute(145.0, 0.0)
+            .size(15.0, 110.0)
+            .fill(rgb(0xff0000)),
+    )
+}
+fn empty(_: &State, _: &mut Cx<State>) -> El {
+    el().size(160.0, 110.0).fill(rgb(0xeff0f4))
+}
+fn isolated(_: &State, _: &mut Cx<State>) -> El {
+    el().size(160.0, 110.0).fill(rgb(0x0000ff)).child(
+        slot(
+            el().absolute(12.0, 12.0).size(100.0, 70.0).radius(10.0),
+            2,
+            Weight::Panel,
+            1.0,
+        )
+        .opacity(0.5),
+    )
+}
+
+fn render(
+    gpu: &Gpu,
+    liquid: &mut Liquid,
+    view: fn(&State, &mut Cx<State>) -> El,
+    srgb: bool,
+    scale: f32,
+) -> Vec<u8> {
+    render_size(
+        gpu,
+        liquid,
+        view,
+        State::default(),
+        srgb,
+        scale,
+        (160.0, 110.0),
+    )
+}
+
+fn render_size(
+    gpu: &Gpu,
+    liquid: &mut Liquid,
+    view: fn(&State, &mut Cx<State>) -> El,
+    state: State,
+    srgb: bool,
+    scale: f32,
+    points: (f32, f32),
+) -> Vec<u8> {
+    let mut rt = Runtime::new(state, view, points, Env::new(false, scale));
+    rt.set_srgb_blend(srgb);
+    rt.track_marks = true;
+    rt.frame(0.0);
+    let format = if srgb {
+        wgpu::TextureFormat::Rgba8Unorm
+    } else {
+        wgpu::TextureFormat::Rgba8UnormSrgb
+    };
+    let size = ((points.0 * scale) as u32, (points.1 * scale) as u32);
+    let target = Offscreen::with_format(&gpu.device, size.0, size.1, format);
+    let mut renderer = Renderer::new(&gpu.device, format);
+    renderer.set_srgb_blend(srgb);
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    liquid.render(&mut Frame {
+        device: &gpu.device,
+        queue: &gpu.queue,
+        encoder: &mut encoder,
+        target: &target.view,
+        format,
+        size,
+        dt: 0.0,
+        update_ms: 0.0,
+        rt: &mut rt,
+        ui: &mut renderer,
+    });
+    target.copy(&mut encoder);
+    gpu.queue.submit([encoder.finish()]);
+    target.read(&gpu.device)
+}
+
+fn pixel(bytes: &[u8], width: usize, x: usize, y: usize) -> &[u8] {
+    &bytes[(y * width + x) * 4..][..4]
+}
+
+#[test]
+fn ids_are_stable_weighted_and_do_not_collide() {
+    assert_ne!(mark(1, Weight::Panel), mark(2, Weight::Panel));
+    assert_ne!(mark(1, Weight::Panel), mark(1, Weight::Pill));
+    assert_ne!(mark(1, Weight::Panel), mark(1, Weight::Sheet));
+    assert_ne!(mark(1, Weight::Sheet), mark(1, Weight::Composer));
+    // Large shelves need IDs beyond the old 14-bit encoding.
+    let id = 16384;
+    let bookmark = mark(id, Weight::Pill);
+    assert_eq!(surface_id(bookmark), id);
+    assert_eq!(bookmark & 3, 1);
+    assert_ne!(bookmark, mark(0, Weight::Pill));
+    assert_ne!(mark(surface_id(PAGE) - 1, Weight::Composer), PAGE);
+}
+
+#[test]
+fn the_tint_setting_dims_dark_glass_and_milks_light_glass() {
+    let size = [300.0, 200.0];
+    assert!(
+        lens(0, 1.0, false, true, false, size).tint_amount
+            > lens(0, 0.0, false, true, false, size).tint_amount
+    );
+    assert_eq!(milk(1.0, false, true), 0.0, "dark glass has no milk");
+    assert!(milk(1.0, false, false) > milk(0.0, false, false));
+    assert!(milk(0.0, true, false) > 0.9, "solid glass is nearly opaque");
+    assert_eq!(
+        lens(0, 0.3, false, false, false, size).bevel,
+        100.0,
+        "the whole face bends"
+    );
+    assert_eq!(lens(0, 0.3, false, false, false, [600.0, 80.0]).depth, 24.0);
+    assert_eq!(lens(0, 0.3, false, false, false, [300.0, 40.0]).depth, 12.0);
+    assert_eq!(
+        lens(0, 0.3, false, false, false, [300.0, 360.0]).depth,
+        24.0,
+        "a tall menu bends no deeper than the composer"
+    );
+    let glass = lens(0, 0.3, false, false, false, size);
+    assert!(
+        glass.frost > 0.5 && glass.dispersion == 0.0,
+        "every glass piece is frosted"
+    );
+    assert_eq!(
+        lens(0, 0.3, true, false, false, size).dispersion,
+        0.0,
+        "solid glass splits no colour"
+    );
+    // Menus and the pill over a message: less blur and less dimming, still no colour split, and
+    // the solid look keeps its own paper.
+    assert!(crate::theme::clear(10) && crate::theme::clear(crate::theme::MESSAGE_TOOLS + 7));
+    assert!(!crate::theme::clear(4) && !crate::theme::clear(200));
+    let clear = lens(0, 0.3, false, true, true, size);
+    assert!(clear.frost > 0.0 && clear.frost < glass.frost && clear.dispersion == 0.0);
+    assert!(clear.tint_amount < lens(0, 0.3, false, true, false, size).tint_amount);
+    assert_eq!(
+        lens(0, 0.3, true, false, true, size).frost,
+        lens(0, 0.3, true, false, false, size).frost
+    );
+}
+
+fn paint(tint: f32, solid: bool, colors: bool) -> Paint {
+    Paint {
+        neutral: rune::Color::WHITE,
+        sheet: rune::Color::WHITE,
+        srgb: true,
+        tint,
+        solid,
+        dark: false,
+        colors: colors.then_some((rgb(0xff0000), rgb(0x0000ff))),
+        accent: rgb(0x6f50f2),
+    }
+}
+
+#[test]
+fn milk_covers_the_bezel_and_hover_draws_a_flowing_accent_edge() {
+    let slot = Instance {
+        rect: [10.0, 10.0, 200.0, 100.0],
+        radii: [12.0; 4],
+        params: [0.0, KIND_EFFECT, 0.0, 1.0],
+        uv: [-1.0, 20.0, 0.0, 0.3],
+        clip: [0.0, 0.0, 1000.0, 1000.0],
+        ..<Instance as bytemuck::Zeroable>::zeroed()
+    };
+    let resting = paint(0.3, false, false).over(&slot, [0.0, 0.0], false);
+    assert_eq!(resting.len(), 1, "only the milk at rest");
+    assert_eq!(
+        (resting[0].rect, resting[0].radii),
+        (slot.rect, slot.radii),
+        "no clear ring around the sheet"
+    );
+    let fallback = paint(0.3, false, false).over(&slot, [0.0, 0.0], true);
+    assert!(
+        fallback[0].fill[3] > 0.9,
+        "missing backdrop falls back to an opaque readable sheet"
+    );
+    let washed = paint(0.3, false, true).over(&slot, [0.0, 0.0], false);
+    assert_eq!(
+        washed[1].params[1], KIND_RADIAL,
+        "the flow colours wash the glass"
+    );
+    let hovered = paint(0.3, false, false).over(&slot, [0.25, 1.0], false);
+    let ring = &hovered[1];
+    assert_eq!(ring.params[0], 1.0, "a 1pt ring");
+    assert!((ring.border[3] - 0.35).abs() < 1e-4);
+    let solid = paint(0.3, true, false).over(&slot, [0.25, 1.0], false);
+    assert!((solid[1].border[3] - 0.2).abs() < 1e-4);
+    let lit = |edge: &[Instance]| edge.iter().skip(2).map(|i| i.clip[2]).fold(0.0, f32::max);
+    assert!(
+        lit(&paint(0.3, false, false).over(&slot, [0.5, 1.0], false)) > lit(&hovered),
+        "the light runs left to right"
+    );
+}
+
+#[test]
+fn gpu_lens_shows_its_backdrop_and_leaves_its_sibling_alone() {
+    let gpu = Gpu::headless();
+    let glass = render(&gpu, &mut Liquid::default(), checker, true, 1.0);
+    let plain = render(&gpu, &mut Liquid::default(), empty, true, 1.0);
+    // The red strip beside the glass is untouched.
+    assert_eq!(&pixel(&glass, 160, 152, 50)[..3], &[255, 0, 0]);
+    // Frosted glass: the 8pt checkerboard blurs to a soft grey, lifted by light glass's thin milk.
+    let row = |from: usize, to: usize| {
+        let v: Vec<u8> = (from..to).map(|x| pixel(&glass, 160, x, 52)[0]).collect();
+        (*v.iter().min().unwrap(), *v.iter().max().unwrap())
+    };
+    let (lo, hi) = row(40, 100);
+    assert!(hi - lo < 60 && lo > 90, "frosted, milked: {lo}..{hi}");
+    let (lo, hi) = row(128, 144);
+    assert!(hi - lo > 150, "the page beside the glass: {lo}..{hi}");
+    // Half-faded glass in an isolated layer, at 2x and linear blending, still draws over blue.
+    let faded = render(&gpu, &mut Liquid::default(), isolated, false, 2.0);
+    assert!(pixel(&faded, 320, 120, 90)[2] > 150);
+    // A frame without glass allocates nothing optical.
+    let mut idle = Liquid::default();
+    render(&gpu, &mut idle, empty, true, 1.0);
+    assert!(idle.fx.is_none());
+    assert_eq!(pixel(&plain, 160, 80, 50)[3], 255);
+}
+
+#[test]
+fn glass_without_backdrop_falls_back_to_light_sheet_instead_of_dark_charcoal() {
+    const SIZE: (u32, u32) = (240, 160);
+    let gpu = Gpu::headless();
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    fn menu(_: &State, _: &mut Cx<State>) -> El {
+        el().size(SIZE.0 as f32, SIZE.1 as f32)
+            .fill(rgb(0xf4f3ef))
+            .child(page_probe())
+            .child(slot(
+                el().absolute(30.0, 20.0).size(180.0, 120.0).radius(12.0),
+                10,
+                Weight::Sheet,
+                0.3,
+            ))
+    }
+    let mut rt = Runtime::new(
+        State::default(),
+        menu,
+        (SIZE.0 as f32, SIZE.1 as f32),
+        Env::new(false, 1.0),
+    );
+    rt.set_srgb_blend(true);
+    rt.frame(0.0);
+    // Simulate a pass where `EffectPhase::Backdrop` never runs (no backdrop copy).
+    for inst in &mut rt.instances {
+        if is_slot(inst) {
+            inst.params[0] = 0.0;
+        }
+    }
+    let target = Offscreen::with_format(&gpu.device, SIZE.0, SIZE.1, format);
+    let mut renderer = Renderer::new(&gpu.device, format);
+    renderer.set_srgb_blend(true);
+    let mut liquid = Liquid::default();
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    liquid.render(&mut Frame {
+        device: &gpu.device,
+        queue: &gpu.queue,
+        encoder: &mut encoder,
+        target: &target.view,
+        format,
+        size: SIZE,
+        dt: 0.0,
+        update_ms: 0.0,
+        rt: &mut rt,
+        ui: &mut renderer,
+    });
+    target.copy(&mut encoder);
+    gpu.queue.submit([encoder.finish()]);
+    let bytes = target.read(&gpu.device);
+    let center = pixel(&bytes, SIZE.0 as usize, 120, 80);
+    assert!(
+        center[0] > 215 && center[1] > 215 && center[2] > 210,
+        "missing backdrop must render a light readable sheet, not dark charcoal: {center:?}"
+    );
+}

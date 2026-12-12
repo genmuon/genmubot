@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="__LOCALE__">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Genmubot</title>
+<style>
+:root { --bg: #f4f4f7; --card: #fff; --text: #1d1d22; --soft: #6b6b76; --line: #e2e2e8; --accent: #5b5bd6; --bad: #c2353a; }
+@media (prefers-color-scheme: dark) { :root { --bg: #141418; --card: #1e1e24; --text: #ececf1; --soft: #9a9aa6; --line: #33333c; --accent: #8b8bf0; --bad: #ef6b70; } }
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--bg); color: var(--text); font: 15px/1.5 -apple-system, "Segoe UI", "Hiragino Sans", "PingFang SC", sans-serif; padding: 16px; }
+main { width: 100%; max-width: 380px; background: var(--card); border: 1px solid var(--line); border-radius: 20px; padding: 24px; }
+h1 { font-size: 20px; margin: 0 0 16px; }
+label { display: block; color: var(--soft); font-size: 13px; margin: 12px 0 4px; }
+input[type=text], input[type=email] { width: 100%; padding: 10px 14px; border: 1px solid var(--line); border-radius: 12px; background: transparent; color: inherit; font: inherit; }
+button { margin-top: 16px; width: 100%; padding: 10px; border: 0; border-radius: 999px; background: var(--accent); color: #fff; font: inherit; font-weight: 600; cursor: pointer; }
+button:disabled { opacity: .5; }
+.link { background: none; color: var(--accent); width: auto; padding: 0; margin-top: 8px; font-weight: 400; }
+.error { color: var(--bad); margin-top: 12px; }
+.soft { color: var(--soft); font-size: 13px; }
+.quiet { background: transparent; color: var(--accent); border: 1px solid var(--line); }
+.agree { display: flex; gap: 8px; align-items: flex-start; color: var(--text); font-size: 14px; }
+details { border: 1px solid var(--line); border-radius: 12px; padding: 8px 12px; margin-top: 8px; }
+details div { max-height: 180px; overflow: auto; white-space: pre-wrap; font-size: 13px; color: var(--soft); }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1 data-t="title"></h1>
+  <p id="problem" class="error" hidden></p>
+  <form id="first">
+    <label data-t="setupCode"></label>
+    <input id="code" type="text" autocomplete="off" required>
+    <label data-t="email"></label>
+    <input id="email" type="email" required>
+    <button data-t="send"></button>
+  </form>
+  <form id="second" hidden>
+    <p id="sent"></p>
+    <div id="policies"></div>
+    <label class="agree"><input id="agree" type="checkbox"> <span data-t="agree"></span></label>
+    <label data-t="otp"></label>
+    <input id="otp" type="text" inputmode="numeric" autocomplete="one-time-code" required>
+    <button data-t="finish"></button>
+    <button type="button" class="link" id="resend" data-t="resend"></button>
+  </form>
+  <section id="move" hidden>
+    <p id="moveText"></p>
+    <button type="button" id="moveCopy"></button>
+    <p id="moveOffline" class="soft" hidden></p>
+    <label data-t="backupFolder"></label>
+    <input id="backup" type="text" autocomplete="off" placeholder="/data/backups/…">
+    <button type="button" class="quiet" id="moveBackup" data-t="fromBackup"></button>
+    <button type="button" class="quiet" id="moveEmpty" data-t="fromEmpty"></button>
+    <p id="moveStep" class="soft" hidden></p>
+  </section>
+  <section id="done" hidden>
+    <p id="doneText"></p>
+    <p id="doneNext"></p>
+  </section>
+  <p id="error" class="error" hidden></p>
+</main>
+<script>
+const words = /* bundled words */{};
+const locale = document.documentElement.lang;
+const t = (key, ...args) => words[locale][key].replace(/\{(\d)\}/g, (_, i) => args[i]);
+document.querySelectorAll("[data-t]").forEach((el) => (el.textContent = t(el.dataset.t)));
+const $ = (id) => document.getElementById(id);
+const show = (message) => { $("error").textContent = message || ""; $("error").hidden = !message; };
+async function ask(path, body) {
+  let reply;
+  try {
+    reply = await fetch(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: $("code").value, locale, ...body }) });
+  } catch { throw new Error(t("failed")); }
+  const said = await reply.json().catch(() => ({}));
+  if (!reply.ok) throw new Error(said.error || t("failed"));
+  return said;
+}
+function busy(form, on) { form.querySelectorAll("button").forEach((b) => (b.disabled = on)); }
+fetch("/setup/status?locale=" + locale).then((r) => r.json()).then((s) => {
+  if (s.problem) { $("problem").textContent = s.problem; $("problem").hidden = false; $("first").hidden = true; }
+}).catch(() => show(t("failed")));
+$("first").onsubmit = async (event) => {
+  event.preventDefault(); show(); busy($("first"), true);
+  try {
+    const started = await ask("/setup/start", { email: $("email").value });
+    $("sent").textContent = t("sent", started.email_hint || $("email").value);
+    $("policies").replaceChildren(...(started.policies || []).map((p) => {
+      const d = document.createElement("details"), s = document.createElement("summary"), b = document.createElement("div");
+      s.textContent = p.title; b.textContent = p.body; d.append(s, b); return d;
+    }));
+    $("first").hidden = true; $("second").hidden = false; $("otp").focus();
+  } catch (error) { show(error.message); } finally { busy($("first"), false); }
+};
+$("resend").onclick = async () => { show(); try { await ask("/setup/resend", {}); } catch (error) { show(error.message); } };
+$("second").onsubmit = async (event) => {
+  event.preventDefault(); show();
+  if (!$("agree").checked) return show(t("mustAgree"));
+  busy($("second"), true);
+  try {
+    const done = await ask("/setup/verify", { otp: $("otp").value });
+    $("second").hidden = true;
+    if (done.kind === "elsewhere") return offerMove(done);
+    $("done").hidden = false;
+    if (done.kind === "team") {
+      $("doneText").textContent = t("team", done.company);
+      $("doneNext").textContent = t("teamNext");
+    } else {
+      $("doneText").textContent = t("personal", done.owner);
+      $("doneNext").textContent = t("personalNext");
+    }
+  } catch (error) { show(error.message); } finally { busy($("second"), false); }
+};
+function offerMove(there) {
+  $("move").hidden = false;
+  $("moveText").textContent = t("elsewhere", there.name);
+  $("moveCopy").textContent = t("fromThere", there.name);
+  $("moveCopy").disabled = !there.online;
+  $("moveOffline").textContent = t("offline", there.name);
+  $("moveOffline").hidden = there.online;
+  const go = async (body) => {
+    show(); busy($("move"), true);
+    try { await ask("/setup/move", body); follow(); }
+    catch (error) { show(error.message); busy($("move"), false); $("moveCopy").disabled = !there.online; }
+  };
+  $("moveCopy").onclick = () => go({});
+  // Neither brings what is on the old primary: asked once more before the account's primary changes.
+  $("moveBackup").onclick = () => {
+    const from = $("backup").value.trim();
+    if (!from) return $("backup").focus();
+    if (confirm(t("sureBackup", there.name))) go({ from });
+  };
+  $("moveEmpty").onclick = () => { if (confirm(t("sureEmpty", there.name))) go({ empty: true }); };
+}
+async function follow() {
+  let s;
+  try { s = await (await fetch("/setup/status?locale=" + locale)).json(); }
+  catch { return setTimeout(follow, 2000); }
+  const m = s.move || {};
+  if (m.state === "done") {
+    $("move").hidden = true; $("done").hidden = false;
+    $("doneText").textContent = t("moved", $("email").value);
+    $("doneNext").textContent = t("movedNext");
+    return;
+  }
+  if (m.state === "failed") { show(m.error); busy($("move"), false); $("moveStep").hidden = true; return; }
+  const step = m.step === "busy" ? t("busy")
+    : m.step === "copy" && m.total ? t("copying", Math.floor((100 * m.done) / m.total))
+    : t("restoring");
+  $("moveStep").textContent = step; $("moveStep").hidden = false;
+  setTimeout(follow, 2000);
+}
+</script>
+</body>
+</html>

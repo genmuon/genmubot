@@ -1,0 +1,514 @@
+//! A Space page or table kept open with the server so several people can type at once
+//! (docs/space.md). Two threads: one asks the server for news again and again, the
+//! other posts what was typed here. The view reads and changes `Shared::replica` under the lock,
+//! then calls [`Link::changed`]; [`Link::news`] says whether something arrived since it last asked.
+use crate::Api;
+use genmubot_collab::live::Replica;
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+#[derive(Default)]
+pub struct Shared {
+    /// `None` until joined.
+    pub replica: Option<Replica>,
+    /// Where the document is; changes when someone renames or moves it.
+    pub path: String,
+    /// Deleted on the server.
+    pub gone: bool,
+    /// The last thing that went wrong, in a sentence, for the view to show.
+    pub error: Option<String>,
+    cursor: Option<Value>,
+    dirty: bool,
+    reset: bool,
+    closing: bool,
+    // A join already in flight must finish before the sender can leave.
+    joining: bool,
+    finished: bool,
+}
+
+impl Shared {
+    /// A delayed edit can still be applied while this document is joined and writable.
+    pub fn writable_replica(&mut self) -> Option<&mut Replica> {
+        if self.gone || self.reset {
+            return None;
+        }
+        self.replica.as_mut().filter(|replica| replica.writable)
+    }
+}
+
+pub struct Link {
+    pub shared: Arc<Mutex<Shared>>,
+    wake: Arc<Condvar>,
+    news: Arc<AtomicBool>,
+    on_news: Option<Arc<dyn Fn() + Send + Sync>>,
+    client: String,
+}
+
+impl std::fmt::Debug for Link {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Link")
+            .field("client", &self.client)
+            .finish()
+    }
+}
+
+/// Company space documents are kept by the team entry (docs/space.md): `company/…`
+/// goes to `/team/space` without its first part.
+fn route(path: &str) -> (&'static str, &str) {
+    match path.strip_prefix("company/") {
+        Some(rest) => ("/team/space", rest),
+        None => ("/space", path),
+    }
+}
+
+fn query(pairs: &[(&str, &str)]) -> String {
+    let mut url = reqwest::Url::parse("http://local/").expect("a fixed url");
+    url.query_pairs_mut().extend_pairs(pairs);
+    url.query().unwrap_or_default().to_owned()
+}
+
+const CLOSE_RETRIES: u32 = 3;
+
+fn backoff_delay(failures: u32) -> Duration {
+    Duration::from_secs(1 << failures.saturating_sub(1).min(3))
+}
+
+/// Waits a little longer after each failure, up to 8 seconds.
+fn backoff(failures: &mut u32) {
+    *failures += 1;
+    std::thread::sleep(backoff_delay(*failures));
+}
+
+/// Tolerate one transient poll glitch before surfacing `Shared::error`, retrying after 1 second.
+/// Returns `None` without recording an error or sleeping when the link is closing or finished.
+fn record_poll_error(
+    shared: &Mutex<Shared>,
+    error: String,
+    failures: &mut u32,
+) -> Option<(bool, Duration)> {
+    let mut s = shared.lock().unwrap();
+    if s.closing || s.finished {
+        return None;
+    }
+    *failures = failures.saturating_add(1);
+    let delay = backoff_delay(*failures);
+    if *failures >= 2 {
+        s.error = Some(error);
+        Some((true, delay))
+    } else {
+        Some((false, delay))
+    }
+}
+
+/// Clear any prior transport error on a clean poll reply, or update to a document-level error.
+fn update_poll_error(shared: &mut Shared, news_error: Option<String>) -> bool {
+    if shared.error != news_error {
+        shared.error = news_error;
+        true
+    } else {
+        false
+    }
+}
+
+#[derive(Default)]
+struct SendRetries {
+    network_failures: u32,
+    close_resets: u32,
+}
+
+impl SendRetries {
+    fn after_reset(&mut self, closing: bool) -> bool {
+        if !closing {
+            return true;
+        }
+        if self.close_resets >= CLOSE_RETRIES {
+            return false;
+        }
+        self.close_resets += 1;
+        true
+    }
+
+    fn after_network_error(&self, closing: bool) -> bool {
+        !closing || self.network_failures < CLOSE_RETRIES
+    }
+}
+
+impl Link {
+    /// A document only this client has, already joined: for scenes and tests.
+    pub fn detached(path: &str, replica: Replica) -> Link {
+        Link {
+            shared: Arc::new(Mutex::new(Shared {
+                path: path.to_owned(),
+                replica: Some(replica),
+                ..Shared::default()
+            })),
+            wake: Arc::new(Condvar::new()),
+            news: Arc::new(AtomicBool::new(false)),
+            on_news: None,
+            client: "here".into(),
+        }
+    }
+
+    /// A detached document with a wake callback invoked by [`Link::notify_news`]: for tests.
+    pub fn detached_with_wake(
+        path: &str,
+        replica: Replica,
+        on_news: Arc<dyn Fn() + Send + Sync>,
+    ) -> Link {
+        Link {
+            shared: Arc::new(Mutex::new(Shared {
+                path: path.to_owned(),
+                replica: Some(replica),
+                ..Shared::default()
+            })),
+            wake: Arc::new(Condvar::new()),
+            news: Arc::new(AtomicBool::new(false)),
+            on_news: Some(on_news),
+            client: "here".into(),
+        }
+    }
+
+    /// Signals that news arrived and invokes any registered wake callback: for tests.
+    pub fn notify_news(&self) {
+        self.news.store(true, Ordering::Relaxed);
+        if let Some(wake) = &self.on_news {
+            wake();
+        }
+    }
+
+    /// Opens `path` (a page or table in the space) as `name`, the name shown by this caret.
+    pub fn open(api: Api, path: &str, name: &str) -> Link {
+        Self::open_inner(api, path, name, None)
+    }
+
+    /// Opens `path` (a page or table in the space) as `name`, invoking `on_news` whenever
+    /// remote changes or document state transitions arrive.
+    pub fn open_with_wake(
+        api: Api,
+        path: &str,
+        name: &str,
+        on_news: Arc<dyn Fn() + Send + Sync>,
+    ) -> Link {
+        Self::open_inner(api, path, name, Some(on_news))
+    }
+
+    fn open_inner(
+        api: Api,
+        path: &str,
+        name: &str,
+        on_news: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Link {
+        let link = Link {
+            shared: Arc::new(Mutex::new(Shared {
+                path: path.to_owned(),
+                ..Shared::default()
+            })),
+            wake: Arc::new(Condvar::new()),
+            news: Arc::new(AtomicBool::new(false)),
+            on_news: on_news.clone(),
+            client: uuid::Uuid::new_v4().to_string(),
+        };
+        let news = link.news.clone();
+        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            news.store(true, Ordering::Relaxed);
+            if let Some(wake) = &on_news {
+                wake();
+            }
+        });
+        let (shared, poller, client, name) = (
+            link.shared.clone(),
+            api.for_poll(),
+            link.client.clone(),
+            name.to_owned(),
+        );
+        let wake = link.wake.clone();
+        let told = notify.clone();
+        std::thread::spawn(move || {
+            let mut failures = 0;
+            let mut join_failures = 0;
+            loop {
+                let (path, after) = {
+                    let mut s = shared.lock().unwrap();
+                    loop {
+                        if s.gone || s.finished {
+                            return;
+                        }
+                        let needs_rejoin = s.reset && s.replica.is_some() && s.dirty;
+                        // The closing sender can still get a reset from its final post.
+                        if s.closing && !needs_rejoin {
+                            s = wake.wait(s).unwrap();
+                            continue;
+                        }
+                        if s.closing && join_failures >= CLOSE_RETRIES {
+                            s.dirty = false;
+                            wake.notify_all();
+                            continue;
+                        }
+                        let after = s
+                            .replica
+                            .as_ref()
+                            .filter(|_| !s.reset)
+                            .map(Replica::poll_query);
+                        s.joining = after.is_none();
+                        break (s.path.clone(), after);
+                    }
+                };
+                let (root, at) = route(&path);
+                let base = [("path", at), ("client", &client), ("name", &name)];
+                let Some(after) = after else {
+                    let body = json!({"path": at, "client": client, "name": name});
+                    let reply = poller.post(&format!("{root}/live/join"), body);
+                    let mut s = shared.lock().unwrap();
+                    s.joining = false;
+                    if reply
+                        .as_ref()
+                        .is_ok_and(|reply| reply["gone"].as_bool() == Some(true))
+                    {
+                        s.gone = true;
+                        drop(s);
+                        wake.notify_all();
+                        told();
+                        return;
+                    }
+                    let done = reply.and_then(|reply| match s.replica.as_mut() {
+                        Some(replica) => replica.rejoin(&reply),
+                        None => Replica::join(&reply).map(|r| s.replica = Some(r)),
+                    });
+                    if done.is_ok() {
+                        s.reset = false;
+                        // Send what was typed here to the new document.
+                        s.dirty = true;
+                        join_failures = 0;
+                        failures = 0;
+                    }
+                    let failed = done.is_err();
+                    s.error = done.err();
+                    drop(s);
+                    wake.notify_all();
+                    told();
+                    if failed {
+                        backoff(&mut join_failures);
+                    }
+                    continue;
+                };
+                let mut pairs: Vec<(&str, &str)> = base.to_vec();
+                pairs.extend(after.iter().map(|(k, v)| (*k, v.as_str())));
+                match poller.get_slow(&format!("{root}/live/poll?{}", query(&pairs)), 30) {
+                    Ok(reply) => {
+                        failures = 0;
+                        let mut s = shared.lock().unwrap();
+                        let Some(replica) = s.replica.as_mut() else {
+                            continue;
+                        };
+                        let news = replica.polled(&reply);
+                        if let Some(moved) = &news.moved {
+                            s.path = path.replacen(at, moved, 1);
+                        }
+                        s.gone |= news.gone;
+                        s.reset |= news.reset;
+                        let error_changed = update_poll_error(&mut s, news.error.clone());
+                        let quiet = news == Default::default() && !error_changed;
+                        drop(s);
+                        if !quiet {
+                            wake.notify_all();
+                            told();
+                        }
+                    }
+                    Err(error) => {
+                        let Some((surface, delay)) =
+                            record_poll_error(&shared, error, &mut failures)
+                        else {
+                            continue;
+                        };
+                        if surface {
+                            told();
+                        }
+                        std::thread::sleep(delay);
+                    }
+                }
+            }
+        });
+        let (shared, wake, client) = (link.shared.clone(), link.wake.clone(), link.client.clone());
+        std::thread::spawn(move || {
+            let mut retries = SendRetries::default();
+            loop {
+                let (path, body) = {
+                    let mut s = shared.lock().unwrap();
+                    loop {
+                        if s.gone {
+                            return;
+                        }
+                        if s.dirty && s.replica.is_some() && !s.reset {
+                            break;
+                        }
+                        if s.closing && !s.joining && (!s.dirty || s.replica.is_none()) {
+                            // Leave after the last update or when the retry budget runs out.
+                            s.finished = true;
+                            let (root, at) = route(&s.path);
+                            let url = format!("{root}/live/leave");
+                            let mut body = json!({"path": at, "client": client});
+                            if let Some(replica) = &s.replica {
+                                let (generation, after) = replica.cursor();
+                                body["generation"] = generation.into();
+                                body["after"] = after.into();
+                            }
+                            drop(s);
+                            wake.notify_all();
+                            let _ = api.post(&url, body);
+                            return;
+                        }
+                        s = wake.wait(s).unwrap();
+                    }
+                    s.dirty = false;
+                    let cursor = s.cursor.take();
+                    let path = s.path.clone();
+                    let body = s.replica.as_mut().and_then(|r| r.outgoing(cursor));
+                    (path, body)
+                };
+                let Some(body) = body else { continue };
+                let (root, at) = route(&path);
+                let at = format!(
+                    "{root}/live?{}",
+                    query(&[("path", at), ("client", &client)])
+                );
+                let reply = api.post(&at, body);
+                let mut s = shared.lock().unwrap();
+                let Some(replica) = s.replica.as_mut() else {
+                    continue;
+                };
+                match reply {
+                    Ok(reply) if reply["reset"].as_bool() == Some(true) => {
+                        replica.unposted();
+                        s.reset = true;
+                        s.dirty = retries.after_reset(s.closing);
+                        wake.notify_all();
+                    }
+                    Ok(_) => {
+                        replica.posted();
+                        retries.network_failures = 0;
+                        if s.error.take().is_some() {
+                            drop(s);
+                            notify();
+                        }
+                    }
+                    Err(error) => {
+                        replica.unposted();
+                        s.error = Some(error);
+                        // Closed while the server is out of reach: a few more tries, then give up.
+                        s.dirty = retries.after_network_error(s.closing);
+                        drop(s);
+                        notify();
+                        backoff(&mut retries.network_failures);
+                    }
+                }
+            }
+        });
+        link
+    }
+
+    /// Whether news arrived since the last time this was asked: draw again.
+    pub fn news(&self) -> bool {
+        self.news.swap(false, Ordering::Relaxed)
+    }
+
+    /// After typing into `shared.replica`, or with the caret where it is now.
+    pub fn changed(&self, cursor: Option<Value>) {
+        let mut s = self.shared.lock().unwrap();
+        s.dirty = true;
+        if cursor.is_some() {
+            s.cursor = cursor;
+        }
+        drop(s);
+        self.wake.notify_all();
+    }
+}
+
+/// Leaving takes this caret away for everyone else, after what was typed here is sent.
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.shared.lock().unwrap().closing = true;
+        self.wake.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{record_poll_error, update_poll_error, SendRetries, Shared, CLOSE_RETRIES};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    #[test]
+    fn closing_reset_can_retry_after_three_network_errors() {
+        let mut retries = SendRetries::default();
+        for _ in 0..CLOSE_RETRIES {
+            assert!(retries.after_network_error(true));
+            retries.network_failures += 1;
+        }
+        assert!(!retries.after_network_error(true));
+        for _ in 0..CLOSE_RETRIES {
+            assert!(retries.after_reset(true));
+        }
+        assert!(!retries.after_reset(true));
+        assert!(!retries.after_network_error(true));
+    }
+
+    #[test]
+    fn poll_error_tolerates_first_transient_glitch_and_surfaces_on_second() {
+        let shared = Mutex::new(Shared::default());
+        let mut failures = 0;
+
+        let (surface_first, delay_first) =
+            record_poll_error(&shared, "transient glitch".into(), &mut failures).unwrap();
+        assert!(!surface_first);
+        assert_eq!(delay_first, Duration::from_secs(1));
+        assert_eq!(failures, 1);
+        assert!(shared.lock().unwrap().error.is_none());
+
+        let (surface_second, delay_second) =
+            record_poll_error(&shared, "still offline".into(), &mut failures).unwrap();
+        assert!(surface_second);
+        assert_eq!(delay_second, Duration::from_secs(2));
+        assert_eq!(failures, 2);
+        assert_eq!(
+            shared.lock().unwrap().error.as_deref(),
+            Some("still offline")
+        );
+    }
+
+    #[test]
+    fn poll_error_short_circuits_when_closing_or_finished() {
+        for (closing, finished) in [(true, false), (false, true), (true, true)] {
+            let shared = Mutex::new(Shared {
+                closing,
+                finished,
+                ..Shared::default()
+            });
+            let mut failures = 1;
+            assert_eq!(
+                record_poll_error(&shared, "aborted on close".into(), &mut failures),
+                None
+            );
+            assert_eq!(failures, 1);
+            assert!(shared.lock().unwrap().error.is_none());
+        }
+    }
+
+    #[test]
+    fn poll_success_clears_prior_error_and_signals_change() {
+        let mut shared = Shared {
+            error: Some("stale disconnect".into()),
+            ..Shared::default()
+        };
+
+        assert!(update_poll_error(&mut shared, None));
+        assert!(shared.error.is_none());
+        assert!(!update_poll_error(&mut shared, None));
+
+        assert!(update_poll_error(&mut shared, Some("doc error".into())));
+        assert_eq!(shared.error.as_deref(), Some("doc error"));
+        assert!(update_poll_error(&mut shared, None));
+        assert!(shared.error.is_none());
+    }
+}

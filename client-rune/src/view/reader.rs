@@ -1,0 +1,49 @@
+//! The one layout every reading card uses: a file, a Notion page, a PR, a letter, a space file
+//! (the UI spec's reading layout). The preview page's half is in `assets/documents/viewer.css`.
+use super::*;
+
+/// The title bar: 48 high, the title 20 from the left edge, the keys 10 from the right.
+const BAR: f32 = 48.0;
+/// The room either side of what is read, the same in the preview page: the cards' old 16 and
+/// one character of the 15pt body more.
+pub(super) const SIDE: f32 = 31.0;
+pub(super) const TOP: f32 = 20.0;
+const BOTTOM: f32 = 32.0;
+
+/// The bar's row: keys go in it after [`title`].
+pub(super) fn bar(key: &str) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .min_h(BAR)
+        .center_y()
+        .gap(2.0)
+        .pl(20.0)
+        .pr(10.0)
+}
+
+pub(super) fn title(s: &State, k: &Kit, key: &str, name: String) -> El {
+    text(name)
+        .key(key)
+        .role("heading")
+        .font(crate::theme::reading_title_font(s, k))
+        .color(k.c.text_base)
+        .max_lines(1)
+        .grow(1.0)
+        .min_w(0.0)
+}
+
+/// The bar over its hairline, which keeps the title apart from the words under it.
+pub(super) fn head(k: &Kit, bar: El) -> El {
+    col().w_full().child(bar).child(crate::theme::hairline(k))
+}
+
+/// Words across the card's width, [`SIDE`] from its edges.
+pub(super) fn column(words: El) -> El {
+    col().w_full().px(SIDE).pt(TOP).pb(BOTTOM).child(words)
+}
+
+/// A picture or a table runs the card's whole width, [`SIDE`] from its edges.
+pub(super) fn bleed(words: El) -> El {
+    col().w_full().px(SIDE).pt(TOP).pb(SIDE).child(words)
+}

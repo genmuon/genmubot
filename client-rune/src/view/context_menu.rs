@@ -1,0 +1,512 @@
+//! Right-click menus for links, pictures, files, code, selected text and text fields:
+//! a `Menu` at the pointer, an action sheet on a phone. Whatever has
+//! no menu of its own shows none.
+use crate::{
+    model::{Action, State},
+    theme::tr,
+};
+#[cfg(target_os = "android")]
+use rune::TextEdit;
+use rune::{El, PointerPress, PopupEntry, PopupItem, PopupMenuRequest, Tx, el};
+use rune_kit::Kit;
+
+use super::menu::Menu;
+
+pub const PANEL: &str = "context-menu";
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Target {
+    /// The address, and the Bot whose words hold it (for a link to one of its files).
+    Link(String, Option<String>),
+    Picture {
+        bot: String,
+        id: String,
+        name: String,
+    },
+    File {
+        bot: String,
+        id: String,
+        name: String,
+        open: bool,
+    },
+    /// The composer's text.
+    #[cfg(target_os = "android")]
+    Composer,
+    #[cfg(target_os = "android")]
+    Field(String),
+    /// A code block's (or a run's output's) source.
+    Code(String),
+    /// Selected text inside a surface with its own menu.
+    Text(String),
+    /// A letter in a mailbox's list.
+    Mail { island: String, id: String },
+    /// A folder pinned among a mailbox's tabs.
+    MailFolder { island: String, name: String },
+    /// An open card, or the update news: what was selected in it, and its page elsewhere
+    /// with the words that open it.
+    Card {
+        selected: Option<String>,
+        link: Option<(String, &'static str)>,
+        news: bool,
+    },
+}
+
+/// The cards a menu stands over rather than replaces.
+fn card(panel: &str) -> bool {
+    matches!(
+        panel,
+        "content"
+            | super::space::CARD
+            | super::mail::CARD
+            | super::connector_widget::pull::CARD
+            | super::connector_widget::notion::CARD
+            | super::connector_widget::calendar::CARD
+    )
+}
+
+/// Whether `panel` is the card on screen, also while a right-click menu stands over it: the
+/// preview under the menu keeps its page, and a document keeps its live link.
+pub(crate) fn shows(s: &State, panel: &str) -> bool {
+    let over = s.panel.as_deref() == Some(PANEL) && s.menu_over.as_deref() == Some(panel);
+    over || s.panel.as_deref() == Some(panel)
+}
+
+/// Right-click anywhere on an open card that has no menu of its own.
+pub(super) fn on_card(sheet: rune::El, panel: &str) -> rune::El {
+    let link = match panel {
+        super::connector_widget::pull::CARD => Some("在 GitHub 打开"),
+        super::connector_widget::notion::CARD => Some("在 Notion 打开"),
+        super::connector_widget::calendar::CARD => Some("在 Google 日历打开"),
+        _ => None,
+    };
+    sheet.on_secondary_press(move |s: &mut State, at, tx| {
+        let url = match s.panel.as_deref() {
+            Some(super::connector_widget::pull::CARD) => super::connector_widget::pull::link(s),
+            Some(super::connector_widget::notion::CARD) => super::connector_widget::notion::link(s),
+            Some(super::connector_widget::calendar::CARD) => {
+                super::connector_widget::calendar::link(s)
+            }
+            _ => None,
+        };
+        let target = Target::Card {
+            selected: selection(tx),
+            link: url.zip(link),
+            news: false,
+        };
+        open(s, target, at)
+    })
+}
+
+pub fn open(s: &mut State, target: Target, at: PointerPress) {
+    s.text_menu = None;
+    if s.panel.as_deref() != Some(PANEL) {
+        s.menu_over = s.panel.take().filter(|panel| card(panel));
+    }
+    s.context_menu = Some(target);
+    s.menu_at = Some([at.x, at.y]);
+    s.panel = Some(PANEL.into());
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub(crate) fn open_popup(s: &mut State, request: PopupMenuRequest, _: &mut Tx) {
+    s.text_menu = Some(TextMenu::new(request));
+}
+
+pub(crate) fn is_standard_open(s: &State) -> bool {
+    s.text_menu.as_ref().is_some_and(TextMenu::is_open)
+}
+
+pub(crate) fn dismiss_standard(s: &mut State) -> bool {
+    s.text_menu.take().is_some_and(|menu| menu.is_open())
+}
+
+/// Use a workbench menu on all desktops, including Windows and Linux.
+pub(super) fn text_layer(
+    s: &State,
+    k: &Kit,
+    view: [f32; 2],
+    zoom: f32,
+    origin: [f32; 2],
+) -> Option<El> {
+    let menu = s.text_menu.as_ref().filter(|menu| menu.is_open())?;
+    let [x, y] = menu.at();
+    menu.layer(
+        s,
+        k,
+        view,
+        [(x - origin[0]) / zoom, (y - origin[1]) / zoom],
+        |s: &mut State| s.text_menu = None,
+    )
+}
+
+fn popup_item_label(item: &PopupItem) -> String {
+    match item.id() {
+        "cut" => tr("剪切"),
+        "copy" => tr("复制"),
+        "paste" => tr("粘贴"),
+        "select-all" => tr("全选"),
+        "open-link" => tr("打开链接"),
+        "copy-link" => tr("复制链接"),
+        "copy-image" => tr("复制图片"),
+        "copy-image-address" => tr("复制图片链接"),
+        "save-image-as" => tr("图片另存为"),
+        "learn-spelling" => tr("学习拼写"),
+        "spellcheck" => tr("拼写检查"),
+        _ => item.title().to_owned(),
+    }
+}
+
+/// The in-window pop-up menu for a live Rune editor or read-only selection in either window.
+pub(crate) struct TextMenu {
+    request: PopupMenuRequest,
+}
+
+impl TextMenu {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub(crate) fn new(request: PopupMenuRequest) -> Self {
+        Self { request }
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.request.is_open()
+    }
+
+    pub(crate) fn at(&self) -> [f32; 2] {
+        let point = self.request.point();
+        [point.x, point.y]
+    }
+
+    pub(crate) fn layer<S: 'static>(
+        &self,
+        look: &State,
+        k: &Kit,
+        view: [f32; 2],
+        at: [f32; 2],
+        dismiss: fn(&mut S),
+    ) -> Option<El> {
+        if !self.request.is_open() {
+            return None;
+        }
+        let mut menu = Menu::<S>::for_state(200.0);
+        let mut index = 0usize;
+        for entry in self.request.menu().entries() {
+            let PopupEntry::Item(item) = entry else {
+                continue;
+            };
+            let id = item.id().to_owned();
+            let label = popup_item_label(item);
+            let enabled = item.is_enabled();
+            menu = menu
+                .item_tx(format!("context-item-{index}"), label, move |s, tx| {
+                    dismiss(s);
+                    tx.resolve_popup_menu(Some(&id));
+                })
+                .disabled(!enabled);
+            index += 1;
+        }
+        if index == 0 {
+            return None;
+        }
+        let anchor = super::menu::Anchor::Point(at);
+        let size = menu.size(k);
+        let size = [size[0].min(view[0]), super::menu::room(anchor, size, view)];
+        let [left, top] = super::menu::place(anchor, size, view, false);
+        let radius = [crate::theme::corner(look, 10); 4];
+        let cancel = move |s: &mut S, tx: &mut Tx| {
+            dismiss(s);
+            tx.resolve_popup_menu(None);
+        };
+        Some(
+            el().key("standard-text-menu-layer")
+                .absolute(0.0, 0.0)
+                .size(view[0], view[1])
+                .on_press(cancel)
+                .modal_tx(true, cancel)
+                .child(
+                    crate::theme::surface(super::clip_inside(menu.build(k), radius), look, k, 10)
+                        .key("standard-text-menu")
+                        .role("menu")
+                        .label(tr("菜单"))
+                        .absolute(left, top)
+                        .size(size[0], size[1]),
+                ),
+        )
+    }
+}
+
+/// What was selected as this right-click arrived, if anything.
+pub fn selection(tx: &Tx) -> Option<String> {
+    tx.text_selection()
+        .map(|selection| selection.text().to_owned())
+        .filter(|text| !text.is_empty())
+}
+
+pub(super) fn close(s: &mut State) {
+    s.context_menu = None;
+    s.menu_at = None;
+    s.panel = s.menu_over.take();
+}
+
+pub(super) type Pick = Box<dyn Fn(&mut State, &mut Tx)>;
+
+/// The text a field target edits.
+#[cfg(target_os = "android")]
+fn edit<'a>(s: &'a mut State, field: &Option<String>) -> Option<&'a mut TextEdit> {
+    match field {
+        None => Some(&mut s.composer),
+        Some(key) => s.edits.get_mut(key),
+    }
+}
+
+#[cfg(target_os = "android")]
+fn edited(s: &mut State, field: &Option<String>) {
+    if field.is_none() {
+        s.composer_edited();
+        super::conversation::mentions::sync(s);
+    }
+}
+
+#[cfg(target_os = "android")]
+fn field_items(s: &State, field: Option<String>) -> Vec<(&'static str, bool, Pick)> {
+    let some = match &field {
+        None => !s.composer.selected().is_empty(),
+        Some(key) => s.edits.get(key).is_some_and(|e| !e.selected().is_empty()),
+    };
+    let (cut, copy, paste, all) = (field.clone(), field.clone(), field.clone(), field);
+    vec![
+        (
+            "剪切",
+            some,
+            Box::new(move |s: &mut State, tx: &mut Tx| {
+                if let Some(e) = edit(s, &cut) {
+                    tx.copy(e.selected().to_owned());
+                    e.insert("");
+                }
+                edited(s, &cut);
+            }),
+        ),
+        (
+            "复制",
+            some,
+            Box::new(move |s: &mut State, tx: &mut Tx| {
+                if let Some(e) = edit(s, &copy) {
+                    tx.copy(e.selected().to_owned())
+                }
+            }),
+        ),
+        (
+            "粘贴",
+            true,
+            Box::new(move |_: &mut State, tx: &mut Tx| {
+                let paste = paste.clone();
+                // An Android phone's clipboard is its shell's: Rune's own holds only what it copied.
+                let _ = tx;
+                crate::hooks::default_hooks().mobile().ask_state(
+                    "paste",
+                    serde_json::json!({}),
+                    Box::new(move |s, answer| {
+                        if let Some(text) = answer["text"].as_str().filter(|text| !text.is_empty())
+                            && let Some(e) = edit(s, &paste)
+                        {
+                            e.insert(text);
+                            edited(s, &paste);
+                        }
+                    }),
+                );
+            }),
+        ),
+        (
+            "全选",
+            true,
+            Box::new(move |s: &mut State, _: &mut Tx| {
+                if let Some(e) = edit(s, &all) {
+                    let end = e.text.len();
+                    e.set_selection(0, end);
+                }
+            }),
+        ),
+    ]
+}
+
+fn items(s: &State, target: &Target) -> Vec<(&'static str, bool, Pick)> {
+    match target.clone() {
+        Target::Link(url, from) => {
+            let copied = url.clone();
+            vec![
+                (
+                    "打开链接",
+                    true,
+                    Box::new(move |s: &mut State, _: &mut Tx| {
+                        super::open_link_from(s, &url, from.as_deref())
+                    }),
+                ),
+                (
+                    "复制链接",
+                    true,
+                    Box::new(move |_: &mut State, tx: &mut Tx| tx.copy(copied.clone())),
+                ),
+            ]
+        }
+        Target::Picture { bot, id, name } => {
+            let (b, i, n) = (bot.clone(), id.clone(), name.clone());
+            let (cb, ci) = (bot.clone(), id.clone());
+            let can_copy = crate::desktop::downloads::can_copy_thumbnail(&bot, &id);
+            vec![
+                (
+                    "查看",
+                    true,
+                    Box::new(move |s: &mut State, _: &mut Tx| {
+                        super::content::open_file(s, b.clone(), i.clone(), n.clone())
+                    }),
+                ),
+                (
+                    "复制图片",
+                    can_copy,
+                    Box::new(move |_: &mut State, tx: &mut Tx| {
+                        crate::desktop::downloads::copy_thumbnail(&cb, &ci, tx);
+                    }),
+                ),
+                (
+                    "下载",
+                    s.ready,
+                    Box::new(move |s: &mut State, _: &mut Tx| {
+                        s.dispatch(Action::DownloadFile {
+                            bot: bot.clone(),
+                            id: id.clone(),
+                            name: name.clone(),
+                        })
+                    }),
+                ),
+            ]
+        }
+        Target::File {
+            bot,
+            id,
+            name,
+            open,
+        } => {
+            let (b, i, n) = (bot.clone(), id.clone(), name.clone());
+            let mut list: Vec<(&'static str, bool, Pick)> = Vec::new();
+            if open {
+                list.push((
+                    "打开",
+                    true,
+                    Box::new(move |s: &mut State, _: &mut Tx| {
+                        super::content::open_file(s, b.clone(), i.clone(), n.clone())
+                    }),
+                ));
+            }
+            list.push((
+                "下载",
+                s.ready,
+                Box::new(move |s: &mut State, _: &mut Tx| {
+                    s.dispatch(Action::DownloadFile {
+                        bot: bot.clone(),
+                        id: id.clone(),
+                        name: name.clone(),
+                    })
+                }),
+            ));
+            list
+        }
+        #[cfg(target_os = "android")]
+        Target::Composer => field_items(s, None),
+        #[cfg(target_os = "android")]
+        Target::Field(key) => field_items(s, Some(key)),
+        Target::Code(source) => vec![(
+            "复制代码",
+            true,
+            Box::new(move |_: &mut State, tx: &mut Tx| tx.copy(source.clone())),
+        )],
+        Target::Mail { island, id } => super::mail::menu_items(s, &island, &id),
+        Target::MailFolder { island, name } => super::mail::folder_menu_items(s, &island, &name),
+        Target::Text(text) => vec![(
+            "复制",
+            true,
+            Box::new(move |_: &mut State, tx: &mut Tx| tx.copy(text.clone())),
+        )],
+        Target::Card {
+            selected,
+            link,
+            news,
+        } => {
+            let mut list: Vec<(&'static str, bool, Pick)> = vec![(
+                "复制",
+                selected.is_some(),
+                Box::new(move |_: &mut State, tx: &mut Tx| {
+                    if let Some(text) = selected.clone() {
+                        tx.copy(text);
+                    }
+                }),
+            )];
+            if let Some((url, label)) = link {
+                let copied = url.clone();
+                list.push((
+                    label,
+                    true,
+                    Box::new(move |s: &mut State, _: &mut Tx| {
+                        s.dispatch(Action::OpenUrl(url.clone()))
+                    }),
+                ));
+                list.push((
+                    "复制链接",
+                    true,
+                    Box::new(move |_: &mut State, tx: &mut Tx| tx.copy(copied.clone())),
+                ));
+            }
+            list.push((
+                "关闭",
+                true,
+                Box::new(move |s: &mut State, _: &mut Tx| {
+                    if news {
+                        s.release_notes = None;
+                    } else if s.panel.as_deref() == Some("content") {
+                        super::content::close(s);
+                    } else {
+                        super::panels::close(s);
+                    }
+                }),
+            ));
+            list
+        }
+    }
+}
+
+/// The open context menu, for the window's menu layer.
+pub fn menu(s: &State, _: &Kit) -> Option<Menu> {
+    let target = s.context_menu.as_ref()?;
+    let mut menu = Menu::new(200.0);
+    for (index, (label, enabled, pick)) in items(s, target).into_iter().enumerate() {
+        menu = menu
+            .item_tx(format!("context-item-{index}"), tr(label), move |s, tx| {
+                close(s);
+                pick(s, tx);
+            })
+            .disabled(!enabled);
+        if matches!(label, "删除" | "彻底删除") {
+            menu = menu.danger();
+        }
+    }
+    Some(menu)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_card_under_its_menu_is_still_the_card_on_screen() {
+        let mut s = State {
+            panel: Some(PANEL.into()),
+            menu_over: Some("content".into()),
+            ..State::default()
+        };
+        assert!(shows(&s, "content"));
+        assert!(!shows(&s, super::super::space::CARD));
+        close(&mut s);
+        assert!(shows(&s, "content"));
+        assert_eq!(s.panel.as_deref(), Some("content"));
+        s.panel = Some("usage".into());
+        assert!(!shows(&s, "content"));
+    }
+}

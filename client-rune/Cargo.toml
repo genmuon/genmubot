@@ -1,0 +1,174 @@
+[package]
+name = "genmubot-rune"
+version = "1.0.2"
+edition = "2024"
+rust-version = "1.98"
+license = "AGPL-3.0-only"
+publish = false
+
+[[bin]]
+name = "GenmubotRune"
+path = "src/main.rs"
+test = false
+
+[[bin]]
+name = "GenmubotSetup"
+path = "src/bin/setup.rs"
+
+[features]
+# The macOS bundle's GenmubotRune: loads the app from its bundled library (src/main.rs).
+launcher = []
+# Synthetic headless UI scenes and fixture data (`--scene ...`); excluded from release builds.
+fixtures = []
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "6491e8e627e251a99507785fe628ccd5f5a8914f", features = ["native-file-dialog"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "6491e8e627e251a99507785fe628ccd5f5a8914f", features = ["markdown"] }
+rune-fx = { git = "https://github.com/anomalyco/rune", rev = "6491e8e627e251a99507785fe628ccd5f5a8914f" }
+# Rune disables Parley's defaults; CJK word selection and line breaking need its dictionaries.
+parley = { version = "0.12", default-features = false, features = ["std", "complex-scripts"] }
+wgpu = { version = "~30.0.1", default-features = false, features = ["std", "wgsl"] }
+bytemuck = { version = "1", features = ["derive"] }
+getrandom = "0.3"
+base64 = "0.22.1"
+# An approval reads a Gmail letter out of its source instead of showing the source.
+mail-parser = { version = "0.11", features = ["full_encoding"] }
+# The HTML parser already used by Rune; approvals need link destinations as plain text.
+dom_query = "=0.28.0"
+regex = "1"
+# The Markdown parser rune-kit already reads with; a Notion block's words are read with it.
+pulldown-cmark = { version = "0.13", default-features = false }
+# A Linux computer's shell, drawn from what its terminal says.
+vt100 = "0.16"
+tempfile = "3"
+pollster = "0.4"
+chrono = { version = "0.4", default-features = false, features = ["clock", "unstable-locales"] }
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+# Only CatArrival's finite affine composition; the same rasterizer Rune already uses.
+resvg = { version = "=0.45.1", default-features = false }
+genmubot-client-core = { path = "../client-core" }
+genmubot-widget = { path = "../widget" }
+# Desktop update transport, already built for client-core.
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "system-proxy"] }
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+url = "2"
+percent-encoding = "2"
+# A folder sent to the chat is zipped; already built for flate2.
+crc32fast = "1"
+# Checks the signature of what the update feed serves; already built for rustls.
+ring = "0.17"
+
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+rfd = "0.17"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+# Desktop notifications over D-Bus; the same zbus Rune's accessibility already builds.
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+tray-icon = { version = "=0.25.1", default-features = false }
+# Only mail letters, document previews and the in-app checkout use an embedded browser.
+wry = "=0.57.1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rune-mac = { git = "https://github.com/anomalyco/rune", rev = "6491e8e627e251a99507785fe628ccd5f5a8914f" }
+plist = "1.10"
+libc = "0.2"
+# Mail's sandbox blocks page-world evaluation. Use WebKit's isolated client world
+# for the trusted DOM sizing script, with the same versions already used by Wry.
+objc2 = "=0.6.5"
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "block2", "libc", "NSView", "NSResponder", "NSEvent", "NSWindow", "NSAccessibilityProtocols", "NSRunningApplication", "NSWorkspace"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSString", "NSError", "NSNotification", "NSOperation", "block2"] }
+objc2-web-kit = { version = "=0.3.2", default-features = false, features = ["std", "WKWebView", "WKFrameInfo", "WKContentWorld", "block2"] }
+block2 = "=0.6.2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots", "system-proxy"] }
+winrt-notification = { package = "tauri-winrt-notification", version = "0.8.1" }
+windows-registry = "0.6"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+webview2-com = "=0.39.1"
+windows-core = "=0.62.2"
+# UI Automation reads what other apps have selected, for the 功能条 over them; the version
+# WebView2 already builds.
+windows = { version = "=0.62.2", features = ["Win32_System_Com", "Win32_UI_Accessibility"] }
+
+[dev-dependencies]
+# Property tests for the bugs fixed so far (docs/properties.md).
+proptest = { version = "1", default-features = false, features = ["std"] }
+# Exercise Rune's real trace writer; already used by the pinned Rune runtime.
+rune-motion = { git = "https://github.com/anomalyco/rune", rev = "6491e8e627e251a99507785fe628ccd5f5a8914f" }
+
+[workspace]
+
+[patch."https://github.com/anomalyco/rune"]
+# Upstream anomalyco/rune rev 6491e8e627 plus three minimal Genmubot patches on genmuon/rune
+# branch `genmubot-rune-2026-12`:
+# 1. `fx: smoothed lens depth, 7-tap dispersion, and iOS 26.1 edge-bright rim` (distort.wgsl)
+# 2. `render: an effect slot's backdrop copy can cover only the window it reads` (`El::effect_backdrop_reach`)
+# 3. `runtime: a pick read that calls live_only runs no view`
+# Drop the pin once upstream carries these changes.
+rune-kit = { git = "https://github.com/genmuon/rune", rev = "70477499106ef04bd20cc3750ecf91c64ecb5f3a" }
+rune = { git = "https://github.com/genmuon/rune", rev = "70477499106ef04bd20cc3750ecf91c64ecb5f3a" }
+rune-fx = { git = "https://github.com/genmuon/rune", rev = "70477499106ef04bd20cc3750ecf91c64ecb5f3a" }
+rune-mac = { git = "https://github.com/genmuon/rune", rev = "70477499106ef04bd20cc3750ecf91c64ecb5f3a" }
+rune-motion = { git = "https://github.com/genmuon/rune", rev = "70477499106ef04bd20cc3750ecf91c64ecb5f3a" }
+
+[patch.crates-io]
+# Vendored patches required by Rune's own Cargo.toml (Cargo does not inherit `[patch]` from dependencies).
+wgpu-hal = { git = "https://github.com/genmuon/rune", rev = "70477499106ef04bd20cc3750ecf91c64ecb5f3a" }
+naga = { git = "https://github.com/genmuon/rune", rev = "70477499106ef04bd20cc3750ecf91c64ecb5f3a" }
+winit = { git = "https://github.com/genmuon/rune", rev = "70477499106ef04bd20cc3750ecf91c64ecb5f3a" }
+sctk-adwaita = { git = "https://github.com/genmuon/rune", rev = "70477499106ef04bd20cc3750ecf91c64ecb5f3a" }
+parley_engine = { git = "https://github.com/genmuon/rune", rev = "70477499106ef04bd20cc3750ecf91c64ecb5f3a" }
+accesskit_windows = { git = "https://github.com/genmuon/rune", rev = "70477499106ef04bd20cc3750ecf91c64ecb5f3a" }
+accesskit_atspi_common = { git = "https://github.com/genmuon/rune", rev = "70477499106ef04bd20cc3750ecf91c64ecb5f3a" }
+accesskit_unix = { git = "https://github.com/genmuon/rune", rev = "70477499106ef04bd20cc3750ecf91c64ecb5f3a" }
+accesskit_macos = { git = "https://github.com/genmuon/rune", rev = "70477499106ef04bd20cc3750ecf91c64ecb5f3a" }
+
+# build.rs packs pdf.js, its character maps and the emoji catalogue; already built for png.
+[build-dependencies]
+flate2 = "1"
+
+[profile.dev]
+debug = "line-tables-only"
+
+# Optimizing third-party dependencies in dev keeps genmubot-rune itself fast to rebuild and fully
+# debuggable while cutting dependency __eh_frame below macOS ld's 16 MB compact-unwind ceiling
+# and speeding up headless UI/layout test runs.
+[profile.dev.package."*"]
+opt-level = 1
+debug = false
+
+# As the root workspace's, which this one is not part of. Parallel ThinLTO across default
+# codegen-units keeps peak RAM well below Docker limits while scaling across all CPU cores.
+[profile.release]
+strip = true
+lto = "thin"
+
+# GenmubotSetup ships uncompressed in front of the NSIS installer, so it is built for size.
+[profile.setup]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+strip = true
+
+# A widget gets 50 ms of CPU time a call; QuickJS built without optimisation is several times
+# slower than what ships, so tests and debug runs would time out on widgets that are fine.
+[profile.dev.package.rquickjs-sys]
+opt-level = 3

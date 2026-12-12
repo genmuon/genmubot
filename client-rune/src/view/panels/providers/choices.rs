@@ -1,0 +1,612 @@
+//! Full model-choice payloads.
+use super::*;
+use rune::ScrollSpec;
+use std::borrow::Cow;
+
+fn list(value: &Value, key: &str) -> Vec<String> {
+    value[key]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+fn payload(value: &Value, vendor: bool) -> Value {
+    // Other preference edits preserve model IDs saved by older clients.
+    let mut body = json!({"preferred":value["preferred"],"hidden":list(value,"hidden"),"added":list(value,"added")});
+    if vendor {
+        body["efforts"] = json!(list(value, "efforts"));
+        body["fast"] = json!(value["fast"] == true);
+    }
+    if let Some(revision) = value.get("team_revision") {
+        body["team_revision"] = revision.clone();
+    }
+    body
+}
+pub(super) fn listed_models(value: &Value) -> impl Iterator<Item = &Value> {
+    value["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|model| {
+            model["listed"] != false && model["id"].as_str().is_some_and(|id| !id.is_empty())
+        })
+}
+fn rows(value: &Value) -> Vec<(String, String)> {
+    listed_models(value)
+        .filter_map(|model| {
+            let id = model["id"].as_str()?;
+            Some((
+                id.to_owned(),
+                model["name"].as_str().unwrap_or(id).to_owned(),
+            ))
+        })
+        .collect()
+}
+fn effort_label(effort: &str) -> String {
+    tr(match effort {
+        "low" => "低",
+        "medium" => "中",
+        "high" => "高",
+        "xhigh" => "超高",
+        "max" => "最高",
+        other => other,
+    })
+}
+
+/// Matches a legacy Antigravity `<base>-<effort>` preference against a listed grouped base model.
+fn grouped_antigravity_preferred<'a>(
+    provider: &'a Value,
+    pref: &'a str,
+) -> Option<(&'a Value, &'a str, &'a str)> {
+    if provider["id"] != "antigravity" || pref.is_empty() {
+        return None;
+    }
+    if listed_models(provider).any(|model| model["id"].as_str() == Some(pref)) {
+        return None;
+    }
+    listed_models(provider).find_map(|model| {
+        let base = model["id"].as_str().filter(|id| !id.is_empty())?;
+        let effort = pref.strip_prefix(base)?.strip_prefix('-')?;
+        model["efforts"]
+            .as_array()
+            .is_some_and(|levels| levels.iter().any(|level| level.as_str() == Some(effort)))
+            .then_some((model, base, effort))
+    })
+}
+
+fn is_gemini_source(p: &Value) -> bool {
+    matches!(p["id"].as_str(), Some("google" | "vertex")) || p["engine"].as_str() == Some("gemini")
+}
+
+fn normalize_gemini_model(model: &str) -> &str {
+    let mut current = model.trim();
+    loop {
+        if let Some(rest) = current.strip_prefix("google/") {
+            current = rest;
+        } else if let Some(rest) = current.strip_prefix("models/") {
+            current = rest;
+        } else if let Some(rest) = current.strip_prefix("publishers/google/models/") {
+            current = rest;
+        } else {
+            break;
+        }
+    }
+    current
+}
+
+fn matches_model_id(p: &Value, a: &str, b: &str) -> bool {
+    a == b || (is_gemini_source(p) && normalize_gemini_model(a) == normalize_gemini_model(b))
+}
+
+fn is_hidden(p: &Value, hidden: &[String], id: &str) -> bool {
+    hidden.iter().any(|entry| matches_model_id(p, entry, id))
+}
+
+fn set_hidden(provider: &Value, body: &mut Value, hidden: Vec<String>) {
+    if body["preferred"].as_str().is_some_and(|pref| {
+        is_hidden(provider, &hidden, pref)
+            || grouped_antigravity_preferred(provider, pref)
+                .is_some_and(|(_, base, _)| is_hidden(provider, &hidden, base))
+    }) {
+        body["preferred"] = Value::Null;
+    }
+    body["hidden"] = json!(hidden);
+}
+fn pref_key(id: &str) -> String {
+    format!("provider-preferred-{id}")
+}
+
+/// The models Preferred models offers: those shown, a legacy Antigravity `<base>-<effort>` choice
+/// beside its base. Nothing for "none": a stored null shows what runs then (`unset`).
+fn preferred_options(p: &Value) -> Vec<(String, String)> {
+    let hidden = list(p, "hidden");
+    let pref = p["preferred"].as_str().unwrap_or("");
+    let grouped =
+        grouped_antigravity_preferred(p, pref).filter(|(_, base, _)| !is_hidden(p, &hidden, base));
+    let mut options: Vec<(String, String)> = Vec::new();
+    for (mid, name) in rows(p)
+        .into_iter()
+        .filter(|(id, _)| !is_hidden(p, &hidden, id))
+    {
+        let label = if options.iter().any(|(_, label)| label == &name) {
+            format!("{name} · {mid}")
+        } else {
+            name
+        };
+        let is_grouped_base = grouped.is_some_and(|(_, base, _)| base == mid);
+        options.push((mid, label.clone()));
+        if is_grouped_base && let Some((_, _, effort)) = grouped {
+            let saved = format!("{label} · {}", effort_label(effort));
+            let saved = if options.iter().any(|(_, existing)| existing == &saved) {
+                format!("{saved} · {pref}")
+            } else {
+                saved
+            };
+            options.push((pref.to_owned(), saved));
+        }
+    }
+    options
+}
+
+/// Which option a provider with no (or no longer shown) preferred model runs: the model its CLI
+/// names as its own default (the id-less row's description), else the first one shown.
+fn unset(p: &Value, options: &[(String, String)]) -> usize {
+    let named = p["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|model| model["id"].is_null())
+        .and_then(|model| model["description"].as_str())
+        .filter(|name| !name.is_empty());
+    named
+        .and_then(|name| {
+            options
+                .iter()
+                .position(|(id, label)| label == name || id == name)
+        })
+        .unwrap_or(0)
+}
+
+/// Preferred models: the trigger in the card, or with `layer` its open list there, on the menu
+/// glass every other select opens on, so the rows under it never show through.
+fn preferred(s: &State, k: &Kit, p: &Value, vendor: bool, layer: Option<&mut Vec<El>>) -> El {
+    let id = p["id"].as_str().unwrap_or("");
+    let key = pref_key(id);
+    let pref = p["preferred"].as_str().unwrap_or("");
+    let options = preferred_options(p);
+    if options.is_empty() {
+        return el();
+    }
+    let at = options
+        .iter()
+        .position(|(id, _)| matches_model_id(p, id, pref))
+        .unwrap_or_else(|| unset(p, &options));
+    if let Some(layer) = layer {
+        let labels = options
+            .iter()
+            .map(|(_, label)| label.clone())
+            .collect::<Vec<_>>();
+        let pid = id.to_owned();
+        let body = payload(p, vendor);
+        layer.extend(crate::view::select_menu(
+            s,
+            k,
+            &key,
+            &tr("首选模型"),
+            &labels,
+            Some(at),
+            240.0,
+            move |s: &mut State, chosen, _| {
+                let mut body = body.clone();
+                body["preferred"] = json!(options[chosen].0);
+                request(s, &pid, "choices", body);
+            },
+        ));
+        return el();
+    }
+    let toggle = key.clone();
+    crate::view::select_field(
+        k,
+        &format!("{key}-trigger"),
+        &tr("首选模型"),
+        &options[at].1,
+        crate::view::select_open(s, &key),
+        locked(s),
+        move |s: &mut State| crate::view::toggle_select(s, &toggle),
+    )
+    .w(240.0)
+}
+
+pub(super) fn overlays(s: &State, k: &Kit) -> Vec<El> {
+    let mut layer = Vec::new();
+    let data = s.providers_data();
+    for (key, vendor) in [("providers", false), ("vendors", true)] {
+        for provider in data[key].as_array().into_iter().flatten() {
+            let id = provider["id"].as_str().unwrap_or("");
+            if crate::view::select_open(s, &pref_key(id)) && !locked(s) {
+                let _ = preferred(s, k, provider, vendor, Some(&mut layer));
+            }
+        }
+    }
+    layer
+}
+
+/// More models than the list shows at once stand two to a row where the card has the width.
+const PAIRED: usize = 8;
+/// The narrowest a column of the list gets, its name and switch: under two of these the list
+/// is one column.
+const MODEL_COLUMN: f32 = 200.0;
+/// How many columns the list's last layout had room for ("1" or "2"); `wide` until it is laid out.
+const ACROSS: &str = "providers-model-columns";
+
+/// A setting's row in the card: its name, then its control at the right.
+fn setting(k: &Kit, name: &str, control: El) -> El {
+    row()
+        .w_full()
+        .min_h(44.0)
+        .px(16.0)
+        .py(6.0)
+        .gap(12.0)
+        .center_y()
+        .child(named(k, name).grow(1.0))
+        .child(control)
+}
+
+/// A row's name, kept on one line however narrow the card gets: its control gives way first.
+fn named(k: &Kit, name: &str) -> El {
+    let name = tr(name);
+    let style = crate::theme::font(k, 13.0, 500.0);
+    let width = rune::text::measure(&name, &[], style, None).0;
+    text(name)
+        .font(style)
+        .color(k.c.text_base)
+        .min_w(width.ceil())
+}
+
+/// The rows of a provider's model card, for `group`: Preferred models, the list, and on custom
+/// API relays manual effort-level chips plus fast mode where supported. Official presets
+/// determine effort levels automatically per model without cluttering the detail card.
+pub(super) fn choices(
+    s: &State,
+    k: &Kit,
+    p: &Value,
+    vendor: bool,
+    custom_vendor: bool,
+    wide: bool,
+) -> Vec<El> {
+    let id = p["id"].as_str().unwrap_or("");
+    let all = rows(p);
+    let filter = format!("provider-filter-{id}");
+    let needle = current(s, &filter, "").trim().to_lowercase();
+    let shown = all
+        .iter()
+        .filter(|(id, name)| format!("{name} {id}").to_lowercase().contains(&needle))
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut content = Vec::new();
+    if !preferred_options(p).is_empty() {
+        content.push(setting(k, "首选模型", preferred(s, k, p, vendor, None)));
+    }
+    if !all.is_empty() {
+        let hidden = list(p, "hidden");
+        let visible_count = all
+            .iter()
+            .filter(|(mid, _)| !is_hidden(p, &hidden, mid))
+            .count();
+        // One row: the list's search when it is long (its name + visible count otherwise), then compact keys.
+        let mut heading = row()
+            .w_full()
+            .min_h(crate::view::panels::TOOLBAR)
+            .px(6.0)
+            .gap(8.0)
+            .center_y()
+            .child(if all.len() > 12 {
+                crate::view::panels::search_well(s, k, &filter, "搜索模型", Vec::new())
+                    .grow(1.0)
+                    .min_w(0.0)
+            } else {
+                row().grow(1.0).min_w(0.0).gap(6.0).center_y().child(
+                    text(format!("{visible_count} / {}", all.len()))
+                        .font(crate::theme::tnum(crate::theme::font(k, 12.0, 500.0)))
+                        .color(k.c.text_muted),
+                )
+            });
+        for (hide, title) in [(false, "全部显示"), (true, "全部隐藏")] {
+            let ids = shown
+                .iter()
+                .map(|(id, _)| id)
+                .filter(|id| is_hidden(p, &hidden, id) != hide)
+                .cloned()
+                .collect::<Vec<_>>();
+            if ids.is_empty() {
+                continue;
+            }
+            let pid = id.to_owned();
+            let provider = p.clone();
+            let body = payload(p, vendor);
+            heading = heading.child(button(
+                s,
+                k,
+                &format!(
+                    "provider-{id}-{}",
+                    if hide { "hide-all" } else { "show-all" }
+                ),
+                title,
+                move |s| {
+                    let mut body = body.clone();
+                    let mut hidden = list(&body, "hidden");
+                    if hide {
+                        for id in &ids {
+                            if !is_hidden(&provider, &hidden, id) {
+                                hidden.push(id.clone());
+                            }
+                        }
+                    } else {
+                        hidden.retain(|h| !ids.iter().any(|id| matches_model_id(&provider, h, id)));
+                    }
+                    set_hidden(&provider, &mut body, hidden);
+                    request(s, &pid, "choices", body);
+                },
+            ));
+        }
+        // Its width says whether two columns fit; a scroll that only moves it runs no view.
+        let mut section = col()
+            .w_full()
+            .min_w(0.0)
+            .px(10.0)
+            .py(10.0)
+            .gap(8.0)
+            .child(heading)
+            .on_layout_tx(|s: &mut State, [_, _, width, _], tx| {
+                let fits = if width - 20.0 >= 2.0 * MODEL_COLUMN + 16.0 {
+                    "2"
+                } else {
+                    "1"
+                };
+                if s.edits.get(ACROSS).is_some_and(|edit| edit.text == fits) {
+                    tx.live_only();
+                } else {
+                    s.edits.insert(ACROSS.into(), TextEdit::new(fits));
+                }
+            });
+        if !shown.is_empty() {
+            let record = p.clone();
+            let kit = k.clone();
+            let paired = s.edits.get(ACROSS).map_or(wide, |edit| edit.text == "2");
+            let across = if paired && shown.len() > PAIRED { 2 } else { 1 };
+            let keys: Vec<String> = shown.iter().step_by(across).map(|m| m.0.clone()).collect();
+            section = section.child(crate::view::parts::scrollbar(
+                k,
+                col()
+                    .key(format!("provider-model-scroll-{id}"))
+                    .w_full()
+                    .max_h(260.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(
+                        col()
+                            .w_full()
+                            .growth(rune::GrowthSpec::default())
+                            .virtual_rows(
+                                shown.len().div_ceil(across),
+                                34.0,
+                                move |_, i| Cow::Owned(format!("provider-model-{}", keys[i])),
+                                move |s: &State, i| {
+                                    let models = &shown[i * across..];
+                                    if across == 1 {
+                                        return model_row(s, &kit, &record, vendor, &models[0]);
+                                    }
+                                    // The second column keeps its place under an odd count's last.
+                                    row().w_full().gap(16.0).children((0..across).map(|at| {
+                                        // Both start from nothing, so they share the row evenly.
+                                        col().w(0.0).grow(1.0).min_w(0.0).children(
+                                            models.get(at).map(|model| {
+                                                model_row(s, &kit, &record, vendor, model)
+                                            }),
+                                        )
+                                    }))
+                                },
+                            ),
+                    ),
+            ));
+        } else {
+            section = section.child(crate::view::empty_note(k, "没有找到匹配的模型"));
+        }
+        content.push(section);
+    }
+    if vendor {
+        if custom_vendor {
+            let expand_key = format!("vendor-efforts-open-{id}");
+            let efforts = list(p, "efforts");
+            let open = s.edits.contains_key(&expand_key);
+            let summary = if efforts.is_empty() {
+                tr("已关闭")
+            } else {
+                ALL_EFFORTS
+                    .iter()
+                    .copied()
+                    .filter(|lvl| efforts.iter().any(|e| e == lvl))
+                    .map(effort_label)
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            };
+            let toggle_key = expand_key.clone();
+            let header = row()
+                .key(format!("vendor-efforts-toggle-{id}"))
+                .role("button")
+                .label(tr("思考强度"))
+                .expanded(open)
+                .focusable(!locked(s))
+                .disabled(locked(s))
+                .w_full()
+                .min_h(44.0)
+                .px(16.0)
+                .py(6.0)
+                .gap(10.0)
+                .center_y()
+                .hover(crate::theme::hover_fill(k))
+                .on_press(move |s: &mut State| {
+                    if !locked(s) && s.edits.remove(&toggle_key).is_none() {
+                        s.edits.insert(toggle_key.clone(), TextEdit::new("on"));
+                    }
+                })
+                .child(named(k, "思考强度").grow(1.0))
+                .child(
+                    text(summary)
+                        .font(crate::theme::font(k, 12.0, 400.0))
+                        .color(k.c.text_muted)
+                        .max_lines(1)
+                        .truncate()
+                        .shrink(),
+                )
+                .child(
+                    rune::icon(
+                        if open {
+                            &crate::view::icons::CHEVRON_UP
+                        } else {
+                            &crate::view::icons::CHEVRON_DOWN
+                        },
+                        14.0,
+                    )
+                    .color(k.c.text_faint)
+                    .a11y_hidden(),
+                );
+            let header = crate::theme::focus_ring(k, header, crate::theme::radius::SM);
+            let mut section = col().w_full().child(header);
+            if open {
+                let mut chips = row()
+                    .w_full()
+                    .px(16.0)
+                    .pb(12.0)
+                    .pt(2.0)
+                    .gap(8.0)
+                    .flex_wrap()
+                    .center_y();
+                for level in ALL_EFFORTS {
+                    let mut body = payload(p, true);
+                    let mut next = efforts.clone();
+                    let checked = next.iter().any(|v| v == level);
+                    let pid = id.to_owned();
+                    if checked {
+                        next.retain(|v| v != level);
+                    } else {
+                        next.push(level.to_owned());
+                    }
+                    body["efforts"] = json!(
+                        ALL_EFFORTS
+                            .iter()
+                            .copied()
+                            .filter(|v| next.iter().any(|e| e == v))
+                            .collect::<Vec<_>>()
+                    );
+                    let text_label = effort_label(level);
+                    chips = chips.child(
+                        crate::view::checkbox::Checkbox::new(checked)
+                            .label(text_label)
+                            .disabled(locked(s))
+                            .on_toggle(move |s: &mut State| {
+                                if !locked(s) {
+                                    request(s, &pid, "choices", body.clone());
+                                }
+                            })
+                            .build(k)
+                            .key(format!("vendor-effort-{id}-{level}")),
+                    );
+                }
+                section = section.child(chips);
+            }
+            content.push(section);
+        }
+        let mut body = payload(p, true);
+        body["fast"] = json!(p["fast"] != true);
+        let pid = id.to_owned();
+        // Not where the switch would do nothing (the server says where).
+        if p["can_fast"] != false {
+            content.push(setting(
+                k,
+                "快速模式",
+                crate::theme::Toggle::new(p["fast"] == true)
+                    .label(tr("快速模式"))
+                    .hide_label()
+                    .disabled(locked(s))
+                    .on_toggle(move |s: &mut State| request(s, &pid, "choices", body.clone()))
+                    .build(k)
+                    .key(format!("vendor-fast-{id}")),
+            ));
+        }
+    }
+    content
+}
+
+const ALL_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+fn model_row(s: &State, k: &Kit, p: &Value, vendor: bool, model: &(String, String)) -> El {
+    let (mid, name) = model;
+    let id = p["id"].as_str().unwrap_or("");
+    let line = row()
+        .w_full()
+        .min_h(36.0)
+        .px(6.0)
+        .gap(8.0)
+        .center_y()
+        .radius(crate::theme::radius::SM)
+        .hover(crate::theme::hover_fill(k))
+        // A row is one line tall: a long name is cut, not run into the next.
+        .child(label(name, k).max_lines(1).grow(1.0).min_w(0.0));
+    let mut hidden = list(p, "hidden");
+    let on = !is_hidden(p, &hidden, mid);
+    let mut body = payload(p, vendor);
+    if on {
+        hidden.push(mid.clone());
+    } else {
+        hidden.retain(|v| !matches_model_id(p, v, mid));
+    }
+    set_hidden(p, &mut body, hidden);
+    let pid = id.to_owned();
+    line.child(
+        crate::theme::Toggle::new(on)
+            .label(name)
+            .hide_label()
+            .disabled(locked(s))
+            .on_toggle(move |s: &mut State| request(s, &pid, "choices", body.clone()))
+            .build(k)
+            .key(format!("provider-visible-{id}-{mid}")),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_google_prefixed_hidden_and_preferred_normalize_against_gemini_models() {
+        let google = json!({
+            "id": "google",
+            "name": "Google",
+            "engine": "gemini",
+            "preferred": "google/gemini-2.5-pro",
+            "hidden": ["google/gemini-2.5-flash"],
+            "added": [],
+            "models": [
+                {"id": "gemini-2.5-pro", "name": "Gemini 2.5 Pro", "listed": true},
+                {"id": "gemini-2.5-flash", "name": "Gemini 2.5 Flash", "listed": true}
+            ]
+        });
+        let options = preferred_options(&google);
+        assert_eq!(
+            options,
+            vec![("gemini-2.5-pro".to_owned(), "Gemini 2.5 Pro".to_owned())]
+        );
+        assert!(matches_model_id(
+            &google,
+            &options[0].0,
+            "google/gemini-2.5-pro"
+        ));
+        let mut body = payload(&google, true);
+        set_hidden(&google, &mut body, vec!["gemini-2.5-pro".into()]);
+        assert_eq!(body["preferred"], Value::Null);
+    }
+}

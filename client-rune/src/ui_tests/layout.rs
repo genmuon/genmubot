@@ -1,0 +1,1578 @@
+//! UI interaction tests: corners, materials, grids, scrolling, and group conversations.
+use super::*;
+
+/// Genmubot UI's corner scale is five steps and the pill (`theme::radius`). A number written
+/// into a corner (`radius`, `clip_rounded`, `corners`, `focus_halo`, `theme::focus_ring`), other
+/// than none at all or a share of a measured side (`h / 2.0`, `side * 0.2`), is a corner off
+/// the scale.
+#[test]
+fn corners_come_from_the_one_scale() {
+    let call = regex::Regex::new(
+        r"\.(radius|clip_rounded|focus_halo|corners|clip_corners)\(|\bfocus_ring\(\s*k\s*,|\bface\(",
+    )
+    .unwrap();
+    let number = regex::Regex::new(r"\d+\.\d+").unwrap();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut stack = vec![root.clone()];
+    let mut found = Vec::new();
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path
+                .strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            // The refraction maths keeps its own sample shapes, and the installer (`bin/`) is its
+            // own program with its own palette.
+            if name.starts_with("liquid")
+                || name.starts_with("bin")
+                || name == "ui_tests.rs"
+                || name.starts_with("ui_tests/")
+            {
+                continue;
+            }
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if !name.ends_with(".rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for m in call.find_iter(&text) {
+                let open = m.start() + text[m.start()..].find('(').unwrap();
+                let mut depth = 0;
+                let mut close = open;
+                for (i, ch) in text[open..].char_indices() {
+                    match ch {
+                        '(' => depth += 1,
+                        ')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                close = open + i;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let args = &text[open + 1..close];
+                let corner = if m.as_str().contains("focus_") || m.as_str() == "face(" {
+                    // A multiline call may have a trailing comma after its radius.
+                    args.trim_end()
+                        .trim_end_matches(',')
+                        .rsplit(',')
+                        .next()
+                        .unwrap_or("")
+                } else {
+                    args
+                };
+                for n in number.find_iter(corner) {
+                    let before = corner[..n.start()].trim_end();
+                    let value: f32 = n.as_str().parse().unwrap();
+                    if value == 0.0 || before.ends_with('/') || before.ends_with('*') {
+                        continue;
+                    }
+                    let line = text[..m.start()].lines().count();
+                    found.push(format!("{name}:{line}: {}", m.as_str()));
+                }
+            }
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "corners off the scale:\n{}",
+        found.join("\n")
+    );
+}
+
+/// Every `theme::surface` call names an id `theme::material` lists, so no surface falls back to
+/// a material nobody chose; and glass stays on what floats over the chat.
+#[test]
+fn every_surface_names_its_material() {
+    use crate::theme::{Material, material};
+    let call = regex::Regex::new(r"theme::surface\(").unwrap();
+    let number = regex::Regex::new(r"\b\d+\b").unwrap();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut stack = vec![root.clone()];
+    let (mut ids, mut missing) = (Vec::new(), Vec::new());
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let name = path
+                .strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if !name.ends_with(".rs") || name == "ui_tests.rs" || name.starts_with("ui_tests/") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for m in call.find_iter(&text) {
+                let open = m.end() - 1;
+                // The id is the last argument; rustfmt may leave a comma after it.
+                let (mut depth, mut close, mut args) = (0, open, vec![open + 1]);
+                for (i, ch) in text[open..].char_indices() {
+                    match ch {
+                        '(' | '[' | '{' => depth += 1,
+                        ')' | ']' | '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                close = open + i;
+                                break;
+                            }
+                        }
+                        ',' if depth == 1 => args.push(open + i + 1),
+                        _ => {}
+                    }
+                }
+                let line = text[..m.start()].lines().count();
+                let mut last = &text[*args.last().unwrap()..close];
+                if last.trim().is_empty() && args.len() > 1 {
+                    last = &text[args[args.len() - 2]..args[args.len() - 1] - 1];
+                }
+                // Dock panes calculate their id from the column and pane index.
+                if last.trim() == "glass" {
+                    assert_eq!(name, "view/island_dock.rs");
+                    assert!(text.contains("let glass = 64 + (32 * index + at) as u32;"));
+                    ids.extend(64..=127);
+                    continue;
+                }
+                if !number.is_match(last) {
+                    missing.push(format!("{name}:{line}: unrecognized surface id {last}"));
+                }
+                for n in number.find_iter(last) {
+                    let id: u32 = n.as_str().parse().unwrap();
+                    ids.push(id);
+                    if material(id).is_none() {
+                        missing.push(format!("{name}:{line}: surface id {id}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(ids.len() > 10, "found the surface calls");
+    assert!(
+        missing.is_empty(),
+        "surfaces without a material:\n{}",
+        missing.join("\n")
+    );
+    // The decision itself: fixed panels and reading sheets are solid, floating layers glass.
+    for (id, what) in [
+        (5, "sheets"),
+        (7, "provider confirmation"),
+        (13, "stacked confirmation"),
+        (15, "update card"),
+    ] {
+        assert_eq!(material(id), Some(Material::Solid), "{what}");
+    }
+    for (id, what) in [
+        (1, "Bot list"),
+        (2, "owner bar"),
+        (3, "chat title"),
+        (4, "composer"),
+        (8, "phone tab bar"),
+        (18, "chat side panel"),
+        (19, "back to latest key"),
+        (199, "bookmark add key"),
+        (200, "bookmark"),
+        (264, "65th bookmark"),
+        (9, "hover card"),
+        (10, "menu"),
+        (11, "widget popup"),
+        (12, "submenu"),
+        (64, "widget pane"),
+        (127, "last widget pane"),
+    ] {
+        assert!(
+            matches!(material(id), Some(Material::Frosted(..))),
+            "{what}"
+        );
+    }
+}
+
+#[test]
+fn a_widget_button_keeps_its_new_count() {
+    let mut rt = widget_runtime(
+        json!({"id":"w","name":"计数","version":"v1"}),
+        "widget({ view: ({ kept }) => button(`加一 ${kept?.n ?? 0}`, () => keep({ n: (kept?.n ?? 0) + 1 })) })",
+    );
+    assert!(rt.shows("加一 0"));
+    rt.tap_key("widget-button-r");
+    assert!(rt.shows("加一 1"));
+    assert_eq!(
+        rt.state.widgets.jobs,
+        vec![widget::Job::Keep {
+            island: "w".into(),
+            run: widget::run_scope(&rt.state, "w").unwrap(),
+            value: json!({"n": 1}),
+        }]
+    );
+}
+
+#[test]
+fn a_failed_source_reaches_the_widget_as_its_error() {
+    let mut rt = widget_runtime(
+        json!({"id":"w","name":"PR","version":"v1"}),
+        "widget({ sources: { prs: { connector: \"github\", get: \"/user\" } }, view: ({ errors }) => text(errors.prs ?? \"正常\") })",
+    );
+    assert!(rt.shows("正常"));
+    rt.upd(|s| {
+        let run = widget::run_scope(s, "w").unwrap();
+        widget::finish(
+            s,
+            widget::Job::Source {
+                island: "w".into(),
+                run,
+                name: "prs".into(),
+            },
+            Err("rate limited".into()),
+        )
+    });
+    assert!(rt.shows("rate limited"));
+}
+
+#[test]
+fn an_unapproved_widget_fetches_nothing_until_the_owner_allows_it() {
+    let mut rt = widget_runtime(
+        json!({"id":"w","name":"天气","version":"v2",
+            "approval":{"needed":true,"granted":false,"asks":["读取你的 GitHub"]}}),
+        "widget({ sources: { me: { connector: \"github\", get: \"/user\" } }, view: () => text(\"天气\") })",
+    );
+    let fetches = |s: &mut State| {
+        widget::poll(s, std::time::Instant::now(), true);
+        std::mem::take(&mut s.widgets.jobs)
+    };
+    assert!(rt.has("widget-approval") && rt.shows("读取你的 GitHub"));
+    assert!(fetches(&mut rt.state).is_empty());
+    rt.tap_key("widget-approve");
+    assert_eq!(
+        std::mem::take(&mut rt.state.widgets.jobs),
+        vec![widget::Job::Approve {
+            island: "w".into(),
+            run: widget::run_scope(&rt.state, "w").unwrap(),
+            version: "v2".into(),
+        }]
+    );
+    rt.upd(|s| {
+        let run = widget::run_scope(s, "w").unwrap();
+        widget::finish(
+            s,
+            widget::Job::Approve {
+                island: "w".into(),
+                run,
+                version: "v2".into(),
+            },
+            Ok(json!({})),
+        )
+    });
+    assert!(rt.no("widget-approval"));
+    assert_eq!(
+        fetches(&mut rt.state),
+        vec![widget::Job::Source {
+            island: "w".into(),
+            run: widget::run_scope(&rt.state, "w").unwrap(),
+            name: "me".into(),
+        }]
+    );
+}
+
+#[test]
+fn a_widget_request_waits_for_the_owner_and_its_reply_reaches_done() {
+    let mut rt = widget_runtime(
+        json!({"id":"w","name":"议题","version":"v1"}),
+        "widget({ view: ({ kept }) => button(`开议题 ${kept?.n ?? \"\"}`, () => request({ connector: \"github\", method: \"post\", path: \"/repos/o/r/issues\", body: { title: \"x\" }, done: (reply) => keep({ n: reply.number }) })) })",
+    );
+    rt.tap_key("widget-button-r");
+    assert!(rt.has("widget-request"));
+    // In words, with what it carries: no method, no path as written in code.
+    assert_shows(&rt, &["github · 提交", "repos / o / r / issues", "title"]);
+    assert!(!rt.shows("POST"));
+    assert!(
+        rt.state.widgets.jobs.is_empty(),
+        "nothing is sent before the owner confirms"
+    );
+    rt.tap_key("widget-request-confirm");
+    let job = rt.state.widgets.jobs.pop().expect("the confirmed request");
+    let widget::Job::Request { ref body, .. } = job else {
+        panic!("{job:?}");
+    };
+    assert_eq!(body["connector"], "github");
+    assert_eq!(body["method"], "POST");
+    assert_eq!(body["body"], json!({"title": "x"}));
+    assert!(rt.no("widget-request"));
+    rt.upd(|s| widget::finish(s, job, Ok(json!({"reply": {"number": 7}}))));
+    assert!(rt.shows("开议题 7"));
+    assert_eq!(
+        rt.state.widgets.jobs,
+        vec![widget::Job::Keep {
+            island: "w".into(),
+            run: widget::run_scope(&rt.state, "w").unwrap(),
+            value: json!({"n": 7}),
+        }]
+    );
+}
+
+#[test]
+fn a_top_level_timer_ticks_while_shown_and_makes_up_nothing_after_a_hidden_window() {
+    let mut rt = widget_runtime(
+        json!({"id":"w","name":"计时","version":"v1"}),
+        "let n = 0; every(1000, () => n++); widget({ view: () => text(`已走 ${n} 秒`) })",
+    );
+    let start = std::time::Instant::now();
+    let at = |secs: f32| start + std::time::Duration::from_secs_f32(secs);
+    assert!(rt.shows("已走 0 秒"));
+    rt.upd(|s| {
+        widget::poll(s, at(1.5), true);
+    });
+    assert!(rt.shows("已走 1 秒"), "ticks without a press first");
+    rt.upd(|s| {
+        widget::poll(s, at(5.0), false);
+        widget::poll(s, at(5.5), true);
+    });
+    assert!(
+        rt.shows("已走 1 秒"),
+        "the hidden window's ticks are dropped"
+    );
+    rt.upd(|s| {
+        widget::poll(s, at(6.1), true);
+    });
+    assert!(rt.shows("已走 2 秒"));
+}
+
+#[test]
+fn closing_and_reopening_a_widget_starts_its_initial_timer_again() {
+    const CODE: &str =
+        "let n = 0; every(1000, () => n++); widget({ view: () => text(`已走 ${n} 秒`) })";
+    let mut rt = widget_runtime(json!({"id":"w","name":"计时","version":"v1"}), CODE);
+    rt.upd(|s| {
+        widget::poll(
+            s,
+            std::time::Instant::now() + std::time::Duration::from_millis(1500),
+            true,
+        );
+    });
+    assert!(rt.shows("已走 1 秒"));
+
+    rt.tap_key("island-minimize-w");
+    rt.upd(|s| {
+        widget::poll(s, std::time::Instant::now(), true);
+    });
+    assert!(rt.no("island-pane-w") && rt.state.widgets.jobs.is_empty());
+
+    rt.tap_key("island-bookmark-w");
+    rt.upd(|s| {
+        widget::poll(s, std::time::Instant::now(), true);
+        let jobs = std::mem::take(&mut s.widgets.jobs);
+        assert_eq!(jobs.len(), 1, "reopening fetches code for a fresh runtime");
+        let job = jobs.into_iter().next().unwrap();
+        assert!(matches!(job, widget::Job::Code { .. }));
+        widget::finish(
+            s,
+            job,
+            Ok(json!({"code": CODE, "version": "v1", "kept": null})),
+        );
+    });
+    assert!(rt.shows("已走 0 秒"), "the old timer's state is gone");
+    rt.upd(|s| {
+        widget::poll(
+            s,
+            std::time::Instant::now() + std::time::Duration::from_millis(1500),
+            true,
+        );
+    });
+    assert!(
+        rt.shows("已走 1 秒"),
+        "initial effects apply to the new run"
+    );
+}
+
+#[test]
+fn a_widget_hears_its_tabs_a_rows_tick_and_drags_and_keys_on_a_draw() {
+    let mut s = state();
+    s.islands = vec![json!({"id":"w","name":"试","version":"v1"})];
+    widget::fixture_load(
+        &mut s,
+        "w",
+        r#"let log = [], tab = "a", done = false;
+widget({ view: () => card({ title: `${tab} ${done} ${log.join(" ")}` },
+  tabs({ value: tab, options: ["a", "b"], change: (v) => { tab = v; } }),
+  rows(row({ title: "行" }, check({ label: "行", value: done, change: (v) => { done = v; } }))),
+  draw({ width: 100, height: 50, shapes: [], move: (p) => { log.push(p.phase); }, key: (k) => { log.push(k.key); } })) });"#,
+        json!({}),
+    );
+    let mut rt = runtime(s, (1280.0, 860.0));
+    rt.clicks(&["widget-tabs-r.0-1", "widget-check-r.1.0.0"]);
+    let (x, y) = rt.find("widget-draw-r.2").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_move(x + 12.0, y);
+    rt.pointer_up(x + 12.0, y);
+    rt.frame(0.0);
+    for key in [Key::Left, Key::Text(" ".into()), Key::Text("A".into())] {
+        rt.key(KeyEvent {
+            key,
+            mods: Mods::default(),
+        });
+    }
+    rt.frame(0.0);
+    assert!(
+        rt.shows("b true down move up left space a"),
+        "{:?}",
+        rt.elements()
+            .iter()
+            .filter_map(|e| e.text.clone())
+            .filter(|t| t.contains("true") || t.contains("false"))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_click_on_a_row_with_no_press_of_its_own_presses_its_card() {
+    let mut rt = widget_runtime(
+        json!({"id":"w","name":"卡","version":"v1"}),
+        r#"let n = 0;
+widget({ view: () => card({ title: `按了${n}`, press: () => { n += 1; } }, rows(row({ title: "行" }))) })"#,
+    );
+    rt.tap_key("widget-row-r.0.0");
+    assert!(rt.shows("按了1"));
+}
+
+#[test]
+fn assistant_reply_cards_and_their_rows_cannot_be_dragged_like_widgets() {
+    let mut s = state();
+    s.messages[0]["text"] = json!(concat!(
+        "```genmubot-card\n",
+        r#"{"t":"card","p":{"title":"Reply chart"},"c":[{"t":"rows","c":[{"t":"row","p":{"title":"Chart row","value":"42"}}]}]}"#,
+        "\n```"
+    ));
+    let mut rt = runtime(s, (1280.0, 860.0));
+    for label in ["Reply chart", "Chart row"] {
+        let [left, top, width, height] = rt
+            .elements()
+            .into_iter()
+            .find(|element| element.text.as_deref() == Some(label))
+            .unwrap_or_else(|| panic!("missing {label}"))
+            .rect;
+        let (x, y) = (left + width / 2.0, top + height / 2.0);
+        rt.pointer_down(x, y);
+        rt.pointer_move(x + 24.0, y);
+        rt.frame(0.0);
+        assert!(rt.state.card_carried.is_none(), "dragging {label}");
+        rt.pointer_up(x + 24.0, y);
+        rt.frame(0.0);
+    }
+}
+
+#[test]
+fn a_grids_short_last_row_keeps_step_and_a_legend_value_goes_under_its_name() {
+    let rt = widget_runtime(
+        json!({"id":"w","name":"格","version":"v1"}),
+        r#"widget({ view: () => card({ title: "格" },
+  grid({ min: 100 }, ...[1, 2, 3].map((n) => stat({ label: `第${n}`, value: n }))),
+  columns(draw({ width: 100, height: 100, shapes: [] }), pairs([["餐饮", "$32,100.00", "accent"]]))) })"#,
+    );
+    let all = rt.elements();
+    let (first, second, third) = (
+        el_key_rect(&all, "widget-stat-r.0.0"),
+        el_key_rect(&all, "widget-stat-r.0.1"),
+        el_key_rect(&all, "widget-stat-r.0.2"),
+    );
+    // Two to a row here: the third sits alone under the first, no wider than it.
+    assert_eq!((first[1], third[0]), (second[1], first[0]));
+    assert!(
+        third[1] > first[1] && (third[2] - first[2]).abs() < 0.5,
+        "{first:?} {third:?}"
+    );
+    // Beside a drawing there is no room for both on a line: neither covers the other.
+    let (name, value) = (el_text_rect(&all, "餐饮"), el_text_rect(&all, "$32,100.00"));
+    assert!(
+        value[1] >= name[1] + name[3] || value[0] >= name[0] + name[2],
+        "{name:?} {value:?}"
+    );
+}
+
+#[test]
+fn a_grid_beside_another_part_counts_its_own_half_of_the_pane() {
+    let rt = widget_runtime(
+        json!({"id":"w","name":"格","version":"v1"}),
+        r#"widget({ view: () => card({ title: "格" },
+  columns(grid({ min: 100 }, stat({ label: "甲", value: 1 }), stat({ label: "乙", value: 2 })),
+    text("旁边"))) })"#,
+    );
+    let all = rt.elements();
+    let (first, second) = (
+        el_key_rect(&all, "widget-stat-r.0.0.0"),
+        el_key_rect(&all, "widget-stat-r.0.0.1"),
+    );
+    // Half a pane holds one 100pt cell, not the two the whole pane would: the second goes
+    // under the first instead of both being squeezed.
+    assert_eq!(second[0], first[0]);
+    assert!(second[1] > first[1], "{first:?} {second:?}");
+}
+
+#[test]
+fn a_widget_lays_pictures_beside_and_above_its_words() {
+    const DOT: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAECAIAAAA8r+mnAAAASUlEQVR4nA3JMQEAQQgDwYhBDAZwsO2JwQYCEIOZ/E87EgqU6KFGiw4ZSVRQST2qqaWOMvXHBJPMY5pZ5hgzfzhw4ocbLz5s/AEVYyxVWjjuHwAAAABJRU5ErkJggg==";
+    let rt = widget_runtime(
+        json!({"id":"w","name":"图","version":"v1"}),
+        &r#"const P = "$DOT";
+widget({ view: () => card({ cover: P, title: "头条" },
+  rows(row({ image: P, round: true, title: "田中" })),
+  columns(image(P, { size: "medium", alt: "左图" }), text("右文")),
+  grid({ min: 100 }, image(P, { ratio: "square", caption: "甲" }), image(P, { ratio: "square", caption: "乙" }))) })"#
+            .replace("$DOT", DOT),
+    );
+    let all = rt.elements();
+    let card = el_key_rect(&all, "widget-card-r");
+    let pictures: Vec<[f32; 4]> = all
+        .iter()
+        .filter(|e| e.role == "img" && e.rect[1] >= card[1] - 1.0 && e.rect[0] >= card[0] - 1.0)
+        .map(|e| e.rect)
+        .filter(|at| at[1] + at[3] <= card[1] + card[3] + 1.0)
+        .collect();
+    let [cover, face, left, first, second] = pictures[..] else {
+        panic!("{pictures:?}")
+    };
+    // The cover runs edge to edge across the card's top, 16 to 9, with the title under it.
+    assert!((cover[0] - card[0]).abs() < 1.0 && (cover[2] - card[2]).abs() < 1.0);
+    assert!((cover[1] - card[1]).abs() < 1.0, "{cover:?} {card:?}");
+    assert!((cover[2] / cover[3] - 16.0 / 9.0).abs() < 0.02, "{cover:?}");
+    assert!(el_text_rect(&all, "头条")[1] >= cover[1] + cover[3]);
+    // A row's thumbnail is a 40pt square before its title.
+    assert_eq!(face[2..], [40.0, 40.0]);
+    assert!(el_text_rect(&all, "田中")[0] >= face[0] + face[2]);
+    // A medium picture keeps its 96pt and the words take the rest beside it.
+    assert_eq!(left[2..], [96.0, 96.0]);
+    let words = el_text_rect(&all, "右文");
+    assert!(words[0] >= left[0] + left[2] && words[1] < left[1] + left[3]);
+    // Two squares side by side, each with its caption under it.
+    assert_eq!(first[1], second[1]);
+    assert!((first[2] - first[3]).abs() < 0.5 && (first[2] - second[2]).abs() < 0.5);
+    assert!(
+        el_text_rect(&all, "甲")[1] >= first[1] + first[3]
+            && el_text_rect(&all, "乙")[0] >= second[0]
+    );
+}
+
+#[test]
+fn a_multiline_input_takes_a_new_line_and_several_lines_share_a_chart() {
+    let mut rt = widget_runtime(
+        json!({"id":"w","name":"便签","version":"v1"}),
+        r#"let note = "", saved = 0;
+widget({ view: () => stack(
+  input({ kind: "multiline", value: note, placeholder: "写点什么",
+    change: (v) => { note = v; }, submit: (v) => { saved = v.split("\n").length; } }),
+  text(`共 ${note.split("\n").length} 行`),
+  text(`已保存 ${saved} 行`),
+  line([[1, 2, 3], [2, 1]], ["一", "三"])) })"#,
+    );
+    rt.tap_key("widget-input-r.0");
+    for key in [Key::Text("a".into()), Key::Enter, Key::Text("b".into())] {
+        key_press(&mut rt, key);
+    }
+    assert!(rt.shows("共 2 行"));
+    // Cmd+Return hands the text to the widget instead of adding a third line.
+    key_mods(
+        &mut rt,
+        Key::Enter,
+        Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    );
+    assert!(rt.shows("共 2 行") && rt.shows("已保存 2 行"));
+    // Both lines are in the one chart, read out one after the other.
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.label.as_deref() == Some("1, 2, 3; 2, 1"))
+    );
+}
+
+#[test]
+fn a_data_image_decodes_locally_without_a_network_job() {
+    let mut s = state();
+    s.images = Some(rune::ImageCache::new(std::sync::Arc::new(|| {})));
+    s.islands = vec![json!({"id":"w","name":"本地图片","version":"v1"})];
+    widget::fixture_load(
+        &mut s,
+        "w",
+        r#"widget({view: () => image("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAECAIAAAA8r+mnAAAASUlEQVR4nA3JMQEAQQgDwYhBDAZwsO2JwQYCEIOZ/E87EgqU6KFGiw4ZSVRQST2qqaWOMvXHBJPMY5pZ5hgzfzhw4ocbLz5s/AEVYyxVWjjuHwAAAABJRU5ErkJggg==")})"#,
+        json!({}),
+    );
+    let mut rt = runtime(s, (1280.0, 860.0));
+    {
+        let artwork = rt.state.artwork.borrow();
+        let widget_images: Vec<_> = artwork
+            .iter()
+            .filter(|(key, _)| key.starts_with("widget-image:"))
+            .collect();
+        assert_eq!(widget_images.len(), 1);
+        let image = widget_images[0].1;
+        image.wait().unwrap();
+        assert_eq!(image.size(), Some([8, 4]));
+    }
+    widget::poll(&mut rt.state, std::time::Instant::now(), true);
+    assert!(rt.state.widgets.jobs.is_empty());
+}
+
+#[test]
+fn a_picture_that_will_not_decode_says_so_where_it_would_show() {
+    let cache = rune::ImageCache::new(std::sync::Arc::new(|| {}));
+    let open = |bytes: Vec<u8>| {
+        let image = cache.load(bytes);
+        let _ = image.wait();
+        let mut s = state();
+        super::space::scenes::fixture_card(
+            &mut s,
+            json!({"path":"mine/a.png","name":"a.png","kind":"image"}),
+        );
+        s.space.image = Some(("mine/a.png".into(), Ok(image)));
+        runtime(s, (1280.0, 860.0))
+    };
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(8, 4, image::Rgba([200, 60, 60, 255]))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let good = open(png.into_inner());
+    let rect = good.presented("space-image").unwrap().0;
+    assert!(rect[2] > 200.0 && rect[3] > 200.0, "{rect:?}");
+    let bad = open(b"\x89PNG\r\n\x1a\nnot a picture".to_vec());
+    assert!(bad.presented("space-image").is_none());
+    assert!(bad.shows("读不了这张图片"));
+}
+
+#[test]
+fn ultrafast_draws_a_second_bolt_by_its_tier_id() {
+    // Codex names its tiers Fast and Ultrafast, but a bot keeps the id: `priority`, `ultrafast`.
+    for (speed, extra_bolt) in [("priority", false), ("ultrafast", true)] {
+        let mut s = state();
+        s.bots[0]["provider"] = json!("codex");
+        s.bots[0]["model"] = json!("gpt-5.5");
+        s.bots[0]["speed"] = speed.into();
+        s.put(
+            "/providers",
+            json!({"providers":[{
+                "id":"codex","name":"Codex","installed":true,"enabled":true,
+                "models":[{"id":"gpt-5.5","name":"GPT-5.5","speeds":[
+                    {"id":"priority","name":"Fast"},{"id":"ultrafast","name":"Ultrafast"}
+                ]}]
+            }]}),
+        );
+        let rt = runtime(s, (1280.0, 860.0));
+        assert!(rt.has("composer-speed-bolt-0"));
+        assert_eq!(rt.has("composer-speed-bolt-1"), extra_bolt);
+        assert!(rt.no("composer-speed-bolt-2"));
+    }
+}
+
+#[test]
+fn the_bot_menu_shrinks_to_its_delete_question() {
+    // The confirm card: Cancel left of the action on one line, 20pt above the foot of a menu that
+    // stands as tall as the question (the widget's own is held by `an_open_widget_deletes_…`).
+    let mut s = state();
+    super::bot_menu::open(&mut s, "beta");
+    s.bot_menu.deleting = true;
+    let mut rt = runtime(s, (1280.0, 860.0));
+    let card = rect(&rt, "workbench-menu");
+    let cancel = rect(&rt, "bot-delete-cancel");
+    let accept = rect(&rt, "bot-delete-confirm");
+    assert_eq!(cancel[1], accept[1], "the two keys share a line");
+    assert!(cancel[0] + cancel[2] < accept[0], "取消 comes first");
+    let foot = card[1] + card[3] - (accept[1] + accept[3]);
+    assert!(
+        (foot - 20.0).abs() < 0.5,
+        "the keys sit {foot} above the foot"
+    );
+    rt.tap_key("bot-delete-cancel");
+    assert!(!rt.state.bot_menu.deleting);
+}
+
+#[test]
+fn a_sheet_moves_where_it_is_dragged_and_its_keys_still_press() {
+    let mut rt = open_rt((1280.0, 860.0), |s| s.panel = Some("usage".into()));
+    let sheet = |rt: &Runtime<State>| rect(rt, "settings-modal");
+    let at = sheet(&rt);
+    // A press on the sheet's own corner, where nothing of its own takes it, drags the sheet.
+    let (x, y) = (at[0] + 6.0, at[1] + 6.0);
+    rt.pointer_down(x, y);
+    rt.pointer_move(x + 60.0, y + 30.0);
+    rt.pointer_move(x + 120.0, y + 60.0);
+    rt.pointer_up(x + 120.0, y + 60.0);
+    rt.frame(0.0);
+    let moved = sheet(&rt);
+    assert!(
+        (moved[0] - at[0] - 120.0).abs() < 0.5 && (moved[1] - at[1] - 60.0).abs() < 0.5,
+        "{at:?} moved to {moved:?}"
+    );
+    // It stays where it was put, and never leaves the window by its top.
+    rt.pointer_down(moved[0] + 6.0, moved[1] + 6.0);
+    rt.pointer_move(moved[0] + 6.0, -400.0);
+    rt.pointer_up(moved[0] + 6.0, -400.0);
+    rt.frame(0.0);
+    assert_eq!(sheet(&rt)[1], 0.0);
+    // A key on the sheet is pressed, not dragged: the close key closes it.
+    rt.tap_key("panel-close");
+    assert!(rt.state.panel.is_none());
+}
+
+#[test]
+fn the_settings_pages_move_as_one_window() {
+    let mut rt = open_rt((1280.0, 860.0), |s| s.panel = Some("settings".into()));
+    let sheet = |rt: &Runtime<State>| rect(rt, "settings-modal");
+    let at = sheet(&rt);
+    let (x, y) = (at[0] + 6.0, at[1] + 6.0);
+    rt.pointer_down(x, y);
+    rt.pointer_move(x + 60.0, y + 30.0);
+    rt.pointer_move(x + 120.0, y + 60.0);
+    rt.pointer_up(x + 120.0, y + 60.0);
+    rt.frame(0.0);
+    let moved = sheet(&rt);
+    // Another page of settings opens where the window was put, not back in the middle.
+    for page in ["appearance", "providers", "account", "about"] {
+        rt.state.panel = Some(page.into());
+        settle_rt(&mut rt);
+        assert_eq!(sheet(&rt)[..2], moved[..2], "{page}");
+    }
+}
+
+#[test]
+fn the_model_menu_hangs_from_the_chip_after_switching_bots() {
+    // Both Bots show the same chip in the same place, so the chip is not drawn anew on the switch.
+    let mut rt = runtime(state(), (1330.0, 890.0));
+    rt.state.selected = Some("beta".into());
+    settle_rt(&mut rt);
+    let chip = rect(&rt, "composer-model");
+    rt.tap_key("composer-model");
+    let key = super::panels::model_anchor(&rt.state);
+    assert_eq!(key.and_then(|key| rt.state.motion.anchor(&key)), Some(chip));
+}
+
+/// The error toast reads across, as wide as its words up to its limit: in the centred column
+/// above the composer it must not shrink to one character a line.
+#[test]
+fn the_error_toast_reads_across() {
+    for message in [
+        "请先登录 GenmuID",
+        "界面偏好没有保存：连不上 Genmubot，请检查网络。",
+    ] {
+        let rt = open_rt((1280.0, 860.0), |s| s.error = Some(message.into()));
+        let [_, _, width, height] = rect(&rt, "error-toast");
+        assert!(width > 140.0, "{message}: toast is {width} wide");
+        assert!(height < 48.0, "{message}: toast is {height} tall");
+    }
+    let rt = open_rt((1280.0, 860.0), |s| {
+        s.error = Some("连不上 Genmubot，请检查网络。".repeat(12))
+    });
+    let [_, _, width, _] = rect(&rt, "error-toast");
+    assert!(
+        (400.0..=520.0).contains(&width),
+        "a long toast is {width} wide"
+    );
+    // A long line with spaces (English) wraps inside it too, and the X stays in the toast.
+    for message in [
+        "Accessibility permission is required. Allow Genmubot Computer Use in System Settings."
+            .to_owned(),
+        "连不上 Genmubot，请检查网络。".repeat(12),
+    ] {
+        let rt = open_rt((1280.0, 860.0), |s| s.error = Some(message.clone()));
+        let toast = rect(&rt, "error-toast");
+        let close = rect(&rt, "error-toast-close");
+        assert!(
+            close[0] >= toast[0] && close[0] + close[2] <= toast[0] + toast[2] + 0.5,
+            "{message}: the X at {close:?} is outside the toast {toast:?}"
+        );
+    }
+}
+
+/// A long file name is cut short inside its chip: the size and the cross stay in the chip.
+#[test]
+fn a_long_attachment_name_stays_inside_its_chip() {
+    let mut s = state();
+    s.draft_attachments.insert(
+        "alpha".into(),
+        vec![json!({"id":"file-1","filename":"【D-U-N-S(R) Number検索サービス】D-U-N-S(R) Numberを通知いたします［管理番号：U261.md","size_bytes":3789})],
+    );
+    let rt = runtime(s, (1280.0, 860.0));
+    let rect = |key: &str| rt.presented(key).unwrap().0;
+    let [x, _, width, _] = rect("attachment-file-1");
+    assert!(width <= 300.0, "chip is {width} wide");
+    let [cross, _, cross_w, _] = rect("attachment-remove-file-1");
+    assert!(
+        cross >= x && cross + cross_w <= x + width + 0.5,
+        "the cross is outside the chip"
+    );
+    let [open, _, open_w, _] = rect("attachment-open-file-1");
+    assert!(open + open_w <= cross, "the name runs under the cross");
+}
+
+#[test]
+fn a_long_inbox_scrolls_inside_the_mail_widget() {
+    let mut s = state();
+    fixtures::mail_inbox(&mut s);
+    let b = s.mail.boxes.get_mut("fixture-mail").unwrap();
+    let key = b.key();
+    let page = b.pages.get_mut(&key).unwrap();
+    let first = page.list[0].clone();
+    page.list = (0..40)
+        .map(|i| crate::mail_operations::Summary {
+            id: format!("m{i}"),
+            ..first.clone()
+        })
+        .collect();
+    let mut rt = runtime(s, (1280.0, 860.0));
+    let before = rect(&rt, "mail-message-m30");
+    let top = rect(&rt, "mail-message-m0");
+    rt.wheel(top[0] + 40.0, top[1] + 40.0, -600.0);
+    rt.frame(0.0);
+    let after = rect(&rt, "mail-message-m30");
+    assert!(after[1] < before[1] - 100.0, "{before:?} -> {after:?}");
+}
+
+#[test]
+fn switching_away_mid_conversion_keeps_the_unconfirmed_japanese_text() {
+    let mut rt = runtime(state(), (1180.0, 800.0));
+    rt.tap_key("composer-input/scroll/input");
+    rt.ime(Ime::Commit("これは".into()));
+    rt.ime(Ime::Preedit("日本語訳".into(), Some((12, 12)), Vec::new()));
+    rt.frame(0.0);
+    rt.finish_composition();
+    rt.frame(0.0);
+    assert_eq!(rt.state.composer.text, "これは日本語訳");
+    assert!(rt.state.composer.preedit().is_none() && rt.state.actions.is_empty());
+}
+
+#[test]
+fn in_a_team_bot_others_messages_carry_their_names_and_only_admins_reach_its_settings() {
+    let rt = open_rt((1180.0, 860.0), fixtures::team_shared_chat);
+    let texts: Vec<String> = all_texts(&rt);
+    assert_eq!(
+        texts.iter().filter(|t| *t == "田中").count(),
+        1,
+        "{texts:?}"
+    );
+    assert!(!texts.iter().any(|t| t == "佐藤"), "{texts:?}");
+    // Nor the model under the input box, nor a new Bot.
+    assert!(rt.no("composer-model"));
+    let mut s = rt.state;
+    s.running = true;
+    for (task, stops) in [("t1", false), ("t2", true)] {
+        s.thinking = vec![(task.into(), "fixture-main".into(), String::new())];
+        let rt = runtime(s, (1180.0, 860.0));
+        assert_eq!(rt.has("stop"), stops, "{task}");
+        s = rt.state;
+    }
+    s.bots[0]["team"]["role"] = json!("admin");
+    s.thinking = vec![("t1".into(), "fixture-main".into(), String::new())];
+    let rt = runtime(s, (1180.0, 860.0));
+    assert!(rt.has("stop"));
+    let mut s = rt.state;
+    s.bots[0]["team"]["role"] = json!("member");
+    s.running = false;
+    s.thinking.clear();
+    // A saved chat is closed only by its managers; a new unsent one by anyone.
+    s.thread = Some("fixture-thread".into());
+    let mut rt = runtime(s, (1180.0, 860.0));
+    if rt.has(conversation::MORE_MENU) {
+        rt.tap_key(conversation::MORE_MENU);
+        assert!(rt.no("thread-close") && rt.no("bot-settings"));
+        rt.upd(|s| s.panel = None);
+    }
+    let mut s = rt.state;
+    s.thread = Some("unsent".into());
+    let mut rt = runtime(s, (1180.0, 860.0));
+    rt.tap_key(conversation::MORE_MENU);
+    assert!(rt.has("thread-close"));
+    let mut s = rt.state;
+    s.panel = None;
+    s.thread = None;
+    super::bot_details::open(&mut s, "fixture-main", 1180.0);
+    super::bot_menu::open(&mut s, "fixture-main");
+    assert!(s.bot_details.bot.is_none());
+    assert_ne!(s.panel.as_deref(), Some("bot-menu"));
+    // An admin manages it.
+    s.bots[0]["team"]["role"] = json!("admin");
+    assert!(!s.chat_only());
+    super::bot_menu::open(&mut s, "fixture-main");
+    assert_eq!(s.panel.as_deref(), Some("bot-menu"));
+    // A message out of the chat keeps its author.
+    let row = crate::presentation::dialogue(&[json!(
+        {"kind":"user_message","id":"m1","task_id":"t","content":"你好","author":{"user":"tanaka","name":"田中"}}
+    )]);
+    assert_eq!(row[0]["author"], json!({"user":"tanaka","name":"田中"}));
+    s.panel = None;
+    let rt = runtime(s, (1180.0, 860.0));
+    assert!(rt.has("composer-model"));
+    let mut s = rt.state;
+    s.thread = Some("fixture-thread".into());
+    let mut rt = runtime(s, (1180.0, 860.0));
+    rt.tap_key(conversation::MORE_MENU);
+    assert!(rt.has("thread-close"));
+}
+
+#[test]
+fn reading_further_up_offers_a_key_back_to_the_newest_message() {
+    let mut s = state();
+    s.messages = (0..60)
+        .map(|i| json!({"id":format!("m{i}"),"entry":i + 1,"role":"assistant","text":format!("第 {i} 条")}))
+        .collect();
+    let mut rt = runtime(s, (1120.0, 780.0));
+    assert!(rt.no("chat-latest"));
+    let page = rect(&rt, "chat-scroll");
+    // The title floating over the top leaves the viewport beside it scrollable.
+    rt.wheel(page[0] + 40.0, page[1] + 4.0, 100_000.0);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert!(rt.state.chat_away);
+    let (x, y) = rt.find("chat-latest").expect("missing chat-latest");
+    tap(&mut rt, x, y);
+    for _ in 0..120 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(!rt.state.chat_away);
+    assert!(rt.no("chat-latest"));
+}
+
+#[test]
+fn an_approval_sits_in_the_replies_column() {
+    let mut s = state();
+    s.messages = vec![
+        json!({"id": 7, "entry": 7, "role": "assistant", "text": "好", "created_at": "2026-11-06T12:00:00Z"}),
+        json!({"id":"approval-entry","role":"approval","text":"修改文件","action":{"id":"approve-1","payload_hash":"h","status":"pending","request":{"method":"POST","path":"/files","body":{"name":"example.txt"}}}}),
+    ];
+    let all = runtime(s, (1120.0, 780.0)).elements();
+    let rect = |key: &str| {
+        all.iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap()
+            .rect
+    };
+    assert_eq!(rect("action-approve-1")[0], rect("message-bubble")[0]);
+}
+
+#[test]
+fn a_long_line_of_code_scrolls_in_its_block_and_leaves_the_bubble_in_the_column() {
+    let mut s = state();
+    s.messages = vec![json!({
+        "id": 7, "entry": 7, "role": "assistant",
+        "text": format!("看这条命令：\n\n```bash\n{}\n```", "pomo log --today ".repeat(30)),
+        "created_at": "2026-11-06T12:00:00Z"
+    })];
+    let all = runtime(s, (1120.0, 780.0)).elements();
+    let rect = |key: &str| {
+        all.iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap()
+            .rect
+    };
+    let (code, column) = (rect("code-1"), rect("messages"));
+    assert!(
+        code[0] + code[2] <= column[0] + column[2],
+        "{code:?} {column:?}"
+    );
+}
+
+#[test]
+fn the_thinking_row_gives_way_to_the_answer_being_written_above_it() {
+    let shown = |streaming: bool| {
+        let mut s = state();
+        s.thinking = vec![("t1".into(), "fixture-main".into(), String::new())];
+        s.messages = vec![json!({
+            "id": 7, "entry": 7, "role": "assistant", "text": "写到一半", "task_id": "t1",
+            "streaming": streaming, "created_at": "2026-11-06T12:00:00Z"
+        })];
+        let rt = runtime(s, (1120.0, 780.0));
+        // What it is doing is drawn as the shimmering line, in the head of the answer once
+        // that is being written; the row's label still says it.
+        assert!(rt.has("shimmer"));
+        (rt.has("thinking-t1"), rt.has("thinking-avatar"))
+    };
+    assert_eq!(shown(false), (true, true));
+    assert_eq!(shown(true), (false, false));
+}
+
+#[test]
+fn a_message_keeps_the_owners_line_breaks_and_carries_its_time() {
+    let mut s = state();
+    let at = "2026-11-19T03:05:00Z";
+    s.messages = vec![
+        json!({"id":"a","entry":1,"role":"user","text":"第一行\n第二行","created_at":at}),
+        json!({"id":"b","entry":2,"role":"assistant","text":"上半句\n下半句","created_at":at}),
+    ];
+    let rt = runtime(s, (1120.0, 780.0));
+    // The owner broke the line; the Bot's Markdown joins a soft break as Markdown does.
+    assert_shows(&rt, &["第一行\n第二行", "上半句 下半句"]);
+    let local = chrono::DateTime::parse_from_rfc3339(at)
+        .unwrap()
+        .with_timezone(&chrono::Local)
+        .format("%H:%M")
+        .to_string();
+    let times = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.key.as_deref() == Some("message-time"))
+        .map(|e| e.text.unwrap_or_default())
+        .collect::<Vec<_>>();
+    assert_eq!(times, [local.clone(), local]);
+}
+
+#[test]
+fn the_reaction_key_s_menu_hangs_from_the_key() {
+    let mut s = state();
+    s.messages = vec![json!({
+        "id": 7, "entry": 7, "role": "assistant", "text": "这是回复",
+        "created_at": "2026-11-06T12:00:00Z"
+    })];
+    // A right-click somewhere else, earlier: its point is not where this menu goes.
+    s.menu_at = Some([40.0, 700.0]);
+    let mut rt = runtime(s, (1120.0, 780.0));
+    hover(&mut rt, "message-bubble");
+    rt.tap_key("message-tools-7");
+    rt.frame(0.0);
+    let key = rect(&rt, "message-tools-7");
+    let menu = rect(&rt, "workbench-menu");
+    assert_eq!(rt.state.menu_at, None);
+    // Starting at the key's left edge, 6pt under it (or over it where there is no room below).
+    assert!((menu[0] - key[0]).abs() < 1.0, "{menu:?} {key:?}");
+    let under = (menu[1] - (key[1] + key[3] + 6.0)).abs() < 1.0;
+    let over = (menu[1] + menu[3] + 6.0 - key[1]).abs() < 1.0;
+    assert!(under || over, "{menu:?} {key:?}");
+}
+
+#[test]
+fn a_one_word_message_s_tools_are_all_in_reach() {
+    let mut s = state();
+    s.messages = vec![json!({
+        "id": 7, "entry": 7, "role": "user", "text": "好",
+        "created_at": "2026-11-06T12:00:00Z"
+    })];
+    let mut rt = runtime(s, (1120.0, 780.0));
+    // The bar is wider than the bubble; the hover group is as wide as the bar.
+    for key in ["message-reply-7", "message-tools-7"] {
+        let at = rt.find(key).unwrap();
+        rt.pointer_move(at.0, at.1);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let group = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("message-hover"))
+            .unwrap();
+        assert_eq!(group.hover, 1.0, "{key}");
+    }
+}
+
+#[test]
+fn a_widget_request_redacts_its_preview_but_sends_the_original() {
+    let request = json!({
+        "connector":"github",
+        "method":"POST",
+        "path":"/repos/example/project/issues",
+        "query":{
+            "label":"planning",
+            "token":"synthetic-query-token",
+            "callback":"https://example.invalid/preview?token=synthetic-url-token&view=summary"
+        },
+        "body":{
+            "title":"Weekly planning",
+            "settings":{"label":"Team agenda","api_key":"synthetic-body-key"},
+            "note":"Credential reference: synthetic-body-key"
+        }
+    });
+    let code =
+        format!("widget({{ view: () => button('Create agenda', () => request({request})) }})");
+    let mut rt = widget_runtime(json!({"id":"w","name":"Planning","version":"v1"}), &code);
+    rt.tap_key("widget-button-r");
+    assert!(rt.has("widget-request"));
+    for words in [
+        "Weekly planning",
+        "Team agenda",
+        "planning",
+        "Credential reference: [redacted]",
+        "https://example.invalid/preview?token=[redacted]&view=summary",
+    ] {
+        assert!(rt.shows(words), "ordinary request details remain visible");
+    }
+    for credential in [
+        "synthetic-query-token",
+        "synthetic-url-token",
+        "synthetic-body-key",
+    ] {
+        assert!(
+            !rt.shows(credential),
+            "credential text stays out of the card"
+        );
+    }
+    assert!(rt.state.widgets.jobs.is_empty());
+
+    rt.tap_key("widget-request-confirm");
+    let Some(widget::Job::Request { body, .. }) = rt.state.widgets.jobs.pop() else {
+        panic!("expected the owner's confirmed request");
+    };
+    assert!(
+        body == request,
+        "confirmation sends the complete original request"
+    );
+    assert!(rt.no("widget-request"));
+}
+
+#[test]
+fn a_long_conversation_name_stays_inside_the_heading_and_picker() {
+    let title = "公司资料挂载验收：请实际执行只读挂载并汇报结果";
+    for size in [(320.0, 640.0), (1180.0, 800.0)] {
+        let mut s = state();
+        s.threads = vec![json!({"id":"long","title":title})];
+        s.thread = Some("long".into());
+        let mut rt = runtime(s, size);
+        let inside = |name: [f32; 4], region: [f32; 4]| {
+            assert!(
+                name[0] >= region[0] && name[0] + name[2] <= region[0] + region[2],
+                "{size:?}: {name:?} {region:?}"
+            );
+        };
+        inside(
+            rect(&rt, "chat-heading"),
+            rect(&rt, conversation::THREAD_MENU),
+        );
+        rt.tap_key(conversation::THREAD_MENU);
+        let all = rt.elements();
+        let tab = all
+            .iter()
+            .find(|e| e.key.as_deref() == Some("thread-long"))
+            .unwrap()
+            .rect;
+        let menu_name = all
+            .iter()
+            .rfind(|e| e.text.as_deref() == Some(title) && e.rect[1] >= tab[1])
+            .unwrap()
+            .rect;
+        inside(menu_name, tab);
+        rt.tap_key("thread-main");
+        assert_eq!(rt.state.thread, None);
+        assert!(rt.shows("主对话") && rt.state.panel.is_none());
+        rt.tap_key(conversation::MORE_MENU);
+        assert!(rt.has("bot-settings") && rt.no("thread-close"));
+        rt.tap_key("thread-new");
+        assert!(has_action(&rt, |a| matches!(a, Action::NewThread)));
+    }
+}
+
+#[test]
+fn a_group_conversation_heading_keeps_members_and_name_in_its_menu() {
+    let mut s = state();
+    s.selected = Some("room".into());
+    s.bots.push(json!({
+        "id":"room","name":"发布小组","provider":"room","members":["alpha","beta"]
+    }));
+    let mut rt = runtime(s, (375.0, 812.0));
+    let header = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("chat-heading"))
+        .unwrap();
+    assert_eq!(header.text.as_deref(), Some("发布小组"));
+    rt.tap_key(conversation::THREAD_MENU);
+    assert!(rt.state.panel.is_none());
+    rt.tap_key(conversation::MORE_MENU);
+    assert!(rt.no("thread-new"));
+    rt.tap_key("bot-settings");
+    assert_eq!(rt.panel(), Some("room"));
+    assert!(rt.has("room-name"));
+}
+
+#[test]
+fn no_scene_cuts_the_ring_of_a_field() {
+    let spec = crate::app_spec::workbench(|_, _, _| false);
+    for (_, build) in spec.scenes {
+        for size in [(1280.0, 860.0), (420.0, 820.0)] {
+            let mut s = State::default();
+            build(&mut s);
+            runtime(s, size);
+        }
+    }
+}
+
+#[test]
+fn the_usage_sheet_widens_in_one_column_and_back() {
+    let width = |rt: &Runtime<State>| rect(rt, "usage-report")[2];
+    let mut rt = open_rt((1280.0, 820.0), fixtures::usage);
+    // Widened until narrowed.
+    assert!(rt.state.usage.wide);
+    rt.tap_key("usage-wide");
+    assert!(!rt.state.usage.wide);
+    let narrow = width(&rt);
+    rt.tap_key("usage-wide");
+    assert!(rt.state.usage.wide);
+    assert!(width(&rt) > narrow + 300.0, "{narrow} → {}", width(&rt));
+    let models = rect(&rt, "usage-models");
+    let chart = rect(&rt, "usage-chart");
+    assert!(models[1] > chart[1] + chart[3], "{models:?} {chart:?}");
+    assert!((models[2] - chart[2]).abs() < 0.5, "{models:?} {chart:?}");
+    rt.tap_key("usage-wide");
+    assert!(!rt.state.usage.wide);
+    assert!((width(&rt) - narrow).abs() < 0.5);
+    // A window with no room past the narrow sheet has no key to widen it.
+    let rt = open_rt((600.0, 820.0), fixtures::usage);
+    assert!(rt.no("usage-wide"));
+}
+
+#[test]
+fn quota_windows_are_rows_of_one_card_and_storage_is_a_page_of_its_own() {
+    use crate::model::USAGE_STORAGE;
+    let mut rt = open_rt((1280.0, 820.0), fixtures::usage);
+    // Each window a row of one list, one under another, as wide as it; a group of several names
+    // each window.
+    let list = rect(&rt, "usage-limit-list");
+    let rows = [
+        "usage-limit-codex-0",
+        "usage-limit-codex-1",
+        "usage-limit-claude-0",
+    ]
+    .map(|key| rect(&rt, key));
+    for pair in rows.windows(2) {
+        assert!(pair[1][1] >= pair[0][1] + pair[0][3], "{rows:?}");
+    }
+    assert!(
+        rows.iter()
+            .all(|r| (r[2] - rows[0][2]).abs() < 0.5 && r[2] <= list[2])
+    );
+    assert!(rt.shows("Codex · 每周") && rt.shows("剩 18%") && rt.has("usage-ranges"));
+
+    rt.update(|s, _| {
+        s.panel_cache.remove(USAGE_STORAGE);
+    });
+    rt.tap_key("usage-page-storage");
+    assert!(rt.state.usage.storage);
+    assert!(rt.read(USAGE_STORAGE) && rt.no("usage-ranges") && rt.no("usage-limit-list"));
+    assert!(rt.has("usage-storage-loading"));
+    rt.clear();
+    rt.clicks(&["usage-page-usage", "usage-page-storage"]);
+    assert!(!rt.read(USAGE_STORAGE) && rt.has("usage-storage-loading"));
+    // A scan that failed says so, in place of the spinner, and reads again on its key.
+    rt.upd(|s| {
+        s.usage.storage_pending = false;
+        s.usage.storage_error = Some("请求超时".into());
+    });
+    assert!(rt.no("usage-storage-loading") && rt.shows("请求超时"));
+    rt.clear();
+    rt.tap_key("usage-storage-error-retry");
+    assert!(rt.state.usage.storage_error.is_none() && rt.has("usage-storage-loading"));
+    assert!(rt.read(USAGE_STORAGE));
+    rt.upd(|s| {
+        s.usage.storage_pending = false;
+        fixtures::usage_storage(s);
+    });
+    assert!(rt.no("usage-storage-loading") && rt.shows("12.7 GB") && rt.shows("磁盘还剩 25.0 GB"));
+    for kind in ["bots", "space", "chats", "usage", "backups", "other"] {
+        assert!(rt.has(&format!("usage-storage-{kind}")), "{kind}");
+    }
+    assert!(rt.shows("6.3 GB") && rt.shows("数据备份"));
+    // Each kind its share of the bar.
+    let bar = rect(&rt, "usage-storage-bar");
+    assert!(bar[2] > 400.0, "{bar:?}");
+    rt.tap_key("usage-page-usage");
+    assert!(!rt.state.usage.storage && rt.has("usage-limit-list"));
+
+    let mut s = state();
+    fixtures::usage(&mut s);
+    s.boot["team"] = json!({"user": "member"});
+    s.usage.storage = true;
+    let rt = runtime(s, (1280.0, 820.0));
+    assert!(rt.no("usage-page-storage") && rt.no("usage-storage"));
+    assert!(rt.has("usage-limit-list"));
+}
+
+#[test]
+fn quota_rows_put_the_bar_under_their_name_on_a_phone() {
+    let rt = open_rt((390.0, 844.0), fixtures::usage);
+    let row = rect(&rt, "usage-limit-codex-0");
+    // Name, reset and figure over a bar the row's width: taller than one line.
+    assert!(row[3] > 50.0, "{row:?}");
+}
+
+#[test]
+fn about_lists_every_version_and_nothing_offers_an_update_check() {
+    // Updates download by themselves; a downloaded one asks to restart in the window.
+    let mut rt = open_rt((1120.0, 780.0), |s| s.panel = Some("about".into()));
+    rt.hidden(&["about-update", "about-history"]);
+    assert!(rt.has("about-history-list"));
+    rt.update(|s, _| s.panel = None);
+    rt.tap_key("settings-entry");
+    assert!(rt.no("owner-menu-update"));
+
+    let mut s = state();
+    s.selected = None;
+    s.panel = Some("settings".into());
+    let rt = runtime(s, (390.0, 780.0));
+    assert!(rt.has("settings-usage") && rt.no("settings-update"));
+}
+
+#[test]
+fn about_shows_the_newest_version_and_folds_the_ones_before_it() {
+    let shown = |rt: &Runtime<State>| {
+        rt.elements()
+            .iter()
+            .filter(|e| {
+                e.role == "heading"
+                    && e.text.as_deref().is_some_and(|t| {
+                        t.split('.').count() == 3
+                            && t.split('.')
+                                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+                    })
+            })
+            .count()
+    };
+    let older = "about-history-older";
+    let has_older = crate::view::release_history().len() > 1;
+    for (height, expect_scroll) in [(780.0, false), (220.0, true)] {
+        let mut rt = open_rt((1120.0, height), |s| s.panel = Some("about".into()));
+        assert_eq!(shown(&rt), 1);
+
+        if !has_older {
+            assert!(
+                rt.no(older),
+                "single release omits older-versions disclosure"
+            );
+            continue;
+        }
+
+        // Wrapped release notes can put the disclosure below the scroll viewport.
+        let [x, y, w, h] = rect(&rt, "settings-page-scroll");
+        let (_, button_y) = rt.find(older).unwrap();
+        let below_viewport = button_y >= y + h;
+        if expect_scroll {
+            assert!(below_viewport, "short window should require scrolling");
+        }
+        if below_viewport {
+            let center_y = y + h / 2.0;
+            rt.wheel(x + w / 2.0, center_y, center_y - button_y);
+            rt.frame(0.0);
+        }
+        let (_, button_y) = rt.find(older).unwrap();
+        assert!(
+            (y..y + h).contains(&button_y),
+            "disclosure is outside the viewport"
+        );
+
+        rt.tap_key(older);
+        assert!(shown(&rt) > 1);
+        rt.tap_key(older);
+        assert_eq!(shown(&rt), 1);
+    }
+}
+
+#[test]
+fn the_chat_side_lists_files_by_name_only_where_there_is_no_space_page() {
+    let mut s = state();
+    s.messages = vec![json!({"id": "m1", "role": "user", "text": "",
+        "attachments": [{"id": "f1", "filename": "立绘.png", "size_bytes": 1200}]})];
+    let mut rt = runtime(s, (1180.0, 800.0));
+    rt.tap_key("chat-side-toggle");
+    assert!(rt.has("bot-tab-library") && rt.no("chat-side-file-f1"));
+    rt.upd(|s| s.bots[0]["special"] = json!("cat"));
+    assert!(rt.no("bot-tab-library") && rt.has("chat-side-file-f1"));
+    rt.upd(|s| s.bots[0]["members"] = json!(["beta"]));
+    assert!(rt.has("chat-side-file-f1") && rt.shows("立绘.png"));
+}
+
+#[test]
+fn the_chat_side_opens_a_shell_in_the_bot_s_folder_and_the_remote_screen_is_its_own_again() {
+    let mut rt = open_rt((1180.0, 800.0), |s| s.backend_session = Some(1));
+    rt.tap_key("chat-side-toggle");
+    // A shell takes knowing one: it is in developer mode.
+    assert!(rt.no("chat-side-tab-terminal"));
+    rt.upd(|s| s.developer = true);
+    rt.tap_key("chat-side-tab-terminal");
+    assert_eq!(rt.state.panel, None);
+    assert_eq!(rt.state.chat_side_tab, crate::model::ChatSideTab::Terminal);
+    assert!(panels::screen::terminal_active(&rt.state));
+    assert!(panels::screen::for_bot(&rt.state));
+    assert!(rt.shows("终端"));
+    // From the owner menu it is the computers' page, not the bot's shell.
+    rt.upd(panels::screen::show);
+    assert!(!panels::screen::for_bot(&rt.state));
+    // A special Bot, or a group, has no folder of its own to open.
+    rt.upd(|s| {
+        s.panel = None;
+        s.bots[0]["special"] = json!("cat");
+    });
+    assert!(rt.no("chat-side-tab-terminal"));
+}
+
+#[test]
+fn the_chat_side_is_pulled_wider_and_shorter_like_a_widget_and_its_tabs_keep_their_size() {
+    let mut rt = open_rt((1440.0, 900.0), |s| {
+        s.developer = true;
+        s.backend_session = Some(1);
+    });
+    rt.tap_key("chat-side-toggle");
+    rt.shown(&[
+        "chat-side-resize",
+        "chat-side-resize-bottom",
+        "chat-side-resize-corner",
+    ]);
+    let tabs = |rt: &Runtime<State>| {
+        [
+            "chat-side-tab-overview",
+            "chat-side-tab-changes",
+            "chat-side-tab-terminal",
+        ]
+        .map(|key| {
+            let [_, _, w, h] = rect(rt, key);
+            [w, h]
+        })
+    };
+    let before = tabs(&rt);
+    let [_, top, w, h] = rect(&rt, "chat-side");
+    assert_eq!(w, 280.0);
+    let header = |rt: &Runtime<State>| {
+        let keys = [
+            "chat-side-tab-overview",
+            "chat-side-tab-changes",
+            "chat-side-tab-terminal",
+            "chat-side-close",
+        ]
+        .map(|key| rect(rt, key));
+        let [left, _, width, _] = rect(rt, "chat-side");
+        for pair in keys.windows(2) {
+            assert_eq!(pair[1][0] - (pair[0][0] + pair[0][2]), 8.0);
+        }
+        assert_eq!(keys.map(|[.., w, h]| [w, h]), [[28.0, 28.0]; 4]);
+        assert_eq!(
+            left + width - (keys[3][0] + keys[3][2]),
+            8.0,
+            "against the panel's right"
+        );
+    };
+    header(&rt);
+    let tab = |rt: &Runtime<State>, key: &str| {
+        let e = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap();
+        (
+            e.role,
+            e.item_selected,
+            e.label.unwrap_or_default(),
+            e.help.unwrap_or_default(),
+        )
+    };
+    assert_eq!(
+        tab(&rt, "chat-side-tab-overview"),
+        ("tab", true, tr("概览"), tr("概览"))
+    );
+    assert_eq!(
+        tab(&rt, "chat-side-tab-changes"),
+        ("tab", false, tr("代码"), tr("代码"))
+    );
+    assert_eq!(
+        tab(&rt, "chat-side-tab-terminal"),
+        ("tab", false, tr("终端"), tr("终端"))
+    );
+    rt.tap_key("chat-side-tab-changes");
+    assert_eq!(
+        tab(&rt, "chat-side-tab-changes"),
+        ("tab", true, tr("代码"), tr("代码"))
+    );
+    assert_eq!(rect(&rt, "chat-side")[2], 280.0);
+    rt.tap_key("chat-side-tab-overview");
+    let drag = |rt: &mut Runtime<State>, grip: &str, dx: f32, dy: f32| {
+        let (x, y) = rt.find(grip).unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_move(x + dx, y + dy);
+        rt.frame(0.0);
+        rt.pointer_up(x + dx, y + dy);
+        settle_rt(rt);
+    };
+    // The left edge out by 120: wider, and the tabs as they were.
+    drag(&mut rt, "chat-side-resize", -120.0, 0.0);
+    assert_eq!(rt.state.chat_side_width, 400.0);
+    assert_eq!(rect(&rt, "chat-side")[2], 400.0);
+    assert_eq!(rt.state.chat_side_height, 0.0, "the width alone was pulled");
+    assert_eq!(tabs(&rt), before);
+    // The bottom edge down past the window: as tall as the window leaves it, 10pt off its foot.
+    drag(&mut rt, "chat-side-resize-bottom", 0.0, 2000.0);
+    let room = 900.0 - top - 10.0;
+    assert_eq!(rt.state.chat_side_height, room);
+    assert_eq!(rect(&rt, "chat-side")[3], room);
+    // Then the corner up and in, both ways at once, stopping at the least it can be.
+    drag(&mut rt, "chat-side-resize-corner", 60.0, -2000.0);
+    assert_eq!(rt.state.chat_side_width, 340.0);
+    assert_eq!(rt.state.chat_side_height, 240.0);
+    assert_eq!(rect(&rt, "chat-side")[2..], [340.0, 240.0]);
+    assert_eq!(tabs(&rt), before);
+    header(&rt);
+    // The arrow keys move the focused edge; Shift by 40.
+    let (x, y) = rt.find("chat-side-resize-bottom").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle_rt(&mut rt);
+    key_mods(
+        &mut rt,
+        Key::Down,
+        Mods {
+            shift: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(rt.state.chat_side_height, 280.0);
+    // Closed and opened again, the panel keeps its size; the shell's tab does too.
+    rt.tap_key("chat-side-close");
+    rt.tap_key("chat-side-toggle");
+    assert_eq!(rect(&rt, "chat-side")[2..], [340.0, 280.0]);
+    rt.tap_key("chat-side-tab-terminal");
+    assert_eq!(rect(&rt, "chat-side")[2..], [340.0, 280.0]);
+    assert_eq!(tabs(&rt), before);
+    // Pressed twice, the bottom edge gives the height back to the tab: the shell's whole room.
+    let (x, y) = rt.find("chat-side-resize-bottom").unwrap();
+    for _ in 0..2 {
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+    }
+    settle_rt(&mut rt);
+    assert_eq!(rt.state.chat_side_height, 0.0);
+    assert_eq!(rect(&rt, "chat-side")[3], room);
+    assert!(h < room, "the overview was as tall as it holds");
+}
+
+#[test]
+fn cancelling_a_chat_side_corner_drag_preserves_auto_sizing() {
+    let mut rt = open_rt((1440.0, 900.0), |s| {
+        s.developer = true;
+        s.backend_session = Some(1);
+    });
+    rt.tap_key("chat-side-toggle");
+    let baseline_overview = rect(&rt, "chat-side");
+    rt.tap_key("chat-side-tab-terminal");
+    let baseline_terminal = rect(&rt, "chat-side");
+    rt.tap_key("chat-side-tab-overview");
+    assert_eq!(rt.state.chat_side_width, 0.0);
+    assert_eq!(rt.state.chat_side_height, 0.0);
+
+    // Pull the bottom-left corner in auto mode, then cancel with Escape.
+    let (x, y) = rt.find("chat-side-resize-corner").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_move(x - 80.0, y + 120.0);
+    rt.frame(0.0);
+    assert!(rt.state.chat_side_width > 0.0);
+    assert!(rt.state.chat_side_height > 0.0);
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    settle_rt(&mut rt);
+
+    assert_eq!(rt.state.chat_side_width, 0.0);
+    assert_eq!(rt.state.chat_side_height, 0.0);
+    assert!(rt.state.chat_side_drag.is_none());
+    assert_eq!(rect(&rt, "chat-side"), baseline_overview);
+    rt.tap_key("chat-side-tab-terminal");
+    assert_eq!(rect(&rt, "chat-side"), baseline_terminal);
+}

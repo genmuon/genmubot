@@ -1,0 +1,1624 @@
+//! UI interaction tests: chat timeline, sign-in, and connector pickers.
+use super::*;
+
+#[test]
+fn chat_shows_a_loader_until_the_first_read_confirms_it_is_empty() {
+    let mut rt = open_rt((1180.0, 800.0), |s| s.fixture = false);
+    rt.tap_key("bot-beta");
+    assert!(rt.has("chat-loading") && rt.no("chat-empty"));
+
+    rt.upd(|s| s.chat_loading = false);
+    assert!(rt.no("chat-loading") && rt.has("chat-empty"));
+}
+
+#[test]
+fn a_preview_without_runners_preserves_the_unsent_draft() {
+    let mut s = state();
+    s.boot = json!({"runners":[{"id":"codex","enabled":false}]});
+    s.composer = TextEdit::new("继续写草稿");
+    let mut rt = runtime(s, (1180.0, 800.0));
+    assert!(rt.has("local-execution-unavailable"));
+    rt.state.queue_send();
+    assert!(rt.state.actions.is_empty());
+    assert_eq!(rt.state.composer.text, "继续写草稿");
+    rt.upd(|s| s.boot["runners"][0]["enabled"] = true.into());
+    assert!(rt.no("local-execution-unavailable"));
+    rt.state.queue_send();
+    assert!(matches!(rt.state.actions.as_slice(), [Action::Send { .. }]));
+}
+
+#[test]
+fn a_running_task_turns_the_send_key_into_stop_until_something_is_typed() {
+    let press_edge = |rt: &mut Runtime<State>, key| {
+        settle_rt(rt);
+        let [x, y, width, height] = rect(rt, key);
+        let [face_x, _, face_width, _] = rect(rt, "composer-primary-face");
+        assert_eq!(width - face_width, 4.0);
+        assert!(x + 1.0 < face_x);
+        let (px, py) = (x + 1.0, y + height / 2.0);
+        tap(rt, px, py);
+        settle_rt(rt);
+    };
+    let mut s = state();
+    s.running = true;
+    s.composer = TextEdit::new("下一条");
+    let mut rt = runtime(s, (1180.0, 800.0));
+    assert!(rt.no("stop"));
+    press_edge(&mut rt, "send");
+    assert!(matches!(rt.state.actions.as_slice(), [Action::Send { .. }]));
+    rt.upd(|s| {
+        s.actions.clear();
+        s.composer = TextEdit::new("");
+    });
+    assert!(rt.no("send"));
+    press_edge(&mut rt, "stop");
+    assert!(matches!(rt.state.actions.as_slice(), [Action::Stop]));
+    rt.upd(|s| s.composer = TextEdit::new("  再说一句"));
+    assert!(rt.no("stop") && rt.has("send"));
+
+    rt.upd(|s| {
+        s.composer = TextEdit::new("");
+        s.running = false;
+        s.bots[0]["queued_count"] = 1.into();
+    });
+    rt.hidden(&["stop", "send"]);
+}
+
+#[test]
+fn composer_send_options_preserve_the_draft_and_allow_pending_message_changes() {
+    let mut s = state();
+    s.running = true;
+    s.supplement_task = Some("running".into());
+    s.composer = TextEdit::new("保留这段草稿");
+    s.queued_messages = Some(vec![crate::model::QueuedMessage {
+        task: "pending".into(),
+        text: "原来的正文".into(),
+        has_attachments: false,
+    }]);
+    let mut rt = runtime(s, (1180.0, 800.0));
+    let open = |rt: &mut Runtime<State>| {
+        settle_rt(rt);
+        right_click(rt, "send");
+        settle_rt(rt);
+        assert_eq!(rt.panel(), Some("composer-send-options"));
+    };
+    open(&mut rt);
+    rt.tap_key("composer-stop");
+    assert!(matches!(rt.state.actions.pop(), Some(Action::Stop)));
+    assert_eq!(rt.state.composer.text, "保留这段草稿");
+
+    open(&mut rt);
+    rt.tap_key("composer-supplement");
+    assert!(matches!(
+        rt.state.actions.pop(),
+        Some(Action::Send { origin: SendOrigin::SupplementComposer(task), .. })
+        if task == "running"
+    ));
+    open(&mut rt);
+    rt.tap_key("composer-queue");
+    assert!(matches!(
+        rt.state.actions.pop(),
+        Some(Action::Send {
+            origin: SendOrigin::QueuedComposer,
+            ..
+        })
+    ));
+
+    rt.tap_key("queue-edit-pending");
+    rt.upd(|s| s.queue_editor.as_mut().unwrap().text = TextEdit::new("更新后的正文"));
+    rt.tap_key("queue-edit-save");
+    assert!(matches!(
+        rt.state.actions.pop(),
+        Some(Action::EditQueued { task, content, .. }) if task == "pending" && content == "更新后的正文"
+    ));
+    rt.tap_key("queue-cancel-pending");
+    assert!(matches!(
+        rt.state.actions.pop(),
+        Some(Action::CancelQueued { task, .. }) if task == "pending"
+    ));
+    assert_eq!(rt.state.composer.text, "保留这段草稿");
+
+    // Older hosts do not advertise an editable queue.
+    rt.update(|s, _| {
+        s.queued_messages = None;
+        s.supplement_task = None;
+    });
+    open(&mut rt);
+    rt.tap_key("composer-queue");
+    assert!(rt.state.actions.is_empty());
+    assert_eq!(rt.state.composer.text, "保留这段草稿");
+}
+
+/// A group takes Queue message while its round goes on, and Steer now only while the host names
+/// a member's turn to add to. What waits shows in the same list as in a chat.
+#[test]
+fn a_group_offers_queue_and_supplement_while_its_members_speak() {
+    let mut s = state();
+    s.bots
+        .push(json!({"id":"room","name":"合成群","members":["alpha","beta"]}));
+    s.selected = Some("room".into());
+    s.running = true;
+    s.supplement_task = Some("speaking".into());
+    s.composer = TextEdit::new("补一句");
+    s.queued_messages = Some(vec![crate::model::QueuedMessage {
+        task: "pending".into(),
+        text: "等大家说完再问".into(),
+        has_attachments: false,
+    }]);
+    let mut rt = runtime(s, (1180.0, 800.0));
+    let open = |rt: &mut Runtime<State>| {
+        settle_rt(rt);
+        right_click(rt, "send");
+        settle_rt(rt);
+    };
+    assert!(rt.has("queue-edit-pending"));
+    open(&mut rt);
+    rt.tap_key("composer-queue");
+    assert!(matches!(
+        rt.state.actions.pop(),
+        Some(Action::Send {
+            origin: SendOrigin::QueuedComposer,
+            ..
+        })
+    ));
+    open(&mut rt);
+    rt.tap_key("composer-supplement");
+    assert!(matches!(
+        rt.state.actions.pop(),
+        Some(Action::Send { origin: SendOrigin::SupplementComposer(task), .. })
+        if task == "speaking"
+    ));
+
+    // The round is between two members, or the speaker waits on a card: nothing to add to.
+    rt.update(|s, _| s.supplement_task = None);
+    open(&mut rt);
+    rt.tap_key("composer-supplement");
+    assert!(rt.state.actions.is_empty());
+    rt.update(|s, _| super::panels::close(s));
+
+    rt.update(|s, _| s.running = false);
+    open(&mut rt);
+    assert_ne!(rt.panel(), Some("composer-send-options"));
+    rt.hidden(&["composer-queue", "composer-supplement"]);
+}
+
+#[test]
+fn a_background_run_shows_a_card_with_its_own_stop_beside_a_free_composer() {
+    let mut s = state();
+    s.running = false;
+    s.background = vec![crate::model::BackgroundRun {
+        task_id: "bg-1".into(),
+        title: "搜日志".into(),
+    }];
+    s.composer = TextEdit::new("先聊别的");
+    let mut rt = runtime(s, (1180.0, 800.0));
+    settle_rt(&mut rt);
+    assert!(rt.has_text("后台进行中：搜日志") && rt.has("send") && rt.no("stop"));
+    rt.tap_key("background-stop-bg-1");
+    assert!(matches!(
+        rt.state.actions.as_slice(),
+        [Action::StopBackground(task)] if task == "bg-1"
+    ));
+    assert_eq!(rt.state.composer.text, "先聊别的");
+    rt.upd(|s| s.background.clear());
+    assert!(rt.no("composer-background"));
+}
+
+#[test]
+fn the_composer_keeps_attachments_and_the_model_to_the_left_of_actions() {
+    for size in [(1180.0, 800.0), (375.0, 812.0)] {
+        let mut s = state();
+        fixtures::models(&mut s);
+        // Two lines: past the one-line box, so every control shows.
+        s.composer = TextEdit::new("继续写草稿\n下一段");
+        let rt = runtime(s, size);
+        let [left, top, width, height] = rect(&rt, "composer-controls");
+        let mut previous = left;
+        for key in [
+            "composer-plus",
+            "composer-model",
+            "composer-speed",
+            "composer-approval",
+            "composer-voice",
+            "send",
+        ] {
+            let [x, y, w, h] = rt
+                .presented(key)
+                .unwrap_or_else(|| panic!("missing {key}"))
+                .0;
+            assert!(
+                x + 0.5 >= previous,
+                "{key} overlaps its neighbor at {size:?}"
+            );
+            assert!(
+                y >= top && y + h <= top + height + 0.5,
+                "{key} leaves the controls"
+            );
+            assert!(x + w <= left + width + 0.5, "{key} leaves the controls");
+            previous = x + w;
+        }
+    }
+}
+
+#[test]
+fn a_wider_window_lets_the_opened_composer_fold_back_to_one_line() {
+    let mut rt = open_rt((920.0, 800.0), fixtures::models);
+    let height = |rt: &Runtime<State>| rect(rt, "composer")[3];
+    let line = height(&rt);
+    rt.tap_key("composer-input/scroll/input");
+    let mut typed = 0;
+    while height(&rt) < line + 14.0 {
+        typed += 1;
+        assert!(typed < 200, "the words never opened the box");
+        commit_ime(&mut rt, "写");
+        settle_rt(&mut rt);
+    }
+    rt.set_viewport((1600.0, 800.0), 1.0);
+    for _ in 0..3 {
+        rt.frame(0.0);
+        rt.settle_all();
+    }
+    rt.frame(0.0);
+    assert!(
+        (height(&rt) - line).abs() < 1.0,
+        "{} vs {line}",
+        height(&rt)
+    );
+}
+
+#[test]
+fn the_composer_stays_one_line_until_the_words_outgrow_it_then_reflows_the_same_editor() {
+    for size in [(1180.0, 800.0), (390.0, 812.0)] {
+        let mut rt = open_rt(size, fixtures::models);
+        let bounds = |rt: &Runtime<State>, key| rect(rt, key);
+        let editor_path = |rt: &Runtime<State>| {
+            rt.elements()
+                .into_iter()
+                .find(|el| el.path.ends_with("/composer-input/scroll/input"))
+                .unwrap()
+                .path
+        };
+        let height = bounds(&rt, "composer")[3];
+        let path = editor_path(&rt);
+        let [_, input_y, _, input_h] = bounds(&rt, "composer-input");
+        for key in ["composer-plus", "composer-voice"] {
+            let [_, y, _, h] = bounds(&rt, key);
+            assert!((y + h / 2.0 - input_y - input_h / 2.0).abs() < 1.0);
+        }
+        assert!(rt.no("send"));
+        let settle = |rt: &mut Runtime<State>| {
+            rt.frame(0.0);
+            settle_rt(rt);
+        };
+        // Focus alone keeps the one line.
+        rt.tap_key("composer-input/scroll/input");
+        assert!(rt.state.composer.focused);
+        assert_eq!(editor_path(&rt), path);
+        assert!((bounds(&rt, "composer")[3] - height).abs() < 1.0);
+        assert!(rt.no("send"));
+        rt.ime(Ime::Preedit("xie".into(), Some((0, 3)), Vec::new()));
+        rt.frame(0.0);
+        assert!(rt.state.composer.text.is_empty() && rt.state.composer.preedit().is_some());
+        rt.ime(Ime::Commit("写".into()));
+        settle(&mut rt);
+        assert_eq!(rt.state.composer.text, "写");
+        assert!(rt.state.actions.is_empty());
+        // A word that fits stays on the line, and can be sent from it.
+        assert!((bounds(&rt, "composer")[3] - height).abs() < 1.0);
+        assert!(rt.has("send"));
+        // Words past the line open the box, the same editor in it.
+        rt.ime(Ime::Commit("写".repeat(60)));
+        settle(&mut rt);
+        assert_eq!(editor_path(&rt), path);
+        assert!(bounds(&rt, "composer")[3] > height + 14.0);
+        assert!(rt.has("composer-model") && rt.has("send"));
+
+        rt.upd(|s| s.composer = TextEdit::new(""));
+        tap(&mut rt, size.0 - 18.0, size.1 / 2.0);
+        settle_rt(&mut rt);
+        assert!(!rt.state.composer.focused);
+        assert!((bounds(&rt, "composer")[3] - height).abs() < 1.0);
+        rt.upd(|s| {
+            s.draft_attachments.insert(
+                s.draft_key(),
+                vec![json!({"id": "file", "filename": "对话记录.txt"})],
+            );
+        });
+        settle_rt(&mut rt);
+        assert!(rt.has("send"));
+        assert!(bounds(&rt, "composer")[3] > height + 14.0);
+        // Sending from the one-line box: it goes as it is, with no larger box first.
+        rt.upd(|s| {
+            s.draft_attachments.clear();
+            s.composer = TextEdit::new("你好");
+            s.busy = true;
+            s.running = true;
+        });
+        settle_rt(&mut rt);
+        assert!((bounds(&rt, "composer")[3] - height).abs() < 1.0);
+        // The run goes on in the same box, its stop key there.
+        rt.upd(|s| {
+            s.composer = TextEdit::new("");
+            s.busy = false;
+        });
+        settle_rt(&mut rt);
+        assert!(rt.has("stop"));
+        assert!((bounds(&rt, "composer")[3] - height).abs() < 1.0);
+    }
+}
+
+#[test]
+fn a_narrow_idle_composer_reveals_model_controls_without_starting_the_editor() {
+    let mut rt = open_rt((375.0, 800.0), fixtures::models);
+    assert!(rt.no("composer-model"));
+    rt.tap_key("composer-options");
+    assert!(!rt.state.composer.focused);
+    assert!(rt.has("composer-model") && rt.has("composer-approval"));
+    rt.tap_key("composer-model");
+    assert_eq!(rt.panel(), Some("composer-model"));
+    rt.update(|s, _| super::panels::close(s));
+    rt.tap_key("composer-options");
+    assert!(rt.no("composer-model") && !rt.state.composer.focused);
+}
+
+#[test]
+fn the_owner_bar_asks_the_cat_opening_it_or_bringing_it_once() {
+    let claims = |rt: &Runtime<State>| {
+        rt.state
+            .actions
+            .iter()
+            .filter(|action| {
+                matches!(
+                    action,
+                    Action::Scoped { session: 7, action } if matches!(
+                        action.as_ref(), Action::ClaimCat { name } if name == &tr("小猫")
+                    )
+                )
+            })
+            .count()
+    };
+    for width in [1180.0, 390.0] {
+        let mut s = state();
+        s.fixture = false;
+        s.backend_session = Some(7);
+        s.selected = None;
+        s.panel = Some("settings".into());
+        let mut rt = runtime(s, (width, 800.0));
+        rt.update(|s, _| s.panel = None);
+        let ask = |rt: &mut Runtime<State>| {
+            if width > 760.0 {
+                rt.tap_key("settings-entry");
+                return rt.tap_key("owner-menu-cat");
+            }
+            rt.clicks(&["tab-me", "settings-cat"]);
+            rt.update(|s, _| s.panel = None);
+        };
+        // Before the list arrives nothing is known about the cat: the key waits.
+        ask(&mut rt);
+        assert_eq!(claims(&rt), 0);
+
+        rt.update(|s, _| {
+            s.bots_loaded = true;
+            s.bots
+                .push(json!({"id":"cat","name":"小猫","special":"cat","hidden":true}));
+        });
+        ask(&mut rt);
+        ask(&mut rt);
+        assert_eq!(claims(&rt), 1, "one claim at {width}");
+
+        // A visible cat opens at once, closing what covered the chat.
+        rt.update(|s, _| {
+            s.actions.clear();
+            s.busy = false;
+            s.bots.last_mut().unwrap()["hidden"] = false.into();
+            s.panel = Some("settings".into());
+        });
+        rt.update(|s, _| super::sidebar::ask_cat(s, Some("遇到这个报错".into())));
+        assert_eq!(rt.state.selected.as_deref(), Some("cat"));
+        assert!(rt.state.panel.is_none());
+        assert_eq!(rt.state.composer.text, "遇到这个报错");
+        assert_eq!(claims(&rt), 0);
+
+        // Asking again keeps what the owner had typed to the cat and puts the question under it.
+        rt.update(|s, _| s.composer = TextEdit::new("还没发的话"));
+        rt.update(|s, _| super::sidebar::ask_cat(s, Some("又一个报错".into())));
+        assert_eq!(rt.state.composer.text, "还没发的话\n\n又一个报错");
+    }
+}
+
+#[test]
+fn a_danger_notice_offers_to_ask_the_cat_about_its_words() {
+    fn view(_: &State, _: &mut rune::Cx<State>) -> El {
+        super::notice::danger(&crate::theme::kit(false), "连不上服务器").w(360.0)
+    }
+    let mut s = state();
+    s.bots_loaded = true;
+    s.bots
+        .push(json!({"id":"cat","name":"小猫","special":"cat","hidden":false}));
+    let mut rt = Runtime::new(s, view, (360.0, 80.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    let (x, y) = rt.find("notice-ask-cat").unwrap();
+    tap(&mut rt, x, y);
+    assert_eq!(rt.state.selected.as_deref(), Some("cat"));
+    assert!(rt.state.composer.text.ends_with("连不上服务器"));
+}
+
+#[test]
+fn a_sign_in_code_is_typed_and_sent_from_settings_only() {
+    let mut s = state();
+    s.fixture = false;
+    s.backend_session = Some(7);
+    s.panel = Some("providers".into());
+    s.put("/providers", json!({"providers":[{"id":"claude","name":"Claude Code","installed":true,"enabled":true,"signed_in":false,"hidden":[],"added":[],"models":[]}],"vendors":[],"presets":[]}));
+    s.boot = json!({
+        "cli_jobs":[{"provider":"claude","id":"job-1","stage":"signing_in","url":"https://claude.com/cai/oauth/authorize","takes_code":true}],
+        "cli_updates":[{"id":"opencode","name":"OpenCode","current":"2.4.3","latest":"2.4.4"}]
+    });
+    // The sign-in lives on the provider's own page, drilled into from the list.
+    s.ed("providers-open", "claude");
+    let mut rt = runtime(s, (1180.0, 800.0));
+    rt.tap_key("provider-code-claude/value/input");
+    // Pasted, as people do with the code from the sign-in page; a secure field takes no IME text.
+    rt.paste("synthetic-code#state");
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.edit("provider-code-claude").text,
+        "synthetic-code#state"
+    );
+    rt.tap_key("provider-code-submit-claude");
+    assert!(has_action(&rt, |action| matches!(action,
+        Action::Scoped {session:7,action} if matches!(action.as_ref(),
+            Action::ProviderOperation {id,operation,body,..}
+                if id=="claude" && operation=="code"
+                    && *body==json!({"code":"synthetic-code#state","job":"job-1"})))));
+    rt.upd(|s| {
+        s.actions.clear();
+        s.panel = None;
+    });
+    assert!(rt.no("provider-code-claude"));
+    rt.tap_key("cli-upgrade");
+    assert!(
+        matches!(rt.state.actions.as_slice(),[Action::Scoped {session:7,action}]
+        if matches!(action.as_ref(),Action::ProviderOperation {id,operation,body,..}
+            if id.is_empty() && operation=="cli-updates" && *body==json!({})))
+    );
+}
+
+#[test]
+fn the_unselected_desktop_shows_the_welcome_create_action() {
+    let mut s = state();
+    s.selected = None;
+    s.messages.clear();
+    let mut rt = runtime(s, (1120.0, 780.0));
+    assert!(rt.has("welcome") && rt.no("composer"));
+    rt.tap_key("welcome-create");
+    assert_eq!(rt.panel(), Some("new-bot"));
+    assert!(rt.state.selected.is_none());
+}
+
+#[test]
+fn selecting_bots_keeps_each_draft_and_dispatches_the_selected_id() {
+    let mut rt = open_rt((1120.0, 780.0), |s| {
+        s.composer = TextEdit::new("未发出的消息")
+    });
+    rt.tap_key("bot-beta");
+    assert_eq!(rt.state.selected.as_deref(), Some("beta"));
+    assert!(rt.state.composer.text.is_empty());
+    assert!(has_action(
+        &rt,
+        |a| matches!(a, Action::SelectBot(id, None, _) if id == "beta")
+    ));
+    rt.tap_key("bot-alpha");
+    assert_eq!(rt.state.composer.text, "未发出的消息");
+}
+
+#[test]
+fn reselecting_the_open_bot_keeps_the_draft_selection_and_chat() {
+    let mut s = state();
+    s.composer = TextEdit::new("draft");
+    s.composer.anchor = 1;
+    s.composer.focus = 3;
+    let view = s.chat_view;
+    let messages = s.messages.len();
+    let mut rt = runtime(s, (1120.0, 780.0));
+    rt.tap_key("bot-alpha");
+    assert_eq!(rt.state.chat_view, view);
+    assert_eq!(rt.state.messages.len(), messages);
+    assert_eq!((rt.state.composer.anchor, rt.state.composer.focus), (1, 3));
+    assert!(!has_action(&rt, |action| matches!(
+        action,
+        Action::SelectBot(..) | Action::LoadDrafts { .. }
+    )));
+}
+
+#[test]
+fn an_app_the_company_has_not_opened_says_so_and_does_not_connect() {
+    let mut s = state();
+    fixtures::github_connector(&mut s);
+    s.boot["connectors"] = json!([{"id":"github","name":"GitHub","status":"disconnected",
+        "auth":"github","policy":"closed"}]);
+    let mut rt = runtime(s, (1280.0, 860.0));
+    let texts: Vec<String> = all_texts(&rt);
+    assert!(texts.iter().any(|t| t == "公司未开放"), "{texts:?}");
+    let before = rt.state.actions.len();
+    rt.tap_key("connection-primary");
+    assert_eq!(rt.state.actions.len(), before);
+}
+
+#[test]
+fn a_missing_cli_is_installed_only_when_the_owner_presses_the_button() {
+    let open = |missing: bool| {
+        let mut s = state();
+        fixtures::github_connector(&mut s);
+        s.fixture = false;
+        s.backend_session = Some(7);
+        s.boot["connectors"] = json!([{"id":"1password","name":"1Password","auth":"1password",
+            "status":"disconnected","cli_missing":missing}]);
+        super::panels::connections::select(&mut s, Some("1password".into()));
+        runtime(s, (1280.0, 860.0))
+    };
+    let asked = |rt: &Runtime<State>| {
+        let sent = |a: &&Action| matches!(a, Action::Scoped { action, .. } if matches!(**action, Action::Connector(_)));
+        rt.state.actions.iter().filter(sent).count()
+    };
+    let mut rt = open(true);
+    assert_eq!(asked(&rt), 0);
+    rt.tap_key("connection-install");
+    assert_eq!(asked(&rt), 1);
+    let installed = open(false).elements();
+    let key = Some("connection-install");
+    assert!(!installed.iter().any(|e| e.key.as_deref() == key));
+}
+
+#[test]
+fn a_connected_apps_words_all_sit_in_cards_not_bare_on_the_dialog() {
+    let inside = |s: State, card: &str, words: &[&str]| {
+        let all = runtime(s, (1280.0, 860.0)).elements();
+        let find = |pick: &dyn Fn(&rune::ElementInfo) -> bool, what: &str| {
+            let found = all.iter().find(|e| pick(e));
+            found.unwrap_or_else(|| panic!("missing {what}")).rect
+        };
+        let card = find(&|e| e.key.as_deref() == Some(card), card);
+        for words in words {
+            let at = find(&|e| e.text.as_deref() == Some(*words), words);
+            assert!(
+                at[0] >= card[0]
+                    && at[1] >= card[1]
+                    && at[0] + at[2] <= card[0] + card[2]
+                    && at[1] + at[3] <= card[1] + card[3],
+                "{words} sits outside the card"
+            );
+        }
+    };
+    let mut s = state();
+    fixtures::github_connector(&mut s);
+    let words = ["GitHub", "已连接", "example-owner", "上次验证"];
+    inside(s, "connection-card", &words);
+    let mut s = state();
+    fixtures::github_connector(&mut s);
+    s.boot["connectors"] =
+        json!([{"id":"github","name":"GitHub","status":"disconnected","auth":"github"}]);
+    inside(s, "connection-card", &["GitHub", "未连接"]);
+    let mut s = state();
+    fixtures::github_connector(&mut s);
+    s.boot["connectors"] =
+        json!([{"id":"github","name":"GitHub","status":"disconnected","auth":"github"}]);
+    inside(
+        s,
+        "connection-steps",
+        &["点连接", "在 GitHub 授权，选好仓库后保存"],
+    );
+    let mut s = state();
+    fixtures::github_connector(&mut s);
+    s.boot["connectors"] =
+        json!([{"id":"github","name":"GitHub","status":"configured_unverified","auth":"github"}]);
+    inside(s, "connection-steps", &["点重新连接"]);
+    // A vendor's own steps, then the one that is ours; the button that opens its page reads as
+    // the first of them.
+    let slack = || {
+        let mut s = state();
+        fixtures::github_connector(&mut s);
+        s.boot["connectors"] = json!([{"id":"slack","name":"Slack","status":"disconnected",
+            "auth":"token","help":"https://api.slack.com/apps",
+            "steps":["打开 Slack API","点 Create New App 建一个应用"]}]);
+        super::panels::connections::select(&mut s, Some("slack".into()));
+        s
+    };
+    let steps = ["点 Create New App 建一个应用", "粘到下面，点保存并验证"];
+    inside(slack(), "connection-steps", &steps);
+    let all = runtime(slack(), (1280.0, 860.0)).elements();
+    let opens = all
+        .iter()
+        .filter(|e| e.text.as_deref() == Some("打开 Slack API"));
+    assert_eq!(opens.count(), 2, "the step, and the button under the steps");
+}
+
+#[test]
+fn a_long_repository_list_scrolls_in_its_own_box() {
+    let open = |count: usize| {
+        let mut s = state();
+        fixtures::github_connector(&mut s);
+        s.put(
+            super::panels::connections::REPOSITORIES,
+            (0..count)
+                .map(|i| json!({"name": format!("org/repository-{i}")}))
+                .collect(),
+        );
+        runtime(s, (1280.0, 860.0))
+    };
+    // Three rows of 32 and the hairlines between them.
+    assert_eq!(rect(&open(3), "connection-repository-list")[3], 98.0);
+    // Twelve used to make the dialog twelve rows taller. Five and a half show; the rest scroll.
+    let mut rt = open(12);
+    let list = rect(&rt, "connection-repository-list");
+    assert!(
+        (181.0..=182.0).contains(&list[3]),
+        "the box is {} tall",
+        list[3]
+    );
+    let last = "connection-repository-org/repository-11";
+    assert!(rect(&rt, last)[1] > list[1] + list[3]);
+    rt.wheel(list[0] + 40.0, list[1] + 40.0, -600.0);
+    rt.frame(0.0);
+    let row = rect(&rt, last);
+    assert!(row[1] >= list[1] && row[1] + row[3] <= list[1] + list[3] + 0.5);
+}
+
+#[test]
+fn deleting_a_widget_asks_only_whether_to_take_the_widget_away() {
+    let mut s = state();
+    s.islands = vec![
+        json!({"id":"gh","kind":"github","name":"GitHub"}),
+        json!({"id":"notes","kind":null,"name":"便签"}),
+    ];
+    let mut rt = runtime(s, (1180.0, 800.0));
+    rt.update(|s, _| super::island_dock::open_delete(s, "gh"));
+    settle_rt(&mut rt);
+    let texts: Vec<String> = all_texts(&rt);
+    // Connector widgets clarify that external data is unaffected and never warn of irreversible data loss.
+    assert!(
+        texts.iter().any(|t| t == "删除「GitHub」挂件？"),
+        "{texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == "将从侧栏移除该挂件，不会影响已连接的外部数据，之后可重新添加。"),
+        "{texts:?}"
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t.contains("不能恢复") || t.contains("无法恢复")),
+        "{texts:?}"
+    );
+    assert!(rt.has("island-delete-confirm"));
+
+    // Custom Bot-built page widgets still warn that local data will be cleared irreversibly.
+    rt.update(|s, _| super::island_dock::open_delete(s, "notes"));
+    settle_rt(&mut rt);
+    let page_texts: Vec<String> = all_texts(&rt);
+    assert!(
+        page_texts.iter().any(|t| t == "删除「便签」挂件？"),
+        "{page_texts:?}"
+    );
+    assert!(
+        page_texts
+            .iter()
+            .any(|t| t == "将从侧栏移除该挂件并清除其本地数据，无法恢复。"),
+        "{page_texts:?}"
+    );
+    assert!(rt.has("island-delete-confirm"));
+}
+
+#[test]
+fn the_github_widget_keeps_its_repository_choices_in_a_menu_off_the_page() {
+    let mut s = state();
+    s.developer = true;
+    s.islands = vec![json!({"id":"gh","kind":"github","name":"GitHub"})];
+    let names: Vec<Value> = (0..12)
+        .map(|i| json!({"name": format!("org/repository-{i:02}")}))
+        .collect();
+    s.put("/project-updates/repositories", Value::Array(names));
+    let mut rt = runtime(s, (1180.0, 800.0));
+    rt.tap_key("island-bookmark-gh");
+    // Nothing chosen: the pane holds one button and no list of repositories.
+    let last = "repository-org/repository-11";
+    assert!(rt.no(last));
+    rt.tap_key("choose-repositories");
+    let menu = super::connector_widget::MENU;
+    assert_eq!(rt.panel(), Some(menu));
+    rt.tap_key(last);
+    assert_eq!(rt.state.repositories.chosen, ["org/repository-11"]);
+    // It stays open for the next tick, and the header key opens the same menu.
+    assert_eq!(rt.panel(), Some(menu));
+    rt.tap_key("repository-org/repository-00");
+    assert_eq!(rt.state.repositories.chosen.len(), 2);
+    rt.upd(|s| s.panel = None);
+    assert!(rt.no(last) && rt.no("choose-repositories"));
+    rt.tap_key("island-repositories-gh");
+    assert_eq!(rt.panel(), Some(menu));
+}
+
+#[test]
+fn the_github_menu_slider_sets_how_many_prs_each_repository_reads() {
+    let mut s = state();
+    s.developer = true;
+    s.ready = true;
+    s.boot = json!({"connectors":[{"id":"github","status":"connected"}]});
+    s.islands = vec![json!({"id":"gh","kind":"github","name":"GitHub"})];
+    s.repositories.chosen = vec!["org/a".into()];
+    s.put("/project-updates/repositories", json!([{"name":"org/a"}]));
+    let mut rt = runtime(s, (1180.0, 800.0));
+    rt.clicks(&["island-bookmark-gh", "island-repositories-gh"]);
+    settle_rt(&mut rt);
+    rt.clear();
+    // Above the list; dragging only moves the key, letting go at the far left reads one each.
+    let slider = rect(&rt, "repository-pr-count");
+    let list = rect(&rt, "repository-org/a");
+    assert!(slider[1] < list[1]);
+    let (middle, y) = (slider[0] + slider[2] / 2.0, slider[1] + slider[3] / 2.0);
+    rt.pointer_down(middle, y);
+    rt.pointer_move(middle, y);
+    rt.frame(0.0);
+    assert!(reads(&rt).is_empty(), "{:?}", reads(&rt));
+    rt.pointer_move(slider[0] + 1.0, y);
+    rt.pointer_up(slider[0] + 1.0, y);
+    rt.frame(0.0);
+    assert_eq!(rt.state.repositories.pr_count, Some(1));
+    assert_eq!(reads(&rt), ["/project-updates?repos=org%2Fa&count=1"]);
+
+    rt.upd(|s| s.panel = None);
+    rt.clicks(&["composer-plus", "attach-repository"]);
+    assert_eq!(rt.panel(), Some("repository-picker"));
+    assert_eq!(rt.state.repositories.pr_count, Some(1));
+    let Some(Action::ReadRepositories(read)) = last_act(&rt).cloned() else {
+        panic!("expected repository read");
+    };
+    rt.upd(|s| {
+        assert!(repositories::apply(
+            s,
+            read,
+            Ok(json!([{"name":"org/attached"}]))
+        ));
+    });
+    rt.tap_key("repository-org/attached");
+    assert!(rt.has("composer-repository-org/attached"));
+    assert_eq!(rt.state.repositories.pr_count, Some(1));
+    assert_eq!(rt.state.repositories.chosen, ["org/a"]);
+}
+
+#[test]
+fn github_picker_reaches_the_twelfth_repository_inside_the_list_box() {
+    let mut s = state();
+    s.developer = true;
+    s.boot = json!({"connectors":[{"id":"github","status":"connected"}]});
+    s.composer = TextEdit::new("保留列表选择前的草稿");
+    let mut rt = runtime(s, (1180.0, 800.0));
+    rt.clicks(&["composer-plus", "attach-repository"]);
+    let Some(Action::ReadRepositories(read)) = last_act(&rt).cloned() else {
+        panic!("expected authorized repository list");
+    };
+    let names = (0..12).map(|i| json!({"name": format!("org/repository-{i:02}")}));
+    rt.upd(|s| assert!(repositories::apply(s, read, Ok(names.collect()))));
+    // The picker shows eight and a half rows; the rest remain reachable by scrolling.
+    let list = rect(&rt, "repository-list");
+    assert!(
+        (280.0..=281.0).contains(&list[3]),
+        "the box is {} tall",
+        list[3]
+    );
+    let last = "repository-org/repository-11";
+    assert!(rect(&rt, last)[1] > list[1] + list[3]);
+    rt.wheel(list[0] + 40.0, list[1] + 40.0, -600.0);
+    rt.frame(0.0);
+    rt.tap_key(last);
+    assert_eq!(rt.state.composer.text, "保留列表选择前的草稿");
+    assert!(rt.state.panel.is_none() && rt.has("composer-repository-org/repository-11"));
+}
+
+#[test]
+fn github_picker_adds_a_listed_repository_as_a_chip_sent_as_a_link() {
+    let mut s = state();
+    s.developer = true;
+    s.boot = json!({"connectors":[{"id":"github","status":"connected"}]});
+    s.composer = TextEdit::new("检查这个仓库");
+    let mut rt = runtime(s, (1180.0, 800.0));
+    rt.clicks(&["composer-plus", "attach-repository"]);
+    let Some(Action::ReadRepositories(read)) = last_act(&rt).cloned() else {
+        panic!("expected repository read");
+    };
+    rt.upd(|s| {
+        assert!(repositories::apply(
+            s,
+            read,
+            Ok(json!([{"name":"org/demo"},{"name":"org/../invalid"}]))
+        ));
+    });
+    assert!(rt.no("repository-org/../invalid"));
+    rt.tap_key("repository-org/demo");
+    assert_eq!(rt.state.composer.text, "检查这个仓库");
+    assert!(rt.state.panel.is_none() && rt.has("composer-repository-org/demo"));
+    rt.update(|s, _| s.queue_send());
+    let Some(Action::Send { sent, snapshot, .. }) = last_act(&rt) else {
+        panic!("expected a send");
+    };
+    assert_eq!(sent, "检查这个仓库");
+    assert_eq!(
+        snapshot.original_text,
+        "检查这个仓库\n\nhttps://github.com/org/demo"
+    );
+    rt.tap_key("composer-repository-remove-org/demo");
+    assert!(rt.no("composer-repository-org/demo"));
+}
+
+#[test]
+fn each_repository_in_the_github_widget_folds_by_its_title() {
+    let mut rt = open_rt((1280.0, 860.0), fixtures::github_widget);
+    settle_rt(&mut rt);
+    let folds: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter_map(|e| e.key.clone())
+        .filter(|key| key.starts_with("widget-fold-"))
+        .collect();
+    assert_eq!(folds.len(), 2, "one fold per chosen repository");
+    assert!(rt.shows("chore: release 1.0.0"));
+    rt.tap_key(&folds[0]);
+    assert!(
+        !rt.shows("chore: release 1.0.0"),
+        "the first repository shuts"
+    );
+    assert!(rt.shows("订阅：换档按剩余时间折算"), "the other stays open");
+    rt.tap_key(&folds[0]);
+    assert!(rt.shows("chore: release 1.0.0"));
+}
+
+#[test]
+fn the_github_widget_reads_its_prs_again_while_it_is_in_view() {
+    use crate::view::connector_widget::{answer, poll};
+    use std::time::{Duration, Instant};
+    let mut rt = open_rt((1280.0, 860.0), fixtures::github_widget);
+    settle_rt(&mut rt);
+    let path = "/project-updates?repos=genmuon%2Fgenmubot%2Cgenmuon%2Fwidgets";
+    let asked = |rt: &Runtime<State>| read_count(rt, path);
+    let old = rt.state.panel_cache[path].clone();
+    let reply = |rt: &mut Runtime<State>, value: Result<Value, String>| {
+        rt.upd(|s| {
+            s.connector_widgets.reading.insert(path.into());
+            answer(s, path.into(), value.clone());
+        });
+    };
+    reply(&mut rt, Ok(old.clone()));
+    let start = Instant::now();
+    let at = |seconds: u64| start + Duration::from_secs(seconds);
+    let before = asked(&rt);
+    rt.update(|s, _| {
+        poll(s, at(10), true);
+        poll(s, at(60), true);
+    });
+    assert_eq!(asked(&rt), before, "not before two minutes");
+    rt.update(|s, _| {
+        poll(s, at(125), true);
+    });
+    assert_eq!(asked(&rt), before + 1, "every two minutes");
+    rt.frame(0.0);
+    assert!(rt.no("connector-reading"), "the old PRs stay up meanwhile");
+    assert!(rt.shows("chore: release 1.0.0"));
+    reply(&mut rt, Err("断网".into()));
+    assert!(rt.shows("chore: release 1.0.0"), "a failed read keeps them");
+    rt.update(|s, _| {
+        assert!(poll(s, at(300), false).is_none());
+    });
+    assert_eq!(asked(&rt), before + 1, "nothing while the window is hidden");
+    rt.update(|s, _| {
+        poll(s, at(300), true);
+    });
+    assert_eq!(
+        asked(&rt),
+        before + 2,
+        "at once when it is back after a while"
+    );
+}
+
+#[test]
+fn the_github_widget_shows_bot_status_and_filters_prs_by_state() {
+    let mut rt = open_rt((1280.0, 860.0), fixtures::github_bot_status);
+    settle_rt(&mut rt);
+    assert!(rt.has_text("Bot 状态") && !rt.shows("并行 Bot 状态"));
+    rt.shown(&[
+        "dev-overview-working-fixture-work",
+        "dev-overview-prs-fixture-work",
+    ]);
+    rt.hidden(&[
+        "dev-overview-working-fixture-review",
+        "dev-overview-working-fixture-main",
+    ]);
+    // All five filters on one line at the widget's own width.
+    let line = rect(&rt, "github-pr-filter-all")[1];
+    for filter in ["merged", "open", "draft", "closed"] {
+        let at = rect(&rt, &format!("github-pr-filter-{filter}"))[1];
+        assert!((at - line).abs() < 1.0, "{filter} on the first line");
+    }
+    for (filter, shown, gone) in [
+        (
+            "merged",
+            "chore: release 1.0.0",
+            "挂件：计时器在最小化后继续走",
+        ),
+        (
+            "open",
+            "付款：没回音的结账不再卡一天，付过的等到确认，拒绝的原因说清楚",
+            "chore: release 1.0.0",
+        ),
+        (
+            "draft",
+            "挂件：计时器在最小化后继续走",
+            "试验：把聊天列表换成网格",
+        ),
+        (
+            "closed",
+            "试验：把聊天列表换成网格",
+            "挂件：计时器在最小化后继续走",
+        ),
+        ("all", "试验：把聊天列表换成网格", "（无）"),
+    ] {
+        rt.tap_key(&format!("github-pr-filter-{filter}"));
+        assert!(rt.shows(shown), "{filter} shows {shown}");
+        assert!(!rt.shows(gone), "{filter} hides {gone}");
+    }
+    rt.tap_key("dev-overview-fold");
+    assert!(rt.no("dev-overview-bot-fixture-work") && rt.has("dev-overview-fold"));
+}
+
+/// Hand off to Bot stands at the end of the PR card's tab row and opens a menu of Bots; the one
+/// chosen gets the PR in its chat.
+#[test]
+fn a_pr_goes_to_the_bot_chosen_from_the_menu_at_the_end_of_its_tab_row() {
+    use crate::view::connector_widget::pull;
+    let mut rt = open_rt((1280.0, 860.0), fixtures::pull_card);
+    settle_rt(&mut rt);
+    let [_, tabs_y, _, tabs_h] = rect(&rt, "pull-tab-discussion");
+    let [key_x, key_y, _, key_h] = rect(&rt, "pull-handoff-bot");
+    assert!(
+        (key_y + key_h / 2.0 - (tabs_y + tabs_h / 2.0)).abs() < 2.0,
+        "on the tab row"
+    );
+    assert!(key_x > rect(&rt, "pull-tab-checks")[0], "at its end");
+    assert!(
+        rt.no("pull-tracking-bar"),
+        "no empty box left under the tabs"
+    );
+    rt.tap_key("pull-handoff-bot");
+    assert_eq!(rt.panel(), Some(pull::BOT_MENU));
+    assert!(rt.has("pull-card-close"), "the card stays under the menu");
+    rt.shown(&[
+        "pull-handoff-to-fixture-main",
+        "pull-handoff-to-fixture-work",
+    ]);
+    rt.tap_key("pull-handoff-to-fixture-work");
+    assert_eq!(rt.state.selected.as_deref(), Some("fixture-work"));
+    assert!(
+        rt.state.connector_widgets.pull.is_none(),
+        "the card gives way to the chat"
+    );
+    assert_eq!(rt.panel(), None);
+    assert!(rt.state.menu_over.is_none());
+}
+
+#[test]
+fn a_pr_row_opens_its_card_in_the_app_and_github_stays_one_key_away() {
+    use crate::view::connector_widget::{answer, pull};
+    let mut rt = open_rt((1280.0, 860.0), fixtures::github_widget);
+    settle_rt(&mut rt);
+    let title = "chore: release 1.0.0";
+    let row = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.text.as_deref() == Some(title));
+    let [x, y, _, h] = row.expect("the PR's row").rect;
+    tap(&mut rt, x + 4.0, y + h / 2.0);
+    let path = "/project-updates/pull?repo=genmuon%2Fgenmubot&number=700";
+    assert_eq!(rt.panel(), Some(pull::CARD));
+    assert!(rt.read(path));
+    let browser = |rt: &Runtime<State>| {
+        let opened = |a: &&Action| matches!(a, Action::OpenUrl(_));
+        rt.state.actions.iter().filter(opened).count()
+    };
+    assert_eq!(browser(&rt), 0, "the row no longer opens a browser");
+    rt.upd(|s| {
+        let pr = json!({"number":700,"subject":"chore: release 1.0.0","labels":[{"label":"已合并"}],
+            "author":"octo","head":"fix","base":"main","files":2,"additions":3,"deletions":1,
+            "body":"<!-- hidden -->正文","comments":[{"author":"bot","body":"看过了"}]});
+        answer(s, path.into(), Ok(pr));
+    });
+    assert_shows(&rt, &["octo", "fix → main", "正文", "看过了"]);
+    assert!(!rt.shows("hidden"));
+    // The backend came back: what was read is gone, and the open card asks for its PR again.
+    let asked = |rt: &Runtime<State>| read_count(rt, path);
+    assert_eq!(asked(&rt), 1);
+    rt.update(|s, _| {
+        s.panel_cache.clear();
+        s.connector_widgets.reading.clear();
+        super::connector_widget::read(s);
+    });
+    assert_eq!(asked(&rt), 2);
+    // A right-click on the card opens its menu over it, and the card stays where it was.
+    let right_click = |rt: &mut Runtime<State>| {
+        settle_rt(rt);
+        let (x, y) = rt.find("pull-card-title").expect("title");
+        right_tap(rt, x, y);
+        settle_rt(rt);
+    };
+    right_click(&mut rt);
+    assert_eq!(rt.panel(), Some(super::context_menu::PANEL));
+    assert!(rt.has("pull-card-close"), "the card stays under it");
+    assert_shows(&rt, &["复制", "在 GitHub 打开", "复制链接", "关闭"]);
+    rt.tap_key("context-item-1");
+    assert!(matches!(last_act(&rt),
+        Some(Action::OpenUrl(url)) if url == "https://github.com/genmuon/genmubot/pull/700"));
+    assert_eq!(rt.panel(), Some(pull::CARD));
+    right_click(&mut rt);
+    rt.tap_key("context-item-3");
+    assert_eq!(rt.state.panel, None);
+    assert!(pull::open(
+        &mut rt.state,
+        "fixture-github",
+        &json!({"repo":"genmuon/genmubot","number":700})
+    ));
+    rt.frame(0.0);
+    rt.tap_key("pull-card-github");
+    assert!(matches!(last_act(&rt),
+        Some(Action::OpenUrl(url)) if url == "https://github.com/genmuon/genmubot/pull/700"));
+    rt.tap_key("pull-card-close");
+    assert_eq!(rt.state.panel, None);
+    // A widget a Bot wrote cannot open a PR's card by naming one.
+    let named = json!({"repo":"genmuon/genmubot","number":700});
+    assert!(!pull::open(&mut rt.state, "not-the-github-widget", &named));
+    // A PR that cannot be read says so, and GitHub is still a key away.
+    assert!(pull::open(&mut rt.state, "fixture-github", &named));
+    rt.upd(|s| {
+        answer(
+            s,
+            path.into(),
+            Err("无法读取这个 PR，请在 GitHub 查看。".into()),
+        )
+    });
+    assert!(rt.shows("无法读取这个 PR") && rt.has("pull-card-github"));
+    // A main server older than the card has no route for it: the PR opens on GitHub instead of
+    // showing that refusal, and from then on a row goes straight there.
+    rt.upd(|s| {
+        pull::close(s);
+        s.actions.clear();
+        assert!(pull::open(s, "fixture-github", &named));
+        answer(s, path.into(), Ok(json!({"missing": true})));
+    });
+    assert_eq!(rt.state.panel, None);
+    assert!(matches!(last_act(&rt),
+        Some(Action::OpenUrl(url)) if url == "https://github.com/genmuon/genmubot/pull/700"));
+    assert!(!pull::open(&mut rt.state, "fixture-github", &named));
+}
+
+#[test]
+fn a_chat_pull_link_opens_the_github_card_without_a_widget() {
+    use crate::view::connector_widget::{answer, pull};
+
+    let url = "https://github.com/org/demo/pull/806";
+    let other = "https://example.invalid/guide";
+    let path = "/project-updates/pull?repo=org%2Fdemo&number=806";
+    let mut s = state();
+    s.messages = vec![json!({
+        "id": "pr-link",
+        "role": "assistant",
+        "text": format!("[查看 #806]({url}) · [其他页面]({other})")
+    })];
+    let mut rt = runtime(s, (1180.0, 800.0));
+    assert!(rt.state.islands.is_empty());
+    let no_browser = |rt: &Runtime<State>| {
+        assert!(!has_action(rt, |action| matches!(
+            action,
+            Action::OpenUrl(_)
+        )));
+    };
+    assert!(!rt.read(path));
+    rt.tap_key(url);
+    assert_eq!(rt.panel(), Some(pull::CARD));
+    assert!(rt.read(path));
+    no_browser(&rt);
+    rt.upd(|s| {
+        answer(
+            s,
+            path.into(),
+            Ok(json!({
+                "number": 806, "subject": "合成分支", "private": true,
+                "head": "feature", "base": "main",
+                "body": "合成说明", "comments": [{"author": "octo", "body": "合成评论"}]
+            })),
+        );
+    });
+    assert!(rt.shows("合成评论"));
+    rt.tap_key("pull-card-github");
+    assert!(matches!(last_act(&rt),
+        Some(Action::OpenUrl(address)) if address == "https://github.com/login?return_to=%2Forg%2Fdemo%2Fpull%2F806"));
+    rt.tap_key("pull-card-close");
+
+    rt.clear();
+    right_click(&mut rt, url);
+    rt.tap_key("context-item-0");
+    assert_eq!(rt.panel(), Some(pull::CARD));
+    assert!(rt.read(path));
+    rt.upd(|s| answer(s, path.into(), Ok(json!({"missing": true}))));
+    assert_eq!(rt.panel(), Some(pull::CARD));
+    assert!(rt.shows("无法读取 PR"));
+    no_browser(&rt);
+    rt.tap_key("pull-card-close");
+    rt.tap_key(other);
+    assert!(matches!(last_act(&rt), Some(Action::OpenUrl(open)) if open == other));
+}
+
+#[test]
+fn a_notion_page_is_read_edited_made_and_deleted_in_the_app() {
+    use crate::view::connector_widget::{answer, notion};
+    let mut rt = open_rt((1280.0, 860.0), fixtures::notion_widget);
+    settle_rt(&mut rt);
+    let [x, y, _, h] = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.text.as_deref() == Some("📅 2026 年 11 月周报"))
+        .expect("the page's row")
+        .rect;
+    tap(&mut rt, x + 4.0, y + h / 2.0);
+    let url = "https://www.notion.so/page";
+    let path = "/connector-widgets/notion/page?id=https%3A%2F%2Fwww.notion.so%2Fpage";
+    assert_eq!(rt.panel(), Some(notion::CARD));
+    assert!(rt.read(path));
+    assert!(!has_action(&rt, |a| matches!(a, Action::OpenUrl(_))));
+    let reply = |rt: &mut Runtime<State>, p: &str, v: Result<Value, String>| {
+        rt.upd(|s| answer(s, p.into(), v));
+    };
+    reply(
+        &mut rt,
+        path,
+        Ok(
+            json!({"title":"周报","url":url,"editable":true,"content":"## 本周\n- 一<br />行\n- 二\n```\n代码\n```"}),
+        ),
+    );
+    assert!(rt.shows("本周") && !rt.shows("<br"));
+    fn wrote(rt: &Runtime<State>) -> (&str, &Value) {
+        match last_act(rt) {
+            Some(Action::ConnectorWrite(path, body)) => (path.as_str(), body),
+            _ => panic!("not a write"),
+        }
+    }
+    rt.tap_key("notion-edit");
+    let typed = |rt: &Runtime<State>| -> Vec<String> {
+        rt.state
+            .connector_widgets
+            .notion
+            .editing
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|b| b.edit.text.clone())
+            .collect()
+    };
+    assert_eq!(typed(&rt), ["本周", "一\n行", "二", ""]);
+    assert_hides(&rt, &["##", "<br", "- "]);
+    assert!(rt.shows("代码"), "code reads as it is");
+    // Typing at an item's end, Return makes the next item; Backspace in an empty one takes it
+    // back, the caret going to the end of the one before.
+    rt.tap_key("notion-block-1");
+    rt.update(|s, _| {
+        let item = &mut s.connector_widgets.notion.editing.as_mut().unwrap()[1].edit;
+        item.set_caret(item.text.len());
+    });
+    commit_ime(&mut rt, "改");
+    key_press(&mut rt, Key::Enter);
+    commit_ime(&mut rt, "三");
+    key_press(&mut rt, Key::Enter);
+    assert_eq!(typed(&rt), ["本周", "一\n行改", "三", "", "二", ""]);
+    key_press(&mut rt, Key::Backspace);
+    assert_eq!(typed(&rt), ["本周", "一\n行改", "三", "二", ""]);
+    commit_ime(&mut rt, "！");
+    rt.tap_key("notion-save");
+    let save = "/connector-widgets/notion/page";
+    let content = "## 本周\n- 一<br>行改\n- 三！\n- 二\n```\n代码\n```";
+    assert_eq!(wrote(&rt), (save, &json!({"id": url, "content": content})));
+    // What Notion refused stays on the card, with what was typed.
+    reply(&mut rt, save, Err("Notion said no".into()));
+    assert!(rt.shows("Notion said no"));
+    assert_eq!(typed(&rt)[2], "三！", "what was typed stays");
+    rt.tap_key("notion-save");
+    reply(&mut rt, save, Ok(json!({"id": "x"})));
+    assert!(rt.state.connector_widgets.notion.editing.is_none());
+    assert_eq!(rt.state.connector_widgets.notion.error, None);
+    // The widget and the page are read again.
+    assert_eq!(read_count(&rt, path), 2);
+    assert_eq!(read_count(&rt, "/connector-widgets/notion?q="), 1);
+    rt.update(|s, _| {
+        answer(
+            s,
+            path.into(),
+            Ok(json!({"title":"周报","url":url,"editable":true,"content":"x"})),
+        )
+    });
+    rt.tap_key("notion-delete-open");
+    assert!(rt.state.connector_widgets.notion.deleting);
+    rt.tap_key("notion-delete-confirm");
+    let delete = "/connector-widgets/notion/page/delete";
+    assert_eq!(wrote(&rt), (delete, &json!({"id": url})));
+    reply(&mut rt, delete, Ok(json!({"id": "x"})));
+    assert_eq!(rt.state.panel, None);
+    rt.state.actions.clear();
+    rt.tap_key("notion-new");
+    assert_eq!(rt.panel(), Some(notion::CARD));
+    rt.tap_key("notion-save");
+    assert!(
+        !matches!(last_act(&rt), Some(Action::ConnectorWrite(..))),
+        "no title yet"
+    );
+    rt.update(|s, _| s.connector_widgets.notion.title = Some(TextEdit::new("计划")));
+    rt.tap_key("notion-block-0");
+    commit_ime(&mut rt, "第一段");
+    rt.tap_key("notion-add-paragraph");
+    commit_ime(&mut rt, "第二段");
+    rt.tap_key("notion-save");
+    assert_eq!(
+        wrote(&rt),
+        (save, &json!({"title": "计划", "content": "第一段\n第二段"}))
+    );
+    reply(
+        &mut rt,
+        save,
+        Ok(json!({"url": "https://www.notion.so/new"})),
+    );
+    assert_eq!(rt.panel(), Some(notion::CARD));
+    assert!(
+        reads(&rt)
+            .iter()
+            .any(|read| read.ends_with("www.notion.so%2Fnew"))
+    );
+    // A save out when its card is closed and another opened: nothing more is typed or sent
+    // until it is in, and its answer leaves the new card be.
+    rt.upd(|s| {
+        notion::create(s, "notion");
+        s.connector_widgets.notion.title = Some(TextEdit::new("甲"));
+    });
+    rt.tap_key("notion-save");
+    assert!(matches!(last_act(&rt), Some(Action::ConnectorWrite(..))));
+    rt.upd(|s| {
+        notion::close(s);
+        notion::create(s, "notion");
+        s.connector_widgets.notion.title = Some(TextEdit::new("乙"));
+    });
+    rt.state.actions.clear();
+    rt.tap_key("notion-save");
+    assert!(
+        !has_action(&rt, |a| matches!(a, Action::ConnectorWrite(..))),
+        "one write at a time"
+    );
+    rt.tap_key("notion-block-0");
+    commit_ime(&mut rt, "丢");
+    assert_eq!(typed(&rt), [""]);
+    reply(&mut rt, save, Ok(json!({"url": "https://www.notion.so/a"})));
+    let card = &rt.state.connector_widgets.notion;
+    assert_eq!(card.title.as_ref().map(|t| t.text.as_str()), Some("乙"));
+    assert!(card.editing.is_some());
+    // A widget a Bot wrote cannot open a page's card by naming one.
+    assert!(!notion::open(&mut rt.state, "not-the-notion-widget", url));
+}
+
+#[test]
+fn a_missing_team_pr_card_keeps_personal_pr_cards_available() {
+    use crate::view::connector_widget::{answer, pull};
+
+    let mut s = state();
+    s.islands = vec![
+        json!({"id":"gh","kind":"github"}),
+        json!({"id":"tgh","kind":"team-github"}),
+    ];
+    let mut rt = runtime(s, (1180.0, 800.0));
+    let pr = json!({"repo":"org/example","number":14});
+    let shared = "/team/project-updates/pull?repo=org%2Fexample&number=14";
+    let personal = "/project-updates/pull?repo=org%2Fexample&number=14";
+    rt.update(|s, _| {
+        assert!(pull::open(s, "tgh", &pr));
+        assert_eq!(s.panel.as_deref(), Some(pull::CARD));
+        assert!(s.connector_widgets.reading.contains(shared));
+        answer(s, shared.into(), Err("无法读取 PR。".into()));
+        assert_eq!(s.panel.as_deref(), Some(pull::CARD));
+        assert!(s.panel_cache[shared]["error"].is_string());
+        assert!(
+            !s.actions
+                .iter()
+                .any(|action| matches!(action, Action::OpenUrl(_)))
+        );
+        assert!(pull::open(s, "gh", &pr));
+        assert_eq!(s.panel.as_deref(), Some(pull::CARD));
+        assert!(s.connector_widgets.reading.contains(personal));
+    });
+}
+
+#[test]
+fn a_shared_github_widget_tracks_the_grant_and_discards_in_flight_private_data() {
+    use crate::view::{
+        connector_widget::{answer, pull, replace_islands},
+        island_dock,
+    };
+    let mut s = state();
+    s.developer = false;
+    s.boot = json!({"team":{"admin":false}});
+    let shared =
+        json!({"id":"team-github-shared","kind":"team-github","name":"GitHub","read_only":true});
+    let personal = json!({"id":"own","kind":"github","name":"GitHub"});
+    s.islands = vec![personal.clone(), shared.clone()];
+    let mut rt = runtime(s, (1180.0, 800.0));
+    assert!(rt.no("island-bookmark-own"));
+    rt.tap_key("island-bookmark-team-github-shared");
+    assert!(rt.no("island-repositories-team-github-shared"));
+    let feed = "/team/project-updates";
+    assert_eq!(reads(&rt), [feed]);
+    let detail = "/team/project-updates/pull?repo=co%2Fold&number=1";
+    let old = json!({"projects":[{"repo":"co/old","pulls":[]}]});
+    rt.update(|s, _| {
+        answer(s, feed.into(), Ok(old.clone()));
+        assert!(pull::open(
+            s,
+            "team-github-shared",
+            &json!({"repo":"co/old","number":1})
+        ));
+        s.connector_widgets.reading.insert(feed.into());
+        s.put("/project-updates?repos=private", json!({"personal":true}));
+        replace_islands(s, vec![personal.clone()]);
+        assert_ne!(s.panel.as_deref(), Some(pull::CARD));
+        assert!(!s.panel_cache.contains_key(feed));
+        replace_islands(s, vec![personal.clone(), shared.clone()]);
+        island_dock::fixture_show(s, "team-github-shared");
+        answer(s, detail.into(), Ok(json!({"title":"previous grant"})));
+        answer(s, feed.into(), Ok(old));
+        assert!(!s.panel_cache.contains_key(detail) && !s.panel_cache.contains_key(feed));
+        assert!(s.connector_widgets.reading.contains(feed));
+        answer(
+            s,
+            feed.into(),
+            Ok(json!({"projects":[{"repo":"co/current","pulls":[]}]})),
+        );
+        assert_eq!(s.panel_cache[feed]["projects"][0]["repo"], "co/current");
+        assert_eq!(
+            s.panel_cache["/project-updates?repos=private"]["personal"],
+            true
+        );
+        assert!(pull::open(
+            s,
+            "team-github-shared",
+            &json!({"repo":"co/current","number":1})
+        ));
+        s.panel = Some(super::context_menu::PANEL.into());
+        s.menu_over = Some(pull::CARD.into());
+        s.context_menu = Some(super::context_menu::Target::Card {
+            selected: Some("old private notes".into()),
+            link: None,
+            news: false,
+        });
+        s.connector_widgets.reading.insert(feed.into());
+        answer(
+            s,
+            feed.into(),
+            Ok(json!({
+                "projects":[{"repo":"co/current","status":"unauthorized","updates":[]}]
+            })),
+        );
+        assert_ne!(s.panel.as_deref(), Some(pull::CARD));
+        assert!(
+            !s.panel_cache
+                .contains_key("/team/project-updates/pull?repo=co%2Fcurrent&number=1")
+        );
+        assert!(s.context_menu.is_none() && s.menu_over.is_none());
+        s.connector_widgets.reading.insert(feed.into());
+        answer(s, feed.into(), Err("已撤权".into()));
+        assert_eq!(s.panel_cache[feed]["error"], "已撤权");
+    });
+}
+
+#[test]
+fn team_calendar_and_notion_reads_and_notion_writes_use_team_routes() {
+    use crate::view::{
+        connector_widget::{answer, notion},
+        island_dock,
+    };
+
+    let mut s = state();
+    s.islands = vec![
+        json!({"id":"tcal","kind":"team-calendar","name":"日历"}),
+        json!({"id":"tno","kind":"team-notion","name":"Notion"}),
+    ];
+    let mut rt = runtime(s, (1180.0, 800.0));
+    let list = "/team/connector-widgets/notion?q=";
+    let read = "/team/connector-widgets/notion/page?id=https%3A%2F%2Fwww.notion.so%2Fpage";
+    let write = "/team/connector-widgets/notion/page";
+    let delete = "/team/connector-widgets/notion/page/delete";
+    let url = "https://www.notion.so/page";
+    rt.update(|s, _| {
+        island_dock::fixture_show(s, "tcal");
+        island_dock::fixture_show(s, "tno");
+        assert!(notion::open(s, "tno", url));
+        assert!(s.connector_widgets.reading.contains(read));
+        answer(
+            s,
+            read.into(),
+            Ok(json!({"title":"周报","url":url,"editable":true,"content":"正文"})),
+        );
+    });
+    let paths = reads(&rt);
+    assert!(
+        paths
+            .iter()
+            .any(|path| path == "/team/connector-widgets/calendar")
+    );
+    assert!(paths.iter().any(|path| path == list));
+    assert!(
+        paths
+            .iter()
+            .all(|path| !path.starts_with("/connector-widgets/"))
+    );
+
+    rt.frame(0.0);
+    rt.clicks(&["notion-edit", "notion-save"]);
+    assert!(matches!(last_act(&rt),
+        Some(Action::ConnectorWrite(path, body)) if path == write && body["id"] == url));
+    rt.upd(|s| {
+        answer(s, write.into(), Ok(json!({})));
+        answer(
+            s,
+            read.into(),
+            Ok(json!({"title":"周报","url":url,"editable":true,"content":"正文"})),
+        );
+    });
+    rt.clicks(&["notion-delete-open", "notion-delete-confirm"]);
+    assert!(matches!(last_act(&rt),
+        Some(Action::ConnectorWrite(path, body)) if path == delete && body["id"] == url));
+    rt.upd(|s| {
+        answer(s, delete.into(), Ok(json!({})));
+        assert!(s.panel.is_none(), "a team delete closes the deleted page");
+        notion::create(s, "team-notion");
+        s.connector_widgets.notion.title = Some(TextEdit::new("团队周报"));
+    });
+    rt.tap_key("notion-save");
+    assert!(matches!(last_act(&rt),
+        Some(Action::ConnectorWrite(path, body)) if path == write && body["title"] == "团队周报"));
+}
+
+#[test]
+fn the_github_widget_carries_project_updates_and_keeps_four_authorized_repositories() {
+    let ordinary = runtime(state(), (1180.0, 800.0));
+    assert!(ordinary.no("project-updates-entry"));
+    let mut s = state();
+    s.developer = true;
+    s.boot = json!({"connectors":[{"id":"github","status":"connected"}]});
+    s.repositories.chosen = vec!["org/unauthorized".into()];
+    let mut rt = runtime(s, (1180.0, 800.0));
+    assert!(rt.no("project-updates-entry"), "the sidebar key is gone");
+    rt.tap_key("island-add");
+    assert!(rt.no("island-add-notion"), "Notion is not connected");
+    rt.tap_key("island-add-github");
+    assert!(matches!(last_act(&rt),
+        Some(Action::CreateConnectorIsland(kind)) if kind == "github"));
+    rt.upd(|s| {
+        s.islands = vec![json!({"id":"gh","kind":"github","name":"GitHub"})];
+        super::island_dock::sync(s);
+    });
+    assert!(rt.has("island-pane-gh"), "the new widget opens");
+    assert!(
+        rt.no("island-edit-gh"),
+        "no 让 AI 改 on an app's own widget"
+    );
+    assert!(rt.has("island-refresh-gh"));
+    // The last choice's PRs are asked for alongside the list, not after it; the server checks
+    // the grant, and a choice no longer on the list is dropped once it is back.
+    assert_eq!(
+        reads(&rt),
+        [
+            "/project-updates/repositories",
+            "/project-updates?repos=org%2Funauthorized"
+        ]
+    );
+    let answer = |rt: &mut Runtime<State>, p: &str, v| {
+        rt.upd(|s| super::connector_widget::answer(s, p.into(), v));
+    };
+    answer(
+        &mut rt,
+        "/project-updates/repositories",
+        Ok(json!([
+            {"name":"org/a"},{"name":"org/b"},{"name":"org/c"},{"name":"org/d"},
+            {"name":"org/e"},{"name":"org/f"},{"name":"org/g"},{"name":"org/h"},
+            {"name":"org/i"},
+            {"name":"org/../invalid"}
+        ])),
+    );
+    rt.tap_key("island-repositories-gh");
+    assert!(rt.no("repository-org/../invalid"));
+    for key in ["a", "b", "c", "d", "e", "f", "g", "h", "i"] {
+        rt.tap_key(&format!("repository-org/{key}"));
+    }
+    rt.update(|s, _| s.panel = None);
+    assert_eq!(
+        rt.state.repositories.chosen,
+        [
+            "org/a", "org/b", "org/c", "org/d", "org/e", "org/f", "org/g", "org/h"
+        ]
+    );
+    let path = "/project-updates?repos=org%2Fa%2Corg%2Fb%2Corg%2Fc%2Corg%2Fd%2Corg%2Fe%2Corg%2Ff%2Corg%2Fg%2Corg%2Fh";
+    assert!(rt.read(path));
+    answer(
+        &mut rt,
+        path,
+        Ok(json!({"projects":[
+            {"repo":"org/a","status":"ok","private":true,"more":true,
+             "updates":[{"number":17,"subject":"合成更新","labels":[
+                {"label":"开放中"},{"label":"检查失败"},{"label":"审阅未报告"},{"label":"分支落后"}]}]},
+            {"repo":"org/b","status":"unavailable"},
+            {"repo":"org/c","status":"ok","private":false,"more":true,
+             "updates":[{"number":18,"subject":"公开更新"}]},
+            {"repo":"org/d","status":"ok","more":true,
+             "updates":[{"number":19,"subject":"旧版更新"}]},
+            {"repo":"org/e","status":"ok","updates":[]},
+            {"repo":"org/f","status":"ok","updates":[]},
+            {"repo":"org/g","status":"ok","updates":[]},
+            {"repo":"org/h","status":"ok","updates":[]},
+            {"repo":"org/unauthorized","status":"ok"}
+        ]})),
+    );
+    // A row says the one most pressing thing about its PR; the rest is in the PR's card.
+    assert_shows(&rt, &["合成更新", "#17", "检查失败 ·"]);
+    assert_hides(&rt, &["分支落后", "审阅未报告", "org/unauthorized"]);
+    let cards = super::connector_widget::cards(&rt.state, "github");
+    let parts = |kind: &'static str| {
+        cards
+            .iter()
+            .flat_map(|card| card["c"].as_array().unwrap())
+            .filter(move |part| part["t"] == kind)
+    };
+    let links: Vec<_> = parts("rows")
+        .flat_map(|part| part["c"].as_array().unwrap())
+        .map(|row| row["p"]["open"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        links,
+        [
+            "https://github.com/login?return_to=%2Forg%2Fa%2Fpull%2F17",
+            "https://github.com/org/c/pull/18",
+            "https://github.com/org/d/pull/19",
+        ]
+    );
+    // No link to the rest of a repository's PRs: a PR's row opens its card.
+    assert_eq!(parts("link").count(), 0);
+    rt.tap_key("widget-row-r.0.0.0");
+    assert_eq!(rt.panel(), Some(super::connector_widget::pull::CARD));
+    rt.update(|s, _| super::connector_widget::pull::close(s));
+    // A reply nobody is waiting for, such as one from before the backend changed, is dropped.
+    answer(&mut rt, path, Err("迟到的回复".into()));
+    assert!(rt.shows("合成更新"));
+    // A failed read stays as a notice until the owner refreshes; then it is read again.
+    rt.clear();
+    rt.tap_key("island-refresh-gh");
+    assert_eq!(reads(&rt), ["/project-updates/repositories", path]);
+    rt.upd(|s| {
+        s.actions.clear();
+        super::connector_widget::answer(
+            s,
+            "/project-updates/repositories".into(),
+            Err("合成失败".into()),
+        );
+        super::connector_widget::read(s);
+    });
+    assert!(reads(&rt).is_empty(), "a failure is not retried on its own");
+    assert!(rt.has_text("合成失败"));
+    rt.tap_key("island-refresh-gh");
+    // The PRs asked for with the first refresh are still on their way.
+    assert_eq!(reads(&rt), ["/project-updates/repositories"]);
+    // With developer mode off the widget and its bookmark are hidden, and come back with it.
+    rt.upd(|s| s.developer = false);
+    rt.hidden(&["island-pane-gh", "island-bookmark-gh"]);
+    rt.upd(|s| s.developer = true);
+    assert!(rt.has("island-pane-gh"));
+}

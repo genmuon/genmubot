@@ -1,0 +1,2081 @@
+//! What each CLI can run, whether it is signed in, the model vendors the owner has added, and
+//! what the owner chose for each of them: its preferred model and which models stay out of the way.
+//! No model is called here: Claude answers over its control protocol, Codex from its own files or
+//! its app server. Vendor keys are managed per machine. A deliberate copy uses the selected
+//! machine's authenticated work-computer connection.
+use super::*;
+use axum::extract::OriginalUri;
+use rusqlite::OptionalExtension;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    process::Stdio,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::Command,
+    time::timeout,
+};
+
+mod discovery;
+mod node_vendors;
+mod vendors;
+
+pub(crate) use discovery::antigravity_models;
+#[cfg(not(windows))]
+pub use discovery::computer_cli_environment;
+#[cfg(windows)]
+pub use discovery::windows_cursor_script;
+#[cfg(windows)]
+pub use discovery::windows_opencode_ready;
+#[cfg(windows)]
+pub use discovery::windows_setup_cli;
+use discovery::*;
+pub use discovery::{claude_control, cli, codex_control, prefer_private_free_model, signed_in};
+pub use discovery::{
+    codex_config, computer_codex_auth_store, machine_cli_environment, machine_subscription,
+};
+pub use node_vendors::{
+    import as import_node_keys, node_launch, synced as synced_node_keys, NodeContext,
+};
+use node_vendors::{sync_candidates, SyncRequest};
+#[cfg(unix)]
+pub use node_vendors::{SyncRequest as TeamSyncRequest, SyncVendor};
+use vendors::*;
+#[cfg(unix)]
+pub use vendors::{
+    company_custom_vendor_row, company_vendor_row, probe_company_custom_vendor,
+    probe_company_vendor,
+};
+pub use vendors::{
+    company_key, company_keys, is_key_optional_vendor, is_local_vendor, reset_node_vendor,
+    vendor_for_run, CompanyVendorCatalogue, RunnableVendor, OPENCODE_CONSOLE,
+};
+pub use vendors::{
+    create_vendor, delete_vendor, forget_company_keys, key_outcome, launch_vendor, presets,
+    update_vendor, vendor_engine, vendor_exists, vendor_name, VendorForm,
+};
+#[cfg(test)]
+pub use vendors::{LMSTUDIO, OLLAMA};
+
+const MAX_VENDOR_MODELS: usize = 1000;
+const LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+pub const INSTALL_NODE_OWNER: &str = "只有设备所有者能安装这里的 CLI。";
+/// A team sandbox runs OpenCode only on the company's OpenCode models (`runner::run`).
+pub const TEAM_OPENCODE_COMPANY_ONLY: &str =
+    "团队服务器上的 OpenCode 只能用管理员开放的 OpenCode 模型";
+pub const TEAM_OPENCODE_NODE_UNAVAILABLE: &str =
+    "此执行节点暂不能用 OpenCode 运行团队 Bot，请选择主服务器。";
+#[cfg(windows)]
+pub const WINDOWS_OPENCODE_MODEL: &str = "opencode/deepseek-v4.1-flash-free";
+
+pub fn init(c: &Connection) -> rusqlite::Result<()> {
+    c.execute_batch("CREATE TABLE IF NOT EXISTS model_vendors(id TEXT PRIMARY KEY,name TEXT NOT NULL,engine TEXT NOT NULL,base_url TEXT NOT NULL,models TEXT NOT NULL,error TEXT,efforts TEXT,fast INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));CREATE TABLE IF NOT EXISTS provider_choices(id TEXT PRIMARY KEY,preferred TEXT,hidden TEXT NOT NULL DEFAULT '[]',added TEXT NOT NULL DEFAULT '[]');CREATE TABLE IF NOT EXISTS computer_provider_choices(computer TEXT NOT NULL,id TEXT NOT NULL,preferred TEXT,hidden TEXT NOT NULL DEFAULT '[]',added TEXT NOT NULL DEFAULT '[]',PRIMARY KEY(computer,id));")
+}
+fn model(id: Value, name: &Value, description: &Value, efforts: Value, speeds: Value) -> Value {
+    json!({"id":id,"name":name,"description":description,"efforts":efforts,"speeds":speeds})
+}
+/// Whether it is signed in, as whom, and its models.
+type Found = (Option<bool>, Option<String>, Vec<Value>);
+/// What the CLIs said last. The page shows it at once instead of waiting for the slowest CLI,
+/// which takes seconds on Windows and up to its time limit when it cannot answer.
+#[derive(Default)]
+struct Heard {
+    /// Moves on at every `forget_models`: answers asked for before a sign-in or an install
+    /// started are not kept.
+    era: u64,
+    at: Option<Instant>,
+    found: BTreeMap<String, Found>,
+    models: BTreeMap<&'static str, (Instant, Vec<Value>)>,
+}
+/// What one person's CLIs said and who is asking them now. Each person has their own.
+#[derive(Default)]
+pub struct Probes {
+    heard: Mutex<Heard>,
+    /// Per-vendor monotonic config version, bumped whenever a vendor's row or key changes.
+    /// Kept outside `Heard` so `forget()` never resets it; guards `key_outcome` against stale runs.
+    vendor_versions: Mutex<BTreeMap<String, u64>>,
+    asking: AtomicBool,
+    /// One round of asking at a time. A listing with nothing to show waits for the round already
+    /// asking (the one at startup) instead of starting another: Codex asks one at a time, so a
+    /// second round would wait for the first one's time limit and then for its own.
+    round: tokio::sync::Mutex<()>,
+    /// Two Codex app servers starting at once on a fresh home fight over its state; one at a time.
+    pub codex: tokio::sync::Mutex<()>,
+    copy_turns: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+impl Probes {
+    /// Read what to send after the turn starts, so a later save refreshes the copy in order.
+    pub async fn copying(&self, computer: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let turn = self
+            .copy_turns
+            .lock()
+            .unwrap()
+            .entry(computer.to_owned())
+            .or_default()
+            .clone();
+        turn.lock_owned().await
+    }
+
+    pub(super) fn vendor_version(&self, id: &str) -> u64 {
+        self.vendor_versions
+            .lock()
+            .unwrap()
+            .get(id)
+            .copied()
+            .unwrap_or(0)
+    }
+    pub(super) fn bump_vendor_version(&self, id: &str) {
+        let mut map = self.vendor_versions.lock().unwrap();
+        let entry = map.entry(id.to_owned()).or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+    pub fn forget(&self) {
+        let mut heard = self.heard.lock().unwrap();
+        heard.era += 1;
+        heard.at = None;
+        heard.found.clear();
+        heard.models.clear();
+    }
+    #[cfg(test)]
+    pub fn remember_models(&self, provider: &'static str, models: Vec<Value>) {
+        self.heard
+            .lock()
+            .unwrap()
+            .models
+            .insert(provider, (Instant::now(), models));
+    }
+}
+/// Answers this old are asked for again in the background; the next listing shows the new ones.
+/// Short, so a sign-in made in a terminal shows while the providers page reads every 3 seconds.
+const RECHECK: Duration = Duration::from_secs(5);
+
+fn usable(a: &App, provider: &Value) -> Option<String> {
+    let id = provider["id"].as_str()?;
+    (provider["installed"] == true && provider["enabled"] == true && !a.cli.upgrading(id))
+        .then(|| id.to_owned())
+}
+async fn ask(a: &App, id: &str) -> Found {
+    let p = &*a.probes;
+    match id {
+        "claude" => {
+            let (account, models) =
+                tokio::join!(claude_account(a), remembered(p, "claude", claude_models(a)));
+            (account.0, account.1, models)
+        }
+        "codex" => (signed_in(a, "codex").await, None, codex_models_now(a).await),
+        "cursor" => {
+            let (account, models) =
+                tokio::join!(cursor_account(a), remembered(p, "cursor", cursor_models(a)));
+            // Clients treat an unknown catalog status as a selectable model source.
+            (Some(account.0 == Some(true)), account.1, models)
+        }
+        "antigravity" => {
+            let models = remembered(p, "antigravity", antigravity_models(a)).await;
+            (Some(!models.is_empty()), None, models)
+        }
+        "opencode" => {
+            let (account, models) = tokio::join!(
+                opencode_account(a),
+                remembered(p, "opencode", opencode_models(a))
+            );
+            (Some(!cfg!(windows) || !models.is_empty()), account, models)
+        }
+        _ => (None, None, Vec::new()),
+    }
+}
+/// Each CLI is asked at once, and the answers are kept unless they were forgotten meanwhile.
+/// Called holding `round`.
+async fn ask_all(a: &App, ids: &[String]) -> Option<BTreeMap<String, Found>> {
+    let era = a.probes.heard.lock().unwrap().era;
+    let found: BTreeMap<String, Found> = futures_util::future::join_all(
+        ids.iter()
+            .map(|id| async move { (id.clone(), ask(a, id).await) }),
+    )
+    .await
+    .into_iter()
+    .collect();
+    keep(
+        &mut a.probes.heard.lock().unwrap(),
+        era,
+        &found,
+        Instant::now(),
+    )
+    .then_some(found)
+}
+fn keep(heard: &mut Heard, era: u64, found: &BTreeMap<String, Found>, now: Instant) -> bool {
+    if heard.era != era {
+        return false;
+    }
+    heard.found = found.clone();
+    heard.at = Some(now);
+    true
+}
+/// The last answers when they cover every CLI that can answer now, and whether they are due again.
+fn reuse(heard: &Heard, ids: &[String], now: Instant) -> Option<(BTreeMap<String, Found>, bool)> {
+    let at = heard.at?;
+    ids.iter()
+        .all(|id| heard.found.contains_key(id))
+        .then(|| (heard.found.clone(), now.duration_since(at) >= RECHECK))
+}
+/// Asks in the background, one round at a time.
+fn recheck(a: &App, ids: Vec<String>) {
+    if a.probes.asking.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let a = a.clone();
+    tokio::spawn(async move {
+        let _round = a.probes.round.lock().await;
+        let _ = ask_all(&a, &ids).await;
+        a.probes.asking.store(false, Ordering::SeqCst);
+    });
+}
+/// What every CLI that can answer said: the last answers when they cover all of them, asking
+/// again in the background once they are due; otherwise after any round already asking, whose
+/// answers may be all that is needed.
+async fn answers(a: &App, ids: &[String]) -> BTreeMap<String, Found> {
+    let p = &a.probes;
+    let reused = reuse(&p.heard.lock().unwrap(), ids, Instant::now());
+    if let Some((found, due)) = reused {
+        if due {
+            recheck(a, ids.to_vec());
+        }
+        return found;
+    }
+    let _round = p.round.lock().await;
+    let reused = reuse(&p.heard.lock().unwrap(), ids, Instant::now());
+    match reused {
+        Some((found, _)) => found,
+        None => match ask_all(a, ids).await {
+            Some(found) => found,
+            // Sign-in or installation finished while the first round was still asking.
+            None => ask_all(a, ids).await.unwrap_or_default(),
+        },
+    }
+}
+/// Whether each CLI said it was signed in when last asked, without asking again.
+pub fn signed_in_lately(p: &Probes, id: &str) -> Option<bool> {
+    p.heard
+        .lock()
+        .unwrap()
+        .found
+        .get(id)
+        .and_then(|found| found.0)
+}
+/// At startup, so the first time the page opens it does not wait either.
+pub fn warm(a: &App) {
+    let providers = runner::catalog(a);
+    let ids = providers.as_array().into_iter().flatten();
+    recheck(a, ids.filter_map(|provider| usable(a, provider)).collect());
+}
+/// Managing one's own models: engines, their sign-ins and upgrades, keys and what is hidden. A
+/// team member has none of it, since their models are the company's ([`team::company_models`]),
+/// so for them these routes are not there at all.
+pub fn management(a: &App) -> Router<App> {
+    Router::new()
+        .route("/api/providers/{id}", axum::routing::patch(provider_choices))
+        // With `?computer=`, the CLI's install, sign-in and upgrade happen on that desktop.
+        .route(
+            "/api/providers/{id}/install",
+            post(|State(a): State<App>, Query(on): Query<On>, OriginalUri(uri): OriginalUri, id: Path<String>,
+                node: Option<axum::Extension<hooks::WorkSide>>, peer: Option<axum::Extension<crate::hooks::Peer>>| async move {
+                match there(&a, on, &uri, "POST", None).await {
+                    Some(answer) => answer,
+                    None => cli_setup::install(State(a), id, node.is_some() || peer.is_some()).await.into_response(),
+                }
+            }),
+        )
+        .route(
+            "/api/cli-updates",
+            post(|State(a): State<App>, Query(on): Query<On>, OriginalUri(uri): OriginalUri| async move {
+                match there(&a, on, &uri, "POST", None).await {
+                    Some(answer) => answer,
+                    None => cli_setup::upgrade(State(a)).await.into_response(),
+                }
+            }),
+        )
+        .route(
+            "/api/providers/{id}/login",
+            post(|State(a): State<App>, Query(on): Query<On>, OriginalUri(uri): OriginalUri, id: Path<String>,
+                node: Option<axum::Extension<hooks::WorkSide>>, peer: Option<axum::Extension<crate::hooks::Peer>>| async move {
+                match there(&a, on, &uri, "POST", None).await {
+                    Some(answer) => answer,
+                    None => cli_setup::sign_in(State(a), id, node.is_some() || peer.is_some()).await.into_response(),
+                }
+            }),
+        )
+        .route(
+            "/api/providers/{id}/logout",
+            post(|State(a): State<App>, Query(on): Query<On>, OriginalUri(uri): OriginalUri, id: Path<String>| async move {
+                match there(&a, on, &uri, "POST", None).await {
+                    Some(answer) => answer,
+                    None => cli_setup::logout(State(a), id).await.into_response(),
+                }
+            }),
+        )
+        .route(
+            "/api/providers/{id}/uninstall",
+            post(|State(a): State<App>, Query(on): Query<On>, OriginalUri(uri): OriginalUri, id: Path<String>| async move {
+                match there(&a, on, &uri, "POST", None).await {
+                    Some(answer) => answer,
+                    None => cli_setup::uninstall(State(a), id).await.into_response(),
+                }
+            }),
+        )
+        .route(
+            "/api/providers/opencode/login/key",
+            post(|State(a): State<App>, Query(on): Query<On>, OriginalUri(uri): OriginalUri, Json(body): Json<Value>| async move {
+                if let Some(answer) = there(&a, on, &uri, "POST", Some(body.clone())).await {
+                    return answer;
+                }
+                match serde_json::from_value(body) {
+                    Ok(form) => cli_setup::save_opencode_key(&a, Json(form)).await.into_response(),
+                    Err(_) => bad("API Key 无效").into_response(),
+                }
+            }),
+        )
+        .route(
+            "/api/providers/{id}/login/code",
+            post(|State(a): State<App>, Query(on): Query<On>, OriginalUri(uri): OriginalUri, id: Path<String>, Json(body): Json<Value>| async move {
+                if let Some(answer) = there(&a, on, &uri, "POST", Some(body.clone())).await {
+                    return answer;
+                }
+                match serde_json::from_value(body) {
+                    Ok(form) => cli_setup::submit_code(State(a), id, Json(form)).await.into_response(),
+                    Err(_) => bad("登录码无效").into_response(),
+                }
+            }),
+        )
+        .route(
+            "/api/providers/{id}/job",
+            axum::routing::delete(|State(a): State<App>, Query(on): Query<On>, OriginalUri(uri): OriginalUri, id: Path<String>| async move {
+                match there(&a, on, &uri, "DELETE", None).await {
+                    Some(answer) => answer,
+                    None => cli_setup::cancel(State(a), id).await.into_response(),
+                }
+            }),
+        )
+        .route("/api/providers/{id}/default", post(choose_default))
+        .route("/api/providers/sync-keys", post(copy_keys))
+        .merge(node_vendor_management())
+        .route_layer(middleware::from_fn_with_state(
+            a.clone(),
+            |State(a): State<App>, request: axum::extract::Request, next: Next| async move {
+                if a.hooks.policy().company_models(&a) {
+                    return ApiError(StatusCode::NOT_FOUND, "未知的 API 地址".into())
+                        .into_response();
+                }
+                next.run(request).await
+            },
+        ))
+}
+/// Vendor credentials forwarded through a node context are scoped to the selected team.
+pub fn node_vendor_management() -> Router<App> {
+    Router::new()
+        .route("/api/vendors", post(vendor_create))
+        .route(
+            "/api/vendors/{id}",
+            axum::routing::patch(vendor_update).delete(vendor_delete),
+        )
+}
+
+pub async fn isolated_node_vendor_choices(
+    State(a): State<App>,
+    Path(id): Path<String>,
+    axum::Extension(node): axum::Extension<NodeContext>,
+    Json(choices): Json<ProviderChoices>,
+) -> ApiResult {
+    if runner::known(&id) {
+        // A CLI's model choices are this computer's, wherever they are made.
+        return with_machine_owner(&a, &node, || {
+            write_choices(&a.db.lock().unwrap(), &id, choices)?;
+            Ok(Json(json!({ "id": id })))
+        });
+    }
+    node_vendors::choices(&a, &node, &id, choices)
+}
+
+async fn provider_choices(
+    State(a): State<App>,
+    Path(id): Path<String>,
+    Query(on): Query<On>,
+    node: Option<axum::Extension<NodeContext>>,
+    Json(choices): Json<ProviderChoices>,
+) -> ApiResult {
+    if !runner::known(&id) {
+        if let Some(computer) = on.computer.as_ref() {
+            return node_request(
+                &a,
+                computer,
+                "PATCH",
+                &format!("/api/providers/{id}"),
+                json!(choices),
+            )
+            .await;
+        }
+        if let Some(node) = node {
+            return node_vendors::choices(&a, &node, &id, choices);
+        }
+    }
+    set_choices(State(a), Path(id), Query(on), Json(choices)).await
+}
+
+async fn vendor_create(
+    State(a): State<App>,
+    Query(on): Query<On>,
+    node: Option<axum::Extension<NodeContext>>,
+    Json(form): Json<VendorForm>,
+) -> ApiResult {
+    if let Some(computer) = on.computer {
+        return node_request(&a, &computer, "POST", "/api/vendors", json!(form)).await;
+    }
+    if let Some(node) = node {
+        return node_vendors::save(&a, &node, Uuid::new_v4().to_string(), form).await;
+    }
+    create_vendor(State(a), Json(form)).await
+}
+
+async fn vendor_update(
+    State(a): State<App>,
+    Path(id): Path<String>,
+    Query(on): Query<On>,
+    node: Option<axum::Extension<NodeContext>>,
+    Json(form): Json<VendorForm>,
+) -> ApiResult {
+    if let Some(computer) = on.computer {
+        let saved = node_request(
+            &a,
+            &computer,
+            "PATCH",
+            &format!("/api/vendors/{id}"),
+            json!(form),
+        )
+        .await?;
+        // Saved there for that computer alone: not a copy of the primary's any more.
+        forget_copy(&a, &copy_note(&computer, &id));
+        return Ok(saved);
+    }
+    if let Some(node) = node {
+        return node_vendors::save(&a, &node, id, form).await;
+    }
+    let saved = update_vendor(State(a.clone()), Path(id), Json(form)).await?;
+    // Each of the owner's computers that is here now; one that is away gets it when it is back.
+    for (computer, _, online) in a.computers.desktops() {
+        if online {
+            let a = a.clone();
+            tokio::spawn(async move { refresh_copies(&a, &computer).await });
+        }
+    }
+    Ok(saved)
+}
+
+async fn vendor_delete(
+    State(a): State<App>,
+    Path(id): Path<String>,
+    Query(on): Query<On>,
+    node: Option<axum::Extension<NodeContext>>,
+) -> ApiResult {
+    if let Some(computer) = on.computer {
+        let reply = node_request(
+            &a,
+            &computer,
+            "DELETE",
+            &format!("/api/vendors/{id}"),
+            Value::Null,
+        )
+        .await?;
+        reset_node_vendor(&a.db(), &computer, &id)?;
+        forget_copy(&a, &copy_note(&computer, &id));
+        return Ok(reply);
+    }
+    if let Some(node) = node {
+        return node_vendors::delete(&a, &node, &id);
+    }
+    let deleted = delete_vendor(State(a.clone()), Path(id.clone())).await?;
+    // The copies stay where they are, as before. They stop following a vendor that is gone,
+    // also if one with the same name is added later.
+    let _ = a.db().execute(
+        "DELETE FROM app_settings WHERE key GLOB 'vendor-copy:*:'||?1",
+        [&id],
+    );
+    Ok(deleted)
+}
+
+pub async fn node_request(
+    a: &App,
+    computer: &str,
+    method: &str,
+    path: &str,
+    body: Value,
+) -> ApiResult {
+    node_request_for(
+        a,
+        computer,
+        None,
+        method,
+        path,
+        body,
+        #[cfg(unix)]
+        None,
+    )
+    .await
+}
+
+pub async fn node_request_for(
+    a: &App,
+    computer: &str,
+    owner: Option<String>,
+    method: &str,
+    path: &str,
+    body: Value,
+    #[cfg(unix)] requester: Option<hooks::ProviderRequester>,
+) -> ApiResult {
+    if !node_vendors::valid_id(computer) {
+        return Err(bad("没有这个执行节点"));
+    }
+    let deleting = (method == "DELETE")
+        .then(|| path.strip_prefix("/api/vendors/"))
+        .flatten();
+    if deleting.is_some_and(|id| !node_vendors::valid_id(id)) {
+        return Err(unknown("找不到这个供应商"));
+    }
+    let entered = body["api_key"]
+        .as_str()
+        .map(str::trim)
+        .filter(|key| !key.is_empty());
+    let request = json!({"method":method,"path":path,"body":body});
+    // A named-node save may need several region probes. Both editions use the existing
+    // work-computer ask budget, while reads and a key copy keep their shorter budget.
+    let (status, reply) = a
+        .hooks
+        .execution()
+        .provider_ask(
+            a,
+            computer,
+            owner,
+            request,
+            #[cfg(unix)]
+            requester,
+        )
+        .await?;
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+    if status.is_success() {
+        if deleting.is_some_and(|id| reply["id"] != id || reply["deleted"] != true) {
+            return Err(ApiError(StatusCode::BAD_GATEWAY, "没能删除".into()));
+        }
+        let mut public = serde_json::Map::new();
+        for field in [
+            "id",
+            "name",
+            "engine",
+            "base_url",
+            "models",
+            "has_key",
+            "key_optional",
+            "error",
+            "preferred",
+            "hidden",
+            "added",
+            "can_fast",
+            "fast",
+            "efforts",
+            "speeds",
+            "deleted",
+        ] {
+            if let Some(value) = reply
+                .get(field)
+                .filter(|value| entered.is_none_or(|key| !value.to_string().contains(key)))
+            {
+                public.insert(field.into(), value.clone());
+            }
+        }
+        Ok(Json(Value::Object(public)))
+    } else {
+        Err(ApiError(
+            status,
+            reply["error"]
+                .as_str()
+                .filter(|error| entered.is_none_or(|key| !error.contains(key)))
+                .unwrap_or("读取节点模型供应商失败")
+                .into(),
+        ))
+    }
+}
+
+async fn copy_keys(State(a): State<App>, Json(asked): Json<SyncRequest>) -> ApiResult {
+    asked.checked()?;
+    // A team copy goes through the team entry, which authorizes both sides and owns the keys.
+    if a.hooks.policy().in_team(&a) || asked.api_key.is_some() {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "只有管理员能管理团队".into(),
+        ));
+    }
+    let _turn = a.probes.copying(&asked.computer).await;
+    let vendors = sync_candidates(&a, &asked.vendors)?;
+    copy_own(&a, &asked.computer, vendors).await
+}
+
+/// Where the primary notes a copy it made: the digest that went to that computer, never a key.
+/// Only a noted copy is ever refreshed without being asked.
+fn copy_note(computer: &str, vendor: &str) -> String {
+    format!("vendor-copy:{computer}:{vendor}")
+}
+
+fn forget_copy(a: &App, note: &str) {
+    let _ = a
+        .db()
+        .execute("DELETE FROM app_settings WHERE key=?1", [note]);
+}
+
+/// The owner's own vendors, as they are now, to one of the owner's own computers.
+async fn copy_own(
+    a: &App,
+    computer: &str,
+    mut vendors: Vec<node_vendors::SyncVendor>,
+) -> ApiResult {
+    let account = a.hooks.policy().account(a);
+    let sent: Vec<_> = vendors
+        .iter()
+        .map(|vendor| (copy_note(computer, &vendor.id), vendor.synced.clone()))
+        .collect();
+    for vendor in &mut vendors {
+        vendor.api_key = a
+            .connectors
+            .store
+            .resolve(a, &vendor.api_key)
+            .await
+            .map_err(bad)?;
+    }
+    if a.hooks.policy().account(a) != account {
+        return Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "主服务器会话已结束".into(),
+        ));
+    }
+    let copied = copy_node_keys(
+        a,
+        computer,
+        None,
+        vendors,
+        #[cfg(unix)]
+        None,
+    )
+    .await?;
+    let c = a.db();
+    for (note, digest) in sent {
+        settings::set(&c, &note, &digest.unwrap_or_default())?;
+    }
+    Ok(copied)
+}
+
+/// A copy the owner made from this primary follows it: sent again after its vendor is saved
+/// here, and when a computer that was away is back ([`caught_up`]). Only to a computer the
+/// primary noted a copy for, and only while that computer says it still holds one: a vendor
+/// saved there with a key of its own is left alone, and so is a computer that never got a copy.
+pub async fn refresh_copies(a: &App, computer: &str) {
+    // A team's copies are made through its entry, by an administrator.
+    if a.hooks.policy().in_team(a) {
+        return;
+    }
+    let _turn = a.probes.copying(computer).await;
+    let notes = copy_note(computer, "");
+    let noted: Vec<(String, String)> = {
+        let c = a.db();
+        let Ok(mut q) = c.prepare(
+            "SELECT substr(key,length(?1)+1),value FROM app_settings WHERE substr(key,1,length(?1))=?1",
+        ) else {
+            return;
+        };
+        let rows = q.query_map([&notes], |r| Ok((r.get(0)?, r.get(1)?)));
+        rows.map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    };
+    let due: Vec<_> = noted
+        .into_iter()
+        .filter_map(|(id, sent)| {
+            let now = sync_candidates(a, &[id]).ok()?.pop()?;
+            (now.synced.as_deref() != Some(sent.as_str())).then_some(now)
+        })
+        .collect();
+    if due.is_empty() {
+        return;
+    }
+    let held = a
+        .hooks
+        .execution()
+        .ask_owned(
+            a,
+            computer,
+            None,
+            json!({"method":"GET","path":"/api/providers/node-keys"}),
+            Duration::from_secs(25),
+            #[cfg(unix)]
+            None,
+        )
+        .await;
+    let Ok((200, held)) = held else {
+        return;
+    };
+    for mut vendor in due {
+        let note = copy_note(computer, &vendor.id);
+        match held[vendor.id.as_str()].as_str() {
+            // Its owner gave that computer a key of its own since, or removed the vendor there.
+            None => forget_copy(a, &note),
+            Some(there) if vendor.synced.as_deref() == Some(there) => {
+                let _ = settings::set(&a.db(), &note, there);
+            }
+            Some(there) => {
+                vendor.replaces = Some(there.to_owned());
+                let refused = copy_own(a, computer, vec![vendor]).await;
+                // Its address there is another one, which only the owner can confirm.
+                if refused.is_err_and(|error| error.1 == node_vendors::CHANGED_ADDRESS) {
+                    forget_copy(a, &note);
+                }
+            }
+        }
+    }
+}
+
+/// What a computer missed while it was away, when it is back.
+pub async fn caught_up(a: &App, computer: &str) {
+    refresh_copies(a, computer).await;
+    // What a member chose for the CLIs there ([`set_choices`]).
+    if a.hooks.policy().member(a).is_some() && !a.hooks.policy().shared(a) {
+        let chosen = saved_on(&a.db(), Some(computer)).unwrap_or_default();
+        for (id, choices) in chosen {
+            let request =
+                json!({"method":"PATCH","path":format!("/api/providers/{id}"),"body":choices});
+            let _ = a.hooks.execution().ask(a, computer, request).await;
+        }
+    }
+}
+
+/// Which of a computer's vendors are copies of this primary's, and which of those are old: said
+/// in place of the digest that computer keeps.
+fn mark_copies(a: &App, vendors: &mut [Value]) {
+    for vendor in vendors {
+        let Some(synced) = vendor.as_object_mut().and_then(|row| row.remove("synced")) else {
+            continue;
+        };
+        let id = vendor["id"].as_str().unwrap_or_default().to_owned();
+        if a.hooks.policy().in_team(a) {
+            continue;
+        }
+        if let Some(now) = sync_candidates(a, &[id]).ok().and_then(|mut now| now.pop()) {
+            vendor["stale"] = (now.synced.as_deref() != synced.as_str()).into();
+        }
+    }
+}
+
+pub async fn copy_node_keys(
+    a: &App,
+    computer: &str,
+    owner: Option<String>,
+    vendors: Vec<node_vendors::SyncVendor>,
+    #[cfg(unix)] requester: Option<hooks::ProviderRequester>,
+) -> ApiResult {
+    if owner.as_deref().is_some_and(|expected| {
+        a.hooks
+            .execution()
+            .desktop_owner_if(a, computer, |owner, isolated| isolated && owner == expected)
+            .is_some()
+    }) && vendors
+        .iter()
+        .any(|vendor| node_vendors::scoped_preset(&vendor.id).is_none())
+        && a.computers
+            .desktop(computer)
+            .is_some_and(|(_, online)| online)
+    {
+        return Err(bad(node_vendors::SCOPED_VENDOR_ONLY));
+    }
+    let count = vendors.len();
+    let (status, reply) = a
+        .hooks
+        .execution()
+        .ask_owned(
+            a,
+            computer,
+            owner,
+            json!({"method":"POST","path":"/api/providers/node-keys","body":vendors}),
+            Duration::from_secs(25),
+            #[cfg(unix)]
+            requester,
+        )
+        .await?;
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+    if status.is_success() && reply["copied"] == count {
+        Ok(Json(json!({"copied":count})))
+    } else {
+        let status = if status.is_success() {
+            StatusCode::BAD_GATEWAY
+        } else {
+            status
+        };
+        // The remote reply can contain private data. Only show known, fixed errors.
+        let error = match (status, reply["error"].as_str()) {
+            (StatusCode::BAD_REQUEST, Some(node_vendors::SCOPED_VENDOR_ONLY)) => {
+                node_vendors::SCOPED_VENDOR_ONLY
+            }
+            (StatusCode::BAD_REQUEST, Some("无效的供应商地址")) => "无效的供应商地址",
+            (StatusCode::BAD_REQUEST, Some("API Key 无效")) => "API Key 无效",
+            (
+                StatusCode::CONFLICT | StatusCode::BAD_REQUEST,
+                Some(node_vendors::CHANGED_ADDRESS),
+            ) => node_vendors::CHANGED_ADDRESS,
+            (StatusCode::INTERNAL_SERVER_ERROR, Some("没能保存"))
+            | (
+                StatusCode::BAD_REQUEST,
+                Some(
+                    "Cannot create private credentials file"
+                    | "Cannot write credentials"
+                    | "Cannot save credentials",
+                ),
+            ) => "没能保存",
+            (StatusCode::UNAUTHORIZED, _) => "主服务器会话已结束",
+            (StatusCode::FORBIDDEN, Some("只有管理员能管理团队")) => {
+                "只有管理员能管理团队"
+            }
+            (StatusCode::FORBIDDEN, Some("团队服务器已切换")) => "团队服务器已切换",
+            _ => "没能同步供应商 API Key",
+        };
+        Err(ApiError(status, error.into()))
+    }
+}
+/// A team member's models: the company's key vendors, with what its admins set on them. Nothing
+/// of the member's own engines or sign-ins is read.
+pub struct CompanyCatalogue {
+    vendors: Vec<Value>,
+    policy: Option<hooks::ModelPolicy>,
+}
+
+impl CompanyCatalogue {
+    pub fn revision(&self) -> Option<Uuid> {
+        self.policy.as_ref().map(|policy| policy.revision)
+    }
+    fn default_model(&self) -> Option<hooks::ModelRef> {
+        self.policy
+            .as_ref()
+            .and_then(|policy| policy.default.clone())
+    }
+
+    fn vendor(&self, id: &str) -> Option<&Value> {
+        self.vendors.iter().find(|vendor| vendor["id"] == id)
+    }
+}
+
+pub fn company_catalogue(a: &App, c: &Connection) -> rusqlite::Result<CompanyCatalogue> {
+    let Some(policy) = a.hooks.policy().model_policy(a) else {
+        return Ok(CompanyCatalogue {
+            vendors: Vec::new(),
+            policy: None,
+        });
+    };
+    let mut vendors = Vec::new();
+    for mut vendor in vendor_rows(a, c)? {
+        let id = vendor["id"].as_str().unwrap().to_owned();
+        if (id == OPENCODE_CONSOLE && a.hooks.execution().team_opencode(a).is_none())
+            || is_local_vendor(&id)
+            || company_key(a, &id).is_none()
+            || !PRESETS
+                .iter()
+                .any(|p| id == p.id && vendor["engine"] == p.engine)
+        {
+            continue;
+        }
+        let allowed: BTreeSet<_> = policy
+            .allowed
+            .iter()
+            .filter(|model| model.vendor == id)
+            .map(|model| model.model.as_str())
+            .collect();
+        if allowed.is_empty() {
+            continue;
+        }
+        let default = policy
+            .default
+            .as_ref()
+            .filter(|model| model.vendor == id)
+            .map(|model| &model.model);
+        // Discovery supplies names and tuning metadata. Only the entry supplies authorized IDs.
+        let listed: BTreeSet<_> = vendor["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| row["id"].as_str())
+            .collect();
+        let added: Vec<_> = allowed.difference(&listed).copied().collect();
+        let choices =
+            BTreeMap::from([(id, json!({"preferred":default,"hidden":[],"added":added}))]);
+        let like = vendor.clone();
+        add_choices(&mut vendor, like, &choices);
+        vendor["models"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|model| model["id"].as_str().is_some_and(|id| allowed.contains(id)));
+        vendor["has_key"] = true.into();
+        vendors.push(vendor);
+    }
+    Ok(CompanyCatalogue {
+        vendors,
+        policy: Some(policy),
+    })
+}
+/// The CLIs on this computer, whether each is signed in and what it can run: all of the providers
+/// page that is the computer's own. Another desktop answers it for work computers.
+async fn engines(a: &App) -> Value {
+    let mut providers = runner::catalog(a);
+    let ids: Vec<String> = providers
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|provider| usable(a, provider))
+        .collect();
+    let found = answers(a, &ids).await;
+    for provider in providers.as_array_mut().into_iter().flatten() {
+        let (signed_in, account, models) = provider["id"]
+            .as_str()
+            .filter(|id| ids.iter().any(|usable| usable == id))
+            .and_then(|id| found.get(id).cloned())
+            .unwrap_or((None, None, Vec::new()));
+        // Running on its free models with no account: usable, and still offered a sign-in.
+        provider["free"] =
+            json!(provider["id"] == "opencode" && signed_in == Some(true) && account.is_none());
+        provider["signed_in"] = json!(signed_in);
+        provider["account"] = json!(account);
+        provider["models"] = json!(models);
+    }
+    providers
+}
+/// The preset API vendors a providers page offers.
+pub fn preset_catalogue(company: bool) -> Vec<Value> {
+    preset_catalogue_for(company, false)
+}
+/// The preset API vendors for a personal, team, or company providers page.
+pub fn preset_catalogue_for(company: bool, team: bool) -> Vec<Value> {
+    PRESETS
+        .iter()
+        .filter(|p| match p.id {
+            OPENCODE_CONSOLE => company,
+            id if is_local_vendor(id) => !company && !team,
+            _ => true,
+        })
+        .map(|p| {
+            json!({
+                "id": p.id,
+                "name": p.name,
+                "engine": p.engine,
+                "keys_page": p.keys_page,
+                "key_optional": is_key_optional_vendor(p.id),
+            })
+        })
+        .collect()
+}
+fn is_machine_owner(a: &App, target: &hooks::RemoteTarget) -> bool {
+    a.desktop_primary.as_ref().is_some_and(|primary| {
+        target.own()
+            && a.hooks.lifecycle().remote_target_is_team_admin(target)
+            && primary.owner == target.owner
+            && a.hooks.policy().account(a).as_deref() == Some(target.owner.as_str())
+    })
+}
+
+pub fn current_machine_owner(a: &App, target: &hooks::RemoteTarget) -> bool {
+    a.hooks
+        .lifecycle()
+        .with_current_target(a, target, || is_machine_owner(a, target))
+        .unwrap_or(false)
+}
+
+/// This Mac's CLIs are the computer's: on its team node only its owner installs, signs in and
+/// upgrades them, with the same jobs as its own providers page.
+fn machine_owner(a: &App, node: &NodeContext) -> Result<(), ApiError> {
+    current_machine_owner(a, &node.0)
+        .then_some(())
+        .ok_or_else(|| ApiError(StatusCode::FORBIDDEN, INSTALL_NODE_OWNER.into()))
+}
+
+fn with_machine_owner<T>(
+    a: &App,
+    node: &NodeContext,
+    action: impl FnOnce() -> Result<T, ApiError>,
+) -> Result<T, ApiError> {
+    a.hooks
+        .lifecycle()
+        .with_current_target(a, &node.0, || {
+            if !is_machine_owner(a, &node.0) {
+                return Err(ApiError(StatusCode::FORBIDDEN, INSTALL_NODE_OWNER.into()));
+            }
+            action()
+        })
+        .ok_or_else(|| ApiError(StatusCode::FORBIDDEN, INSTALL_NODE_OWNER.into()))?
+}
+
+pub async fn install_machine_cli(
+    State(a): State<App>,
+    Path(id): Path<String>,
+    axum::Extension(node): axum::Extension<NodeContext>,
+) -> ApiResult {
+    with_machine_owner(&a, &node, || cli_setup::install_now(&a, &id, true))
+}
+
+pub async fn cancel_machine_cli(
+    State(a): State<App>,
+    Path(id): Path<String>,
+    axum::Extension(node): axum::Extension<NodeContext>,
+) -> ApiResult {
+    with_machine_owner(&a, &node, || cli_setup::cancel_now(&a, &id))
+}
+
+pub async fn sign_in_machine_cli(
+    State(a): State<App>,
+    Path(id): Path<String>,
+    axum::Extension(node): axum::Extension<NodeContext>,
+) -> ApiResult {
+    with_machine_owner(&a, &node, || cli_setup::sign_in_now(&a, &id, true))
+}
+
+pub async fn logout_machine_cli(
+    State(a): State<App>,
+    Path(id): Path<String>,
+    axum::Extension(node): axum::Extension<NodeContext>,
+) -> ApiResult {
+    cli_setup::logout_for(&a, &id, || machine_owner(&a, &node)).await
+}
+
+pub async fn uninstall_machine_cli(
+    State(a): State<App>,
+    Path(id): Path<String>,
+    axum::Extension(node): axum::Extension<NodeContext>,
+) -> ApiResult {
+    cli_setup::uninstall_for(&a, &id, || machine_owner(&a, &node)).await
+}
+
+pub async fn submit_machine_cli_code(
+    State(a): State<App>,
+    Path(id): Path<String>,
+    axum::Extension(node): axum::Extension<NodeContext>,
+    form: Json<cli_setup::SignInCode>,
+) -> ApiResult {
+    cli_setup::submit_code_for(
+        &a,
+        &id,
+        form,
+        |action| with_machine_owner(&a, &node, action),
+        || machine_owner(&a, &node),
+    )
+    .await
+}
+
+pub async fn save_machine_opencode_key(
+    State(a): State<App>,
+    axum::Extension(node): axum::Extension<NodeContext>,
+    form: Json<cli_setup::OpenCodeKey>,
+) -> ApiResult {
+    cli_setup::save_opencode_key_for(&a, form, || machine_owner(&a, &node)).await
+}
+
+pub async fn upgrade_machine_clis(
+    State(a): State<App>,
+    axum::Extension(node): axum::Extension<NodeContext>,
+) -> ApiResult {
+    with_machine_owner(&a, &node, || cli_setup::upgrade_now(&a))
+}
+/// `GET /api/providers` as a work computer answers it: its CLIs, jobs and local vendor catalogue.
+pub async fn engines_here(
+    State(a): State<App>,
+    node: Option<axum::Extension<NodeContext>>,
+) -> ApiResult {
+    if let Some(axum::Extension(node)) = node.as_ref().filter(|_| a.desktop_primary.is_some()) {
+        // Its owner sees this Mac's CLIs as its own providers page has them; other admins only
+        // which there are, with no sign-in or account of the owner's.
+        let owner = current_machine_owner(&a, &node.0);
+        let mut providers = if owner {
+            engines(&a).await
+        } else {
+            runner::catalog(&a)
+        };
+        let (choices, cli_jobs, cli_updates) = if owner {
+            a.hooks
+                .lifecycle()
+                .with_current_target(&a, &node.0, || {
+                    if !is_machine_owner(&a, &node.0) {
+                        return Err(ApiError(StatusCode::FORBIDDEN, "团队服务器已切换".into()));
+                    }
+                    Ok((
+                        json!(saved_choices(&a.db.lock().unwrap())?),
+                        a.cli.snapshot(),
+                        cli_setup::updates(&a),
+                    ))
+                })
+                .ok_or_else(|| ApiError(StatusCode::FORBIDDEN, "团队服务器已切换".into()))??
+        } else {
+            (json!({}), Vec::new(), Vec::new())
+        };
+        for row in providers.as_array_mut().into_iter().flatten() {
+            if !owner {
+                row["installable"] = false.into();
+                row["models"] = json!([]);
+            }
+            if row["id"] == "opencode" {
+                row["bots_unavailable"] = TEAM_OPENCODE_NODE_UNAVAILABLE.into();
+            }
+        }
+        return Ok(Json(json!({
+            "providers": providers,
+            "cli_jobs": cli_jobs,
+            "cli_updates": cli_updates,
+            "choices": choices,
+            "vendors": node_vendors::rows(&a, node),
+            "presets": preset_catalogue_for(false, true),
+            "node_vendors": true,
+            "isolated_primary": true,
+            "machine_cli_subscriptions": owner
+        })));
+    }
+    let choices = saved_choices(&a.db.lock().unwrap())?;
+    Ok(Json(json!({
+        "providers": engines(&a).await,
+        "cli_jobs": a.cli.snapshot(),
+        "cli_updates": cli_setup::updates(&a),
+        // What the owner chose for this computer's CLIs, as the primary last sent it.
+        "choices": choices,
+        "vendors": node.as_ref().map(|node| node_vendors::rows(&a, node)).unwrap_or_default(),
+        "presets": preset_catalogue_for(false, node.is_some()),
+        "node_vendors": node.is_some(),
+    })))
+}
+/// Which computer a providers request is for: none is this one. A team's `?bot=` rides along.
+#[derive(Default, Deserialize)]
+pub struct On {
+    #[serde(default)]
+    pub computer: Option<String>,
+}
+/// The request as the desktop it names answers it; `None` for one meant for here.
+async fn there(
+    a: &App,
+    on: On,
+    uri: &axum::http::Uri,
+    method: &str,
+    body: Option<Value>,
+) -> Option<Response> {
+    let computer = on.computer?;
+    let request = json!({"method":method,"path":uri.path(),"body":body});
+    Some(a.hooks.execution().forward(a, &computer, request).await)
+}
+pub async fn list(State(a): State<App>, Query(on): Query<On>) -> ApiResult {
+    listed(&a, on, None, true).await
+}
+
+#[cfg(unix)]
+pub async fn list_for(a: &App, computer: String, owner: String, own_cli: bool) -> ApiResult {
+    listed(
+        a,
+        On {
+            computer: Some(computer),
+        },
+        Some(owner),
+        own_cli,
+    )
+    .await
+}
+
+async fn listed(a: &App, on: On, owner: Option<String>, own_cli: bool) -> ApiResult {
+    // An administrator-run shared Bot is the only exception to the company catalogue.
+    if a.hooks.policy().company_models(a) && (on.computer.is_none() || !a.hooks.policy().shared(a))
+    {
+        let catalogue = company_catalogue(a, &a.db.lock().unwrap())?;
+        return Ok(Json(json!({
+            "company":true, "providers":[], "vendors":catalogue.vendors,
+            "default_model":catalogue.default_model(),
+            "policy_revision":catalogue.policy.map(|policy| policy.revision),
+        })));
+    }
+    let (mut providers, mut jobs) = match &on.computer {
+        None => (engines(a).await, None),
+        Some(computer) => {
+            let (status, mut there) = a
+                .hooks
+                .execution()
+                .ask_for(
+                    a,
+                    computer,
+                    owner,
+                    hooks::AskKind::Desktop,
+                    json!({"method":"GET","path":"/api/providers"}),
+                    Duration::from_secs(25),
+                    #[cfg(unix)]
+                    None,
+                )
+                .await?;
+            if status != 200 {
+                let error = there["error"].as_str().unwrap_or("那台电脑没能读取 CLI");
+                return Err(bad(error.to_owned()));
+            }
+            let remote = there["providers"].take();
+            let providers = json!(runner::ENGINES.map(|(id, name, binary)| {
+                remote
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|row| row["id"] == id)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        json!({
+                            "id":id, "name":name, "binary":binary, "enabled":false,
+                            "installed":null, "installable":false, "models":[],
+                            "unavailable_reason":"那台电脑没能读取 CLI"
+                        })
+                    })
+            }));
+            (providers, Some(there))
+        }
+    };
+    let isolated = jobs.as_ref().is_some_and(|jobs| {
+        jobs["isolated_primary"] == true
+            || on.computer.as_deref().is_some_and(|id| {
+                a.hooks
+                    .execution()
+                    .desktop_owner_if(a, id, |_, isolated| isolated)
+                    .is_some()
+            })
+    });
+    let (mut vendors, shared, mut saved) = {
+        let c = a.db.lock().unwrap();
+        (
+            if on.computer.is_none() {
+                vendor_rows(a, &c)?
+            } else {
+                Vec::new()
+            },
+            saved_choices(&c)?,
+            saved_on(&c, on.computer.as_deref())?,
+        )
+    };
+    if on.computer.is_none() {
+        vendors.retain(|vendor| {
+            !vendor["id"].as_str().is_some_and(|id| team_preset(a, id)) || vendor["has_key"] == true
+        });
+    }
+    if !own_cli && isolated {
+        saved.clear();
+    } else if a.hooks.policy().shared(a) {
+        let theirs = jobs.as_ref().map(|jobs| jobs["choices"].clone());
+        saved = theirs
+            .and_then(|theirs| serde_json::from_value(theirs).ok())
+            .unwrap_or_default();
+    }
+    for provider in providers.as_array_mut().into_iter().flatten() {
+        if !own_cli {
+            if provider["installed"] == false
+                && provider["installable"]
+                    .as_bool()
+                    .unwrap_or(provider["enabled"] == true)
+                && provider["unavailable_reason"].is_null()
+            {
+                provider["unavailable_reason"] = INSTALL_NODE_OWNER.into();
+            }
+            provider["installable"] = false.into();
+            if isolated {
+                provider["account"] = Value::Null;
+                provider["models"] = json!([]);
+            }
+        }
+        // Only the Bots' model menus grey it out (`bots_unavailable`); the CLI stays usable
+        // here, to install, sign in and update.
+        if a.hooks.policy().in_team(a) && provider["id"] == "opencode" {
+            provider["bots_unavailable"] = if on.computer.is_some() {
+                TEAM_OPENCODE_NODE_UNAVAILABLE
+            } else {
+                TEAM_OPENCODE_COMPANY_ONLY
+            }
+            .into();
+        }
+        if !provider["models"].is_array() {
+            provider["models"] = json!([]);
+        }
+        if !own_cli && isolated {
+            continue;
+        }
+        let like = provider["models"][0].clone();
+        if !a.hooks.policy().in_team(a)
+            && provider["id"] == "opencode"
+            && !saved.contains_key("opencode")
+        {
+            let models: Vec<Value> =
+                serde_json::from_value(provider["models"].clone()).unwrap_or_default();
+            let defaults =
+                opencode_defaults(&a.db.lock().unwrap(), on.computer.as_deref(), &models);
+            if let Some(choices) = defaults {
+                saved.insert("opencode".into(), choices);
+            }
+        }
+        add_choices(
+            provider,
+            if like.is_null() {
+                json!({"efforts":[],"speeds":[]})
+            } else {
+                like
+            },
+            &saved,
+        );
+    }
+    let saved = shared;
+    if let Some(there) = jobs.as_mut() {
+        vendors = there["vendors"]
+            .take()
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        mark_copies(a, &mut vendors);
+    } else {
+        for vendor in &mut vendors {
+            let like = vendor.clone();
+            add_choices(vendor, like, &saved);
+        }
+    }
+    let mut listed = json!({
+        "providers": providers,
+        "vendors": vendors,
+        "presets": preset_catalogue_for(false, a.hooks.policy().in_team(a) || on.computer.is_some()),
+    });
+    if on.computer.is_none() {
+        listed["default_provider"] = settings::default_provider(&a.db.lock().unwrap())?.into();
+    }
+    if let Some(jobs) = jobs {
+        listed["cli_jobs"] = if own_cli {
+            jobs["cli_jobs"].clone()
+        } else {
+            json!([])
+        };
+        listed["cli_updates"] = if own_cli {
+            jobs["cli_updates"].clone()
+        } else {
+            json!([])
+        };
+        listed["node_vendors"] = jobs["node_vendors"].clone();
+        if isolated {
+            listed["isolated_primary"] = true.into();
+            if jobs["machine_cli_subscriptions"] == true {
+                listed["machine_cli_subscriptions"] = true.into();
+            }
+        }
+    }
+    Ok(Json(listed))
+}
+async fn choose_default(State(a): State<App>, Path(id): Path<String>) -> ApiResult {
+    if !runner::known(&id) {
+        return Err(bad("未知的服务商"));
+    }
+    if !runner::enabled(&id) {
+        return Err(bad(runner::UNAVAILABLE));
+    }
+    if a.hooks.policy().in_team(&a) && id == "opencode" {
+        return Err(bad(TEAM_OPENCODE_COMPANY_ONLY));
+    }
+    settings::set(&a.db.lock().unwrap(), "default_provider", &id)?;
+    Ok(Json(json!({"default_provider": id})))
+}
+fn saved_choices(c: &Connection) -> rusqlite::Result<BTreeMap<String, Value>> {
+    saved_on(c, None)
+}
+/// The primary's stored choices, or its record of what an owner chose for a remote CLI.
+fn saved_on(c: &Connection, computer: Option<&str>) -> rusqlite::Result<BTreeMap<String, Value>> {
+    let mut q = match computer {
+        None => {
+            c.prepare("SELECT id,preferred,hidden,added FROM provider_choices WHERE ?1 IS NULL")?
+        }
+        Some(_) => c.prepare(
+            "SELECT id,preferred,hidden,added FROM computer_provider_choices WHERE computer=?1",
+        )?,
+    };
+    let rows = q
+        .query_map([computer], |r| {
+            let list = |i: usize| {
+                r.get::<_, String>(i)
+                    .map(|text| serde_json::from_str(&text).unwrap_or_else(|_| json!([])))
+            };
+            let choices = json!({
+                "preferred": r.get::<_, Option<String>>(1)?,
+                "hidden": list(2)?,
+                "added": list(3)?,
+            });
+            Ok((r.get::<_, String>(0)?, choices))
+        })?
+        .collect();
+    rows
+}
+/// A model added by hand runs like `like`: nothing says what it can do.
+fn add_choices(row: &mut Value, like: Value, saved: &BTreeMap<String, Value>) {
+    let none = json!({"preferred":null,"hidden":[],"added":[]});
+    let choices = row["id"]
+        .as_str()
+        .and_then(|id| saved.get(id))
+        .unwrap_or(&none);
+    for field in ["preferred", "hidden", "added"] {
+        row[field] = choices[field].clone();
+    }
+    let models = row["models"].as_array_mut().unwrap();
+    // A CLI that couldn't list its models this time still has the ones its owner hid. Listed as
+    // hidden, a source with nothing else to offer stays out of the chat's model menu instead of
+    // coming back as a lone default row.
+    let unlisted = models.is_empty();
+    let hidden = choices["hidden"].as_array().into_iter().flatten();
+    let added = choices["added"].as_array().into_iter().flatten();
+    for id in hidden.filter(|_| unlisted).chain(added) {
+        if !models.iter().any(|m| m["id"] == *id) {
+            let mut fallback = model(
+                id.clone(),
+                id,
+                &json!(""),
+                like["efforts"].clone(),
+                like["speeds"].clone(),
+            );
+            // Existing selections still resolve. Provider settings count and show listed rows.
+            fallback["listed"] = json!(false);
+            models.push(fallback);
+        }
+    }
+}
+/// Words that mark a provider's cheap, quick models, in the order tried.
+const CHEAP: [&str; 6] = ["haiku", "luna", "flash", "-mini", "lite", "instant"];
+/// The quickest, cheapest model the bot's engine offers, for reactions too small to spend on.
+pub fn quick_choice(
+    a: &App,
+    provider: &str,
+    bot: bot_config::ModelChoice,
+) -> bot_config::ModelChoice {
+    if bot.vendor.is_some() {
+        return bot_config::ModelChoice {
+            effort: None,
+            speed: None,
+            ..bot
+        };
+    }
+    let listed = match provider {
+        "codex" => codex_models(a, &a.profile),
+        // Whatever it listed last; asking again would hold this up.
+        "antigravity" => a
+            .probes
+            .heard
+            .lock()
+            .unwrap()
+            .models
+            .get("antigravity")
+            .map(|(_, models)| models.clone())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let model = (provider == "claude")
+        .then(|| "haiku".to_owned())
+        .or_else(|| {
+            let ids = || listed.iter().filter_map(|m| m["id"].as_str());
+            CHEAP
+                .iter()
+                .find_map(|word| ids().find(|id| id.contains(word)))
+                .map(str::to_owned)
+        })
+        .or(bot.model);
+    let effort = match provider {
+        "codex" => Some("low".to_owned()),
+        // A grouped Gemini model takes its effort apart (`parse_antigravity`).
+        "antigravity" => listed
+            .iter()
+            .find(|m| m["id"].as_str() == model.as_deref())
+            .filter(|m| {
+                m["efforts"]
+                    .as_array()
+                    .is_some_and(|e| e.contains(&json!("low")))
+            })
+            .map(|_| "low".to_owned()),
+        _ => None,
+    };
+    bot_config::ModelChoice {
+        model,
+        effort,
+        speed: None,
+        vendor: None,
+    }
+}
+/// Saved API vendors that have a non-empty API key in `connectors.store` (or are key-optional
+/// local runtimes like Ollama / LM Studio) and at least one listed or manually added model,
+/// returning `(vendor_id, engine, preferred_or_first_model)`.
+pub fn cat_vendor_candidates(a: &App, c: &Connection) -> Vec<(String, String, Option<String>)> {
+    let Ok(rows) = vendor_rows(a, c) else {
+        return Vec::new();
+    };
+    #[cfg(not(windows))]
+    let opencode_installed = {
+        let catalog = runner::catalog(a);
+        let installed = bot_config::installed_bot_engines(&catalog, a.hooks.policy().in_team(a))
+            .any(|id| id == "opencode");
+        installed
+    };
+    let saved = saved_choices(c).unwrap_or_default();
+    let mut out = Vec::new();
+    for row in rows {
+        let Some(id) = row["id"].as_str().filter(|id| bot_config::valid_choice(id)) else {
+            continue;
+        };
+        if is_local_vendor(id) && a.hooks.policy().in_team(a) {
+            continue;
+        }
+        let Some(engine) = row["engine"].as_str() else {
+            continue;
+        };
+        if !runner::known(engine) || !runner::enabled(engine) {
+            continue;
+        }
+        if row["error"].as_str().is_some_and(|e| !e.trim().is_empty()) {
+            continue;
+        }
+        #[cfg(windows)]
+        if engine == "opencode" {
+            continue;
+        }
+        #[cfg(not(windows))]
+        if engine == "opencode" && !opencode_installed && id != OPENCODE_CONSOLE {
+            continue;
+        }
+        let key = if team_preset(a, id) {
+            company_key(a, id)
+        } else {
+            stored_key(a, id)
+        };
+        if !is_key_optional_vendor(id) && !key.as_deref().is_some_and(|k| !k.trim().is_empty()) {
+            continue;
+        }
+        let choices = saved.get(id);
+        let mut available: Vec<String> = Vec::new();
+        for m in row["models"].as_array().into_iter().flatten() {
+            if let Some(mid) = m["id"].as_str().filter(|mid| bot_config::valid_choice(mid)) {
+                if !available.iter().any(|existing| existing == mid) {
+                    available.push(mid.to_owned());
+                }
+            }
+        }
+        if let Some(added) = choices.and_then(|ch| ch["added"].as_array()) {
+            for m in added {
+                if let Some(mid) = m.as_str().filter(|mid| bot_config::valid_choice(mid)) {
+                    if !available.iter().any(|existing| existing == mid) {
+                        available.push(mid.to_owned());
+                    }
+                }
+            }
+        }
+        if available.is_empty() {
+            continue;
+        }
+        let hidden: BTreeSet<&str> = choices
+            .and_then(|ch| ch["hidden"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let preferred = choices
+            .and_then(|ch| ch["preferred"].as_str())
+            .filter(|pref| available.iter().any(|mid| mid == pref))
+            .map(str::to_owned);
+        let model = preferred
+            .or_else(|| {
+                available
+                    .iter()
+                    .find(|mid| !hidden.contains(mid.as_str()))
+                    .cloned()
+            })
+            .or_else(|| available.into_iter().next());
+        out.push((id.to_owned(), engine.to_owned(), model));
+    }
+    out
+}
+
+pub fn preferred(c: &Connection, id: &str) -> Option<String> {
+    c.query_row(
+        "SELECT preferred FROM provider_choices WHERE id=?1",
+        [id],
+        |r| r.get(0),
+    )
+    .ok()
+    .flatten()
+}
+/// [`preferred`] for a CLI on another of the owner's desktops.
+pub fn preferred_on(c: &Connection, computer: &str, id: &str) -> Option<String> {
+    c.query_row(
+        "SELECT preferred FROM computer_provider_choices WHERE computer=?1 AND id=?2",
+        [computer, id],
+        |r| r.get(0),
+    )
+    .ok()
+    .flatten()
+}
+/// A level or speed the model about to run doesn't list (kept from another model, or dropped since
+/// by its CLI or vendor) is left out, so the model runs at its own rather than being refused.
+/// Nothing changes where nothing says what the model offers: no list heard yet, or a model the
+/// owner added by hand.
+/// Matches a legacy Antigravity `<base>-<effort>` model ID saved before efforts were grouped.
+fn grouped_antigravity<'a>(
+    models: &'a [Value],
+    model: &'a str,
+) -> Option<(&'a Value, &'a str, &'a str)> {
+    models.iter().find_map(|entry| {
+        let base = entry["id"].as_str().filter(|id| !id.is_empty())?;
+        let effort = model.strip_prefix(base)?.strip_prefix('-')?;
+        entry["efforts"]
+            .as_array()
+            .is_some_and(|e| e.iter().any(|v| v.as_str() == Some(effort)))
+            .then_some((entry, base, effort))
+    })
+}
+
+pub fn fit_choice(a: &App, c: &Connection, provider: &str, choice: &mut bot_config::ModelChoice) {
+    let models = match &choice.vendor {
+        Some(id) => {
+            let sql = format!("SELECT {VENDOR_COLUMNS} FROM model_vendors WHERE id=?1");
+            let row = c.query_row(&sql, [id], |r| vendor_row(a, r));
+            row.ok().map(|mut row| row["models"].take())
+        }
+        None => {
+            let heard = a.probes.heard.lock().unwrap();
+            let listed = heard.models.get(provider).map(|(_, models)| models);
+            let listed = listed.or(heard.found.get(provider).map(|found| &found.2));
+            match listed.filter(|models| !models.is_empty()) {
+                Some(models) => Some(json!(models)),
+                None if provider == "codex" => Some(json!(codex_models(a, &a.profile))),
+                None => None,
+            }
+        }
+    };
+    let Some(listed) = models.as_ref().and_then(Value::as_array) else {
+        return;
+    };
+    if let Some(row) = listed
+        .iter()
+        .find(|m| m["id"].as_str() == choice.model.as_deref())
+    {
+        fit_model(row, choice);
+        return;
+    }
+    if provider == "antigravity" && choice.vendor.is_none() {
+        if let Some(model) = choice.model.clone() {
+            if let Some((row, base, saved_effort)) = grouped_antigravity(listed, &model) {
+                choice.model = Some(base.to_owned());
+                fit_model(row, choice);
+                if choice.effort.is_none() {
+                    choice.effort = Some(saved_effort.to_owned());
+                }
+            }
+        }
+    }
+}
+
+fn fit_model(row: &Value, choice: &mut bot_config::ModelChoice) {
+    let offers = |key: &str, value: &str| {
+        let options = row[key].as_array().into_iter().flatten();
+        options.clone().any(|v| v == value || v["id"] == value)
+    };
+    if choice
+        .effort
+        .as_deref()
+        .is_some_and(|e| !offers("efforts", e))
+    {
+        choice.effort = None;
+    }
+    if choice
+        .speed
+        .as_deref()
+        .is_some_and(|s| !offers("speeds", s))
+    {
+        choice.speed = None;
+    }
+}
+/// A saved selection must still be offered by the CLI/vendor, or explicitly added by the owner.
+/// The same for a Bot's choice: one that runs on another computer is checked there, by that
+/// computer's CLI, when it starts the run.
+pub async fn validate_for(
+    a: &App,
+    bot: &str,
+    provider: &str,
+    choice: &bot_config::ModelChoice,
+) -> Result<(), String> {
+    if a.hooks.policy().in_team(a) {
+        let on_node = a
+            .hooks
+            .execution()
+            .chosen(a, &a.db.lock().unwrap(), bot)
+            .is_some();
+        if on_node && provider == "opencode" {
+            return Err(TEAM_OPENCODE_NODE_UNAVAILABLE.into());
+        }
+        if provider == "opencode"
+            && !(choice.vendor.as_deref() == Some(OPENCODE_CONSOLE)
+                && a.hooks.execution().team_opencode(a).is_some())
+        {
+            return Err(TEAM_OPENCODE_COMPANY_ONLY.into());
+        }
+    }
+    if (!a.hooks.policy().company_models(a) || a.hooks.policy().shared(a))
+        && a.hooks
+            .execution()
+            .chosen(a, &a.db.lock().unwrap(), bot)
+            .is_some()
+    {
+        return Ok(());
+    }
+    validate_choice(a, provider, choice).await
+}
+
+pub async fn validate_choice(
+    a: &App,
+    provider: &str,
+    choice: &bot_config::ModelChoice,
+) -> Result<(), String> {
+    let p = &*a.probes;
+    #[cfg(windows)]
+    if provider == "opencode"
+        && (choice.vendor.is_some()
+            || choice
+                .model
+                .as_deref()
+                .is_some_and(|id| id != WINDOWS_OPENCODE_MODEL))
+    {
+        return Err("Windows 上的 OpenCode 只用 DeepSeek V4.1 Flash Free".into());
+    }
+    if a.hooks.policy().company_models(a) {
+        return company_choice(a, &a.db.lock().unwrap(), provider, &mut choice.clone());
+    }
+    require_company_preset_key(a, choice)?;
+    let Some(model) = &choice.model else {
+        return Ok(());
+    };
+    let normalized_model = if matches!(choice.vendor.as_deref(), Some(GOOGLE | VERTEX)) {
+        Some(crate::gemini_bridge::normalize_model_id(model))
+    } else {
+        None
+    };
+    let effective_model = normalized_model.as_deref().unwrap_or(model.as_str());
+    if !runner::enabled(provider) && choice.vendor.is_none() {
+        return Err(runner::UNAVAILABLE.into());
+    }
+    let listed = {
+        let c = a.db.lock().unwrap();
+        let source = choice.vendor.as_deref().unwrap_or(provider);
+        let added = c
+            .query_row(
+                "SELECT added FROM provider_choices WHERE id=?1",
+                [source],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|_| "无法读取模型设置")?;
+        let explicit = added
+            .and_then(|text| serde_json::from_str::<Vec<String>>(&text).ok())
+            .is_some_and(|ids| ids.iter().any(|id| id == model || id == effective_model));
+        if let Some(id) = &choice.vendor {
+            if vendor_engine(&c, id)
+                .map_err(|_| "无法读取模型供应商")?
+                .as_deref()
+                != Some(provider)
+            {
+                return Err("模型供应商不可用，请重新选择".into());
+            }
+            if explicit {
+                return Ok(());
+            }
+            Some(normalize_vendor_models(
+                id,
+                c.query_row("SELECT models FROM model_vendors WHERE id=?1", [id], |r| {
+                    r.get::<_, String>(0)
+                })
+                .ok()
+                .and_then(|text| serde_json::from_str::<Vec<Value>>(&text).ok())
+                .unwrap_or_default(),
+            ))
+        } else {
+            if explicit {
+                return Ok(());
+            }
+            None
+        }
+    };
+    let live = listed.is_none();
+    let models = match listed {
+        Some(models) => models,
+        None => match provider {
+            "claude" => remembered(p, "claude", claude_models(a)).await,
+            "codex" => codex_models_now(a).await,
+            "cursor" => remembered(p, "cursor", cursor_models(a)).await,
+            "antigravity" => remembered(p, "antigravity", antigravity_models(a)).await,
+            "opencode" => remembered(p, "opencode", opencode_models(a)).await,
+            _ => return Err("Unknown provider".into()),
+        },
+    };
+    in_catalogue(provider, &models, effective_model, live)
+}
+/// Whether a chosen model may run, given what was listed. A vendor's saved list is the whole
+/// answer. A CLI's own list that came back empty was not read (its command timed out, say), so
+/// the turn goes on and the CLI refuses a model it doesn't have.
+fn in_catalogue(provider: &str, models: &[Value], model: &str, live: bool) -> Result<(), String> {
+    let normalized =
+        (provider == "gemini").then(|| crate::gemini_bridge::normalize_model_id(model));
+    if (live && models.is_empty())
+        || models.iter().any(|entry| {
+            entry["id"] == *model
+                || normalized
+                    .as_deref()
+                    .is_some_and(|clean| entry["id"] == clean)
+        })
+        || (provider == "antigravity" && grouped_antigravity(models, model).is_some())
+    {
+        Ok(())
+    } else {
+        Err("模型已不在当前目录中，请重新选择".into())
+    }
+}
+#[derive(Default, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderChoices {
+    #[serde(default)]
+    preferred: Option<String>,
+    #[serde(default)]
+    hidden: Vec<String>,
+    #[serde(default)]
+    added: Vec<String>,
+    #[serde(default)]
+    efforts: Option<Vec<String>>,
+    #[serde(default)]
+    fast: bool,
+}
+pub const COMPANY_MODEL_REQUIRED: &str = "只能用管理员开放的模型，请在模型菜单里重新选";
+
+pub fn company_default_engine(a: &App, c: &Connection) -> Result<Option<String>, ApiError> {
+    let catalogue = company_catalogue(a, c)?;
+    Ok(company_model_ref(&catalogue, None, Default::default())
+        .ok()
+        .map(|(engine, _)| engine))
+}
+
+/// A policy reference carries no independent CLI or credentials. The company connection
+/// chooses the engine and the same vendor catalogue says what can run on it.
+pub fn company_model_ref(
+    catalogue: &CompanyCatalogue,
+    model: Option<&hooks::ModelRef>,
+    mut choice: bot_config::ModelChoice,
+) -> Result<(String, bot_config::ModelChoice), String> {
+    let refused = || COMPANY_MODEL_REQUIRED.to_owned();
+    let default;
+    let model = match model {
+        Some(model) => model,
+        None => {
+            default = catalogue.default_model().ok_or_else(refused)?;
+            &default
+        }
+    };
+    let vendor = catalogue.vendor(&model.vendor).ok_or_else(refused)?;
+    let row = vendor["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == model.model)
+        .ok_or_else(refused)?;
+    let provider = vendor["engine"].as_str().ok_or_else(refused)?;
+    choice.vendor = Some(model.vendor.clone());
+    choice.model = Some(model.model.clone());
+    fit_model(row, &mut choice);
+    Ok((provider.into(), choice))
+}
+
+/// Resolves an explicit or default choice against the same models the company menu offers.
+/// A default always resolves to a concrete model before it reaches a CLI.
+pub fn company_choice(
+    a: &App,
+    c: &Connection,
+    provider: &str,
+    choice: &mut bot_config::ModelChoice,
+) -> Result<(), String> {
+    let catalogue = company_catalogue(a, c).map_err(|_| "无法读取模型设置")?;
+    let reference = choice
+        .vendor
+        .clone()
+        .zip(choice.model.clone())
+        .map(|(vendor, model)| hooks::ModelRef { vendor, model });
+    let (engine, selected) = company_model_ref(&catalogue, reference.as_ref(), choice.clone())?;
+    if engine != provider || selected.vendor != choice.vendor {
+        return Err(COMPANY_MODEL_REQUIRED.into());
+    }
+    *choice = selected;
+    Ok(())
+}
+
+/// Recheck the concrete selection just before launching. The company can change its list
+/// while a turn prepares its workspace or finishes on the previous engine.
+pub fn check_company_launch(
+    a: &App,
+    provider: &str,
+    choice: &bot_config::ModelChoice,
+) -> Result<(), String> {
+    if !a.hooks.policy().company_models(a) {
+        return Ok(());
+    }
+    if choice.model.is_none() {
+        return Err(COMPANY_MODEL_REQUIRED.into());
+    }
+    company_choice(a, &a.db.lock().unwrap(), provider, &mut choice.clone())
+}
+/// The whole set each time, so two tabs settle on the last one saved.
+pub async fn set_choices(
+    State(a): State<App>,
+    Path(id): Path<String>,
+    Query(on): Query<On>,
+    Json(choices): Json<ProviderChoices>,
+) -> ApiResult {
+    let copy = json!({"preferred":choices.preferred,"hidden":choices.hidden,"added":choices.added});
+    let on_desktop = {
+        let c = a.db.lock().unwrap();
+        match on.computer {
+            // The router handles remote API vendors on the node itself.
+            Some(computer) if vendor_engine(&c, &id)?.is_none() => {
+                write_choices_on(&c, &computer, &id, choices)?;
+                Some(computer)
+            }
+            _ => {
+                write_choices(&c, &id, choices)?;
+                None
+            }
+        }
+    };
+    // A CLI's choices are the computer's: in a team the entry forwards them with owner checks;
+    // here a personal workbench forwards best effort to the owner's desktop.
+    // Known limit: best effort; a desktop away keeps the old copy until they are saved again.
+    if let Some(computer) =
+        on_desktop.filter(|_| a.hooks.policy().member(&a).is_some() && !a.hooks.policy().shared(&a))
+    {
+        let request = json!({"method":"PATCH","path":format!("/api/providers/{id}"),"body":copy});
+        let _ = a.hooks.execution().ask(&a, &computer, request).await;
+    }
+    Ok(Json(json!({ "id": id })))
+}
+/// [`write_choices`] for a CLI on another of the owner's desktops.
+fn write_choices_on(
+    c: &Connection,
+    computer: &str,
+    id: &str,
+    choices: ProviderChoices,
+) -> Result<(), ApiError> {
+    let ids = choices
+        .preferred
+        .iter()
+        .chain(&choices.hidden)
+        .chain(&choices.added);
+    if choices.hidden.len().max(choices.added.len()) > MAX_VENDOR_MODELS
+        || !ids.into_iter().all(|m| bot_config::valid_choice(m))
+    {
+        return Err(bad("模型 ID 无效"));
+    }
+    if !runner::known(id) {
+        return Err(ApiError(StatusCode::NOT_FOUND, "未知的引擎".into()));
+    }
+    c.execute(
+        "INSERT INTO computer_provider_choices(computer,id,preferred,hidden,added) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(computer,id) DO UPDATE SET preferred=excluded.preferred,hidden=excluded.hidden,added=excluded.added",
+        params![
+            computer,
+            id,
+            choices.preferred,
+            json!(choices.hidden).to_string(),
+            json!(choices.added).to_string()
+        ],
+    )?;
+    Ok(())
+}
+fn validate_choices(_id: &str, choices: &ProviderChoices) -> Result<(), ApiError> {
+    let mut ids = choices
+        .preferred
+        .iter()
+        .chain(&choices.hidden)
+        .chain(&choices.added);
+    #[cfg(windows)]
+    if _id == "opencode" && ids.clone().any(|model| model != WINDOWS_OPENCODE_MODEL) {
+        return Err(bad("Windows 上的 OpenCode 只用 DeepSeek V4.1 Flash Free"));
+    }
+    if choices.hidden.len().max(choices.added.len()) > MAX_VENDOR_MODELS
+        || !ids.all(|m| bot_config::valid_choice(m))
+    {
+        return Err(bad("模型 ID 无效"));
+    }
+    let levels = choices.efforts.iter().flatten();
+    if levels.into_iter().any(|l| !LEVELS.contains(&l.as_str())) {
+        return Err(bad("思考强度无效"));
+    }
+    Ok(())
+}
+
+fn decode_company_provider_choices(id: &str, choices: &Value) -> Result<ProviderChoices, ApiError> {
+    let choices = serde_json::from_value(choices.clone()).map_err(|_| bad("模型设置无效"))?;
+    validate_choices(id, &choices)?;
+    Ok(choices)
+}
+
+/// The complete settings payload accepted by the personal vendor editor.
+#[cfg(unix)]
+pub fn company_provider_choices(id: &str, choices: &Value) -> Result<Value, ApiError> {
+    Ok(json!(decode_company_provider_choices(id, choices)?))
+}
+
+fn write_choices(c: &Connection, id: &str, choices: ProviderChoices) -> Result<(), ApiError> {
+    validate_choices(id, &choices)?;
+    let vendor = vendor_engine(c, id)?.is_some();
+    if !vendor && !runner::known(id) {
+        return Err(ApiError(StatusCode::NOT_FOUND, "未知的引擎".into()));
+    }
+    c.execute(
+        "INSERT INTO provider_choices(id,preferred,hidden,added) VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET preferred=excluded.preferred,hidden=excluded.hidden,added=excluded.added",
+        params![
+            id,
+            choices.preferred,
+            json!(choices.hidden).to_string(),
+            json!(choices.added).to_string()
+        ],
+    )?;
+    if vendor {
+        c.execute(
+            "UPDATE model_vendors SET efforts=?2,fast=?3 WHERE id=?1",
+            params![
+                id,
+                choices.efforts.map(|levels| json!(levels).to_string()),
+                choices.fast
+            ],
+        )?;
+    }
+    Ok(())
+}
+/// A vendor's saved choices as [`set_choices`] takes them.
+#[cfg(test)]
+fn choices_of(c: &Connection, id: &str) -> rusqlite::Result<Value> {
+    let none = json!({"preferred":null,"hidden":[],"added":[]});
+    let mut choices = saved_choices(c)?.remove(id).unwrap_or(none);
+    let (efforts, fast) = c
+        .query_row(
+            "SELECT efforts,fast FROM model_vendors WHERE id=?1",
+            [id],
+            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, bool>(1)?)),
+        )
+        .optional()?
+        .unwrap_or_default();
+    choices["efforts"] = efforts
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or(Value::Null);
+    choices["fast"] = fast.into();
+    Ok(choices)
+}
+#[cfg(any(test, feature = "test-support"))]
+pub fn local_vendor_choices(c: &Connection, id: &str, choices: &Value) -> Result<(), ApiError> {
+    let choices = serde_json::from_value(choices.clone()).map_err(|_| bad("模型设置无效"))?;
+    write_choices(c, id, choices)
+}
+
+#[cfg(test)]
+mod tests;
