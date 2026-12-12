@@ -374,7 +374,7 @@ fn backup_row<H: usage::Host>(s: &State, k: &Kit, index: usize, item: &Value) ->
                 })
                 .press_scale(0.96);
             let cancel_btn = crate::theme::Button::new(tr("取消"))
-                .variant(ButtonVariant::Neutral)
+                .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Mini)
                 .disabled(s.backup_busy)
                 .build(k)

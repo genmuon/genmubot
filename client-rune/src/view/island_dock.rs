@@ -1806,7 +1806,7 @@ pub(super) fn popup(s: &State, k: &Kit, width: f32, height: f32) -> Option<El> {
                             .w_full()
                             .gap(8.0)
                             .justify_end()
-                            .child(button_off(
+                            .child(ghost_off(
                                 "island-popup-close",
                                 tr("取消"),
                                 k,
@@ -1838,7 +1838,7 @@ pub(super) fn popup(s: &State, k: &Kit, width: f32, height: f32) -> Option<El> {
         });
     }
     let footer = footer_override.unwrap_or_else(|| {
-        row().w_full().justify_end().child(button_off(
+        row().w_full().justify_end().child(ghost_off(
             "island-popup-close",
             tr("取消"),
             k,

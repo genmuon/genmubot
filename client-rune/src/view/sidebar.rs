@@ -1124,7 +1124,7 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize]) -> El {
                             .w_full()
                             .gap(6.0)
                             .justify_end()
-                            .child(super::panels::small_action(
+                            .child(super::panels::quiet_action(
                                 k,
                                 "waiting-batch-cancel",
                                 "取消",

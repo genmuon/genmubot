@@ -1512,7 +1512,7 @@ fn budget_card<H: Host>(h: &H, k: &Kit) -> El {
             })
             .press_scale(0.96);
         let cancel_btn = crate::theme::Button::new(tr("取消"))
-            .variant(ButtonVariant::Neutral)
+            .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
             .disabled(s.usage.budget_busy)
             .build(k)

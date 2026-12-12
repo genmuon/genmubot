@@ -1797,7 +1797,7 @@ fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
         .center_y()
         .justify_end()
         .flex_wrap()
-        .child(super::action(
+        .child(super::ghost_action(
             k,
             "routines-form-cancel",
             "取消",

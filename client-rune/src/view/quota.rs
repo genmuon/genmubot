@@ -248,7 +248,7 @@ pub(super) fn keep_panel(s: &State, k: &Kit) -> El {
             row()
                 .gap(8.0)
                 .justify_end()
-                .child(button_off(
+                .child(ghost_off(
                     "quota-keep-cancel",
                     tr("取消"),
                     k,
