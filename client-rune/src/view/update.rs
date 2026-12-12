@@ -658,15 +658,14 @@ pub(super) fn news_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
                 .color(k.c.text_muted),
         );
     }
-    let close = super::icon_button(
+    let close = super::round_icon_button(
         "release-notes-close",
         tr("关掉更新速报"),
         &super::icons::X,
         28.0,
         k,
         |s| s.release_notes = None,
-    )
-    .radius(crate::theme::radius::PILL);
+    );
     let header = row().w_full().gap(8.0).child(heading).child(close);
 
     let mut sections = Vec::with_capacity(2);
@@ -1073,6 +1072,31 @@ mod tests {
         let center_y = card.rect[1] + card.rect[3] * 0.5;
         assert!((center_x - 590.0).abs() < 2.0, "card rect: {:?}", card.rect);
         assert!((center_y - 400.0).abs() < 2.0, "card rect: {:?}", card.rect);
+        // The round close key's hover face is round too, not a square inside the circle.
+        let (x, y) = rt.find("release-notes-close").unwrap();
+        rt.pointer_move(x, y);
+        for _ in 0..8 {
+            rt.frame(0.05);
+        }
+        let key = rt.presented("release-notes-close").unwrap().0;
+        let faces: Vec<[f32; 4]> = rt
+            .instances
+            .iter()
+            .filter(|inst| {
+                let [x, y, w, h] = inst.rect;
+                inst.params[1] != rune::render::KIND_GLYPH
+                    && w >= key[2] - 0.5
+                    && h >= key[3] - 0.5
+                    && (x + w * 0.5 - (key[0] + key[2] * 0.5)).abs() < 1.0
+                    && (y + h * 0.5 - (key[1] + key[3] * 0.5)).abs() < 1.0
+            })
+            .map(|inst| inst.radii)
+            .collect();
+        assert!(faces.len() > 1, "base and hover face: {faces:?}");
+        assert!(
+            faces.iter().all(|r| r.iter().all(|&r| r >= 14.0)),
+            "{faces:?}"
+        );
         rt.update(|s, _| s.update_notice = Some(UpdateNotice::Ready("0.6.9".into())));
         rt.frame(0.0);
         assert!(rt.find("release-notes").is_none());

@@ -379,23 +379,22 @@ pub(super) fn connect(s: &State, k: &Kit) -> El {
 }
 
 /// The market-foot buttons: open or install what is held, or acquire for free.
-pub(super) fn listing_actions(s: &State, item: &Value, k: &Kit) -> El {
-    let Some(id) = item["id"].as_str().filter(|id| listing_id(id)) else {
-        return row();
-    };
+/// None while the account is not read yet, so there is nothing to act on.
+pub(super) fn listing_actions(s: &State, item: &Value, k: &Kit) -> Option<El> {
+    let id = item["id"].as_str().filter(|id| listing_id(id))?;
     let holding = array(&s.market.account, "licenses")
         .iter()
         .find(|license| license["listing"] == id);
-    let mut actions = row().w_full().gap(8.0);
+    let actions = row().w_full().gap(8.0);
     if let Some(license) = holding {
-        actions = actions.child(license_button(s, license, true, true, k));
+        Some(actions.child(license_button(s, license, true, true, k)))
     } else if s.market.account.is_object() {
         let name = str_at(item, "name").to_owned();
         let form = Form::Buy {
             id: id.into(),
             name,
         };
-        actions = actions.child(super::web_button(
+        Some(actions.child(super::web_button(
             "market-buy",
             tr("免费获取"),
             ButtonVariant::Submit,
@@ -405,9 +404,10 @@ pub(super) fn listing_actions(s: &State, item: &Value, k: &Kit) -> El {
             !available(s),
             k,
             move |s| open(s, form.clone()),
-        ));
+        )))
+    } else {
+        None
     }
-    actions
 }
 
 pub(super) fn review_entry(s: &State, item: &Value, k: &Kit) -> Option<El> {

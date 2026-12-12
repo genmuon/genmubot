@@ -286,7 +286,7 @@ pub(crate) fn page(s: &State, k: &Kit, narrow: bool) -> El {
             super::super::icon_button(
                 "market-back",
                 tr("返回"),
-                &super::super::panels::icons::CHEVRON_LEFT,
+                &super::super::icons::ARROW_LEFT,
                 28.0,
                 k,
                 |_| {},

@@ -283,6 +283,14 @@ fn query(s: &State) -> &str {
 }
 
 pub(crate) fn crumb(s: &State) -> Option<String> {
+    // A form opened from a tab names that tab, so the header keeps its back key.
+    if s.market.selected.is_none() && (purchase::editing(s) || seller::editing(s)) {
+        return Some(tr(match s.market.tab {
+            Tab::Catalog => "市场",
+            Tab::Owned => "已获取",
+            Tab::Selling => "我的发布",
+        }));
+    }
     s.market.selected.as_ref()?;
     let name = str_at(&s.market.listing, "name");
     Some(if name.is_empty() {
@@ -432,7 +440,7 @@ pub(crate) fn page_foot(s: &State, k: &Kit) -> Option<El> {
     if market.connected != Some(true) {
         None
     } else if market.selected.is_some() {
-        (!market.listing.is_null()).then(|| listing_foot(s, &market.listing, k))
+        listing_foot(s, &market.listing, k)
     } else if market.tab == Tab::Selling && market.account.is_object() {
         Some(foot().child(seller::publish_entry(s, k)))
     } else {
@@ -741,11 +749,10 @@ fn detail(s: &State, item: &Value, k: &Kit) -> El {
     ))
 }
 
-/// market-foot: under the scroll, a hairline over the terms and the buttons that act on a listing.
-fn listing_foot(s: &State, item: &Value, k: &Kit) -> El {
-    foot()
-        .child(note(tr("副本，仅限自用，免费获取"), k))
-        .child(purchase::listing_actions(s, item, k))
+/// market-foot: under the scroll, a hairline over the buttons that act on a listing.
+/// No foot while there is nothing to act on, so no empty band shows.
+fn listing_foot(s: &State, item: &Value, k: &Kit) -> Option<El> {
+    purchase::listing_actions(s, item, k).map(|actions| foot().child(actions))
 }
 
 fn foot() -> El {
@@ -1524,6 +1531,18 @@ pub(super) mod tests {
         assert!(rt.find("market-reviews").is_some());
         assert!(rt.find("market-author").is_some());
         assert!(rt.find("market-facts").is_some());
+        assert!(rt.find("market-buy").is_some());
+        // While the account read is pending there is nothing to act on, so no empty foot.
+        let account = rt.state.market.account.clone();
+        rt.update(|s, _| s.market.account = Value::Null);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(rt.find("market-facts").is_some());
+        assert!(rt.find("market-foot").is_none());
+        rt.update(|s, _| s.market.account = account);
+        rt.frame(0.0);
+        assert!(rt.find("market-foot").is_some());
         tap(&mut rt, "market-back");
         assert!(rt.find("market-listing-abc").is_some());
         tap(&mut rt, "market-tab-owned");
@@ -1554,6 +1573,13 @@ pub(super) mod tests {
         tap(&mut rt, "tab-widgets");
         assert!(rt.find("market-sheet").is_some());
         assert!(rt.find("island-pane-bots").is_none());
+        // The phone's market page is paper, as settings is: no glass over the window's light.
+        let page = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("stage-market"))
+            .unwrap();
+        assert_eq!(page.fill.a, 1.0);
         tap(&mut rt, "stage-close");
         assert!(rt.find("market-sheet").is_none());
         assert!(rt.find("island-pane-bots").is_some());
@@ -1612,6 +1638,11 @@ pub(super) mod tests {
         rt.frame(0.0);
         tap(&mut rt, "market-profile-row");
         assert!(seller::editing(&rt.state));
+        // A form opened from a tab names that tab and keeps the back key on a wide card.
+        assert_eq!(crumb(&rt.state).as_deref(), Some("我的发布"));
+        tap(&mut rt, "market-back");
+        assert!(!seller::editing(&rt.state));
+        tap(&mut rt, "market-profile-row");
         assert!(back(&mut rt.state));
         assert!(!seller::editing(&rt.state));
 

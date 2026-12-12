@@ -1453,7 +1453,6 @@ pub fn material(id: u32) -> Option<Material> {
         16 => Material::Solid,
         18 => Material::Frosted(Sheet, 14.0),
         19 => Material::Frosted(Pill, 11.0),
-        20 => Material::Frosted(Sheet, 14.0),
         // Live glass preview card on the onboarding appearance step (onboarding.rs).
         21 => Material::Frosted(Sheet, 14.0),
         // Widget panes in the dock.
