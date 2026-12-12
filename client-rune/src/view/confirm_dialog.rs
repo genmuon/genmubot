@@ -77,7 +77,7 @@ impl Confirm<'_> {
 const PAD: f32 = 20.0;
 
 /// The consequence, in the alert dialog's ink-2.
-pub fn consequence(k: &Kit, words: impl Into<String>) -> El {
+pub fn consequence(k: &Kit, words: impl rune::el::IntoTextStr) -> El {
     text(words)
         .font(ink_2(k))
         .color(k.c.text_weak)

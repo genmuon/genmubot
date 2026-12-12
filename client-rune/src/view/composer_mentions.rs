@@ -638,7 +638,7 @@ pub(super) fn chips(s: &State, k: &Kit) -> El {
 }
 
 fn chip(
-    key: impl Into<String>,
+    key: impl rune::memo::IntoMemoKey,
     caption: &str,
     k: &Kit,
     remove: impl Fn(&mut State) + 'static,

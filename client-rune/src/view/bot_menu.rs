@@ -93,8 +93,8 @@ fn write(s: &mut State, action: BotAction, close: bool) {
         s.panel = None;
     }
 }
-const DELETE_DETAILS: &str = "它会从应用里消失，例行任务停止。工作目录里的文件留在电脑上。";
-const DELETE_WITH_FILES_DETAILS: &str = "例行任务将停止，Bot 专用目录中的文件将永久删除。";
+const DELETE_DETAILS: &str = "它会从应用里消失，定时任务停止。工作目录里的文件留在电脑上。";
+const DELETE_WITH_FILES_DETAILS: &str = "定时任务将停止，Bot 专用目录中的文件将永久删除。";
 const DELETE_ROOM_DETAILS: &str =
     "群聊会从应用里删除，聊天记录将不再保留。群成员 Bot 和它们的文件不受影响。";
 

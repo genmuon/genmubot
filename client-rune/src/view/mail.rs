@@ -16,7 +16,7 @@ use serde_json::json;
 mod context;
 use context::View;
 
-fn note(line: impl Into<String>, k: &Kit) -> El {
+fn note(line: impl rune::el::IntoTextStr, k: &Kit) -> El {
     copy(line, k).color(k.c.text_muted)
 }
 fn group(k: &Kit) -> El {
@@ -26,7 +26,7 @@ const LAST_LETTER_PREFIX: &str = "mail-last-letter-";
 
 fn btn(
     view: &View<'_>,
-    key: impl Into<String>,
+    key: impl rune::memo::IntoMemoKey,
     label: &str,
     disabled: bool,
     k: &Kit,
@@ -1050,9 +1050,15 @@ fn microsoft_wait(s: &View<'_>, wait: &MicrosoftWait, k: &Kit) -> El {
                     },
                 ))
                 // The server is not told: a sign-in nobody finishes expires there by itself.
-                .child(btn(s, "mail-microsoft-cancel", "取消", false, k, |s| {
-                    s.mail.microsoft = None;
-                })),
+                .child(super::panels::quiet_action(
+                    k,
+                    "mail-microsoft-cancel",
+                    "取消",
+                    false,
+                    s.action(|s| {
+                        s.mail.microsoft = None;
+                    }),
+                )),
         )
 }
 
@@ -2257,12 +2263,18 @@ fn list(s: &View<'_>, k: &Kit) -> El {
                         .grow(1.0)
                         .min_w(0.0),
                 )
-                .child(btn(s, "mail-select-cancel", "取消", false, k, |s| {
-                    if let Some(b) = s.mail.mailbox_mut() {
-                        b.selecting = false;
-                        b.selected.clear();
-                    }
-                }));
+                .child(super::panels::quiet_action(
+                    k,
+                    "mail-select-cancel",
+                    "取消",
+                    false,
+                    s.action(|s| {
+                        if let Some(b) = s.mail.mailbox_mut() {
+                            b.selecting = false;
+                            b.selected.clear();
+                        }
+                    }),
+                ));
             let mut actions = row()
                 .w_full()
                 .gap(4.0)

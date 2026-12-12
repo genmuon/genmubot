@@ -28,10 +28,10 @@ pub(super) fn card(s: &State, k: &Kit, width: f32) -> Option<El> {
                     &[&count("bots"), &count("conversations")],
                 ),
                 Some(tr(
-                    "只补上没有的，现在主服务器上的不会改。例行任务、频道和登录不会带过去。",
+                    "只补上没有的，现在主服务器上的不会改。定时任务、频道和登录不会带过去。",
                 )),
                 vec![
-                    (tr("不用了"), ButtonVariant::Neutral, Reply::Answer(false)),
+                    (tr("不用了"), ButtonVariant::Ghost, Reply::Answer(false)),
                     (tr("导入"), ButtonVariant::Submit, Reply::Answer(true)),
                 ],
             ),
@@ -48,7 +48,7 @@ pub(super) fn card(s: &State, k: &Kit, width: f32) -> Option<El> {
                 tr("导入以前的对话没有完成"),
                 value["error"].as_str().map(tr),
                 vec![
-                    (tr("不用了"), ButtonVariant::Neutral, Reply::Answer(false)),
+                    (tr("不用了"), ButtonVariant::Ghost, Reply::Answer(false)),
                     (tr("重试"), ButtonVariant::Submit, Reply::Answer(true)),
                 ],
             ),

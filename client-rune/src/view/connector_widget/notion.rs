@@ -738,7 +738,7 @@ fn writer(s: &State, k: &Kit) -> El {
                 .w_full()
                 .gap(8.0)
                 .justify_end()
-                .child(super::super::panels::small_action(
+                .child(super::super::panels::quiet_action(
                     k,
                     "notion-cancel",
                     "取消",

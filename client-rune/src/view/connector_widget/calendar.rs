@@ -798,7 +798,7 @@ fn create_body(s: &State, k: &Kit, form: &CreateForm) -> El {
                 .w_full()
                 .gap(8.0)
                 .justify_end()
-                .child(super::super::panels::small_action(
+                .child(super::super::panels::quiet_action(
                     k,
                     "calendar-create-cancel",
                     "取消",

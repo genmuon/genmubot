@@ -1349,7 +1349,7 @@ const MAIN_GREETINGS: [(&str, &str); 3] = [
 你可以直接跟我说想做的事，比如：
 - 整理资料、写方案、总结待办，或分析{资料空间}里的文件
 - 做一个随时能看的桌面小挂件（待办、日程、行情、打卡等）
-- 设定时提醒或周期性的{例行任务}
+- 设提醒或周期性的{定时任务}
 - 遇到长期专项工作，点{新建}添一个专门的 Bot，由我帮你一起分工协作
 
 现在有什么想先让我帮忙的？直接发消息就行。",
@@ -1361,7 +1361,7 @@ const MAIN_GREETINGS: [(&str, &str); 3] = [
 やりたいことをそのまま話しかけてください。たとえば：
 - 資料の整理、企画書作成、ToDo のまとめ、{资料空间}のファイル分析
 - いつでも見られるウィジェット作成（ToDo・予定・相場・習慣トラッカーなど）
-- リマインダーや定期的な{例行任务}の設定
+- リマインダーや{定时任务}の設定
 - 専門の担当が欲しいときは{新建}から専用 Bot を増やして分担
 
 まずは何から始めましょうか？そのままメッセージを送ってください。",
@@ -1373,7 +1373,7 @@ const MAIN_GREETINGS: [(&str, &str); 3] = [
 Just tell me what you'd like to get done, for example:
 - Organize notes, draft plans, summarize to-dos, or analyze files in {资料空间}
 - Build a live widget you can glance at anytime (to-dos, schedules, markets, trackers, etc.)
-- Set reminders or recurring {例行任务}
+- Set reminders or recurring {定时任务}
 - Need a dedicated specialist? Click {新建} to create a focused Bot and we'll work together
 
 What would you like to start with? Just send a message.",

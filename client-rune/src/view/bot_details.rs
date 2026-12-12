@@ -373,11 +373,11 @@ pub(super) fn label(tab: Tab) -> &'static str {
         Tab::Profile => "资料",
         Tab::Memory => "人格和记忆",
         Tab::Access => "权限和连接",
-        Tab::Routines => "例行任务",
+        Tab::Routines => "定时任务",
         Tab::Library => "资料空间",
     }
 }
-fn muted(value: impl Into<String>, k: &Kit) -> El {
+fn muted(value: impl rune::el::IntoTextStr, k: &Kit) -> El {
     copy(value, k).color(k.c.text_muted)
 }
 /// `.ui-card`: the raised block a section sits on, 10pt in.
@@ -423,7 +423,7 @@ fn heading(value: &str, k: &Kit) -> El {
 }
 fn button(
     k: &Kit,
-    key: impl Into<String>,
+    key: impl rune::memo::IntoMemoKey,
     caption: impl Into<String>,
     disabled: bool,
     press: impl Fn(&mut State) + 'static,
@@ -752,9 +752,13 @@ fn profile(s: &State, k: &Kit, bot: &Value) -> El {
                 )
                 .default_button(),
             )
-            .child(button(k, "bot-name-cancel", tr("取消"), disabled, |s| {
-                s.bot_details.renaming = false
-            }));
+            .child(super::panels::quiet_action(
+                k,
+                "bot-name-cancel",
+                "取消",
+                disabled,
+                |s| s.bot_details.renaming = false,
+            ));
     } else {
         name = name
             .child(muted(bot["name"].as_str().unwrap_or("Bot"), k))
@@ -1019,9 +1023,15 @@ fn identity(s: &State, k: &Kit, bot: &Value) -> El {
                     .w_full()
                     .gap(6.0)
                     .justify_end()
-                    .child(button(k, "bot-name-cancel", tr("取消"), disabled, |s| {
-                        s.bot_details.renaming = false;
-                    }))
+                    .child(super::panels::quiet_action(
+                        k,
+                        "bot-name-cancel",
+                        "取消",
+                        disabled,
+                        |s| {
+                            s.bot_details.renaming = false;
+                        },
+                    ))
                     .child(
                         button(
                             k,
@@ -1234,7 +1244,7 @@ fn avatar_dialog(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
         use_robot: |s| s.bot_details.avatar.replace_text("🤖"),
         close,
         buttons: [
-            super::panels::action(k, "bot-avatar-cancel", "取消", disabled, close),
+            super::panels::ghost_action(k, "bot-avatar-cancel", "取消", disabled, close),
             save,
         ],
         error: s.error.as_deref(),
@@ -1359,7 +1369,7 @@ fn confirm(s: &State, k: &Kit, bot: &Value, width: f32) -> Option<(El, f32)> {
             false,
         ),
         Confirmation::DeleteRoutine(_) => (
-            tr("删除这个例行任务？"),
+            tr("删除这个定时任务？"),
             tr("删除后将不再按计划自动运行，已有的对话记录会保留，无法恢复。"),
             tr("删除"),
             true,

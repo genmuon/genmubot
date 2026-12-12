@@ -1462,8 +1462,8 @@ mod tests {
         };
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let size = (
-            (rt.viewport.0 * rt.env.scale) as u32,
-            (rt.viewport.1 * rt.env.scale) as u32,
+            (rt.viewport().0 * rt.env().scale) as u32,
+            (rt.viewport().1 * rt.env().scale) as u32,
         );
         let target = Offscreen::with_format(&gpu.device, size.0, size.1, format);
         let mut renderer = Renderer::new(&gpu.device, format);

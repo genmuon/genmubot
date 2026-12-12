@@ -834,20 +834,8 @@ fn owned(s: &State, account: &Value, k: &Kit, wide: bool) -> El {
             .map(|(i, license)| {
                 let subtitle = str_at(license, "seller").to_owned();
                 let listing = str_at(license, "listing").to_owned();
-                let mut lead = emoji(s, &license["manifest"], 32.0, k);
-                if listing_id(&listing) {
-                    lead = el()
-                        .key(format!("market-license-detail-{i}"))
-                        .role("button")
-                        .label(t("{0} 的详情和评价", &[str_at(license, "name")]))
-                        .focusable(true)
-                        .focus_halo(k, crate::theme::radius::MD)
-                        .child(lead)
-                        .on_press(move |s: &mut State| {
-                            s.market.select(&listing);
-                        });
-                }
-                if license["blocked"] == true {
+                let lead = emoji(s, &license["manifest"], 32.0, k);
+                let line = if license["blocked"] == true {
                     super::list_row(
                         k,
                         format!("market-license-{i}"),
@@ -880,6 +868,7 @@ fn owned(s: &State, account: &Value, k: &Kit, wide: bool) -> El {
                             .w_full()
                             .pb(6.0)
                             .gap(4.0)
+                            .radius(crate::theme::radius::MD)
                             .child(super::list_row(
                                 k,
                                 format!("market-license-head-{i}"),
@@ -908,7 +897,20 @@ fn owned(s: &State, account: &Value, k: &Kit, wide: bool) -> El {
                         Some(subtitle),
                         Some(purchase::license_action(s, license, k)),
                     )
+                };
+                // The whole row opens the Bot's details and reviews, as a selling row opens its
+                // page; the buttons in it keep their own press.
+                if !listing_id(&listing) {
+                    return line;
                 }
+                super::list_row::states(
+                    k,
+                    line.role("button")
+                        .label(t("{0} 的详情和评价", &[str_at(license, "name")]))
+                        .focusable(true),
+                    false,
+                )
+                .on_press(move |s: &mut State| s.market.select(&listing))
             })
             .collect();
         body = body.child(crate::theme::card(k).child(super::divided(k, rows).px(10.0)));
@@ -950,17 +952,7 @@ fn selling(s: &State, account: &Value, k: &Kit) -> El {
         k,
     )];
     for item in array(account, "listings") {
-        let (status, tone) = if item["status"] == "blocked" {
-            ("已被下架", Tone::Danger)
-        } else if item["review"] == "rejected" {
-            ("未通过", Tone::Danger)
-        } else if item["review"] == "pending" {
-            ("审核中", Tone::Warning)
-        } else if item["status"] == "live" {
-            ("已上架", Tone::Success)
-        } else {
-            ("已下架", Tone::Plain)
-        };
+        let (status, tone) = listing_state(item);
         let description = item["reason"]
             .as_str()
             .map(str::to_owned)
@@ -985,6 +977,21 @@ fn selling(s: &State, account: &Value, k: &Kit) -> El {
         page = page.child(row().child(badge(tr("仅本设备可见"), Tone::Plain, k)));
     }
     page.child(crate::theme::card(k).child(super::divided(k, rows).px(10.0)))
+}
+
+/// One's own listing: the word and tone of its state, on its row and on its page.
+fn listing_state(item: &Value) -> (&'static str, Tone) {
+    if item["status"] == "blocked" {
+        ("已被平台下架", Tone::Danger)
+    } else if item["review"] == "rejected" {
+        ("未通过", Tone::Danger)
+    } else if item["review"] == "pending" {
+        ("审核中", Tone::Warning)
+    } else if item["status"] == "live" {
+        ("已上架", Tone::Success)
+    } else {
+        ("已下架", Tone::Plain)
+    }
 }
 
 fn safe_link(value: &str, allowed: &[&str]) -> Option<String> {
@@ -1095,7 +1102,7 @@ fn disclosure(
 }
 
 /// A disclosure's words: 13/500 ink.
-fn summary(words: impl Into<String>, k: &Kit) -> El {
+fn summary(words: impl rune::el::IntoTextStr, k: &Kit) -> El {
     text(words)
         .font(font(k, 13.0, 500.0))
         .color(k.c.text_base)
@@ -1103,7 +1110,7 @@ fn summary(words: impl Into<String>, k: &Kit) -> El {
 }
 
 /// Words inside a disclosure: 13pt ink-2 at 1.6.
-fn body_text(words: impl Into<String>, k: &Kit) -> El {
+fn body_text(words: impl rune::el::IntoTextStr, k: &Kit) -> El {
     text(words)
         .font(font(k, 13.0, 400.0).lh(crate::theme::line(k, 20.8)))
         .color(k.c.text_weak)
@@ -1111,7 +1118,13 @@ fn body_text(words: impl Into<String>, k: &Kit) -> El {
 }
 
 /// ListRow size="sm" in a disclosure: 32pt, ink-2 title, the value at the end in ink-3.
-fn small_row(key: impl Into<String>, lead: Option<El>, title: &str, value: String, k: &Kit) -> El {
+fn small_row(
+    key: impl rune::memo::IntoMemoKey,
+    lead: Option<El>,
+    title: &str,
+    value: String,
+    k: &Kit,
+) -> El {
     let mut line = row()
         .key(key)
         .w_full()
@@ -1142,7 +1155,7 @@ fn small_row(key: impl Into<String>, lead: Option<El>, title: &str, value: Strin
 /// A web Button in any variant and size, an icon before its words, as wide as its row when `block`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn web_button(
-    key: impl Into<String>,
+    key: impl rune::memo::IntoMemoKey,
     label: String,
     variant: ButtonVariant,
     size: ControlSize,
@@ -1197,7 +1210,7 @@ impl Sheet {
 }
 
 /// A form's name: 15/600 ink over its fields.
-fn heading(words: impl Into<String>, k: &Kit) -> El {
+fn heading(words: impl rune::el::IntoTextStr, k: &Kit) -> El {
     text(words)
         .role("heading")
         .font(font(k, 15.0, 600.0).lh(crate::theme::line(k, 21.0)))
@@ -1206,7 +1219,7 @@ fn heading(words: impl Into<String>, k: &Kit) -> El {
 }
 
 /// Terms and cautions: a line on `--gm-tint` with a mark before it, never bare on the pane.
-fn advice(words: impl Into<String>, k: &Kit) -> El {
+fn advice(words: impl rune::el::IntoTextStr, k: &Kit) -> El {
     row()
         .w_full()
         .gap(6.0)
@@ -1300,7 +1313,7 @@ fn read_error(key: &str, error: &str, k: &Kit, retry: impl Fn(&mut State) + 'sta
 }
 
 fn small_button(
-    key: impl Into<String>,
+    key: impl rune::memo::IntoMemoKey,
     label: String,
     k: &Kit,
     press: impl Fn(&mut State) + 'static,
@@ -1316,7 +1329,7 @@ fn empty(label: &str, k: &Kit) -> El {
     super::empty_note(k, label)
 }
 
-fn paragraph(value: impl Into<String>, k: &Kit) -> El {
+fn paragraph(value: impl rune::el::IntoTextStr, k: &Kit) -> El {
     text(value)
         .font(font(k, 13.0, 400.0))
         .color(k.c.text_base)
@@ -1663,10 +1676,12 @@ pub(super) mod tests {
                 fixture: true,
                 ready: true,
                 bots: vec![json!({"id": "b1", "name": "助手", "access": "workspace"})],
+                backend_session: Some(12),
                 ..State::default()
             };
             sheet::open(&mut state, sheet::ASSISTANTS);
             state.stage.reading = true;
+            state.market.begin(Some(12));
             state.market.connected = Some(true);
             state.market.tab = Tab::Owned;
             state.market.account = json!({
@@ -1694,6 +1709,15 @@ pub(super) mod tests {
                     "{key} overflowed viewport {size:?}: x={x}, w={w}"
                 );
             }
+            // Narrow or wide, the whole row is a button with the corners its hover, press and
+            // focus ring follow.
+            let row = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("market-license-0"))
+                .unwrap();
+            assert_eq!(row.role, "button", "{size:?}");
+            assert_eq!(row.radius, crate::theme::radius::MD, "{size:?}");
             if size.0 <= 320.0 {
                 let head = rt.presented("market-license-head-0").unwrap().0;
                 let update = rt.presented("market-update-b1").unwrap().0;
@@ -1701,8 +1725,69 @@ pub(super) mod tests {
                     update[1] >= head[1] + head[3] - 0.5,
                     "narrow two-button strip should stack below license header: head={head:?}, update={update:?}"
                 );
+                // The update key inside the pressable row opens its own form, not the details.
+                tap(&mut rt, "market-update-b1");
+                assert!(seller::editing(&rt.state));
+                assert!(rt.state.market.selected.is_none());
             }
         }
+    }
+
+    #[test]
+    fn owned_row_opens_the_bots_details_and_its_install_key_keeps_its_own_press() {
+        let build = || {
+            let mut state = State {
+                fixture: true,
+                ready: true,
+                backend_session: Some(12),
+                ..State::default()
+            };
+            sheet::open(&mut state, sheet::ASSISTANTS);
+            state.stage.reading = true;
+            state.market.begin(Some(12));
+            state.market.connected = Some(true);
+            state.market.tab = Tab::Owned;
+            state.market.account = json!({
+                "account": {"name": "合成用户"},
+                "licenses": [{
+                    "id": "lic-1",
+                    "listing": "lst-1",
+                    "bot": null,
+                    "name": "合成助手",
+                    "seller": "Author",
+                    "update": false,
+                    "blocked": false,
+                    "manifest": {"emoji": "🤖"}
+                }],
+                "listings": []
+            });
+            let mut rt = Runtime::new(
+                state,
+                crate::view::view,
+                (1180.0, 800.0),
+                Env::new(false, 1.0),
+            );
+            for _ in 0..4 {
+                rt.frame(0.0);
+            }
+            rt
+        };
+        // The middle of the row, between its name and its button, opens the details.
+        let mut rt = build();
+        let row = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("market-license-0"))
+            .unwrap();
+        assert_eq!(row.role, "button");
+        assert!(row.focusable);
+        tap(&mut rt, "market-license-0");
+        assert_eq!(rt.state.market.selected.as_deref(), Some("lst-1"));
+        // The install key inside the row opens the install form, not the details.
+        let mut rt = build();
+        tap(&mut rt, "market-license-install-lic-1");
+        assert!(purchase::editing(&rt.state));
+        assert!(rt.state.market.selected.is_none());
     }
 
     fn listing() -> Value {

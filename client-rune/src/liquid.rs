@@ -405,7 +405,7 @@ impl Compositor<State> for Liquid {
             });
             return;
         }
-        let kit = crate::theme::with_system(&f.rt.state, f.rt.env.system_dark);
+        let kit = crate::theme::with_system(&f.rt.state, f.rt.env().system_dark);
         let can_backdrop = target_supports_backdrop(f.target.texture());
         let solid = f.rt.state.glass_mode == "solid";
         let dark = if solid || !can_backdrop {
@@ -414,7 +414,7 @@ impl Compositor<State> for Liquid {
             match f.rt.state.theme_mode.as_str() {
                 "dark" => true,
                 "light" => false,
-                _ => f.rt.env.system_dark,
+                _ => f.rt.env().system_dark,
             }
         };
         let tint = (f.rt.state.glass_tint / 100.0).clamp(0.0, 1.0);

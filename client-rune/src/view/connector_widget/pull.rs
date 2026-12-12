@@ -1375,7 +1375,7 @@ fn thread_card(
                     );
                 },
             ))
-            .child(super::super::panels::small_action(
+            .child(super::super::panels::quiet_action(
                 k,
                 "pull-thread-reply-cancel",
                 "取消",
@@ -1581,7 +1581,7 @@ fn actions_bar(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
                                 );
                             },
                         ))
-                        .child(super::super::panels::small_action(
+                        .child(super::super::panels::quiet_action(
                             k,
                             "pull-action-merge-cancel",
                             "取消",
@@ -1810,7 +1810,7 @@ fn inline_editor(s: &State, k: &Kit, pull: &Pull, pull_data: &Value, target: &In
             },
         ));
     }
-    actions = actions.child(super::super::panels::small_action(
+    actions = actions.child(super::super::panels::quiet_action(
         k,
         "pull-inline-cancel",
         "取消",

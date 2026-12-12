@@ -1709,6 +1709,7 @@ fn confirm(s: &State, k: &Kit, id: &str, ask: &Value, sending: bool) -> El {
         .justify_end()
         .child(
             crate::theme::Button::new(tr("取消"))
+                .variant(rune_kit::ButtonVariant::Ghost)
                 .control_size(rune_kit::ControlSize::Small)
                 .disabled(sending)
                 .on_press(move |s: &mut State| decline(s, &cancel_id))

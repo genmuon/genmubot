@@ -580,7 +580,7 @@ pub(in crate::view) fn avatar_dialog(s: &State, k: &Kit, view: [f32; 2]) -> Vec<
             s.busy,
         ),
         vec![
-            super::action(
+            super::ghost_action(
                 k,
                 "general-avatar-cancel",
                 "取消",

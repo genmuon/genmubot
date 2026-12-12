@@ -880,16 +880,19 @@ pub(super) fn form(s: &State, k: &Kit) -> Option<Sheet> {
     if let Some(error) = &s.market.seller.error {
         body = body.child(super::super::notice::danger(k, error));
     }
-    let (form, submit) = match s.market.seller.form.as_ref()? {
+    let open = s.market.seller.form.as_ref()?;
+    let (form, submit) = match open {
         Form::Publish(form) => publish_form(s, form, k),
         Form::Listing(form) => listing_form(s, form, k),
         Form::Profile(form) => profile_form(s, form, k),
         Form::Import(form) => import_form(s, form, k),
         Form::Update(form) => update_form(s, form, k),
     };
+    // A listing's page edits nothing until a status change is asked for: there is no cancelling.
+    let done = matches!(open, Form::Listing(_)) && submit.is_none();
     let cancel = foot_button(
         "market-seller-close",
-        tr("取消"),
+        tr(if done { "完成" } else { "取消" }),
         ButtonVariant::Ghost,
         pending(s),
         k,
@@ -1203,19 +1206,43 @@ fn preview_row(
 }
 
 fn listing_form(s: &State, form: &ListingDraft, k: &Kit) -> (El, Option<El>) {
-    let mut body = col().w_full().gap(12.0).child(heading(&form.name, k));
+    // What its row in My listings showed, read again from the account: state, holders, pitch.
+    let listing = array(&s.market.account, "listings")
+        .iter()
+        .find(|item| item["id"] == form.id.as_str());
+    let state = if form.blocked {
+        Some(("已被平台下架", Tone::Danger))
+    } else {
+        listing.map(super::listing_state)
+    };
+    let facts = row()
+        .key("market-listing-facts")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .children(state.map(|(state, tone)| badge(tr(state), tone, k)))
+        .children(
+            listing.map(|item| note(t("{0} 人持有", &[&number(item, "holders").to_string()]), k)),
+        );
+    let pitch = listing
+        .map(|item| str_at(item, "summary"))
+        .filter(|summary| !summary.trim().is_empty())
+        .map(|summary| body_text(summary.to_owned(), k));
     let reason = form
         .reason
         .as_deref()
         .map(|reason| super::super::notice::danger(k, reason));
+    let mut body = col()
+        .w_full()
+        .gap(12.0)
+        .child(heading(&form.name, k))
+        .children((state.is_some() || listing.is_some()).then_some(facts))
+        .children(pitch)
+        .children(reason);
     if form.blocked {
-        return (
-            body.child(row().child(badge(tr("已被平台下架"), Tone::Danger, k)))
-                .children(reason),
-            None,
-        );
+        return (body, None);
     }
-    body = body.children(reason);
     if let Some(live) = form.confirmation {
         let label = tr(if live { "重新上架" } else { "下架" });
         let detail = tr(if live {
@@ -1254,7 +1281,7 @@ fn listing_form(s: &State, form: &ListingDraft, k: &Kit) -> (El, Option<El>) {
         return (body, Some(submit));
     }
     let live = !form.live;
-    let body = body.child(row().w_full().gap(8.0).center_y().child(button_for(
+    let status = row().w_full().gap(8.0).center_y().child(button_for(
         s,
         k,
         "market-listing-status",
@@ -1264,8 +1291,9 @@ fn listing_form(s: &State, form: &ListingDraft, k: &Kit) -> (El, Option<El>) {
                 form.confirmation = Some(live);
             }
         },
-    )));
-    (body, None)
+    ));
+    // The one status change, set apart from the facts above it.
+    (body.child(crate::theme::hairline(k)).child(status), None)
 }
 
 /// Examples for the author links, in SOCIALS order.
@@ -1445,7 +1473,7 @@ fn update_form(s: &State, form: &UpdateDraft, k: &Kit) -> (El, Option<El>) {
 fn button_for(
     s: &State,
     k: &Kit,
-    key: impl Into<String>,
+    key: impl rune::memo::IntoMemoKey,
     label: String,
     press: impl Fn(&mut State) + 'static,
 ) -> El {
@@ -1455,7 +1483,7 @@ fn button_for(
 fn submit_button(
     s: &State,
     k: &Kit,
-    key: impl Into<String>,
+    key: impl rune::memo::IntoMemoKey,
     label: String,
     operation: Option<Operation>,
 ) -> El {
@@ -1649,6 +1677,58 @@ mod tests {
                 "shared={shared}"
             );
         }
+    }
+
+    #[test]
+    fn listing_page_shows_state_holders_and_pitch_and_its_foot_says_done() {
+        let mut s = State {
+            fixture: true,
+            ready: true,
+            backend_session: Some(12),
+            ..State::default()
+        };
+        s.market.begin(Some(12));
+        s.market.connected = Some(true);
+        s.market.account = json!({"account": {"name": "合成用户"}, "licenses": [], "listings": [
+            {"id": "lst-1", "name": "示例 Bot", "summary": "每天整理日报", "status": "live", "review": "pending", "holders": 3}
+        ]});
+        open(
+            &mut s,
+            Form::Listing(ListingDraft {
+                id: "lst-1".into(),
+                name: "示例 Bot".into(),
+                live: true,
+                blocked: false,
+                reason: None,
+                confirmation: None,
+            }),
+        );
+        let mut rt = Runtime::new(
+            s,
+            |s, _| {
+                let sheet = form(s, &crate::theme::kit(false)).unwrap();
+                col().w_full().child(sheet.body).child(sheet.foot)
+            },
+            (600.0, 500.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        for want in ["审核中", "3 人持有", "每天整理日报", "下架", "完成"] {
+            assert!(texts.iter().any(|t| t == want), "missing {want}: {texts:?}");
+        }
+        assert!(!texts.iter().any(|t| t == "取消"), "{texts:?}");
+        // Asking to unlist is a step that can be cancelled.
+        tap(&mut rt, "market-listing-status");
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("取消"))
+        );
+        // A listing the account no longer holds leaves no empty facts row under the name.
+        rt.update(|s, _| s.market.account["listings"] = json!([]));
+        rt.frame(0.0);
+        assert!(rt.find("market-listing-facts").is_none());
     }
 
     #[test]

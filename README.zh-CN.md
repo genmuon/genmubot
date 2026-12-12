@@ -20,7 +20,7 @@
 
 <br />
 
-Genmubot 把你已有的 AI 订阅或 API Key（**Claude Code**、**Codex**、**Grok Build**、**Antigravity**、**OpenCode**，以及直连 OpenAI / Anthropic / Gemini 的 API Key）装进一个基于 Rust 的高速原生工作台（服务端 + 基于 [Rune](https://github.com/anomalyco/rune) 的 macOS / Windows / Linux 原生桌面端）。无需 Electron 内存膨胀，源码自托管无需登录账号，让长期运行的 Bot 拥有持久记忆、技能、例行任务、原生沙箱挂件、人机协同文档/表格与显式人工审批。
+Genmubot 把你已有的 AI 订阅或 API Key（**Claude Code**、**Codex**、**Grok Build**、**Antigravity**、**OpenCode**，以及直连 OpenAI / Anthropic / Gemini 的 API Key）装进一个基于 Rust 的高速原生工作台（服务端 + 基于 [Rune](https://github.com/anomalyco/rune) 的 macOS / Windows / Linux 原生桌面端）。无需 Electron 内存膨胀，源码自托管无需登录账号，让长期运行的 Bot 拥有持久记忆、技能、定时任务、原生沙箱挂件、人机协同文档/表格与显式人工审批。
 
 ## 产品一览
 
@@ -46,7 +46,7 @@ Genmubot 把你已有的 AI 订阅或 API Key（**Claude Code**、**Codex**、**
 ## 核心特性
 
 - **Rust + [Rune](https://github.com/anomalyco/rune) 原生桌面端（`client-rune/`）** — 基于 [Rune](https://github.com/anomalyco/rune) 的 GPU 加速 macOS / Windows / Linux 原生界面，零 Electron 内存膨胀，具备液态毛玻璃渲染与物理弹簧动效。（仅在 macOS / Windows 预览富文本邮件或文档时按需拉起系统 WebView；Linux 端预览由系统默认应用打开。）
-- **多引擎 Bot 工作台** — 支持 Codex、Claude Code、OpenCode、Antigravity、Grok Build 以及内置直连 HTTP API Bridge（OpenAI / Anthropic / Google Gemini）。支持原生会话恢复、运行中随时接管纠偏、独立私有工作区、`MEMORY.md`、`skills/`、定时/监听例行任务与全局搜索。
+- **多引擎 Bot 工作台** — 支持 Codex、Claude Code、OpenCode、Antigravity、Grok Build 以及内置直连 HTTP API Bridge（OpenAI / Anthropic / Google Gemini）。支持原生会话恢复、运行中随时接管纠偏、独立私有工作区、`MEMORY.md`、`skills/`、定时任务（按时间或监听文件变化运行）与全局搜索。
 - **交互式灵动岛与分层权限/审批** — 面向单人可信本机的分层权限模型：每个 Bot 可独立设置访问档位（`只读` / `工作区` / `完全权限`；macOS/Linux 新建个人 Bot 默认完全权限以保证顺手，随时可收窄到工作区沙箱或只读，从市场安装的 Bot 默认工作区且无连接器）。Bot 提问选选项（`ask_user`）或连接器审批可在屏幕顶部灵动岛点选；SSH 部署、发邮件、操控电脑、高风险 GitHub 写入等操作在主窗口核对详情。完整信任边界见 [docs/security.md](docs/security.md)。
 - **零门槛「从其他 AI 迁移」** — 在「创建新 Bot → 从其他 AI 迁移」内提供三层迁移：
   1. **粘贴记忆**：内置一键复制导出提示词，轻松从 ChatGPT / Claude / Gemini / DeepSeek 迁入长期背景与偏好；
@@ -58,7 +58,7 @@ Genmubot 把你已有的 AI 订阅或 API Key（**Claude Code**、**Codex**、**
 - **独立原生邮件客户端** — 完整支持 IMAP、SMTP、**POP3** 以及 Gmail / Microsoft OAuth。
 - **个人消息通道** — 一键接入 Telegram、Discord、Slack，无需公网端口即可远程与 Bot 对话。
 - **本地电脑操控与虚拟浏览器** — 按应用授权 Bot 操控本地桌面应用或隔离的虚拟浏览器。
-- **免费助手市场** — 在「市场 › 助手」里免费发布和安装 Bot。助手包只带 Bot 的指令、技能、例行任务和挂件，不带主人的凭据和 CLI 设置，安装前校验签名。从源码编译的版本用的是本机自带的市场，设置 `GENMUBOT_MARKET_URL` 可以改用共享的市场。
+- **免费助手市场** — 在「市场 › 助手」里免费发布和安装 Bot。助手包只带 Bot 的指令、技能、定时任务和挂件，不带主人的凭据和 CLI 设置，安装前校验签名。从源码编译的版本用的是本机自带的市场，设置 `GENMUBOT_MARKET_URL` 可以改用共享的市场。
 
 ## 开源与商业版本（Open-Core）
 

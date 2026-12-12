@@ -403,7 +403,7 @@ fn item_height(row: f32, detail: &Option<String>) -> f32 {
 #[allow(clippy::too_many_arguments)]
 pub fn line(
     k: &Kit,
-    key: impl Into<String>,
+    key: impl rune::memo::IntoMemoKey,
     label: String,
     lead: Option<El>,
     trailing: Option<El>,
@@ -419,7 +419,7 @@ pub fn line(
 #[allow(clippy::too_many_arguments)]
 fn item_line(
     k: &Kit,
-    key: impl Into<String>,
+    key: impl rune::memo::IntoMemoKey,
     label: String,
     detail: Option<String>,
     lead: Option<El>,

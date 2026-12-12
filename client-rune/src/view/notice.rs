@@ -110,7 +110,7 @@ pub(super) fn danger_in<S: 'static>(
 
 /// `caution`: something to keep in mind before acting, such as figures nobody has checked yet;
 /// it stays, so it does not rise and fade like `success`.
-pub fn caution(k: &Kit, words: impl Into<String>) -> El {
+pub fn caution(k: &Kit, words: impl rune::el::IntoTextStr) -> El {
     let ink = k.c.warning.fg;
     row()
         .w_full()
@@ -137,7 +137,7 @@ pub fn caution(k: &Kit, words: impl Into<String>) -> El {
 }
 
 /// `success` news, such as a letter saved to drafts; read out politely (`role="status"`).
-pub fn success(k: &Kit, words: impl Into<String>) -> El {
+pub fn success(k: &Kit, words: impl rune::el::IntoTextStr) -> El {
     let ink = k.c.text_accent;
     row()
         // A confirmation goes on its own after a few seconds: it rises and fades out.

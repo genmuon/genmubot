@@ -272,7 +272,47 @@ pub(crate) fn storage_shown(s: &State) -> bool {
     !s.team().is_some_and(|team| team["user"] != "owner")
 }
 
-pub(crate) fn ranges<H: Host>(h: &H, k: &Kit) -> El {
+/// The sheet's two pages as the main window's title-row tabs; a team member has only usage.
+pub(crate) fn page_tabs(s: &State, k: &Kit, iconic: bool) -> Option<El> {
+    let strip = "usage-pages";
+    let storage = s.usage.storage;
+    let tab = |key: &str, name: &str, glyph: &'static rune::Icon, chosen: bool, to: bool| {
+        crate::view::tabs::named(
+            s,
+            k,
+            strip,
+            key,
+            &tr(name),
+            glyph,
+            iconic,
+            chosen,
+            false,
+            move |s: &mut State| s.show_usage_storage(to),
+        )
+    };
+    storage_shown(s).then(|| {
+        crate::view::tabs::choices(k, strip, "用量和存储")
+            .child(tab(
+                "usage-page-usage",
+                "用量",
+                &crate::view::icons::CHART_COLUMN,
+                !storage,
+                false,
+            ))
+            .child(tab(
+                "usage-page-storage",
+                "存储",
+                &crate::view::icons::PIE_CHART,
+                storage,
+                true,
+            ))
+    })
+}
+
+/// The row under the title: the range and unit filters and the export key. The screen edge's
+/// card, whose header cannot hold [`page_tabs`], also switches pages here; with storage shown the
+/// main window has no row at all.
+pub(crate) fn ranges<H: Host>(h: &H, k: &Kit) -> Option<El> {
     let s = h.usage_state();
     let storage = s.usage.storage && storage_shown(s);
     let page = |key: &str, name: &str, chosen: bool, to: bool| {
@@ -289,7 +329,7 @@ pub(crate) fn ranges<H: Host>(h: &H, k: &Kit) -> El {
         .center_y()
         .justify_between()
         .flex_wrap();
-    if storage_shown(s) {
+    if !h.is_main() && storage_shown(s) {
         line = line.child(
             crate::view::tabs::choices_in(k, "usage-pages", "用量和存储")
                 .child(page("usage-page-usage", "用量", !storage, false))
@@ -297,7 +337,7 @@ pub(crate) fn ranges<H: Host>(h: &H, k: &Kit) -> El {
         );
     }
     if storage {
-        return line;
+        return (!h.is_main()).then_some(line);
     }
     let mut controls = row().gap(8.0).center_y().flex_wrap().child(
         crate::view::tabs::choices_in(k, "usage-ranges", "时间范围")
@@ -366,7 +406,7 @@ pub(crate) fn ranges<H: Host>(h: &H, k: &Kit) -> El {
             })
             .press_scale(0.96),
     );
-    line.child(controls)
+    Some(line.child(controls))
 }
 
 /// How wide the usage sheet is, in the main window and as the screen edge's card.
@@ -1512,7 +1552,7 @@ fn budget_card<H: Host>(h: &H, k: &Kit) -> El {
             })
             .press_scale(0.96);
         let cancel_btn = crate::theme::Button::new(tr("取消"))
-            .variant(ButtonVariant::Neutral)
+            .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
             .disabled(s.usage.budget_busy)
             .build(k)
@@ -2553,7 +2593,7 @@ mod tests {
                 let k = crate::theme::kit(false);
                 col()
                     .w_full()
-                    .child(ranges(s, &k))
+                    .children(ranges(s, &k))
                     .child(panel(s, &k, 680.0))
             },
             (720.0, 900.0),
@@ -3154,7 +3194,7 @@ mod tests {
                 let k = crate::theme::kit(false);
                 col()
                     .w_full()
-                    .child(ranges(s, &k))
+                    .children(ranges(s, &k))
                     .child(panel(s, &k, 680.0))
             },
             (720.0, 900.0),
@@ -3363,7 +3403,7 @@ mod tests {
         });
         let mut rt = Runtime::new(
             state,
-            |s, _| ranges(s, &crate::theme::kit(false)),
+            |s, _| ranges(s, &crate::theme::kit(false)).unwrap(),
             (800.0, 120.0),
             Env::new(false, 1.0),
         );

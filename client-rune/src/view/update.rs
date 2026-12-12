@@ -346,7 +346,8 @@ pub(super) fn content(s: &State, k: &Kit, width: f32) -> Option<El> {
                 .color(k.c.text_muted)
                 .selectable(true)
                 .wrap_anywhere()
-                .max_lines(2),
+                // The startup gate is narrow; a third line keeps long translations whole.
+                .max_lines(if s.startup_update { 3 } else { 2 }),
         );
     }
     // The startup gate draws its own bar.
@@ -358,13 +359,16 @@ pub(super) fn content(s: &State, k: &Kit, width: f32) -> Option<El> {
             tr("软件更新"),
         ));
     }
-    let mut content = row()
-        .w(width)
-        .min_h(52.0)
-        .padding(12.0)
-        .gap(12.0)
-        .center_y()
-        .child(words);
+    // The startup gate is too narrow to set a retry key beside a long reason; it goes under it.
+    let mut content = if s.startup_update {
+        col().items_start().child(words.w_full())
+    } else {
+        row().center_y().child(words)
+    }
+    .w(width)
+    .min_h(52.0)
+    .padding(12.0)
+    .gap(12.0);
     if let Some((label, command)) = action {
         content = content.child(
             crate::theme::Button::new(label)
@@ -935,6 +939,37 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("startup-update").is_none());
         assert!(rt.find("onboarding-viewport").is_some());
+    }
+
+    #[test]
+    fn the_narrow_startup_gate_gives_a_long_failure_reason_a_third_line() {
+        let long = "Update gerade nicht abrufbar. Versuch es später. ".repeat(4);
+        let height = |rt: &Runtime<State>| {
+            let elements = rt.elements();
+            let detail = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("desktop-update-detail"))
+                .unwrap();
+            detail.rect[3]
+        };
+        let gate = startup_window(Some(UpdateNotice::Failed(long.clone())), 390.0);
+        let card = window(Some(UpdateNotice::Failed(long)), 390.0);
+        assert!(height(&gate) > height(&card) * 1.4);
+    }
+
+    #[test]
+    fn the_startup_gate_puts_its_retry_key_under_the_reason() {
+        let rt = startup_window(Some(UpdateNotice::Failed("x".into())), 390.0);
+        let elements = rt.elements();
+        let rect = |key: &str| {
+            elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap()
+                .rect
+        };
+        let (detail, retry) = (rect("desktop-update-detail"), rect("desktop-update-action"));
+        assert!(retry[1] >= detail[1] + detail[3], "{retry:?} {detail:?}");
     }
 
     #[test]

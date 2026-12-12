@@ -2192,7 +2192,7 @@ fn when(ready: bool, submit: fn(&mut State)) -> Option<fn(&mut State)> {
     ready.then_some(submit)
 }
 
-fn sub_heading(k: &Kit, value: impl Into<String>) -> El {
+fn sub_heading(k: &Kit, value: impl rune::el::IntoTextStr) -> El {
     text(value)
         .font(crate::theme::font(k, 16.0, 600.0).lh(22.0))
         .color(k.c.text_base)
@@ -2498,11 +2498,23 @@ fn provider_button(
 /// One consent checkbox beside the policy links; the privacy policy covers error reports, which
 /// can be turned off in general settings.
 fn terms(k: &Kit, accepted: bool) -> El {
-    let words = |value: String| {
-        text(value)
+    let words = |value: &str| {
+        text(value.to_owned())
             .font(crate::theme::font(k, 12.0, 400.0))
             .color(k.c.text_muted)
     };
+    // Each language places the two links itself (Japanese puts both before the verb):
+    // splitting at the braces leaves text at even places and the blank's number at odd ones.
+    let link = |key, title: String, url: &str| external(k, key, &title, url.into());
+    let line = tr("我同意{0}和{1}");
+    let pieces = line.split(['{', '}']).enumerate().filter_map(|(i, piece)| {
+        Some(match (i % 2, piece.trim()) {
+            (0, "") => return None,
+            (0, piece) => words(piece),
+            (_, "0") => link("onboarding-terms-link", tr("用户协议"), TERMS_URL),
+            _ => link("onboarding-privacy-link", tr("隐私政策"), PRIVACY_URL),
+        })
+    });
     row()
         .w_full()
         .min_h(32.0)
@@ -2516,20 +2528,7 @@ fn terms(k: &Kit, accepted: bool) -> El {
             true,
             |s| s.onboarding.terms = !s.onboarding.terms,
         ))
-        .child(words(tr("我同意")))
-        .child(external(
-            k,
-            "onboarding-terms-link",
-            &tr("用户协议"),
-            TERMS_URL.into(),
-        ))
-        .child(words(tr("和")))
-        .child(external(
-            k,
-            "onboarding-privacy-link",
-            &tr("隐私政策"),
-            PRIVACY_URL.into(),
-        ))
+        .children(pieces)
 }
 
 /// One place to work in: its mark, name and state, opened with a press.
@@ -6560,6 +6559,38 @@ mod tests {
             genmubot_client_core::i18n::set_language("zh");
             assert_ne!(offline, "主服务器离线");
             assert!(!repeated);
+        }
+
+        #[test]
+        #[ignore = "switches the whole process's language; run alone: cargo test --lib localization_tests -- --ignored --test-threads=1"]
+        fn the_japanese_consent_line_puts_both_links_before_the_verb() {
+            genmubot_client_core::i18n::set_language("ja");
+            let rt = state_runtime(
+                State {
+                    onboarding: Onboarding {
+                        phase: Phase::Login,
+                        ..Onboarding::default()
+                    },
+                    ..State::default()
+                },
+                (1280.0, 860.0),
+            );
+            genmubot_client_core::i18n::set_language("zh");
+            let elements = rt.elements();
+            // Tree order is the template's order, whether or not the line wraps.
+            let place = |name: &str| {
+                elements
+                    .iter()
+                    .position(|e| [e.key.as_deref(), e.text.as_deref()].contains(&Some(name)))
+                    .unwrap_or_else(|| panic!("missing {name}"))
+            };
+            let terms = place("onboarding-terms-link");
+            let privacy = place("onboarding-privacy-link");
+            let verb = place("に同意します");
+            assert!(
+                terms < privacy && privacy < verb,
+                "{terms}, {privacy}, {verb}"
+            );
         }
 
         #[test]
