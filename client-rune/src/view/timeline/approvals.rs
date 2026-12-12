@@ -2669,6 +2669,8 @@ mod tests {
 
     #[test]
     fn company_record_approval_binds_only_to_a_complete_preview() {
+        let _guard = crate::desktop::TEXT_OVERLAY_TEST_LOCK.lock().unwrap();
+        genmubot_client_core::i18n::set_language("zh");
         let action = json!({
             "id":"a","connector":"company","status":"pending","payload_hash":"shown",
             "company_fields":[{"key":"status","label":"状态"},{"key":"renewal","label":"续约日"},
