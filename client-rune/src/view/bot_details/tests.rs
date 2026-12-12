@@ -1523,6 +1523,55 @@ fn bot_routines_formats_company_watch_offers_ai_fix_and_jumps_to_thread() {
 }
 
 #[test]
+fn a_failed_routine_message_keeps_the_card_width_above_its_buttons() {
+    // 300pt is the chat side panel, where the squeezed message showed up.
+    for width in [820.0, 300.0] {
+        let mut s = state();
+        s.bot_details.tab = Some(Tab::Routines);
+        s.panel_cache.insert(
+            "/bots/bot/routines".into(),
+            json!({
+                "routines": [{
+                    "id": "weekly",
+                    "bot_id": "bot",
+                    "name": "周报",
+                    "schedule": "0 18 * * 5",
+                    "prompt": "写周报",
+                    "enabled": false,
+                    "failure_count": 3,
+                    "last_error": "连接超时"
+                }]
+            }),
+        );
+        let mut rt = Runtime::new(s, view, (width, 1800.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        let rect = |text: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|element| element.text.as_deref() == Some(text))
+                .unwrap_or_else(|| panic!("missing {text}"))
+                .rect
+        };
+        let warning = rect("连续失败 3 次，已自动暂停");
+        let error = rect("连接超时");
+        let [_, retry_top, ..] = rt.presented("bot-routine-retry-weekly").unwrap().0;
+        let [_, _, card_width, _] = rt.presented("bot-routine-weekly").unwrap().0;
+        assert!(
+            warning[2] > card_width * 0.8,
+            "{warning:?} in {card_width} at {width}"
+        );
+        assert!(
+            error[1] >= warning[1] + warning[3],
+            "{error:?} below {warning:?}"
+        );
+        assert!(
+            retry_top >= error[1] + error[3],
+            "{retry_top} below {error:?}"
+        );
+    }
+}
+
+#[test]
 fn bot_access_shows_thread_grants_and_revokes_via_revoke_tool_grant() {
     let mut s = state();
     s.selected = Some("bot".into());
@@ -1672,7 +1721,17 @@ fn bot_backups_offer_mixed_cli_and_vendor_candidates_excluding_primary_and_error
     let mut rt = Runtime::new(s, view, (820.0, 2200.0), Env::new(false, 1.0));
     rt.frame(0.0);
     assert!(rt.find("bot-backup-0-trigger").is_some());
-    assert!(rt.find("bot-backup-hint").is_some());
+    let hint = |rt: &Runtime<State>| {
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("bot-backup-hint"))
+            .and_then(|element| element.text)
+    };
+    // With no backup picked the hint must not claim that switching already happens.
+    assert_eq!(
+        hint(&rt).as_deref(),
+        Some("选好备用引擎后，额度用完或服务临时异常时会自动切换。")
+    );
 
     tap(&mut rt, "bot-backup-0-trigger");
     let option_texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
@@ -1715,6 +1774,10 @@ fn bot_backups_offer_mixed_cli_and_vendor_candidates_excluding_primary_and_error
         s.bots[0]["backups"] = json!(["vendor:ollama"]);
     });
     rt.frame(0.0);
+    assert_eq!(
+        hint(&rt).as_deref(),
+        Some("额度用完或服务临时异常时，按顺序自动切换。")
+    );
     tap(&mut rt, "bot-backup-1-trigger");
     tap(&mut rt, "option2");
     assert!(
