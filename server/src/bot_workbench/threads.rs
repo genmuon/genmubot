@@ -490,13 +490,11 @@ fn fill_auto_titles(
     if pending.is_empty() {
         return Ok(());
     }
-    // For a single late tab SQLite can seek by thread instead of scanning older tabs.
-    let single = pending.len() == 1;
-    let filter = if single { "AND x.thread_id=?2" } else { "" };
-    let mut turns = c.prepare_cached(&format!(
-        "SELECT x.thread_id, t.id FROM tasks t JOIN thread_tasks x ON x.task_id=t.id
-         WHERE t.bot_id=?1 AND t.status<>'usage' {filter} ORDER BY t.created_at, t.rowid",
-    ))?;
+    // Count unthreaded turns too: a new tab may follow a very long main conversation.
+    let mut turns = c.prepare_cached(
+        "SELECT x.thread_id, t.id FROM tasks t LEFT JOIN thread_tasks x ON x.task_id=t.id
+         WHERE t.bot_id=?1 AND t.status<>'usage' ORDER BY t.created_at, t.rowid",
+    )?;
     let mut message = c.prepare_cached(
         "SELECT COALESCE(NULLIF(TRIM(json_extract(bm.payload, '$.display_content')), ''), t.prompt)
          FROM tasks t LEFT JOIN bot_messages bm ON bm.task_id=t.id
@@ -505,23 +503,51 @@ fn fill_auto_titles(
            AND NOT (t.status = 'queued' AND COALESCE(json_extract(bm.payload, '$.queue'), 0) = 1)
            AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id=t.id)"
     )?;
-    let mut rows = if single {
-        turns.query(params![bot, pending.keys().next()])?
-    } else {
-        turns.query([bot])?
+    let mut title = |id: &str| -> rusqlite::Result<Option<String>> {
+        Ok(message
+            .query_row([id], |r| r.get(0))
+            .optional()?
+            .map(|prompt| auto_title(Some(prompt))))
     };
+    let mut rows = turns.query([bot])?;
+    let mut scanned = 0;
     while let Some(row) = rows.next()? {
-        let thread = row.get_ref(0)?.as_str()?;
-        let Some(slot) = pending.get_mut(thread) else {
-            continue;
-        };
-        let id = row.get_ref(1)?.as_str()?;
-        if let Some(prompt) = message.query_row([id], |r| r.get(0)).optional()? {
-            **slot = auto_title(Some(prompt));
-            pending.remove(thread);
-            if pending.is_empty() {
-                break;
+        let thread = row.get_ref(0)?.as_str_or_null()?.unwrap_or_default();
+        if let Some(slot) = pending.get_mut(thread) {
+            if let Some(found) = title(row.get_ref(1)?.as_str()?)? {
+                **slot = found;
+                pending.remove(thread);
             }
+        }
+        scanned += 1;
+        if scanned == PAGE && !pending.is_empty() {
+            // Seek only small remaining tabs. Sorting a long tab by time would
+            // cost more than continuing the already ordered Bot cursor.
+            let mut large = c.prepare_cached(
+                "SELECT 1 FROM thread_tasks WHERE thread_id=?1 LIMIT 1 OFFSET ?2",
+            )?;
+            let mut by_tab = c.prepare_cached(
+                "SELECT t.id FROM thread_tasks x INDEXED BY thread_tasks_thread
+                 CROSS JOIN tasks t ON t.id=x.task_id
+                 WHERE x.thread_id=?1 AND t.bot_id=?2 AND t.status<>'usage'
+                 ORDER BY t.created_at, t.rowid",
+            )?;
+            for (thread, slot) in std::mem::take(&mut pending) {
+                if large.exists(params![thread, PAGE])? {
+                    pending.insert(thread, slot);
+                    continue;
+                }
+                let mut turns = by_tab.query([thread, bot])?;
+                while let Some(turn) = turns.next()? {
+                    if let Some(found) = title(turn.get_ref(0)?.as_str()?)? {
+                        *slot = found;
+                        break;
+                    }
+                }
+            }
+        }
+        if pending.is_empty() {
+            break;
         }
     }
     Ok(())

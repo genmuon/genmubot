@@ -38,6 +38,7 @@ pub struct SyncHub {
     notify: Notify,
     wait_permits: Semaphore,
     closed: AtomicBool,
+    shutdown: Notify,
 }
 
 impl Default for SyncHub {
@@ -59,6 +60,7 @@ impl SyncHub {
             notify: Notify::new(),
             wait_permits: Semaphore::new(MAX_WAITERS),
             closed: AtomicBool::new(false),
+            shutdown: Notify::new(),
         }
     }
 
@@ -167,7 +169,16 @@ impl SyncHub {
 
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        self.shutdown.notify_waiters();
         self.notify.notify_waiters();
+    }
+
+    /// Long polls that don't subscribe to workbench changes only need to wake on shutdown.
+    pub async fn wait_closed(&self) {
+        let closing = self.shutdown.notified();
+        if !self.is_closed() {
+            closing.await;
+        }
     }
 
     pub fn is_closed(&self) -> bool {
@@ -516,6 +527,29 @@ mod tests {
         assert_eq!(reply["changed"], json!(true));
         assert_eq!(reply["bots"], json!(2));
         assert_eq!(reply["chat"], json!(0));
+    }
+
+    #[tokio::test]
+    async fn shutdown_waiters_ignore_updates_and_observe_close_before_or_after_waiting() {
+        let hub = SyncHub::new();
+        let waiting = hub.wait_closed();
+        tokio::pin!(waiting);
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("open hub"),
+            _ = tokio::task::yield_now() => hub.bump_all(),
+        }
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("ordinary update"),
+            _ = tokio::task::yield_now() => hub.close(),
+        }
+        tokio::time::timeout(Duration::from_secs(1), async {
+            waiting.await;
+            hub.wait_closed().await;
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
