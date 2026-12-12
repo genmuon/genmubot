@@ -1223,6 +1223,36 @@ fn the_usage_sheet_widens_in_one_column_and_back() {
 }
 
 #[test]
+fn usage_and_storage_are_title_row_tabs_and_move_under_the_title_on_a_phone() {
+    let rt = open_rt((1280.0, 820.0), fixtures::usage);
+    let header = rect(&rt, "settings-page-header");
+    let tabs = rect(&rt, "usage-pages");
+    let wide = rect(&rt, "usage-wide");
+    // At the right end of the title row, just before the widen and close keys.
+    assert!(
+        tabs[1] >= header[1] && tabs[1] + tabs[3] <= header[1] + header[3],
+        "{tabs:?} {header:?}"
+    );
+    assert!(
+        tabs[0] + tabs[2] <= wide[0] && wide[0] - (tabs[0] + tabs[2]) < 8.0,
+        "{tabs:?} {wide:?}"
+    );
+    // The filters keep the row under the title.
+    assert!(rect(&rt, "usage-ranges")[1] >= header[1] + header[3]);
+
+    let rt = open_rt((390.0, 844.0), fixtures::usage);
+    let header = rect(&rt, "settings-page-header");
+    let tabs = rect(&rt, "usage-pages");
+    // Under 500pt: a row of their own under the title, at its right, over the filters.
+    assert!(tabs[1] >= header[1] + header[3], "{tabs:?} {header:?}");
+    assert!(
+        header[0] + header[2] - (tabs[0] + tabs[2]) <= 20.5,
+        "{tabs:?} {header:?}"
+    );
+    assert!(rect(&rt, "usage-ranges")[1] >= tabs[1] + tabs[3]);
+}
+
+#[test]
 fn quota_windows_are_rows_of_one_card_and_storage_is_a_page_of_its_own() {
     use crate::model::USAGE_STORAGE;
     let mut rt = open_rt((1280.0, 820.0), fixtures::usage);

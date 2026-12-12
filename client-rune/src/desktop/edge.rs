@@ -1183,7 +1183,7 @@ fn view(edge: &Edge, cx: &mut Cx<Edge>) -> El {
         .key("usage-edge-page")
         .w_full()
         .child(header)
-        .child(usage::ranges(edge, &k))
+        .children(usage::ranges(edge, &k))
         .child(col().w_full().pt(2.0).px(20.0).pb(20.0).child(usage::panel(
             edge,
             &k,
