@@ -68,26 +68,24 @@ fn uploads() -> &'static Mutex<HashMap<String, ActiveUpload>> {
 }
 
 pub(super) async fn handle(arguments: Value) -> Result<Value, String> {
-    tokio::task::spawn_blocking(move || {
-        let req: FileRequest =
-            serde_json::from_value(arguments).map_err(|_| "输入无效".to_owned())?;
-        let roots = default_roots()?;
-        let data = handle_sync(req, &roots)?;
-        Ok(json!({
-            "isError": false,
-            "content": [{"type": "text", "text": data.to_string()}]
-        }))
+    file_request(arguments, |data| {
+        let mut reply = json!({"isError": false, "content": [{"type":"text"}]});
+        reply["content"][0]["text"] = Value::String(data.to_string());
+        reply
     })
     .await
-    .map_err(|_| "电脑操作失败了。".to_owned())?
 }
 
 pub(super) async fn handle_json(arguments: Value) -> Result<Value, String> {
+    file_request(arguments, std::convert::identity).await
+}
+
+// Keep both file I/O and encoding large tool replies off the async worker.
+async fn file_request(arguments: Value, reply: fn(Value) -> Value) -> Result<Value, String> {
     tokio::task::spawn_blocking(move || {
         let req: FileRequest =
             serde_json::from_value(arguments).map_err(|_| "输入无效".to_owned())?;
-        let roots = default_roots()?;
-        handle_sync(req, &roots)
+        handle_sync(req, &default_roots()?).map(reply)
     })
     .await
     .map_err(|_| "电脑操作失败了。".to_owned())?
@@ -188,12 +186,7 @@ fn open_nofollow_read(path: &Path) -> std::io::Result<File> {
 
 fn open_nofollow_write(path: &Path, create_new: bool) -> std::io::Result<File> {
     let mut opts = OpenOptions::new();
-    opts.write(true);
-    if create_new {
-        opts.create_new(true);
-    } else {
-        opts.create(false);
-    }
+    opts.write(true).create_new(create_new);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -241,21 +234,14 @@ fn sweep_stale_staging_files(dir: &Path, map: &HashMap<String, ActiveUpload>, tt
     }
 }
 
-fn prune_stale_uploads(map: &mut HashMap<String, ActiveUpload>, dir: Option<&Path>) {
-    let now = Instant::now();
-    let stale: Vec<String> = map
-        .iter()
-        .filter(|(_, entry)| now.duration_since(entry.updated) > STALE_UPLOAD_TTL)
-        .map(|(id, _)| id.clone())
-        .collect();
-    for id in stale {
-        if let Some(entry) = map.remove(&id) {
-            let _ = fs::remove_file(&entry.staging_path);
+fn prune_stale_uploads(map: &mut HashMap<String, ActiveUpload>, now: Instant) {
+    map.retain(|_, upload| {
+        if now.duration_since(upload.updated) <= STALE_UPLOAD_TTL {
+            return true;
         }
-    }
-    if let Some(dir) = dir {
-        sweep_stale_staging_files(dir, map, STALE_UPLOAD_TTL);
-    }
+        let _ = fs::remove_file(&upload.staging_path);
+        false
+    });
 }
 
 fn split_stem_ext(name: &str) -> (&str, &str) {
@@ -365,150 +351,89 @@ fn handle_sync_with_limits(
                 return Err("附件过大".to_owned());
             }
             let dir = resolve_target_dir(roots.get(target))?;
-            let staging_name = format!("{STAGING_PREFIX}{transfer_id}.part");
-            let staging_path = dir.join(&staging_name);
-
             let mut map = active_uploads.lock().unwrap();
-            prune_stale_uploads(&mut map, Some(&dir));
+            prune_stale_uploads(&mut map, Instant::now());
 
-            if offset == 0 {
+            // Sweep orphaned files once per transfer. Every chunk still checks active timeouts.
+            let first = offset == 0;
+            let (staging_path, previous_total) = if first {
+                sweep_stale_staging_files(&dir, &map, STALE_UPLOAD_TTL);
                 if let Some(prev) = map.remove(&transfer_id) {
                     let _ = fs::remove_file(&prev.staging_path);
                 }
-                if fs::symlink_metadata(&staging_path).is_ok() {
-                    let _ = fs::remove_file(&staging_path);
+                let path = dir.join(format!("{STAGING_PREFIX}{transfer_id}.part"));
+                if fs::symlink_metadata(&path).is_ok() {
+                    let _ = fs::remove_file(&path);
                 }
-                if let Some(expected) = total {
-                    if new_end > expected || (done && new_end != expected) {
-                        return Err("输入无效".to_owned());
-                    }
+                (path, None)
+            } else {
+                // A stray chunk must leave the original transfer available for retry.
+                let entry = map.remove(&transfer_id).ok_or("请求无效")?;
+                if entry.target != target || entry.name != name || entry.written != offset {
+                    map.insert(transfer_id, entry);
+                    return Err("请求无效".to_owned());
                 }
-                if map.len() >= max_active_uploads {
+                (entry.staging_path, entry.expected_total)
+            };
+
+            // This transfer is out of the map until the write succeeds. Count all its
+            // bytes once, including the part already staged.
+            let expected_total = total.or(previous_total);
+            let result = (|| -> Result<Option<PathBuf>, String> {
+                if previous_total
+                    .zip(total)
+                    .is_some_and(|(prev, next)| prev != next)
+                    || expected_total
+                        .is_some_and(|size| new_end > size || (done && new_end != size))
+                {
+                    return Err("输入无效".to_owned());
+                }
+                if first && map.len() >= max_active_uploads {
                     return Err("请求无效".to_owned());
                 }
                 if total_staged_bytes(&map).saturating_add(new_end) > max_total_staged_bytes {
                     return Err("附件过大".to_owned());
                 }
-                let write_res = (|| -> Result<(), String> {
-                    let mut file = open_nofollow_write(&staging_path, true)
-                        .map_err(|_| "写入文件失败".to_owned())?;
-                    if !decoded.is_empty() {
-                        file.write_all(&decoded)
-                            .map_err(|_| "写入文件失败".to_owned())?;
-                    }
-                    file.flush().map_err(|_| "写入文件失败".to_owned())?;
-                    Ok(())
-                })();
-                if let Err(err) = write_res {
-                    let _ = fs::remove_file(&staging_path);
-                    return Err(err);
-                }
-                if done {
-                    let saved = match finalize_unique(&staging_path, &dir, &name) {
-                        Ok(saved) => saved,
-                        Err(err) => {
-                            let _ = fs::remove_file(&staging_path);
-                            return Err(err);
-                        }
-                    };
-                    return Ok(json!({
-                        "ok": true,
-                        "saved_path": saved.to_string_lossy()
-                    }));
-                }
-                map.insert(
-                    transfer_id,
-                    ActiveUpload {
-                        target,
-                        name,
-                        staging_path,
-                        written: new_end,
-                        expected_total: total,
-                        updated: Instant::now(),
-                    },
-                );
-                Ok(json!({ "ok": true }))
-            } else {
-                let Some(entry) = map.get(&transfer_id) else {
-                    return Err("请求无效".to_owned());
-                };
-                if entry.target != target || entry.name != name || entry.written != offset {
-                    return Err("请求无效".to_owned());
-                }
-                if let (Some(prev_total), Some(cur_total)) = (entry.expected_total, total) {
-                    if prev_total != cur_total {
-                        if let Some(removed) = map.remove(&transfer_id) {
-                            let _ = fs::remove_file(&removed.staging_path);
-                        }
-                        return Err("输入无效".to_owned());
-                    }
-                }
-                let expected_total = total.or(entry.expected_total);
-                if let Some(expected) = expected_total {
-                    if new_end > expected || (done && new_end != expected) {
-                        if let Some(removed) = map.remove(&transfer_id) {
-                            let _ = fs::remove_file(&removed.staging_path);
-                        }
-                        return Err("输入无效".to_owned());
-                    }
-                }
-                let delta = decoded.len() as u64;
-                if total_staged_bytes(&map).saturating_add(delta) > max_total_staged_bytes {
-                    if let Some(removed) = map.remove(&transfer_id) {
-                        let _ = fs::remove_file(&removed.staging_path);
-                    }
-                    return Err("附件过大".to_owned());
-                }
-                let staging_ref = entry.staging_path.clone();
-                if fs::symlink_metadata(&staging_ref)
-                    .map(|m| m.file_type().is_symlink())
-                    .unwrap_or(true)
+                if !first
+                    && fs::symlink_metadata(&staging_path)
+                        .map(|m| m.file_type().is_symlink())
+                        .unwrap_or(true)
                 {
-                    if let Some(removed) = map.remove(&transfer_id) {
-                        let _ = fs::remove_file(&removed.staging_path);
-                    }
                     return Err("路径无效".to_owned());
                 }
-                let write_res = (|| -> Result<(), String> {
-                    let mut file = open_nofollow_write(&staging_ref, false)
-                        .map_err(|_| "写入文件失败".to_owned())?;
+                let mut file = open_nofollow_write(&staging_path, first)
+                    .map_err(|_| "写入文件失败".to_owned())?;
+                if !first {
                     file.seek(SeekFrom::Start(offset))
                         .map_err(|_| "写入文件失败".to_owned())?;
-                    if !decoded.is_empty() {
-                        file.write_all(&decoded)
-                            .map_err(|_| "写入文件失败".to_owned())?;
-                    }
-                    file.flush().map_err(|_| "写入文件失败".to_owned())?;
-                    Ok(())
-                })();
-                if let Err(err) = write_res {
-                    if let Some(removed) = map.remove(&transfer_id) {
-                        let _ = fs::remove_file(&removed.staging_path);
-                    } else {
-                        let _ = fs::remove_file(&staging_ref);
-                    }
-                    return Err(err);
                 }
-                if let Some(entry) = map.get_mut(&transfer_id) {
-                    entry.written = new_end;
-                    entry.expected_total = expected_total;
-                    entry.updated = Instant::now();
+                file.write_all(&decoded)
+                    .map_err(|_| "写入文件失败".to_owned())?;
+                file.flush().map_err(|_| "写入文件失败".to_owned())?;
+                drop(file);
+                done.then(|| finalize_unique(&staging_path, &dir, &name))
+                    .transpose()
+            })();
+
+            match result {
+                Ok(Some(saved)) => Ok(json!({"ok":true, "saved_path":saved.to_string_lossy()})),
+                Ok(None) => {
+                    map.insert(
+                        transfer_id,
+                        ActiveUpload {
+                            target,
+                            name,
+                            staging_path,
+                            written: new_end,
+                            expected_total,
+                            updated: Instant::now(),
+                        },
+                    );
+                    Ok(json!({"ok":true}))
                 }
-                if done {
-                    let removed = map.remove(&transfer_id).unwrap();
-                    let saved = match finalize_unique(&removed.staging_path, &dir, &removed.name) {
-                        Ok(saved) => saved,
-                        Err(err) => {
-                            let _ = fs::remove_file(&removed.staging_path);
-                            return Err(err);
-                        }
-                    };
-                    Ok(json!({
-                        "ok": true,
-                        "saved_path": saved.to_string_lossy()
-                    }))
-                } else {
-                    Ok(json!({ "ok": true }))
+                Err(err) => {
+                    let _ = fs::remove_file(staging_path);
+                    Err(err)
                 }
             }
         }
@@ -601,13 +526,9 @@ fn handle_sync_with_limits(
             }
             buf.truncate(filled);
             let eof = offset.saturating_add(filled as u64) >= total;
-            let encoded = base64::engine::general_purpose::STANDARD.encode(&buf);
-            Ok(json!({
-                "data": encoded,
-                "offset": offset,
-                "total": total,
-                "eof": eof,
-            }))
+            let mut chunk = json!({"offset":offset, "total":total, "eof":eof});
+            chunk["data"] = Value::String(base64::engine::general_purpose::STANDARD.encode(&buf));
+            Ok(chunk)
         }
     }
 }
@@ -685,6 +606,53 @@ mod tests {
         assert_eq!(saved2.file_name().unwrap(), "report (1).pdf");
         assert_eq!(fs::read(&saved2).unwrap(), b"second copy");
         assert_eq!(fs::read(&saved1).unwrap(), b"hello world");
+    }
+
+    #[test]
+    fn out_of_order_chunks_are_retryable_but_expired_uploads_are_not() {
+        let (_dir, roots) = test_roots();
+        let active = Mutex::new(HashMap::new());
+        let chunk = |offset, data: &[u8], done| {
+            handle_sync_with_limits(
+                FileRequest::UploadChunk {
+                    transfer_id: "retry".into(),
+                    name: "transfer.bin".into(),
+                    target: TargetDir::Downloads,
+                    offset,
+                    total: (offset == 0).then_some(4),
+                    data: b64(data),
+                    done,
+                },
+                &roots,
+                &active,
+                1,
+                4,
+            )
+        };
+        let staged = roots.downloads.join(".genmubot-part-retry.part");
+        let target = roots.downloads.join("transfer.bin");
+        chunk(0, b"ab", false).unwrap();
+        for offset in [1, 3, 4] {
+            assert!(chunk(offset, b"X", false).is_err());
+            assert_eq!(fs::read(&staged).unwrap(), b"ab");
+            assert!(!target.exists());
+        }
+        chunk(2, b"c", false).unwrap();
+        prune_stale_uploads(
+            &mut active.lock().unwrap(),
+            Instant::now() + STALE_UPLOAD_TTL + Duration::from_secs(1),
+        );
+        assert!(chunk(3, b"d", true).is_err());
+        assert!(!staged.exists());
+        assert!(!target.exists());
+        assert!(active.lock().unwrap().is_empty());
+
+        chunk(0, b"X", false).unwrap();
+        chunk(0, b"ab", false).unwrap();
+        chunk(2, b"cd", true).unwrap();
+        assert_eq!(fs::read(target).unwrap(), b"abcd");
+        assert!(!staged.exists());
+        assert!(active.lock().unwrap().is_empty());
     }
 
     #[test]

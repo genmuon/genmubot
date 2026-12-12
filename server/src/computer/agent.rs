@@ -100,7 +100,7 @@ pub fn spawn(a: App) {
                     .remote_post(&a, &target, &mut line, "/api/computers/poll", said)
                     .await?;
                 if terminal::offered(&a) {
-                    shell(&a, &target, &results, &shell_slots, &reply);
+                    shell(&a, &target, &results, &shell_slots, reply);
                     return Some(());
                 }
                 let job = reply["job"]["id"].as_str().unwrap_or_default().to_owned();
@@ -141,13 +141,11 @@ pub fn spawn(a: App) {
                     *running.lock().unwrap() = Some(answer.clone());
                     let (a, target) = (owner, line_to);
                     tokio::spawn(async move {
-                        let result = work.await.unwrap_or_else(
-                            |message| json!({"isError":true,"content":[{"type":"text","text":message}]}),
-                        );
+                        let result = work.await;
                         if !a.shutting_down.load(Ordering::SeqCst)
                             && a.hooks.lifecycle().is_remote_target_current(&a, &target)
                         {
-                            let body = json!({"job":&answer,"result":result});
+                            let body = job_reply(&answer, result);
                             let mut line = results.lock().await;
                             a.hooks
                                 .lifecycle()
@@ -175,8 +173,11 @@ pub fn spawn(a: App) {
                         });
                     }
                 };
+                let handing_over = (busy.is_some() || !reported_held)
+                    && reply["held"] == true
+                    && reply["job"].is_null();
                 if let Some(done) =
-                    serve_with_relay(&a, &mut held, observed, &reply, current, bot, relay).await?
+                    serve_with_relay(&a, &mut held, observed, reply, current, bot, relay).await?
                 {
                     a.hooks
                         .lifecycle()
@@ -184,10 +185,7 @@ pub fn spawn(a: App) {
                         .await?;
                 }
                 // Asked to hand over while the bot or helper still winds down: avoid tight-polling.
-                if (busy.is_some() || !reported_held)
-                    && reply["held"] == true
-                    && reply["job"].is_null()
-                {
+                if handing_over {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
                 Some(())
@@ -210,6 +208,15 @@ pub fn spawn(a: App) {
     });
 }
 
+// Move potentially large files and screenshots into the response without reserializing them.
+fn job_reply(id: impl serde::Serialize, done: Result<Value, String>) -> Value {
+    let mut reply = json!({"job":id});
+    reply["result"] = done.unwrap_or_else(
+        |message| json!({"isError":true,"content":[{"type":"text","text":message}]}),
+    );
+    reply
+}
+
 /// A Linux computer's step, run beside the poll: a read waits for the shell, and the keys typed
 /// meanwhile must not wait behind it.
 fn shell(
@@ -217,12 +224,12 @@ fn shell(
     target: &crate::hooks::RemoteTarget,
     results: &Arc<tokio::sync::Mutex<crate::hooks::RemoteLine>>,
     slots: &Arc<tokio::sync::Semaphore>,
-    reply: &Value,
+    mut reply: Value,
 ) {
-    let job = reply["job"].clone();
-    if !job["id"].is_string() {
+    if !reply["job"]["id"].is_string() {
         return;
     }
+    let mut job = reply["job"].take();
     let Ok(permit) = slots.clone().try_acquire_owned() else {
         return;
     };
@@ -235,15 +242,13 @@ fn shell(
         if !still_owner {
             return;
         }
+        let arguments = job["arguments"].take();
         let done = match job["tool"].as_str() {
-            Some("terminal") => terminal::step(job["arguments"].clone()).await,
-            Some("files") => files::handle(job["arguments"].clone()).await,
+            Some("terminal") => terminal::step(arguments).await,
+            Some("files") => files::handle(arguments).await,
             _ => Err("这台电脑只有终端。".into()),
         };
-        let result = done.unwrap_or_else(
-            |message| json!({"isError":true,"content":[{"type":"text","text":message}]}),
-        );
-        let body = json!({"job":job["id"],"result":result});
+        let body = job_reply(&job["id"], done);
         let mut line = results.lock().await;
         a.hooks
             .lifecycle()
@@ -399,14 +404,14 @@ pub(super) async fn serve(
     current: impl Fn() -> bool + Send + Sync + 'static,
     bot: impl FnOnce(String, Value),
 ) -> Option<Option<Value>> {
-    serve_with_relay(a, lease, observed, reply, current, bot, |_, _| {}).await
+    serve_with_relay(a, lease, observed, reply.clone(), current, bot, |_, _| {}).await
 }
 
 pub(super) async fn serve_with_relay(
     a: &App,
     lease: &mut Option<Held>,
     observed: bool,
-    reply: &Value,
+    mut reply: Value,
     current: impl Fn() -> bool + Send + Sync + 'static,
     bot: impl FnOnce(String, Value),
     relay: impl FnOnce(String, axum::body::Body),
@@ -456,13 +461,18 @@ pub(super) async fn serve_with_relay(
     if !current() {
         return None;
     }
+    let arguments = reply
+        .get_mut("job")
+        .and_then(|job| job.get_mut("arguments"))
+        .map(Value::take)
+        .unwrap_or_default();
     let job = &reply["job"];
     let Some(tool) = job["tool"].as_str() else {
         return Some(None);
     };
     let done = if tool == "direct" {
         // The video goes straight to the viewer, not down this poll.
-        match serde_json::from_value(job["arguments"].clone()) {
+        match serde_json::from_value(arguments) {
             Ok(signal) => {
                 let session = direct::session();
                 let still = check.clone();
@@ -477,12 +487,12 @@ pub(super) async fn serve_with_relay(
     } else if tool == "relay_stream" {
         #[cfg(any(unix, windows))]
         {
-            let args = &job["arguments"];
-            let token = args["token"].as_str().unwrap_or_default().to_owned();
+            let token = arguments["token"].as_str().unwrap_or_default().to_owned();
             let valid_token = token.len() >= 32
                 && token.len() <= 64
                 && token.bytes().all(|b| b.is_ascii_hexdigit());
-            let watch: Result<screen::Watch, _> = serde_json::from_value(args["watch"].clone());
+            let watch: Result<screen::Watch, _> =
+                serde_json::from_value(arguments["watch"].clone());
             match (valid_token, watch) {
                 (true, Ok(watch_cfg)) => match direct::offers().try_acquire_owned() {
                     Ok(permit) => {
@@ -537,7 +547,7 @@ pub(super) async fn serve_with_relay(
             Err("这台电脑还不能传视频。".into())
         }
     } else if tool == "files" {
-        files::handle(job["arguments"].clone()).await
+        files::handle(arguments).await
     } else if screen::OWNER.contains(&tool) {
         #[cfg(windows)]
         let windows_busy = tool == "input" && super::windows_bot::busy();
@@ -547,7 +557,7 @@ pub(super) async fn serve_with_relay(
             Err("The action is still stopping.".into())
         } else {
             a.computers
-                .local_checked(tool, job["arguments"].clone(), |peer| {
+                .local_checked(tool, arguments, |peer| {
                     current()
                         && (tool != "input"
                             || lease.as_ref().is_some_and(|lease| {
@@ -559,16 +569,13 @@ pub(super) async fn serve_with_relay(
     } else if reply["held"] != false || lease.is_some() || *control.held.borrow() {
         Err("用户正在接管这台电脑，bot 操作已取消。".into())
     } else {
-        bot(tool.to_owned(), job["arguments"].clone());
+        bot(tool.to_owned(), arguments);
         return Some(None);
     };
-    let result = done.unwrap_or_else(
-        |message| json!({"isError":true,"content":[{"type":"text","text":message}]}),
-    );
     if !current() {
         return None;
     }
-    Some(Some(json!({"job":job["id"],"result":result})))
+    Some(Some(job_reply(&job["id"], done)))
 }
 
 #[cfg(all(test, unix))]
@@ -962,7 +969,7 @@ mod tests {
             &app,
             &mut lease,
             false,
-            &job,
+            job,
             || true,
             no_bot,
             move |tok, body| {

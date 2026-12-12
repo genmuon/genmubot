@@ -149,7 +149,9 @@ pub async fn poll(
             let held = take(&mut waiting)?;
             drop(waiting);
             if let Some(held) = held {
-                return Ok(Json(json!({"job":job,"held":held})));
+                let mut reply = json!({"held":held});
+                reply["job"] = job;
+                return Ok(Json(reply));
             }
         }
     }
