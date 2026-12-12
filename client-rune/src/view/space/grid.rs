@@ -915,6 +915,7 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
                     },
                 ),
         );
+    let body = crate::view::parts::bare_scrollbars_xy(k, body);
     let mut add_row = None;
     if writable && !data.table.view.board {
         let path = path.to_owned();
@@ -2104,7 +2105,7 @@ fn toolbar(_s: &State, k: &Kit, data: &Rc<Rows>) -> El {
         .build(k)
         .w(160.0);
     let sort = match &view.sort {
-        Some(sort) => format!("{}：{}", tr("排序"), name(&sort.field)),
+        Some(sort) => format!("{}{}{}", tr("排序"), tr("："), name(&sort.field)),
         None => tr("排序"),
     };
     let filter = match view.filters.len() {
@@ -2112,7 +2113,7 @@ fn toolbar(_s: &State, k: &Kit, data: &Rc<Rows>) -> El {
         n => format!("{} {n}", tr("筛选")),
     };
     let group = match &view.group {
-        Some(group) => format!("{}：{}", tr("分组"), name(group)),
+        Some(group) => format!("{}{}{}", tr("分组"), tr("："), name(group)),
         None => tr("分组"),
     };
     row()
@@ -2303,16 +2304,19 @@ fn board(k: &Kit, data: &Rows) -> El {
     for (i, (name, rows)) in groups.into_iter().enumerate() {
         lanes = lanes.child(lane(k, data, group, i, &name, &rows, width));
     }
-    col()
-        .key("grid-scroll")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .scroll_xy()
-        .child(lanes)
+    crate::view::parts::bare_scrollbars_xy(
+        k,
+        col()
+            .key("grid-scroll")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .scroll_xy()
+            .child(lanes),
+    )
 }
 
 fn lane(
@@ -3053,6 +3057,29 @@ mod tests {
             .map(|(name, _)| name)
             .collect();
         assert_eq!(names, ["第204.pdf", "第203.pdf"]);
+    }
+
+    #[test]
+    fn the_table_and_the_board_scroll_sideways_with_bars() {
+        for set in [
+            crate::fixtures::space_table,
+            crate::fixtures::space_table_board,
+        ] {
+            let mut s = State::default();
+            set(&mut s);
+            let mut rt = rune::Runtime::new(
+                s,
+                crate::fixtures::window,
+                (720.0, 800.0),
+                rune::Env::new(false, 1.0),
+            );
+            for _ in 0..4 {
+                rt.frame(0.0);
+            }
+            assert!(rt.presented("grid-scroll").is_some());
+            assert!(rt.presented("grid-scroll-scroll-area").is_some());
+            assert!(rt.find("grid-scroll-scroll-area/scroll-bar-x").is_some());
+        }
     }
 
     #[test]

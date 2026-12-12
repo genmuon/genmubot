@@ -2262,13 +2262,26 @@ fn crumbs(s: &State, k: &Kit, name: String) -> El {
                 .grow(1.0)
                 .min_w(0.0),
         )
-        .shrink()
+        // Shrinking is shared by factor times width, so this large factor has the folder above
+        // give way almost wholly before this folder's name loses a character. It keeps a key's
+        // width, its … still there to press.
+        .shrink_by(1000.0)
+        .min_w(28.0)
         .max_w(96.0)
         .on_press(back),
     )
     .child(chevron())
-    // This folder keeps a few characters; the one above gives way first.
-    .child(heading(s, k, "space-title", name, true).min_w(72.0))
+    // This folder is as wide as its name and keeps at least a few characters.
+    .child(
+        text(name)
+            .key("space-title")
+            .role("heading")
+            .font(font)
+            .color(k.c.text_base)
+            .ml(4.0)
+            .truncate()
+            .min_w(72.0),
+    )
 }
 
 /// The folders above the one the title's path shows, from the top down.
@@ -3874,7 +3887,7 @@ fn history(s: &State, k: &Kit, path: &str) -> El {
                             lead,
                             &at,
                             k.c.text_base,
-                            (!who.is_empty()).then(|| who.join("、")),
+                            (!who.is_empty()).then(|| who.join(&tr("、"))),
                             None,
                         )
                         .role("button")
@@ -4256,6 +4269,71 @@ mod tests {
         assert!(title[2] >= 72.0, "{title:?}");
         let search = rt.presented("space-search").unwrap().0;
         assert!(title[0] + title[2] <= search[0], "{title:?} {search:?}");
+
+        // Measure the spare room with both names visible. The same names can fit in
+        // the default pane on one platform and need truncation on another.
+        rt.update(|s, _| {
+            let n = s.space.trail.len();
+            s.space.trail[n - 2].1 = "资料空间".into();
+            s.space.trail[n - 1].1 = "第三季度汇总报告".into();
+            s.island_dock.panel.right += 140.0;
+        });
+        let mut widths = |cut: f32| {
+            rt.update(move |s, _| s.island_dock.panel.right -= cut);
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let row = rt.presented("space-crumbs-row").unwrap().0;
+            let title = rt.presented("space-title").unwrap().0;
+            let spare = row[0] + row[2] - title[0] - title[2];
+            (rt.presented("space-back").unwrap().0[2], title[2], spare)
+        };
+        // The folder above gives way before this folder's name loses a character.
+        let (back, whole, spare) = widths(0.0);
+        let (squeezed, kept, _) = widths(spare + 16.0);
+        assert!(squeezed >= 28.0, "{squeezed}");
+        assert!(squeezed < back - 1.0, "{squeezed} {back}");
+        assert!(kept >= whole - 0.5, "{kept} {whole}");
+    }
+
+    #[test]
+    fn return_in_the_comment_box_picks_the_highlighted_name_instead_of_sending() {
+        let path = "company/team/report.md";
+        let mut rt = shelf((1180.0, 800.0));
+        rt.update(|s, _| {
+            fixture(s, "");
+            page::scene(s, path, "# report", &[]);
+            page::notes::scene(s, path, vec![], &["Sam", "Sara"], "", "Thanks @Sa");
+        });
+        rt.frame(0.0);
+        let key = |rt: &mut Runtime<State>, key| {
+            rt.key(rune::KeyEvent {
+                key,
+                mods: rune::Mods::default(),
+            });
+            rt.frame(0.0);
+        };
+        key(&mut rt, rune::Key::Down);
+        // A screen reader hears which name the arrows moved to.
+        fn selected(node: &serde_json::Value, key: &str) -> Option<bool> {
+            if node["key"] == key {
+                let states = node["states"].as_array();
+                return Some(states.is_some_and(|s| s.iter().any(|s| s == "selected")));
+            }
+            node["children"]
+                .as_array()?
+                .iter()
+                .find_map(|c| selected(c, key))
+        }
+        let tree = rt.accessibility_json();
+        assert_eq!(selected(&tree, "page-notes-name-0"), Some(false));
+        assert_eq!(selected(&tree, "page-notes-name-1"), Some(true));
+        key(&mut rt, rune::Key::Enter);
+        assert_eq!(rt.state.pages[path].notes.edit.text, "Thanks @Sara ");
+        assert!(sent(&rt).is_empty());
+        // With the list closed, Return sends.
+        key(&mut rt, rune::Key::Enter);
+        assert!(matches!(sent(&rt)[..], [Op::Comment { .. }]));
     }
 
     #[test]
@@ -5285,6 +5363,22 @@ mod tests {
         rt.frame(0.0);
         tap(&mut rt, "page-notes");
         assert!(rt.state.pages[path].notes.open);
+    }
+
+    #[test]
+    fn an_empty_page_says_start_writing_on_its_paper_and_a_press_there_starts() {
+        let path = "mine/周报.md";
+        let mut rt = writing("");
+        rt.settle_all();
+        rt.frame(0.0);
+        let paper = rt.presented("page-text").unwrap().0;
+        let hint = rt.presented("page-start").unwrap().0;
+        assert!(
+            paper[1] < hint[1] && hint[1] + hint[3] < paper[1] + paper[3],
+            "{hint:?} {paper:?}"
+        );
+        tap(&mut rt, "page-start");
+        assert!(rt.state.pages[path].block.focused);
     }
 
     #[test]

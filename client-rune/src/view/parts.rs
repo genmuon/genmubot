@@ -694,13 +694,24 @@ pub fn scrollbar(k: &Kit, viewport: El) -> El {
 #[track_caller]
 pub fn bare_scrollbar(k: &Kit, viewport: El) -> El {
     use rune_kit::ScrollBar;
-    viewport.scroll_bar_styled(
-        rune_kit::ScrollBarStyle::from_kit(k)
-            .thumb(k.c.text_muted.alpha(0.28))
-            .thumb_hover(k.c.bg_accent)
-            .width(4.0)
-            .hover_width(4.0),
-    )
+    viewport.scroll_bar_styled(bare_style(k))
+}
+
+/// [`bare_scrollbar`] for a viewport that scrolls both ways (`scroll_xy`): a bar on the right
+/// edge and one along the bottom, so columns past the edge can be found and reached.
+#[track_caller]
+pub fn bare_scrollbars_xy(k: &Kit, viewport: El) -> El {
+    use rune_kit::ScrollBar;
+    let style = bare_style(k);
+    viewport.scroll_bars_xy_styled(style, style)
+}
+
+fn bare_style(k: &Kit) -> rune_kit::ScrollBarStyle {
+    rune_kit::ScrollBarStyle::from_kit(k)
+        .thumb(k.c.text_muted.alpha(0.28))
+        .thumb_hover(k.c.bg_accent)
+        .width(4.0)
+        .hover_width(4.0)
 }
 
 #[cfg(test)]
