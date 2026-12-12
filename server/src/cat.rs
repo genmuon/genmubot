@@ -1222,7 +1222,8 @@ pub fn status(a: &App, c: &Connection) -> String {
         },
     )];
     let updates = cli_setup::updates(a);
-    for engine in runner::catalog(a).as_array().into_iter().flatten() {
+    let catalog = runner::catalog(a);
+    for engine in catalog.as_array().into_iter().flatten() {
         let id = engine["id"].as_str().unwrap_or_default();
         let state = if engine["installed"] != true {
             "没装"
@@ -1309,17 +1310,33 @@ pub fn status(a: &App, c: &Connection) -> String {
         if total_count == 0 {
             lines.push("过去 24 小时其他 Bot 的失败次数：0".into());
         } else {
-            let mut categories: BTreeMap<&'static str, usize> = BTreeMap::new();
+            // Which engine a failed turn ran on, under the name the list above gives it, so the
+            // cat can tell the user which sign-in or quota to look at. Never the stored text.
+            let engine_of = |provider: Option<&str>| {
+                catalog
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|engine| engine["id"].as_str() == provider)
+                    .and_then(|engine| engine["name"].as_str())
+                    .unwrap_or("其他引擎")
+                    .to_owned()
+            };
+            let mut categories: BTreeMap<(String, &'static str), usize> = BTreeMap::new();
             let scanned: rusqlite::Result<()> = c
                 .prepare(
-                    "SELECT e.data FROM events e JOIN tasks t ON t.id=e.task_id
+                    "SELECT e.data,x.provider FROM events e JOIN tasks t ON t.id=e.task_id
+                     LEFT JOIN task_context x ON x.task_id=t.id
                      WHERE e.kind='failed' AND t.bot_id IS NOT ?1
                      AND e.created_at>=strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 day')
                      ORDER BY e.id DESC LIMIT ?2",
                 )
                 .and_then(|mut q| {
                     let rows = q.query_map(params![&cat_id, FAILED_SCAN_LIMIT], |r| {
-                        Ok(failure_category(r.get_ref(0)?.as_str().unwrap_or("")))
+                        Ok((
+                            engine_of(r.get_ref(1)?.as_str().ok()),
+                            failure_category(r.get_ref(0)?.as_str().unwrap_or("")),
+                        ))
                     })?;
                     for row in rows {
                         *categories.entry(row?).or_default() += 1;
@@ -1329,7 +1346,7 @@ pub fn status(a: &App, c: &Connection) -> String {
             if scanned.is_ok() && !categories.is_empty() {
                 let summary = categories
                     .into_iter()
-                    .map(|(cat_name, n)| format!("{cat_name} {n}"))
+                    .map(|((engine, cat_name), n)| format!("{engine} {cat_name} {n}"))
                     .collect::<Vec<_>>()
                     .join("、");
                 if total_count > FAILED_SCAN_LIMIT {
@@ -1828,9 +1845,13 @@ mod tests {
         let cat = claimed(&a).await;
         let c = a.db.lock().unwrap();
         c.execute_batch(
-            "UPDATE bots SET name='Private Support Bot' WHERE id='m';
+            "UPDATE bots SET name='Private Support Bot',provider='claude' WHERE id='m';
              INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES
              ('t','m','Private Task Prompt','failed','k'),('old','m','p','failed','old');
+             UPDATE bots SET provider='Private Provider' WHERE id='m';
+             INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES
+             ('t2','m','p','failed','k2');
+             INSERT INTO events(task_id,kind,data) VALUES ('t2','failed','{\"message\":\"timed out\"}');
              INSERT INTO events(task_id,kind,data,created_at) VALUES
              ('old','failed','{}',strftime('%Y-%m-%dT%H:%M:%fZ','now','-2 days'));
              INSERT INTO events(task_id,kind,data) VALUES ('t','running','{}');",
@@ -1854,13 +1875,17 @@ mod tests {
             "Private Task Prompt",
             "Private Routine",
             "Private Customer",
+            "Private Provider",
             "SYNTHETIC_TOKEN",
             "/srv/private-archive",
         ] {
             assert!(!seen.contains(private), "diagnostics included {private}");
         }
+        // Each failure is told by the engine the turn ran on, named as the list above names it.
         assert!(
-            seen.contains("过去 24 小时其他 Bot 的失败次数：1"),
+            seen.contains(
+                "过去 24 小时其他 Bot 的失败次数：2（Claude Code 其他错误 1、其他引擎 网络超时 1）"
+            ),
             "{seen}"
         );
     }
