@@ -1203,6 +1203,21 @@ pub fn panel(s: &State, k: &Kit, width: f32) -> El {
     {
         header = header.child(status);
     }
+    let usage_sheet = if mobile {
+        viewport
+    } else {
+        (viewport - 40.0).min(usage::sheet(s))
+    };
+    // The sheet's pages stand in the title row; under 500pt, on a row of their own under it.
+    let usage_tabs = (page == "usage")
+        .then(|| usage::page_tabs(s, k, usage_sheet < 520.0))
+        .flatten();
+    let (usage_tabs, usage_tabs_under) = if usage_sheet >= 500.0 {
+        (usage_tabs, None)
+    } else {
+        (None, usage_tabs)
+    };
+    header = header.children(usage_tabs);
     // A window with room past the narrow sheet can widen it; a phone's is the screen already.
     if page == "usage" && !mobile && width / crate::theme::zoom(s) - 40.0 > usage::SHEET + 40.0 {
         let (label, glyph) = usage::wide_key(s);
@@ -1245,16 +1260,12 @@ pub fn panel(s: &State, k: &Kit, width: f32) -> El {
         "appearance" => appearance(s, k, width <= 1040.0, !mobile),
         "providers" => providers(s, k, mobile),
         vault::PERSONAL_PAGE => vault::personal_page(s, k),
-        "usage" => {
-            let viewport = width / crate::theme::zoom(s);
-            let dialog = if mobile {
-                viewport
-            } else {
-                (viewport - 40.0).min(usage::sheet(s))
-            };
-            // Less .panel-body's padding on both sides.
-            usage::panel(s, k, (dialog - if mobile { 24.0 } else { 40.0 }).max(1.0))
-        }
+        // Less .panel-body's padding on both sides.
+        "usage" => usage::panel(
+            s,
+            k,
+            (usage_sheet - if mobile { 24.0 } else { 40.0 }).max(1.0),
+        ),
         "about" => about(s, k),
         super::conversation::READINESS_PANEL => s
             .bots
@@ -1278,13 +1289,21 @@ pub fn panel(s: &State, k: &Kit, width: f32) -> El {
         .min_w(0.0)
         .min_h(0.0)
         .child(header)
+        .children(usage_tabs_under.map(|tabs| {
+            row()
+                .w_full()
+                .px(20.0)
+                .pb(4.0)
+                .justify_end()
+                .child(tabs.shrink())
+        }))
         .children(
             (page != "usage" || s.usage.error.as_deref() != s.error.as_deref())
                 .then(|| page_alert(s, k, if mobile { 12.0 } else { 20.0 }))
                 .flatten(),
         );
     let page_content = if page == "usage" {
-        page_content.child(usage::ranges(s, k))
+        page_content.children(usage::ranges(s, k))
     } else {
         page_content
     };
