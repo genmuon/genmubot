@@ -736,6 +736,11 @@ impl Button {
         let clay = is_clay(k);
         let primary = primary_fill(k);
         let (fill, hover, color) = match self.variant {
+            // A pale accent at 45% reads like the Neutral key beside it, so a primary that cannot
+            // be pressed is a faded grey key, the same as a disabled Ghost.
+            V::Submit | V::Contrast if self.disabled => {
+                (ink.alpha(0.07), ghost_hover(k), k.c.text_weak)
+            }
             V::Submit | V::Contrast => (
                 primary,
                 mix_oklab(primary, Color::WHITE, 0.08),
@@ -794,7 +799,7 @@ impl Button {
         if flows && !self.disabled {
             e = e.child(flow_band(h));
         }
-        if clay && matches!(self.variant, V::Submit | V::Contrast) {
+        if clay && !self.disabled && matches!(self.variant, V::Submit | V::Contrast) {
             // clay.css: the primary key stands on a 3pt base in the deep ink.
             e = e.shadow(3.0, 0.0, mix_oklab(primary, Color::BLACK, 0.3));
         }

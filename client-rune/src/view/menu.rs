@@ -489,7 +489,7 @@ fn item_line(
         line = line.child(trailing);
     }
     if checked == Some(true) {
-        line = line.child(rune::icon(&super::icons::CHECK, 16.0).color(k.c.bg_accent));
+        line = line.child(rune::icon(&super::icons::CHECK, 16.0).color(k.c.icon_accent));
     }
     crate::theme::focus_ring(k, line, crate::theme::radius::MD)
 }

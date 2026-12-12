@@ -1721,7 +1721,7 @@ fn toc_sidebar(s: &State, k: &Kit, path: &str, entries: &[TocEntry], active: Opt
                 text(entry.title.clone())
                     .font(font(k, 13.0, if selected { 600.0 } else { 400.0 }))
                     .color(if selected {
-                        k.c.bg_accent
+                        k.c.text_accent
                     } else if rank == 0 {
                         k.c.text_base
                     } else {
@@ -1852,7 +1852,7 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
         } else if cap.near_limit {
             k.c.warning.fg
         } else {
-            k.c.bg_accent
+            k.c.border_focus
         };
         let ink = if cap.over_prompt_limit {
             crate::theme::danger(k)
@@ -1867,7 +1867,7 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
             .w(track_w)
             .h(5.0)
             .radius(radius::PILL)
-            .fill(k.c.border_muted.alpha(0.65))
+            .fill(k.c.text_base.alpha(0.12))
             .a11y_hidden()
             .child(
                 el().w((track_w * ratio).max(if cap.bytes > 0 { 4.0 } else { 0.0 }))

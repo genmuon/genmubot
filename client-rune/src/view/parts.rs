@@ -24,11 +24,12 @@ static ARC: Icon = Icon {
     body: r#"<path d="M8 2A6 6 0 0 1 13.258 10.89" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/>"#,
 };
 
-/// Spinner.tsx: a ring turning every 900ms in the theme colour (flow.css `.ui-spin`), sized like
-/// an icon (14, 16, 20). Hidden from readers; the caller's status says what is loading. Reduced
-/// motion holds it still (the loop's first pose).
+/// Spinner.tsx: a ring turning every 900ms in the accent's ink (flow.css `.ui-spin`), which reads
+/// on a pale glass card where the accent fill fades out, sized like an icon (14, 16, 20). Hidden
+/// from readers; the caller's status says what is loading. Reduced motion holds it still (the
+/// loop's first pose).
 pub fn spinner(k: &Kit, size: f32) -> El {
-    let ink = k.c.bg_accent;
+    let ink = k.c.text_accent;
     el().size(size, size)
         .a11y_hidden()
         .child(
@@ -61,8 +62,7 @@ static SPOKES: Icon = Icon {
 };
 
 /// A Bot at work, in a row of text: [`SPOKES`] in the accent's ink at full strength, turning once
-/// a second, so it reads on a pale glass card where [`spinner`]'s tinted ring fades out. Hidden
-/// from readers; reduced motion holds it still.
+/// a second. Hidden from readers; reduced motion holds it still.
 pub(crate) fn activity(k: &Kit, size: f32) -> El {
     rune::icon(&SPOKES, size)
         .color(k.c.text_accent)
@@ -89,7 +89,7 @@ static NAP_GLOW: [(f32, f32); 3] = [(0.0, 0.2), (0.45, 1.0), (1.0, 0.2)];
 /// 160ms apart, or the cat's three z's. Rune scales uniformly, so the squash and stretch is left
 /// out; the hop and the glow are kept. Reduced motion shows them still.
 pub(crate) fn thinking_dots(k: &Kit, nap: bool, reduced: bool) -> El {
-    let accent = k.c.bg_accent;
+    let accent = k.c.text_accent;
     let (period, delay, lift) = if nap {
         (2.4, 0.5, 3.0)
     } else {

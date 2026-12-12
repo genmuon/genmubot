@@ -2038,8 +2038,7 @@ fn pull_row(repo: &str, private: bool, pr: &Value) -> Option<Value> {
     let state = labels.next().unwrap_or("");
     let first = labels.filter_map(|label| Some((rank(label)?, label))).min();
     let (stands, tone) = match (mark(state), first) {
-        (Mark::Merged, _) => (state, "iris"),
-        (Mark::Closed, _) => (state, ""),
+        (Mark::Merged | Mark::Closed, _) => (state, ""),
         (_, Some((at, label))) if at < WRONG => (label, "danger"),
         (Mark::Draft, _) => (state, ""),
         (_, Some((_, label))) => (label, "success"),
@@ -2539,7 +2538,7 @@ mod tests {
         // Once merged, its checks and reviews are history.
         assert_eq!(
             stands(&["已合并", "检查失败", "要求修改"]),
-            json!(["已合并", "iris"])
+            json!(["已合并", ""])
         );
     }
 

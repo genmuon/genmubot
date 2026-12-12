@@ -427,7 +427,7 @@ pub(super) fn ask(s: &State, k: &Kit, label: &str) -> El {
             k.c.text_base.alpha(0.07)
         })
         .child(rune::icon(&icons::ARROW_UP, 15.0).color(if ready {
-            rune::Color::WHITE
+            k.c.submit_fg
         } else {
             k.c.text_weak
         }));

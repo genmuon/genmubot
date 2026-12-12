@@ -42,7 +42,7 @@ fn face(k: &Kit, checked: bool, mixed: bool) -> El {
     } else {
         mark.fill(accent.alpha(0.1)).box_shadow(rune::Shadow {
             spread: 1.0,
-            color: accent.alpha(0.45),
+            color: k.c.text_accent.alpha(0.7),
             inset: true,
             ..Default::default()
         })

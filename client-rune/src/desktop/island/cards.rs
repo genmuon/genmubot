@@ -1191,9 +1191,7 @@ fn pill_button(
     disabled: bool,
 ) -> El {
     let (bg, ink, hover) = match tone {
-        PillTone::Primary if !disabled => {
-            (k.c.bg_accent, rune::Color::WHITE, k.c.bg_accent.alpha(0.88))
-        }
+        PillTone::Primary if !disabled => (k.c.bg_accent, k.c.submit_fg, k.c.bg_accent.alpha(0.88)),
         PillTone::Primary => (
             k.c.text_base.alpha(0.08),
             k.c.text_weak,

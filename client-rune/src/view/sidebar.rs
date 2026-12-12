@@ -1225,67 +1225,72 @@ fn pinned_grid(s: &State, k: &Kit, width: f32, pinned: &[usize]) -> Option<El> {
             let hover_id = format!("sidebar:{id}:56");
             let name = bot["name"].as_str().unwrap_or("Bot");
             let chosen = s.selected.as_deref() == Some(&id);
-            grid = grid.child(
-                col()
-                    .key(format!("bot-{id}"))
-                    .on_hover_change(move |s: &mut State, inside, tx| {
-                        crate::art::hover_control(s, &hover_id, inside);
-                        tx.wake_after(std::time::Duration::ZERO);
-                        tx.live_only();
-                    })
-                    .role("button")
-                    .label(name)
-                    .focusable(true)
-                    .w(((width - 20.0) / 3.0).max(0.0))
-                    .min_h(88.0)
-                    .pt(6.0)
-                    .pb(4.0)
-                    // gap 4, plus the 6pt of line box around the inline avatar.
-                    .gap(10.0)
-                    .items_center()
-                    .radius(crate::theme::radius::MD)
-                    .fill(Color::TRANSPARENT)
-                    .transition(rune::Transition::none())
-                    .hover(crate::theme::hover_fill(k))
-                    .press(k.c.pressed)
-                    .focus_halo(k, crate::theme::radius::MD)
-                    .child(super::motion::pinned_avatar(
-                        s,
-                        &id,
-                        super::bot_pulls::watch(s, el().size(56.0, 56.0), &id)
-                            .child(face(s, bot, 56.0, k))
-                            .children(avatar_badge(bot, 56.0, k))
-                            .children(node_badge(s, bot, k))
-                            .children(pending_badge(bot, k).map(|badge| badge.absolute(42.0, 0.0)))
-                            .children(working(s, bot, 56.0, k)),
-                    ))
-                    .child(
-                        row()
-                            .gap(4.0)
-                            .center_y()
-                            .child(
-                                text(name)
-                                    .font(font(k, 12.0, 500.0))
-                                    .color(if chosen {
-                                        // A chosen tile's name is --ui-accent.
-                                        k.c.bg_accent
-                                    } else {
-                                        k.c.text_base
-                                    })
-                                    .max_lines(1)
-                                    .max_w(74.0),
-                            )
-                            .children(unread_dot(bot, k)),
-                    )
-                    .on_press(move |s: &mut State| {
-                        s.panel = None;
-                        s.select_bot(id.clone());
-                    })
-                    .on_secondary_press(move |s: &mut State, p, _| {
-                        super::bot_menu::open(s, &menu_id);
-                        s.menu_at = Some([p.x, p.y]);
-                    }),
-            );
+            let tile = col()
+                .key(format!("bot-{id}"))
+                .on_hover_change(move |s: &mut State, inside, tx| {
+                    crate::art::hover_control(s, &hover_id, inside);
+                    tx.wake_after(std::time::Duration::ZERO);
+                    tx.live_only();
+                })
+                .role("button")
+                .label(name)
+                .focusable(true)
+                .w(((width - 20.0) / 3.0).max(0.0))
+                .min_h(88.0)
+                .pt(6.0)
+                .pb(4.0)
+                // gap 4, plus the 6pt of line box around the inline avatar.
+                .gap(10.0)
+                .items_center()
+                .radius(crate::theme::radius::MD)
+                .fill(Color::TRANSPARENT)
+                .transition(rune::Transition::none())
+                .hover(crate::theme::hover_fill(k))
+                .press(k.c.pressed)
+                .focus_halo(k, crate::theme::radius::MD)
+                .child(super::motion::pinned_avatar(
+                    s,
+                    &id,
+                    super::bot_pulls::watch(s, el().size(56.0, 56.0), &id)
+                        .child(face(s, bot, 56.0, k))
+                        .children(avatar_badge(bot, 56.0, k))
+                        .children(node_badge(s, bot, k))
+                        .children(pending_badge(bot, k).map(|badge| badge.absolute(42.0, 0.0)))
+                        .children(working(s, bot, 56.0, k)),
+                ))
+                .child(
+                    row()
+                        .gap(4.0)
+                        .center_y()
+                        .child(
+                            text(name)
+                                .font(font(k, 12.0, 500.0))
+                                .color(if chosen {
+                                    // A chosen tile's name is the accent's ink.
+                                    k.c.text_accent
+                                } else {
+                                    k.c.text_base
+                                })
+                                .max_lines(1)
+                                .max_w(74.0),
+                        )
+                        .children(unread_dot(bot, k)),
+                )
+                .on_press(move |s: &mut State| {
+                    s.panel = None;
+                    s.select_bot(id.clone());
+                })
+                .on_secondary_press(move |s: &mut State, p, _| {
+                    super::bot_menu::open(s, &menu_id);
+                    s.menu_at = Some([p.x, p.y]);
+                });
+            // A chosen tile stands on `theme::chosen` like a chosen list row, which also marks
+            // it in solid mode, where the accent ink is the text ink.
+            grid = grid.child(if chosen {
+                crate::theme::chosen(k, tile)
+            } else {
+                tile
+            });
         }
         grid
     })
@@ -1308,7 +1313,7 @@ fn avatar_badge(bot: &Value, avatar: f32, k: &Kit) -> Option<El> {
                 .radius(crate::theme::radius::PILL)
                 .border(1.5, k.c.page)
                 .fill(k.c.bg_accent)
-                .child(rune::icon(&icons::USERS, 13.0).color(k.c.page)),
+                .child(rune::icon(&icons::USERS, 13.0).color(k.c.submit_fg)),
         )
     } else if bot["main"] == true {
         Some(

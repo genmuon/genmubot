@@ -2845,7 +2845,7 @@ fn model_row(k: &Kit, item: &Value, platform: &str, selected: bool, busy: bool) 
                     Color::TRANSPARENT
                 })
                 .children(
-                    selected.then(|| icon(&crate::view::icons::CHECK, 14.0).color(Color::WHITE)),
+                    selected.then(|| icon(&crate::view::icons::CHECK, 14.0).color(k.c.submit_fg)),
                 )
                 .a11y_hidden(),
         );
@@ -3063,7 +3063,7 @@ fn look_preview(s: &State, k: &Kit) -> El {
         .child(
             text(mode_name)
                 .font(crate::theme::font(k, 11.5, 600.0))
-                .color(k.c.bg_accent),
+                .color(k.c.text_accent),
         );
     let content = row()
         .w_full()

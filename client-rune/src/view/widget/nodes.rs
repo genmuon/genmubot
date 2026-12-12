@@ -485,7 +485,7 @@ fn words(k: &Kit, node: &Value) -> El {
         .color(match p["tone"].as_str() {
             Some("muted") => k.c.text_muted,
             Some("strong") | None => k.c.text_base,
-            tone => color(k, tone).unwrap_or(k.c.text_base),
+            tone => ink(k, tone).unwrap_or(k.c.text_base),
         })
         .wrap_anywhere();
     if let Some(lines) = p["clamp"].as_u64().filter(|n| *n > 0) {
@@ -580,7 +580,7 @@ fn icon(k: &Kit, node: &Value) -> El {
     };
     let ink = match p["tone"].as_str() {
         None => k.c.text_base,
-        tone => color(k, tone).unwrap_or(k.c.text_base),
+        tone => ink(k, tone).unwrap_or(k.c.text_base),
     };
     match p["size"].as_str() {
         Some("small") => rune::icon(glyph, 14.0),
@@ -710,7 +710,7 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
             said = said.child(
                 text(format!("{words}{more}"))
                     .font(font(k, 12.0, 400.0))
-                    .color(color(k, note[1].as_str()).unwrap_or(k.c.text_muted)),
+                    .color(ink(k, note[1].as_str()).unwrap_or(k.c.text_muted)),
             );
         }
         let mut sub = row().gap(if has_tag { 6.0 } else { 8.0 }).w_full();
@@ -733,7 +733,7 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
         let ink = if has_tag {
             k.c.text_base
         } else {
-            color(k, props(node)["tone"].as_str()).unwrap_or(k.c.text_base)
+            ink(k, props(node)["tone"].as_str()).unwrap_or(k.c.text_base)
         };
         e = e.child(
             text(value.to_owned())
@@ -906,7 +906,7 @@ fn stat(cx: &Cx, node: &Value, path: &str) -> El {
                 .wrap_anywhere(),
         );
     if selected {
-        e = e.border(1.0, k.c.bg_accent.alpha(0.5));
+        e = e.border(1.0, k.c.border_focus);
     }
     match handler(node, "press") {
         // list_row::states lifts a selected row onto another face; the accent already marks it.
@@ -1695,6 +1695,15 @@ fn progress(k: &Kit, node: &Value) -> El {
     )
     .role("progressbar")
     .label(figure)
+}
+
+/// `color` for words and glyphs: the accent itself is a fill, pale on light paper, so its ink
+/// stands in for it.
+fn ink(k: &Kit, name: Option<&str>) -> Option<Color> {
+    match name {
+        Some("accent") => Some(k.c.text_accent),
+        name => color(k, name),
+    }
 }
 
 fn color(k: &Kit, name: Option<&str>) -> Option<Color> {
