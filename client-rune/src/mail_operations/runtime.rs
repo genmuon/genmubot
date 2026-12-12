@@ -506,21 +506,17 @@ fn apply_owned(state: &mut MailState, scope: Option<&Scope>, kind: Kind, outcome
                         state.ui.writing = false;
                     }
                 }
-                let mut drafts_shown = true;
                 if let Some(b) = state.boxes.get_mut(&scope.island) {
                     b.letter = None;
                     b.pages.clear();
                     b.list_revision = b.list_revision.wrapping_add(1);
-                    drafts_shown = b.setting_roles.iter().any(|role| role == "drafts");
                 }
                 if current {
                     state.ui.notice = Some(warning.unwrap_or_else(|| {
                         if matches!(kind, Kind::Send(_)) {
                             "已发送"
-                        } else if drafts_shown {
-                            "已存到草稿箱"
                         } else {
-                            "已存到草稿箱。挂件设置里没勾草稿箱，打开后才看得到"
+                            "已存到草稿箱"
                         }
                         .into()
                     }));
