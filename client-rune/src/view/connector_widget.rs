@@ -166,7 +166,7 @@ pub(crate) struct WidgetState {
     /// Last successful refresh timestamp (`HH:MM`) per `(app, slot)`.
     synced_at: [[Option<String>; 2]; 3],
     /// Error from the latest background poll while cached data stays visible, per `(app, slot)`.
-    stale_error: [[Option<String>; 2]; 3],
+    stale_error: [[Option<Value>; 2]; 3],
 }
 
 impl WidgetState {
@@ -490,26 +490,35 @@ fn paths(s: &State, kind: &str) -> Vec<String> {
     }
 }
 
+/// Each visible feed is read once, even if two panes share it. Personal and team feeds stay distinct.
+fn shown_kinds(s: &State, main_visible: bool) -> Vec<&'static str> {
+    let mut kinds = Vec::new();
+    for id in super::island_dock::shown_ids(s) {
+        if super::island_dock::foreground(s, &id, main_visible)
+            && !super::quota::frozen(s, &id)
+            && let Some(kind) = s
+                .islands
+                .iter()
+                .find(|item| item["id"] == id)
+                .and_then(kind)
+            && !kinds.contains(&kind)
+        {
+            kinds.push(kind);
+        }
+    }
+    kinds
+}
+
 /// Sends every read a widget on screen still lacks.
 pub(crate) fn read(s: &mut State) {
     if !s.ready {
         return;
     }
-    let kinds: Vec<&str> = super::island_dock::shown_ids(s)
-        .iter()
-        .filter(|id| !super::quota::frozen(s, id))
-        .filter_map(|id| s.islands.iter().find(|item| item["id"] == id.as_str()))
-        .filter_map(kind)
-        .collect();
-    let github_kinds: Vec<&str> = kinds
-        .iter()
-        .copied()
-        .filter(|kind| app(kind) == "github")
-        .collect();
+    let kinds = shown_kinds(s, true);
     // The open PR card's reads are among them: after the backend comes back they are asked again.
     let card = pull::reading(s);
     let wanted: Vec<String> = kinds
-        .into_iter()
+        .iter()
         .flat_map(|kind| paths(s, kind))
         .chain(
             (s.panel.as_deref() == Some(TEAM_MENU) && s.hooks.session().is_team_admin(s))
@@ -544,7 +553,7 @@ pub(crate) fn read(s: &mut State) {
             s.dispatch(Action::ReadPanel(dispatch_path));
         }
     }
-    for kind in github_kinds {
+    for kind in kinds.into_iter().filter(|kind| app(kind) == "github") {
         sync_dev_overview(s, kind);
     }
 }
@@ -606,18 +615,6 @@ pub(crate) fn answer(s: &mut State, path: String, reply: Result<Value, String>) 
     if let Some(app_i) = app_i {
         s.connector_widgets.read_at[app_i][slot] = Some(Instant::now());
     }
-    // A read again in the background keeps what is shown when it fails; the refresh key does not.
-    if let Err(error) = &reply
-        && !cache_path.starts_with(TEAM_FEED)
-        && s.panel_cache
-            .get(&cache_path)
-            .is_some_and(|old| old["error"].is_null())
-    {
-        if let Some(app_i) = app_i {
-            s.connector_widgets.stale_error[app_i][slot] = Some(error.clone());
-        }
-        return;
-    }
     let is_ok = reply.is_ok();
     let value = reply.unwrap_or_else(|error| {
         let mut obj = serde_json::json!({ "error": error });
@@ -626,6 +623,18 @@ pub(crate) fn answer(s: &mut State, path: String, reply: Result<Value, String>) 
         }
         obj
     });
+    // A read again in the background keeps what is shown when it fails; the refresh key does not.
+    if !is_ok
+        && !cache_path.starts_with(TEAM_FEED)
+        && s.panel_cache
+            .get(&cache_path)
+            .is_some_and(|old| old["error"].is_null())
+    {
+        if let Some(app_i) = app_i {
+            s.connector_widgets.stale_error[app_i][slot] = Some(value);
+        }
+        return;
+    }
     if value["missing"] == true {
         return pull::missing(s, &cache_path);
     }
@@ -743,47 +752,38 @@ pub(crate) fn saved_team_settings(s: &mut State, reply: Result<Value, String>) {
 /// Reads shown connector widgets again over what they show, without a loading state in between.
 /// Nothing is read while the window is hidden. Returns how soon it wants to run again.
 pub(crate) fn poll(s: &mut State, now: Instant, visible: bool) -> Option<Duration> {
-    let mut next = [
-        "github",
-        "team-github",
-        "calendar",
-        "team-calendar",
-        "notion",
-        "team-notion",
-    ]
-    .into_iter()
-    .filter_map(|kind| poll_one(s, kind, now, visible))
-    .min();
-    if visible && s.developer {
-        for kind in ["github", "team-github"] {
-            let shown = super::island_dock::shown_ids(s).iter().any(|id| {
-                !super::quota::frozen(s, id)
-                    && s.islands
-                        .iter()
-                        .any(|item| item["id"] == id.as_str() && item["kind"] == kind)
-            });
-            if shown {
-                let overview_wait = match s.dev_overview[slot(kind)].fetched_at {
-                    Some(at) if at + DEV_OVERVIEW_TTL > now => Some((at + DEV_OVERVIEW_TTL) - now),
-                    _ => {
-                        if sync_dev_overview(s, kind) {
-                            Some(Duration::ZERO)
-                        } else {
-                            Some(DEV_OVERVIEW_TTL)
-                        }
-                    }
-                };
-                next = match (next, overview_wait) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (a, b) => a.or(b),
-                };
-            }
+    let shown = shown_kinds(s, visible);
+    if !visible && shown.is_empty() {
+        s.connector_widgets.in_view = Default::default();
+        return None;
+    }
+    // Polling runs on the foreground frame path. Resolve the dock once across all six feeds.
+
+    let mut next = KINDS
+        .into_iter()
+        .filter_map(|(kind, ..)| poll_one(s, kind, now, shown.contains(&kind), visible))
+        .min();
+    if s.developer {
+        for kind in shown.into_iter().filter(|kind| app(kind) == "github") {
+            let fetched = s.dev_overview[slot(kind)].fetched_at;
+            let wait = match fetched {
+                Some(at) if at + DEV_OVERVIEW_TTL > now => (at + DEV_OVERVIEW_TTL) - now,
+                _ if sync_dev_overview(s, kind) => Duration::ZERO,
+                _ => DEV_OVERVIEW_TTL,
+            };
+            next = Some(next.map_or(wait, |d| d.min(wait)));
         }
     }
     next
 }
 
-fn poll_one(s: &mut State, kind: &str, now: Instant, visible: bool) -> Option<Duration> {
+fn poll_one(
+    s: &mut State,
+    kind: &str,
+    now: Instant,
+    pane_open: bool,
+    main_visible: bool,
+) -> Option<Duration> {
     let app_i = app_index(kind);
     let slot = slot(kind);
     let card_open = match app_i {
@@ -798,14 +798,7 @@ fn poll_one(s: &mut State, kind: &str, now: Instant, visible: bool) -> Option<Du
         }
         _ => false,
     };
-    let shown = visible
-        && (card_open
-            || super::island_dock::shown_ids(s).iter().any(|id| {
-                !super::quota::frozen(s, id)
-                    && s.islands
-                        .iter()
-                        .any(|item| item["id"] == id.as_str() && item["kind"] == kind)
-            }));
+    let shown = main_visible && card_open || pane_open;
     let back = shown && !s.connector_widgets.in_view[app_i][slot];
     s.connector_widgets.in_view[app_i][slot] = shown;
     if !shown {
@@ -983,26 +976,26 @@ fn row_of(title: &str, meta: &str, open: Option<&str>) -> Value {
 }
 
 fn needs_reauth(value: &Value) -> bool {
-    if matches!(value["status"].as_u64(), Some(401 | 403)) {
-        return true;
+    match value["status"].as_u64() {
+        Some(401) => true,
+        Some(403) | None => value["error"]
+            .as_str()
+            .is_some_and(notice::connector_auth_error),
+        _ => false,
     }
-    value["error"].as_str().is_some_and(|msg| {
-        let lower = msg.to_ascii_lowercase();
-        msg.contains("连接")
-            || msg.contains("授权")
-            || msg.contains("重新连接")
-            || msg.contains("重新验证")
-            || lower.contains("reconnect")
-            || lower.contains("unauthorized")
-            || lower.contains("reauth")
-    })
 }
 
-fn open_connections(s: &mut State, kind: &str) {
-    crate::view::market::sheet::open(s, crate::view::market::sheet::APPS);
-    if !team(kind) {
-        crate::view::panels::connections::select(s, Some(app(kind).to_owned()));
-    }
+fn reconnect_button(s: &State, k: &Kit, value: &Value, kind: &'static str) -> Option<El> {
+    use super::panels::connections;
+    (needs_reauth(value) && connections::can_reconnect(s, team(kind))).then(|| {
+        super::panels::small_primary(
+            k,
+            &format!("connector-reconnect-{kind}"),
+            "重新连接",
+            !s.ready || s.busy,
+            move |s| connections::reconnect(s, team(kind), Some(app(kind))),
+        )
+    })
 }
 
 /// What a read stands at: nothing yet, a failure with recovery buttons, or the reply.
@@ -1020,14 +1013,8 @@ fn reply<'a>(s: &'a State, k: &Kit, path: &str, kind: &'static str) -> Result<&'
                         move |s| manual_refresh(s, kind),
                     ),
                 );
-                if needs_reauth(value) {
-                    actions = actions.child(super::panels::small_primary(
-                        k,
-                        &format!("connector-reconnect-{kind}"),
-                        "重新连接",
-                        false,
-                        move |s| open_connections(s, kind),
-                    ));
+                if let Some(action) = reconnect_button(s, k, value, kind) {
+                    actions = actions.child(action);
                 }
                 Err(Box::new(
                     col()
@@ -1045,7 +1032,7 @@ fn reply<'a>(s: &'a State, k: &Kit, path: &str, kind: &'static str) -> Result<&'
 fn stale_banner(s: &State, k: &Kit, kind: &'static str) -> Option<El> {
     let app_i = app_index(kind);
     let idx = slot(kind);
-    let _error = s.connector_widgets.stale_error[app_i][idx].as_deref()?;
+    let error = s.connector_widgets.stale_error[app_i][idx].as_ref()?;
     Some(
         row()
             .key(format!("connector-stale-{kind}"))
@@ -1054,6 +1041,7 @@ fn stale_banner(s: &State, k: &Kit, kind: &'static str) -> Option<El> {
             .px(8.0)
             .py(4.0)
             .center_y()
+            .flex_wrap()
             .radius(crate::theme::radius::SM)
             .fill(crate::theme::tint(k))
             .role("status")
@@ -1076,7 +1064,8 @@ fn stale_banner(s: &State, k: &Kit, kind: &'static str) -> Option<El> {
                 "重试",
                 !s.ready,
                 move |s| manual_refresh(s, kind),
-            )),
+            ))
+            .children(reconnect_button(s, k, error, kind)),
     )
 }
 
@@ -2944,6 +2933,13 @@ mod tests {
 
     #[test]
     fn structured_errors_offer_retry_and_reconnect_only_when_auth_failed() {
+        assert!(!needs_reauth(&json!({"error":"连接失败，请稍后重试"})));
+        assert!(!needs_reauth(
+            &json!({"status":403,"error":"Access denied"})
+        ));
+        assert!(needs_reauth(
+            &json!({"status":403,"error":"应用权限不足，请重新连接并授予所需权限。"})
+        ));
         let mut s = State {
             ready: true,
             ..State::default()
@@ -3017,7 +3013,9 @@ mod tests {
         answer(&mut s, cal_path.clone(), Err("network down".into()));
         assert!(s.panel_cache[&cal_path]["error"].is_null());
         assert_eq!(
-            s.connector_widgets.stale_error[APP_CALENDAR][0].as_deref(),
+            s.connector_widgets.stale_error[APP_CALENDAR][0]
+                .as_ref()
+                .and_then(|value| value["error"].as_str()),
             Some("network down")
         );
 
@@ -3033,7 +3031,52 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("connector-stale-calendar").is_some());
         assert!(rt.find("connector-stale-retry-calendar").is_some());
+        assert!(rt.find("connector-reconnect-calendar").is_none());
+        rt.update(|s, _| {
+            s.connector_widgets.reading.insert(cal_path.clone());
+            answer(
+                s,
+                cal_path.clone(),
+                Ok(json!({"_connector_error":true, "status":401, "error":"Expired"})),
+            );
+        });
+        rt.frame(0.0);
+        assert!(rt.find("connector-reconnect-calendar").is_some());
         assert!(rt.find("connector-synced-calendar").is_none());
+    }
+
+    #[test]
+    fn collapsed_connectors_pause_and_shared_feeds_poll_once_per_scope() {
+        let mut s = State {
+            ready: true,
+            islands: vec![
+                json!({"id":"first","kind":"calendar"}),
+                json!({"id":"second","kind":"calendar"}),
+                json!({"id":"team","kind":"team-calendar"}),
+            ],
+            ..State::default()
+        };
+        s.island_dock.layout.columns =
+            vec![vec!["first".into(), "second".into()], vec!["team".into()]];
+        assert_eq!(shown_kinds(&s, true), vec!["calendar", "team-calendar"]);
+        let start = Instant::now();
+        s.connector_widgets.read_at[APP_CALENDAR] = [Some(start); 2];
+        s.connector_widgets.reading.clear();
+        s.actions.clear();
+        super::island_dock::collapse(&mut s);
+        let now = start + Duration::from_secs(600);
+        assert!(poll(&mut s, now, true).is_none());
+        assert!(s.actions.is_empty());
+        super::island_dock::fixture_show(&mut s, "first");
+        s.connector_widgets.reading.clear();
+        s.actions.clear();
+        assert_eq!(poll(&mut s, now, true), Some(Duration::ZERO));
+        assert_eq!(
+            s.connector_widgets.reading,
+            HashSet::from([CALENDAR.to_owned(), at("team-calendar", CALENDAR)])
+        );
+        assert!(poll(&mut s, now, false).is_none());
+        assert_eq!(s.connector_widgets.in_view[APP_CALENDAR], [false, false]);
     }
 
     #[test]

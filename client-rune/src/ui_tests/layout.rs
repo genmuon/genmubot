@@ -924,7 +924,8 @@ fn reading_further_up_offers_a_key_back_to_the_newest_message() {
     let mut rt = runtime(s, (1120.0, 780.0));
     assert!(rt.no("chat-latest"));
     let page = rect(&rt, "chat-scroll");
-    // The title floating over the top leaves the viewport beside it scrollable.
+    let header = rect(&rt, "chat-header");
+    assert!(page[1] >= header[1] + header[3] - 0.5);
     rt.wheel(page[0] + 40.0, page[1] + 4.0, 100_000.0);
     rt.frame(0.0);
     rt.frame(0.0);
@@ -936,6 +937,69 @@ fn reading_further_up_offers_a_key_back_to_the_newest_message() {
     }
     assert!(!rt.state.chat_away);
     assert!(rt.no("chat-latest"));
+}
+
+#[test]
+fn long_reply_contents_jump_to_prose_headings_and_skip_code() {
+    let mut s = state();
+    let body = format!(
+        "# First\n\n{}\n\n```txt\n# Literal\n```\n\n## Second\n\n{}",
+        "Example text. ".repeat(250),
+        "More text. ".repeat(250)
+    );
+    s.messages = vec![json!({"id":101, "role":"assistant", "text":body})];
+    let mut rt = runtime(s, (1120.0, 780.0));
+    let page = rect(&rt, "chat-scroll");
+    rt.wheel(page[0] + 40.0, page[1] + 4.0, 100_000.0);
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert!(rt.state.chat_away);
+    assert!(rt.no("jump-section-message-101-0"));
+    // A forced settle resets the wheel position. Tap the actual visible controls.
+    let (x, y) = rt.find("outline-alpha-message-101").unwrap();
+    assert!((page[1]..page[1] + page[3]).contains(&y));
+    tap(&mut rt, x, y);
+    let (x, y) = rt.find("jump-section-message-101-1").unwrap();
+    assert!((page[1]..page[1] + page[3]).contains(&y));
+    assert!(rt.no("jump-section-message-101-2"));
+    tap(&mut rt, x, y);
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    let target = rect(&rt, "section-message-101-1");
+    assert!(
+        (target[1] - rect(&rt, "chat-scroll")[1] - 8.0).abs() < 1.0,
+        "target={target:?}, viewport={:?}",
+        rect(&rt, "chat-scroll")
+    );
+}
+
+#[test]
+fn switching_bots_restores_a_reading_anchor_after_new_messages() {
+    let mut s = state();
+    s.messages = (1..=60)
+        .map(|i| json!({"id": i, "role":"assistant", "text": format!("Reply {i}")}))
+        .collect();
+    let mut messages = s.messages.clone();
+    let mut rt = runtime(s, (1120.0, 780.0));
+    rt.update(|_, tx| tx.scroll_key_to("message-15", -8.0));
+    for _ in 0..5 {
+        rt.frame(0.0);
+    }
+    let y = rect(&rt, "message-15")[1];
+    assert!(rt.state.chat_away);
+    rt.upd(|s| s.select_bot("beta".into()));
+    assert!(!rt.state.chat_away);
+    messages.push(json!({"id": 61, "role":"assistant", "text": "New reply"}));
+    rt.upd(move |s| {
+        s.select_bot("alpha".into());
+        s.replace_messages(messages);
+    });
+    for _ in 0..5 {
+        rt.frame(0.0);
+    }
+    assert!(rt.state.chat_away);
+    assert!((rect(&rt, "message-15")[1] - y).abs() < 1.0);
 }
 
 #[test]

@@ -2093,6 +2093,66 @@ fn older_server_can_continue_plain_drafts_and_preserves_formatted_mailbox_drafts
 }
 
 #[test]
+fn space_files_stay_in_the_selected_draft_and_recheck_the_account_before_reading() {
+    let mut state = state();
+    state
+        .mailbox_mut()
+        .unwrap()
+        .status
+        .as_mut()
+        .unwrap()
+        .attachments = true;
+    state.drafts.insert("mail-1".into(), Compose::new(draft()));
+    state.ui.writing = true;
+    for _ in 0..2 {
+        state.attach_space_file("company/guide.txt".into(), "guide.txt".into(), 3);
+    }
+    assert_eq!(state.compose().unwrap().files.len(), 1);
+    let draft = state.compose().unwrap().data();
+    let mut current = status();
+    current["attachments"] = json!(true);
+    let action = || MailAction::Send {
+        scope: scope(),
+        draft: draft.clone(),
+        revision: 1,
+    };
+    let t = Fake::new();
+    let mut changed = current.clone();
+    changed["address"] = json!("other@example.invalid");
+    t.reply("GET", "/mail/mail-1/status", changed);
+    assert!(execute(&t, action()).is_err());
+    assert_eq!(t.calls.borrow().len(), 1);
+
+    let t = Fake::new();
+    t.reply("GET", "/mail/mail-1/status", current.clone());
+    t.bytes.borrow_mut().push_back(vec![1]);
+    assert!(matches!(
+        execute(&t, action()),
+        Ok(Outcome::DraftNotSubmitted {
+            was_uncertain: false,
+            ..
+        })
+    ));
+    assert_eq!(t.calls.borrow().len(), 2);
+
+    let t = Fake::new();
+    t.reply("GET", "/mail/mail-1/status", current);
+    t.bytes.borrow_mut().push_back(vec![1, 2, 3]);
+    t.reply(
+        "POST",
+        "/mail/mail-1/send?folder=%E6%94%B6%E4%BB%B6%26%E7%AE%B1",
+        json!({"sent":true}),
+    );
+    execute(&t, action()).unwrap();
+    let calls = t.calls.borrow();
+    assert_eq!(calls[1].1, "/team/space/file?path=guide.txt");
+    assert_eq!(
+        calls[2].2["attachments"],
+        json!([{"name":"guide.txt","data":"AQID"}])
+    );
+}
+
+#[test]
 fn attached_files_go_with_the_letter_and_stay_within_the_limits() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("报告.bin");
@@ -2174,17 +2234,20 @@ fn attached_files_go_with_the_letter_and_stay_within_the_limits() {
     std::fs::remove_file(&file).unwrap();
     let t = Fake::new();
     t.reply("GET", "/mail/mail-1/status", current);
-    assert!(
+    assert!(matches!(
         execute(
             &t,
             MailAction::Send {
                 scope: scope(),
                 draft,
-                revision: 1,
-            },
-        )
-        .is_err()
-    );
+                revision: 1
+            }
+        ),
+        Ok(Outcome::DraftNotSubmitted {
+            was_uncertain: false,
+            ..
+        })
+    ));
     assert_eq!(t.calls.borrow().len(), 1);
 }
 

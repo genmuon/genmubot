@@ -2984,14 +2984,7 @@ fn item_row(s: &State, k: &Kit, item: &Value, writable: bool) -> El {
     )
     .on_press(move |s: &mut State| press(s, &target));
     if !phone && item["fixed"] != true {
-        line = carry(
-            line,
-            &path,
-            item["name"].as_str().unwrap_or_default(),
-            title(item),
-            mark(item),
-            kind == "folder",
-        );
+        line = carry(line, item, s.space.session);
     }
     if actions_or_save {
         let target = item.clone();
@@ -3000,10 +2993,14 @@ fn item_row(s: &State, k: &Kit, item: &Value, writable: bool) -> El {
     line
 }
 
-/// A file's row dragged onto the chat adds the file there, as a letter does; a folder's adds
-/// one zip of it.
-fn carry(line: El, path: &str, name: &str, shown: String, icon: marks::Mark, folder: bool) -> El {
-    let (drawn, path, name) = (path.to_owned(), path.to_owned(), name.to_owned());
+/// A row can add a file to the current mailbox draft or to chat. Only chat accepts folders.
+fn carry(line: El, item: &Value, session: Option<u32>) -> El {
+    let path = item["path"].as_str().unwrap_or_default().to_owned();
+    let drawn = path.clone();
+    let name = item["name"].as_str().unwrap_or_default().to_owned();
+    let (shown, icon) = (title(item), mark(item));
+    let folder = item["kind"] == "folder";
+    let size = item["size"].as_u64();
     line.on_drawn_layout_tx(move |s: &mut State, rect, tx| {
         if s.space.rows.len() >= MAX_SPACE_ROWS && !s.space.rows.contains_key(&drawn) {
             s.space.rows.clear();
@@ -3030,11 +3027,24 @@ fn carry(line: El, path: &str, name: &str, shown: String, icon: marks::Mark, fol
             }
             rune::Phase::Up => {
                 let carried = s.space.carried.take().is_some();
-                if carried
-                    && !d.cancelled()
-                    && at.is_some_and(|at| super::island_dock::over_chat(s, at))
-                {
+                if !carried || d.cancelled() || super::island_dock::detached(s, BOOKMARK) {
+                    return;
+                }
+                let Some(at) = at else {
+                    return;
+                };
+                if super::island_dock::over_chat(s, at) {
                     to_chat(s, &path, if folder { &shown } else { &name }, folder);
+                } else if !folder
+                    && can_talk_about(&path)
+                    && session == s.space.session
+                    && session == s.backend_session
+                    && let Some(size) = size
+                    && let Some(id) = super::island_dock::mail_at(s, at).map(str::to_owned)
+                {
+                    super::mail::drop_into_draft(s, &id, |mail| {
+                        mail.attach_space_file(path.clone(), name.clone(), size)
+                    });
                 }
             }
         }
@@ -4719,6 +4729,35 @@ mod tests {
             Ok(answered("/team/space", table))
         ));
         assert_eq!(s.space_shown().as_deref(), Some("company/销售/客户.table"));
+    }
+
+    #[test]
+    fn dragging_a_space_file_to_a_mailbox_stages_a_reference_without_sending() {
+        let mut rt = shelf((1180.0, 800.0));
+        rt.update(|s, _| {
+            crate::fixtures::mail_inbox(s);
+            fixture(s, "mine");
+            s.mail.session = s.backend_session;
+            s.island_dock.layout.columns = vec![vec![BOOKMARK.into()], vec!["fixture-mail".into()]];
+        });
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let from = rt.find("space-item-mine/合同.docx").unwrap();
+        let to = rt.find("mail-message-0").unwrap();
+        rt.pointer_down(from.0, from.1);
+        rt.pointer_move(from.0 + 40.0, from.1 + 20.0);
+        rt.frame(0.0);
+        rt.pointer_move(to.0, to.1);
+        rt.frame(0.0);
+        rt.pointer_up(to.0, to.1);
+        rt.frame(0.0);
+        assert_eq!(rt.state.mail.card.as_deref(), Some("fixture-mail"));
+        let draft = rt.state.mail.compose().unwrap();
+        assert_eq!(draft.files.len(), 1);
+        assert_eq!(draft.files[0].name, "合同.docx");
+        assert!(rt.state.mail.actions.is_empty());
+        assert!(!rt.state.attachment_busy());
     }
 
     #[test]

@@ -236,21 +236,27 @@ fn computer_name(name: &str, online: bool) -> String {
 /// one.
 pub fn computer_select(s: &State, k: &Kit) -> Option<El> {
     let others = work_computers(s);
-    if others.is_empty() {
+    if !s.moves_bots() || (others.is_empty() && s.providers_computer.is_none()) {
         return None;
     }
-    let current = s
-        .providers_computer
-        .as_ref()
-        .and_then(|chosen| others.iter().position(|(id, ..)| id == chosen))
-        .map_or(0, |at| at + 1);
-    let names = std::iter::once(tr("主服务器"))
+    let mut names: Vec<_> = std::iter::once(tr("主服务器"))
         .chain(
             others
                 .iter()
                 .map(|(_, name, online)| computer_name(name, *online)),
         )
         .collect();
+    // A failed turn can open a node before /computers responds. Show its own
+    // identity until we know the name, never the primary's label or a guessed status.
+    let current = s.providers_computer.as_ref().map_or(0, |chosen| {
+        others.iter().position(|(id, ..)| id == chosen).map_or_else(
+            || {
+                names.push(chosen.clone());
+                names.len() - 1
+            },
+            |at| at + 1,
+        )
+    });
     // The list is `computer_menu`'s, for its dots; the key only opens it. Wrapped, so a title row
     // that grows its tools to push them right (the company card's) can: the key itself stops
     // at its widest.
@@ -370,6 +376,18 @@ fn refresh_key(s: &State, k: &Kit) -> Option<El> {
         )
         .help(tr("刷新"))
     })
+}
+
+/// Chat and the model picker must show the catalogue of the Bot's execution node.
+pub(in crate::view) fn open_on(s: &mut State, computer: Option<String>, source: Option<&str>) {
+    clear_node_edits(s);
+    s.providers_computer = computer;
+    s.edits.remove("providers-open");
+    if let Some(id) = source.filter(|id| !id.is_empty() && *id != "new") {
+        s.edits.insert("providers-open".into(), TextEdit::new(id));
+    }
+    let path = s.providers_page();
+    super::open(s, "providers", Some(&path));
 }
 
 fn choose_computer(s: &mut State, computer: Option<String>) {

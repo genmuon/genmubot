@@ -15,7 +15,7 @@ use std::{
 mod nodes;
 #[cfg(test)]
 mod tests;
-pub(super) use nodes::{carried, overlays};
+pub(super) use nodes::{carried, overlays, overlays_for};
 
 /// A fenced block in a Bot's reply with this language is drawn as a card of widget parts.
 pub(crate) const REPLY_CARD: &str = "genmubot-card";
@@ -266,6 +266,31 @@ struct Ask {
 }
 
 impl Live {
+    fn busy(&self) -> bool {
+        self.loading
+            || self.sending
+            || self.reloading_data.is_some()
+            || !self.fetching.is_empty()
+            || (self.widget.is_none() && self.error.is_none())
+            || self.fetched.values().any(|done| !done)
+    }
+
+    // A temporary collapse pauses idle panes. In-flight replies still require a visible run,
+    // so a pane waiting for one must be reopened instead of resuming a stale loading state.
+    fn can_pause(&self, s: &State, id: &str) -> bool {
+        super::island_dock::parked(s, id)
+            && !self.busy()
+            && self.run.session == s.widgets.session
+            && !super::quota::frozen(s, id)
+            && island(s, id).is_some_and(|item| {
+                is_widget(item)
+                    && item["version"] == self.run.version
+                    && item["manifest"] == self.manifest
+                    && item["bot_id"].as_str() == self.bot_id.as_deref()
+                    && readable(item, self)
+            })
+    }
+
     fn new(run: Run, item: &Value) -> Self {
         Self {
             run,
@@ -675,9 +700,9 @@ pub(crate) fn poll(s: &mut State, now: Instant, visible: bool) -> Option<Duratio
     let gone: Vec<_> = s
         .widgets
         .live
-        .keys()
-        .filter(|id| !shown.contains(id))
-        .cloned()
+        .iter()
+        .filter(|(id, live)| !shown.contains(id) && !live.can_pause(s, id))
+        .map(|(id, _)| id.clone())
         .collect();
     for id in gone {
         // Saving lives outside Live, so closing neither loses B nor sends it alongside A.
@@ -705,6 +730,7 @@ pub(crate) fn poll(s: &mut State, now: Instant, visible: bool) -> Option<Duratio
             s.widgets.clear_hover(&id);
             s.widgets.live.insert(id.clone(), Live::new(run, &item));
         }
+        let visible = super::island_dock::foreground(s, &id, visible);
         let live = s.widgets.live.get_mut(&id).expect("shown run");
         if live.widget.is_none()
             && !live.loading
@@ -1309,14 +1335,8 @@ pub fn pump(s: &mut State, tx: &mut rune::Tx) -> bool {
             finish(s, job, result);
         }
     });
-    let busy = s.widgets.live.values().any(|live| {
-        live.loading
-            || live.sending
-            || live.reloading_data.is_some()
-            || !live.fetching.is_empty()
-            || (live.widget.is_none() && live.error.is_none())
-            || live.fetched.values().any(|done| !done)
-    }) || !s.widgets.saves.is_empty()
+    let busy = s.widgets.live.values().any(Live::busy)
+        || !s.widgets.saves.is_empty()
         || !s.widgets.jobs.is_empty();
     let wake = match (wake, busy) {
         (Some(wake), true) => Some(wake.min(Duration::from_millis(100))),

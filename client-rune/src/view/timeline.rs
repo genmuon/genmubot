@@ -75,7 +75,7 @@ fn system_note(s: &State, message: &Value, k: &Kit) -> El {
             );
         }
         let body = message["text"].as_str().unwrap_or("");
-        return reply_warning(
+        let warning = reply_warning(
             k,
             text(body)
                 .key("system-notice")
@@ -86,6 +86,20 @@ fn system_note(s: &State, message: &Value, k: &Kit) -> El {
                 .selectable(true),
             true,
         );
+        if message["execution_permission"] == true
+            && let Some(id) = s.selected.as_deref()
+            && let Some(bot) = s.bots.iter().find(|bot| bot["id"] == id)
+            && let Some(action) =
+                super::notice::recovery_button(s, k, body, Some(bot), Some(message))
+        {
+            return row()
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .child(warning)
+                .child(action);
+        }
+        return warning;
     }
     let origin = message["origin"].as_str().unwrap_or("");
     if origin == "compact" {
@@ -817,6 +831,7 @@ pub(super) fn message_row_indexed(
         content = content.child(large(body, k));
     } else if let Some(parts) = m["parts"].as_array() {
         for (index, part) in parts.iter().enumerate() {
+            let part_key = crate::presentation::message_key(part, index);
             let mut words = super::markdown::reply(
                 s,
                 part["text"].as_str().unwrap_or(""),
@@ -824,8 +839,9 @@ pub(super) fn message_row_indexed(
                 k,
                 m["speaker"].as_str(),
                 cat_actions,
+                Some(&part_key),
             )
-            .key(crate::presentation::message_key(part, index));
+            .key(part_key);
             if highlighted_part == Some(index) {
                 words = highlight_search_match(words, k);
             }
@@ -847,7 +863,8 @@ pub(super) fn message_row_indexed(
             let flag = format!("error-details-open-{task}-{i}");
             let open = s.edits.contains_key(&flag);
             let toggle_flag = flag.clone();
-            let details = super::markdown::reply(s, body, false, k, m["speaker"].as_str(), false);
+            let details =
+                super::markdown::reply(s, body, false, k, m["speaker"].as_str(), false, None);
             let summary = col()
                 .w_full()
                 .gap(6.0)
@@ -881,6 +898,7 @@ pub(super) fn message_row_indexed(
                 k,
                 m["speaker"].as_str(),
                 cat_actions,
+                Some(&s.message_key_at(i)),
             );
             // A run that stopped early says so behind a warning mark.
             content = content.child(reply_warning(
@@ -900,7 +918,7 @@ pub(super) fn message_row_indexed(
         content = content.child(file_card(s, file, k, 320.0));
     }
     if let Some(note) = m["end_note"].as_str() {
-        let words = super::markdown::reply(s, note, false, k, m["speaker"].as_str(), false);
+        let words = super::markdown::reply(s, note, false, k, m["speaker"].as_str(), false, None);
         content = content.child(reply_warning(k, words, m["failed"] == true));
     }
     if m["failed"] == true {
@@ -928,31 +946,11 @@ pub(super) fn message_row_indexed(
             .filter(|t| !t.trim().is_empty())
             .or_else(|| m["text"].as_str())
             .unwrap_or("");
-        let looks_like_model_error = error_text.contains("模型")
-            || error_text.contains("API Key")
-            || error_text.contains("model")
-            || error_text.contains("provider")
-            || error_text.contains("Cannot launch")
-            || error_text.contains("未安装");
-        let setup_models = (!user
-            && looks_like_model_error
-            && (s.team().is_none() || s.hooks.navigation().manages_company_providers(s)))
-        .then(|| {
-            let setup_key = if task.is_empty() {
-                "open-models-failed".to_owned()
-            } else {
-                format!("open-models-error-{task}")
-            };
-            button_off(
-                setup_key,
-                tr("配置模型供应商"),
-                k,
-                !s.ready || s.busy,
-                |s| {
-                    super::panels::open(s, "providers", Some("/providers"));
-                },
-            )
-        });
+        let setup_models = if user {
+            None
+        } else {
+            super::notice::recovery_button(s, k, error_text, speaker.or(bot), Some(m))
+        };
         let ask_cat = (!user
             && bot.is_none_or(|b| b["special"] != "cat")
             && speaker.is_none_or(|b| b["special"] != "cat")

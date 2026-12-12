@@ -74,8 +74,9 @@ pub struct DetailsState {
     pub errors: HashMap<String, String>,
     pub next_poll: Option<Instant>,
     pub(super) repos_open: bool,
-    access_filter: access::AccessFilter,
-    grants_collapsed: Option<bool>,
+    access_page: access::Page,
+    access_scroll: rune::Live<f32>,
+    grants_collapsed: bool,
     connectors_expanded: bool,
     open_tool_grant: Option<(String, String)>,
     backgrounds: background::Cache,
@@ -99,8 +100,9 @@ impl Default for DetailsState {
             errors: HashMap::new(),
             next_poll: None,
             repos_open: false,
-            access_filter: access::AccessFilter::All,
-            grants_collapsed: None,
+            access_page: access::Page::Home,
+            access_scroll: rune::Live::new(0.0),
+            grants_collapsed: false,
             connectors_expanded: false,
             open_tool_grant: None,
             backgrounds: Default::default(),
@@ -214,8 +216,9 @@ pub(super) fn showing(s: &State) -> bool {
     }
 }
 fn reset_access_view(s: &mut State) {
-    s.bot_details.access_filter = access::AccessFilter::All;
-    s.bot_details.grants_collapsed = None;
+    s.bot_details.access_page = access::Page::Home;
+    s.bot_details.access_scroll = rune::Live::new(0.0);
+    s.bot_details.grants_collapsed = false;
     s.bot_details.connectors_expanded = false;
 }
 /// Leaves a page: what it asked and its half-made connections go with it.
@@ -225,6 +228,43 @@ fn leave(s: &mut State) {
     reset_access_view(s);
     channels::reset(s);
 }
+pub(super) fn page_title(s: &State, tab: Tab) -> String {
+    tr(if tab == Tab::Access {
+        s.bot_details.access_page.title()
+    } else {
+        label(tab)
+    })
+}
+
+pub(super) fn track_access_scroll(s: &State, scroll: El) -> El {
+    if s.bot_details.tab == Some(Tab::Access) && s.bot_details.access_page == access::Page::Home {
+        let saved = s.bot_details.access_scroll.clone();
+        scroll.on_scroll_offset(move |pos| {
+            saved.set(pos.offset[1]);
+        })
+    } else {
+        scroll
+    }
+}
+
+pub(super) fn go_back(s: &mut State, tx: &mut Tx) {
+    if s.bot_details.tab == Some(Tab::Access) && s.bot_details.access_page != access::Page::Home {
+        s.edits.remove(crate::view::SELECT_OPEN);
+        s.bot_details.access_page = access::Page::Home;
+        s.bot_details.open_tool_grant = None;
+        s.bot_details.repos_open = false;
+        channels::reset(s);
+        tx.scroll_to_instant(
+            access::scroll_key(s),
+            0.0,
+            s.bot_details.access_scroll.get(),
+        );
+    } else {
+        back(s);
+    }
+    tx.instant();
+}
+
 /// Back to the list of pages.
 pub(super) fn back(s: &mut State) {
     s.bot_details.tab = None;
@@ -304,7 +344,7 @@ fn request(s: &mut State, action: BotAction, resource: Resource) {
         queue(s, action);
     }
 }
-fn select_tab(s: &mut State, tab: Tab) {
+pub(super) fn select_tab(s: &mut State, tab: Tab) {
     if s.bot_details.tab != Some(tab) {
         channels::reset(s);
     }
@@ -334,7 +374,10 @@ fn select_tab(s: &mut State, tab: Tab) {
                 s.bot_details.errors.remove(&path);
                 s.dispatch(Action::ReadPanel(path));
             }
-            if let Some(path) = crate::model::team_deployment_for(&found) {
+            if crate::capabilities::ssh_deployment(s)
+                && let Some(path) = crate::model::team_deployment_for(&found)
+            {
+                s.bot_details.errors.remove(&path);
                 s.panel_cache.remove(&path);
                 s.dispatch(Action::ReadPanel(path));
             }
@@ -616,10 +659,7 @@ pub fn panel(s: &State, k: &Kit) -> El {
         header = header.child(
             crate::theme::Button::new(tr("返回"))
                 .control_size(ControlSize::Small)
-                .on_press_tx(|s, tx| {
-                    back(s);
-                    tx.instant();
-                })
+                .on_press_tx(go_back)
                 .build(k)
                 .key("bot-details-back"),
         );
@@ -627,7 +667,7 @@ pub fn panel(s: &State, k: &Kit) -> El {
     header = header
         .child(
             text(match tab {
-                Some(tab) => tr(label(tab)),
+                Some(tab) => page_title(s, tab),
                 None => bot["name"].as_str().unwrap_or("Bot").to_owned(),
             })
             .key("bot-details-page-title")
@@ -659,7 +699,7 @@ pub fn panel(s: &State, k: &Kit) -> El {
             stick_bottom: false,
         });
     let content = if tab == Tab::Access {
-        content
+        track_access_scroll(s, content)
     } else {
         content.instant_changes()
     };
@@ -1690,28 +1730,28 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
             }
         }
         Some(Tab::Access) => {
-            let current = s
-                .bots
-                .iter()
-                .find(|item| item["id"].as_str() == Some(&bot))
-                .cloned()
-                .unwrap_or(Value::Null);
-            if current.get("members").is_none() {
-                request(
+            // Snapshot the overview on entry. Only the visible detail needs live refresh.
+            let Some(current) = s.bots.iter().find(|item| item["id"] == bot) else {
+                return changed;
+            };
+            match s.bot_details.access_page {
+                access::Page::Processes if current.get("members").is_none() => request(
                     s,
                     BotAction::ReadProcesses { bot: bot.clone() },
-                    Resource::Processes(bot.clone()),
-                );
-            }
-            if channels::supported(&current) {
-                channels::read(s, &bot);
-            }
-            if current["computer_use"] == true
-                || (s.team().is_some()
-                    && !current["team"].is_object()
-                    && access::moves(s, &current))
-            {
-                request(s, BotAction::ReadComputers { bot }, Resource::Computers);
+                    Resource::Processes(bot),
+                ),
+                access::Page::Channels if channels::supported(current) => channels::read(s, &bot),
+                access::Page::Computer if current["computer_use"] == true => {
+                    request(s, BotAction::ReadComputers { bot }, Resource::Computers)
+                }
+                access::Page::Node if access::moves(s, current) => {
+                    if current["team"].is_object() {
+                        s.dispatch(Action::ReadPanel(crate::model::computers_for(current)));
+                    } else {
+                        request(s, BotAction::ReadComputers { bot }, Resource::Computers);
+                    }
+                }
+                _ => {}
             }
         }
         _ => {}

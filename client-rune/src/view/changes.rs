@@ -1223,8 +1223,13 @@ fn list_with(s: &State, m: &Value, k: &Kit, prefix: &str) -> El {
         .filter(|checks| !checks.is_empty())
     {
         list = list.child(section(k, &tr("检查结果")));
-        for (index, item) in checks.iter().enumerate() {
-            list = list.child(check(k, format!("{key}-check-{index}"), item));
+        if s.developer {
+            for (index, item) in checks.iter().enumerate() {
+                list = list.child(check(k, format!("{key}-check-{index}"), item));
+            }
+        } else {
+            let status = failed_checks(result).unwrap_or_else(|| tr("检查通过"));
+            list = list.child(ci_line(k, &status));
         }
     }
     list
@@ -1262,8 +1267,33 @@ fn total(k: &Kit, m: &Value) -> El {
     super::diff::counts(k, added, removed)
 }
 
-/// The run's changes as this mode shows them. Outside developer mode no files, diffs or checks:
-/// only what it delivered and its PRs, as Run results, and nothing when there are none.
+/// Fold retries by exact command only in the summary. Developer details keep every execution.
+fn latest_checks(result: &Value) -> impl Iterator<Item = bool> + '_ {
+    let mut seen = HashSet::new();
+    result["checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .rev()
+        .filter_map(move |check| {
+            let passed = check["passed"].as_bool()?;
+            if let Some(cmd) = check["command"].as_str()
+                && super::run_steps::can_identify_retry(cmd)
+                && !seen.insert(cmd)
+            {
+                return None;
+            }
+            Some(passed)
+        })
+}
+
+fn failed_checks(result: &Value) -> Option<String> {
+    let failures = latest_checks(result).filter(|passed| !passed).count();
+    (failures > 0)
+        .then(|| genmubot_client_core::i18n::t("{0} 项检查未通过", &[&failures.to_string()]))
+}
+
+/// Outside developer mode show deliverables, PRs and outcomes without commands or local paths.
 pub(super) fn shown<'a>(s: &State, m: &'a Value) -> Option<std::borrow::Cow<'a, Value>> {
     if s.developer {
         return Some(std::borrow::Cow::Borrowed(m));
@@ -1274,10 +1304,13 @@ pub(super) fn shown<'a>(s: &State, m: &'a Value) -> Option<std::borrow::Cow<'a, 
             .as_array()
             .is_some_and(|items| !items.is_empty())
     };
-    (some("delivered") || some("pulls")).then(|| {
+    let checks: Vec<_> = latest_checks(result)
+        .map(|passed| serde_json::json!({"passed":passed}))
+        .collect();
+    (some("delivered") || some("pulls") || !checks.is_empty()).then(|| {
         std::borrow::Cow::Owned(serde_json::json!({
             "task_id": m["task_id"],
-            "result": {"delivered": result["delivered"], "pulls": result["pulls"]},
+            "result": {"delivered": result["delivered"], "pulls": result["pulls"], "checks":checks},
         }))
     })
 }
@@ -1420,14 +1453,7 @@ pub(super) fn line(s: &State, m: &Value, k: &Kit) -> (El, Option<El>) {
     let opened = open(s, &key);
     let has_files = m["files"].as_array().is_some_and(|files| !files.is_empty());
     let title = title(m);
-    let failures = m["result"]["checks"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|check| check["passed"] == false)
-        .count();
-    let failed = (failures > 0)
-        .then(|| genmubot_client_core::i18n::t("{0} 项检查未通过", &[&failures.to_string()]));
+    let failed = failed_checks(&m["result"]);
     let label = failed
         .as_ref()
         .map_or_else(|| title.clone(), |failed| format!("{title} · {failed}"));
@@ -1528,6 +1554,36 @@ mod tests {
     use super::*;
     use rune::{Env, Runtime};
     use serde_json::json;
+
+    #[test]
+    fn checks_fold_retries_but_keep_all_attempts_inside_developer_details() {
+        let mut s = State {
+            developer: false,
+            ..State::default()
+        };
+        let change = json!({"task_id":"t", "result":{"checks":[
+            {"command":"cargo test","passed":false},
+            {"command":"cargo check","passed":false},
+            {"command":"cargo test","passed":true}
+        ]}});
+        let compact = shown(&s, &change).unwrap();
+        assert_eq!(
+            latest_checks(&compact["result"])
+                .filter(|passed| !passed)
+                .count(),
+            1
+        );
+        assert!(!compact.to_string().contains("cargo"));
+        s.developer = true;
+        let full = shown(&s, &change).unwrap();
+        assert_eq!(
+            latest_checks(&full["result"])
+                .filter(|passed| !passed)
+                .count(),
+            1
+        );
+        assert_eq!(full["result"]["checks"].as_array().unwrap().len(), 3);
+    }
 
     #[test]
     fn github_preview_click_opens_only_a_freshly_approved_link_for_the_same_revision() {

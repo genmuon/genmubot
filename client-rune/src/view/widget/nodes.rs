@@ -460,7 +460,8 @@ fn carry(cx: &Cx, body: El, path: &str, card: &Value, press: Option<u64>) -> El 
                     }
                     return;
                 }
-                if at.is_some_and(|point| super::super::island_dock::over_chat(s, point))
+                if !super::super::island_dock::detached(s, &id)
+                    && at.is_some_and(|point| super::super::island_dock::over_chat(s, point))
                     && island(s, &id)
                         .is_some_and(|item| !crate::view::connector_widget::read_only(item))
                 {
@@ -1141,6 +1142,10 @@ fn select(cx: &Cx, node: &Value, key: &str) -> El {
 
 /// The open widget select's list, mounted over the window as the app's other selects are.
 pub(in crate::view) fn overlays(s: &State, k: &Kit) -> Vec<El> {
+    overlays_for(s, k, None)
+}
+
+pub(in crate::view) fn overlays_for(s: &State, k: &Kit, owner: Option<&str>) -> Vec<El> {
     let Some((id, key)) = s
         .edits
         .get(super::super::SELECT_OPEN)
@@ -1149,6 +1154,11 @@ pub(in crate::view) fn overlays(s: &State, k: &Kit) -> Vec<El> {
     else {
         return Vec::new();
     };
+    if !super::super::island_dock::is_shown(s, id)
+        || owner != super::super::island_dock::detached(s, id).then_some(id)
+    {
+        return Vec::new();
+    }
     let Some(live) = s.widgets.live.get(id) else {
         return Vec::new();
     };

@@ -144,27 +144,44 @@ impl Layout {
             .collect();
     }
 
-    pub(super) fn shown(&self, space: Space) -> Vec<&[String]> {
+    /// Keep geometry untouched when the window contracts. Equal priorities keep the most
+    /// recent pane, preserving the phone's single-pane navigation.
+    pub(super) fn shown(
+        &self,
+        space: Space,
+        available: impl Fn(&str) -> bool,
+        priority: impl Fn(&str) -> u32,
+    ) -> Vec<Vec<&str>> {
         if space.beside == 0 {
             return self
                 .columns
-                .last()
-                .and_then(|column| column.last())
-                .map(|id| vec![std::slice::from_ref(id)])
+                .iter()
+                .flatten()
+                .map(String::as_str)
+                .filter(|id| available(id))
+                .max_by_key(|id| if space.narrow { 0 } else { priority(id) })
+                .map(|id| vec![vec![id]])
                 .unwrap_or_default();
         }
         self.columns
             .iter()
-            .map(|column| &column[column.len().saturating_sub(space.rows)..])
+            .filter_map(|column| {
+                let mut ids: Vec<_> = column
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|id| available(id))
+                    .collect();
+                while ids.len() > space.rows {
+                    let (at, _) = ids.iter().enumerate().min_by_key(|(_, id)| priority(id))?;
+                    ids.remove(at);
+                }
+                (!ids.is_empty()).then_some(ids)
+            })
             .collect()
     }
 
     pub(super) fn show(&mut self, id: &str, space: Space) {
-        if self
-            .shown(space)
-            .iter()
-            .any(|column| column.iter().any(|open| open == id))
-        {
+        if space.beside > 0 && self.columns.iter().flatten().any(|open| open == id) {
             return;
         }
         self.remove(id);
@@ -324,8 +341,8 @@ mod tests {
         let compact = Space::new(600.0, 760.0, 10.0, true);
         layout.show("one", desktop);
         layout.show("two", desktop);
-        assert_eq!(layout.shown(compact), vec![&["two".to_owned()][..]]);
-        assert_eq!(layout.shown(desktop).len(), 2);
+        assert_eq!(layout.shown(compact, |_| true, |_| 0), vec![vec!["two"]]);
+        assert_eq!(layout.shown(desktop, |_| true, |_| 0).len(), 2);
         layout.show("one", compact);
         assert_eq!(layout.columns, vec![vec!["one"]]);
     }

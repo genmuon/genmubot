@@ -991,7 +991,7 @@ fn saved(state: &State) -> Value {
             && v.chars().count() <= 24_000
             && !crate::composition::protected_chat_text(v)
     });
-    json!({"selected":state.selected,"selectionCleared":state.selection_explicitly_cleared,"threadOf":state.thread_of,"drafts":drafts,"composerHeight":state.composer_height,"pending":state.pending,"islandOrder":state.island_dock.order,"foldedGroups":state.folded_groups,"dockColumns":state.island_dock.layout.columns,"dockPanel":state.island_dock.panel,"dockSecondWidth":state.island_dock.layout.second,"dockHeights":state.island_dock.layout.heights,"projectUpdateRepos":state.repositories.chosen,"projectUpdateCount":state.repositories.pr_count,"theme":if state.dark {"dark"}else{"light"},"language":state.language,"developerMode":if state.developer {"on"}else{"off"},"glassMode":state.glass_mode,"glassColors":state.glass_colors,"glassSolid":state.glass_solid,"glassClay":state.glass_clay,"glassTint":state.glass_tint,"fontSize":state.font_size,"uiSize":state.ui_size,"avatarsOwner":state.avatars_owner,"ownerBar":state.owner_bar,"usageEdgeHidden":state.usage_edge_hidden,"selectionBar":state.selection_bar,"usageNarrow":!state.usage.wide,"avatarsBot":state.avatars_bot,"notify":if state.notify {"on"}else{"off"},"notificationPreview":state.notification_preview,"send":state.send_key,"themeMode":state.theme_mode,"downloadFolder":state.download_folder})
+    json!({"selected":state.selected,"selectionCleared":state.selection_explicitly_cleared,"threadOf":state.thread_of,"drafts":drafts,"composerHeight":state.composer_height,"pending":state.pending,"islandOrder":state.island_dock.order,"foldedGroups":state.folded_groups,"dockColumns":state.island_dock.layout.columns,"dockLayouts":state.island_dock.layouts,"dockPanel":state.island_dock.panel,"dockSecondWidth":state.island_dock.layout.second,"dockHeights":state.island_dock.layout.heights,"projectUpdateRepos":state.repositories.chosen,"projectUpdateCount":state.repositories.pr_count,"theme":if state.dark {"dark"}else{"light"},"language":state.language,"developerMode":if state.developer {"on"}else{"off"},"glassMode":state.glass_mode,"glassColors":state.glass_colors,"glassSolid":state.glass_solid,"glassClay":state.glass_clay,"glassTint":state.glass_tint,"fontSize":state.font_size,"uiSize":state.ui_size,"avatarsOwner":state.avatars_owner,"ownerBar":state.owner_bar,"usageEdgeHidden":state.usage_edge_hidden,"selectionBar":state.selection_bar,"usageNarrow":!state.usage.wide,"avatarsBot":state.avatars_bot,"notify":if state.notify {"on"}else{"off"},"notificationPreview":state.notification_preview,"send":state.send_key,"themeMode":state.theme_mode,"downloadFolder":state.download_folder})
 }
 
 /// The look this device last drew, for screens shown before the primary answers (the startup
@@ -1166,6 +1166,7 @@ fn preferences_fingerprint(state: &State) -> (u64, u64) {
     state.island_dock.order.hash(&mut h);
     state.folded_groups.hash(&mut h);
     state.island_dock.layout.columns.hash(&mut h);
+    state.island_dock.layouts_revision.hash(&mut h);
     state.island_dock.panel.left.to_bits().hash(&mut h);
     state.island_dock.panel.right.to_bits().hash(&mut h);
     state.island_dock.panel.top.to_bits().hash(&mut h);
@@ -3647,6 +3648,7 @@ fn apply_session_reset(state: &mut State) -> bool {
     state.running = false;
     state.reset_chat_read();
     state.last_read_entries.clear();
+    state.chat_positions.clear();
     state.collapsed_code.clear();
     if state.snapshot_preview {
         state.chat_loading = false;
@@ -4696,7 +4698,10 @@ pub fn apply_panel(state: &mut State, path: String, value: Result<Value, String>
     if crate::model::development_readiness_read(&path) {
         state.bot_details.reading.remove(&path);
     }
-    if path.starts_with("/connectors?bot=") || crate::model::development_readiness_read(&path) {
+    if path.starts_with("/connectors?bot=")
+        || crate::model::team_deployment_read(&path)
+        || crate::model::development_readiness_read(&path)
+    {
         match &value {
             Ok(_) => state.bot_details.errors.remove(&path),
             Err(error) => {
@@ -5537,6 +5542,7 @@ fn apply_preferences(state: &mut State, session: u32, value: Value) -> bool {
         shared.extend(values.clone());
     }
     apply_shared_preferences(state, &shared);
+    state.island_dock.restore_layouts(&value["dockLayouts"]);
     state.drafts = value["drafts"]
         .as_object()
         .map(|m| {
@@ -5684,6 +5690,7 @@ fn reset_business_state(state: &mut State) {
     state.editing_turn = None;
     state.drafts.clear();
     state.last_read_entries.clear();
+    state.chat_positions.clear();
     state.collapsed_code.clear();
     state.draft_repositories.clear();
     state.pending.clear();

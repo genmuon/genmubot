@@ -906,6 +906,9 @@ fn a_run_s_time_and_steps_are_one_line_open_while_it_runs_and_folded_once_done()
         assert!(rt.shows("1 failed"));
         rt.tap_key("plan-task-1");
         assert!(step(&rt, 0).is_none());
+        assert!(rt.shows("正在处理 · 调用 github · 用时 1 分 12 秒 · 3 步 · 1 步失败"));
+        rt.upd(|s| s.messages[0]["activity"]["bots"] = json!([{"status":"waiting"}]));
+        assert!(rt.shows("等待用户处理 · 用时 1 分 12 秒 · 3 步 · 1 步失败"));
         rt.tap_key("plan-task-1");
         assert!(step(&rt, 0).is_some());
         // Done: the line folds by itself and opens again on a press.
@@ -1087,7 +1090,7 @@ fn a_bot_row_updates_its_subtitle_while_working() {
 }
 
 #[test]
-fn the_bot_list_keeps_the_message_as_its_subtitle_during_a_run() {
+fn bot_subtitles_prioritize_actions_and_scoped_progress_then_restore_messages() {
     let mut s = state();
     s.bots.truncate(1);
     s.bots[0]["last_message_preview"] = "最近发出的消息".into();
@@ -1095,11 +1098,23 @@ fn the_bot_list_keeps_the_message_as_its_subtitle_during_a_run() {
     s.bots[0]["working"] = true.into();
     s.bots[0]["last_failed"] = true.into();
     let mut rt = runtime(s, (1180.0, 800.0));
-    let shows = |rt: &Runtime<State>, content| {
+    let shows = |rt: &Runtime<State>, content: &str| {
         rt.elements()
             .iter()
             .any(|e| e.path.contains("/bot-alpha/") && e.text.as_deref() == Some(content))
     };
+    assert!(shows(&rt, "后台状态文字") && !shows(&rt, "最近发出的消息"));
+    rt.upd(|s| s.bots[0]["pending_actions"] = 1.into());
+    assert!(shows(
+        &rt,
+        &genmubot_client_core::i18n::t("{0} 项等你处理", &["1"])
+    ));
+    rt.upd(|s| {
+        s.bots[0]["pending_actions"] = 0.into();
+        s.bots[0]["team"] = json!({"role":"member"});
+    });
+    assert!(shows(&rt, &tr("工作中")) && !shows(&rt, "后台状态文字"));
+    rt.upd(|s| s.bots[0]["working"] = false.into());
     assert!(shows(&rt, "最近发出的消息") && !shows(&rt, "后台状态文字"));
     rt.upd(|s| s.bots[0]["last_message_preview"] = "".into());
     assert!(shows(&rt, &tr("还没有消息")));

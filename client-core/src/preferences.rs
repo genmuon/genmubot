@@ -15,6 +15,7 @@ const NAVIGATION_KEYS: &[&str] = &[
     "selectionCleared",
     "threadOf",
     "foldedGroups",
+    "dockLayouts",
     "usageNarrow",
     "selectionBar",
     "drafts",
@@ -335,7 +336,7 @@ mod tests {
         profile
             .save_navigation(
                 &a,
-                &serde_json::json!({"drafts":{"bot":"private-a"},"selected":"bot","selectionBar":["copy","bot:b"]}),
+                &serde_json::json!({"drafts":{"bot":"private-a"},"selected":"bot","selectionBar":["copy","bot:b"],"dockLayouts":{"writing":{"columns":[["bots"]]}}}),
             )
             .unwrap();
         let loaded = Preferences::load(Some(home.path())).unwrap();
@@ -343,6 +344,10 @@ mod tests {
         assert_eq!(
             loaded.navigation(&a)["selectionBar"],
             serde_json::json!(["copy", "bot:b"])
+        );
+        assert_eq!(
+            loaded.navigation(&a)["dockLayouts"]["writing"]["columns"][0][0],
+            "bots"
         );
         assert_eq!(loaded.navigation(&b), serde_json::json!({}));
         assert_eq!(loaded.navigation(&other_host), serde_json::json!({}));
@@ -582,7 +587,7 @@ mod tests {
             .is_err());
         profile.save_navigation(&scope, &navigation).unwrap();
         assert!(profile.navigation(&scope).get("composerHeight").is_none());
-        assert_eq!(NAVIGATION_KEYS.len(), 10);
+        assert_eq!(NAVIGATION_KEYS.len(), 11);
     }
 
     #[test]

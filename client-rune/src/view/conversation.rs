@@ -2553,7 +2553,6 @@ fn navigation_header(
     let header = col()
         .key("chat-header")
         .w_full()
-        .wheel_passes_below()
         .px(if narrow { 10.0 } else { 16.0 })
         .items_center()
         .gap(6.0)
@@ -2722,9 +2721,7 @@ pub(super) fn chat(
         .on_drawn_layout_tx(|s: &mut State, [_, y, _, _], tx| {
             s.chat_top = y;
             tx.live_only();
-        })
-        // The title floats over the messages: they start below it and scroll under its glass.
-        .child(el().key("chat-head-room").h(head_room));
+        });
     if let Some(before) = s.older {
         // A page can advance the cursor without producing a new visible bubble.
         let page = format!(
@@ -2867,6 +2864,28 @@ pub(super) fn chat(
         scroll = scroll.child(
             super::virtual_column()
                 .key("messages")
+                // A row anchor survives changes in earlier replies' heights.
+                .on_mount(|s: &mut State, tx| {
+                    if let Some((row, at)) = s.chat_positions.remove(&s.draft_key())
+                        && s.search.location.is_none()
+                        && s.search.highlight.is_none()
+                    {
+                        tx.scroll_key_to(row, at);
+                    }
+                    tx.live_only();
+                })
+                .on_drawn_layout_tx(|s: &mut State, _, tx| {
+                    if s.chat_away {
+                        let view = s.chat_view;
+                        tx.read_anchor("messages", move |s: &mut State, anchor, tx| {
+                            if view == s.chat_view && s.chat_away {
+                                s.chat_anchor = anchor;
+                            }
+                            tx.live_only();
+                        });
+                    }
+                    tx.live_only();
+                })
                 .role("log")
                 .label(tr("聊天记录"))
                 .w_full()
@@ -2915,7 +2934,7 @@ pub(super) fn chat(
     let composer = composer(s, k, narrow, width, height, sidebar_width);
     // Each Bot gets its own scroll viewport; the composer stays mounted across switches.
     let mut page = col()
-        .key(format!("chat-page-{bot_id}"))
+        .key(format!("chat-page-{}", s.draft_key()))
         .grow(1.0)
         .min_h(0.0)
         .transition(rune::Transition::none())
@@ -2949,8 +2968,9 @@ pub(super) fn chat(
             .key("chat-stage")
             .grow(1.0)
             .min_h(0.0)
-            .child(page)
-            .child(header.pin(Some(0.0), Some(0.0), Some(0.0), None)),
+            // Reserve the actual height of wrapped controls, including while reading older replies.
+            .child(col().key("chat-head-room").min_h(head_room).child(header))
+            .child(page),
     );
     if let Some(trouble) = offline_trouble(s) {
         surface = surface.child(
@@ -3800,7 +3820,7 @@ fn composer(s: &State, k: &Kit, narrow: bool, width: f32, height: f32, sidebar_w
         && !shown_in_attachment_banner(error)
     {
         zone = zone.child(
-            super::parts::toast(k, "error-toast", error, |s| s.error = None)
+            super::parts::problem_toast(s, k, "error-toast", error, |s| s.error = None)
                 .self_center()
                 .mb(6.0),
         );
@@ -4049,7 +4069,7 @@ fn setup_models_banner(k: &Kit, key: &str, button_key: &str) -> El {
                 .variant(rune_kit::ButtonVariant::Submit)
                 .control_size(rune_kit::ControlSize::Small)
                 .on_press(|s: &mut State| {
-                    super::panels::open(s, "providers", Some("/providers"));
+                    super::notice::open_bot_providers(s, None);
                 })
                 .build(k)
                 .key(button_key),
@@ -4513,22 +4533,20 @@ pub(super) fn task_summary_indexed(
     let default_open = running && s.developer;
     let open = expandable && default_open != s.edits.contains_key(&flag);
     let mut fields = Vec::new();
-    if running && (start.is_some() || !steps.is_empty()) {
+    if waiting {
+        fields.push(tr("等待用户处理"));
+    } else if running && (start.is_some() || !steps.is_empty()) {
         fields.push(tr("正在处理"));
-        if !s.developer
-            && !open
-            && let Some(activity) = super::run_steps::live_activity(steps)
-        {
+        if !open && let Some(activity) = super::run_steps::live_activity(steps) {
             fields.push(activity);
         }
-    } else if waiting {
-        fields.push(tr("等待用户处理"));
     }
     if let Some(elapsed) = elapsed {
         fields.push(t("用时 {0}", &[&duration(elapsed)]));
     }
     if !steps.is_empty() {
-        fields.push(super::run_steps::count(steps));
+        let completed = !live && !waiting && m["failed"] != true && m["end_note"].is_null();
+        fields.push(super::run_steps::count(steps, completed));
     }
     if fields.is_empty() && changes.is_none() && hidden_file_count.is_none() {
         return None;

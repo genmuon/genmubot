@@ -538,6 +538,16 @@ fn apply_owned(state: &mut MailState, scope: Option<&Scope>, kind: Kind, outcome
                 }
             }
         }
+        Outcome::DraftNotSubmitted {
+            revision,
+            was_uncertain,
+            error,
+        } => {
+            if let Some(draft) = state.compose_mut().filter(|d| d.revision == revision) {
+                draft.uncertain = was_uncertain;
+                state.ui.error = Some(error);
+            }
+        }
         Outcome::DraftFormatUnavailable {
             revision,
             was_uncertain,
@@ -1249,6 +1259,29 @@ mod tests {
             state.actions.pop_front(),
             Some(MailAction::Refresh { scope, .. }) if scope.island == "mail-2"
         ));
+    }
+
+    #[test]
+    fn attachment_read_failure_allows_retry_without_replaying_an_uncertain_send() {
+        let mut state = mailbox();
+        let mut draft = Compose::new(DraftData::default());
+        let revision = draft.revision;
+        draft.uncertain = true;
+        state.drafts.insert("mail-1".into(), draft);
+        for was_uncertain in [true, false] {
+            let result = reply(
+                &state,
+                Kind::Send(revision),
+                Ok(Outcome::DraftNotSubmitted {
+                    revision,
+                    was_uncertain,
+                    error: "file unavailable".into(),
+                }),
+            );
+            complete(&mut state, result);
+            assert_eq!(state.drafts["mail-1"].uncertain, was_uncertain);
+            assert_eq!(state.ui.error.as_deref(), Some("file unavailable"));
+        }
     }
 
     #[test]

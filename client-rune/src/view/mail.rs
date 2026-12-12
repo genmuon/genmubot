@@ -503,6 +503,46 @@ pub(crate) fn card(state: &State, k: &Kit) -> El {
         .children(foot(&view, k))
 }
 
+/// A drop opens the exact mailbox's draft. Sending and saving stay explicit actions.
+pub(super) fn drop_into_draft(s: &mut State, id: &str, attach: impl FnOnce(&mut MailState)) {
+    if !s.ready
+        || s.mail.session.is_none()
+        || s.mail.session != s.backend_session
+        || s.mail.busy
+        || s.mail.busy_for(id)
+        || s.mail.confirming()
+        || !super::island_dock::is_shown(s, id)
+        || super::quota::frozen(s, id)
+    {
+        return;
+    }
+    let Some(address) = s
+        .mail
+        .boxes
+        .get(id)
+        .filter(|b| !b.relogin && !b.needs_refresh)
+        .and_then(|b| b.status.as_ref())
+        .and_then(|st| st.address.as_ref())
+    else {
+        return;
+    };
+    if s.mail
+        .drafts
+        .get(id)
+        .is_some_and(|d| d.account.as_ref() != Some(address))
+    {
+        s.error = Some(tr("这份草稿属于另一个邮箱账号，请确认发件账号后再继续。"));
+        return;
+    }
+    if s.mail.current.as_deref() != Some(id) {
+        s.mail.cancel_assistant();
+    }
+    s.mail.activate(Some(id.to_owned()));
+    s.mail.start_compose();
+    attach(&mut s.mail);
+    open_card(s);
+}
+
 pub(super) fn widget(state: &State, k: &Kit, id: &str) -> El {
     let fallback = MailUi::default();
     let mut view = View::new(state, Some(id.to_owned()), false, &fallback);
@@ -521,8 +561,18 @@ pub(super) fn widget(state: &State, k: &Kit, id: &str) -> El {
         })
         .child(panel_body(&view, k).px(12.0).pt(4.0).pb(12.0));
     let body = super::parts::scrollbar(k, body);
+    let target = id.to_owned();
+    let scope = view.mail.scope();
     col()
         .key(format!("mail-widget-{id}"))
+        .on_drop_files(move |s: &mut State, files, _| {
+            if scope
+                .as_ref()
+                .is_some_and(|scope| s.mail.matches_account(scope))
+            {
+                drop_into_draft(s, &target, |mail| mail.attach(files.to_vec()));
+            }
+        })
         .w_full()
         .h_full()
         .min_h(0.0)
@@ -2954,7 +3004,10 @@ fn mail_row(s: &View<'_>, k: &Kit, item: &Summary) -> El {
                     return;
                 }
                 // The whole chat beside the dock takes the letter, as it takes a widget card.
-                if let Some(point) = at(s)
+                if !tx
+                    .window_key()
+                    .is_some_and(|key| key.starts_with("widget-"))
+                    && let Some(point) = at(s)
                     && super::island_dock::over_chat(s, point)
                 {
                     to_chat(s, reference.clone());

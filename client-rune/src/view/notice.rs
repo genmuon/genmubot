@@ -4,7 +4,9 @@ use std::cell::Cell;
 use rune::{El, row, text};
 use rune_kit::Kit;
 
-use crate::theme::font;
+use crate::model::State;
+use crate::theme::{font, tr};
+use serde_json::Value;
 
 thread_local! {
     static ASK_CAT: Cell<bool> = const { Cell::new(true) };
@@ -21,6 +23,210 @@ impl Drop for AskCatGuard {
 pub(super) fn scope_ask_cat(allowed: bool) -> AskCatGuard {
     let prev = ASK_CAT.with(|flag| flag.replace(allowed));
     AskCatGuard(prev)
+}
+
+// Errors may be fresh server text or an already localized ending in a saved turn.
+// Keep retries on the existing, explicitly retryable turn or the reconnect bar.
+fn mentions(message: &str, causes: &[&str]) -> bool {
+    let matches = |pattern: &str| match pattern.split_once("{0}") {
+        Some((before, after)) => message
+            .split_once(before)
+            .is_some_and(|(_, rest)| rest.contains(after)),
+        None => message.contains(pattern),
+    };
+    causes
+        .iter()
+        .any(|&key| matches(key) || matches(&genmubot_client_core::i18n::t_server(key)))
+}
+
+const TEAM_GITHUB: &[&str] = &[
+    "请重新连接团队 GitHub，单独授权团队仓库",
+    "GitHub 安装已不可用，请重新连接团队 GitHub。",
+];
+const PERSONAL_GITHUB: &[&str] = &["请重新连接个人 GitHub，单独授权个人仓库"];
+
+pub(super) fn connector_auth_error(message: &str) -> bool {
+    mentions(message, TEAM_GITHUB)
+        || mentions(message, PERSONAL_GITHUB)
+        || mentions(
+            message,
+            &[
+                "连接授权已过期，请重新连接这个应用。",
+                "应用权限不足，请重新连接并授予所需权限。",
+                "授权已过期，请重新连接。",
+            ],
+        )
+}
+
+fn provider_setup_error(message: &str) -> bool {
+    message.starts_with("Cannot launch ")
+        || mentions(
+            message,
+            &[
+                "这个模型的程序还没装好，到设置的模型页安装",
+                "模型登录已失效，到设置的模型页重新登录",
+                "模型供应商拒绝了这次请求，到设置的模型供应商页检查 API Key 和模型",
+                "请在「模型供应商」里这台 Mac 的分页登录对应 CLI，然后重试。",
+                "请在「模型供应商」开启「用于团队」并至少开放一个模型",
+                "请先在设置中配置至少一个模型或 CLI",
+                "该节点尚未配置这个供应商的 API Key",
+                "还没给 {0} 填 API Key，到设置的模型供应商页填上再发消息",
+                "这个 API Key 被拒绝了",
+                "公司的 API Key 无效",
+                "读不到公司的 API Key",
+                "这个 CLI 还没有安装",
+                "请先安装这个 CLI",
+                "本机 Claude Code 版本过旧，不支持当前模型。请到「设置 › 模型供应商」升级 Claude Code，或在终端运行 claude update 后重试。",
+            ],
+        )
+}
+
+fn manages_providers(s: &State) -> bool {
+    s.team().is_none() || s.hooks.navigation().manages_company_providers(s)
+}
+
+fn source(setting: &Value) -> Option<&str> {
+    setting["vendor"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .or_else(|| setting["provider"].as_str())
+}
+
+pub(super) fn open_bot_providers(s: &mut State, target: Option<(&str, Option<&str>)>) {
+    if !manages_providers(s) {
+        return;
+    }
+    let Some(bot) = super::panels::extras::model_target(s, target.map(|(id, _)| id)) else {
+        return;
+    };
+    let computer = bot["computer"].as_str().map(str::to_owned);
+    let provider = target.and_then(|(_, run)| run).or_else(|| source(&bot));
+    super::panels::providers::open_on(s, computer, provider);
+}
+
+pub(super) fn recovery_button(
+    s: &State,
+    k: &Kit,
+    message: &str,
+    bot: Option<&Value>,
+    turn: Option<&Value>,
+) -> Option<El> {
+    let bot = bot?;
+    let id = bot["id"].as_str()?;
+    let task = turn.map_or("toast", |m| m["task_id"].as_str().unwrap_or(""));
+    let disabled = !s.ready || s.busy;
+    if connector_auth_error(message) {
+        use super::panels::connections;
+        let team = bot["team"].is_object();
+        let github = mentions(message, TEAM_GITHUB);
+        let personal = mentions(message, PERSONAL_GITHUB);
+        if s.selected.as_deref() != Some(id)
+            || bot["members"].is_array()
+            || (team && personal)
+            || (!team && github)
+            || !connections::can_reconnect(s, team)
+        {
+            return None;
+        }
+        let app = (github || personal).then_some("github");
+        return Some(super::button_off(
+            format!("open-connector-error-{task}"),
+            tr("重新连接"),
+            k,
+            disabled,
+            move |s| connections::reconnect(s, team, app),
+        ));
+    }
+    let permission = (turn.is_some_and(|m| m["execution_permission"] == true)
+        && !provider_setup_error(message))
+        || mentions(
+            message,
+            &[
+                "文件权限超出当前团队 Bot 的可用范围，请查看权限上限",
+                "主人没让这个 Bot 用这个邮箱。要用的话，请主人到这个 Bot 的设置、权限和连接里打开",
+                "这个 bot 是只读权限，只能看应用窗口，不能操作。告诉用户需要做什么，由用户调高权限。",
+                "这个 bot 是只读权限，不能往工作目录存文件。",
+                "这个 Bot 未获授权使用 {0}，请在权限和连接中检查。",
+                "This bot has not been given that connector",
+            ],
+        );
+    if permission
+        || mentions(
+            message,
+            &[
+                "执行节点不在线。",
+                "没有这个执行节点",
+                "这台电脑已不在团队执行节点中",
+                "执行节点发生变化，请重新检查。",
+                "选的电脑不在线，这段运行没有开始。",
+                "没有找到这台电脑。请先在那台电脑上打开 Genmubot 并登录同一个账号。",
+            ],
+        )
+    {
+        // Never switch away from a room or discard its draft to inspect a speaker.
+        if s.selected.as_deref() != Some(id) {
+            return None;
+        }
+        let reason = if permission { "access" } else { "node" };
+        let key = format!("open-{reason}-error-{task}");
+        if super::bot_details::has_side_settings(bot)
+            && bot["special"].is_null()
+            && (permission || s.can_move_bot(bot))
+        {
+            let id = id.to_owned();
+            return Some(super::button_off(
+                key,
+                tr("权限和连接"),
+                k,
+                disabled,
+                move |s| {
+                    if s.selected.as_deref() == Some(&id) {
+                        let width = super::island_dock::window_width(s);
+                        super::bot_details::open(s, &id, width);
+                        if s.bot_details.bot.as_deref() == Some(&id)
+                            && super::bot_details::showing(s)
+                        {
+                            super::bot_details::select_tab(s, super::bot_details::Tab::Access);
+                        }
+                    }
+                },
+            ));
+        }
+        if permission || !s.developer {
+            return None;
+        }
+        let path = crate::model::development_readiness_for(bot)?;
+        return Some(super::button_off(
+            key,
+            tr("检查开发环境"),
+            k,
+            disabled,
+            move |s| {
+                super::panels::open(s, super::conversation::READINESS_PANEL, None);
+                super::bot_details::request_development_readiness(s, &path);
+            },
+        ));
+    }
+    if !manages_providers(s)
+        || !super::bot_details::has_side_settings(bot)
+        || !provider_setup_error(message)
+    {
+        return None;
+    }
+    let key = if task.is_empty() {
+        "open-models-failed".to_owned()
+    } else {
+        format!("open-models-error-{task}")
+    };
+    let id = id.to_owned();
+    let provider = turn.and_then(|m| source(&m["run"])).map(str::to_owned);
+    Some(super::button_off(
+        key,
+        tr("配置模型供应商"),
+        k,
+        disabled,
+        move |s| open_bot_providers(s, Some((&id, provider.as_deref()))),
+    ))
 }
 
 /// Plain `danger` notice without the Ask Kitty button: used for pure local form validation errors
@@ -163,4 +369,157 @@ pub fn success(k: &Kit, words: impl rune::el::IntoTextStr) -> El {
                 .grow(1.0)
                 .min_w(0.0),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Action;
+    use rune::{Env, Runtime, TextEdit};
+    use serde_json::json;
+
+    fn failed_turn(s: &State, _: &mut rune::Cx<State>) -> El {
+        super::super::timeline::message_row(s, 0, &crate::theme::kit(false), 640.0)
+    }
+
+    #[test]
+    fn recovery_opens_the_actual_provider_on_the_right_node_without_replaying() {
+        let state = State {
+            ready: true,
+            selected: Some("helper".into()),
+            bots: vec![json!({"id":"helper","provider":"codex","computer":"studio"})],
+            composer: TextEdit::new("unsent draft"),
+            messages: vec![
+                json!({
+                    "role":"assistant","task_id":"job","failed":true,"retryable":false,
+                    "run":{"provider":"claude","vendor":"relay"},
+                    "text":tr("模型供应商拒绝了这次请求，到设置的模型供应商页检查 API Key 和模型")
+                }),
+                json!({"role":"approval","id":"pending"}),
+            ],
+            ..Default::default()
+        };
+        let mut rt = Runtime::new(state, failed_turn, (640.0, 400.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("retry-job").is_none());
+        let (x, y) = rt.find("open-models-error-job").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        let s = &rt.state;
+        assert_eq!(s.panel.as_deref(), Some("providers"));
+        assert_eq!(s.providers_computer.as_deref(), Some("studio"));
+        assert_eq!(s.edits["providers-open"].text, "relay");
+        assert_eq!(s.composer.text, "unsent draft");
+        assert_eq!(s.messages[1]["id"], "pending");
+        assert!(s.actions.iter().all(|action| !action.is_mutation()));
+        assert!(s.actions.iter().any(|action| matches!(action, Action::ReadPanel(path) if path == "/providers?computer=studio")));
+    }
+
+    #[test]
+    fn offline_node_opens_access_without_moving_the_bot_or_replaying_the_turn() {
+        let state = State {
+            ready: true,
+            selected: Some("helper".into()),
+            bots: vec![json!({"id":"helper","computer":"studio"})],
+            composer: TextEdit::new("draft"),
+            messages: vec![json!({
+                "role":"assistant","task_id":"offline","failed":true,"retryable":true,
+                "text":genmubot_client_core::i18n::t_server("选的电脑不在线，这段运行没有开始。")
+            })],
+            ..Default::default()
+        };
+        let mut rt = Runtime::new(state, failed_turn, (640.0, 400.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        let (x, y) = rt.find("open-node-error-offline").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.bot_details.tab,
+            Some(super::super::bot_details::Tab::Access)
+        );
+        assert_eq!(rt.state.composer.text, "draft");
+        assert!(rt.state.actions.iter().all(|action| !action.is_mutation()));
+    }
+
+    #[test]
+    fn permission_notice_keeps_the_reason_and_only_opens_access_for_an_editor() {
+        let state = State {
+            ready: true,
+            selected: Some("helper".into()),
+            bots: vec![json!({"id":"helper","team":{"role":"member"}})],
+            composer: TextEdit::new("draft"),
+            messages: vec![json!({
+                "role":"system","task_id":"limited","notice":true,
+                "execution_permission":true,"text":"Write denied"
+            })],
+            ..Default::default()
+        };
+        let mut rt = Runtime::new(state, failed_turn, (640.0, 400.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("system-notice").is_some());
+        assert!(rt.find("open-access-error-limited").is_none());
+        rt.update(|s, _| s.bots[0]["team"]["role"] = json!("admin"));
+        rt.frame(0.0);
+        let (x, y) = rt.find("open-access-error-limited").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.bot_details.tab,
+            Some(super::super::bot_details::Tab::Access)
+        );
+        assert_eq!(rt.state.composer.text, "draft");
+        assert!(rt.state.actions.iter().all(|action| !action.is_mutation()));
+    }
+
+    #[test]
+    fn recovery_keeps_transient_errors_and_member_permissions_separate_from_setup() {
+        assert!(provider_setup_error(
+            "Cannot launch codex; install the official CLI"
+        ));
+        assert!(provider_setup_error(&genmubot_client_core::i18n::t_server(
+            "还没给 DeepSeek 填 API Key，到设置的模型供应商页填上再发消息"
+        )));
+        assert!(provider_setup_error(&tr(
+            "模型登录已失效，到设置的模型页重新登录"
+        )));
+        assert!(!provider_setup_error(&tr(
+            "模型的额度用完了或请求太频繁，过一会儿再试"
+        )));
+        assert!(!provider_setup_error(&tr("连不上模型服务，检查网络后重试")));
+        assert!(!provider_setup_error(&tr(
+            "模型供应商服务暂时异常，请稍后重试或切换其他模型"
+        )));
+        let mut s = State {
+            ready: true,
+            boot: json!({"team":{"admin":false}}),
+            selected: Some("helper".into()),
+            bots: vec![json!({"id":"helper","provider":"codex","team":{"role":"member"}})],
+            ..Default::default()
+        };
+        assert!(
+            recovery_button(
+                &s,
+                &crate::theme::kit(false),
+                "Cannot launch codex",
+                s.bots.first(),
+                None
+            )
+            .is_none()
+        );
+        for cause in [
+            "连接授权已过期，请重新连接这个应用。",
+            TEAM_GITHUB[0],
+            PERSONAL_GITHUB[0],
+        ] {
+            assert!(
+                recovery_button(&s, &crate::theme::kit(false), cause, s.bots.first(), None)
+                    .is_none()
+            );
+        }
+        open_bot_providers(&mut s, None);
+        assert!(s.panel.is_none() && s.actions.is_empty());
+    }
 }

@@ -405,7 +405,7 @@ fn open_bot(s: &State) -> Option<&Value> {
         .find(|bot| bot["id"].as_str() == s.selected.as_deref())
 }
 
-fn model_target(s: &State, target: Option<&str>) -> Option<Value> {
+pub(in crate::view) fn model_target(s: &State, target: Option<&str>) -> Option<Value> {
     let selected = open_bot(s).filter(|bot| !crate::model::chat_only(bot))?;
     if let Some(members) = selected["members"].as_array() {
         let target = target?;
@@ -1458,10 +1458,7 @@ pub(in crate::view) fn model_menu(s: &State, k: &Kit) -> Menu {
         menu = menu
             .item("model-manage", tr("管理供应商"), move |s| {
                 s.model_menu = ModelMenuState::default();
-                let path = crate::model::providers_on(computer.as_deref());
-                super::providers::clear_node_edits(s);
-                s.providers_computer = computer.clone();
-                super::open(s, "providers", Some(&path));
+                super::providers::open_on(s, computer.clone(), None);
             })
             .icon(&super::super::icons::SLIDERS_HORIZONTAL);
     }

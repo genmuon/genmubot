@@ -282,7 +282,27 @@ pub(crate) fn tooltip(k: &Kit, content: El) -> El {
 /// A danger toast: the danger ink on a red-tinted raised surface, 13pt, 6 by 12 inside,
 /// with an X to close it. It only draws itself; the caller places it above the composer.
 pub(crate) fn toast(k: &Kit, key: &str, message: &str, close: impl Fn(&mut State) + 'static) -> El {
-    toast_toned(k, key, message, true, close)
+    toast_toned(k, key, message, true, None, close)
+}
+
+/// Only a chat toast has a Bot context. Other forms keep their own recovery actions.
+pub(super) fn problem_toast(
+    s: &State,
+    k: &Kit,
+    key: &str,
+    message: &str,
+    close: impl Fn(&mut State) + 'static,
+) -> El {
+    let bot = s
+        .selected
+        .as_deref()
+        .and_then(|id| s.bots.iter().find(|b| b["id"] == id));
+    let action = if s.panel.is_none() {
+        super::notice::recovery_button(s, k, message, bot, None)
+    } else {
+        None
+    };
+    toast_toned(k, key, message, true, action, close)
 }
 
 /// A toast that is news, not a failure: the plain raised paper and ink, read out politely.
@@ -292,7 +312,7 @@ pub(crate) fn toast_plain(
     message: &str,
     close: impl Fn(&mut State) + 'static,
 ) -> El {
-    toast_toned(k, key, message, false, close)
+    toast_toned(k, key, message, false, None, close)
 }
 
 fn toast_toned(
@@ -300,6 +320,7 @@ fn toast_toned(
     key: &str,
     message: &str,
     danger: bool,
+    action: Option<El>,
     close: impl Fn(&mut State) + 'static,
 ) -> El {
     let message = genmubot_client_core::i18n::t_server(message);
@@ -336,6 +357,7 @@ fn toast_toned(
                 .wrap_anywhere()
                 .a11y_hidden(),
         )
+        .children(action)
         .child(super::icon_button(
             format!("{key}-close"),
             crate::theme::tr("关闭提示"),

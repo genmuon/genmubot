@@ -262,6 +262,7 @@ pub(super) fn reply(
     k: &Kit,
     from: Option<&str>,
     cat_actions: bool,
+    message_key: Option<&str>,
 ) -> El {
     draw(
         s,
@@ -269,7 +270,11 @@ pub(super) fn reply(
         streaming,
         15.0,
         k,
-        Prose::Reply { from, cat_actions },
+        Prose::Reply {
+            from,
+            cat_actions,
+            message_key,
+        },
     )
 }
 
@@ -422,17 +427,94 @@ enum Prose<'a> {
     Reply {
         from: Option<&'a str>,
         cat_actions: bool,
+        message_key: Option<&'a str>,
     },
 }
 
+/// Offsets for Rune block keys are local to each prose segment. Fenced code has its own segment.
+fn reply_headings(segments: &[Segment]) -> Vec<(usize, usize, &str)> {
+    let mut items = Vec::new();
+    for (index, segment) in segments.iter().enumerate() {
+        let Segment::Markdown(source) = segment else {
+            continue;
+        };
+        let mut offset = 0;
+        for line in source.split_inclusive('\n') {
+            let (start, indent) = spaced(line);
+            if indent <= 3
+                && let Some(title) = start
+                    .strip_prefix("# ")
+                    .or_else(|| start.strip_prefix("## "))
+                    .or_else(|| start.strip_prefix("### "))
+                && !title.trim().is_empty()
+            {
+                items.push((index, offset, title.trim()));
+            }
+            offset += line.len();
+        }
+    }
+    items
+}
+
 fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Prose<'_>) -> El {
-    let (reply, from, cat_actions) = match prose {
-        Prose::Reply { from, cat_actions } => (true, from, cat_actions),
-        Prose::Plain | Prose::Typed => (false, None, false),
+    let (reply, from, cat_actions, message_key) = match prose {
+        Prose::Reply {
+            from,
+            cat_actions,
+            message_key,
+        } => (true, from, cat_actions, message_key),
+        Prose::Plain | Prose::Typed => (false, None, false, None),
     };
     let style = style(size, k, reply);
     let mut body = col().min_w(0.0).gap(if reply { 12.0 } else { size * 0.7 });
     let parsed = cached_segments_for(source, streaming);
+    let mut marks = HashMap::<usize, Vec<(usize, String)>>::new();
+    if !streaming
+        && source.len() >= 1200
+        && let Some(id) = message_key
+        && source.contains('#')
+    {
+        let sections = reply_headings(&parsed);
+        if sections.len() >= 2 {
+            let key = format!("outline-{}-{id}", s.draft_key());
+            let open = s.edits.contains_key(&key);
+            let mut outline = col().w_full().child(
+                super::quiet_disclosure(k, key.clone(), tr("目录"), open)
+                    .self_start()
+                    .on_press(move |s: &mut State| {
+                        if s.edits.remove(&key).is_none() {
+                            s.edits.insert(key.clone(), rune::TextEdit::default());
+                        }
+                    }),
+            );
+            for (i, (segment, offset, title)) in sections.into_iter().enumerate() {
+                let target = format!("section-{id}-{i}");
+                marks
+                    .entry(segment)
+                    .or_default()
+                    .push((offset, target.clone()));
+                if open {
+                    outline = outline.child(
+                        super::list_row::pressable(k, false)
+                            .key(format!("jump-{target}"))
+                            .label(title)
+                            .min_h(28.0)
+                            .child(
+                                text(title)
+                                    .font(font(k, 13.0, 500.0))
+                                    .color(k.c.text_accent)
+                                    .max_lines(1)
+                                    .min_w(0.0),
+                            )
+                            .on_press(move |_: &mut State, tx: &mut rune::Tx| {
+                                tx.scroll_key_to(target.clone(), 8.0)
+                            }),
+                    );
+                }
+            }
+            body = body.child(outline);
+        }
+    }
     let mut rendered_cat_actions = false;
     for (index, segment) in parsed.iter().enumerate() {
         // Whitelisted Cat guide pills: enabled only for Cat replies, never raw JSON on invalid or
@@ -457,6 +539,7 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                 source.clone()
             })
             .streaming(streaming)
+            .block_keys(marks.remove(&index).unwrap_or_default())
             .selectable(true)
             .on_link({
                 let from = from.map(str::to_owned);
@@ -564,7 +647,7 @@ mod tests {
             State::default(),
             |s, _| {
                 let md = "## 先说结论\n\n正文\n\n### 照着做";
-                reply(s, md, false, &crate::theme::kit(false), None, false)
+                reply(s, md, false, &crate::theme::kit(false), None, false, None)
             },
             (560.0, 240.0),
             Env::new(false, 1.0),
@@ -595,7 +678,17 @@ mod tests {
         };
         let mut rt = Runtime::new(
             s,
-            |s, _| reply(s, VALID_MD, false, &crate::theme::kit(false), None, true),
+            |s, _| {
+                reply(
+                    s,
+                    VALID_MD,
+                    false,
+                    &crate::theme::kit(false),
+                    None,
+                    true,
+                    None,
+                )
+            },
             (560.0, 200.0),
             Env::new(false, 1.0),
         );
@@ -608,7 +701,17 @@ mod tests {
         const INVALID_MD: &str = "说明文字\n\n```genmubot-cat-actions\n{not valid json\n```";
         let mut bad_rt = Runtime::new(
             State::default(),
-            |s, _| reply(s, INVALID_MD, false, &crate::theme::kit(false), None, true),
+            |s, _| {
+                reply(
+                    s,
+                    INVALID_MD,
+                    false,
+                    &crate::theme::kit(false),
+                    None,
+                    true,
+                    None,
+                )
+            },
             (560.0, 200.0),
             Env::new(false, 1.0),
         );
@@ -630,7 +733,17 @@ mod tests {
         };
         let mut non_cat_rt = Runtime::new(
             non_cat,
-            |s, _| reply(s, VALID_MD, false, &crate::theme::kit(false), None, false),
+            |s, _| {
+                reply(
+                    s,
+                    VALID_MD,
+                    false,
+                    &crate::theme::kit(false),
+                    None,
+                    false,
+                    None,
+                )
+            },
             (560.0, 200.0),
             Env::new(false, 1.0),
         );
@@ -693,6 +806,7 @@ mod tests {
                     &crate::theme::kit(false),
                     None,
                     true,
+                    None,
                 )
             },
             (560.0, 240.0),
@@ -717,7 +831,7 @@ mod tests {
                     .collect::<Vec<_>>()
                     .join("\n");
                 let md = format!("示例：\n\n```rust\n{long_code}\n```");
-                reply(s, &md, false, &crate::theme::kit(false), None, false)
+                reply(s, &md, false, &crate::theme::kit(false), None, false, None)
             },
             (560.0, 640.0),
             Env::new(false, 1.0),

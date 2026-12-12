@@ -1,5 +1,6 @@
 //! Floating Bot panel and the independent owner bar.
 use super::*;
+use crate::model::BotStatus;
 use std::rc::Rc;
 
 pub fn open_new_bot(s: &mut State) {
@@ -364,6 +365,16 @@ enum Contact {
 /// The sidebar group key that collapses the desktop waiting approvals tray.
 const WAITING_TRAY_GROUP: &str = "waiting-approvals-tray";
 
+/// Some reviewers can decide an approval here but cannot open its author's private thread.
+fn approval_outside_chat(s: &State, action: &Value) -> bool {
+    !action["author"].is_null()
+        && s.bots.iter().any(|bot| {
+            bot["id"] == action["bot_id"]
+                && bot["team"]["private"] == true
+                && crate::model::chat_only(bot)
+        })
+}
+
 pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
     let (mut bots, mut pinned, mut asleep, mut hidden) = (vec![], vec![], vec![], vec![]);
     for (i, bot) in s.bots.iter().enumerate() {
@@ -383,12 +394,10 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
         group.sort_by_key(|i| s.bots[*i]["main"] != true);
     }
     super::motion::observe_pins(s, pinned.iter().filter_map(|&i| s.bots[i]["id"].as_str()));
-    let needs = |i: &usize| {
-        pending_count(&s.bots[*i]) > 0
-            || (s.bots[*i]["unread"] == true
-                && s.bots[*i]["unread_failed"].as_bool().unwrap_or_else(|| {
-                    !s.bots[*i]["team"].is_object() && s.bots[*i]["last_failed"] == true
-                }))
+    let needs = |i: &usize| match bot_status(&s.bots[*i]) {
+        Some(BotStatus::Waiting) => true,
+        Some(BotStatus::Failed) => s.bots[*i]["unread"] == true,
+        _ => false,
     };
     let is_team = |i: &usize| s.bots[*i]["team"].is_object();
     let (team_pinned, pinned): (Vec<_>, Vec<_>) = pinned.into_iter().partition(is_team);
@@ -401,16 +410,7 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
     // to it. If its Bot is elsewhere in the list, the card comes first and names the Bot.
     let home = |n: usize| s.waiting[n]["home"].as_str().unwrap_or("");
     let rowed = |n: usize| waiting.iter().any(|i| s.bots[*i]["id"] == home(n));
-    // A head decides a private team Bot's cards here too: they are in others' conversations.
-    let elsewhere = |n: &usize| {
-        let action = &s.waiting[*n];
-        !action["author"].is_null()
-            && s.bots.iter().any(|bot| {
-                bot["id"] == action["bot_id"]
-                    && bot["team"]["private"] == true
-                    && crate::model::chat_only(bot)
-            })
-    };
+    let elsewhere = |n: &usize| approval_outside_chat(s, &s.waiting[*n]);
     let cards: Vec<usize> = (0..s.waiting.len())
         .filter(|n| narrow || elsewhere(n))
         .collect();
@@ -1268,7 +1268,7 @@ fn pinned_grid(s: &State, k: &Kit, width: f32, pinned: &[usize]) -> Option<El> {
                 )
                 .on_press(move |s: &mut State| {
                     s.panel = None;
-                    s.select_bot(id.clone());
+                    select_status_bot(s, &id);
                 })
                 .on_secondary_press(move |s: &mut State, p, _| {
                     super::bot_menu::open(s, &menu_id);
@@ -1474,6 +1474,83 @@ fn carry(line: El, bot: &Value) -> El {
     )
 }
 
+pub(super) fn bot_status(bot: &Value) -> Option<BotStatus> {
+    if bot["sleeping"] == true {
+        None
+    } else if pending_count(bot) > 0 {
+        Some(BotStatus::Waiting)
+    } else if busy(bot) {
+        Some(BotStatus::Working)
+    } else if bot["unread_failed"]
+        .as_bool()
+        .unwrap_or_else(|| !bot["team"].is_object() && bot["last_failed"] == true)
+    {
+        Some(BotStatus::Failed)
+    } else {
+        None
+    }
+}
+
+/// Follow only thread IDs visible to the reader. An absent destination keeps the last open tab.
+pub(super) fn select_status_bot(s: &mut State, id: &str) {
+    let Some(bot) = s.bots.iter().find(|bot| bot["id"] == id) else {
+        return;
+    };
+    let tab = match bot_status(bot) {
+        Some(BotStatus::Waiting) => s
+            .waiting_questions
+            .iter()
+            .chain(&s.waiting)
+            .find(|action| {
+                let home = action["home"]
+                    .as_str()
+                    .filter(|home| !home.is_empty())
+                    .or_else(|| action["bot_id"].as_str());
+                home == Some(id)
+                    && !approval_outside_chat(s, action)
+                    && action["can_decide"] != false
+                    && action["status"]
+                        .as_str()
+                        .is_none_or(|status| status == "pending")
+            })
+            .map(|action| action["thread"].as_str().map(str::to_owned)),
+        Some(BotStatus::Failed) => bot
+            .get("unread_tab")
+            .map(|tab| tab.as_str().map(str::to_owned)),
+        _ => None,
+    };
+    if let Some(thread) = tab {
+        s.select_bot_and_thread(id, thread.as_deref());
+    } else {
+        s.select_bot(id.to_owned());
+    }
+}
+
+fn bot_subtitle(bot: &Value) -> String {
+    match bot_status(bot) {
+        Some(BotStatus::Waiting) => {
+            genmubot_client_core::i18n::t("{0} 项等你处理", &[&pending_count(bot).to_string()])
+        }
+        // A team work preview can describe another conversation. Only use its scoped activity flag.
+        Some(BotStatus::Working) => bot["work_preview"]
+            .as_str()
+            .filter(|text| !bot["team"].is_object() && !text.is_empty())
+            .map(|text| crate::presentation::redact_text(text, &[]))
+            .unwrap_or_else(|| tr("工作中")),
+        Some(BotStatus::Failed) => tr("没有完成，点开看看"),
+        None => bot["last_message_preview"]
+            .as_str()
+            .or_else(|| {
+                bot["last_preview"]
+                    .as_str()
+                    .filter(|_| bot["team"]["private"] != true)
+            })
+            .filter(|text| !text.is_empty())
+            .map(|text| crate::presentation::redact_text(text, &[]))
+            .unwrap_or_else(|| tr("还没有消息")),
+    }
+}
+
 fn bot_row(s: &State, bot: &Value, k: &Kit, draggable: bool) -> El {
     let id = bot["id"].as_str().unwrap_or("").to_owned();
     let menu_id = id.clone();
@@ -1481,28 +1558,7 @@ fn bot_row(s: &State, bot: &Value, k: &Kit, draggable: bool) -> El {
     let anchor_id = format!("bot-{id}");
     let selected = s.selected.as_deref() == Some(&id);
     let name = bot["name"].as_str().unwrap_or("Bot");
-    let subtitle = if let Some(message) = bot["last_message_preview"].as_str() {
-        Cow::Owned(if message.is_empty() {
-            tr("还没有消息")
-        } else {
-            crate::presentation::redact_text(message, &[])
-        })
-    } else if bot["team"]["private"] == true {
-        // Older workbenches only supply the shared conversation's preview.
-        Cow::Owned(tr("还没有消息"))
-    } else if let Some(words) = bot["work_preview"].as_str().filter(|text| !text.is_empty()) {
-        Cow::Borrowed(words)
-    } else if busy(bot) && bot["sleeping"] != true {
-        Cow::Owned(tr("工作中"))
-    } else if bot["last_failed"] == true {
-        Cow::Owned(tr("没有完成，点开看看"))
-    } else {
-        bot["last_preview"]
-            .as_str()
-            .filter(|preview| !preview.is_empty())
-            .map(Cow::Borrowed)
-            .unwrap_or_else(|| Cow::Owned(tr("还没有消息")))
-    };
+    let subtitle = bot_subtitle(bot);
     let avatar = super::bot_pulls::watch(
         s,
         el().size(AVATAR, AVATAR)
@@ -1538,7 +1594,7 @@ fn bot_row(s: &State, bot: &Value, k: &Kit, draggable: bool) -> El {
                         .max_lines(1),
                 )
                 .child(
-                    text(subtitle.as_ref())
+                    text(subtitle)
                         .font(font(k, 12.0, 400.0).lh(line(k, 16.8)))
                         .color(k.c.text_muted)
                         .max_lines(1),
@@ -1546,7 +1602,7 @@ fn bot_row(s: &State, bot: &Value, k: &Kit, draggable: bool) -> El {
         )
         .on_press(move |s: &mut State| {
             s.panel = None;
-            s.select_bot(id.clone());
+            select_status_bot(s, &id);
         })
         .on_secondary_press(move |s: &mut State, p, _| {
             super::bot_menu::open(s, &menu_id);
@@ -2077,6 +2133,32 @@ mod tests {
             }
         ]));
         s
+    }
+
+    #[test]
+    fn bot_status_opens_the_visible_task_thread_or_the_remembered_tab() {
+        let mut s = waiting_state();
+        s.thread_of.insert("beta".into(), "previous".into());
+        select_status_bot(&mut s, "beta");
+        assert_eq!(s.thread.as_deref(), Some("thread-42"));
+        s.waiting[1]["can_decide"] = false.into();
+        s.select_thread(Some("other".into()));
+        select_status_bot(&mut s, "beta");
+        assert_eq!(s.thread.as_deref(), Some("other"));
+        s.waiting[1]["can_decide"] = true.into();
+        s.waiting[1]["author"] = json!({"user":"another-member"});
+        s.bots[1]["team"] = json!({"role":"member","private":true});
+        select_status_bot(&mut s, "beta");
+        assert_eq!(s.thread.as_deref(), Some("other"));
+        s.bots[1]["pending_actions"] = 0.into();
+        s.bots[1]["unread_failed"] = true.into();
+        s.bots[1]["unread_tab"] = "failed-tab".into();
+        select_status_bot(&mut s, "beta");
+        assert_eq!(s.thread.as_deref(), Some("failed-tab"));
+        s.bots[1]["working"] = true.into();
+        s.select_thread(Some("active".into()));
+        select_status_bot(&mut s, "beta");
+        assert_eq!(s.thread.as_deref(), Some("active"));
     }
 
     #[test]

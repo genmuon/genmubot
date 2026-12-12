@@ -387,9 +387,17 @@ pub struct SearchLocation {
     pub assistant: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BotStatus {
+    Waiting,
+    Working,
+    Failed,
+}
+
 pub(crate) struct SearchState {
     pub input: TextEdit,
     pub scope: SearchScope,
+    pub bot_status: Option<BotStatus>,
     pub selected_index: usize,
     pub hits: Vec<SearchHit>,
     pub space_hits: Vec<SpaceSearchHit>,
@@ -410,6 +418,7 @@ impl Default for SearchState {
         Self {
             input: TextEdit::new(""),
             scope: SearchScope::All,
+            bot_status: None,
             selected_index: 0,
             hits: Vec::new(),
             space_hits: Vec::new(),
@@ -1479,6 +1488,8 @@ pub struct State {
     pub chat_top: f32,
     /// The chat is scrolled up from its newest message.
     pub chat_away: bool,
+    pub(crate) chat_anchor: Option<(String, f32)>,
+    pub(crate) chat_positions: HashMap<String, (String, f32)>,
     pub chat_side: bool,
     /// Active tab in `chat_side` (Overview / Changes / Terminal in Developer Mode).
     pub chat_side_tab: ChatSideTab,
@@ -1763,6 +1774,8 @@ impl Default for State {
             older_asked: String::new(),
             chat_top: 0.0,
             chat_away: false,
+            chat_anchor: None,
+            chat_positions: HashMap::new(),
             chat_side: false,
             chat_side_tab: ChatSideTab::Overview,
             chat_side_width: 0.0,
@@ -1832,6 +1845,11 @@ impl State {
         if self.selected.is_none() {
             return;
         }
+        if self.chat_away
+            && let Some(anchor) = self.chat_anchor.take()
+        {
+            self.chat_positions.insert(self.draft_key(), anchor);
+        }
         let seen = max_message_entry_id(&self.messages).or_else(|| {
             self.chat_read_point
                 .as_ref()
@@ -1841,6 +1859,8 @@ impl State {
         if let Some(id) = seen {
             self.record_last_read_for(self.draft_key(), id, false);
         }
+        self.chat_positions
+            .retain(|key, _| self.last_read_entries.contains_key(key));
     }
     pub(crate) fn record_last_read_for(&mut self, key: String, id: i64, reset_stale: bool) {
         if id <= 0 {
@@ -1926,6 +1946,8 @@ impl State {
         self.composer_hold_height = false;
     }
     pub fn clear_messages(&mut self) {
+        self.chat_away = false;
+        self.chat_anchor = None;
         self.edits.retain(|key, _| !key.starts_with("secret-"));
         self.search.clear_location();
         self.thinking.clear();
@@ -3051,6 +3073,7 @@ impl State {
         self.mail.cancel_assistant();
         self.search.clear_results();
         self.search.scope = SearchScope::All;
+        self.search.bot_status = None;
         self.search.selected_index = 0;
         self.search.input = TextEdit::new("");
         self.search.input.focused = true;
@@ -3060,6 +3083,7 @@ impl State {
     pub(crate) fn close_search(&mut self) {
         self.search.clear_results();
         self.search.scope = SearchScope::All;
+        self.search.bot_status = None;
         self.search.input = TextEdit::new("");
     }
 
