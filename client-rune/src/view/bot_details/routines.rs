@@ -193,7 +193,7 @@ pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
         );
     };
     if items.is_empty() {
-        return page.child(super::super::empty_note(k, "没有例行任务"));
+        return page.child(super::super::empty_note(k, "没有定时任务"));
     }
     for routine in items {
         let Some(rid) = routine["id"].as_str() else {

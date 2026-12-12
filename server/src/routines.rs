@@ -64,7 +64,7 @@ fn next_of(routine: &Value, at: i64) -> Result<i64, String> {
         return routine["next_run_at"]
             .as_i64()
             .filter(|next| *next > at)
-            .ok_or_else(|| "这个一次性的例行任务已经到过点了".into());
+            .ok_or_else(|| "这个一次性的定时任务已经到过点了".into());
     }
     next_after(routine["schedule"].as_str().unwrap_or(""), at)
 }
@@ -186,14 +186,14 @@ pub fn create_watch(
 fn validate_name(name: &str) -> Result<&str, ApiError> {
     let trimmed = name.trim();
     if trimmed.is_empty() || name.len() > 100 {
-        return Err(bad("例行任务名称不能为空，且不能超过 100 字节"));
+        return Err(bad("定时任务名称不能为空，且不能超过 100 字节"));
     }
     Ok(trimmed)
 }
 
 fn validate_prompt(prompt: &str) -> Result<(), ApiError> {
     if prompt.trim().is_empty() || prompt.len() > 8000 {
-        return Err(bad("例行任务指令不能为空，且不能超过 8000 字节"));
+        return Err(bad("定时任务指令不能为空，且不能超过 8000 字节"));
     }
     Ok(())
 }
@@ -224,7 +224,7 @@ fn check_watch_target(a: &App, c: &Connection, bot: &str, path: &str) -> Result<
         return Err(bad("群聊不能盯资料空间"));
     }
     if special::is(c, bot)? {
-        return Err(bad("特殊 Bot 不能设例行任务"));
+        return Err(bad("特殊 Bot 不能设置定时任务"));
     }
     let parts = space::parts(path).map_err(|_| bad("只能盯我的资料里的内容"))?;
     let ["mine", rest @ ..] = parts.as_slice() else {
@@ -317,7 +317,7 @@ fn get(c: &Connection, id: &str) -> Result<Value, ApiError> {
     )
     .map_err(|e| match e {
         rusqlite::Error::QueryReturnedNoRows => {
-            ApiError(StatusCode::NOT_FOUND, "找不到这个例行任务".into())
+            ApiError(StatusCode::NOT_FOUND, "找不到这个定时任务".into())
         }
         other => other.into(),
     })
@@ -433,7 +433,7 @@ pub async fn create_route(
         let tx = c.transaction()?;
         bot_workbench::bot(&a, &tx, &req.bot_id)?;
         if special::is(&tx, &req.bot_id)? {
-            return Err(bad("特殊 Bot 不能设例行任务"));
+            return Err(bad("特殊 Bot 不能设置定时任务"));
         }
         if rooms::is_room(&tx, &req.bot_id)? {
             return Err(bad(if matches!(trigger, Trigger::Watch(_)) {
@@ -562,7 +562,7 @@ pub async fn set_enabled(
     let routine = get(&c, &id)?;
     let bot = routine["bot_id"].as_str().unwrap().to_owned();
     if a.hooks.policy().shared(&a) && !a.hooks.policy().central_bot_allowed(&headers, &bot) {
-        return Err(ApiError(StatusCode::NOT_FOUND, "找不到这个例行任务".into()));
+        return Err(ApiError(StatusCode::NOT_FOUND, "找不到这个定时任务".into()));
     }
     if a.hooks.execution().purging(&a, &bot) {
         return Err(ApiError(
@@ -571,7 +571,7 @@ pub async fn set_enabled(
         ));
     }
     if special::is(&c, &bot)? {
-        return Err(bad("特殊 Bot 不能设例行任务"));
+        return Err(bad("特殊 Bot 不能设置定时任务"));
     }
     if rooms::is_room(&c, &bot)? {
         return Err(bad("定时任务无效"));
@@ -659,7 +659,7 @@ pub async fn delete_route(
     let routine = get(&c, &id)?;
     let bot = routine["bot_id"].as_str().unwrap();
     if a.hooks.policy().shared(&a) && !a.hooks.policy().central_bot_allowed(&headers, bot) {
-        return Err(ApiError(StatusCode::NOT_FOUND, "找不到这个例行任务".into()));
+        return Err(ApiError(StatusCode::NOT_FOUND, "找不到这个定时任务".into()));
     }
     if a.hooks.execution().purging(&a, bot) {
         return Err(ApiError(
@@ -680,7 +680,7 @@ pub async fn run_now(
         let routine = get(&c, &id)?;
         let bot = routine["bot_id"].as_str().unwrap().to_owned();
         if a.hooks.policy().shared(&a) && !a.hooks.policy().central_bot_allowed(&headers, &bot) {
-            return Err(ApiError(StatusCode::NOT_FOUND, "找不到这个例行任务".into()));
+            return Err(ApiError(StatusCode::NOT_FOUND, "找不到这个定时任务".into()));
         }
         if a.hooks.execution().purging(&a, &bot) {
             return Err(ApiError(
@@ -712,7 +712,7 @@ pub async fn retry_now(
         let routine = get(&tx, &id)?;
         let bot = routine["bot_id"].as_str().unwrap().to_owned();
         if a.hooks.policy().shared(&a) && !a.hooks.policy().central_bot_allowed(&headers, &bot) {
-            return Err(ApiError(StatusCode::NOT_FOUND, "找不到这个例行任务".into()));
+            return Err(ApiError(StatusCode::NOT_FOUND, "找不到这个定时任务".into()));
         }
         if a.hooks.execution().purging(&a, &bot) {
             return Err(ApiError(
@@ -721,7 +721,7 @@ pub async fn retry_now(
             ));
         }
         if special::is(&tx, &bot)? {
-            return Err(bad("特殊 Bot 不能设例行任务"));
+            return Err(bad("特殊 Bot 不能设置定时任务"));
         }
         if rooms::is_room(&tx, &bot)? {
             return Err(bad("定时任务无效"));
@@ -734,7 +734,7 @@ pub async fn retry_now(
         }
         let should_reenable = (!is_once && !enabled && failures >= 3) || (is_once && failures > 0);
         if !enabled && !should_reenable {
-            return Err(conflict("这项例行任务已停用，请先启用后再试。"));
+            return Err(conflict("这项定时任务已停用，请先启用后再试。"));
         }
         let now = approvals::now();
         let next_recomputed = if should_reenable && !is_once {
@@ -768,7 +768,7 @@ pub async fn runs(State(a): State<App>, headers: HeaderMap, Path(id): Path<Strin
     let routine = get(&c, &id)?;
     let bot_id = routine["bot_id"].as_str().unwrap();
     if a.hooks.policy().shared(&a) && !a.hooks.policy().central_bot_allowed(&headers, bot_id) {
-        return Err(ApiError(StatusCode::NOT_FOUND, "找不到这个例行任务".into()));
+        return Err(ApiError(StatusCode::NOT_FOUND, "找不到这个定时任务".into()));
     }
     quota::execution(&a, &c, bot_id, None)?;
     let main = if a.hooks.policy().shared(&a) {

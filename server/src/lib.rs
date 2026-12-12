@@ -5050,7 +5050,7 @@ async fn run_server(desktop: bool) -> Result<(), Box<dyn std::error::Error>> {
         .await
         .unwrap_or(false);
         if replaced {
-            eprintln!("这个 GenmuID 的主服务器已经换成别的机器：这台不再运行例行任务、渠道和邮件。要换回这台，重新运行 genmubot login。");
+            eprintln!("这个 GenmuID 的主服务器已经换成别的机器：这台不再运行定时任务、渠道和邮件。要换回这台，重新运行 genmubot login。");
         } else {
             bot_workbench::resume_waiting(&a)?;
             routines::spawn_scheduler(a.clone());

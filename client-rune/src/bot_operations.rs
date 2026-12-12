@@ -784,12 +784,12 @@ pub fn execute(api: &Api, action: &BotAction) -> Result<BotResult, BotError> {
                             && item["bot_id"].as_str() == Some(bot_id)
                     })
                 })
-                .ok_or_else(|| BotError::validation("该例行任务已不属于此 Bot，请先刷新。"))?;
+                .ok_or_else(|| BotError::validation("该定时任务已不属于此 Bot，请先刷新。"))?;
             if matches!(action, BotAction::RunRoutineNow { .. })
                 && current["enabled"] == false
                 && current["failure_count"].as_u64().unwrap_or(0) >= 3
             {
-                return Err(BotError::validation("请先恢复这个已自动暂停的例行任务。"));
+                return Err(BotError::validation("请先恢复这个已自动暂停的定时任务。"));
             }
             let routine_path = format!("/routines/{routine}");
             let team_query = if bot["team"].is_object() {
@@ -1232,7 +1232,7 @@ fn validate_action(action: &BotAction) -> Result<(), BotError> {
             checked_id(routine)?;
             if !matches!(intent,Intent::DeleteRoutine{bot:confirmed_bot,routine:confirmed_routine} if confirmed_bot==bot&&confirmed_routine==routine)
             {
-                return Err(BotError::validation("请先确认删除这个例行任务。"));
+                return Err(BotError::validation("请先确认删除这个定时任务。"));
             }
         }
         _ => {}
@@ -1349,7 +1349,7 @@ fn validate_bot(action: &BotAction, bot: &Value) -> Result<(), BotError> {
         | BotAction::DeleteRoutine { .. }
             if special =>
         {
-            return Err(BotError::validation("专属 Bot 没有可编辑的例行任务。"));
+            return Err(BotError::validation("专属 Bot 没有可编辑的定时任务。"));
         }
         _ => {}
     }

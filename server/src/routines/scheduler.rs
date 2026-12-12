@@ -29,10 +29,10 @@ pub fn finish(c: &Connection, task: &str, status: &str, data: &mut Value) -> rus
     )?;
     data["routine_alert"] = json!(count == 1 || count == 3);
     if count == 1 {
-        data["message"] = json!(format!("例行任务「{name}」执行失败。原因：{error}"));
+        data["message"] = json!(format!("定时任务「{name}」执行失败。原因：{error}"));
     } else if count == 3 {
         data["message"] = json!(format!(
-            "例行任务「{name}」已连续失败 3 次，已自动暂停。请在 Bot 设置的例行任务中手动恢复。原因：{error}"
+            "定时任务「{name}」已连续失败 3 次，已自动暂停。请在 Bot 设置的定时任务中手动恢复。原因：{error}"
         ));
     }
     Ok(())
@@ -162,21 +162,21 @@ fn fire_with_request_id(
         return Err(conflict(ONCE_RAN));
     }
     if routine["enabled"] == false && routine["failure_count"].as_i64().unwrap_or(0) >= 3 {
-        return Err(conflict("例行任务已因连续失败暂停，请先恢复运行。"));
+        return Err(conflict("定时任务已因连续失败暂停，请先恢复运行。"));
     }
     let active: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM bot_messages m JOIN tasks t ON t.id=m.task_id WHERE m.bot_id=?1 AND m.request_id LIKE ?2 AND t.status IN ('queued','running'))",
         params![bot, format!("routine:{id}:%")], |r| r.get(0),
     )?;
     if active {
-        return Err(conflict("这项例行任务正在运行或排队，请等待它结束。"));
+        return Err(conflict("这项定时任务正在运行或排队，请等待它结束。"));
     }
     let quiet = routine["quiet"] == true;
     let prompt = routine["prompt"].as_str().unwrap();
     let mut content = match routine["watch"].as_str() {
         // Taken off only once the run is queued: one that cannot start yet keeps what changed.
         Some(path) => watched(name, path, prompt, pending(c, id)?),
-        None => format!("例行任务「{name}」到点了：\n{prompt}"),
+        None => format!("定时任务「{name}」到点了：\n{prompt}"),
     };
     // A missed run still happens, once. The bot is told, so a morning brief at night says so.
     if late >= LATE && routine["watch"].is_null() {
@@ -270,7 +270,7 @@ pub(super) fn fire(
 /// What a watching routine is sent: what changed and who changed it, in the Bot's tool paths.
 fn watched(name: &str, path: &str, prompt: &str, changes: Option<Changes>) -> String {
     let named = |key: &str| key.strip_prefix("mine/").unwrap_or("").to_owned();
-    let mut out = format!("例行任务「{name}」盯着资料空间里的「{}」", named(path));
+    let mut out = format!("定时任务「{name}」盯着资料空间里的「{}」", named(path));
     match changes {
         Some(changes) => {
             out.push_str("，这些有了改动：");

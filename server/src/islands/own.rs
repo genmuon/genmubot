@@ -78,12 +78,12 @@ pub(super) const READS: [(&str, &str, &str); 23] = [
     ),
     (
         "/bots/*/routines",
-        "例行任务",
+        "定时任务",
         r#"{"routines":[{"id":"string","bot_id":"string","name":"string","schedule":"string","prompt":"string","enabled":"boolean","next_run_at":"number","last_run_at":"number|null","quiet":"boolean","failure_count":"number","last_error":"string|null"}]}"#,
     ),
     (
         "/routines/*/runs",
-        "例行任务",
+        "定时任务",
         r#"{"runs":[{"status":"string","at":"number|null","reply":"string|null"}]}"#,
     ),
     (

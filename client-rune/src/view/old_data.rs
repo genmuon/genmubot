@@ -28,7 +28,7 @@ pub(super) fn card(s: &State, k: &Kit, width: f32) -> Option<El> {
                     &[&count("bots"), &count("conversations")],
                 ),
                 Some(tr(
-                    "只补上没有的，现在主服务器上的不会改。例行任务、频道和登录不会带过去。",
+                    "只补上没有的，现在主服务器上的不会改。定时任务、频道和登录不会带过去。",
                 )),
                 vec![
                     (tr("不用了"), ButtonVariant::Neutral, Reply::Answer(false)),

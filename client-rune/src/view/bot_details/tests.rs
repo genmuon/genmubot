@@ -149,7 +149,7 @@ fn a_page_keeps_its_header_fixed_over_long_content() {
     // The list of pages is under the Bot's name.
     assert_eq!(title(&rt).as_deref(), Some("普通助手"));
     tap(&mut rt, "bot-tab-routines");
-    assert_eq!(title(&rt), Some(tr("例行任务")));
+    assert_eq!(title(&rt), Some(tr("定时任务")));
     assert!(rt.find("bot-tab-profile").is_none());
 
     let header = rt.presented("bot-details-header").unwrap().0;
