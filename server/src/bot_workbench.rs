@@ -210,28 +210,6 @@ pub async fn listed(State(a): State<App>, Query(q): Query<ListQuery>) -> ApiResu
 pub async fn list(State(a): State<App>) -> ApiResult {
     list_for(a, None, None).await
 }
-/// Load visible activity once for all bots, including private and main tabs.
-fn working_tabs(
-    c: &Connection,
-) -> rusqlite::Result<HashMap<String, std::collections::HashSet<String>>> {
-    let mut stmt = c.prepare_cached(
-        "SELECT t.bot_id, COALESCE(x.thread_id,'') FROM tasks t
-         JOIN bot_messages m ON m.task_id=t.id
-         LEFT JOIN thread_tasks x ON x.task_id=t.id
-         WHERE t.status IN ('queued','running')
-           AND json_extract(m.payload,'$.hidden') IS NULL
-           AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id=t.id)",
-    )?;
-    let mut tabs = HashMap::new();
-    let mut rows = stmt.query([])?;
-    while let Some(r) = rows.next()? {
-        tabs.entry(r.get(0)?)
-            .or_insert_with(std::collections::HashSet::new)
-            .insert(r.get(1)?);
-    }
-    Ok(tabs)
-}
-
 async fn list_for(a: App, reader: Option<String>, reader_admin: Option<bool>) -> ApiResult {
     // The first look finds the cat among them. The list is still owed if it can't come.
     if let Err(error) = cat::welcome(&a).await {
@@ -247,9 +225,28 @@ async fn list_for(a: App, reader: Option<String>, reader_admin: Option<bool>) ->
     let batch = bot_config::BatchData::load(&a, &c)?;
     let rows = all_inner(&a, &c, &batch)?;
     let mut previews = a.live_previews.snapshot(&a, &c)?;
-    let working = working_tabs(&c)?;
     // What its widgets' schedules have to tell the owner, for a desktop client's notifications.
-    let reminders = a.reminders.fresh(approvals::now());
+    let mut reminders = HashMap::<String, Vec<Value>>::new();
+    for reminder in a.reminders.fresh(approvals::now()) {
+        if let Some(id) = reminder["bot"].as_str() {
+            reminders.entry(id.to_owned()).or_default().push(reminder);
+        }
+    }
+    let mut pending = if let Some(reader) = &reader {
+        let mains = rows
+            .iter()
+            .map(|(bot, main)| {
+                (
+                    bot["id"].as_str().unwrap(),
+                    main.as_deref().unwrap_or_default(),
+                )
+            })
+            .collect();
+        approvals::team_pending_for(&c, a.hooks.policy(), reader, mains)?
+    } else {
+        HashMap::new()
+    };
+    let mut unread = Vec::new();
     let catalogue = rows
         .iter()
         .any(|(bot, _)| {
@@ -287,7 +284,7 @@ async fn list_for(a: App, reader: Option<String>, reader_admin: Option<bool>) ->
                 bot["work_preview"] = preview.into();
             }
         }
-        let active = working.get(&id);
+        let active = batch.working_tabs(&id);
         if shared {
             let main_working = active.is_some_and(|tabs| tabs.contains(main));
             let private_working =
@@ -305,30 +302,35 @@ async fn list_for(a: App, reader: Option<String>, reader_admin: Option<bool>) ->
                 .hooks
                 .policy()
                 .central_unread_cursors(&c, id, reader, main, &own, None)?;
-            let mut notices = serde_json::Map::new();
-            for cursor in [main_cursor, private, all]
-                .into_iter()
-                .filter(|cursor| *cursor > 0)
-            {
-                if let serde_json::map::Entry::Vacant(entry) = notices.entry(cursor.to_string()) {
-                    entry.insert(receipts::notice(&c, cursor)?);
-                }
-            }
-            let pending = approvals::team_pending_counts(&c, id, reader, main)?;
+            unread.push([main_cursor, private, all]);
             bot["reader_unread"] = json!({
-                "main":main_cursor, "private":private, "all":all, "notices":notices,
+                "main":main_cursor, "private":private, "all":all, "notices":{},
                 "marked":a.hooks.policy().central_marked_unread(&c, id, reader)?,
             });
-            bot["reader_pending"] = pending;
+            bot["reader_pending"] = json!(pending.remove(id).unwrap_or_default());
         }
         if shared && reader_admin == Some(false) {
             bot["thread_grants"] = json!([]);
         }
-        let told: Vec<&Value> = reminders.iter().filter(|r| r["bot"] == bot["id"]).collect();
-        if !told.is_empty() {
-            bot["reminders"] = json!(told);
+        if let Some(told) = reminders.remove(&id) {
+            bot["reminders"] = Value::Array(told);
         }
         bots.push(bot);
+    }
+    let cursors: Vec<_> = unread
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|id| *id > 0)
+        .collect();
+    let notices = receipts::notices_batch(&c, &cursors)?;
+    for (bot, ids) in bots.iter_mut().zip(unread) {
+        for id in ids.into_iter().filter(|id| *id > 0) {
+            let notice = notices
+                .get(&id)
+                .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            bot["reader_unread"]["notices"][id.to_string()] = notice.clone();
+        }
     }
     let mut out = Value::Null;
     out["bots"] = Value::Array(bots);

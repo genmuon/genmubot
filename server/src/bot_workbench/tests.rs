@@ -4157,6 +4157,13 @@ async fn batched_list_and_chat_helpers_match_unbatched_byte_for_byte() {
         .unwrap();
         receipts::delivered(&a, &c, "t1").unwrap();
 
+        c.execute_batch(
+            r#"INSERT INTO bot_github_repos VALUES('b1','["demo/project"]');
+               INSERT INTO computer_grants(bot_id,computer,app,name,expires_at)
+                 VALUES('b1','old','shell','Expired',0);"#,
+        )
+        .unwrap();
+
         // b2: market bot + attachment-only user message
         c.execute(
             "INSERT INTO bots(id,name,provider,project) VALUES('b2','Bot2','claude',?1)",
@@ -4194,6 +4201,14 @@ async fn batched_list_and_chat_helpers_match_unbatched_byte_for_byte() {
         )
         .unwrap();
 
+        // Hidden, forgotten and unmessaged tasks count, but never light up a tab.
+        c.execute_batch(r#"INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
+                VALUES('h','b2','','queued','hidden'), ('f','b2','','running','forgotten'),
+                      ('n','b2','','queued','no-message');
+            INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason)
+                VALUES('h','b2','h','h','{"hidden":true}','fresh',''),('f','b2','f','f','{}','fresh','');
+            INSERT INTO forgotten_turns(task_id,bot_id) VALUES('f','b2');
+            INSERT INTO bot_approval_modes VALUES('b2','{"github":"never","connectors":"auto"}');"#).unwrap();
         // r1: room bot with members and mode
         c.execute(
             "INSERT INTO bots(id,name,provider,project) VALUES('r1','Room1',?1,'')",
@@ -4237,9 +4252,24 @@ async fn batched_list_and_chat_helpers_match_unbatched_byte_for_byte() {
         );
     }
 
+    let b1 = batched_bots.iter().find(|b| b["id"] == "b1").unwrap();
+    assert_eq!(b1["approval"], "auto");
+    assert_eq!(b1["github_repos"], json!(["demo/project"]));
+    assert_eq!(b1["follow_pulls"], true);
+    assert_eq!(b1["background"], "v1");
+    assert_eq!(b1["computer_grants"].as_array().unwrap().len(), 1);
+    assert_eq!(b1["thread_grants"].as_array().unwrap().len(), 1);
+    assert_eq!(b1["queued_count"], 1);
+    let room = batched_bots.iter().find(|b| b["id"] == "r1").unwrap();
+    assert_eq!(room["room_mode"], rooms::MODE_ROUND_ROBIN);
     // Verify attachment-only bot resolved its filename preview in the list
     let b2 = batched_bots.iter().find(|b| b["id"] == "b2").unwrap();
     assert_eq!(b2["last_message_preview"], "report.pdf");
+    assert_eq!(b2["approval"], "auto");
+    assert_eq!(b2["approval_by_operation"]["github"], "never");
+    assert_eq!(b2["queued_count"], 2);
+    assert_eq!(b2["working"], false);
+    assert!(b2["github_repos"].is_null());
 
     // Compare batched chat helpers against single-item helpers
     let task_ids = ["t1", "t2", "t3"];

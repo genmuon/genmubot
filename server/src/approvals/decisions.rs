@@ -814,82 +814,53 @@ pub fn granted(
     }
     Ok(!lineage.is_empty())
 }
-/// What the owner sees and can take back in the bot's settings.
+type GrantMap = HashMap<String, Vec<Value>>;
+
+/// Per-tab grants are shown separately, and disappear when their tab closes.
+/// Keep the indexed single-Bot lookup and full list on the same projection.
+pub(crate) fn read_grants(
+    c: &Connection,
+    bot: Option<&str>,
+) -> rusqlite::Result<(GrantMap, GrantMap)> {
+    let filter = if bot.is_some() { "bot_id=?1 AND" } else { "" };
+    let mut q = c.prepare_cached(&format!(
+        "SELECT bot_id,connector,tool FROM connector_grants
+         WHERE {filter} (instr(connector,'@')=0 OR NOT EXISTS(
+             SELECT 1 FROM closed_bot_threads WHERE thread_id=substr(connector,instr(connector,'@')+1)
+         )) ORDER BY bot_id,connector,tool"
+    ))?;
+    let (mut tools, mut threads) = (GrantMap::new(), GrantMap::new());
+    let mut rows = q.query(rusqlite::params_from_iter(bot))?;
+    while let Some(r) = rows.next()? {
+        let connector: String = r.get(1)?;
+        let mut grant = json!({"connector":connector,"tool":r.get::<_,String>(2)?});
+        let target = if let Some((_, thread)) = connector.split_once('@') {
+            grant["thread"] = thread.into();
+            &mut threads
+        } else {
+            &mut tools
+        };
+        target.entry(r.get(0)?).or_default().push(grant);
+    }
+    Ok((tools, threads))
+}
+
 pub fn grants(c: &Connection, bot: &str) -> rusqlite::Result<Vec<Value>> {
-    let mut q = c.prepare_cached(
-        // A yes for one tab of the chat goes with that tab, not into the Bot's settings.
-        "SELECT connector,tool FROM connector_grants WHERE bot_id=?1 AND instr(connector,'@')=0 ORDER BY connector,tool",
-    )?;
-    let rows = q
-        .query_map([bot], |r| {
-            Ok(json!({"connector":r.get::<_,String>(0)?,"tool":r.get::<_,String>(1)?}))
-        })?
-        .collect();
-    rows
+    Ok(read_grants(c, Some(bot))?.0.remove(bot).unwrap_or_default())
 }
 
-pub fn grants_all(c: &Connection) -> rusqlite::Result<HashMap<String, Vec<Value>>> {
-    let mut q = c.prepare_cached(
-        "SELECT bot_id,connector,tool FROM connector_grants WHERE instr(connector,'@')=0 ORDER BY bot_id,connector,tool",
-    )?;
-    let mut out: HashMap<String, Vec<Value>> = HashMap::new();
-    let mut rows = q.query([])?;
-    while let Some(r) = rows.next()? {
-        let bot_id: String = r.get(0)?;
-        out.entry(bot_id)
-            .or_default()
-            .push(json!({"connector":r.get::<_,String>(1)?,"tool":r.get::<_,String>(2)?}));
-    }
-    Ok(out)
+pub fn grants_all(c: &Connection) -> rusqlite::Result<GrantMap> {
+    Ok(read_grants(c, None)?.0)
 }
 
-/// Permissions remembered for a single open chat tab (`<connector>@<thread>`).
 pub fn thread_grants(c: &Connection, bot: &str) -> rusqlite::Result<Vec<Value>> {
-    let mut q = c.prepare_cached(
-        "SELECT connector,substr(connector,instr(connector,'@')+1),tool
-         FROM connector_grants
-         WHERE bot_id=?1 AND instr(connector,'@')>0
-           AND NOT EXISTS(
-               SELECT 1 FROM closed_bot_threads
-               WHERE thread_id=substr(connector,instr(connector,'@')+1)
-           )
-         ORDER BY connector,tool",
-    )?;
-    let rows = q
-        .query_map([bot], |r| {
-            Ok(json!({
-                "connector": r.get::<_, String>(0)?,
-                "thread": r.get::<_, String>(1)?,
-                "tool": r.get::<_, String>(2)?,
-            }))
-        })?
-        .collect();
-    rows
+    Ok(read_grants(c, Some(bot))?.1.remove(bot).unwrap_or_default())
 }
 
-pub fn thread_grants_all(c: &Connection) -> rusqlite::Result<HashMap<String, Vec<Value>>> {
-    let mut q = c.prepare_cached(
-        "SELECT bot_id,connector,substr(connector,instr(connector,'@')+1),tool
-         FROM connector_grants
-         WHERE instr(connector,'@')>0
-           AND NOT EXISTS(
-               SELECT 1 FROM closed_bot_threads
-               WHERE thread_id=substr(connector,instr(connector,'@')+1)
-           )
-         ORDER BY bot_id,connector,tool",
-    )?;
-    let mut out: HashMap<String, Vec<Value>> = HashMap::new();
-    let mut rows = q.query([])?;
-    while let Some(r) = rows.next()? {
-        let bot_id: String = r.get(0)?;
-        out.entry(bot_id).or_default().push(json!({
-            "connector": r.get::<_, String>(1)?,
-            "thread": r.get::<_, String>(2)?,
-            "tool": r.get::<_, String>(3)?,
-        }));
-    }
-    Ok(out)
+pub fn thread_grants_all(c: &Connection) -> rusqlite::Result<GrantMap> {
+    Ok(read_grants(c, None)?.1)
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Revoke {

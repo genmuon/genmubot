@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 
 mod decisions;
 pub mod permission;
+pub(crate) use decisions::read_grants;
 #[cfg(unix)]
 pub use decisions::submit_deployment;
 #[cfg(any(test, feature = "test-support"))]
@@ -824,12 +825,8 @@ fn valid_mode(mode: &str) -> &'static str {
 
 pub fn saved_modes_all(c: &Connection) -> rusqlite::Result<HashMap<String, String>> {
     let mut stmt = c.prepare_cached("SELECT bot_id, mode FROM bot_approval_modes")?;
-    let mut out = HashMap::new();
-    let mut rows = stmt.query([])?;
-    while let Some(r) = rows.next()? {
-        out.insert(r.get::<_, String>(0)?, r.get::<_, String>(1)?);
-    }
-    Ok(out)
+    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    rows.collect()
 }
 
 pub fn mode_from_saved(saved: &str) -> &'static str {
@@ -877,7 +874,11 @@ pub fn set_team_mode(
 fn task_mode(a: &App, c: &Connection, bot: &str, operation: &str) -> &'static str {
     let saved = saved_mode(c, bot);
     if a.hooks.policy().shared(a) || saved.trim_start().starts_with('{') {
-        return valid_mode(team_modes(c, bot)[operation].as_str().unwrap_or_default());
+        return valid_mode(
+            team_modes_from_saved(&saved)[operation]
+                .as_str()
+                .unwrap_or_default(),
+        );
     }
     valid_mode(&saved)
 }
@@ -1509,14 +1510,40 @@ pub fn pending_counts(c: &Connection) -> rusqlite::Result<HashMap<String, i64>> 
     }
     Ok(counts)
 }
-/// The entry checks the Bot that owns the card to decide who can approve it. A question goes to
-/// the person who asked the Bot, even when an admin could inspect that conversation.
+#[derive(Default, serde::Serialize)]
+pub(crate) struct TeamPending {
+    main: i64,
+    private: i64,
+    all: i64,
+    approvals: i64,
+    other_approvals: i64,
+    private_approvals: i64,
+    other_private_approvals: i64,
+}
+
 pub fn team_pending_counts(
     c: &Connection,
     bot: &str,
     reader: &str,
     main_tab: &str,
 ) -> rusqlite::Result<Value> {
+    let mut counts = team_pending_for(
+        c,
+        crate::default_policy_hooks(),
+        reader,
+        HashMap::from([(bot, main_tab)]),
+    )?;
+    Ok(json!(counts.remove(bot).unwrap_or_default()))
+}
+
+/// Each card is scoped to its owning Bot. Questions belong to the person who
+/// asked, even when an admin can inspect the conversation.
+pub(crate) fn team_pending_for(
+    c: &Connection,
+    policy: &dyn hooks::PolicyHooks,
+    reader: &str,
+    mains: HashMap<&str, &str>,
+) -> rusqlite::Result<HashMap<String, TeamPending>> {
     let admin = TeamReader {
         user: reader,
         admin: true,
@@ -1528,64 +1555,62 @@ pub fn team_pending_counts(
         head: true,
     };
     let mut query = c.prepare_cached(
-        "SELECT a.connector,coalesce(json_extract(a.request,'$.path'),''),
-                json_type(a.request,'$.body.production') IS 'true',m.author,x.thread_id
+        "SELECT a.bot_id, a.connector, coalesce(json_extract(a.request,'$.path'),''),
+                json_type(a.request,'$.body.production') IS 'true', m.author, coalesce(x.thread_id,'')
          FROM connector_actions a
          LEFT JOIN bot_messages m ON m.task_id=a.task_id
          LEFT JOIN thread_tasks x ON x.task_id=a.task_id
-         WHERE a.bot_id=?1 AND a.status='pending' AND a.expires_at>?2",
+         WHERE a.status='pending' AND a.expires_at>?2
+           AND a.bot_id IN (SELECT key FROM json_each(?1))",
     )?;
-    let mut rows = query.query(params![bot, now()])?;
-    let (mut main, mut private, mut all, mut approvals, mut other_approvals) = (0, 0, 0, 0, 0);
-    let (mut private_approvals, mut other_private_approvals) = (0, 0);
+    let mut rows = query.query(params![serde_json::to_string(&mains).unwrap(), now()])?;
+    let mut counts = HashMap::<String, TeamPending>::new();
     while let Some(row) = rows.next()? {
-        let connector: String = row.get(0)?;
-        let path: String = row.get(1)?;
-        let production: bool = row.get(2)?;
-        let kind = CardKind::new(&connector, &path, true, production);
-        let author: Option<String> = row.get(3)?;
-        let author = author.as_deref();
-        let thread: Option<String> = row.get(4)?;
-        let thread = thread.as_deref().unwrap_or_default();
-        let policy = crate::default_policy_hooks();
-        if policy.central_archived_main(thread, main_tab) {
+        let bot: String = row.get(0)?;
+        let Some(&main) = mains.get(bot.as_str()) else {
+            continue;
+        };
+        let tab: String = row.get(5)?;
+        if policy.central_archived_main(&tab, main) {
             continue;
         }
+        let kind = CardKind::new(
+            &row.get::<_, String>(1)?,
+            &row.get::<_, String>(2)?,
+            true,
+            row.get(3)?,
+        );
+        let author: Option<String> = row.get(4)?;
+        let author = author.as_deref();
         if kind == CardKind::Question {
             if admin.denial(kind, author, TeamDecision::Answer).is_none() {
-                main += i64::from(thread == main_tab);
-                private += i64::from(policy.central_owns_private_thread(reader, bot, thread));
-                all += 1;
+                let private = policy.central_owns_private_thread(reader, &bot, &tab);
+                let count = counts.entry(bot).or_default();
+                count.main += i64::from(tab == main);
+                count.private += i64::from(private);
+                count.all += 1;
             }
         } else {
-            let admin_can_decide = admin.denial(kind, author, TeamDecision::Once).is_none();
-            let head_can_decide = head.denial(kind, author, TeamDecision::Once).is_none();
-            if thread.starts_with("u-") {
-                private_approvals += i64::from(
-                    admin_can_decide
-                        && policy.central_approval_thread(thread, main_tab, true, true),
-                );
-                other_private_approvals += i64::from(
-                    head_can_decide
-                        && policy.central_approval_thread(thread, main_tab, true, false),
-                );
+            let count = counts.entry(bot).or_default();
+            let private = tab.starts_with("u-");
+            let (admins, heads) = if private {
+                (
+                    &mut count.private_approvals,
+                    &mut count.other_private_approvals,
+                )
             } else {
-                approvals += i64::from(
-                    admin_can_decide
-                        && policy.central_approval_thread(thread, main_tab, false, true),
-                );
-                other_approvals += i64::from(
-                    head_can_decide
-                        && policy.central_approval_thread(thread, main_tab, false, false),
-                );
+                (&mut count.approvals, &mut count.other_approvals)
+            };
+            for (role, total) in [(admin, admins), (head, heads)] {
+                if role.denial(kind, author, TeamDecision::Once).is_none()
+                    && policy.central_approval_thread(&tab, main, private, role.admin)
+                {
+                    *total += 1;
+                }
             }
         }
     }
-    Ok(json!({
-        "main":main,"private":private,"all":all,
-        "approvals":approvals,"other_approvals":other_approvals,
-        "private_approvals":private_approvals,"other_private_approvals":other_private_approvals,
-    }))
+    Ok(counts)
 }
 /// Every approval the owner can still decide, oldest first: the Bot list shows them, so a phone
 /// decides where it lands. Questions stay in their chat, where the answer is typed. `home` is the

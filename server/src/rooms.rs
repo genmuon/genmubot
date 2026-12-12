@@ -53,23 +53,26 @@ pub fn mode(c: &Connection, room: &str) -> rusqlite::Result<String> {
             |r| r.get(0),
         )
         .optional()?;
-    Ok(saved
+    Ok(saved_mode(saved))
+}
+
+pub(crate) fn saved_mode(saved: Option<String>) -> String {
+    saved
         .filter(|m| VALID_MODES.contains(&m.as_str()))
-        .unwrap_or_else(|| MODE_AUTO.to_owned()))
+        .unwrap_or_else(|| MODE_AUTO.to_owned())
 }
 
 pub fn modes_all(c: &Connection) -> rusqlite::Result<HashMap<String, String>> {
     let mut stmt = c.prepare_cached("SELECT room_id, mode FROM room_settings")?;
-    let mut out = HashMap::new();
+    let mut modes = HashMap::new();
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
-        let room_id: String = r.get(0)?;
-        let saved: String = r.get(1)?;
-        if VALID_MODES.contains(&saved.as_str()) {
-            out.insert(room_id, saved);
+        let mode: String = r.get(1)?;
+        if VALID_MODES.contains(&mode.as_str()) {
+            modes.insert(r.get(0)?, mode);
         }
     }
-    Ok(out)
+    Ok(modes)
 }
 
 /// Everyone still around, in the order they were added.

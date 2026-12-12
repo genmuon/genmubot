@@ -321,15 +321,24 @@ fn cached_personality(path: &FsPath) -> Option<&'static str> {
 
 /// The list and detail routes both project these fields. Read metadata by name because
 /// upgraded databases and fresh installs can have different physical column orders.
-pub(crate) const BOT_SELECT: &str = "SELECT b.id,b.name,b.provider,b.project,b.created_at,m.*,
+pub(crate) const BOT_SELECT: &str = "SELECT b.id,b.name,b.provider,b.project,b.created_at,
+    repo.repos AS github_repos, follow.bot_id IS NOT NULL AS follow_pulls,
+    approval.mode AS approval_mode, bg.version AS background_version, room.mode AS room_mode,
+    m.*,
     (SELECT count(*) FROM bot_messages m WHERE m.bot_id=b.id AND m.origin='user'
      AND m.created_at>=strftime('%Y-%m-%dT%H:%M:%fZ','now','-30 days')) AS used
-    FROM bots b LEFT JOIN bot_metadata m ON m.bot_id=b.id WHERE m.deleted_at IS NULL";
+    FROM bots b LEFT JOIN bot_metadata m ON m.bot_id=b.id
+    LEFT JOIN bot_github_repos repo ON repo.bot_id=b.id
+    LEFT JOIN bot_pull_follows follow ON follow.bot_id=b.id
+    LEFT JOIN bot_approval_modes approval ON approval.bot_id=b.id
+    LEFT JOIN bot_backgrounds bg ON bg.bot_id=b.id
+    LEFT JOIN room_settings room ON room.room_id=b.id
+    WHERE m.deleted_at IS NULL";
 
 pub(crate) fn bot_row(a: &App, r: &rusqlite::Row) -> rusqlite::Result<Value> {
     let text = |column: &str| r.get::<_, Option<String>>(column);
     let flag = |column: &str| r.get::<_, Option<bool>>(column);
-    Ok(json!({
+    let mut bot = json!({
         "id": r.get::<_,String>("id")?,
         "name": r.get::<_,String>("name")?,
         "provider": r.get::<_,String>("provider")?,
@@ -357,24 +366,38 @@ pub(crate) fn bot_row(a: &App, r: &rusqlite::Row) -> rusqlite::Result<Value> {
         "vendor": text("vendor")?,
         "used": r.get::<_,i64>("used")?,
         "sleeping": false,
-    }))
+        "github_repos": text("github_repos")?.and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok()),
+        "follow_pulls": r.get::<_, bool>("follow_pulls")?,
+        "background": text("background_version")?,
+    });
+    if bot["provider"] == rooms::PROVIDER {
+        bot["room_mode"] = rooms::saved_mode(text("room_mode")?).into();
+    }
+    let modes = approvals::team_modes_from_saved(&text("approval_mode")?.unwrap_or_default());
+    if !a.hooks.policy().shared(a) {
+        bot["approval"] = modes["connectors"].clone();
+    }
+    bot["approval_by_operation"] = modes;
+    Ok(bot)
 }
 
-/// Preloaded per-bot maps for `GET /api/bots` so listing N bots executes O(1) aggregate queries
-/// instead of per-bot N+1 lookups across metadata, receipts, grants, and task context tables.
+#[derive(Default)]
+struct Activity {
+    queued: i64,
+    running: bool,
+    visible_tabs: std::collections::HashSet<String>,
+}
+
+/// Request-local projections shared by the Bot list and task context.
 pub struct BatchData {
-    queued_counts: HashMap<String, i64>,
-    running_counts: HashMap<String, i64>,
+    activity: HashMap<String, Activity>,
     pending_actions: HashMap<String, i64>,
-    github_repos: HashMap<String, Vec<String>>,
     backups: HashMap<String, Vec<String>>,
     unread_cursors: HashMap<String, i64>,
     unread_notices: HashMap<i64, Value>,
     chosen_computers: HashMap<String, String>,
     moving_bots: std::collections::HashSet<String>,
     move_statuses: HashMap<String, Value>,
-    approval_modes: HashMap<String, String>,
-    follow_pulls: std::collections::HashSet<String>,
     cat_bot: Option<String>,
     system_bot: Option<String>,
     managed_workspaces: HashMap<String, String>,
@@ -383,9 +406,7 @@ pub struct BatchData {
     tool_grants: HashMap<String, Vec<Value>>,
     thread_grants: HashMap<String, Vec<Value>>,
     market_summaries: HashMap<String, Value>,
-    backgrounds: HashMap<String, String>,
     room_members: HashMap<String, Vec<String>>,
-    room_modes: HashMap<String, String>,
     cleaning_up_bots: std::collections::HashSet<String>,
     team_model_prefs: Option<hooks::ModelBatch>,
 }
@@ -393,37 +414,33 @@ pub struct BatchData {
 impl BatchData {
     pub fn load(a: &crate::App, c: &Connection) -> rusqlite::Result<Self> {
         use rusqlite::OptionalExtension;
-        let mut queued_counts = HashMap::new();
-        let mut running_counts = HashMap::new();
+        let mut activity = HashMap::<String, Activity>::new();
         {
+            // Every active task counts for the queue, including hidden and delegated jobs.
+            // Only visible messages put a working indicator on a reader's tab.
             let mut stmt = c.prepare_cached(
-                "SELECT bot_id, status, count(*) FROM tasks WHERE status IN ('queued','running') GROUP BY bot_id, status",
+                "SELECT t.bot_id,t.status='running',
+                     CASE WHEN m.task_id IS NOT NULL AND json_extract(m.payload,'$.hidden') IS NULL
+                     AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id=t.id)
+                     THEN COALESCE(x.thread_id,'') END
+                 FROM tasks t LEFT JOIN bot_messages m ON m.task_id=t.id
+                 LEFT JOIN thread_tasks x ON x.task_id=t.id
+                 WHERE t.status IN ('queued','running')",
             )?;
             let mut rows = stmt.query([])?;
             while let Some(r) = rows.next()? {
-                let bot_id: String = r.get(0)?;
-                let status: String = r.get(1)?;
-                let count: i64 = r.get(2)?;
-                if status == "queued" {
-                    queued_counts.insert(bot_id, count);
+                let active = activity.entry(r.get(0)?).or_default();
+                if r.get(1)? {
+                    active.running = true;
                 } else {
-                    running_counts.insert(bot_id, count);
+                    active.queued += 1;
+                }
+                if let Some(tab) = r.get(2)? {
+                    active.visible_tabs.insert(tab);
                 }
             }
         }
         let pending_actions = approvals::pending_counts(c)?;
-        let mut github_repos = HashMap::new();
-        {
-            let mut stmt = c.prepare_cached("SELECT bot_id, repos FROM bot_github_repos")?;
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                let bot_id: String = r.get(0)?;
-                let raw: String = r.get(1)?;
-                if let Ok(parsed) = serde_json::from_str::<Vec<String>>(&raw) {
-                    github_repos.insert(bot_id, parsed);
-                }
-            }
-        }
         let mut backups: HashMap<String, Vec<String>> = HashMap::new();
         {
             let mut stmt =
@@ -453,15 +470,6 @@ impl BatchData {
         let chosen_computers = a.hooks.execution().chosen_all(a, c)?;
         let moving_bots = a.hooks.execution().moving_all(a);
         let move_statuses = a.hooks.execution().move_statuses_all(c, &moving_bots)?;
-        let approval_modes = crate::approvals::saved_modes_all(c)?;
-        let mut follow_pulls = std::collections::HashSet::new();
-        {
-            let mut stmt = c.prepare_cached("SELECT bot_id FROM bot_pull_follows")?;
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                follow_pulls.insert(r.get::<_, String>(0)?);
-            }
-        }
         let cat_bot = crate::cat::id(c)?;
         let system_bot: Option<String> = c
             .prepare_cached("SELECT bot_id FROM workbench_system_bot LIMIT 1")?
@@ -478,12 +486,9 @@ impl BatchData {
         }
         let canonical_workspace_root = a.workspace_root.canonicalize().ok();
         let computer_grants = computer::grants_all(c)?;
-        let tool_grants = approvals::grants_all(c)?;
-        let thread_grants = approvals::thread_grants_all(c)?;
+        let (tool_grants, thread_grants) = approvals::read_grants(c, None)?;
         let market_summaries = market::summaries_all(c)?;
-        let backgrounds = backgrounds::versions_all(c)?;
         let room_members = rooms::members_all(c)?;
-        let room_modes = rooms::modes_all(c)?;
         let cleaning_up_bots = {
             let stop_tasks: Vec<String> = a.stops.lock().unwrap().keys().cloned().collect();
             let mut set = std::collections::HashSet::new();
@@ -500,18 +505,14 @@ impl BatchData {
         };
         let team_model_prefs = a.hooks.enrichment().load_model_batch(a, c)?;
         Ok(Self {
-            queued_counts,
-            running_counts,
+            activity,
             pending_actions,
-            github_repos,
             backups,
             unread_cursors,
             unread_notices,
             chosen_computers,
             moving_bots,
             move_statuses,
-            approval_modes,
-            follow_pulls,
             cat_bot,
             system_bot,
             managed_workspaces,
@@ -520,9 +521,7 @@ impl BatchData {
             tool_grants,
             thread_grants,
             market_summaries,
-            backgrounds,
             room_members,
-            room_modes,
             cleaning_up_bots,
             team_model_prefs,
         })
@@ -541,13 +540,18 @@ impl BatchData {
     }
 
     pub fn has_active_tasks(&self, bot: &str) -> bool {
-        self.queued_counts.get(bot).copied().unwrap_or(0) > 0
-            || self.running_counts.get(bot).copied().unwrap_or(0) > 0
+        self.activity.contains_key(bot)
+    }
+
+    pub(crate) fn working_tabs(&self, bot: &str) -> Option<&std::collections::HashSet<String>> {
+        self.activity
+            .get(bot)
+            .map(|a| &a.visible_tabs)
+            .filter(|tabs| !tabs.is_empty())
     }
 
     pub fn is_running(&self, bot: &str) -> bool {
-        self.running_counts.get(bot).copied().unwrap_or(0) > 0
-            || self.cleaning_up_bots.contains(bot)
+        self.activity.get(bot).is_some_and(|a| a.running) || self.cleaning_up_bots.contains(bot)
     }
 
     pub fn is_cleaning_up(&self, bot: &str) -> bool {
@@ -612,17 +616,6 @@ pub(crate) fn enrich_batched(
         let limit = a.hooks.policy().capped(a, runner::Access::Workspace);
         bot["file_access_limit"] = json!(limit.as_str());
     }
-    let saved_approval = batch.map(|b| b.approval_modes.get(&id).map(String::as_str).unwrap_or(""));
-    bot["approval_by_operation"] = match saved_approval {
-        Some(saved) => crate::approvals::team_modes_from_saved(saved),
-        None => crate::approvals::team_modes(c, &id),
-    };
-    if !a.hooks.policy().shared(a) {
-        bot["approval"] = match saved_approval {
-            Some(saved) => json!(crate::approvals::mode_from_saved(saved)),
-            None => json!(crate::approvals::mode(c, &id)),
-        };
-    }
     match batch {
         Some(b) => {
             if b.cat_bot.as_deref() != Some(id.as_str()) && !b.market_summaries.contains_key(&id) {
@@ -638,14 +631,6 @@ pub(crate) fn enrich_batched(
             }
         }
     }
-    bot["follow_pulls"] = match batch {
-        Some(b) => json!(b.follow_pulls.contains(&id)),
-        None => json!(crate::bot_pulls::follow::on(c, &id)),
-    };
-    bot["github_repos"] = match batch {
-        Some(b) => json!(b.github_repos.get(&id)),
-        None => json!(github_repos(c, &id)),
-    };
     bot["backups"] = match batch {
         Some(b) => json!(b.backups.get(&id).map(Vec::as_slice).unwrap_or(&[])),
         None => json!(backups(c, &id)),
@@ -665,20 +650,22 @@ pub(crate) fn enrich_batched(
         Some(b) => json!(b.computer_grants.get(&id).map(Vec::as_slice).unwrap_or(&[])),
         None => json!(computer::grants(c, &id)?),
     };
-    bot["tool_grants"] = match batch {
-        Some(b) => json!(b.tool_grants.get(&id).map(Vec::as_slice).unwrap_or(&[])),
-        None => json!(approvals::grants(c, &id)?),
+    let single;
+    let (tools, threads) = match batch {
+        Some(b) => (&b.tool_grants, &b.thread_grants),
+        None => {
+            single = approvals::read_grants(c, Some(&id))?;
+            (&single.0, &single.1)
+        }
     };
-    bot["thread_grants"] = match batch {
-        Some(b) => json!(b.thread_grants.get(&id).map(Vec::as_slice).unwrap_or(&[])),
-        None => json!(approvals::thread_grants(c, &id)?),
-    };
+    bot["tool_grants"] = json!(tools.get(&id).map(Vec::as_slice).unwrap_or_default());
+    bot["thread_grants"] = json!(threads.get(&id).map(Vec::as_slice).unwrap_or_default());
     bot["market"] = match batch {
         Some(b) => b.market_summaries.get(&id).cloned().unwrap_or(Value::Null),
         None => market::summary(c, &id)?,
     };
     bot["queued_count"] = match batch {
-        Some(b) => json!(b.queued_counts.get(&id).copied().unwrap_or(0)),
+        Some(b) => json!(b.activity.get(&id).map_or(0, |a| a.queued)),
         None => json!(c
             .prepare_cached("SELECT count(*) FROM tasks WHERE bot_id=?1 AND status='queued'")?
             .query_row([&id], |r| r.get::<_, i64>(0))?),
@@ -687,29 +674,17 @@ pub(crate) fn enrich_batched(
         Some(b) => json!(b.pending_actions.get(&id).copied().unwrap_or(0)),
         None => json!(approvals::pending_count(c, &id)?),
     };
-    bot["background"] = match batch {
-        Some(b) => json!(b.backgrounds.get(&id)),
-        None => json!(backgrounds::version(c, &id)?),
-    };
     bot["last_preview"] = json!("");
     bot["last_failed"] = json!(false);
     bot["last_message_at"] = Value::Null;
     if bot["provider"] == rooms::PROVIDER {
-        match batch {
-            Some(b) => {
-                bot["members"] = json!(b.room_members.get(&id).map(Vec::as_slice).unwrap_or(&[]));
-                bot["room_mode"] = json!(b
-                    .room_modes
-                    .get(&id)
-                    .map(String::as_str)
-                    .unwrap_or(rooms::MODE_AUTO));
-            }
-            None => {
-                let members = rooms::members(c, &id)?;
-                bot["members"] = json!(members.iter().map(|m| &m.0).collect::<Vec<_>>());
-                bot["room_mode"] = json!(rooms::mode(c, &id)?);
-            }
-        }
+        bot["members"] = match batch {
+            Some(b) => json!(b.room_members.get(&id).map(Vec::as_slice).unwrap_or(&[])),
+            None => json!(rooms::members(c, &id)?
+                .into_iter()
+                .map(|m| m.0)
+                .collect::<Vec<_>>()),
+        };
     }
     let mut q = c.prepare_cached(
             "SELECT ce.kind,ce.content,e.kind,e.data,ce.created_at FROM bot_chat_entries ce
