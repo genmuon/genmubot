@@ -868,6 +868,7 @@ fn owned(s: &State, account: &Value, k: &Kit, wide: bool) -> El {
                             .w_full()
                             .pb(6.0)
                             .gap(4.0)
+                            .radius(crate::theme::radius::MD)
                             .child(super::list_row(
                                 k,
                                 format!("market-license-head-{i}"),
@@ -981,7 +982,7 @@ fn selling(s: &State, account: &Value, k: &Kit) -> El {
 /// One's own listing: the word and tone of its state, on its row and on its page.
 fn listing_state(item: &Value) -> (&'static str, Tone) {
     if item["status"] == "blocked" {
-        ("已被下架", Tone::Danger)
+        ("已被平台下架", Tone::Danger)
     } else if item["review"] == "rejected" {
         ("未通过", Tone::Danger)
     } else if item["review"] == "pending" {
@@ -1669,10 +1670,12 @@ pub(super) mod tests {
                 fixture: true,
                 ready: true,
                 bots: vec![json!({"id": "b1", "name": "助手", "access": "workspace"})],
+                backend_session: Some(12),
                 ..State::default()
             };
             sheet::open(&mut state, sheet::ASSISTANTS);
             state.stage.reading = true;
+            state.market.begin(Some(12));
             state.market.connected = Some(true);
             state.market.tab = Tab::Owned;
             state.market.account = json!({
@@ -1700,6 +1703,15 @@ pub(super) mod tests {
                     "{key} overflowed viewport {size:?}: x={x}, w={w}"
                 );
             }
+            // Narrow or wide, the whole row is a button with the corners its hover, press and
+            // focus ring follow.
+            let row = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("market-license-0"))
+                .unwrap();
+            assert_eq!(row.role, "button", "{size:?}");
+            assert_eq!(row.radius, crate::theme::radius::MD, "{size:?}");
             if size.0 <= 320.0 {
                 let head = rt.presented("market-license-head-0").unwrap().0;
                 let update = rt.presented("market-update-b1").unwrap().0;
@@ -1707,6 +1719,10 @@ pub(super) mod tests {
                     update[1] >= head[1] + head[3] - 0.5,
                     "narrow two-button strip should stack below license header: head={head:?}, update={update:?}"
                 );
+                // The update key inside the pressable row opens its own form, not the details.
+                tap(&mut rt, "market-update-b1");
+                assert!(seller::editing(&rt.state));
+                assert!(rt.state.market.selected.is_none());
             }
         }
     }

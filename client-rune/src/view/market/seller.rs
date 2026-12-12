@@ -1237,7 +1237,7 @@ fn listing_form(s: &State, form: &ListingDraft, k: &Kit) -> (El, Option<El>) {
         .w_full()
         .gap(12.0)
         .child(heading(&form.name, k))
-        .child(facts)
+        .children((state.is_some() || listing.is_some()).then_some(facts))
         .children(pitch)
         .children(reason);
     if form.blocked {
@@ -1725,6 +1725,10 @@ mod tests {
                 .iter()
                 .any(|e| e.text.as_deref() == Some("取消"))
         );
+        // A listing the account no longer holds leaves no empty facts row under the name.
+        rt.update(|s, _| s.market.account["listings"] = json!([]));
+        rt.frame(0.0);
+        assert!(rt.find("market-listing-facts").is_none());
     }
 
     #[test]
