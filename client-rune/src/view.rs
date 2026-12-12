@@ -134,6 +134,14 @@ pub fn poll_copied(s: &mut State) -> bool {
     copy_field::poll(s)
 }
 
+// Keep three quarters of a viewport on each side. Refill near the edge,
+// so continuous scrolling can translate the mounted rows between commits.
+fn virtual_column() -> El {
+    col()
+        .growth(GrowthSpec::default())
+        .virtual_overscan(0.75, 0.15)
+}
+
 pub(crate) fn clear_render_caches() {
     markdown::clear_cache();
     widget::clear_cache();

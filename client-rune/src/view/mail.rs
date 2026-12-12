@@ -2486,11 +2486,10 @@ fn list(s: &View<'_>, k: &Kit) -> El {
         let key_indices = visible_indices.clone();
         let row_indices = visible_indices;
         let row_estimate = 45.0 * (s.font_size / 14.0).clamp(0.85, 1.5);
-        col()
+        super::virtual_column()
             .key("mail-list-rows")
             .w_full()
             .role("list")
-            .growth(rune::GrowthSpec::default())
             .virtual_rows(
                 count,
                 row_estimate,

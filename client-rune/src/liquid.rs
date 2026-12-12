@@ -225,7 +225,13 @@ impl Paint {
     }
 
     /// The milk, the colour wash and, under the pointer, the accent edge, in paint order.
-    fn over(&self, slot: &Instance, edge: [f32; 2], opaque_fallback: bool) -> Vec<Instance> {
+    fn over(
+        &self,
+        slot: &Instance,
+        edge: [f32; 2],
+        opaque_fallback: bool,
+        out: &mut Vec<Instance>,
+    ) {
         let k = slot.params[3].max(0.01);
         let solid = self.solid || opaque_fallback;
         let base = Instance {
@@ -237,7 +243,7 @@ impl Paint {
         // The milk covers the whole sheet, bezel included, as iOS's material does: clearing
         // the bezel showed the lens's refraction band as a ring around every panel.
         let [x, _, w, h] = slot.rect;
-        let mut out = vec![Instance {
+        out.push(Instance {
             fill: self.premul(
                 if solid { self.sheet } else { self.neutral },
                 milk(self.tint, solid, self.dark)
@@ -248,7 +254,7 @@ impl Paint {
                     },
             ),
             ..base
-        }];
+        });
         let gradient = |fill: [f32; 4], uv: [f32; 4], t1: f32| Instance {
             fill,
             border: [0.0; 4],
@@ -309,7 +315,6 @@ impl Paint {
                 });
             }
         }
-        out
     }
 }
 
@@ -365,7 +370,6 @@ impl Compositor<State> for Liquid {
                 .map(|i| surface_id(mark_of(i)))
                 .collect();
         f.rt.state.motion.retain_glass(&mounted);
-        let kit = crate::theme::with_system(&f.rt.state, f.rt.env.system_dark);
         let raw_instances = paint::css_shadows(&f.rt.instances, &f.rt.marks);
         let (device, queue, size) = (f.device, f.queue, f.size);
         let clear = f.rt.clear_color();
@@ -391,6 +395,7 @@ impl Compositor<State> for Liquid {
             });
             return;
         }
+        let kit = crate::theme::with_system(&f.rt.state, f.rt.env.system_dark);
         let can_backdrop = target_supports_backdrop(f.target.texture());
         let solid = f.rt.state.glass_mode == "solid";
         let dark = if solid || !can_backdrop {
@@ -434,14 +439,31 @@ impl Compositor<State> for Liquid {
             accent: kit.c.bg_accent,
         };
         let mut instances = Vec::with_capacity(raw_instances.len() + mounted.len() * 12);
-        for &slot in raw_instances.iter() {
-            instances.push(slot);
-            if is_slot(&slot) && surface_id(mark_of(&slot)) != crate::view::lens::GLASS {
-                let edge = f.rt.state.motion.glass_edge(surface_id(mark_of(&slot)));
+        // Copy unchanged stretches together. The indices include all the fills inserted
+        // before each backdrop stop, including the page probe under a fading layer.
+        let mut stops = Vec::new();
+        let mut slots = Vec::with_capacity(mounted.len());
+        let mut from = 0;
+        for (i, slot) in raw_instances.iter().enumerate() {
+            if slot.params[1] != KIND_EFFECT || mark_of(slot) & PREFIX == 0 {
+                continue;
+            }
+            instances.extend_from_slice(&raw_instances[from..=i]);
+            from = i + 1;
+            let at = (instances.len() - 1) as u32;
+            stops.push(at);
+            if mark_of(slot) == PAGE {
+                continue;
+            }
+            slots.push((at, *slot));
+            let id = surface_id(mark_of(slot));
+            if id != crate::view::lens::GLASS {
+                let edge = f.rt.state.motion.glass_edge(id);
                 let opaque_fallback = !can_backdrop || slot.params[0] == 0.0;
-                instances.extend(paint.over(&slot, edge, opaque_fallback));
+                paint.over(slot, edge, opaque_fallback, &mut instances);
             }
         }
+        instances.extend_from_slice(&raw_instances[from..]);
         std::mem::drop(raw_instances);
         if !can_backdrop {
             self.under = None;
@@ -455,12 +477,6 @@ impl Compositor<State> for Liquid {
             });
             return;
         }
-        let slots: Vec<(u32, Instance)> = instances
-            .iter()
-            .enumerate()
-            .filter(|(_, i)| is_slot(i))
-            .map(|(n, i)| (n as u32, *i))
-            .collect();
         let layers: Vec<_> = slots
             .iter()
             .map(|(_, i)| {
@@ -487,9 +503,10 @@ impl Compositor<State> for Liquid {
             .iter()
             .map(|(_, i)| FxSlot::default().scale(i.params[3]).clip(i.clip, i.fade))
             .collect();
-        fx.prepare_with_slots(
+        fx.prepare_with_encoder(
             device,
             queue,
+            f.encoder,
             &rune_fx::FxFrame {
                 viewport: [size.0, size.1],
                 scale: 1.0,
@@ -503,18 +520,11 @@ impl Compositor<State> for Liquid {
         let page = &mut self.page;
         let (under, wrote_under) = (&mut self.under, &mut self.under_fresh);
         let target = f.target;
-        // Every place the frame stops for a backdrop, glass and page probes alike, in order.
-        let stops: Vec<u32> = instances
-            .iter()
-            .enumerate()
-            .filter(|(_, i)| i.params[1] == KIND_EFFECT && mark_of(i) & PREFIX != 0)
-            .map(|(n, _)| n as u32)
-            .collect();
         // The first glass drawn in a layer this frame; layers are encoded before the frame.
         let mut layered: Option<u32> = None;
         // Fail closed: only draw a slot's optical lens after `blur_backdrop` ran with a real
         // backdrop texture for it this frame (never over `FxRenderer`'s transparent-black dummy).
-        let mut ready: HashSet<usize> = HashSet::new();
+        let mut ready = vec![false; slots.len()];
         f.ui.draw_with_backdrop(f.encoder, f.target, clear, &mut |mut phase, s| {
             if s.mark == crate::video::MARK {
                 if let EffectPhase::Draw(pass) = phase {
@@ -597,20 +607,20 @@ impl Compositor<State> for Liquid {
                     // resize), the layer's own backdrop would bend transparent black: leave the
                     // glass out for that frame rather than draw it dark.
                     if s.in_layer && held.is_none() {
-                        ready.remove(&k);
+                        ready[k] = false;
                         return;
                     }
                     if let Some(bd) = held.as_ref().or(s.backdrop) {
                         fx.blur_backdrop(device, queue, enc, bd, k);
-                        ready.insert(k);
+                        ready[k] = true;
                     } else {
-                        ready.remove(&k);
+                        ready[k] = false;
                     }
                     if !s.in_layer {
                         *page = s.backdrop.cloned();
                     }
                 }
-                EffectPhase::Draw(pass) if ready.contains(&k) => {
+                EffectPhase::Draw(pass) if ready[k] => {
                     fx.draw_layer_in(pass, s.format, s.origin, k);
                 }
                 EffectPhase::Draw(_) => {}

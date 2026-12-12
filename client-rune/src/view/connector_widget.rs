@@ -937,7 +937,14 @@ fn parts(s: &State, k: &Kit, id: &str, mut cards: Vec<Value>, none: &str) -> El 
     if cards.is_empty() {
         cards.push(json!({"t": "empty", "p": {"value": tr(none)}}));
     }
-    super::widget::parts(s, k, id, &json!({"t": "stack", "c": cards}))
+    let stack = with_children(json!({"t": "stack"}), cards);
+    super::widget::parts(s, k, id, &stack)
+}
+
+// Move the completed rows into their parent. json! would serialize the entire subtree again.
+fn with_children(mut node: Value, children: Vec<Value>) -> Value {
+    node["c"] = Value::Array(children);
+    node
 }
 
 /// A row of an app's widget was pressed: a PR, Notion page, or Calendar event opens in its card
@@ -2036,8 +2043,13 @@ fn pull_row(repo: &str, private: bool, pr: &Value) -> Option<Value> {
         .flatten()
         .filter_map(|label| label["label"].as_str());
     let state = labels.next().unwrap_or("");
-    let first = labels.filter_map(|label| Some((rank(label)?, label))).min();
-    let (stands, tone) = match (mark(state), first) {
+    let status = mark(state);
+    let first = if matches!(status, Mark::Merged | Mark::Closed) {
+        None
+    } else {
+        labels.filter_map(|label| Some((rank(label)?, label))).min()
+    };
+    let (stands, tone) = match (status, first) {
         (Mark::Merged | Mark::Closed, _) => (state, ""),
         (_, Some((at, label))) if at < WRONG => (label, "danger"),
         (Mark::Draft, _) => (state, ""),
@@ -2100,10 +2112,16 @@ fn project(value: &Value, picked: &[String], filter: PrFilter, query: &str) -> V
             };
             parts.push(json!({"t": "text", "p": {"value": tr(empty), "tone": "muted"}}));
         } else if !rows.is_empty() {
-            parts.push(json!({"t": "rows", "p": {"lined": true}, "c": rows}));
+            parts.push(with_children(
+                json!({"t": "rows", "p": {"lined": true}}),
+                rows,
+            ));
         }
     }
-    json!({"t": "card", "p": {"title": short(repo, picked), "fold": repo}, "c": parts})
+    with_children(
+        json!({"t": "card", "p": {"title": short(repo, picked), "fold": repo}}),
+        parts,
+    )
 }
 
 fn when(at: &str) -> Option<chrono::DateTime<chrono::Local>> {
@@ -2225,7 +2243,8 @@ fn day_cards(value: &Value, kind: &str) -> Vec<Value> {
             if let Some(key) = fold {
                 props["fold"] = json!(key);
             }
-            json!({"t": "card", "p": props, "c": [{"t": "rows", "c": rows}]})
+            let rows = with_children(json!({"t": "rows"}), rows);
+            with_children(json!({"t": "card", "p": props}), vec![rows])
         })
         .collect()
 }
@@ -2411,7 +2430,8 @@ fn page_card(title: Option<&str>, pages: &Value) -> Option<Value> {
         if let Some(label) = title {
             props["fold"] = json!(label);
         }
-        json!({"t": "card", "p": props, "c": [{"t": "rows", "p": {"lined": true}, "c": rows}]})
+        let rows = with_children(json!({"t": "rows", "p": {"lined": true}}), rows);
+        with_children(json!({"t": "card", "p": props}), vec![rows])
     })
 }
 
@@ -2503,6 +2523,47 @@ fn notion(s: &State, k: &Kit, id: &str, kind: &'static str) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_connector_lists_mount_on_demand_and_keep_the_full_quote() {
+        let mut s = State {
+            fixture: true,
+            ..State::default()
+        };
+        crate::fixtures::github_widget(&mut s);
+        let feed = updates_path(&s, "github").unwrap();
+        let project = &mut s.panel_cache.get_mut(&feed).unwrap()["projects"][0];
+        project["updates"] = (1..=100)
+            .map(|i| json!({"number": i, "subject": format!("Change {i}")}))
+            .collect();
+        let mut rt = rune::Runtime::new(
+            s,
+            |s, _| {
+                col().w_full().h_full().child(body(
+                    s,
+                    &crate::theme::kit(false),
+                    "fixture-github",
+                    "github",
+                ))
+            },
+            (320.0, 480.0),
+            rune::Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("widget-row-r.0.0.0").is_some());
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("Change 100"))
+        );
+        let quote = crate::view::widget::markdown(&cards(&rt.state, "github")[0]);
+        assert!(quote.contains("Change 100"));
+        rt.update(|_, tx| tx.scroll_into_view("widget-slot-r.0.0.99"));
+        crate::view::market::tests::tap(&mut rt, "widget-row-r.0.0.99");
+        assert!(
+            pull::path(rt.state.connector_widgets.pull.as_ref().unwrap()).ends_with("&number=100")
+        );
+    }
 
     #[test]
     fn a_pr_row_says_the_one_most_pressing_thing_about_it() {

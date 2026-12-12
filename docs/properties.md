@@ -11,6 +11,11 @@ Run any test by name with `cargo test <name>`.
 
 | Source | Invariant | How it holds | Test |
 |---|---|---|---|
+| Desktop lists | In a large roster the last team Bot and subsequent personal Bots stay reachable after folding, unfolding and scrolling | Counterexample | `team_roster_scrolls_inside_the_card_and_keeps_the_following_personal_rows` |
+| Desktop lists | Moving the cursor reveals a cell even when its row has been unmounted | Counterexample | `arrow_keys_reveal_a_grid_cell_after_its_row_was_unmounted`, `moving_the_cursor_mounts_the_target_sheet_row_in_both_directions` |
+| Desktop lists | Folder selections survive sorting, connector quotes include unmounted rows, and keyboard search reaches offscreen matches | Proof by stable item identity and selection from the full data set | `large_folders_mount_visible_rows_and_select_by_path_after_reordering`, `large_connector_lists_mount_on_demand_and_keep_the_full_quote`, `search_can_wrap_to_and_activate_an_offscreen_result` |
+| Desktop chat | PR preview polling rechecks current authors and verified links as tasks and identities change | Proof by indexing positions and checking current values at poll time | `preview_poll_rechecks_links_and_private_authors_without_reindexing_on_ticks` |
+| Desktop chat | Streaming text reuses message positions while structural changes and session changes invalidate them. Folding a code block preserves its complete source | Proof by index key and shared source | `timeline_positions_track_streams_local_replacements_and_session_changes`, `long_code_block_collapses_expands_and_copies_full_source` |
 | #1077 | The team image installs `bubblewrap socat ripgrep git curl ca-certificates`, which the sandboxes and installers need | Exhaustive; the list is finite | `the_team_image_installs_what_the_sandboxes_need` |
 | #1085 | The team IDs / GenmuIDs the sign-in page lets through are exactly the ones the relay can handle, counting full-width characters, upper case and surrounding spaces | Property test | `the_page_sends_what_the_relay_takes` |
 | #1085 | A GenmuID is never taken for a team ID | Proof: a GenmuID has 11 characters, a team ID 36 | Same as above |

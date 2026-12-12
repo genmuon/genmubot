@@ -17,6 +17,22 @@ client-rune/target/debug/GenmubotRune --scene chat --snap chat.png --size 1180x8
 client-rune/target/debug/GenmubotRune --scene long-chat --snap long-chat.png
 ```
 
+To compare desktop CPU frame times, run the following on an idle machine.
+Omit `GENMUBOT_BENCH_SCENES` to cover all the registered scenes and stress cases.
+
+```sh
+GENMUBOT_BENCH_SCENES=chat,loaded-chat,code-chat,team-roster,folder-500,pulls-200,board-games \
+  cargo test --manifest-path client-rune/Cargo.toml --locked --release --lib desktop_frame_budget -- --ignored --test-threads=1 --nocapture
+```
+
+Each scene warms up for 12 updates at 1920 × 1080 points and 2× scale. The next
+120 updates alternate adding and removing a character in composer state to
+force UI work. Each `frame` row reports the scene, mounted elements, median,
+p95, p99 and maximum time in milliseconds, and the count over 8.33 ms.
+Compare repeated runs on the same machine and build profile. These timings
+end before GPU submission. Measure actual presentation intervals separately
+in a native window during continuous interaction.
+
 Ordinary launch uses the new `~/.genmubot-rune` profile and loopback port 4438.
 Tests can select an absolute `GENMUBOT_RUNE_HOME` and a separate `GENMUBOT_PORT`.
 The client rejects the old installed home/data directory, linked data files,

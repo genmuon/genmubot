@@ -2865,14 +2865,13 @@ pub(super) fn chat(
             std::sync::Arc<super::timeline::TimelineIndex>,
         >::new());
         scroll = scroll.child(
-            col()
+            super::virtual_column()
                 .key("messages")
                 .role("log")
                 .label(tr("聊天记录"))
                 .w_full()
                 .max_w(790.0)
                 .self_center()
-                .growth(GrowthSpec::default())
                 .pt(6.0)
                 .pl(pad_left)
                 .pr(pad_right)
@@ -4261,6 +4260,7 @@ const QUIET_MINUTES: i64 = 10;
 fn writing(s: &State, task: &str) -> bool {
     s.messages
         .iter()
+        .rev()
         .any(|m| m["role"] == "assistant" && m["streaming"] == true && m["task_id"] == task)
 }
 

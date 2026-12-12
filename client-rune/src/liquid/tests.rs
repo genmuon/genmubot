@@ -208,32 +208,37 @@ fn milk_covers_the_bezel_and_hover_draws_a_flowing_accent_edge() {
         clip: [0.0, 0.0, 1000.0, 1000.0],
         ..<Instance as bytemuck::Zeroable>::zeroed()
     };
-    let resting = paint(0.3, false, false).over(&slot, [0.0, 0.0], false);
+    let layers = |solid, colors, edge, fallback| {
+        let mut out = Vec::new();
+        paint(0.3, solid, colors).over(&slot, edge, fallback, &mut out);
+        out
+    };
+    let resting = layers(false, false, [0.0, 0.0], false);
     assert_eq!(resting.len(), 1, "only the milk at rest");
     assert_eq!(
         (resting[0].rect, resting[0].radii),
         (slot.rect, slot.radii),
         "no clear ring around the sheet"
     );
-    let fallback = paint(0.3, false, false).over(&slot, [0.0, 0.0], true);
+    let fallback = layers(false, false, [0.0, 0.0], true);
     assert!(
         fallback[0].fill[3] > 0.9,
         "missing backdrop falls back to an opaque readable sheet"
     );
-    let washed = paint(0.3, false, true).over(&slot, [0.0, 0.0], false);
+    let washed = layers(false, true, [0.0, 0.0], false);
     assert_eq!(
         washed[1].params[1], KIND_RADIAL,
         "the flow colours wash the glass"
     );
-    let hovered = paint(0.3, false, false).over(&slot, [0.25, 1.0], false);
+    let hovered = layers(false, false, [0.25, 1.0], false);
     let ring = &hovered[1];
     assert_eq!(ring.params[0], 1.0, "a 1pt ring");
     assert!((ring.border[3] - 0.35).abs() < 1e-4);
-    let solid = paint(0.3, true, false).over(&slot, [0.25, 1.0], false);
+    let solid = layers(true, false, [0.25, 1.0], false);
     assert!((solid[1].border[3] - 0.2).abs() < 1e-4);
     let lit = |edge: &[Instance]| edge.iter().skip(2).map(|i| i.clip[2]).fold(0.0, f32::max);
     assert!(
-        lit(&paint(0.3, false, false).over(&slot, [0.5, 1.0], false)) > lit(&hovered),
+        lit(&layers(false, false, [0.5, 1.0], false)) > lit(&hovered),
         "the light runs left to right"
     );
 }

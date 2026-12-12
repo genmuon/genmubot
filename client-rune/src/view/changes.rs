@@ -1,4 +1,5 @@
 //! One run's changes, deliverables and recorded check results.
+use super::timeline::TimelineIndex;
 use super::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -545,12 +546,7 @@ fn is_private_team_tab(s: &State) -> bool {
 
 fn ci_path(s: &State, task: &str, url: &str) -> Option<String> {
     let bot = s.selected.as_deref()?;
-    if task.is_empty()
-        || (is_private_team_tab(s)
-            && s.messages
-                .iter()
-                .any(|message| message["task_id"] == task && s.other_author(message).is_some()))
-    {
+    if task.is_empty() || (is_private_team_tab(s) && TimelineIndex::has_other_author(s, task)) {
         return None;
     }
     use crate::composition::encode;
@@ -654,12 +650,12 @@ pub(crate) fn poll(s: &mut State, now: Instant, tx: &mut rune::Tx) {
     }
     let mut active = Vec::new();
     let mut seen = HashSet::new();
-    for message in s.messages.iter().rev() {
+    let mut visit = |message: &Value| {
         let Some(task) = message["task_id"].as_str().filter(|id| !id.is_empty()) else {
-            continue;
+            return;
         };
         let Some(pulls) = message["result"]["pulls"].as_array() else {
-            continue;
+            return;
         };
         for item in pulls {
             if item["verified"] != true {
@@ -675,6 +671,13 @@ pub(crate) fn poll(s: &mut State, now: Instant, tx: &mut rune::Tx) {
                 active.push(path);
             }
         }
+    };
+    if s.chat_ui_fingerprint.is_some() {
+        for &row in TimelineIndex::cached(s).pull_rows.iter().rev() {
+            visit(&s.messages[row]);
+        }
+    } else {
+        s.messages.iter().rev().for_each(visit);
     }
     s.preview_polls
         .pending
@@ -1821,6 +1824,62 @@ mod tests {
                 .reading
                 .contains("/team/project-updates/pull?repo=me%2Fsite&number=42")
         );
+    }
+
+    #[test]
+    fn preview_poll_rechecks_links_and_private_authors_without_reindexing_on_ticks() {
+        const URL: &str = "https://github.com/team/website/pull/17";
+        for versioned in [false, true] {
+            super::super::timeline::reset_timeline_index_cache_for_test();
+            let stamp = |n| versioned.then_some((1, n));
+            let mut s = State {
+                ready: true,
+                backend_session: Some(1),
+                selected: Some("bot".into()),
+                thread: Some("u-private".into()),
+                boot: json!({"team":{"me":"a"}}),
+                chat_ui_fingerprint: stamp(1),
+                messages: vec![
+                    json!({"role":"user","task_id":"t","author":{"user":"a"}}),
+                    json!({"role":"assistant","task_id":"t"}),
+                ],
+                ..State::default()
+            };
+            let now = Instant::now();
+            let mut tx = rune::Tx::default();
+            poll(&mut s, now, &mut tx);
+            assert!(s.actions.is_empty());
+            s.messages[1]["result"] = json!({"pulls":[{"url":URL,"verified":false}]});
+            s.chat_ui_fingerprint = stamp(2);
+            poll(&mut s, now, &mut tx);
+            assert!(s.actions.is_empty());
+            s.messages[1]["result"]["pulls"][0]["verified"] = json!(true);
+            s.chat_ui_fingerprint = stamp(3);
+            s.boot["team"]["me"] = json!("b");
+            poll(&mut s, now, &mut tx);
+            assert!(s.actions.is_empty());
+            s.boot["team"]["me"] = json!("a");
+            poll(&mut s, now, &mut tx);
+            assert_eq!(s.actions.len(), 1);
+            s.actions.clear();
+            let path = ci_path(&s, "t", URL).unwrap();
+            s.panel_cache
+                .insert(path.clone(), json!({"preview":{"status":"pending"}}));
+            ci_answered(&mut s, &path, now);
+            let builds = super::super::timeline::timeline_index_build_count();
+            assert_eq!(builds, if versioned { 2 } else { 0 });
+            poll(&mut s, now + Duration::from_secs(1), &mut tx);
+            assert_eq!(builds, super::super::timeline::timeline_index_build_count());
+            s.messages[0]["author"]["user"] = json!("b");
+            s.chat_ui_fingerprint = stamp(4);
+            poll(&mut s, now + Duration::from_secs(9), &mut tx);
+            assert!(s.actions.is_empty());
+            assert!(!s.preview_polls.pending.contains_key(&path));
+            assert!(ci_path(&s, "t", URL).is_none());
+            s.messages[0]["task_id"] = json!("other");
+            s.chat_ui_fingerprint = stamp(5);
+            assert!(ci_path(&s, "t", URL).is_some());
+        }
     }
 
     #[test]

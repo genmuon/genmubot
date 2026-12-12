@@ -297,196 +297,100 @@ fn highlight_search_match(node: El, k: &Kit) -> El {
 }
 
 pub(super) struct TimelineIndex {
-    task_host: std::collections::HashMap<String, usize>,
+    task_host: std::collections::HashMap<String, (usize, bool)>,
     task_changes: std::collections::HashMap<String, usize>,
+    pub(super) pull_rows: Vec<usize>,
+    task_authors: std::collections::HashMap<String, Vec<usize>>,
     reactions_by_entry: std::collections::HashMap<i64, Vec<usize>>,
-    latest_turn_task: Option<String>,
+    last_user: Option<usize>,
     prev_assistant: Vec<Option<usize>>,
     selected_bot: Option<usize>,
     unread_divider_row: Option<usize>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct TimelineContentHashes {
-    messages_hash: u64,
-    reactions_hash: u64,
-    bots_hash: u64,
-    retry_sources_hash: u64,
-}
-
-#[inline]
-fn fnv_byte(h: u64, b: u8) -> u64 {
-    (h ^ u64::from(b)).wrapping_mul(0x1000_0000_01b3)
-}
-
-#[inline]
-fn fnv_u64(mut h: u64, v: u64) -> u64 {
-    for b in v.to_le_bytes() {
-        h = fnv_byte(h, b);
-    }
-    h
-}
-
-#[inline]
-fn fnv_bool(h: u64, v: bool) -> u64 {
-    fnv_byte(h, u8::from(v))
-}
-
-#[inline]
-fn fnv_opt_i64(h: u64, v: Option<i64>) -> u64 {
-    match v {
-        Some(n) => fnv_u64(fnv_byte(h, 1), n as u64),
-        None => fnv_byte(h, 0),
-    }
-}
-
-#[inline]
-fn fnv_opt_str(h: u64, v: Option<&str>) -> u64 {
-    match v {
-        Some(s) => {
-            let mut h = fnv_u64(fnv_byte(h, 1), s.len() as u64);
-            for &b in s.as_bytes() {
-                h = fnv_byte(h, b);
-            }
-            h
-        }
-        None => fnv_byte(h, 0),
-    }
-}
-
-impl TimelineContentHashes {
-    fn of(s: &State) -> Self {
-        const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-        let mut mh = OFFSET;
-        for m in &s.messages {
-            let obj = m.as_object();
-            let get = |k: &str| obj.and_then(|map| map.get(k));
-            let author = get("author");
-            let author_obj = author.and_then(Value::as_object);
-            mh = fnv_opt_str(mh, get("role").and_then(Value::as_str));
-            mh = fnv_opt_str(mh, get("task_id").and_then(Value::as_str));
-            mh = fnv_opt_str(mh, get("task_status").and_then(Value::as_str));
-            mh = fnv_bool(mh, get("streaming").and_then(Value::as_bool) == Some(true));
-            mh = fnv_opt_i64(mh, crate::model::message_entry_id(m));
-            mh = fnv_bool(mh, get("notice").and_then(Value::as_bool) == Some(true));
-            mh = fnv_bool(mh, get("activity").is_some_and(Value::is_object));
-            mh = fnv_bool(mh, get("steps").is_some_and(Value::is_array));
-            mh = fnv_opt_str(mh, author.and_then(Value::as_str));
-            mh = fnv_opt_str(
-                mh,
-                author_obj
-                    .and_then(|a| a.get("user"))
-                    .and_then(Value::as_str),
-            );
-            mh = fnv_opt_str(
-                mh,
-                author_obj
-                    .and_then(|a| a.get("name"))
-                    .and_then(Value::as_str),
-            );
-            mh = fnv_opt_str(mh, get("from").and_then(Value::as_str));
-            mh = fnv_bool(mh, get("failed").and_then(Value::as_bool) == Some(true));
-            mh = fnv_opt_str(mh, get("origin").and_then(Value::as_str));
-        }
-        let mut rh = OFFSET;
-        for mark in &s.reactions {
-            rh = fnv_opt_i64(
-                rh,
-                mark.as_object()
-                    .and_then(|o| o.get("entry"))
-                    .and_then(Value::as_i64),
-            );
-        }
-        let mut bh = OFFSET;
-        for bot in &s.bots {
-            let obj = bot.as_object();
-            let get = |k: &str| obj.and_then(|map| map.get(k));
-            let team = get("team");
-            bh = fnv_opt_str(bh, get("id").and_then(Value::as_str));
-            bh = fnv_bool(bh, get("members").is_some_and(Value::is_array));
-            bh = fnv_bool(bh, get("special").is_none_or(Value::is_null));
-            bh = fnv_bool(bh, team.is_some_and(Value::is_object));
-            bh = fnv_opt_str(
-                bh,
-                team.and_then(Value::as_object)
-                    .and_then(|t| t.get("me"))
-                    .and_then(Value::as_str),
-            );
-        }
-        // Order-independent fingerprint of `retry_sources` keys so same-length key swaps invalidate.
-        let mut retry_xor = 0u64;
-        let mut retry_sum = 0u64;
-        for key in s.retry_sources.keys() {
-            let hv = fnv_opt_str(OFFSET, Some(key.as_str()));
-            retry_xor ^= hv;
-            retry_sum = retry_sum.wrapping_add(hv);
-        }
-        let retry_sources_hash = retry_xor ^ retry_sum.rotate_left(17);
-        Self {
-            messages_hash: mh,
-            reactions_hash: rh,
-            bots_hash: bh,
-            retry_sources_hash,
-        }
-    }
-}
-
-#[derive(PartialEq, Eq)]
 struct TimelineIndexKey {
-    message_keys_revision: u64,
+    session: Option<u32>,
     selected: Option<String>,
     thread: Option<String>,
+    private_thread: Option<String>,
+    message_keys_revision: u64,
     messages_len: usize,
     reactions_len: usize,
-    bots_len: usize,
     unread_divider_after: Option<i64>,
-    running: bool,
-    chat_loading: bool,
-    is_room_selected: bool,
-    archived_thread: bool,
-    chat_only: bool,
-    private_thread: Option<String>,
-    retry_sources_len: usize,
-    hashes: TimelineContentHashes,
+    fingerprint: Option<(u64, u64)>,
+    shape: u64,
 }
 
 impl TimelineIndexKey {
-    fn matches_cheap(&self, s: &State) -> bool {
-        self.message_keys_revision == s.message_keys_revision
+    fn same_list(&self, s: &State) -> bool {
+        self.session == s.backend_session
+            && self.fingerprint.is_some() == s.chat_ui_fingerprint.is_some()
+            && self.message_keys_revision == s.message_keys_revision
             && self.messages_len == s.messages.len()
             && self.reactions_len == s.reactions.len()
-            && self.bots_len == s.bots.len()
-            && self.retry_sources_len == s.retry_sources.len()
             && self.unread_divider_after == s.unread_divider_after
-            && self.running == s.running
-            && self.chat_loading == s.chat_loading
             && self.selected.as_deref() == s.selected.as_deref()
             && self.thread.as_deref() == s.thread.as_deref()
             && self.private_thread.as_deref() == s.private_thread.as_deref()
-            && self.is_room_selected == s.is_room_selected()
-            && self.archived_thread == archived_thread(s)
-            && self.chat_only == s.chat_only()
     }
 
-    fn of(s: &State, hashes: TimelineContentHashes) -> Self {
+    // A snapshot has no controller fingerprint. A new streaming chunk has a new
+    // fingerprint but usually leaves all positions in the index intact.
+    fn shape(s: &State) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        for message in &s.messages {
+            let role = message["role"].as_str();
+            role.hash(&mut hash);
+            match role {
+                Some("assistant" | "plan") => {
+                    message["task_id"].as_str().hash(&mut hash);
+                    (message["notice"] == true).hash(&mut hash);
+                    (message["activity"].is_object() || message["steps"].is_array())
+                        .hash(&mut hash);
+                }
+                Some("changes") => message["task_id"].as_str().hash(&mut hash),
+                Some("user") => message["author"].hash(&mut hash),
+                _ => {}
+            }
+            if s.chat_ui_fingerprint.is_some() {
+                message["result"]["pulls"].is_array().hash(&mut hash);
+                authored_task(message).hash(&mut hash);
+            }
+            if s.unread_divider_after.is_some() {
+                crate::model::message_entry_id(message).hash(&mut hash);
+            }
+        }
+        for reaction in &s.reactions {
+            reaction["entry"].as_i64().hash(&mut hash);
+        }
+        hash.finish()
+    }
+
+    fn of(s: &State, shape: u64) -> Self {
         Self {
-            message_keys_revision: s.message_keys_revision,
+            session: s.backend_session,
             selected: s.selected.clone(),
             thread: s.thread.clone(),
+            private_thread: s.private_thread.clone(),
+            message_keys_revision: s.message_keys_revision,
             messages_len: s.messages.len(),
             reactions_len: s.reactions.len(),
-            bots_len: s.bots.len(),
             unread_divider_after: s.unread_divider_after,
-            running: s.running,
-            chat_loading: s.chat_loading,
-            is_room_selected: s.is_room_selected(),
-            archived_thread: archived_thread(s),
-            chat_only: s.chat_only(),
-            private_thread: s.private_thread.clone(),
-            retry_sources_len: s.retry_sources.len(),
-            hashes,
+            fingerprint: s.chat_ui_fingerprint,
+            shape,
         }
     }
+}
+
+fn authored_task(message: &Value) -> Option<&str> {
+    message["author"]["user"].as_str()?;
+    message["task_id"].as_str()
+}
+
+fn selected_bot_index(s: &State) -> Option<usize> {
+    let id = s.selected.as_deref()?;
+    s.bots.iter().position(|bot| bot["id"].as_str() == Some(id))
 }
 
 thread_local! {
@@ -516,19 +420,25 @@ impl TimelineIndex {
     pub(super) fn cached(s: &State) -> std::sync::Arc<Self> {
         TIMELINE_INDEX_CACHE.with(|cache| {
             let mut slot = cache.borrow_mut();
-            let computed_hashes = if let Some((cached_key, cached_index)) = slot.as_ref()
-                && cached_key.matches_cheap(s)
+            let shape = if let Some((key, index)) = slot.as_mut()
+                && key.same_list(s)
+                && index.selected_bot == selected_bot_index(s)
             {
-                let hashes = TimelineContentHashes::of(s);
-                if cached_key.hashes == hashes {
-                    return std::sync::Arc::clone(cached_index);
+                // The controller already fingerprinted every message and reaction
+                // off the UI thread. Typing or hovering need not walk the history.
+                if key.fingerprint.is_some() && key.fingerprint == s.chat_ui_fingerprint {
+                    return std::sync::Arc::clone(index);
                 }
-                Some(hashes)
+                let shape = TimelineIndexKey::shape(s);
+                if shape == key.shape {
+                    key.fingerprint = s.chat_ui_fingerprint;
+                    return std::sync::Arc::clone(index);
+                }
+                shape
             } else {
-                None
+                TimelineIndexKey::shape(s)
             };
-            let hashes = computed_hashes.unwrap_or_else(|| TimelineContentHashes::of(s));
-            let key = TimelineIndexKey::of(s, hashes);
+            let key = TimelineIndexKey::of(s, shape);
             let built = std::sync::Arc::new(Self::build(s));
             *slot = Some((key, std::sync::Arc::clone(&built)));
             built
@@ -538,21 +448,34 @@ impl TimelineIndex {
     pub(super) fn build(s: &State) -> Self {
         #[cfg(test)]
         TIMELINE_INDEX_BUILDS.with(|count| count.set(count.get() + 1));
-        let mut host_best: std::collections::HashMap<String, (usize, bool)> =
+        let mut task_host: std::collections::HashMap<String, (usize, bool)> =
             std::collections::HashMap::new();
         let mut task_changes = std::collections::HashMap::new();
+        let mut pull_rows = Vec::new();
+        let mut task_authors = std::collections::HashMap::<String, Vec<usize>>::new();
         let mut prev_assistant = Vec::with_capacity(s.messages.len());
         let mut last_assistant = None;
+        let mut last_user = None;
         for (i, m) in s.messages.iter().enumerate() {
             prev_assistant.push(last_assistant);
+            if s.chat_ui_fingerprint.is_some() {
+                if m["result"]["pulls"].is_array() {
+                    pull_rows.push(i);
+                }
+                if let Some(task) = authored_task(m) {
+                    task_authors.entry(task.to_owned()).or_default().push(i);
+                }
+            }
             let role = m["role"].as_str().unwrap_or("");
             if role == "assistant" {
                 last_assistant = Some(i);
+            } else if role == "user" {
+                last_user = Some(i);
             }
             if let Some(task) = m["task_id"].as_str().filter(|id| !id.is_empty()) {
                 if matches!(role, "assistant" | "plan") && m["notice"] != true {
                     let rich = m["activity"].is_object() || m["steps"].is_array();
-                    host_best
+                    task_host
                         .entry(task.to_owned())
                         .and_modify(|(best_idx, best_rich)| {
                             if rich >= *best_rich {
@@ -566,10 +489,6 @@ impl TimelineIndex {
                 }
             }
         }
-        let task_host = host_best
-            .into_iter()
-            .map(|(task, (idx, _))| (task, idx))
-            .collect();
         let mut reactions_by_entry: std::collections::HashMap<i64, Vec<usize>> =
             std::collections::HashMap::new();
         for (idx, mark) in s.reactions.iter().enumerate() {
@@ -577,26 +496,38 @@ impl TimelineIndex {
                 reactions_by_entry.entry(entry).or_default().push(idx);
             }
         }
-        let latest_turn_task = latest_turn(s).map(str::to_owned);
-        let selected_bot = s
-            .selected
-            .as_deref()
-            .and_then(|sel| s.bots.iter().position(|b| b["id"].as_str() == Some(sel)));
+        let selected_bot = selected_bot_index(s);
         let unread_divider_row = unread_divider_row(s);
         Self {
             task_host,
             task_changes,
+            pull_rows,
+            task_authors,
             reactions_by_entry,
-            latest_turn_task,
+            last_user,
             prev_assistant,
             selected_bot,
             unread_divider_row,
         }
     }
 
+    pub(super) fn has_other_author(s: &State, task: &str) -> bool {
+        if s.chat_ui_fingerprint.is_none() {
+            return s
+                .messages
+                .iter()
+                .any(|m| m["task_id"] == task && s.other_author(m).is_some());
+        }
+        // Index positions only. The current user's identity is checked at use time.
+        Self::cached(s).task_authors.get(task).is_some_and(|rows| {
+            rows.iter()
+                .any(|&i| s.other_author(&s.messages[i]).is_some())
+        })
+    }
+
     pub(super) fn host<'a>(&self, s: &'a State, task: &Value) -> Option<&'a Value> {
         let task = task.as_str().filter(|id| !id.is_empty())?;
-        let idx = *self.task_host.get(task)?;
+        let (idx, _) = *self.task_host.get(task)?;
         s.messages.get(idx)
     }
 
@@ -702,9 +633,11 @@ pub(super) fn message_row_indexed(
             .rev()
             .find(|before| before["role"] == "assistant"),
     };
-    let first_today =
-        role == "assistant" && message_day(m) != prev_assistant_msg.and_then(message_day);
-    if let Some(time) = message_time(m).filter(|_| first_today) {
+    let timestamp = message_time(m);
+    if role == "assistant"
+        && let Some(time) = timestamp
+        && Some(time.date()) != prev_assistant_msg.and_then(message_day)
+    {
         let day = super::written_day(time.date(), &s.language, true);
         entry = entry.child(
             text(format!("{day} {}", time.format("%H:%M")))
@@ -1094,7 +1027,7 @@ pub(super) fn message_row_indexed(
             && s.message_menu.as_ref().is_some_and(|menu| menu.entry == id);
         let copy_key = format!("message-copy-{id}");
         let done = s.copied(&copy_key);
-        let time = message_time(m).map(|time| {
+        let time = timestamp.map(|time| {
             text(time.format("%H:%M").to_string())
                 .key("message-time")
                 .font(crate::theme::tnum(font(k, 12.0, 400.0)))
@@ -1107,7 +1040,11 @@ pub(super) fn message_row_indexed(
         };
         // The newest turn can be taken back: its reply asked for again, its message edited.
         let latest = match index {
-            Some(idx) => idx.latest_turn_task.as_deref(),
+            Some(idx) => idx
+                .last_user
+                .map(|i| &s.messages[i])
+                .filter(|user| user["task_id"] == m["task_id"])
+                .and_then(|user| latest_turn_for(s, user)),
             None => latest_turn(s),
         };
         let regenerate = regenerable_turn(m, latest).map(|task| {
@@ -1833,15 +1770,22 @@ fn archived_thread(s: &State) -> bool {
 
 /// The owner's newest turn, once it has ended and while its message can be sent again.
 fn latest_turn(s: &State) -> Option<&str> {
-    if s.running || s.chat_loading || s.is_room_selected() || archived_thread(s) {
-        return None;
-    }
-    let message = s.messages.iter().rev().find(|m| m["role"] == "user")?;
-    if s.other_author(message).is_some() {
-        return None;
-    }
+    latest_turn_for(s, s.messages.iter().rev().find(|m| m["role"] == "user")?)
+}
+
+// Retry sources and team membership can change independently of the conversation.
+fn latest_turn_for<'a>(s: &State, message: &'a Value) -> Option<&'a str> {
     let (task, _) = deletable(message)?;
-    s.retry_sources.contains_key(task).then_some(task)
+    if s.running
+        || s.chat_loading
+        || !s.retry_sources.contains_key(task)
+        || s.is_room_selected()
+        || archived_thread(s)
+        || s.other_author(message).is_some()
+    {
+        return None;
+    }
+    Some(task)
 }
 
 fn editable_turn<'a>(s: &'a State, message: &Value, latest: Option<&'a str>) -> Option<&'a str> {
@@ -2380,19 +2324,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                             13.0,
                         ));
                     }
-                    let copy_key = super::code_block::copy_key(command);
-                    body.push(
-                        super::code_block::CodeBlock::new(format!("terminal-cmd-{id}"), command)
-                            .language("sh")
-                            .sunken()
-                            .wrap(true)
-                            .copied(s.copied(&copy_key))
-                            .build_in(k, |s: &mut State, code, tx| {
-                                s.mark_copied(&super::code_block::copy_key(code));
-                                tx.copy(code.to_owned());
-                                tx.wake_after(std::time::Duration::from_secs(2));
-                            }),
-                    );
+                    body.push(terminal_command_block(s, k, &id, command).0);
                 }
             }
         } else if secret && pending {
@@ -2845,6 +2777,23 @@ fn submit_answers(s: &mut State, id: &str, hash: &str, questions: &[Value]) {
     });
 }
 
+fn terminal_command_block(s: &State, k: &Kit, id: &str, command: &str) -> (El, String) {
+    let block = super::code_block::CodeBlock::new(format!("terminal-cmd-{id}"), command);
+    let key = block.copy_key();
+    let copy_key = key.clone();
+    let el = block
+        .language("sh")
+        .sunken()
+        .wrap(true)
+        .copied(s.copied(&key))
+        .build_in(k, move |s: &mut State, code, tx| {
+            s.mark_copied(&key);
+            tx.copy(code.to_owned());
+            tx.wake_after(std::time::Duration::from_secs(2));
+        });
+    (el, copy_key)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn terminal_card(
     s: &State,
@@ -2858,7 +2807,6 @@ fn terminal_card(
     footer: &mut Vec<El>,
 ) {
     const MAX_ANSWER_BYTES: usize = 32_000;
-    let copy_key = super::code_block::copy_key(command);
     let opened_key = format!("terminal-opened-{id}-{payload_hash}");
     let out_toggle_key = format!("terminal-out-open-{id}-{payload_hash}");
     let out_edit_key = format!("terminal-out-{id}-{payload_hash}");
@@ -2873,18 +2821,8 @@ fn terminal_card(
             14.0,
         ));
     }
-    body.push(
-        super::code_block::CodeBlock::new(format!("terminal-cmd-{id}"), command)
-            .language("sh")
-            .sunken()
-            .wrap(true)
-            .copied(s.copied(&copy_key))
-            .build_in(k, |s: &mut State, code, tx| {
-                s.mark_copied(&super::code_block::copy_key(code));
-                tx.copy(code.to_owned());
-                tx.wake_after(std::time::Duration::from_secs(2));
-            }),
-    );
+    let (block, copy_key) = terminal_command_block(s, k, id, command);
+    body.push(block);
     if s.copied(&copy_key) || s.edits.contains_key(&opened_key) {
         body.push(
             text(tr("已复制命令，请在终端粘贴执行后点「已执行，继续」"))
@@ -2954,7 +2892,7 @@ fn terminal_card(
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     {
         let cmd_text = command.to_owned();
-        let copy_id = copy_key.clone();
+        let copy_id = copy_key;
         let mark_opened = opened_key.clone();
         let open_cwd = cwd.map(str::to_owned);
         footer.push(
@@ -3428,6 +3366,62 @@ mod tests {
         assert!(bubble[2] <= line[2] * 0.78 + 1.0, "{line:?} {bubble:?}");
         assert!(bubble[2] > line[2] * 0.70, "{line:?} {bubble:?}");
         assert!(bubble[3] > 60.0);
+    }
+
+    #[test]
+    fn timeline_positions_track_streams_local_replacements_and_session_changes() {
+        use serde_json::json;
+        use std::sync::Arc;
+        for versioned in [false, true] {
+            let mut s = State {
+                selected: Some("bot".into()),
+                bots: vec![json!({"id":"bot"}), json!({"id":"other"})],
+                backend_session: Some(1),
+                unread_divider_after: Some(1),
+                reactions: vec![json!({"entry":2})],
+                ..State::default()
+            };
+            let version = |n| versioned.then_some((1, n));
+            s.replace_messages(vec![
+                json!({"id":1,"role":"user","task_id":"a"}),
+                json!({"id":2,"role":"assistant","task_id":"a"}),
+                json!({"id":3,"role":"assistant","task_id":"a","streaming":true}),
+            ]);
+            s.chat_ui_fingerprint = version(1);
+            let original = TimelineIndex::cached(&s);
+            s.composer.text.push('x');
+            assert!(Arc::ptr_eq(&original, &TimelineIndex::cached(&s)));
+            s.messages[2]["text"] = json!("more");
+            s.chat_ui_fingerprint = version(2);
+            assert!(Arc::ptr_eq(&original, &TimelineIndex::cached(&s)));
+            assert_eq!(original.host(&s, &json!("a")).unwrap()["text"], "more");
+
+            s.messages[1]["steps"] = json!([]);
+            s.chat_ui_fingerprint = version(3);
+            let richer = TimelineIndex::cached(&s);
+            assert_eq!(richer.host(&s, &json!("a")).unwrap()["id"], 2);
+            s.reactions[0]["entry"] = json!(3);
+            s.chat_ui_fingerprint = version(4);
+            let moved = TimelineIndex::cached(&s);
+            assert_eq!(moved.reaction_indices(&s.messages[2]).as_ref(), &[0]);
+            assert!(moved.reaction_indices(&s.messages[1]).is_empty());
+
+            let mut local = s.messages.clone();
+            local[1]["role"] = json!("changes");
+            s.replace_messages(local);
+            assert_eq!(s.chat_ui_fingerprint, None);
+            let replaced = TimelineIndex::cached(&s);
+            assert_eq!(replaced.changes(&s, &json!("a")).unwrap()["id"], 2);
+            assert_eq!(replaced.host(&s, &json!("a")).unwrap()["id"], 3);
+            assert_eq!(replaced.unread_divider_row, Some(2));
+
+            s.chat_ui_fingerprint = version(5);
+            s.bots.swap(0, 1);
+            let reordered = TimelineIndex::cached(&s);
+            assert_eq!(reordered.selected_bot, Some(1));
+            s.backend_session = Some(2);
+            assert!(!Arc::ptr_eq(&reordered, &TimelineIndex::cached(&s)));
+        }
     }
 
     #[test]

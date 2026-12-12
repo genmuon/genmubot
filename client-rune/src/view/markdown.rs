@@ -1,4 +1,5 @@
 //! Safe native Markdown with a fenced-code header and clipboard action.
+use super::code_block::CodeBlock;
 use super::*;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -8,7 +9,7 @@ use std::sync::Arc;
 #[derive(Debug, PartialEq)]
 enum Segment {
     Markdown(String),
-    Code { language: String, source: String },
+    Code(CodeBlock),
 }
 
 const SEGMENTS_CACHE_CAP: usize = 128;
@@ -206,10 +207,10 @@ fn segments(source: &str) -> Vec<Segment> {
         if let Some((marker, count, _, code)) = &mut fence {
             if fence_closes(line, (*marker, *count)) {
                 let (_, _, language, source) = fence.take().unwrap();
-                out.push(Segment::Code {
-                    language,
-                    source: source.strip_suffix('\n').unwrap_or(&source).to_owned(),
-                });
+                let code = source.strip_suffix('\n').unwrap_or(&source);
+                out.push(Segment::Code(
+                    CodeBlock::new(out.len().to_string(), code).language(language),
+                ));
             } else {
                 code.push_str(line);
             }
@@ -234,7 +235,9 @@ fn segments(source: &str) -> Vec<Segment> {
         }
     }
     if let Some((_, _, language, source)) = fence {
-        out.push(Segment::Code { language, source });
+        out.push(Segment::Code(
+            CodeBlock::new(out.len().to_string(), source).language(language),
+        ));
     }
     if !prose.trim().is_empty() {
         out.push(Segment::Markdown(breakable(prose)));
@@ -287,10 +290,10 @@ pub(super) fn render_in<S: 'static>(
     let on_copy = std::rc::Rc::new(on_copy);
     let mut body = col().min_w(0.0).gap(size * 0.7);
     let parsed = cached_segments_for(source, streaming);
-    for (index, segment) in parsed.iter().enumerate() {
+    for segment in parsed.iter() {
         if strip_cat_actions
-            && let Segment::Code { language, .. } = segment
-            && language == super::cat_actions::FENCE
+            && let Segment::Code(code) = segment
+            && code.language == super::cat_actions::FENCE
         {
             continue;
         }
@@ -303,10 +306,9 @@ pub(super) fn render_in<S: 'static>(
                     .on_link_tx(move |s: &mut S, url, tx| on_link(s, url.to_owned(), tx))
                     .render(&style)
             }
-            Segment::Code { language, source } => {
+            Segment::Code(code) => {
                 let on_copy = on_copy.clone();
-                super::code_block::CodeBlock::new(index.to_string(), source.clone())
-                    .language(language.clone())
+                code.clone()
                     .sunken()
                     .build_in(k, move |s: &mut S, code, tx| {
                         on_copy(s, code.to_owned(), tx)
@@ -423,35 +425,6 @@ enum Prose<'a> {
     },
 }
 
-fn code_block(s: &State, k: &Kit, index: usize, language: &str, source: &str) -> El {
-    let held = source.to_owned();
-    let fold_id = super::code_block::fold_key(&held);
-    let threshold = if s.developer {
-        super::code_block::COLLAPSE_THRESHOLD
-    } else {
-        12
-    };
-    let collapsible = held.lines().count() > threshold;
-    // Non-developers keep long code blocks collapsed by default so prose answers stay scannable;
-    // clicking the toggle flips membership in `collapsed_code` cleanly in both modes.
-    let default_collapsed = collapsible && !s.developer;
-    let collapsed = default_collapsed != s.collapsed_code.contains(&fold_id);
-    super::code_block::CodeBlock::new(index.to_string(), held.clone())
-        .language(language.to_owned())
-        .copied(s.copied(&super::code_block::copy_key(&held)))
-        .wrap(s.code_wrap)
-        .collapsible(collapsible, collapsed)
-        .sunken()
-        .build(k)
-        .on_secondary_press(move |s: &mut State, at, tx| {
-            let target = match super::context_menu::selection(tx) {
-                Some(text) => super::context_menu::Target::Text(text),
-                None => super::context_menu::Target::Code(held.clone()),
-            };
-            super::context_menu::open(s, target, at)
-        })
-}
-
 fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Prose<'_>) -> El {
     let (reply, from, cat_actions) = match prose {
         Prose::Reply { from, cat_actions } => (true, from, cat_actions),
@@ -465,11 +438,11 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
         // Whitelisted Cat guide pills: enabled only for Cat replies, never raw JSON on invalid or
         // streaming blocks, and capped at one rendered strip per reply.
         if cat_actions
-            && let Segment::Code { language, source } = segment
-            && language == super::cat_actions::FENCE
+            && let Segment::Code(code) = segment
+            && code.language == super::cat_actions::FENCE
         {
             if !rendered_cat_actions
-                && let Some(pills) = super::cat_actions::render(s, k, index, source)
+                && let Some(pills) = super::cat_actions::render(s, k, index, code.source())
             {
                 body = body.child(pills);
                 rendered_cat_actions = true;
@@ -499,18 +472,16 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
             .render(&style),
             // A Bot's chart or figures, drawn with the widget parts; JSON that is not a card yet
             // waits while it streams and shows as code once it is done.
-            Segment::Code { language, source }
-                if reply && language == super::widget::REPLY_CARD =>
-            {
-                if let Some(card) = super::widget::reply_card(s, k, source) {
+            Segment::Code(code) if reply && code.language == super::widget::REPLY_CARD => {
+                if let Some(card) = super::widget::reply_card(s, k, code.source()) {
                     card
                 } else if streaming || !s.developer {
                     el()
                 } else {
-                    code_block(s, k, index, language, source)
+                    code.markdown(s, k)
                 }
             }
-            Segment::Code { language, source } => code_block(s, k, index, language, source),
+            Segment::Code(code) => code.markdown(s, k),
         });
     }
     body
@@ -525,10 +496,7 @@ mod tests {
             segments("正文\n\n```html\n<script>literal</script>\n```\n后文"),
             vec![
                 Segment::Markdown("正文\n\n".into()),
-                Segment::Code {
-                    language: "html".into(),
-                    source: "<script>literal</script>".into()
-                },
+                Segment::Code(CodeBlock::new("1", "<script>literal</script>").language("html")),
                 Segment::Markdown("后文".into())
             ]
         );
@@ -555,10 +523,9 @@ mod tests {
     fn a_shorter_or_indented_fence_cannot_close_the_code() {
         assert_eq!(
             segments("````rust\n```\n    ````\n"),
-            vec![Segment::Code {
-                language: "rust".into(),
-                source: "```\n    ````\n".into()
-            }]
+            vec![Segment::Code(
+                CodeBlock::new("0", "```\n    ````\n").language("rust")
+            )]
         );
     }
 
