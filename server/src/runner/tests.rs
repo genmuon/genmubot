@@ -3134,6 +3134,38 @@ fn local_vendors_always_use_native_api_bridge_even_when_codex_cli_installed() {
 }
 
 #[tokio::test]
+async fn successful_turn_with_stderr_refusal_is_not_reusable_and_stop_beats_key_errors() {
+    let finish = |outcome, vendor| {
+        let stdout = StreamSummary {
+            terminal_success: true,
+            ..Default::default()
+        };
+        let stderr = StreamSummary {
+            refused: true,
+            ..Default::default()
+        };
+        finish_streams(
+            tokio::spawn(async move { Ok(stdout) }),
+            tokio::spawn(async move { Ok(stderr) }),
+            outcome,
+            vendor,
+        )
+    };
+    assert_eq!(finish(Ok(()), false).await, Ok(false));
+    assert_eq!(
+        finish(Err("failed".into()), false).await.unwrap_err(),
+        "failed"
+    );
+    assert_eq!(
+        finish(Err("failed".into()), true).await.unwrap_err(),
+        KEY_REFUSED
+    );
+    for reason in [STOPPED, crate::hooks::TEAM_POLICY_CHANGED] {
+        assert_eq!(finish(Err(reason.into()), true).await.unwrap_err(), reason);
+    }
+}
+
+#[tokio::test]
 async fn upstream_error_triggers_failover_from_stream_summary_and_watch_child() {
     // Transient upstream/network/overload errors classify as upstream_error on failure events.
     for transient in [
