@@ -1476,3 +1476,14 @@ fn the_general_page_has_the_side_usage_bar_and_the_island_switch() {
     rt.tap_key("general-screen-island");
     assert!(rt.state.screen_island);
 }
+
+#[test]
+fn a_handed_workbench_names_whose_it_is_and_leads_back_from_the_bot_list() {
+    let mut rt = open_rt((1120.0, 900.0), |s| {
+        s.boot["team"] =
+            json!({"company":"gen12345678","user":"suzuki","me":"tanaka","admin":false});
+    });
+    assert!(rt.no("sidebar-guest-back"));
+    rt.upd(|s| s.boot["team"]["guest"] = true.into());
+    assert!(rt.has("sidebar-guest-back") && rt.has_text("suzuki的工作台"));
+}

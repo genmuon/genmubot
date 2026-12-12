@@ -68,7 +68,7 @@ The first column of each table is the Simplified Chinese source string used as t
 | 报销单 | 報銷單 | Expense claim | 経費精算 | 경비 청구서 | Klaim penggantian biaya |
 | 月额成本 | 每月成本 | Monthly costs | 月額コスト | 월간 비용 | Biaya bulanan |
 | 客户 | 客戶 | Clients | 取引先 | 고객 | Klien |
-| 合同 | 合約 | Contract | 契約 | 계약 | Kontrak |
+| 合同 | 合約 | Contracts | 契約 | 계약 | Kontrak |
 | 传票 | 傳票 | Entry | 伝票 | 전표 | Entri jurnal |
 | 仕訳帳 | 分錄簿 | Journal | 仕訳帳 | 분개장 | Jurnal |
 | 试算表 | 試算表 | Trial balance | 試算表 | 시산표 | Neraca saldo |
@@ -147,7 +147,7 @@ The first column of each table is the Simplified Chinese source string used as t
 | 报销单 | Erstattungsantrag | Solicitud de reembolso | Note de frais | Nota spese | Onkostendeclaratie |
 | 月额成本 | Monatliche Kosten | Costes mensuales | Coûts mensuels | Costi mensili | Maandkosten |
 | 客户 | Kunden | Clientes | Clients | Clienti | Klanten |
-| 合同 | Vertrag | Contrato | Contrat | Contratto | Contract |
+| 合同 | Verträge | Contratos | Contrats | Contratti | Contracten |
 | 传票 | Buchung | Asiento contable | Écriture comptable | Registrazione contabile | Boeking |
 | 仕訳帳 | Buchungsjournal | Libro diario | Journal comptable | Libro giornale | Journaal |
 | 试算表 | Summen- und Saldenliste | Balance de comprobación | Balance comptable | Bilancio di verifica | Proefbalans |
@@ -226,7 +226,7 @@ The first column of each table is the Simplified Chinese source string used as t
 | 报销单 | Wniosek o zwrot wydatków | Solicitação de reembolso | Заявка на возмещение | Masraf talebi |
 | 月额成本 | Koszty miesięczne | Custos mensais | Расходы в месяц | Aylık maliyetler |
 | 客户 | Klienci | Clientes | Клиенты | Müşteriler |
-| 合同 | Umowa | Contrato | Договор | Sözleşme |
+| 合同 | Umowy | Contratos | Договоры | Sözleşmeler |
 | 传票 | Zapis księgowy | Lançamento contábil | Бухгалтерская проводка | Muhasebe fişi |
 | 仕訳帳 | Dziennik księgowy | Livro Diário | Журнал бухгалтерских проводок | Yevmiye defteri |
 | 试算表 | Zestawienie obrotów i sald | Balancete de verificação | Оборотно-сальдовая ведомость | Mizan |

@@ -272,15 +272,23 @@ fn pane(s: &State, k: &Kit, widget: Option<&str>) -> El {
             .pb(4.0)
             .gap(2.0)
             .center_y()
+            // A team widget's mark follows its name, apart from the keys at the end.
             .child(
-                text(title)
-                    .font(crate::theme::title_font(s, k))
-                    .color(k.c.text_base)
+                row()
                     .grow(1.0)
                     .min_w(0.0)
-                    .max_lines(1),
-            )
-            .children(item.and_then(|item| super::connector_widget::team_mark(item, k))),
+                    .gap(4.0)
+                    .center_y()
+                    .child(
+                        text(title)
+                            .font(crate::theme::title_font(s, k))
+                            .color(k.c.text_base)
+                            .min_w(0.0)
+                            .shrink()
+                            .max_lines(1),
+                    )
+                    .children(item.and_then(|item| super::connector_widget::team_mark(item, k))),
+            ),
         None => super::reader::bar("content-header").child(super::reader::title(
             s,
             k,

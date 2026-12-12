@@ -64,6 +64,33 @@ static EXTRA_MANUAL: std::sync::OnceLock<&'static str> = std::sync::OnceLock::ne
 pub fn register_extra_manual(markdown: &'static str) {
     let _ = EXTRA_MANUAL.set(markdown);
 }
+static EXTRA_WORDS: std::sync::OnceLock<&'static [(&'static str, &'static str)]> =
+    std::sync::OnceLock::new();
+
+/// Registers an extension's own dictionaries, one `(language code, <language>.json text)` per
+/// language, so the manual names its controls the way its screens do: the labels only it shows,
+/// and its Chinese copy overrides. Codes are the app's (`settings::LANGUAGES`, e.g. "zh-Hant"),
+/// and each text has the shape of `shared/locales/<code>.json` (`{"ui": {...}}`).
+pub fn register_extra_words(files: &'static [(&'static str, &'static str)]) {
+    let _ = EXTRA_WORDS.set(files);
+}
+
+/// The registered extension dictionary for `language`, opened the first time the cat names a
+/// control in that language, like `settings::dictionary`. Null when there is none.
+fn extra_words(language: &str) -> &'static Value {
+    static OPENED: [std::sync::OnceLock<Value>; settings::LANGUAGES.len()] =
+        [const { std::sync::OnceLock::new() }; settings::LANGUAGES.len()];
+    let file = EXTRA_WORDS
+        .get()
+        .and_then(|files| files.iter().find(|(code, _)| *code == language));
+    let at = settings::LANGUAGES
+        .iter()
+        .position(|(code, _)| *code == language);
+    let (Some((_, text)), Some(at)) = (file, at) else {
+        return &Value::Null;
+    };
+    OPENED[at].get_or_init(|| serde_json::from_str(text).expect("extension dictionary"))
+}
 /// What the cat says the first time anyone is here, in each language the app shows.
 const GREETINGS: [(&str, &str); 3] = [
     (
@@ -949,15 +976,16 @@ fn language(c: &Connection) -> &'static str {
     settings::language(c).map_or("zh", |(code, _)| code)
 }
 /// A label in braces, such as the one for Settings, becomes the control as the owner's screen
-/// shows it, in the app's language, from the same dictionary the app uses, between `marks`.
-pub(crate) fn labelled(text: &str, language: &str, marks: [&str; 2]) -> String {
+/// shows it, in the app's language, from the same dictionaries the app uses (an extension's
+/// first), between `marks`.
+pub fn labelled(text: &str, language: &str, marks: [&str; 2]) -> String {
     // A label not translated yet reads as the app shows it then: English, or Chinese.
     let english = if language.starts_with("zh") {
-        &Value::Null
+        [&Value::Null; 2]
     } else {
-        settings::dictionary("en")
+        [extra_words("en"), settings::dictionary("en")]
     };
-    let words = settings::dictionary(language);
+    let words = [extra_words(language), settings::dictionary(language)];
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find('{') {
@@ -968,9 +996,10 @@ pub(crate) fn labelled(text: &str, language: &str, marks: [&str; 2]) -> String {
         out.push_str(&rest[..start]);
         out.push_str(marks[0]);
         out.push_str(
-            words["ui"][label]
-                .as_str()
-                .or(english["ui"][label].as_str())
+            words
+                .iter()
+                .chain(&english)
+                .find_map(|words| words["ui"][label].as_str())
                 .unwrap_or(label),
         );
         out.push_str(marks[1]);
@@ -1412,6 +1441,28 @@ mod tests {
         let bot = bot_workbench::bot(&a, &c, &id).unwrap();
         assert_eq!(bot["avatar_body"], coat("account-1").0);
         assert_eq!(bot["avatar_face"], coat("account-1").1);
+    }
+    #[test]
+    fn an_extension_names_its_own_controls_in_its_words() {
+        // Keys of their own: the registration lasts for the whole test binary.
+        register_extra_words(&[
+            // 中 is a core key no other test labels: the extension's copy wins.
+            (
+                "zh",
+                r#"{"ui": {"打卡（小猫测试）": "打卡", "中": "中档"}}"#,
+            ),
+            ("en", r#"{"ui": {"打卡（小猫测试）": "Clock in"}}"#),
+            ("ja", r#"{"ui": {"打卡（小猫测试）": "打刻"}}"#),
+        ]);
+        let named = |language| labelled("{打卡（小猫测试）} {设置}", language, ["「", "」"]);
+        assert_eq!(named("zh"), "「打卡」 「设置」");
+        assert_eq!(named("ja"), "「打刻」 「設定」");
+        assert_eq!(named("en"), "「Clock in」 「Settings」");
+        // A language the extension has no file for falls back to the extension's English.
+        assert_eq!(named("fr"), "「Clock in」 「Réglages」");
+        // Chinese never falls back to English: the key reads as it is.
+        assert_eq!(named("zh-Hant"), "「打卡（小猫测试）」 「設定」");
+        assert_eq!(labelled("{中}", "zh", ["「", "」"]), "「中档」");
     }
     #[test]
     fn every_control_the_guide_names_is_on_screen_in_every_language() {

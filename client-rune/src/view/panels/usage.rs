@@ -452,6 +452,7 @@ pub(crate) fn panel<H: Host>(h: &H, k: &Kit, width: f32) -> El {
     }
     let report = &s.usage.report;
     let totals = &report["totals"];
+    let departments = departments(s, k);
     if report.is_null() {
         if s.usage.error.is_none() {
             body = body.child(
@@ -468,22 +469,26 @@ pub(crate) fn panel<H: Host>(h: &H, k: &Kit, width: f32) -> El {
             );
         }
     } else if number(totals, "requests") == 0 && number(totals, "runs") == 0 {
-        body = body.child(
-            crate::theme::raise_on(k, col(), crate::theme::face_fill(k))
-                .key("usage-empty")
-                .w_full()
-                .radius(crate::theme::radius::MD)
-                .py(28.0)
-                .center()
-                .child(note(
-                    if report["scanning"] == true {
-                        "正在读取本地记录"
-                    } else {
-                        "这段时间没有用量记录"
-                    },
-                    k,
-                )),
-        );
+        // This workbench's own report is empty; the team's departments below say what was used,
+        // so "none" above them would read as the whole team's.
+        if departments.is_none() || report["scanning"] == true {
+            body = body.child(
+                crate::theme::raise_on(k, col(), crate::theme::face_fill(k))
+                    .key("usage-empty")
+                    .w_full()
+                    .radius(crate::theme::radius::MD)
+                    .py(28.0)
+                    .center()
+                    .child(note(
+                        if report["scanning"] == true {
+                            "正在读取本地记录"
+                        } else {
+                            "这段时间没有用量记录"
+                        },
+                        k,
+                    )),
+            );
+        }
     } else {
         // One column, widened or not: the Breakdown table under the chart, every block the page's
         // width, so a long model name has the room it needs.
@@ -495,7 +500,7 @@ pub(crate) fn panel<H: Host>(h: &H, k: &Kit, width: f32) -> El {
     if let Some(computers) = computers(s, k) {
         body = body.child(bubble(computers.padding(BUBBLE), k));
     }
-    if let Some(departments) = departments(s, k) {
+    if let Some(departments) = departments {
         body = body.child(bubble(departments.padding(BUBBLE), k));
     }
     if let Some(today) = today(s, k) {
@@ -3669,6 +3674,58 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.0);
+    }
+
+    /// A team whose departments used tokens, through the edition's usage hook.
+    struct Departments;
+    impl crate::hooks::SessionHooks for Departments {}
+    impl crate::hooks::NavigationHooks for Departments {}
+    impl crate::hooks::RuntimeHooks for Departments {}
+    impl crate::hooks::DecoratorHooks for Departments {
+        fn department_usage(&self, _s: &State) -> Option<crate::hooks::DepartmentUsage> {
+            Some((vec![(0, "Sales".into(), 3_700_000)], 0, false))
+        }
+    }
+    impl crate::hooks::ClientHooks for Departments {
+        fn session(&self) -> &dyn crate::hooks::SessionHooks {
+            self
+        }
+        fn navigation(&self) -> &dyn crate::hooks::NavigationHooks {
+            self
+        }
+        fn decorators(&self) -> &dyn crate::hooks::DecoratorHooks {
+            self
+        }
+        fn runtime(&self) -> &dyn crate::hooks::RuntimeHooks {
+            self
+        }
+    }
+
+    #[test]
+    fn an_empty_own_report_says_nothing_above_the_departments_that_used_tokens() {
+        let render = |hooks: Option<std::sync::Arc<dyn crate::hooks::ClientHooks>>| {
+            let mut state = State::default();
+            if let Some(hooks) = hooks {
+                state.hooks = hooks;
+            }
+            state.usage.report = json!({"totals": {"requests": 0, "runs": 0}});
+            let mut rt = Runtime::new(
+                state,
+                |s, _| panel(s, &crate::theme::kit(false), 480.0),
+                (520.0, 900.0),
+                Env::new(false, 1.0),
+            );
+            rt.frame(0.0);
+            (
+                rt.find("usage-empty").is_some(),
+                rt.find("usage-departments").is_some(),
+            )
+        };
+        assert_eq!(render(None), (true, false));
+        assert_eq!(
+            render(Some(std::sync::Arc::new(Departments))),
+            (false, true)
+        );
     }
 
     proptest::proptest! {
