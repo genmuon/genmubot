@@ -615,9 +615,10 @@ fn reaching_rows_have_a_bold_face() {
     );
 }
 
-/// A Cancel, Skip or Later built straight from `theme::Button` backs out of the action beside
-/// it, so its builder sets the Ghost look `confirm_dialog` gives its Cancel; left at the default
-/// it would be a second accent key next to the primary.
+/// Covers only keys built directly as `theme::Button::new(tr(..))` with the Cancel, Skip or
+/// Later label: each such builder chain must set the Ghost look `confirm_dialog` gives its Cancel
+/// (`ButtonVariant::Ghost` or `.danger_ghost()`). Keys made through the `button`/`ghost` helpers,
+/// or with any other label, are not checked.
 #[test]
 fn dismiss_buttons_built_by_hand_are_ghost() {
     let mut found = Vec::new();

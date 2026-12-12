@@ -77,7 +77,10 @@ first-run pages set their own type. Everything focusable wears `theme::focus_rin
 file fails on a function that makes something focusable without it.
 
 One piece each: tabs are `view/tabs.rs` (26pt capsules, `compact` for a narrow pane), a text
-link is `link_capsule` in `view.rs`, a pressable row is `view/list_row.rs`.
+link is `link_capsule` in `view.rs`, a pressable row is `view/list_row.rs`. A dismiss key
+(Cancel, Skip, Later) beside a primary or destructive one wears the Ghost look, as
+`confirm_dialog` does; `scale_tests::dismiss_buttons_built_by_hand_are_ghost` checks the ones
+built by hand.
 
 A page's own tabs (公司's 考勤, 账簿, 客户管理, 团队保险箱 …; 市场's 个人/团队 and 市场/已获取/我的发布)
 stand at the right end of its title row; below 500pt they move to a row under the title, at its
