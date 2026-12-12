@@ -260,6 +260,7 @@ fn pane(s: &State, k: &Kit, widget: Option<&str>) -> El {
     let close_key = widget
         .map(|id| format!("island-minimize-{id}"))
         .unwrap_or_else(|| "content-close".into());
+    let key_size = super::widget::header_key_size(s);
     // A widget's pane keeps the dock's own bar; a file reads as every reading card does.
     let header = match widget {
         Some(_) => row()
@@ -309,7 +310,7 @@ fn pane(s: &State, k: &Kit, widget: Option<&str>) -> El {
             format!("island-edit-{id}"),
             tr("让 AI 改"),
             &icons::SPARKLES,
-            24.0,
+            key_size,
             k,
             !s.ready || s.busy,
             move |s| super::island_dock::open_ask(s, &id),
@@ -324,7 +325,7 @@ fn pane(s: &State, k: &Kit, widget: Option<&str>) -> El {
             anchor.clone(),
             tr("更多操作"),
             &icons::DOTS,
-            24.0,
+            key_size,
             k,
             !s.ready || s.busy,
             move |s| super::island_dock::open_header_menu(s, &open_id),
@@ -348,7 +349,7 @@ fn pane(s: &State, k: &Kit, widget: Option<&str>) -> El {
             format!("island-delete-{id}"),
             tr("删除"),
             &icons::TRASH_2,
-            24.0,
+            key_size,
             k,
             !s.ready || s.busy,
             move |s| super::island_dock::open_delete(s, &id),
@@ -366,7 +367,7 @@ fn pane(s: &State, k: &Kit, widget: Option<&str>) -> El {
         } else {
             &icons::X
         },
-        if widget.is_some() { 24.0 } else { 28.0 },
+        if widget.is_some() { key_size } else { 28.0 },
         k,
         move |s| match widget_id.as_deref() {
             Some(id) => super::island_dock::minimize(s, id),
@@ -614,6 +615,49 @@ pub(super) fn mail(s: &State, k: &Kit, id: &str) -> El {
 #[cfg(test)]
 mod tests {
     use super::{State, mail};
+
+    #[test]
+    fn a_widget_pane_s_header_keys_grow_for_a_finger_on_a_phone() {
+        // A connector pane's own keys (GitHub's repositories and refresh) share the same row.
+        let panes = [
+            (
+                crate::fixtures::phone_widgets as fn(&mut State),
+                "fixture-widget",
+                &["edit", "more", "delete", "minimize"][..],
+            ),
+            (
+                |s| {
+                    crate::fixtures::github_widget(s);
+                    // As phone_widgets: no chat open, the pane alone in the dock.
+                    s.selected = None;
+                    s.island_dock.layout.columns = vec![vec!["fixture-github".into()]];
+                },
+                "fixture-github",
+                &["repositories", "refresh", "more", "delete", "minimize"],
+            ),
+        ];
+        for (fixture, id, keys) in panes {
+            for (size, side) in [((390.0, 844.0), 32.0), ((1180.0, 800.0), 28.0)] {
+                let mut s = State::default();
+                fixture(&mut s);
+                let mut rt =
+                    rune::Runtime::new(s, crate::view::view, size, rune::Env::new(false, 1.0));
+                rt.frame(0.0);
+                rt.settle_all();
+                rt.frame(0.0);
+                let elements = rt.elements();
+                for key in keys {
+                    let key = format!("island-{key}-{id}");
+                    let rect = elements
+                        .iter()
+                        .find(|e| e.key.as_deref() == Some(key.as_str()))
+                        .unwrap_or_else(|| panic!("missing {key} at {size:?}"))
+                        .rect;
+                    assert_eq!(rect[2], side, "{key} at {size:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn html_mail_selection_uses_the_existing_copy_bar_and_clears_when_collapsed() {
