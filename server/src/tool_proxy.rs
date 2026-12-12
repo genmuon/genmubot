@@ -49,19 +49,61 @@ pub struct ProxyConfig {
     pub endpoint: String,
     pub token: String,
 }
-#[derive(Clone)]
 struct Capability {
     token: String,
     host: String,
-    tools: Arc<Value>,
-    expires: Instant,
-    revoked: watch::Receiver<bool>,
-    calls: Arc<AtomicUsize>,
-    busy: Arc<Semaphore>,
-    execute: Executor,
-    /// A sandboxed run's `calls/`.
-    kept: Option<Arc<PathBuf>>,
+    shutdown: watch::Receiver<bool>,
+    turn: TurnSource,
 }
+
+enum TurnSource {
+    Single(Arc<ActiveTurn>),
+    Warm(Arc<std::sync::RwLock<Option<Arc<ActiveTurn>>>>),
+}
+
+impl Capability {
+    fn router(self) -> Router {
+        let state = Arc::new(self);
+        Router::new()
+            .route("/list", post(list))
+            .route("/call", post(call))
+            .fallback(|| async { StatusCode::NOT_FOUND })
+            .layer(axum::extract::DefaultBodyLimit::max(BODY_LIMIT))
+            .layer(middleware::from_fn_with_state(state.clone(), guard))
+            .with_state(state)
+    }
+
+    fn active_turn(&self) -> Option<Arc<ActiveTurn>> {
+        if *self.shutdown.borrow() {
+            return None;
+        }
+        let turn = match &self.turn {
+            TurnSource::Single(turn) => turn.clone(),
+            TurnSource::Warm(active) => active.read().unwrap().clone()?,
+        };
+        turn.is_active().then_some(turn)
+    }
+}
+
+fn new_token() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+async fn loopback() -> Result<(tokio::net::TcpListener, String), String> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|_| "Cannot bind tool capability listener")?;
+    let host = listener
+        .local_addr()
+        .map_err(|_| "Cannot inspect tool capability listener")?
+        .to_string();
+    Ok((listener, host))
+}
+
 async fn serve<L: axum::serve::Listener>(
     listener: L,
     app: Router,
@@ -99,13 +141,7 @@ impl ToolLease {
         execute: Executor,
         file: Option<PathBuf>,
     ) -> Result<Self, String> {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .map_err(|_| "Cannot bind tool capability listener")?;
-        let host = listener
-            .local_addr()
-            .map_err(|_| "Cannot inspect tool capability listener")?
-            .to_string();
+        let (listener, host) = loopback().await?;
         let endpoint = format!("http://{host}");
         let (lease, app, revoked) = Self::new(tools, execute, host, endpoint, None, None);
         tokio::spawn(serve(listener, app, revoked));
@@ -155,35 +191,16 @@ impl ToolLease {
         token: Option<String>,
         calls: Option<PathBuf>,
     ) -> (Self, Router, watch::Receiver<bool>) {
-        let token = token.unwrap_or_else(|| {
-            format!(
-                "{}{}",
-                uuid::Uuid::new_v4().simple(),
-                uuid::Uuid::new_v4().simple()
-            )
-        });
+        let token = token.unwrap_or_else(new_token);
         let (revoke, revoked) = watch::channel(false);
         let has_permission_prompt = crate::approvals::permission::in_tools(&tools);
-        let state = Capability {
+        let app = Capability {
             token: token.clone(),
             host,
-            tools: Arc::new(tools),
-            // As long as a run may go on: a run that waited hours on a permission card still
-            // has its tools. The lease is revoked when the run ends either way.
-            expires: Instant::now() + crate::runner::RUN_LIMIT + Duration::from_secs(3600),
-            revoked: revoked.clone(),
-            calls: Arc::new(AtomicUsize::new(0)),
-            busy: Arc::new(Semaphore::new(1)),
-            execute,
-            kept: calls.map(Arc::new),
-        };
-        let app = Router::new()
-            .route("/list", post(list))
-            .route("/call", post(call))
-            .fallback(|| async { StatusCode::NOT_FOUND })
-            .layer(axum::extract::DefaultBodyLimit::max(BODY_LIMIT))
-            .layer(middleware::from_fn_with_state(state.clone(), guard))
-            .with_state(state);
+            shutdown: revoked.clone(),
+            turn: TurnSource::Single(ActiveTurn::new(tools, execute, revoked.clone(), calls)),
+        }
+        .router();
         let lease = Self {
             config: ProxyConfig { endpoint, token },
             revoke,
@@ -237,35 +254,71 @@ impl Drop for ToolLease {
 }
 
 struct ActiveTurn {
-    tools: Arc<Value>,
+    tools: Value,
     execute: Executor,
     revoked: watch::Receiver<bool>,
     expires: Instant,
-    calls: Arc<AtomicUsize>,
-    busy: Arc<Semaphore>,
+    calls: AtomicUsize,
+    busy: Semaphore,
+    /// A sandboxed run's `calls/`.
+    kept: Option<PathBuf>,
 }
 
 impl ActiveTurn {
+    fn new(
+        tools: Value,
+        execute: Executor,
+        revoked: watch::Receiver<bool>,
+        kept: Option<PathBuf>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            tools,
+            execute,
+            revoked,
+            kept,
+            // A run may spend hours waiting for a permission card.
+            expires: Instant::now() + crate::runner::RUN_LIMIT + Duration::from_secs(3600),
+            calls: AtomicUsize::new(0),
+            busy: Semaphore::new(1),
+        })
+    }
+
     fn is_active(&self) -> bool {
         !*self.revoked.borrow() && Instant::now() < self.expires
     }
-}
 
-#[derive(Clone)]
-struct WarmCapability {
-    token: String,
-    host: String,
-    shutdown: watch::Receiver<bool>,
-    active: Arc<std::sync::RwLock<Option<Arc<ActiveTurn>>>>,
-}
+    fn grants(&self, name: &str) -> bool {
+        self.tools
+            .as_array()
+            .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == name))
+    }
 
-impl WarmCapability {
-    fn active_turn(&self) -> Option<Arc<ActiveTurn>> {
-        if *self.shutdown.borrow() {
-            return None;
+    // A card waiting on a person holds up none of the run's other calls.
+    async fn permit(
+        &self,
+        name: &str,
+    ) -> Result<Option<tokio::sync::SemaphorePermit<'_>>, tokio::sync::AcquireError> {
+        if name == crate::approvals::permission::TOOL {
+            Ok(None)
+        } else {
+            self.busy.acquire().await.map(Some)
         }
-        let turn = self.active.read().unwrap().clone()?;
-        turn.is_active().then_some(turn)
+    }
+
+    async fn invoke(
+        &self,
+        mut shutdown: watch::Receiver<bool>,
+        name: String,
+        arguments: Value,
+    ) -> Result<Value, String> {
+        let mut revoked = self.revoked.clone();
+        tokio::select! {
+            biased;
+            _ = revoked.changed() => Err("revoked".into()),
+            _ = shutdown.changed() => Err("revoked".into()),
+            _ = tokio::time::sleep(self.expires.saturating_duration_since(Instant::now())) => Err("expired".into()),
+            result = (self.execute)(name, arguments) => result,
+        }
     }
 }
 
@@ -304,19 +357,9 @@ impl Drop for TurnGuard<'_> {
 
 impl WarmToolLease {
     pub async fn start(leases_dir: &Path) -> Result<Self, String> {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .map_err(|_| "Cannot bind tool capability listener")?;
-        let host = listener
-            .local_addr()
-            .map_err(|_| "Cannot inspect tool capability listener")?
-            .to_string();
+        let (listener, host) = loopback().await?;
         let endpoint = format!("http://{host}");
-        let token = format!(
-            "{}{}",
-            uuid::Uuid::new_v4().simple(),
-            uuid::Uuid::new_v4().simple()
-        );
+        let token = new_token();
         let config = ProxyConfig {
             endpoint,
             token: token.clone(),
@@ -325,21 +368,14 @@ impl WarmToolLease {
         write_lease(&file, &config, 0o600)?;
 
         let (shutdown, shutdown_rx) = watch::channel(false);
-        let active: Arc<std::sync::RwLock<Option<Arc<ActiveTurn>>>> =
-            Arc::new(std::sync::RwLock::new(None));
-        let state = WarmCapability {
+        let active = Arc::new(std::sync::RwLock::new(None));
+        let app = Capability {
             token,
             host,
             shutdown: shutdown_rx.clone(),
-            active: active.clone(),
-        };
-        let app = Router::new()
-            .route("/list", post(warm_list))
-            .route("/call", post(warm_call))
-            .fallback(|| async { StatusCode::NOT_FOUND })
-            .layer(axum::extract::DefaultBodyLimit::max(BODY_LIMIT))
-            .layer(middleware::from_fn_with_state(state.clone(), warm_guard))
-            .with_state(state);
+            turn: TurnSource::Warm(active.clone()),
+        }
+        .router();
         tokio::spawn(serve(listener, app, shutdown_rx));
         Ok(Self {
             config,
@@ -364,14 +400,7 @@ impl WarmToolLease {
         mut stop: watch::Receiver<bool>,
     ) -> TurnGuard<'_> {
         let (revoke, revoked) = watch::channel(false);
-        let turn = Arc::new(ActiveTurn {
-            tools: Arc::new(tools),
-            execute,
-            revoked,
-            expires: Instant::now() + crate::runner::RUN_LIMIT + Duration::from_secs(3600),
-            calls: Arc::new(AtomicUsize::new(0)),
-            busy: Arc::new(Semaphore::new(1)),
-        });
+        let turn = ActiveTurn::new(tools, execute, revoked, None);
         if *stop.borrow() || *self.shutdown.borrow() {
             let _ = revoke.send(true);
             *self.active.write().unwrap() = None;
@@ -426,36 +455,22 @@ impl WarmToolLease {
         };
         let shutdown = self.shutdown.subscribe();
         let fut = async move {
-            let _permit = if name == crate::approvals::permission::TOOL {
-                None
-            } else {
-                match turn.busy.clone().acquire_owned().await {
-                    Ok(permit) => Some(permit),
-                    Err(_) => return Err("Tool capability unavailable".into()),
-                }
-            };
+            let _permit = turn
+                .permit(name)
+                .await
+                .map_err(|_| "Tool capability unavailable")?;
             if !turn.is_active() || *shutdown.borrow() {
                 return Err("Tool capability denied".into());
             }
-            if !turn
-                .tools
-                .as_array()
-                .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == name))
-            {
+            if !turn.grants(name) {
                 return Err("This tool was not granted to this run".into());
             }
             if turn.calls.fetch_add(1, Ordering::Relaxed) >= CALL_LIMIT {
                 return Err("Tool call limit reached for this run".into());
             }
-            let mut revoked = turn.revoked.clone();
-            let mut shutdown_rx = shutdown.clone();
-            let result = tokio::select! {
-                biased;
-                _ = revoked.changed() => Err("revoked".into()),
-                _ = shutdown_rx.changed() => Err("revoked".into()),
-                _ = tokio::time::sleep(turn.expires.saturating_duration_since(Instant::now())) => Err("expired".into()),
-                result = (turn.execute)(name.to_owned(), arguments) => result,
-            };
+            let result = turn
+                .invoke(shutdown.clone(), name.to_owned(), arguments)
+                .await;
             if !turn.is_active() || *shutdown.borrow() {
                 return Err("Tool capability denied".into());
             }
@@ -485,101 +500,6 @@ impl Drop for WarmToolLease {
     }
 }
 
-async fn warm_guard(State(state): State<WarmCapability>, request: Request, next: Next) -> Response {
-    let headers = request.headers();
-    if state.active_turn().is_none()
-        || headers.contains_key("origin")
-        || headers.contains_key("sec-fetch-site")
-        || headers.get("host").and_then(|h| h.to_str().ok()) != Some(state.host.as_str())
-        || headers.get("authorization").and_then(|h| h.to_str().ok())
-            != Some(format!("Bearer {}", state.token).as_str())
-    {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"error":"Tool capability denied"})),
-        )
-            .into_response();
-    }
-    let mut response = next.run(request).await;
-    response
-        .headers_mut()
-        .insert("cache-control", "no-store".parse().unwrap());
-    response
-}
-
-async fn warm_list(State(state): State<WarmCapability>) -> Response {
-    let Some(turn) = state.active_turn() else {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"error":"Tool capability denied"})),
-        )
-            .into_response();
-    };
-    Json(json!({"tools": *turn.tools})).into_response()
-}
-
-async fn warm_call(
-    State(state): State<WarmCapability>,
-    Json(request): Json<CallRequest>,
-) -> Response {
-    match tokio::time::timeout(limit(&request.name), warm_call_within(state, request)).await {
-        Ok(response) => response,
-        Err(_) => StatusCode::REQUEST_TIMEOUT.into_response(),
-    }
-}
-
-async fn warm_call_within(state: WarmCapability, request: CallRequest) -> Response {
-    let Some(turn) = state.active_turn() else {
-        return StatusCode::FORBIDDEN.into_response();
-    };
-    let _permit = if request.name == crate::approvals::permission::TOOL {
-        None
-    } else {
-        match turn.busy.clone().acquire_owned().await {
-            Ok(permit) => Some(permit),
-            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        }
-    };
-    if !turn.is_active()
-        || !state
-            .active_turn()
-            .is_some_and(|live| Arc::ptr_eq(&live, &turn))
-    {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    if !turn
-        .tools
-        .as_array()
-        .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == request.name))
-    {
-        return Json(json!({"ok":false,"error":"This tool was not granted to this run"}))
-            .into_response();
-    }
-    if turn.calls.fetch_add(1, Ordering::Relaxed) >= CALL_LIMIT {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(json!({"error":"Tool call limit reached for this run"})),
-        )
-            .into_response();
-    }
-    let mut revoked = turn.revoked.clone();
-    let mut shutdown = state.shutdown.clone();
-    let result = tokio::select! {
-        biased;
-        _ = revoked.changed() => Err("revoked".into()),
-        _ = shutdown.changed() => Err("revoked".into()),
-        _ = tokio::time::sleep(turn.expires.saturating_duration_since(Instant::now())) => Err("expired".into()),
-        result = (turn.execute)(request.name, request.arguments) => result,
-    };
-    let reply = match result {
-        _ if !turn.is_active() || *state.shutdown.borrow() => {
-            return StatusCode::FORBIDDEN.into_response();
-        }
-        Ok(value) => json!({"ok":true,"result":value}),
-        Err(message) => json!({"ok":false,"error":message}),
-    };
-    Json(reply).into_response()
-}
 fn write_lease(path: &Path, config: &ProxyConfig, mode: u32) -> Result<(), String> {
     use std::io::Write;
     let dir = path.parent().ok_or("Lease path has no directory")?;
@@ -606,33 +526,35 @@ fn write_lease(path: &Path, config: &ProxyConfig, mode: u32) -> Result<(), Strin
         .map_err(|_| "Cannot save capability lease")?;
     Ok(())
 }
-fn active(state: &Capability) -> bool {
-    !*state.revoked.borrow() && Instant::now() < state.expires
-}
-async fn guard(State(state): State<Capability>, request: Request, next: Next) -> Response {
+async fn guard(State(state): State<Arc<Capability>>, mut request: Request, next: Next) -> Response {
     let headers = request.headers();
     // No browser requests, forwarded host, CORS, cookie authentication or proxy inheritance.
-    if !active(&state)
-        || headers.contains_key("origin")
-        || headers.contains_key("sec-fetch-site")
-        || headers.get("host").and_then(|h| h.to_str().ok()) != Some(state.host.as_str())
-        || headers.get("authorization").and_then(|h| h.to_str().ok())
-            != Some(format!("Bearer {}", state.token).as_str())
-    {
+    let Some(turn) = state.active_turn().filter(|_| {
+        !headers.contains_key("origin")
+            && !headers.contains_key("sec-fetch-site")
+            && headers.get("host").and_then(|h| h.to_str().ok()) == Some(state.host.as_str())
+            && headers
+                .get("authorization")
+                .and_then(|h| h.to_str().ok())
+                .and_then(|auth| auth.strip_prefix("Bearer "))
+                == Some(state.token.as_str())
+    }) else {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({"error":"Tool capability denied"})),
         )
             .into_response();
-    }
+    };
+    // Pin the turn before reading the body. A later turn must never inherit this request.
+    request.extensions_mut().insert(turn);
     let mut response = next.run(request).await;
     response
         .headers_mut()
         .insert("cache-control", "no-store".parse().unwrap());
     response
 }
-async fn list(State(state): State<Capability>) -> Json<Value> {
-    Json(json!({"tools":*state.tools}))
+async fn list(axum::Extension(turn): axum::Extension<Arc<ActiveTurn>>) -> Response {
+    Json(std::collections::BTreeMap::from([("tools", &turn.tools)])).into_response()
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -645,7 +567,7 @@ struct CallRequest {
     id: Option<String>,
 }
 /// What a sandboxed run's call came to, kept as `calls/<id>`: empty while it runs.
-fn kept_call(state: &Capability, id: Option<&str>) -> Result<Option<PathBuf>, StatusCode> {
+fn kept_call(state: &ActiveTurn, id: Option<&str>) -> Result<Option<PathBuf>, StatusCode> {
     let Some(dir) = &state.kept else {
         return Ok(None);
     };
@@ -654,37 +576,38 @@ fn kept_call(state: &Capability, id: Option<&str>) -> Result<Option<PathBuf>, St
         None => Err(StatusCode::BAD_REQUEST),
     }
 }
-async fn call(State(state): State<Capability>, Json(request): Json<CallRequest>) -> Response {
-    match tokio::time::timeout(limit(&request.name), call_within(state, request)).await {
+async fn call(
+    State(state): State<Arc<Capability>>,
+    axum::Extension(turn): axum::Extension<Arc<ActiveTurn>>,
+    Json(request): Json<CallRequest>,
+) -> Response {
+    match tokio::time::timeout(limit(&request.name), call_within(state, turn, request)).await {
         Ok(response) => response,
         Err(_) => StatusCode::REQUEST_TIMEOUT.into_response(),
     }
 }
-async fn call_within(state: Capability, request: CallRequest) -> Response {
-    if !active(&state) {
+async fn call_within(
+    state: Arc<Capability>,
+    turn: Arc<ActiveTurn>,
+    request: CallRequest,
+) -> Response {
+    if !turn.is_active() {
         return StatusCode::FORBIDDEN.into_response();
     }
-    // A card waiting on a person holds up none of the run's other calls.
-    let _permit = if request.name == crate::approvals::permission::TOOL {
-        None
-    } else {
-        match state.busy.clone().acquire_owned().await {
-            Ok(permit) => Some(permit),
-            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        }
+    let Ok(_permit) = turn.permit(&request.name).await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    if !active(&state) {
+    if !state
+        .active_turn()
+        .is_some_and(|live| Arc::ptr_eq(&live, &turn))
+    {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if !state
-        .tools
-        .as_array()
-        .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == request.name))
-    {
+    if !turn.grants(&request.name) {
         return Json(json!({"ok":false,"error":"This tool was not granted to this run"}))
             .into_response();
     }
-    let kept = match kept_call(&state, request.id.as_deref()) {
+    let kept = match kept_call(&turn, request.id.as_deref()) {
         Ok(kept) => kept,
         Err(refused) => return refused.into_response(),
     };
@@ -705,23 +628,25 @@ async fn call_within(state: Capability, request: CallRequest) -> Response {
             }
         }
     }
-    if state.calls.fetch_add(1, Ordering::Relaxed) >= CALL_LIMIT {
+    if turn.calls.fetch_add(1, Ordering::Relaxed) >= CALL_LIMIT {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(json!({"error":"Tool call limit reached for this run"})),
         )
             .into_response();
     }
-    let mut revoked = state.revoked.clone();
-    let result = tokio::select! {
-        biased;
-        _ = revoked.changed() => Err("revoked".into()),
-        _ = tokio::time::sleep(state.expires.saturating_duration_since(Instant::now())) => Err("expired".into()),
-        result = (state.execute)(request.name, request.arguments) => result,
-    };
+    let result = turn
+        .invoke(state.shutdown.clone(), request.name, request.arguments)
+        .await;
     let reply = match result {
-        _ if !active(&state) => return StatusCode::FORBIDDEN.into_response(),
-        Ok(value) => json!({"ok":true,"result":value}),
+        _ if !turn.is_active() || *state.shutdown.borrow() => {
+            return StatusCode::FORBIDDEN.into_response()
+        }
+        Ok(value) => {
+            let mut reply = json!({"ok":true});
+            reply["result"] = value;
+            reply
+        }
         // Tools write their own messages and redact upstream text, so the bot can act on them.
         Err(message) => json!({"ok":false,"error":message}),
     };
@@ -1111,6 +1036,8 @@ mod tests {
         {
             let _guard = lease.arm(tools.clone(), execute.clone(), stop_rx.clone());
             assert_eq!(config.list().await.unwrap()[0]["name"], "echo");
+            assert!(config.call("unlisted", json!({})).await.is_err());
+            assert!(lease.execute("unlisted", json!({})).await.is_err());
             assert_eq!(
                 config.call("echo", json!({"v": 1})).await.unwrap()["args"]["v"],
                 1

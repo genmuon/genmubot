@@ -63,21 +63,15 @@ const APPLE: &[Field] = &[
     },
 ];
 const ONEPASSWORD: &[Field] = &[Field {
-    key: "service_account_token",
-    label: "服务账号令牌",
-    multiline: false,
     optional: true,
-    public: false,
+    ..field("service_account_token", "服务账号令牌")
 }];
 
 const TOKEN: &[Field] = &[field("api_token", "访问令牌")];
 /// A server the owner added may take a pasted key in place of a sign-in.
 const KEY: &[Field] = &[Field {
-    key: "api_token",
-    label: "API Key",
-    multiline: false,
     optional: true,
-    public: false,
+    ..field("api_token", "API Key")
 }];
 const HOSTED_HINT: &str = "官方 MCP。先用 connector_tools 看有哪些工具，再用 connector_call 调用。";
 
@@ -148,178 +142,101 @@ const fn pasted(
     help: &'static str,
 ) -> Connector {
     Connector {
-        id,
-        name,
-        category,
-        vault: id,
         auth: Auth::Token,
         fields: TOKEN,
-        scope: "",
-        base,
-        prefixes: &["/"],
-        read_posts: &[],
         probe,
-        probe_query: &[],
         account,
         hint,
         help,
+        ..hosted(id, name, category, base)
     }
 }
 
 pub(super) const CONNECTORS: &[Connector] = &[
     Connector {
-        id: "github",
-        name: "GitHub",
-        category: "代码",
-        vault: "github",
         auth: Auth::GitHub,
-        fields: &[],
-        scope: "",
-        base: "https://api.github.com",
-        prefixes: &["/"],
         read_posts: &["/graphql"],
         probe: "/user",
-        probe_query: &[],
         account: "/login",
         hint: "GitHub REST API。path 例：/user/repos、/repos/{owner}/{repo}/issues、/repos/{owner}/{repo}/pulls。GraphQL 用 POST /graphql。",
         help: "https://github.com/settings/installations",
+        ..hosted("github", "GitHub", "代码", "https://api.github.com")
     },
     Connector {
-        id: "notion",
-        name: "Notion",
-        category: "效率",
-        vault: "notion",
-        auth: Auth::Mcp,
-        fields: &[],
-        scope: "",
-        base: "https://mcp.notion.com/mcp",
-        prefixes: &["/"],
-        read_posts: &[],
-        probe: "",
-        probe_query: &[],
-        account: "",
         hint: "Notion 官方 MCP。先用 connector_tools 看有哪些工具，再用 connector_call 调用。",
         help: "https://www.notion.so/profile/integrations",
+        ..hosted("notion", "Notion", "效率", "https://mcp.notion.com/mcp")
     },
     Connector {
-        id: "cloudflare",
-        name: "Cloudflare",
-        category: "代码",
-        vault: "cloudflare",
-        auth: Auth::Mcp,
-        fields: &[],
         scope: CLOUDFLARE_SCOPES,
-        base: "https://mcp.cloudflare.com/mcp",
-        prefixes: &["/"],
-        read_posts: &[],
-        probe: "",
-        probe_query: &[],
-        account: "",
         hint: "Cloudflare 官方 MCP。先用 connector_tools 看有哪些工具，再用 connector_call 调用。search 查接口，execute 执行。",
         help: "https://dash.cloudflare.com/profile",
+        ..hosted("cloudflare", "Cloudflare", "代码", "https://mcp.cloudflare.com/mcp")
     },
     Connector {
-        id: "gmail",
-        name: "Gmail",
-        category: "通信",
         vault: "google",
         auth: Auth::Google,
         fields: GOOGLE,
         // The whole mailbox, so a mail island can sign in over IMAP and SMTP with the same grant.
         scope: "https://mail.google.com/",
-        base: "https://gmail.googleapis.com/gmail/v1",
-        prefixes: &["/"],
-        read_posts: &[],
         probe: "/users/me/profile",
-        probe_query: &[],
         account: "/emailAddress",
         hint: "Gmail API v1。path 例：/users/me/messages（query: q, maxResults）、/users/me/messages/{id}、/users/me/threads。发信 POST /users/me/messages/send，body.raw 是 base64url 邮件。",
         help: "https://console.cloud.google.com/apis/credentials",
+        ..hosted("gmail", "Gmail", "通信", "https://gmail.googleapis.com/gmail/v1")
     },
     Connector {
-        id: "drive",
-        name: "Google 云端硬盘",
-        category: "效率",
         vault: "google",
         auth: Auth::Google,
         fields: GOOGLE,
         scope: "https://www.googleapis.com/auth/drive",
-        base: "https://www.googleapis.com/drive/v3",
-        prefixes: &["/"],
-        read_posts: &[],
         probe: "/about",
         probe_query: &[("fields", "user(emailAddress)")],
         account: "/user/emailAddress",
         hint: "Drive API v3。path 例：/files（query: q, fields, pageSize）、/files/{id}、导出文档 /files/{id}/export（query: mimeType）。",
         help: "https://console.cloud.google.com/apis/credentials",
+        ..hosted("drive", "Google 云端硬盘", "效率", "https://www.googleapis.com/drive/v3")
     },
     Connector {
-        id: "calendar",
-        name: "Google 日历",
-        category: "效率",
         vault: "google",
         auth: Auth::Google,
         fields: GOOGLE,
         scope: "https://www.googleapis.com/auth/calendar",
-        base: "https://www.googleapis.com/calendar/v3",
-        prefixes: &["/"],
         read_posts: &["/freeBusy"],
         probe: "/users/me/calendarList",
         probe_query: &[("maxResults", "1")],
         account: "/items/0/id",
         hint: "Calendar API v3。path 例：/users/me/calendarList、/calendars/primary/events（query: timeMin, timeMax, singleEvents）。",
         help: "https://console.cloud.google.com/apis/credentials",
+        ..hosted("calendar", "Google 日历", "效率", "https://www.googleapis.com/calendar/v3")
     },
     Connector {
-        id: "1password",
-        name: "1Password",
-        category: "密码管理器",
-        vault: "1password",
         auth: Auth::OnePassword,
         fields: ONEPASSWORD,
-        scope: "",
-        base: "",
-        prefixes: &["/"],
-        read_posts: &[],
         probe: "/vaults",
-        probe_query: &[],
-        account: "",
         hint: "只列元数据，永远不返回密码等字段值：GET /vaults、GET /items（query: vault）。",
         help: "https://start.1password.com/developer-tools/infrastructure-secrets/serviceaccount",
+        ..hosted("1password", "1Password", "密码管理器", "")
     },
     Connector {
-        id: "apple",
-        name: "App Store Connect",
-        category: "发布",
-        vault: "apple",
         auth: Auth::Apple,
         fields: APPLE,
-        scope: "",
-        base: "https://api.appstoreconnect.apple.com",
         prefixes: &["/v1/", "/v2/", "/v3/"],
-        read_posts: &[],
         probe: "/v1/apps",
         probe_query: &[("limit", "1")],
         account: "/data/0/attributes/name",
         hint: "App Store Connect API。先用 GET /v1/apps 查可访问的 App，再查 /v1/apps/{id}/appStoreVersions、/v1/builds 或 /v1/apps/{id}/customerReviews。用 POST /v1/customerReviewResponses 公开回复或覆盖现有回复。已有构建通过 /v1/reviewSubmissions 和 /v1/reviewSubmissionItems 加入审核，再 PATCH /v1/reviewSubmissions/{id} 提交。仅待开发者发布的已批准版本用 POST /v1/appStoreVersionReleaseRequests；请求使用 Apple 的 JSON:API 结构。写入仍按任务的连接器审批执行。",
         help: "https://appstoreconnect.apple.com/access/integrations/api",
+        ..hosted("apple", "App Store Connect", "发布", "https://api.appstoreconnect.apple.com")
     },
     Connector {
-        id: "google_play",
-        name: "Google Play 管理中心",
-        category: "发布",
-        vault: "google_play",
         auth: Auth::Google,
         fields: GOOGLE_PLAY,
         scope: "https://www.googleapis.com/auth/androidpublisher",
-        base: "https://androidpublisher.googleapis.com/androidpublisher/v3",
         prefixes: &["/applications/"],
-        read_posts: &[],
-        probe: "",
-        probe_query: &[],
-        account: "",
         hint: "Google Play Developer API v3。用户未指定应用时，可用本连接的 verified_package。GET /applications/{包名}/tracks/production/releases 查正式轨道。GET /applications/{包名}/reviews 读评论，POST /applications/{包名}/reviews/{评论 ID}:reply 以 replyText 公开回复。发布已上传版本时创建 edit、更新轨道、提交 edit。提交时设置 query.changesInReviewBehavior=ERROR_IF_IN_REVIEW，保留正在进行的审核。需要 Play 管理中心对应权限。",
         help: "https://console.cloud.google.com/apis/credentials",
+        ..hosted("google_play", "Google Play 管理中心", "发布", "https://androidpublisher.googleapis.com/androidpublisher/v3")
     },
     hosted("gitlab", "GitLab", "代码", "https://gitlab.com/api/v4/mcp"),
     hosted("sentry", "Sentry", "代码", "https://mcp.sentry.dev/mcp"),
@@ -557,14 +474,9 @@ pub(super) const CONNECTORS: &[Connector] = &[
     hosted("wellnessproject", "Wellness Project", "数据", "https://wellnessproject.ai/api/mcp"),
     hosted("withings", "Withings", "数据", "https://mcp.withings.com/mcp"),
     Connector {
-        id: "google_ads",
-        name: "Google Ads",
-        category: "营销",
-        vault: "google_ads",
         auth: Auth::Google,
         fields: GOOGLE,
         scope: "https://www.googleapis.com/auth/adwords",
-        base: "https://googleads.googleapis.com/v26",
         prefixes: &["/customers/", "/customers:listAccessibleCustomers", "/googleAdsFields:"],
         read_posts: &[
             "/customers/*/googleAds:search",
@@ -572,10 +484,10 @@ pub(super) const CONNECTORS: &[Connector] = &[
             "/googleAdsFields:search",
         ],
         probe: "/customers:listAccessibleCustomers",
-        probe_query: &[],
         account: "/resourceNames/0",
         hint: "Google Ads API。先用 GET /customers:listAccessibleCustomers 找账号，再用 POST /customers/{id}/googleAds:search（body.query 是 GAQL）查活动、预算、广告和效果。经理账号访问子账号时传 query.login_customer_id。增减预算、创建、暂停或移除广告走 POST /customers/{id}/{资源}:mutate。新建活动先暂停，启用另行确认。",
         help: "https://developers.google.com/google-ads/api/docs/oauth/cloud-project",
+        ..hosted("google_ads", "Google Ads", "营销", "https://googleads.googleapis.com/v26")
     },
     Connector {
         fields: TOKEN,
@@ -711,20 +623,15 @@ pub(super) const ADDED: &str = "custom-";
 /// its own vault holds ([`super::Hub::connector`]), so one person's servers never show for another.
 // Known limit: each registration leaks three short strings for the life of the process, bounded
 // by how many servers an owner adds; an owned registry if that ever shows.
-pub(super) fn register(id: &str, name: &str, base: &str) -> &'static Connector {
+pub(super) fn register(id: &str, name: &str, url: Option<&str>) -> &'static Connector {
     let keep = |text: &str| -> &'static str { Box::leak(Box::from(text)) };
+    let (base, fields) = match url {
+        Some(url) => (keep(url), KEY),
+        None => (keep(&format!("stdio://{id}")), &[][..]),
+    };
     Box::leak(Box::new(Connector {
-        fields: KEY,
-        ..hosted(keep(id), keep(name), "自定义", keep(base))
-    }))
-}
-
-pub(super) fn register_stdio(id: &str, name: &str) -> &'static Connector {
-    let keep = |text: &str| -> &'static str { Box::leak(Box::from(text)) };
-    let base = format!("stdio://{id}");
-    Box::leak(Box::new(Connector {
-        fields: &[],
-        ..hosted(keep(id), keep(name), "自定义", keep(&base))
+        fields,
+        ..hosted(keep(id), keep(name), "自定义", base)
     }))
 }
 

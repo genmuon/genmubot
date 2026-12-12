@@ -601,7 +601,7 @@ pub async fn notion(State(a): State<App>, Query(search): Query<Search>) -> ApiRe
     let cache_gen = notion_cache_generation(&a);
     let tools = a
         .connectors
-        .tools(&a, "notion")
+        .tool_catalog(&a, "notion")
         .await
         .map_err(connector_error)?;
     let names: Vec<&str> = tools
@@ -797,7 +797,7 @@ fn page_id(given: &str) -> Option<String> {
 async fn notion_tool(a: &App, end: &str, body: Value) -> Result<Value, crate::ApiError> {
     let tools = a
         .connectors
-        .tools(a, "notion")
+        .tool_catalog(a, "notion")
         .await
         .map_err(connector_error)?;
     let tool = tools

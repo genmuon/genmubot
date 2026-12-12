@@ -1334,10 +1334,7 @@ async fn hear_incoming(
     if owner != heard.chat || again {
         return true;
     }
-    // Persisted message-id idempotency: if this message was already processed as a channel
-    // approval before a crash/retirement/HTTP error prevented `seen` from advancing, never
-    // replay it against a newly created action or forward it as a new chat message.
-    if approval_message_recorded(&a.db(), link_id, &heard.id).unwrap_or(false) {
+    let mark_seen = || {
         let c = a.db();
         if !a.hooks.policy().accepting_work(a) {
             return false;
@@ -1346,7 +1343,13 @@ async fn hear_incoming(
             "UPDATE channel_links SET seen=?2 WHERE id=?1",
             params![link_id, heard.id],
         );
-        return true;
+        true
+    };
+    // Persisted message-id idempotency: if this message was already processed as a channel
+    // approval before a crash/retirement/HTTP error prevented `seen` from advancing, never
+    // replay it against a newly created action or forward it as a new chat message.
+    if approval_message_recorded(&a.db(), link_id, &heard.id).unwrap_or(false) {
+        return mark_seen();
     }
     // Opening the link again, or a made bot's first Start.
     if kind == Kind::Telegram && heard.text.starts_with("/start") {
@@ -1381,15 +1384,7 @@ async fn hear_incoming(
             .await
             {
                 ChannelApprovalOutcome::Handled => {
-                    let c = a.db();
-                    if !a.hooks.policy().accepting_work(a) {
-                        return false;
-                    }
-                    let _ = c.execute(
-                        "UPDATE channel_links SET seen=?2 WHERE id=?1",
-                        params![link_id, heard.id],
-                    );
-                    return true;
+                    return mark_seen();
                 }
                 ChannelApprovalOutcome::Broken => return false,
                 ChannelApprovalOutcome::NotHandled => {}
@@ -1409,14 +1404,7 @@ async fn hear_incoming(
         match attach(a, bot, client, &upload_request, &thread, file).await {
             Ok(id) => files.push(id),
             Err(AttachError::Broken) => {
-                for file in files {
-                    let _ = attachments::delete(
-                        State(a.clone()),
-                        Path((bot.to_owned(), file)),
-                        HeaderMap::new(),
-                    )
-                    .await;
-                }
+                discard_attachments(a, bot, files).await;
                 broke(a, link_id);
                 return false;
             }
@@ -1445,28 +1433,24 @@ async fn hear_incoming(
     }
     if let Some(reason) = refused {
         // The files that did arrive have no message to go in, and would fill the composer.
-        for file in files {
-            let _ = attachments::delete(
-                State(a.clone()),
-                Path((bot.to_owned(), file)),
-                HeaderMap::new(),
-            )
-            .await;
-        }
+        discard_attachments(a, bot, files).await;
         if client.text(&owner, &format!("⚠️ {reason}")).await == Err(401) {
             broke(a, link_id);
             return false;
         }
     }
-    let c = a.db();
-    if !a.hooks.policy().accepting_work(a) {
-        return false;
+    mark_seen()
+}
+
+async fn discard_attachments(a: &App, bot: &str, files: Vec<String>) {
+    for file in files {
+        let _ = attachments::delete(
+            State(a.clone()),
+            Path((bot.to_owned(), file)),
+            HeaderMap::new(),
+        )
+        .await;
     }
-    let _ = c.execute(
-        "UPDATE channel_links SET seen=?2 WHERE id=?1",
-        params![link_id, heard.id],
-    );
-    true
 }
 
 enum ChannelApprovalOutcome {
