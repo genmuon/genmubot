@@ -63,6 +63,8 @@ fn estimated_json_bytes(value: &Value) -> usize {
 pub struct PanelCache {
     entries: HashMap<String, (Value, usize, Cell<u64>)>,
     tick: Cell<u64>,
+    // Unlike LRU reads, writes invalidate derived widget rows.
+    revision: u64,
     total_bytes: usize,
     bytes_dirty: bool,
 }
@@ -90,6 +92,10 @@ impl PanelCache {
         let next = self.tick.get().wrapping_add(1);
         self.tick.set(next);
         next
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
     }
 
     fn sync_bytes(&mut self) {
@@ -136,6 +142,7 @@ impl PanelCache {
         self.sync_bytes();
         let bytes = key.len().saturating_add(estimated_json_bytes(&value));
         let tick = self.next_tick();
+        self.revision = tick;
         let old = self
             .entries
             .insert(key.clone(), (value, bytes, Cell::new(tick)));
@@ -165,6 +172,7 @@ impl PanelCache {
         let tick = self.next_tick();
         let (value, _, last_used) = self.entries.get_mut(key)?;
         last_used.set(tick);
+        self.revision = tick;
         self.bytes_dirty = true;
         Some(value)
     }
@@ -183,6 +191,7 @@ impl PanelCache {
         Q: Hash + Eq + ?Sized,
     {
         let (value, removed_bytes, _) = self.entries.remove(key)?;
+        self.revision = self.next_tick();
         if !self.bytes_dirty {
             self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
         }
@@ -190,6 +199,7 @@ impl PanelCache {
     }
 
     pub fn clear(&mut self) {
+        self.revision = self.next_tick();
         self.entries.clear();
         self.total_bytes = 0;
         self.bytes_dirty = false;
@@ -199,6 +209,7 @@ impl PanelCache {
     /// keeping tiny background-essential keys (tray/edge usage and session identity chrome).
     #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
     pub(crate) fn trim_for_background(&mut self) {
+        self.revision = self.next_tick();
         self.entries
             .retain(|key, _| is_background_essential_panel_key(key));
         self.entries.shrink_to_fit();
@@ -219,6 +230,7 @@ impl PanelCache {
     where
         F: FnMut(&String, &mut Value) -> bool,
     {
+        self.revision = self.next_tick();
         self.entries.retain(|k, (v, _, _)| f(k, v));
         self.bytes_dirty = true;
         self.sync_bytes();
@@ -257,11 +269,7 @@ where
     Q: Hash + Eq + ?Sized,
 {
     fn index_mut(&mut self, key: &Q) -> &mut Self::Output {
-        let tick = self.next_tick();
-        self.bytes_dirty = true;
-        let (value, _, last_used) = self.entries.get_mut(key).expect("no entry found for key");
-        last_used.set(tick);
-        value
+        self.get_mut(key).expect("no entry found for key")
     }
 }
 
@@ -286,6 +294,7 @@ impl<'a> IntoIterator for &'a mut PanelCache {
 
     fn into_iter(self) -> Self::IntoIter {
         self.bytes_dirty = true;
+        self.revision = self.next_tick();
         self.entries.iter_mut().map(|(k, (v, _, _))| (k, v))
     }
 }

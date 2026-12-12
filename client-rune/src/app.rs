@@ -33,6 +33,7 @@ fn release_window_caches(state: &mut State) {
     }
     desktop::downloads::clear_thumbs();
     state.panel_cache.trim_for_background();
+    state.connector_widgets.release_cards();
 }
 
 fn close(state: &mut State, tx: &mut Tx) {

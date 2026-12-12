@@ -137,6 +137,7 @@ pub(crate) struct WidgetState {
     notion_fresh: [bool; 2],
     /// Live PR filter search box per scope (personal = 0, team = 1).
     pr_query: [rune::TextEdit; 2],
+    pr_cards: [std::cell::RefCell<Option<PrCards>>; 2],
     /// Live filter inside the GitHub repository picker menu.
     pub(super) repo_query: rune::TextEdit,
     /// The kind just asked for, shown once its widget is in the list.
@@ -169,7 +170,21 @@ pub(crate) struct WidgetState {
     stale_error: [[Option<Value>; 2]; 3],
 }
 
+struct PrCards {
+    revision: u64,
+    path: String,
+    filter: PrFilter,
+    query: String,
+    language: &'static str,
+    date: chrono::NaiveDate,
+    stack: Value,
+}
+
 impl WidgetState {
+    pub(crate) fn release_cards(&mut self) {
+        self.pr_cards = Default::default();
+    }
+
     pub(crate) fn has_active_preedit(&self) -> bool {
         self.repo_query.preedit().is_some()
             || self.query.iter().any(|edit| edit.preedit().is_some())
@@ -714,6 +729,7 @@ pub(crate) fn replace_islands(s: &mut State, islands: Vec<Value>) {
     };
     if team_item(&s.islands) != team_item(&islands) {
         close_team_pull(s);
+        s.connector_widgets.pr_cards[slot("team-github")].take();
         if s.panel.as_deref() == Some(TEAM_MENU) {
             s.panel = None;
         }
@@ -1771,77 +1787,101 @@ fn pr_search_box(s: &State, k: &Kit, kind: &'static str) -> El {
     bar
 }
 
+// Chat input can redraw the dock on every keystroke. Keep only the rendered row data for the
+// active filter in each scope. Always check the current feed and repository access first.
+fn project_stack<'a>(
+    s: &'a State,
+    idx: usize,
+    path: &str,
+    picked: &[String],
+    value: &Value,
+) -> std::cell::Ref<'a, Value> {
+    let cache = &s.connector_widgets.pr_cards[idx];
+    let revision = s.panel_cache.revision();
+    let filter = s.connector_widgets.pr_filter[idx];
+    let query = s.connector_widgets.pr_query[idx].text.trim();
+    let language = genmubot_client_core::i18n::current();
+    let date = chrono::Local::now().date_naive();
+    if !cache.borrow().as_ref().is_some_and(|c| {
+        c.revision == revision
+            && c.path == path
+            && c.filter == filter
+            && c.query == query
+            && c.language == language
+            && c.date == date
+    }) {
+        let cards = project_cards(picked, value, filter, query);
+        cache.replace(Some(PrCards {
+            revision,
+            path: path.to_owned(),
+            filter,
+            query: query.to_owned(),
+            language,
+            date,
+            stack: with_children(json!({"t": "stack"}), cards),
+        }));
+    }
+    std::cell::Ref::map(cache.borrow(), |c| &c.as_ref().unwrap().stack)
+}
+
 fn github(s: &State, k: &Kit, id: &str, kind: &'static str) -> El {
-    let idx = slot(kind);
-    let page = col()
+    let mut page = col()
         .gap(10.0)
         .children(stale_banner(s, k, kind))
         .children(dev_overview_strip(s, k, id, kind));
-    let filter = s.connector_widgets.pr_filter[idx];
-    let query = s.connector_widgets.pr_query[idx].text.trim();
-    if team(kind) {
-        let value = match reply(s, k, TEAM_FEED, kind) {
-            Ok(value) => value,
+    if !team(kind) {
+        let list = match reply(s, k, &at(kind, REPOS), kind) {
+            Ok(list) => list,
             Err(status) => return page.child(*status),
         };
-        let cards = project_cards(&team_projects(value), value, filter, query);
-        if cards.is_empty() && s.hooks.session().is_team_admin(s) {
-            return page.child(choose_repos(s, k, kind));
+        if !list.is_array() {
+            return page.child(notice::danger(k, tr("无法读取仓库。")));
         }
-        let page = if cards.is_empty() {
-            page
-        } else {
-            page.child(pr_search_box(s, k, kind))
-                .child(pr_filter_chips(s, k, id, kind))
-        };
-        return page
-            .child(parts(s, k, id, cards, "管理员尚未选择共享仓库。"))
-            .children(synced_footer(s, k, kind));
+        if repositories(s, kind).is_empty() {
+            return page.child(parts(s, k, id, Vec::new(), "还没有已授权的 GitHub 仓库。"));
+        }
     }
-    let list = match reply(s, k, &at(kind, REPOS), kind) {
-        Ok(list) => list,
-        Err(status) => return page.child(*status),
-    };
-    if list.as_array().is_none() {
-        return page.child(notice::danger(k, tr("无法读取仓库。")));
-    }
-    if repositories(s, kind).is_empty() {
-        return page.child(parts(s, k, id, Vec::new(), "还没有已授权的 GitHub 仓库。"));
-    }
-    let picked = chosen(s, kind);
-    // Nothing chosen yet: the one thing to do here, opening the same menu as the header key.
     let Some(path) = updates_path(s, kind) else {
         return page.child(choose_repos(s, k, kind));
     };
-    match reply(s, k, &path, kind) {
-        Err(status) => page.child(*status),
-        Ok(value) => {
-            let cards = project_cards(&picked, value, filter, query);
-            let page = if cards.is_empty() {
-                page
-            } else {
-                page.child(pr_search_box(s, k, kind))
-                    .child(pr_filter_chips(s, k, id, kind))
-            };
-            if cards.len() == picked.len() {
-                return page
-                    .child(parts(s, k, id, cards, ""))
-                    .children(synced_footer(s, k, kind));
-            }
-            let page = page.child(notice::danger(k, tr("GitHub 只返回了部分信息。")));
-            if cards.is_empty() {
-                return page.child(row().w_full().child(super::panels::small_action(
-                    k,
-                    &format!("connector-retry-{kind}"),
-                    "重试",
-                    !s.ready,
-                    move |s| manual_refresh(s, kind),
-                )));
-            }
-            page.child(parts(s, k, id, cards, ""))
-                .children(synced_footer(s, k, kind))
+    let value = match reply(s, k, &path, kind) {
+        Ok(value) => value,
+        Err(status) => return page.child(*status),
+    };
+    let picked = if team(kind) {
+        team_projects(value)
+    } else {
+        chosen(s, kind)
+    };
+    let expected = picked.len();
+    let stack = project_stack(s, slot(kind), &path, &picked, value);
+    let count = stack["c"].as_array().map_or(0, Vec::len);
+    if count > 0 {
+        page = page
+            .child(pr_search_box(s, k, kind))
+            .child(pr_filter_chips(s, k, id, kind));
+    } else if team(kind) {
+        if s.hooks.session().is_team_admin(s) {
+            return page.child(choose_repos(s, k, kind));
+        }
+        return page
+            .child(parts(s, k, id, Vec::new(), "管理员尚未选择共享仓库。"))
+            .children(synced_footer(s, k, kind));
+    }
+    if !team(kind) && count != expected {
+        page = page.child(notice::danger(k, tr("GitHub 只返回了部分信息。")));
+        if count == 0 {
+            return page.child(row().w_full().child(super::panels::small_action(
+                k,
+                &format!("connector-retry-{kind}"),
+                "重试",
+                !s.ready,
+                move |s| manual_refresh(s, kind),
+            )));
         }
     }
+    page.child(super::widget::parts(s, k, id, &stack))
+        .children(synced_footer(s, k, kind))
 }
 
 fn toggle(s: &mut State, kind: &str, repo: &str) {
@@ -2512,6 +2552,50 @@ fn notion(s: &State, k: &Kit, id: &str, kind: &'static str) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pr_rows_follow_repository_page_scope_filter_and_feed_updates() {
+        let mut s = State::default();
+        for (path, subject) in [
+            ("page1", "First"),
+            ("page2", "Second"),
+            (TEAM_FEED, "Shared"),
+        ] {
+            s.panel_cache.insert(
+                path.into(),
+                json!({"projects":[{"repo":"org/app","status":"ok",
+                "updates":[{"number":7,"subject":subject}]}]}),
+            );
+        }
+        let picked = ["org/app".to_owned()];
+        let show = |s: &State, idx, path: &str| {
+            let view = project_stack(s, idx, path, &picked, &s.panel_cache[path]);
+            // Reading the same rows twice does not replace the borrowed tree.
+            let same = project_stack(s, idx, path, &picked, &s.panel_cache[path]);
+            assert!(std::ptr::eq(&*view, &*same));
+            view["c"][0]["c"][0]["c"][0]["p"]["title"].clone()
+        };
+        assert_eq!(show(&s, 0, "page1"), "First");
+        assert_eq!(show(&s, 0, "page2"), "Second");
+        assert_eq!(show(&s, 1, TEAM_FEED), "Shared");
+        s.connector_widgets.pr_query[0] = rune::TextEdit::new("unknown");
+        assert!(show(&s, 0, "page2").is_null());
+        assert_eq!(show(&s, 1, TEAM_FEED), "Shared");
+        s.connector_widgets.pr_query[0] = rune::TextEdit::default();
+        s.connector_widgets.pr_filter[0] = PrFilter::Merged;
+        assert!(show(&s, 0, "page2").is_null());
+        s.connector_widgets.pr_filter[0] = PrFilter::All;
+        assert_eq!(show(&s, 0, "page2"), "Second");
+        s.panel_cache["page2"]["projects"][0]["updates"][0]["subject"] = json!("Revised");
+        assert_eq!(show(&s, 0, "page2"), "Revised");
+        s.connector_widgets.release_cards();
+        assert!(
+            s.connector_widgets
+                .pr_cards
+                .iter()
+                .all(|slot| slot.borrow().is_none())
+        );
+    }
 
     #[test]
     fn large_connector_lists_mount_on_demand_and_keep_the_full_quote() {
