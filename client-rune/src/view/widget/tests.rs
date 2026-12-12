@@ -1081,6 +1081,39 @@ fn a_reply_card_keeps_only_parts_that_show_something() {
 }
 
 #[test]
+fn a_spread_wider_than_its_card_wraps_instead_of_running_past_the_edge() {
+    fn scene(s: &State, _: &mut rune::Cx<State>) -> El {
+        let badges = ["In progress", "Passed", "Warning", "Failed"]
+            .map(|value| json!({"t":"badge","p":{"value":value}}));
+        let node = json!({"t":"spread","c":badges});
+        col().w(200.0).child(super::nodes::still(
+            s,
+            &crate::theme::kit(false),
+            &node,
+            "t",
+        ))
+    }
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        scene,
+        (240.0, 200.0),
+        rune::Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    let row = rt.presented("widget-spread-t").unwrap().0;
+    let first = rt.presented("widget-badge-t.0").unwrap().0;
+    let last = rt.presented("widget-badge-t.3").unwrap().0;
+    assert!(
+        last[0] + last[2] <= row[0] + row[2] + 0.5,
+        "the last badge {last:?} ends past its row {row:?}"
+    );
+    assert!(
+        last[1] > first[1],
+        "the last badge moves to a line of its own"
+    );
+}
+
+#[test]
 fn ctx_includes_bot_id_and_island_id_and_updates_bot_id_live() {
     let code = r#"widget({ view: ({ bot_id, island_id }) => text(`${bot_id}:${island_id}`) })"#;
     let mut s = State {

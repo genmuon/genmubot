@@ -387,7 +387,7 @@ fn missing_node_model(bot: &Value, data: &Value, groups: &[Value]) -> bool {
 fn effort_name(level: Option<&str>) -> String {
     tr(match level {
         None => "默认",
-        Some("none") => "关闭",
+        Some("none") => "关",
         Some("minimal") => "最低",
         Some("low") => "低",
         Some("medium") => "中",

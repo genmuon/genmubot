@@ -1006,6 +1006,32 @@ fn a_pr_goes_to_the_bot_chosen_from_the_menu_at_the_end_of_its_tab_row() {
     assert!(rt.state.menu_over.is_none());
 }
 
+/// The subject is shown nowhere else on the card, so a long one wraps instead of being cut.
+#[test]
+fn a_long_pr_subject_takes_a_second_line_above_the_tabs() {
+    let title_height = |subject: &str| {
+        let mut rt = open_rt((1280.0, 860.0), |s| {
+            fixtures::pull_card(s);
+            let path = "/project-updates/pull?repo=genmuon%2Fgenmubot&number=701";
+            s.panel_cache.get_mut(path).unwrap()["subject"] = subject.into();
+        });
+        settle_rt(&mut rt);
+        let [_, y, _, h] = rect(&rt, "pull-card-title");
+        assert!(
+            y + h <= rect(&rt, "pull-tab-discussion")[1],
+            "the tabs stay under the title"
+        );
+        h
+    };
+    // The localized sample subject fits on one line with some system fonts.
+    let line = title_height("Fix layout");
+    let wrapped = title_height(&"Wrap pull request titles without overlapping the tabs ".repeat(4));
+    assert!(
+        (wrapped - 2.0 * line).abs() < 1.0,
+        "expected two lines of height {line}, got {wrapped}"
+    );
+}
+
 #[test]
 fn a_pr_row_opens_its_card_in_the_app_and_github_stays_one_key_away() {
     use crate::view::connector_widget::{answer, pull};

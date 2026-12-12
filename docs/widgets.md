@@ -59,7 +59,7 @@ A node's JSON is `{"t": type, "p": {props}, "c": [children]}`; an event prop is 
 | stat | `stat({label, value, press, selected})` | | A small number card (formerly ui-stat) |
 | stack | `stack(...children)` | | Vertical stack |
 | columns | `columns(...children)` | | Horizontal row: buttons and fixed-width images (size logo, small, medium) keep their own width, the other parts split the rest evenly; draw and full-width images keep their aspect ratio. Image on the left, text on the right is `columns(image(url, {size: "medium"}), stack(...))` |
-| spread | `spread(...children)` | | Horizontal row, justified to both ends |
+| spread | `spread(...children)` | | Horizontal row, justified to both ends; parts that do not fit wrap onto the next line |
 | grid | `grid({min}, ...children)` | min minimum width of a cell | Responsive grid: equal-width cells, as many columns as fit; cells in an incomplete last row don't stretch and stay aligned with the rows above |
 | spacer | `spacer()` | | Fills the remaining space |
 | button | `button(text, handler, {variant, tone})` | variant: primary, secondary; tone: danger | A button, secondary and small by default |
