@@ -1370,6 +1370,44 @@ fn a_turn_that_another_run_worked_beside_cannot_have_its_changes_put_back() {
     );
 }
 
+#[test]
+fn overlap_requires_a_live_run_or_activity_since_the_checkpoint() {
+    let (a, _d) = fixture();
+    let c = a.db();
+    let mine = insert_from(&a, &c, "b", "mine", "work", "work", "{}", "user").unwrap();
+    let peer = insert_from(&a, &c, "b", "peer", "work", "work", "{}", "user").unwrap();
+    c.execute("UPDATE tasks SET status='running' WHERE id=?1", [&mine])
+        .unwrap();
+    for live in [false, true] {
+        for started in [false, true] {
+            for recent in [false, true] {
+                let status = if live { "running" } else { "completed" };
+                c.execute(
+                    "UPDATE tasks SET status=?2 WHERE id=?1",
+                    params![peer, status],
+                )
+                .unwrap();
+                c.execute("DELETE FROM bot_chat_entries", []).unwrap();
+                c.execute("DELETE FROM events", []).unwrap();
+                if started {
+                    crate::store_event(&c, &peer, "running", json!({})).unwrap();
+                }
+                let since = crate::store_event(&c, &mine, "running", json!({})).unwrap();
+                for _ in 0..2 {
+                    crate::store_event(&c, &mine, "output", json!({})).unwrap();
+                    if recent {
+                        crate::store_event(&c, &peer, "output", json!({})).unwrap();
+                    }
+                }
+                assert_eq!(
+                    crate::overlapped(&c, &a.workspace_root, "b", "", &mine, since).unwrap(),
+                    live || (started && recent)
+                );
+            }
+        }
+    }
+}
+
 fn saved_task(
     a: &crate::App,
     c: &mut Connection,
@@ -1579,7 +1617,16 @@ fn a_completed_run_keeps_its_reply_and_drops_its_deltas() {
         [],
     )
     .unwrap();
-    drop_deltas(&c, Some("now")).unwrap();
+    // A failed trim must leave the event and its visible entry together for the next sweep.
+    c.execute_batch(
+        "CREATE TRIGGER fail_trim BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT, 'busy'); END;",
+    )
+    .unwrap();
+    assert!(drop_deltas(&c, Some("now")).is_err());
+    assert_eq!((events("now"), entries("now")), (1, 1));
+    c.execute_batch("DROP TRIGGER fail_trim;").unwrap();
+    assert_eq!(drop_deltas(&c, Some("now")).unwrap(), 1);
+    assert_eq!(drop_deltas(&c, Some("now")).unwrap(), 0);
     assert_eq!((events("now"), events("other")), (0, 1));
     drop_deltas(&c, None).unwrap();
     assert_eq!((events("other"), events("old")), (0, 1));
@@ -2102,23 +2149,50 @@ async fn bot_chat_isolated_and_pagination_has_no_duplicate_entries() {
     assert!(!second.to_string().contains("other bot only"));
 }
 
+#[test]
+fn named_tabs_skip_prompt_reads_and_blank_titles_use_the_visible_prompt() {
+    let (a, _d) = fixture();
+    let mut c = a.db();
+    let task = saved_task(&a, &mut c, "question", "original", "completed");
+    threads::place(&c, "b", "tab", &task).unwrap();
+    for title in [None, Some(""), Some("\t\u{3000}"), Some("named")] {
+        c.execute(
+            "INSERT OR REPLACE INTO thread_meta(thread_id,title) VALUES('tab',?1)",
+            [title],
+        )
+        .unwrap();
+        // Invalid JSON would fail the lookup if a named tab still read the prompt.
+        let named = title == Some("named");
+        let payload = if named {
+            "invalid"
+        } else {
+            r#"{"display_content":"display"}"#
+        };
+        c.execute("UPDATE bot_messages SET payload=?1", [payload])
+            .unwrap();
+        let tab = &threads::list(&a, &c, "b").unwrap()[0];
+        assert_eq!(tab["title"], if named { "named" } else { "display" });
+        assert_eq!(tab["custom_title"], named);
+    }
+}
+
 #[tokio::test]
 async fn a_long_chat_opens_at_its_newest_page_and_reads_back_a_page_at_a_time() {
     let (a, _d) = fixture();
     {
         let c = a.db.lock().unwrap();
-        // Three runs: 1–100, 101–250 and 251–400.
-        for (task, entries) in [("t1", 100), ("t2", 150), ("t3", 150)] {
+        // Three visible runs (1–100, 101–250 and 251–400), then two unrelated turns.
+        for (task, entries) in [("t1", 100), ("t2", 150), ("t3", 150), ("t4", 1), ("t5", 1)] {
             c.execute("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES(?1,'b','p','completed',?1)", [task]).unwrap();
             c.execute("INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason,origin) VALUES(?1,'b',?1,?1,'{}','fresh','','user')", [task]).unwrap();
             for n in 0..entries {
                 c.execute("INSERT INTO bot_chat_entries(bot_id,task_id,source_key,kind,content,created_at) VALUES('b',?1,?2,'user_message','x','2026-11-04T00:00:00Z')", params![task, format!("{task}-{n}")]).unwrap();
             }
         }
-        // A turn in another tab doesn't move this chat's pages.
-        c.execute("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t4','b','p','completed','t4')", []).unwrap();
-        super::threads::place(&c, "b", "tab-1", "t4").unwrap();
-        c.execute("INSERT INTO bot_chat_entries(bot_id,task_id,source_key,kind,content,created_at) VALUES('b','t4','t4-0','user_message','x','2026-11-04T00:00:00Z')", []).unwrap();
+        // Only the current room's turns belong alongside unfiled messages.
+        c.execute_batch("INSERT INTO thread_tasks VALUES('t2','room:b'),('t5','room:other');")
+            .unwrap();
+        threads::place(&c, "b", "tab-1", "t4").unwrap();
     }
     let ids = |v: &Value| -> Vec<i64> {
         v["entries"]

@@ -21,7 +21,9 @@ pub fn of(column: &str) -> String {
 /// The tab a chat entry shows in: a member's group turn runs in its own tab for the room
 /// (`rooms::thread`), but the room shows it in its one conversation.
 pub fn entry_shown(task: &str, chat: &str) -> String {
-    let tab = of(task);
+    entry_tab(&of(task), chat)
+}
+pub(super) fn entry_tab(tab: &str, chat: &str) -> String {
     format!("COALESCE(NULLIF({tab},'room:'||{chat}),'')")
 }
 pub fn thread_of(c: &Connection, task: &str) -> rusqlite::Result<String> {
@@ -479,24 +481,27 @@ pub(super) fn auto_title(first: Option<String>) -> String {
     clip_title_width(&clean, AUTO_TITLE_MAX_UNITS)
 }
 
-fn first_prompt(c: &Connection, bot: &str, thread: &str) -> rusqlite::Result<Option<String>> {
-    c.query_row(
+fn first_prompt_sql(thread: &str, bot: &str) -> String {
+    format!(
         "SELECT COALESCE(NULLIF(TRIM(json_extract(bm.payload, '$.display_content')), ''), t.prompt)
          FROM thread_tasks x
          JOIN tasks t ON t.id = x.task_id
          LEFT JOIN bot_messages bm ON bm.task_id = t.id
-         WHERE x.thread_id = ?1
-           AND t.bot_id = ?2
+         WHERE x.thread_id = {thread}
+           AND t.bot_id = {bot}
            AND t.status <> 'usage'
            AND (bm.task_id IS NULL OR (bm.origin NOT IN ('notice', 'compact') AND json_extract(bm.payload, '$.hidden') IS NULL))
            AND NOT (t.status = 'queued' AND COALESCE(json_extract(bm.payload, '$.queue'), 0) = 1)
            AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id = t.id)
          ORDER BY t.created_at, t.rowid
-         LIMIT 1",
-        params![thread, bot],
-        |r| r.get(0),
+         LIMIT 1"
     )
-    .optional()
+}
+
+fn first_prompt(c: &Connection, bot: &str, thread: &str) -> rusqlite::Result<Option<String>> {
+    c.prepare_cached(&first_prompt_sql("?1", "?2"))?
+        .query_row(params![thread, bot], |r| r.get(0))
+        .optional()
 }
 
 fn stored_title(c: &Connection, thread: &str) -> rusqlite::Result<Option<String>> {
@@ -684,35 +689,25 @@ pub(super) fn list_with_main_pending(
     let pending = pending_approvals_by_thread(a, c, bot, main, reader)?;
     let main_pending = pending.get(main).copied().unwrap_or(0);
     let mut tabs: Vec<Value> = c
-        .prepare_cached(
-            "SELECT th.id,
-                    (SELECT COALESCE(NULLIF(TRIM(json_extract(bm.payload, '$.display_content')), ''), t.prompt)
-                     FROM thread_tasks x
-                     JOIN tasks t ON t.id=x.task_id
-                     LEFT JOIN bot_messages bm ON bm.task_id=t.id
-                     WHERE x.thread_id=th.id
-                       AND t.bot_id=th.bot_id
-                       AND t.status<>'usage'
-                       AND (bm.task_id IS NULL OR (bm.origin NOT IN ('notice', 'compact') AND json_extract(bm.payload, '$.hidden') IS NULL))
-                       AND NOT (t.status='queued' AND COALESCE(json_extract(bm.payload, '$.queue'), 0)=1)
-                       AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id=t.id)
-                     ORDER BY t.created_at,t.rowid LIMIT 1),
-                    tm.title,
-                    COALESCE(tm.pinned,0)
+        .prepare_cached(&format!(
+            "SELECT th.id, tm.title, COALESCE(tm.pinned,0),
+                    CASE WHEN tm.title IS NULL THEN ({}) END
              FROM bot_threads th
              LEFT JOIN thread_meta tm ON tm.thread_id=th.id
              WHERE th.bot_id=?1
                AND NOT EXISTS(SELECT 1 FROM closed_bot_threads WHERE thread_id=th.id)
              ORDER BY COALESCE(tm.pinned,0) DESC, th.created_at, th.rowid",
-        )?
+            first_prompt_sql("th.id", "th.bot_id")
+        ))?
         .query_map([bot], |r| {
             let id: String = r.get(0)?;
-            let first: Option<String> = r.get(1)?;
-            let custom: Option<String> = r.get(2)?;
-            let pinned = r.get::<_, i64>(3)? != 0;
-            let (title, custom_title) = match custom.filter(|t| !t.trim().is_empty()) {
-                Some(t) => (t, true),
-                None => (auto_title(first), false),
+            let custom: Option<String> = r.get(1)?;
+            let pinned = r.get::<_, i64>(2)? != 0;
+            let (title, custom_title) = match custom {
+                Some(t) if !t.trim().is_empty() => (t, true),
+                // SQLite trim() does not recognize all the whitespace Rust does.
+                Some(_) => (auto_title(first_prompt(c, bot, &id)?), false),
+                None => (auto_title(r.get(3)?), false),
             };
             let pending_approvals = pending.get(&id).copied().unwrap_or(0);
             Ok(json!({

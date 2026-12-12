@@ -56,29 +56,37 @@ CREATE TABLE IF NOT EXISTS forgotten_turns(task_id TEXT PRIMARY KEY REFERENCES t
 /// its own events; without one, the last week's runs, for a trim that failed or never came
 /// (the server stopped right after a run) — never all of history again at every start.
 pub fn drop_deltas(c: &Connection, task: Option<&str>) -> rusqlite::Result<usize> {
-    let runs = match task {
-        Some(_) => "SELECT id FROM tasks WHERE id=?1 AND status='completed'",
-        None => {
-            "SELECT id FROM tasks WHERE status='completed' AND updated_at>=strftime('%Y-%m-%dT%H:%M:%fZ','now','-7 days')"
-        }
+    // A single finished run must not search the output of every other task.
+    // The weekly sweep can cover most of the database, so leave its plan to SQLite.
+    let (runs, by_task) = match task {
+        Some(_) => (
+            "SELECT id FROM tasks WHERE id=?1 AND status='completed'",
+            "INDEXED BY events_task_cursor",
+        ),
+        None => (
+            "SELECT id FROM tasks WHERE status='completed' AND updated_at>=strftime('%Y-%m-%dT%H:%M:%fZ','now','-7 days')",
+            "",
+        ),
     };
     let deltas = format!(
-        "SELECT e.id FROM events e LEFT JOIN (
-             SELECT task_id, max(id) AS last FROM events
+        "SELECT e.id FROM events e {by_task} LEFT JOIN (
+             SELECT task_id, max(id) AS last FROM events {by_task}
              WHERE task_id IN ({runs}) AND kind='fallback' GROUP BY task_id
          ) f ON f.task_id=e.task_id
          WHERE e.task_id IN ({runs}) AND e.id>coalesce(f.last,0)
          AND e.kind='output' AND json_extract(e.data,'$.type')='stream_event'"
     );
     let task = || rusqlite::params_from_iter(task);
-    c.execute(
-        &format!("DELETE FROM bot_chat_entries WHERE event_id IN ({deltas})"),
-        task(),
-    )?;
-    c.execute(
-        &format!("DELETE FROM events WHERE id IN ({deltas})"),
-        task(),
-    )
+    let tx = c.unchecked_transaction()?;
+    tx.prepare_cached(&format!(
+        "DELETE FROM bot_chat_entries WHERE event_id IN ({deltas})"
+    ))?
+    .execute(task())?;
+    let removed = tx
+        .prepare_cached(&format!("DELETE FROM events WHERE id IN ({deltas})"))?
+        .execute(task())?;
+    tx.commit()?;
+    Ok(removed)
 }
 pub fn record(c: &Connection, task_id: &str, event_id: i64) -> rusqlite::Result<()> {
     let is_stream_delta: bool = c
@@ -552,11 +560,12 @@ async fn chat_for(
     // Older versions stored Claude's thinking token counters as chat entries. Skip them here so
     // they do not take up the page or obscure the actual messages when opening an existing chat.
     let mut query=c.prepare_cached(&format!("SELECT ce.id,ce.task_id,ce.kind,ce.content,ce.created_at,e.id,e.kind,e.data,e.created_at,bm.id,bm.continuation,bm.continuation_reason,bm.origin,bm.payload,bm.author,bm.author_name
-        FROM bot_chat_entries ce LEFT JOIN events e ON e.id=ce.event_id JOIN bot_messages bm ON bm.task_id=ce.task_id
+        FROM bot_chat_entries ce LEFT JOIN thread_tasks tt ON tt.task_id=ce.task_id
+        LEFT JOIN events e ON e.id=ce.event_id JOIN bot_messages bm ON bm.task_id=ce.task_id
         WHERE ce.bot_id=?1 AND ce.id>?2 AND ce.id<?3 AND {}=?4
         AND (ce.kind<>'user_message' OR ((bm.origin<>'notice' OR ce.content<>'') AND json_extract(bm.payload,'$.hidden') IS NULL))
         AND (e.kind IS NOT 'output' OR json_extract(e.data,'$.type') IS NOT 'system' OR json_extract(e.data,'$.subtype') IS NOT 'thinking_tokens')
-        ORDER BY ce.id {order} LIMIT ?5",threads::entry_shown("ce.task_id","ce.bot_id")))?;
+        ORDER BY ce.id {order} LIMIT ?5",threads::entry_tab("tt.thread_id","ce.bot_id")))?;
     let (mut entries, more) =
         chat_entries(query.query(params![id, after, before, q.thread, PAGE + 1])?)?;
     if back {

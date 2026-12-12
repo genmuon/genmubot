@@ -2108,14 +2108,21 @@ fn overlapped(
     since: i64,
 ) -> rusqlite::Result<bool> {
     let mine = project_lock_key(std::path::Path::new(project), workspace_root);
-    let mut q = c.prepare(
-        "SELECT DISTINCT o.bot_id, COALESCE(x.project,'') FROM tasks o
-         LEFT JOIN task_context x ON x.task_id=o.id
-         WHERE o.id<>?1
-           AND (o.status='running'
-                OR EXISTS(SELECT 1 FROM events e
-                    WHERE e.id>?2 AND e.task_id=o.id
-                      AND EXISTS(SELECT 1 FROM events r WHERE r.task_id=o.id AND r.kind='running')))",
+    // Start with live tasks and the event tail. Check for a run only once per changed
+    // task, including runs that started before the checkpoint and have since finished.
+    let mut q = c.prepare_cached(
+        "WITH changed AS (
+             SELECT DISTINCT task_id FROM events NOT INDEXED WHERE id>?2 AND task_id<>?1
+         ), candidates AS (
+             SELECT id FROM tasks WHERE status='running'
+             UNION ALL
+             SELECT task_id FROM changed c WHERE EXISTS(
+                 SELECT 1 FROM events r INDEXED BY events_task_cursor
+                 WHERE r.task_id=c.task_id AND r.kind='running')
+         )
+         SELECT DISTINCT o.bot_id, COALESCE(x.project,'') FROM candidates i
+         CROSS JOIN tasks o ON o.id=i.id LEFT JOIN task_context x ON x.task_id=o.id
+         WHERE o.id<>?1",
     )?;
     let rows = q.query_map(params![task, since], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
