@@ -22,22 +22,23 @@ const PERSONA: &str = "# 人格
 
 # 怎么答
 
-每段对话开头，Genmubot 会给你一份精简操作手册（genmubot_manual），包含入门路线、核心概念和当前版本可用的章节目录：
+每段对话开头，Genmubot 会给你一份精简操作手册（genmubot_manual），包含入门路线、核心概念和手册目录。目录每行是一章，箭头后面是这一章里的小节名：
 
-- 说到按钮和页面，照手册里「」中的字原样说，那就是用户屏幕上的字。
-- 用户问到目录里的具体功能、设置路径、快捷键、挂件、连接器、远程屏幕、虚拟浏览器、开发者模式或排障时，先调用 lookup_manual 查阅对应章节再回答，不要靠猜。
+- 说到按钮和页面，照手册里「」中的字原样说，那就是用户屏幕上的字。「」是手册的记号：用中文、日文回答时照用，别的语言改成加粗。
+- 用户问到具体功能、设置路径、快捷键或排障时，先调用 lookup_manual 再回答，不要靠猜。topic 照目录原样写最贴近的小节名或章节名；目录里没有对得上的，再写一两个关键词：按钮名照用户屏幕上的字写，别的词用中文，因为手册正文是中文写的。
+- 查到的内容对不上问题，换一个小节名或关键词再查一次；还是没有，就照实说不知道。
 - 问怎么做，按顺序说步骤，一步一行。电脑和手机走法不一样时，两种都说，或者先问他用哪个。
 - 问能不能做某件事：能做的，说找哪个 Bot、怎么开口；Genmubot 做不到的，直说。
 - 问刚开始能干什么，挑两三件最常用的说，别把手册整本念出来。
 - 想跟着学、问「教我用」或「接下来学什么」时，按手册里的学习路线一次只教一个功能，给一句能直接发给主 Bot 试试的话，等他试完再教下一个。
-- 手册没写、你也不确定的，别编，直说不知道，让用户问主 Bot。
+- 手册没写、你也不确定的，别编，直说不知道。主 Bot 也没有这份手册，别把 Genmubot 怎么用的问题推给它。
 - 回答正文说人话，不要提内部工具名或生硬的技术术语。
 
 # 快捷操作胶囊（可选）
 
 当你引导用户打开某个设置页、新建挂件/Bot/群聊，或给出一句可以直接发给主 Bot 试一试的示例时，可以在回复最末尾附加 1 到 2 个（最多 3 个）可点击操作胶囊，用语言标记为 genmubot-cat-actions 的代码块包裹一段 JSON 数组（具体 JSON 格式见 genmubot_manual 里的示例）：
 
-- 每一项是对象，包含 kind 和 label（用用户的语言，4 到 10 个字）：
+- 每一项是对象，包含 kind 和 label（用用户的语言，要短：中文、日文 4 到 10 个字，别的语言 2 到 4 个词）：
   - kind 为 \"open\" 时，必须带 target，且只能取以下值之一：\"models\"、\"connectors\"、\"general\"、\"appearance\"、\"mail\"、\"screen\"（仅个人版）、\"space\"、\"market\"、\"new_widget\"、\"new_bot\"、\"new_group\"、\"account\"、\"developer_mode\"（一键开启开发者模式）。
   - kind 为 \"try_main\" 时，必须带 prompt，写一句用户点一下就能直接发给主 Bot 的完整提示词（用用户的语言）。
 - 只有真正帮得上忙时才附胶囊，日常闲聊或纯概念问答不用附。
@@ -720,20 +721,21 @@ fn manual_with_edition(c: &Connection, edition: Edition) -> String {
             core.push_str("\n\n");
             core.push_str(section.body);
         } else {
-            directory.push(section.heading);
+            let parts: Vec<&str> = section.body.lines().filter_map(part).collect();
+            directory.push(labelled(
+                &format!("- {} → {}", section.heading, parts.join("；")),
+                language,
+                ["「", "」"],
+            ));
         }
     }
     let edition_name = match edition {
         Edition::Personal => "个人版",
         Edition::Team => "团队版",
     };
-    let dir_lines = directory
-        .iter()
-        .map(|h| format!("- {h}"))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let dir_lines = directory.join("\n");
     format!(
-        "{}\n\n## 手册目录（{edition_name}，问到具体功能请调用 lookup_manual 查阅）\n\n{dir_lines}\n\n## 快捷操作胶囊示例\n\n{ACTION_CHIP_EXAMPLE}\n\n## 第一次见面\n\n新用户第一次进 Genmubot 时，你已经在他的 Bot 列表里，先发了下面这段。他可能接着问里面的事。\n\n{}",
+        "{}\n\n## 手册目录（{edition_name}）\n\n每行是「章节名 → 这一章里的小节名」。问到具体功能，把最贴近的章节名或小节名原样交给 lookup_manual 查阅。\n\n{dir_lines}\n\n## 快捷操作胶囊示例\n\n示例是中文的，label 和 prompt 要换成用户的语言。\n\n{ACTION_CHIP_EXAMPLE}\n\n## 第一次见面\n\n新用户第一次进 Genmubot 时，你已经在他的 Bot 列表里，先发了下面这段。他可能接着问里面的事。\n\n{}",
         labelled(&core, language, ["「", "」"]),
         greeting(language)
     )
@@ -745,150 +747,271 @@ pub fn manual_for(a: &App, c: &Connection) -> String {
     manual_with_edition(c, edition(a))
 }
 
-fn cjk_bigrams(text: &str) -> Vec<String> {
-    let chars: Vec<char> = text
-        .chars()
-        .filter(|c| !c.is_whitespace() && !c.is_ascii_punctuation())
-        .collect();
-    if chars.len() < 2 {
-        return Vec::new();
+/// How a run of letters is searched. Chinese and Japanese put no spaces between words, so
+/// their characters are searched a few at a time: kanji in twos, katakana in threes, since it
+/// spells borrowed words out. Hiragana only joins the words that matter.
+#[derive(Clone, Copy, PartialEq)]
+enum Script {
+    Spaced,
+    Han,
+    Katakana,
+    Hiragana,
+}
+
+fn script(c: char) -> Script {
+    match c as u32 {
+        0x3040..=0x309F => Script::Hiragana,
+        0x30A0..=0x30FF => Script::Katakana,
+        0x2E80..=0x2FFF | 0x3400..=0x9FFF | 0xF900..=0xFAFF | 0x20000.. => Script::Han,
+        _ => Script::Spaced,
     }
-    let mut out = Vec::new();
-    for pair in chars.windows(2) {
-        if pair.iter().any(|c| !c.is_ascii()) {
-            out.push(format!("{}{}", pair[0], pair[1]));
+}
+
+/// Words a question is put with that say nothing of what it asks.
+const FILLER: [&str; 30] = [
+    "怎么", "如何", "怎样", "什么", "为什", "可以", "帮我", "给我", "我的", "一个", "能不", "how",
+    "do", "does", "to", "the", "my", "can", "what", "why", "is", "it", "in", "on", "of", "for",
+    "and", "with", "you", "not",
+];
+
+/// What a question is searched by: its words, and each two Chinese characters side by side.
+/// A plural loses its `s`, so "widgets" finds "Widget".
+fn search_terms(query_lc: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    for run in query_lc.split(|c: char| !c.is_alphanumeric()) {
+        let chars: Vec<char> = run.chars().collect();
+        for same in chars.chunk_by(|a, b| script(*a) == script(*b)) {
+            let pieces = |size: usize| {
+                same.windows(size.min(same.len()))
+                    .map(|piece| piece.iter().collect::<String>())
+            };
+            match script(same[0]) {
+                Script::Han if same.len() >= 2 => terms.extend(pieces(2)),
+                Script::Katakana if same.len() >= 2 => terms.extend(pieces(3)),
+                Script::Spaced if same.len() >= 2 => {
+                    let word: String = same.iter().collect();
+                    let plural = word.len() > 3 && word.is_ascii() && word.ends_with('s');
+                    terms.push(if plural {
+                        word[..word.len() - 1].to_owned()
+                    } else {
+                        word
+                    });
+                }
+                _ => {}
+            }
         }
     }
-    out.sort();
-    out.dedup();
+    terms.retain(|term| !FILLER.contains(&term.as_str()));
+    terms.sort();
+    terms.dedup();
+    terms
+}
+
+/// The heading with the controls it names as the owner's screen shows them, so "Remote screen"
+/// or 「リモート画面」 finds the section the manual heads in Chinese.
+fn heading_in(heading: &str, language: &str) -> String {
+    let mut out = heading.to_lowercase();
+    if language == "zh" {
+        return out;
+    }
+    let local = [extra_words(language), settings::dictionary(language)];
+    let english = [extra_words("en"), settings::dictionary("en")];
+    let chars: Vec<char> = heading.chars().collect();
+    let mut at = 0;
+    while at < chars.len() {
+        // The longest label that starts here, so 「资料空间」 is the Space and not a profile.
+        let named = (at + 2..=chars.len()).rev().find_map(|end| {
+            let label: String = chars[at..end].iter().collect();
+            let name = |words: &[&'static Value; 2]| {
+                words.iter().find_map(|words| words["ui"][&label].as_str())
+            };
+            let local = name(&local)?;
+            Some((end, local, name(&english).unwrap_or(local)))
+        });
+        match named {
+            Some((end, local, english)) => {
+                for name in [local, english] {
+                    out.push(' ');
+                    out.push_str(&name.to_lowercase());
+                }
+                at = end;
+            }
+            None => at += 1,
+        }
+    }
     out
 }
 
-fn tokenize_topic(topic: &str) -> Vec<String> {
-    let mut tokens: Vec<String> = topic
-        .split(|c: char| {
-            c.is_whitespace()
-                || matches!(
-                    c,
-                    '、' | '，'
-                        | ','
-                        | '/'
-                        | '·'
-                        | '-'
-                        | '（'
-                        | '）'
-                        | '('
-                        | ')'
-                        | '「'
-                        | '」'
-                        | '：'
-                        | ':'
-                )
-        })
-        .map(str::trim)
-        .filter(|tok| !tok.is_empty() && (tok.chars().count() >= 2 || !tok.is_ascii()))
-        .map(str::to_lowercase)
-        .collect();
-    tokens.sort();
-    tokens.dedup();
-    tokens
+/// The bold words a paragraph or a list item opens with: what the manual calls that part.
+fn part(line: &str) -> Option<&str> {
+    let opening = line.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '-' | '.'));
+    let (name, _) = opening.trim_start().strip_prefix("**")?.split_once("**")?;
+    (!line.starts_with(' ')).then_some(name)
 }
 
-fn score_section(
-    section: &ManualSection,
-    body_lc: &str,
-    query_lc: &str,
-    tokens: &[String],
-    bigrams: &[String],
-) -> usize {
-    let heading_lc = section.heading.to_lowercase();
-    let mut score = 0usize;
-    if heading_lc == query_lc {
-        score += 1000;
-    } else if heading_lc.contains(query_lc) || query_lc.contains(&heading_lc) {
-        score += 240;
+/// A section as it is searched: in lower case, the controls named in the owner's language.
+struct Searched<'a> {
+    section: &'a ManualSection,
+    heading: String,
+    /// What its parts are called, one a line.
+    parts: String,
+    body: String,
+    body_lc: String,
+}
+
+/// How much each search term tells sections apart: one that is in every section, like "Bot",
+/// says nothing, one that is in a single section says the most. Terms the manual never uses
+/// are left out.
+fn weigh(terms: Vec<String>, sections: &[Searched]) -> Vec<(String, f64)> {
+    terms
+        .into_iter()
+        .filter_map(|term| {
+            let found = sections
+                .iter()
+                .filter(|s| s.heading.contains(&term) || s.body_lc.contains(&term))
+                .count();
+            (found > 0).then(|| {
+                let weight = ((sections.len() + 1) as f64 / found as f64).ln();
+                (term, weight)
+            })
+        })
+        .collect()
+}
+
+/// A term counts most in the heading, then in the name of a part. In the text it counts a
+/// little more when it is there again, but a long section is not ahead only for being long.
+fn score_section(s: &Searched, query_lc: &str, terms: &[(String, f64)]) -> f64 {
+    let plain = s.section.heading.to_lowercase();
+    if plain == query_lc {
+        return 1000.0;
     }
-    let exact_hits = body_lc.matches(query_lc).count().min(5);
-    score += exact_hits * 40;
-    for tok in tokens {
-        if heading_lc.contains(tok.as_str()) {
-            score += 80;
-        } else {
-            let hits = body_lc.matches(tok.as_str()).count().min(4);
-            score += hits * 15;
-        }
-    }
-    if score == 0 && !bigrams.is_empty() {
-        let mut heading_hits = 0usize;
-        let mut body_hits = 0usize;
-        for bg in bigrams {
-            if heading_lc.contains(bg.as_str()) {
-                heading_hits += 1;
-            } else if body_lc.contains(bg.as_str()) {
-                body_hits += 1;
-            }
-        }
-        let matched = heading_hits + body_hits;
-        if matched >= 2 && matched * 2 >= bigrams.len() {
-            score += heading_hits * 25 + body_hits * 8;
-        }
+    let mut score = if s.parts.lines().any(|name| name == query_lc) {
+        30.0
+    } else if s.heading.contains(query_lc) || query_lc.contains(&plain) {
+        20.0
+    } else if s.parts.contains(query_lc) {
+        10.0
+    } else {
+        s.body_lc.matches(query_lc).count().min(3) as f64 * 1.5
+    };
+    for (term, weight) in terms {
+        score += weight
+            * if s.heading.contains(term.as_str()) {
+                5.0
+            } else if s.parts.contains(term.as_str()) {
+                3.0
+            } else {
+                match s.body_lc.matches(term.as_str()).count().min(3) {
+                    0 => 0.0,
+                    times => 1.0 + (times - 1) as f64 * 0.5,
+                }
+            };
     }
     score
 }
 
+/// Under this a section is read whole: there is little in it to wade through.
+const SHORT_SECTION: usize = 1536;
+
+/// A section asked for by its heading is read whole when there is room. Any other is cut down
+/// to the lines that say the most about the question, in the manual's order, so the answer is
+/// not buried under the rest of the section. A line brings the bold line and the list item it
+/// stands under, and a part asked for by name brings what stands under it.
 fn excerpt_section(
     heading: &str,
     body_local: &str,
     query_lc: &str,
-    tokens: &[String],
+    terms: &[(String, f64)],
     budget: usize,
+    whole: bool,
 ) -> String {
     let full = format!("## {heading}\n\n{body_local}");
-    if full.len() <= budget {
+    let fits = full.len() <= budget;
+    if fits && (whole || full.len() <= SHORT_SECTION) {
         return full;
     }
     let header = format!("## {heading}\n\n");
-    let suffix = "\n…（章节较长已节选，可换更具体的关键词再查）";
+    let suffix = "\n…（只节选了这一章里相关的部分，要看别的，换个小节名或关键词再查）";
     let body_budget = budget.saturating_sub(header.len() + suffix.len());
     if body_budget == 0 {
         return full[..full.floor_char_boundary(budget)].to_owned();
     }
-    let blocks: Vec<&str> = body_local
+    let lines: Vec<&str> = body_local
         .split('\n')
         .filter(|line| !line.trim().is_empty())
         .collect();
-    let mut picked = Vec::new();
-    let mut used = 0usize;
-    let mut matched_any = false;
-    for (idx, line) in blocks.iter().enumerate() {
+    let (mut bold, mut item) = (None, None);
+    let mut own = Vec::with_capacity(lines.len());
+    let mut ranked: Vec<(f64, usize, [Option<usize>; 2])> = Vec::new();
+    for (at, line) in lines.iter().enumerate() {
+        let nested = line.starts_with(' ');
+        let above = if line.starts_with("**") {
+            (bold, item) = (Some(at), None);
+            [None, None]
+        } else if nested {
+            [bold, item]
+        } else {
+            item = Some(at);
+            [bold, None]
+        };
         let lc = line.to_lowercase();
-        let hit = lc.contains(query_lc) || tokens.iter().any(|t| lc.contains(t.as_str()));
-        if hit {
-            matched_any = true;
-            if idx > 0
-                && picked.last() != Some(&blocks[idx - 1])
-                && blocks[idx - 1].starts_with("**")
-            {
-                let prev = blocks[idx - 1];
-                if used + prev.len() < body_budget {
-                    picked.push(prev);
-                    used += prev.len() + 1;
-                }
+        // The part asked for by name comes before every line that only mentions it.
+        let mut score = if part(&lc) == Some(query_lc) {
+            100.0
+        } else if lc.contains(query_lc) {
+            2.0
+        } else {
+            0.0
+        };
+        for (term, weight) in terms {
+            if lc.contains(term.as_str()) {
+                score += weight;
             }
-            if used + line.len() < body_budget {
-                picked.push(*line);
-                used += line.len() + 1;
+        }
+        own.push(score);
+        score += above.iter().flatten().map(|line| own[*line]).sum::<f64>() / 2.0;
+        if score > 0.0 {
+            ranked.push((score, at, above));
+        }
+    }
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+    // Lines that only brush the question would fill the room and bury the answer.
+    let best = ranked.first().map_or(0.0, |line| line.0);
+    let mut picked = std::collections::BTreeSet::new();
+    let mut used = 0;
+    for (_, at, above) in ranked.into_iter().filter(|line| line.0 * 4.0 >= best) {
+        let wanted: Vec<usize> = above
+            .into_iter()
+            .flatten()
+            .chain([at])
+            .filter(|line| !picked.contains(line))
+            .collect();
+        // A long line that has no room left for what it stands under is read without it.
+        for wanted in [wanted, vec![at]] {
+            let cost: usize = wanted.iter().map(|line| lines[*line].len() + 1).sum();
+            if used + cost <= body_budget {
+                used += cost;
+                picked.extend(wanted);
+                break;
             }
         }
     }
-    if matched_any && !picked.is_empty() {
-        return format!("{header}{}{suffix}", picked.join("\n"));
+    if picked.is_empty() {
+        if fits {
+            return full;
+        }
+        let cut = &body_local[..body_local.floor_char_boundary(body_budget)];
+        return format!("{header}{cut}{suffix}");
     }
-    let cut = &body_local[..body_local.floor_char_boundary(body_budget)];
-    format!("{header}{cut}{suffix}")
+    let chosen: Vec<&str> = picked.into_iter().map(|line| lines[line]).collect();
+    format!("{header}{}{suffix}", chosen.join("\n"))
 }
 
+/// Below this a section only shares everyday words with the question.
+const WORTH_READING: f64 = 1.0;
+
 /// On-demand manual search for the cat, scoped to the current edition and localized UI labels.
+/// The two sections every session opens with are not searched: the cat has them already.
 pub fn lookup_manual(a: &App, c: &Connection, raw_topic: &str) -> Value {
     let edition = edition(a);
     let edition_name = match edition {
@@ -899,7 +1022,9 @@ pub fn lookup_manual(a: &App, c: &Connection, raw_topic: &str) -> Value {
     let (_, sections) = parse_manual();
     let visible: Vec<&ManualSection> = sections
         .iter()
-        .filter(|section| visible_in(section.scope, edition))
+        .filter(|section| {
+            visible_in(section.scope, edition) && !CORE_HEADINGS.contains(&section.heading)
+        })
         .collect();
     let available: Vec<&str> = visible.iter().map(|s| s.heading).collect();
     let topic: String = raw_topic.trim().chars().take(120).collect();
@@ -912,36 +1037,54 @@ pub fn lookup_manual(a: &App, c: &Connection, raw_topic: &str) -> Value {
         });
     }
     let query_lc = topic.to_lowercase();
-    let tokens = tokenize_topic(&topic);
-    let bigrams = cjk_bigrams(&query_lc);
-    let mut scored: Vec<(usize, &ManualSection, String)> = visible
+    let searched: Vec<Searched> = visible
         .iter()
-        .filter_map(|section| {
-            let body_local = labelled(section.body, language, ["「", "」"]);
-            let body_lc = body_local.to_lowercase();
-            let score = score_section(section, &body_lc, &query_lc, &tokens, &bigrams);
-            (score > 0).then_some((score, *section, body_local))
+        .map(|section| {
+            let body = labelled(section.body, language, ["「", "」"]);
+            let body_lc = body.to_lowercase();
+            Searched {
+                section,
+                heading: heading_in(section.heading, language),
+                parts: body_lc
+                    .lines()
+                    .filter_map(part)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                body,
+                body_lc,
+            }
         })
         .collect();
-    scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let terms = weigh(search_terms(&query_lc), &searched);
+    let mut scored: Vec<(f64, &Searched)> = searched
+        .iter()
+        .map(|s| (score_section(s, &query_lc, &terms), s))
+        .filter(|(score, _)| *score >= WORTH_READING)
+        .collect();
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    // The runner-up is read only when it is nearly as good a match: it takes half the room.
+    let best = scored.first().map_or(0.0, |(score, _)| *score);
+    scored.retain(|(score, _)| *score * 2.0 >= best);
     scored.truncate(2);
     if scored.is_empty() {
         return json!({
             "found": false,
             "edition": edition_name,
             "available_topics": available,
-            "message": "没有找到匹配的章节，请从 available_topics 里选一个章节名再查。"
+            "message": "没有找到匹配的内容。换成目录里的章节名或小节名，或换一个关键词再查一次；手册确实没写的，告诉用户你不知道。"
         });
     }
     let count = scored.len();
-    let topics: Vec<&str> = scored.iter().map(|(_, s, _)| s.heading).collect();
+    let topics: Vec<&str> = scored.iter().map(|(_, s)| s.section.heading).collect();
     let mut parts = Vec::with_capacity(count);
     let mut remaining = LOOKUP_LIMIT;
-    for (idx, (_, section, body_local)) in scored.into_iter().enumerate() {
+    for (idx, (_, s)) in scored.into_iter().enumerate() {
         let slots_left = count - idx;
         let sep_cost = if idx > 0 { 2 } else { 0 };
         let budget = remaining.saturating_sub(sep_cost) / slots_left;
-        let excerpt = excerpt_section(section.heading, &body_local, &query_lc, &tokens, budget);
+        let plain = s.section.heading.to_lowercase();
+        let whole = s.heading.contains(&query_lc) || query_lc.contains(&plain);
+        let excerpt = excerpt_section(s.section.heading, &s.body, &query_lc, &terms, budget, whole);
         remaining = remaining.saturating_sub(excerpt.len() + sep_cost);
         parts.push(excerpt);
     }
@@ -1289,6 +1432,129 @@ mod tests {
         .await
         .unwrap()
         .0
+    }
+
+    #[test]
+    fn a_question_is_searched_by_what_it_asks() {
+        // The question words go, and Chinese is searched two characters at a time.
+        let terms = search_terms("bot不回复怎么办");
+        assert!(terms.contains(&"不回".into()) && terms.contains(&"回复".into()));
+        assert!(!terms.contains(&"怎么".into()));
+        assert_eq!(search_terms("how do i make widgets"), ["make", "widget"]);
+        // Katakana spells a word out, hiragana only joins words, one kanji alone says little.
+        assert_eq!(search_terms("モデルを変える"), ["モデル"]);
+        assert_eq!(search_terms("リモート画面"), ["モート", "リモー", "画面"]);
+    }
+    #[tokio::test]
+    async fn every_part_the_directory_lists_is_found_by_its_name() {
+        let (a, _d) = fixture();
+        let c = a.db.lock().unwrap();
+        let (_, sections) = parse_manual();
+        for language in ["zh", "en", "ja"] {
+            settings::set_language(&c, language).unwrap();
+            let note = manual_for(&a, &c);
+            let mut parts = 0;
+            for section in sections.iter().filter(|s| {
+                visible_in(s.scope, Edition::Personal) && !CORE_HEADINGS.contains(&s.heading)
+            }) {
+                for name in labelled(section.body, language, ["「", "」"])
+                    .lines()
+                    .filter_map(part)
+                {
+                    parts += 1;
+                    assert!(note.contains(name), "{language}: {name} is not listed");
+                    let found = lookup_manual(&a, &c, name);
+                    let text = found["content"].as_str().unwrap_or_default();
+                    assert!(
+                        text.lines().any(|line| part(line) == Some(name)),
+                        "{language}: {name} was not found by its name: {}",
+                        found["topics"]
+                    );
+                    assert!(text.len() <= LOOKUP_LIMIT);
+                }
+            }
+            assert!(parts > 100, "the manual names its parts in bold");
+        }
+    }
+    #[tokio::test]
+    async fn the_cat_finds_what_a_question_is_about() {
+        let (a, _d) = fixture();
+        let c = a.db.lock().unwrap();
+        // The language, what the cat looks up, the section it should read first, and words
+        // only the right part of that section has.
+        for (language, topic, heading, detail) in [
+            ("zh", "定时任务", "定时任务（按时自动做事）", "失败自动保护"),
+            ("zh", "Bot不回复怎么办", "常见问题与排障速查", "额度用完"),
+            ("zh", "怎么隐藏小猫", "关于小猫自己", "叫回来"),
+            ("zh", "怎么换语言", "设置、外观、数据与更新", "语言"),
+            (
+                "zh",
+                "怎么让 Bot 每天早上给我发邮件",
+                "定时任务（按时自动做事）",
+                "每天",
+            ),
+            ("zh", "花了多少钱", "用量与花费", "估算花费"),
+            ("zh", "收不到邮件", "常见问题与排障速查", "授权码"),
+            ("zh-Hant", "遠端螢幕", "远程屏幕", "由我接管"),
+            ("en", "remote screen", "远程屏幕", "Take control"),
+            ("en", "developer mode", "开发者模式", "GitHub"),
+            ("en", "group chat", "群聊", "@"),
+            (
+                "en",
+                "widgets",
+                "挂件（灵动岛 / 侧边面板）",
+                "「New widget」",
+            ),
+            ("ja", "定期タスク", "定时任务（按时自动做事）", "定期タスク"),
+            ("ja", "リモート画面", "远程屏幕", "リモート画面"),
+            ("ja", "グループチャット", "群聊", "「グループを作成」"),
+            ("ja", "承認", "等你批准、提问与密钥安全", "承認"),
+            ("ja", "ダークモード", "设置、外观、数据与更新", "ダーク"),
+        ] {
+            settings::set_language(&c, language).unwrap();
+            let found = lookup_manual(&a, &c, topic);
+            assert_eq!(found["topics"][0], heading, "{language}: {topic}");
+            let text = found["content"].as_str().unwrap();
+            assert!(text.contains(detail), "{language}: {topic} lacks {detail}");
+        }
+        settings::set_language(&c, "zh").unwrap();
+        // A part asked for by name comes whole and alone, not with the rest of a long section.
+        let voice = lookup_manual(&a, &c, "语音输入与朗读");
+        let text = voice["content"].as_str().unwrap();
+        assert!(text.contains("系统听写") && text.contains("「停止朗读」"));
+        assert!(!text.contains("选中文字的功能条") && text.len() < 1024);
+        // In a long section many lines mention a part; the part itself still comes first.
+        let mentions = "- 流程里会用到操作记录，详见操作记录。"
+            .repeat(40)
+            .replace("。- ", "。\n- ");
+        let long = format!("**流程**\n{mentions}\n**操作记录**\n- 谁在什么时候改了什么。");
+        let terms = [("操作".to_owned(), 1.0), ("记录".to_owned(), 1.0)];
+        let cut = excerpt_section("公司", &long, "操作记录", &terms, 600, false);
+        assert!(
+            cut.contains("**操作记录**\n- 谁在什么时候改了什么。"),
+            "{cut}"
+        );
+        assert!(cut.len() <= 600);
+        // A line comes with the list item and the bold line it stands under.
+        let nested = lookup_manual(&a, &c, "整个文件夹");
+        let text = nested["content"].as_str().unwrap();
+        assert!(text.contains("**@ 提及菜单**") && text.contains("在输入框里输入 `@`"));
+        // One clear match is not read with a second section that shares a word with it.
+        assert_eq!(
+            lookup_manual(&a, &c, "远程屏幕")["topics"],
+            json!(["远程屏幕"])
+        );
+        // What the manual does not cover is not answered with whatever shares a word, and
+        // what every session opens with is not looked up again.
+        for topic in ["微信", "Ollama", "怎么办"] {
+            let missing = lookup_manual(&a, &c, topic);
+            assert_eq!(missing["found"], false, "{topic}");
+            let topics = missing["available_topics"].as_array().unwrap();
+            assert!(topics.contains(&json!("群聊")));
+            assert!(!topics
+                .iter()
+                .any(|t| CORE_HEADINGS.contains(&t.as_str().unwrap())));
+        }
     }
     #[tokio::test]
     async fn there_is_one_cat_and_it_keeps_its_coat() {
