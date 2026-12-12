@@ -4702,7 +4702,7 @@ pub fn apply_panel(state: &mut State, path: String, value: Result<Value, String>
     if crate::model::development_readiness_read(&path) {
         state.bot_details.reading.remove(&path);
     }
-    if path.starts_with("/connectors?bot=")
+    if crate::model::team_connectors_read(&path)
         || crate::model::team_deployment_read(&path)
         || crate::model::development_readiness_read(&path)
     {

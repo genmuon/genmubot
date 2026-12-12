@@ -120,6 +120,7 @@ impl Picker {
 pub struct MentionContext<'a> {
     pub scope: &'a Scope,
     pub bot: &'a Value,
+    /// Bot candidates in display order for a room. Membership is checked against the room.
     pub people: Option<&'a [Value]>,
     pub providers: &'a [Value],
     pub vendors: &'a [Value],
@@ -179,9 +180,10 @@ fn t(value: &str) -> String {
     genmubot_client_core::i18n::t(value, &[])
 }
 fn matches(query: &str, labels: &[&str]) -> bool {
-    labels
-        .iter()
-        .any(|label| label.to_lowercase().contains(query))
+    query.is_empty()
+        || labels
+            .iter()
+            .any(|label| label.to_lowercase().contains(query))
 }
 fn strings(value: &Value) -> impl Iterator<Item = &str> {
     value
@@ -315,8 +317,13 @@ pub fn choices(
             });
         }
         if let Some(people) = context.people {
+            let members = context.bot["members"]
+                .as_array()
+                .map(|ids| ids.iter().filter_map(Value::as_str).collect::<HashSet<_>>());
             for person in people {
-                if let (Some(id), Some(name)) = (person["id"].as_str(), person["name"].as_str())
+                if let Some(id) = person["id"].as_str()
+                    && members.as_ref().is_none_or(|members| members.contains(id))
+                    && let Some(name) = person["name"].as_str()
                     && matches(query, &[name])
                 {
                     rows.push(Choice {
