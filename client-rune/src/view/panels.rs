@@ -2112,7 +2112,7 @@ pub(super) fn new_bot_height(s: &State, k: &Kit, width: f32) -> f32 {
 
 /// The hints under the team Bot dialog's two switches, which the dialog's height makes room for.
 const TEAM_HINTS: [&str; 2] = [
-    "成员可与该 Bot 发起仅自己可见的私密对话",
+    "成员可与该 Bot 发起仅本人和管理员可见的私密对话",
     "创建后先在仅管理员可见的私密对话中调试",
 ];
 

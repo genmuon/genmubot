@@ -1865,7 +1865,7 @@
     "想要：{0}": "Wil: {0}",
     "成交": "Verkocht",
     "成员": "Leden",
-    "成员可与该 Bot 发起仅自己可见的私密对话": "Leden kunnen privégesprekken met deze Bot starten die alleen voor hen zichtbaar zijn",
+    "成员可与该 Bot 发起仅本人和管理员可见的私密对话": "Leden kunnen een privégesprek met deze Bot starten. Alleen het lid zelf en beheerders kunnen het gesprek zien.",
     "成员和名称": "Leden en naam",
     "成员用子账号和设备审批码登录桌面客户端，各有自己的工作台，也能用被授权的团队 Bot 和资料空间。": "Leden melden zich aan bij de desktopapp met een subaccount en een apparaatgoedkeuringscode. Ieder heeft een eigen werkbank, plus de Team Bots en Space waartoe toegang is verleend.",
     "成员的电脑": "Computers van leden",

@@ -1865,7 +1865,7 @@
     "想要：{0}": "Vuole: {0}",
     "成交": "Venduto",
     "成员": "Membri",
-    "成员可与该 Bot 发起仅自己可见的私密对话": "I membri possono avviare chat private con questo Bot visibili solo a loro",
+    "成员可与该 Bot 发起仅本人和管理员可见的私密对话": "Ogni membro può avviare chat private con questo Bot, visibili solo a lui e agli admin.",
     "成员和名称": "Membri e nome",
     "成员用子账号和设备审批码登录桌面客户端，各有自己的工作台，也能用被授权的团队 Bot 和资料空间。": "I membri accedono all’app desktop con un sotto-account e un codice di approvazione del dispositivo. Ognuno ha il proprio banco di lavoro, più i Bot di team e lo Space a cui ha accesso.",
     "成员的电脑": "Computer dei membri",

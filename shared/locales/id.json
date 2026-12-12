@@ -1865,7 +1865,7 @@
     "想要：{0}": "Ingin: {0}",
     "成交": "Terjual",
     "成员": "Anggota",
-    "成员可与该 Bot 发起仅自己可见的私密对话": "Anggota dapat memulai obrolan pribadi dengan Bot ini yang hanya terlihat oleh mereka sendiri",
+    "成员可与该 Bot 发起仅本人和管理员可见的私密对话": "Anggota dapat memulai obrolan pribadi dengan Bot ini. Hanya anggota tersebut dan admin yang dapat melihatnya.",
     "成员和名称": "Anggota dan nama",
     "成员用子账号和设备审批码登录桌面客户端，各有自己的工作台，也能用被授权的团队 Bot 和资料空间。": "Anggota masuk ke aplikasi desktop dengan subakun dan kode persetujuan perangkat. Masing-masing punya meja kerja sendiri, plus Bot tim dan Ruang berkas yang diizinkan untuknya.",
     "成员的电脑": "Komputer anggota",

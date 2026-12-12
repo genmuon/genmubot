@@ -1865,7 +1865,7 @@
     "想要：{0}": "İstiyor: {0}",
     "成交": "Satıldı",
     "成员": "Üyeler",
-    "成员可与该 Bot 发起仅自己可见的私密对话": "Üyeler bu Bot ile yalnızca kendilerinin görebileceği özel sohbetler başlatabilir",
+    "成员可与该 Bot 发起仅本人和管理员可见的私密对话": "Üyeler bu Bot ile yalnızca kendilerinin ve yöneticilerin görebileceği özel sohbetler başlatabilir",
     "成员和名称": "Üyeler ve ad",
     "成员用子账号和设备审批码登录桌面客户端，各有自己的工作台，也能用被授权的团队 Bot 和资料空间。": "Üyeler masaüstü uygulamasına alt hesap ve cihaz onay koduyla girer. Her birinin kendi çalışma tezgâhı ve erişim verilen Takım Bot'ları ile Dosya alanı vardır.",
     "成员的电脑": "Üyelerin bilgisayarları",
