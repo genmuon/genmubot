@@ -22,9 +22,9 @@ launcher = []
 fixtures = []
 
 [dependencies]
-rune = { git = "https://github.com/genmuon/rune", rev = "65cc76dbbfe2c410cbcdf55bd25e372d312e185a", features = ["native-file-dialog"] }
-rune-kit = { git = "https://github.com/genmuon/rune", rev = "65cc76dbbfe2c410cbcdf55bd25e372d312e185a", features = ["markdown"] }
-rune-fx = { git = "https://github.com/genmuon/rune", rev = "65cc76dbbfe2c410cbcdf55bd25e372d312e185a" }
+rune = { git = "https://github.com/genmuon/rune", rev = "14751d7549739f82625415b8a2724b8100f29348", features = ["native-file-dialog"] }
+rune-kit = { git = "https://github.com/genmuon/rune", rev = "14751d7549739f82625415b8a2724b8100f29348", features = ["markdown"] }
+rune-fx = { git = "https://github.com/genmuon/rune", rev = "14751d7549739f82625415b8a2724b8100f29348" }
 # Rune disables Parley's defaults; CJK word selection and line breaking need its dictionaries.
 parley = { version = "0.12", default-features = false, features = ["std", "complex-scripts"] }
 wgpu = { version = "~30.0.1", default-features = false, features = ["std", "wgsl"] }
@@ -73,7 +73,7 @@ tray-icon = { version = "=0.25.1", default-features = false }
 wry = "=0.57.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-rune-mac = { git = "https://github.com/genmuon/rune", rev = "65cc76dbbfe2c410cbcdf55bd25e372d312e185a" }
+rune-mac = { git = "https://github.com/genmuon/rune", rev = "14751d7549739f82625415b8a2724b8100f29348" }
 plist = "1.10"
 libc = "0.2"
 # Mail's sandbox blocks page-world evaluation. Use WebKit's isolated client world
@@ -112,17 +112,17 @@ windows = { version = "=0.62.2", features = ["Win32_System_Com", "Win32_UI_Acces
 # Property tests for the bugs fixed so far (docs/properties.md).
 proptest = { version = "1", default-features = false, features = ["std"] }
 # Exercise Rune's real trace writer; already used by the pinned Rune runtime.
-rune-motion = { git = "https://github.com/genmuon/rune", rev = "65cc76dbbfe2c410cbcdf55bd25e372d312e185a" }
+rune-motion = { git = "https://github.com/genmuon/rune", rev = "14751d7549739f82625415b8a2724b8100f29348" }
 
 [workspace]
 
 [patch.crates-io]
 # Vendored patches required by Rune's own Cargo.toml (Cargo does not inherit `[patch]` from dependencies).
-wgpu-hal = { git = "https://github.com/genmuon/rune", rev = "65cc76dbbfe2c410cbcdf55bd25e372d312e185a" }
-naga = { git = "https://github.com/genmuon/rune", rev = "65cc76dbbfe2c410cbcdf55bd25e372d312e185a" }
-winit = { git = "https://github.com/genmuon/rune", rev = "65cc76dbbfe2c410cbcdf55bd25e372d312e185a" }
-sctk-adwaita = { git = "https://github.com/genmuon/rune", rev = "65cc76dbbfe2c410cbcdf55bd25e372d312e185a" }
-parley_engine = { git = "https://github.com/genmuon/rune", rev = "65cc76dbbfe2c410cbcdf55bd25e372d312e185a" }
+wgpu-hal = { git = "https://github.com/genmuon/rune", rev = "14751d7549739f82625415b8a2724b8100f29348" }
+naga = { git = "https://github.com/genmuon/rune", rev = "14751d7549739f82625415b8a2724b8100f29348" }
+winit = { git = "https://github.com/genmuon/rune", rev = "14751d7549739f82625415b8a2724b8100f29348" }
+sctk-adwaita = { git = "https://github.com/genmuon/rune", rev = "14751d7549739f82625415b8a2724b8100f29348" }
+parley_engine = { git = "https://github.com/genmuon/rune", rev = "14751d7549739f82625415b8a2724b8100f29348" }
 
 # build.rs packs pdf.js, its character maps and the emoji catalogue; already built for png.
 [build-dependencies]
