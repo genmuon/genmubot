@@ -444,6 +444,7 @@ CREATE TABLE IF NOT EXISTS bot_requests(key TEXT PRIMARY KEY,bot_id TEXT NOT NUL
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT,task_id TEXT NOT NULL REFERENCES tasks(id),kind TEXT NOT NULL,data TEXT NOT NULL,created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));
 CREATE INDEX IF NOT EXISTS tasks_bot_created ON tasks(bot_id,created_at);
 CREATE INDEX IF NOT EXISTS tasks_bot_status ON tasks(bot_id,status);
+CREATE INDEX IF NOT EXISTS tasks_queued ON tasks(bot_id,created_at) WHERE status='queued';
 CREATE INDEX IF NOT EXISTS idx_tasks_status_updated ON tasks(status, updated_at);
 CREATE INDEX IF NOT EXISTS idx_tasks_bot_updated ON tasks(bot_id, updated_at);
 CREATE INDEX IF NOT EXISTS events_task_cursor ON events(task_id,id);

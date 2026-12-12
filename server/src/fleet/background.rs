@@ -281,7 +281,7 @@ pub fn going(
 /// The oldest queued background run of `bot` no worker has taken yet (`registered`).
 pub fn next(c: &Connection, bot: &str, registered: &[String]) -> rusqlite::Result<Option<String>> {
     c.prepare_cached(
-        "SELECT t.id FROM tasks t INDEXED BY tasks_bot_status
+        "SELECT t.id FROM tasks t INDEXED BY tasks_queued
          CROSS JOIN background_runs b ON t.id=b.task_id
          WHERE t.bot_id=?1 AND t.status='queued' AND t.id NOT IN (SELECT value FROM json_each(?2))
          ORDER BY t.created_at,t.rowid LIMIT 1",

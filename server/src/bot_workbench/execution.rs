@@ -401,7 +401,7 @@ fn next_parallel(
         occupied.insert(thread);
     }
     let mut queued = c.prepare_cached(&format!(
-        "SELECT id FROM tasks INDEXED BY tasks_bot_status
+        "SELECT id FROM tasks INDEXED BY tasks_queued
          WHERE bot_id=?1 AND status='queued' AND NOT {} ORDER BY created_at,rowid",
         fleet::background::sql("id")
     ))?;
