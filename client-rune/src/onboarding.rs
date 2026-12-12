@@ -4149,19 +4149,21 @@ fn team_page(k: &Kit, card: El, o: &Onboarding) -> El {
     let hooks = crate::hooks::default_hooks();
     let ready = f.names(hooks.as_ref()).is_some() && f.secret().is_some();
     let submit = when(!busy && ready, |s| s.onboarding.team_submit());
-    // A field filled in (from a team link, say) has lost its placeholder: its name stays above it.
-    let named = |name: &str, value: &TextEdit, field: El| {
+    // A field filled in (from a team link, say) has lost its placeholder, so every field keeps its
+    // name above it; always drawn, so the card does not grow on the first keystroke. The field
+    // already carries the name for screen readers.
+    let named = |name: &str, field: El| {
         col()
             .w_full()
             .gap(4.0)
-            .children((!value.text.is_empty()).then(|| label(k, name)))
+            .child(label(k, name).a11y_hidden())
             .child(field)
     };
     let company = tr("团队 ID 或主账号 GenmuID");
     let user = tr("子账号");
+    let password = tr("密码");
     card.child(named(
         &company,
-        &f.company,
         input(
             k,
             "onboarding-team-company",
@@ -4179,7 +4181,6 @@ fn team_page(k: &Kit, card: El, o: &Onboarding) -> El {
     )
     .child(named(
         &user,
-        &f.user,
         input(
             k,
             "onboarding-team-user",
@@ -4195,13 +4196,16 @@ fn team_page(k: &Kit, card: El, o: &Onboarding) -> El {
             .team_user_invalid(&f.user.text)
             .then(|| label(k, &tr("子账号是 2 到 32 位字母或数字，或邮箱"))),
     )
-    .child(input(
-        k,
-        "onboarding-team-password",
-        &tr("密码"),
-        &f.password,
-        |o| &mut o.team.password,
-        submit,
+    .child(named(
+        &password,
+        input(
+            k,
+            "onboarding-team-password",
+            &password,
+            &f.password,
+            |o| &mut o.team.password,
+            submit,
+        ),
     ))
     .child(primary(
         k,
