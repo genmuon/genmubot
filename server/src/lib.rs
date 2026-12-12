@@ -517,6 +517,9 @@ pub fn event(c: &Connection, id: &str, kind: &str, data: Value) -> rusqlite::Res
 }
 /// Save an event without indexing it as a chat entry.
 pub fn store_event(c: &Connection, id: &str, kind: &str, data: Value) -> rusqlite::Result<i64> {
+    insert_event(c, id, kind, &data)
+}
+fn insert_event(c: &Connection, id: &str, kind: &str, data: &Value) -> rusqlite::Result<i64> {
     c.prepare_cached("INSERT INTO events(task_id,kind,data) VALUES(?1,?2,?3)")?
         .execute(params![id, kind, data.to_string()])?;
     Ok(c.last_insert_rowid())
@@ -1303,44 +1306,45 @@ pub async fn persist_output(
                     reset = true;
                     continue;
                 }
-                let events = if kind == runner::REMOTE_BATCH {
+                if kind == runner::REMOTE_BATCH {
                     let Some(number) = data["n"].as_i64() else {
                         continue;
                     };
+                    // A retry can arrive before the first request returns. Only advance
+                    // the persisted cursor for consecutive batches of this run.
                     let cursor = match &remote {
                         Some(cursor) => Some(cursor.clone()),
                         None => tx
-                            .query_row("SELECT run,batch FROM runs WHERE task_id=?1", [id], |row| {
+                            .prepare_cached("SELECT run,batch FROM runs WHERE task_id=?1")?
+                            .query_row([id], |row| {
                                 Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
                             })
                             .optional()?,
                     };
                     let Some((run, saved)) = cursor else { continue };
-                    // A retry can arrive before the first request returns. The SQLite cursor
-                    // decides which copy of a batch becomes part of the conversation.
                     if saved.checked_add(1) != Some(number) {
                         continue;
                     }
                     remote = Some((run, number));
-                    bundled(&data)
                 } else if kind == runner::LINES {
                     let n = data["n"].as_i64().unwrap_or_default();
                     let (out, err) = lines.get_or_insert((None, None));
                     *if data["stream"] == "output" { out } else { err } = Some(n);
-                    bundled(&data)
-                } else {
-                    vec![(kind, data)]
-                };
-                for (kind, data) in events {
-                    if let Some(path) = picture(&kind, &data) {
+                }
+                for (kind, data) in event_parts(&kind, &data) {
+                    if let Some(path) = picture(kind, data) {
                         pictures.push(path);
                     }
                     let is_stream_delta = kind == "output" && data["type"] == "stream_event";
-                    let changed = kind == "output" && preview.observe(&data);
-                    let event = store_event(&tx, id, &kind, data)?;
-                    if let Some(entry_id) =
+                    let changed = kind == "output" && preview.observe(data);
+                    let event = insert_event(&tx, id, kind, data)?;
+                    // The task and its prompt cannot change within this transaction.
+                    let entry = if last_batch_entry.is_none() {
                         bot_workbench::record_event(&tx, id, event, is_stream_delta)?
-                    {
+                    } else {
+                        bot_workbench::append_event(&tx, event, is_stream_delta)?
+                    };
+                    if let Some(entry_id) = entry {
                         if is_stream_delta && first_skipped_entry.is_none() {
                             first_skipped_entry = Some(entry_id);
                         }
@@ -1443,31 +1447,33 @@ pub async fn persist_output(
     }
     Ok(())
 }
-/// The events a bundle (`runner::LINES`, `runner::REMOTE_BATCH`) carries.
-fn bundled(data: &Value) -> Vec<(String, Value)> {
-    data["events"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|it| Some((it[0].as_str()?.to_owned(), it[1].clone())))
-        .collect()
+/// Borrow the events in a line or remote batch, or the individual event itself.
+fn event_parts<'a>(kind: &'a str, data: &'a Value) -> impl Iterator<Item = (&'a str, &'a Value)> {
+    let (single, batch) = if matches!(kind, runner::LINES | runner::REMOTE_BATCH) {
+        (None, data["events"].as_array())
+    } else {
+        (Some((kind, data)), None)
+    };
+    single.into_iter().chain(
+        batch
+            .into_iter()
+            .flatten()
+            .filter_map(|it| Some((it[0].as_str()?, &it[1]))),
+    )
 }
 /// One event as it was said: a bundle's own events, or itself.
 pub fn unbundled(kind: &str, data: &Value) -> Vec<(String, Value)> {
-    if kind == runner::LINES || kind == runner::REMOTE_BATCH {
-        bundled(data)
-    } else {
-        vec![(kind.to_owned(), data.clone())]
-    }
+    event_parts(kind, data)
+        .map(|(kind, data)| (kind.to_owned(), data.clone()))
+        .collect()
 }
-/// What a backup engine is told the run did so far, from one event: a bundle's own events too.
+/// A backup engine only needs warnings and non-stream output.
 fn handed_over(kind: &str, data: &Value) -> Vec<Value> {
-    unbundled(kind, data)
-        .into_iter()
+    event_parts(kind, data)
         .filter(|(kind, data)| {
-            kind == "warning" || (kind == "output" && data["type"] != "stream_event")
+            *kind == "warning" || (*kind == "output" && data["type"] != "stream_event")
         })
-        .map(|(_, data)| data)
+        .map(|(_, data)| data.clone())
         .collect()
 }
 fn picture(kind: &str, data: &Value) -> Option<String> {

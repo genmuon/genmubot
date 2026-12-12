@@ -116,6 +116,14 @@ pub fn record_event(
     if prompt_inserted > 0 {
         crate::search::index_entry(c, c.last_insert_rowid())?;
     }
+    append_event(c, event_id, is_stream_delta)
+}
+
+pub(super) fn append_event(
+    c: &Connection,
+    event_id: i64,
+    is_stream_delta: bool,
+) -> rusqlite::Result<Option<i64>> {
     let event_inserted = c.prepare_cached("INSERT OR IGNORE INTO bot_chat_entries(bot_id,task_id,source_key,kind,event_id,created_at)
         SELECT COALESCE(r.room_id,t.bot_id),e.task_id,'event:'||e.id,'task_event',e.id,e.created_at
         FROM events e JOIN tasks t ON t.id=e.task_id LEFT JOIN room_runs r ON r.task_id=t.id
@@ -391,6 +399,70 @@ pub async fn chat_route(
     chat_for(a, id, q, reader).await
 }
 
+fn chat_entries(mut rows: rusqlite::Rows<'_>) -> rusqlite::Result<(Vec<Value>, bool)> {
+    // Adjacent events share the parent message. Keep only that one payload, even
+    // on pages that interleave several runs or contain a large attachment brief.
+    let mut previous_task = None;
+    let mut payload = Value::Null;
+    let mut entries = Vec::new();
+    while entries.len() < PAGE as usize {
+        let Some(r) = rows.next()? else { break };
+        let task = r.get_ref(1)?.as_str()?;
+        if previous_task.as_deref() != Some(task) {
+            previous_task = Some(task.to_owned());
+            payload = r
+                .get_ref(13)?
+                .as_str_or_null()?
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+        }
+        let cursor: i64 = r.get(0)?;
+        let kind = r.get_ref(2)?.as_str()?;
+        let mut entry = json!({
+            "id": cursor, "cursor": cursor, "task_id": task, "kind": kind,
+            "content": r.get_ref(3)?.as_str_or_null()?, "created_at": r.get_ref(4)?.as_str()?,
+            "message_id": r.get_ref(9)?.as_str_or_null()?,
+            "continuation": r.get_ref(10)?.as_str_or_null()?,
+            "continuation_reason": r.get_ref(11)?.as_str_or_null()?,
+            "origin": r.get_ref(12)?.as_str()?, "reply": payload.get("reply"),
+            "from": payload.get("from"), "mentions": payload.get("mentions"), "event": null
+        });
+        if let Some(event_id) = r.get::<_, Option<i64>>(5)? {
+            let event_kind = r.get_ref(6)?.as_str_or_null()?;
+            let data = r
+                .get_ref(7)?
+                .as_str_or_null()?
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+            let mut event = json!({"id": event_id, "task_id": task, "kind": event_kind,
+                                   "created_at": r.get_ref(8)?.as_str_or_null()?});
+            event["data"] = if event_kind == Some("output") {
+                slim_output(data)
+            } else {
+                data
+            };
+            entry["event"] = event;
+        }
+        if kind == "user_message" {
+            if let Some(display) = payload.get("display_content") {
+                entry["display_content"] = display.clone();
+            }
+            if payload["mode"] == "plan" {
+                entry["mode"] = json!("plan");
+            }
+            if payload.get("retry_mentions").is_some() {
+                entry["widgets_removed"] = true.into();
+            }
+            if let Some(user) = r.get_ref(14)?.as_str_or_null()? {
+                entry["author"] = json!({"user": user, "name": r.get_ref(15)?.as_str_or_null()?});
+            }
+        }
+        entries.push(entry);
+    }
+    let more = rows.next()?.is_some();
+    Ok((entries, more))
+}
+
 async fn chat_for(
     a: App,
     id: String,
@@ -485,29 +557,8 @@ async fn chat_for(
         AND (ce.kind<>'user_message' OR ((bm.origin<>'notice' OR ce.content<>'') AND json_extract(bm.payload,'$.hidden') IS NULL))
         AND (e.kind IS NOT 'output' OR json_extract(e.data,'$.type') IS NOT 'system' OR json_extract(e.data,'$.subtype') IS NOT 'thinking_tokens')
         ORDER BY ce.id {order} LIMIT ?5",threads::entry_shown("ce.task_id","ce.bot_id")))?;
-    let mut entries=query.query_map(params![id,after,before,q.thread,PAGE+1],|r|{
-   let kind:String=r.get(2)?;let data=r.get::<_,Option<String>>(7)?.and_then(|s|serde_json::from_str::<Value>(&s).ok());let event_kind:Option<String>=r.get(6)?;
-   let content=r.get::<_,Option<String>>(3)?;
-   let payload=r.get::<_,Option<String>>(13)?.and_then(|s|serde_json::from_str::<Value>(&s).ok()).unwrap_or_default();
-   let mut entry=json!({"id":r.get::<_,i64>(0)?,"cursor":r.get::<_,i64>(0)?,"task_id":r.get::<_,String>(1)?,"kind":kind,"content":content,"created_at":r.get::<_,String>(4)?,"message_id":r.get::<_,Option<String>>(9)?,"continuation":r.get::<_,Option<String>>(10)?,"continuation_reason":r.get::<_,Option<String>>(11)?,"origin":r.get::<_,String>(12)?,"reply":payload.get("reply"),"from":payload.get("from"),"mentions":payload.get("mentions"),"event":r.get::<_,Option<i64>>(5)?.map(|event_id|json!({"id":event_id,"task_id":r.get::<_,String>(1).unwrap_or_default(),"kind":event_kind,"data":data,"created_at":r.get::<_,Option<String>>(8).unwrap_or_default()}))});
-   if kind == "user_message" {
-       if let Some(display) = payload.get("display_content") {
-           entry["display_content"] = display.clone();
-       }
-       if payload.get("mode").and_then(Value::as_str) == Some("plan") {
-           entry["mode"] = json!("plan");
-       }
-       if payload.get("retry_mentions").is_some() {
-           entry["widgets_removed"] = json!(true);
-       }
-       if let Some(user) = r.get::<_, Option<String>>(14)? {
-           entry["author"] = json!({"user": user, "name": r.get::<_, Option<String>>(15)?});
-       }
-   }
-   Ok(entry)
- })?.collect::<Result<Vec<_>,_>>()?;
-    let more = entries.len() > PAGE as usize;
-    entries.truncate(PAGE as usize);
+    let (mut entries, more) =
+        chat_entries(query.query(params![id, after, before, q.thread, PAGE + 1])?)?;
     if back {
         entries.reverse();
     }
@@ -520,10 +571,6 @@ async fn chat_for(
         .collect();
     let task_attachments = attachments::for_tasks(&c, &user_msg_task_ids)?;
     for entry in &mut entries {
-        if entry["event"]["kind"] == "output" {
-            let data = entry["event"]["data"].take();
-            entry["event"]["data"] = slim_output(data);
-        }
         if entry["kind"] == "user_message" && entry["event"].is_null() {
             let tid = entry["task_id"].as_str().unwrap();
             entry["attachments"] =

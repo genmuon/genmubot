@@ -287,9 +287,9 @@ async fn quick(a: &App, bot: &str, prompt: &str, isolated: bool) -> Result<Strin
         let mut last = None;
         while let Some((kind, value)) = rx.recv().await {
             // A sandboxed run's come bundled by line.
-            for (kind, value) in crate::unbundled(&kind, &value) {
+            for (kind, value) in crate::event_parts(&kind, &value) {
                 if kind == "output" {
-                    last = bot_config::display_text(&value).or(last);
+                    last = bot_config::display_text(value).or(last);
                 }
             }
         }

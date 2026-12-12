@@ -14,6 +14,61 @@ fn fixture() -> (App, tempfile::TempDir) {
 }
 
 #[tokio::test]
+async fn replayed_and_out_of_order_batches_keep_one_prompt_and_a_searchable_reply() {
+    let (a, _d) = fixture();
+    let task = saved_task(&a, &mut a.db(), "question", "example", "running");
+    a.db()
+        .execute(
+            "INSERT INTO runs(task_id, run, node) VALUES(?1,'job','desktop')",
+            [&task],
+        )
+        .unwrap();
+
+    // A restart loses the in-memory cursor. The next writer must use the committed one.
+    for batches in [&[1, 1, 3, 2][..], &[1, 2, 4, 3][..]] {
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        for &n in batches {
+            let events = if n == 2 {
+                json!([])
+            } else {
+                json!([
+                    ["output", {"type":"stream_event", "n":n}],
+                    ["output", {"type":"item.completed","item":{"type":"agent_message","text":format!("answer{n}")}}],
+                ])
+            };
+            tx.try_send((runner::REMOTE_BATCH.into(), json!({"n":n, "events":events})))
+                .unwrap();
+        }
+        drop(tx);
+        crate::persist_output(&a, &task, rx).await.unwrap();
+    }
+    let c = a.db();
+    let cursor: i64 = c
+        .query_row("SELECT batch FROM runs WHERE task_id=?1", [&task], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(cursor, 3);
+    let (prompts, deltas, indexed): (i64, String, i64) = c
+        .query_row(
+            "SELECT count(*) FILTER (WHERE ce.kind='user_message'),
+                group_concat(json_extract(e.data,'$.n') ORDER BY ce.id),
+                count(*) FILTER (WHERE e.kind='output' AND f.rowid IS NOT NULL)
+         FROM bot_chat_entries ce LEFT JOIN events e ON e.id=ce.event_id
+         LEFT JOIN chat_search_fts f ON f.rowid=ce.id WHERE ce.task_id=?1",
+            [&task],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!((prompts, deltas, indexed), (1, "1,3".to_owned(), 2));
+    let current: bool = c.query_row(
+        "SELECT last_entry_id=(SELECT max(id) FROM bot_chat_entries) FROM chat_search_state WHERE id=1",
+        [], |r| r.get(0)
+    ).unwrap();
+    assert!(current);
+}
+
+#[tokio::test]
 async fn the_bot_list_updates_its_preview_while_the_output_writer_is_open() {
     let (a, _d) = fixture();
     let task = {
@@ -2118,6 +2173,7 @@ async fn a_long_interleaved_run_can_be_read_back_without_gaps() {
             c.execute("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES(?1,'b','p','completed',?1)", [task]).unwrap();
             c.execute("INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason,origin) VALUES(?1,'b',?1,?1,'{}','fresh','','user')", [task]).unwrap();
         }
+        c.execute("UPDATE bot_messages SET payload=json_object('reply',json_object('text',task_id),'from',task_id)", []).unwrap();
         // The active run writes 1–100, a queued message lands at 101–102, the run goes on to 351.
         for (n, task) in (1..=351).map(|n| {
             (
@@ -2144,6 +2200,10 @@ async fn a_long_interleaved_run_can_be_read_back_without_gaps() {
     )
     .await
     .unwrap();
+    for entry in newest["entries"].as_array().unwrap() {
+        assert_eq!(entry["reply"]["text"], entry["task_id"]);
+        assert_eq!(entry["from"], entry["task_id"]);
+    }
     assert_eq!(newest["entries"][0]["id"], 102);
     assert_eq!(newest["entries"].as_array().unwrap().len(), 250);
     assert_eq!(newest["next_cursor"], 351);
