@@ -1509,13 +1509,13 @@ fn antigravity_models_are_available_without_claiming_oauth_success() {
         let found = all.iter().filter(|e| e.text.as_deref() == Some(word));
         found.map(|e| e.rect).collect()
     };
-    // The state is the detail header's subtitle, on the line under the name.
-    let state = shows("可用")[0];
-    assert!(
-        shows("Antigravity").iter().any(|name| {
-            state[1] >= name[1] + name[3] - 0.5 && (state[0] - name[0]).abs() < 20.0
-        })
-    );
+    // The navigation title is the only name. The card aligns status with its actions.
+    let names = shows("Antigravity");
+    assert_eq!(names.len(), 1);
+    let status = shows("可用")[0];
+    let more = rect(&rt, "provider-more-trigger");
+    assert!(status[1] >= names[0][1] + names[0][3] - 0.5);
+    assert!((status[1] + status[3] * 0.5 - more[1] - more[3] * 0.5).abs() < 0.5);
     assert!(shows("已登录").is_empty());
     assert!(rt.no("provider-login-antigravity"));
 

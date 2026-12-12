@@ -186,18 +186,6 @@ fn validate_key_for(id: &str, key: &str) -> Result<(), ApiError> {
     valid_vendor_key(id, key, false)
 }
 
-fn remove_secret_models(models: &mut Vec<Value>, secret: &str) {
-    if !secret.is_empty() {
-        models.retain(|model| {
-            ["id", "name"].iter().all(|field| {
-                model[*field]
-                    .as_str()
-                    .is_none_or(|value| !value.contains(secret))
-            })
-        });
-    }
-}
-
 fn identity(id: &str, form: &VendorForm) -> Result<(String, String, String), ApiError> {
     if id == OPENCODE_CONSOLE || is_local_vendor(id) || !valid_id(id) {
         return Err(missing());
@@ -250,38 +238,29 @@ pub(super) async fn save(a: &App, node: &NodeContext, id: String, form: VendorFo
     validate_key_for(&id, &api_key)?;
     let discovered = match preset {
         Some(preset) => {
-            let (region, mut listed) = find_region(preset, &api_key).await;
-            if let Ok(models) = &mut listed {
-                remove_secret_models(models, &api_key);
-            }
+            let (region, listed) = find_region(preset, &api_key).await;
             base_url = region.to_owned();
             listed
         }
-        None => {
-            let path = if engine == "claude" {
-                "/v1/models?limit=1000"
-            } else {
-                "/models"
-            };
-            probe(&format!("{base_url}{path}"), &api_key)
-                .await
-                .map(|mut models| {
-                    remove_secret_models(&mut models, &api_key);
-                    models
-                })
-        }
-    };
+        None => probe_custom(&engine, &base_url, &api_key).await,
+    }
+    .and_then(|models| checked_models(models, &api_key));
     let (models, error) = match discovered {
         Ok(models) => (models, None),
         Err(error) => {
-            let models = previous
-                .as_ref()
-                .filter(|v| {
-                    v.vendor.engine == engine
-                        && v.vendor.base_url == base_url
-                        && v.vendor.api_key == api_key
+            let unchanged = previous.as_ref().filter(|v| {
+                v.vendor.engine == engine
+                    && (preset.is_some() || v.vendor.base_url == base_url)
+                    && v.vendor.api_key == api_key
+            });
+            if unchanged.is_none() && (previous.is_some() || error == KEY_REJECTED) {
+                return Err(conflict(&error));
+            }
+            let models = unchanged
+                .map(|v| {
+                    base_url = v.vendor.base_url.clone();
+                    v.vendor.models.clone()
                 })
-                .map(|v| v.vendor.models.clone())
                 .unwrap_or_default();
             (models, Some(error))
         }
@@ -477,14 +456,25 @@ pub fn sync_candidates(a: &App, ids: &[String]) -> Result<Vec<SyncVendor>, ApiEr
     let c = a.db();
     ids.iter()
         .map(|id| {
-            let (name, engine, base_url, models): (String, String, String, String) = c
+            let (name, engine, base_url, models, error) = c
                 .query_row(
-                    "SELECT name,engine,base_url,models FROM model_vendors WHERE id=?1",
+                    "SELECT name,engine,base_url,models,error FROM model_vendors WHERE id=?1",
                     [id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, Option<String>>(4)?,
+                        ))
+                    },
                 )
                 .optional()?
                 .ok_or_else(missing)?;
+            if let Some(reason) = error {
+                return Err(conflict(&reason));
+            }
             let api_key = stored_key(a, id).ok_or_else(|| bad("API Key 无效"))?;
             let engine = normalize_vendor_engine(id, engine);
             let models =

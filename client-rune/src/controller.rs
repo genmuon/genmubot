@@ -4599,7 +4599,8 @@ fn apply_chat_models(
     value: Result<Value, String>,
 ) -> bool {
     if state.backend_session != Some(session)
-        || state.chat_model_reads.get(&path) != Some(&CatalogueRead::Pending(read))
+        || !matches!(state.chat_model_reads.get(&path),
+            Some(CatalogueRead::Pending { read: expected, .. }) if *expected == read)
     {
         return false;
     }
@@ -4609,6 +4610,9 @@ fn apply_chat_models(
             state.panel_cache.insert(path, value);
         }
         Err(error) => {
+            if state.providers_path(state.model_menu.target.as_deref()) == path {
+                state.model_menu.asked = None;
+            }
             state
                 .chat_model_reads
                 .insert(path, CatalogueRead::Failed(error));
@@ -5439,9 +5443,10 @@ fn apply_provider_saved(
         refresh_provider_catalogues(state, computer.as_deref(), &settings);
     }
     if operation == "sync-key" {
-        state
-            .edits
-            .insert(format!("vendor-sync-done-{id}"), TextEdit::new("1"));
+        state.edits.insert(
+            format!("vendor-sync-done-{id}"),
+            TextEdit::new(computer.as_deref().unwrap_or_default()),
+        );
     } else if state.providers_computer == computer {
         if operation == "code" {
             if let Some(job) = code_job {

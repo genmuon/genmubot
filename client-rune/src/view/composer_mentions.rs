@@ -114,7 +114,14 @@ fn choices(s: &State, called: &Trigger) -> Vec<Choice> {
             .cloned()
             .collect::<Vec<_>>()
     });
-    let providers = s.catalogue(Some(&called.scope.conversation.bot));
+    let bot_id = &called.scope.conversation.bot;
+    let providers = s.catalogue(Some(bot_id));
+    let providers =
+        if s.stale_chat_models(bot_id) || (!s.moves_bots() && providers["company"] != true) {
+            &Value::Null
+        } else {
+            providers
+        };
     let connectors = connector_values(s, Some(bot));
     let refs = s.selected_references();
     let mut rows = composition::choices(
@@ -1085,6 +1092,34 @@ mod tests {
         assert!(composition::slash_trigger("/plan now", None, &scope).is_none());
         assert!(composition::slash_trigger("/a/b", None, &scope).is_none());
         assert!(composition::slash_trigger("hello /plan", None, &scope).is_none());
+    }
+
+    #[test]
+    fn member_model_mentions_require_a_current_company_catalogue() {
+        let mut s = test_state();
+        s.boot = json!({
+            "team":{"admin":false},
+            "providers":[{"id":"codex","models":[{"id":"local"}]}]
+        });
+        let scope = s.composition_scope().unwrap();
+        let trigger = composition::trigger("@models", None, &scope).unwrap();
+        let models = |s: &State| {
+            choices(s, &trigger)
+                .into_iter()
+                .filter(|row| matches!(row.kind, ChoiceKind::Model(_)))
+                .map(|row| row.id)
+                .collect::<Vec<_>>()
+        };
+        assert!(models(&s).is_empty());
+        s.panel_cache.insert("/providers".into(), json!({
+            "company":true,"vendors":[{"id":"openai","engine":"codex","models":[{"id":"published"}]}]
+        }));
+        assert_eq!(models(&s), ["model:openai:published"]);
+        s.chat_model_reads.insert(
+            "/providers".into(),
+            crate::model::CatalogueRead::Failed("offline".into()),
+        );
+        assert!(models(&s).is_empty());
     }
 
     #[test]

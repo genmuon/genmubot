@@ -134,7 +134,7 @@ pub fn header_title(s: &State) -> Option<String> {
         .into_iter()
         .flatten()
         .find(|p| p["id"] == open)
-        .and_then(|p| p["name"].as_str())
+        .map(|p| p["name"].as_str().unwrap_or(open))
     {
         return Some(name.to_owned());
     }
@@ -144,12 +144,10 @@ pub fn header_title(s: &State) -> Option<String> {
         .flatten()
         .chain(data["vendors"].as_array().into_iter().flatten())
         .find(|v| v["id"] == open)
-        .and_then(|v| v["name"].as_str())
-        .map(tr)
+        .map(|v| tr(v["name"].as_str().unwrap_or(open)))
 }
 
-/// A list of every provider beside the chosen one's settings, as Cherry Studio lays it out;
-/// a phone, or a narrow window, shows the list, then the chosen one under a back link.
+/// Group providers by connection type. The selected provider opens in the same pane.
 pub fn providers(s: &State, k: &Kit, mobile: bool) -> El {
     let listing = listing(s, k, mobile);
     let tabs = toolbar(s, k);
@@ -432,7 +430,6 @@ fn listing(s: &State, k: &Kit, mobile: bool) -> El {
     let isolated = isolated_primary(s);
     let custom_vendors =
         api_editable && !isolated && (!primary || crate::capabilities::node_custom_vendors(s));
-    let machine_subscriptions = machine_cli_subscriptions(data);
     let clis = providers.as_slice();
     let cli_detail = |provider: &Value| {
         let console = provider["team_console"] == true;
@@ -485,6 +482,7 @@ fn listing(s: &State, k: &Kit, mobile: bool) -> El {
     };
     let unlisted = apis.iter().filter(|entry| !listed(entry)).count();
     apis.retain(listed);
+    apis.sort_by_key(|(saved, _)| saved.is_none());
     let adding = custom_vendors && open == "new";
     let cli = clis.iter().find(|p| p["id"] == open);
     let api = apis.iter().find(|entry| api_id(entry) == open);
@@ -501,31 +499,56 @@ fn listing(s: &State, k: &Kit, mobile: bool) -> El {
     }
     let mut sections = col().key("providers-list").w_full().gap(18.0);
     if !clis.is_empty() {
-        let mut cli_rows = Vec::with_capacity(clis.len());
-        for provider in clis {
-            let id = provider["id"].as_str().unwrap_or("").to_owned();
-            let usable = provider["installed"] == true;
+        let mut ordered: Vec<_> = clis.iter().collect();
+        ordered.sort_by_key(|p| {
+            let installed = p["installed"] == true;
+            let configured = p["signed_in"] == true || p["account"].is_string();
+            (!installed, !configured)
+        });
+        let mut cli_rows = Vec::with_capacity(ordered.len());
+        for provider in ordered {
+            let id = provider["id"].as_str().unwrap_or("");
             let current_job = job(provider);
             let failed = cli_job_failed(provider, current_job);
-            let ready = (!isolated || machine_subscriptions)
-                && usable
-                && if requires_confirmed_login(&id) {
-                    provider["signed_in"] == true
-                        && !current_job.is_some_and(|job| job["stage"] == "signing_in")
-                } else {
-                    provider["signed_in"] != false
-                };
-            let is_default = default_provider(s) == Some(id.as_str());
-            let subtitle = cli_list_subtitle(s, provider, current_job, failed, ready);
+            let is_default = default_provider(s) == Some(id);
+            let subtitle = cli_status(provider, current_job);
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            let subtitle = if supports_edge_limits(s, id)
+                && s.usage_edge_hidden.iter().any(|entry| entry == id)
+            {
+                format!("{subtitle} · {}", tr("侧边栏已隐藏"))
+            } else {
+                subtitle
+            };
+            let console = (provider["team_console"] == true)
+                .then(|| {
+                    vendors?
+                        .iter()
+                        .find(|v| v["id"] == vendor::OPENCODE_CONSOLE)
+                })
+                .flatten();
+            let badge = if is_default {
+                Some(default_badge(k))
+            } else {
+                console.and_then(|v| team_badge(s, k, v))
+            };
+            let models = console.unwrap_or(provider);
+            let count = (provider["installed"] == true
+                && choices::listed_models(models).next().is_some())
+            .then(|| choices::summary(s, models));
             cli_rows.push(list_row(
                 k,
                 format!("provider-toggle-{id}"),
-                &id,
-                provider["name"].as_str().unwrap_or(&id),
-                is_default.then(|| default_badge(k)),
-                subtitle.as_deref(),
+                id,
+                provider["name"].as_str().unwrap_or(id),
+                badge,
+                &subtitle,
                 failed,
-                status_mark(k, failed, ready),
+                count.map(|count| {
+                    text(count)
+                        .font(crate::theme::font(k, 12.0, 400.0))
+                        .color(k.c.text_muted)
+                }),
             ));
         }
         sections = sections.child(
@@ -561,42 +584,30 @@ fn listing(s: &State, k: &Kit, mobile: bool) -> El {
                 .or(saved)
                 .and_then(|v| v["name"].as_str())
                 .unwrap_or(&id));
-            let mark = if stale {
-                Some(
-                    rune::icon(&crate::view::icons::CIRCLE_ALERT, 13.0)
-                        .color(k.c.warning.fg)
-                        .role("status")
-                        .label(tr(vendor::STALE))
-                        .key(format!("vendor-stale-mark-{id}")),
-                )
-            } else {
-                status_mark(k, failed, saved.is_some())
-            };
-            let subtitle = if failed {
-                saved
-                    .and_then(|v| v["error"].as_str())
-                    .map(genmubot_client_core::i18n::t_server)
+            let subtitle = if let Some(error) = saved.and_then(vendor::error) {
+                error
             } else if stale {
-                Some(tr(vendor::STALE))
+                tr(vendor::STALE)
             } else if let Some(v) = saved {
-                let count = choices::listed_models(v).count();
-                if count > 0 {
-                    Some(format!("{count} {}", tr("个模型")))
-                } else {
-                    Some(tr("已连接"))
-                }
+                choices::summary(s, v)
             } else {
-                Some(tr("未配置"))
+                tr("未配置")
             };
             api_rows.push(list_row(
                 k,
                 format!("vendor-toggle-{id}"),
                 &id,
                 &name,
-                None,
-                subtitle.as_deref(),
+                saved.and_then(|v| team_badge(s, k, v)),
+                &subtitle,
                 failed,
-                mark,
+                stale.then(|| {
+                    rune::icon(&crate::view::icons::CIRCLE_ALERT, 13.0)
+                        .color(k.c.warning.fg)
+                        .role("status")
+                        .label(tr(vendor::STALE))
+                        .key(format!("vendor-stale-mark-{id}"))
+                }),
             ));
         }
         let mut api_section =
@@ -640,49 +651,58 @@ pub(super) fn section_heading(k: &Kit, title: &str, action: Option<El>) -> El {
     super::heading_with(k, title, action)
 }
 
-fn cli_list_subtitle(
-    s: &State,
-    provider: &Value,
-    job: Option<&Value>,
-    failed: bool,
-    ready: bool,
-) -> Option<String> {
+/// Only shared API catalogues have a team revision. CLI preferences and node-local
+/// API preferences remain local even when an administrator is signed in.
+fn shared_vendor(s: &State, p: &Value) -> bool {
+    s.providers_computer.is_none() && s.team().is_some() && p.get("team_revision").is_some()
+}
+
+fn team_badge(s: &State, k: &Kit, p: &Value) -> Option<El> {
+    (shared_vendor(s, p) && s.providers_data()["default_model"]["vendor"] == p["id"])
+        .then(|| crate::view::badge::badge(tr("团队默认"), crate::view::badge::Tone::Iris, k))
+}
+
+/// A CLI can offer models without having an account. Use one status on both surfaces.
+fn cli_status(provider: &Value, job: Option<&Value>) -> String {
     let id = provider["id"].as_str().unwrap_or("");
-    let stage = job.and_then(|j| j["stage"].as_str()).unwrap_or("");
-    match stage {
-        "installing" => return Some(tr("正在安装…")),
-        "upgrading" => return Some(tr("正在升级…")),
+    match job.and_then(|j| j["stage"].as_str()).unwrap_or("") {
+        "installing" => return tr("正在安装…"),
+        "upgrading" => return tr("正在升级…"),
         "signing_in" if job.is_some_and(|j| j["confirming"] == true) => {
-            return Some(tr("已提交，等 CLI 确认…"));
+            return tr("已提交，等 CLI 确认…");
         }
-        "signing_in" => return Some(tr("等你登录")),
-        "failed" if failed => {
-            return Some(
-                job.and_then(|j| j["error"].as_str())
-                    .filter(|e| !e.is_empty())
-                    .map(genmubot_client_core::i18n::t_server)
-                    .unwrap_or_else(|| tr("出错了")),
-            );
+        "signing_in" => return tr("等你登录"),
+        "failed" if cli_job_failed(provider, job) && !opencode_check_failed(provider, job) => {
+            return job
+                .and_then(|j| j["error"].as_str())
+                .filter(|e| !e.is_empty())
+                .map(genmubot_client_core::i18n::t_server)
+                .unwrap_or_else(|| tr("出错了"));
         }
         _ => {}
     }
     if provider["installed"] == false {
-        return Some(tr("未安装"));
+        return tr("未安装");
     }
-    if !ready {
-        return Some(tr("未登录"));
+    let account = provider["account"].as_str().filter(|a| !a.is_empty());
+    if provider["signed_in"] == true {
+        return match account {
+            Some(account) => format!("{} · {account}", tr("已登录")),
+            None if id == "opencode" && provider["team_console"] != true => tr("免费模型可用"),
+            None if id == "antigravity" => tr("可用"),
+            None => tr("已登录"),
+        };
     }
-    let base = provider["account"]
-        .as_str()
-        .filter(|a| !a.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| tr("已登录"));
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    if supports_edge_limits(s, id) && s.usage_edge_hidden.iter().any(|entry| entry == id) {
-        return Some(format!("{base} · {}", tr("侧边栏已隐藏")));
+    if id == "opencode"
+        && let Some(account) = account
+    {
+        return format!("{} · {account}", tr("已安装"));
     }
-    let _ = (s, id);
-    Some(base)
+    if provider["signed_in"] == false {
+        tr("未登录")
+    } else {
+        tr("已安装")
+    }
 }
 
 const ADD: &str = "vendor-add";
@@ -712,7 +732,7 @@ fn more_menu(s: &State, k: &Kit) -> Option<[El; 2]> {
         return None;
     }
     let data = s.providers_data();
-    let mut list = crate::view::menu::Menu::new(220.0);
+    let mut list = crate::view::menu::Menu::new(320.0);
     let mut has_items = false;
 
     if let Some(provider) = data["providers"]
@@ -813,6 +833,7 @@ fn more_menu(s: &State, k: &Kit) -> Option<[El; 2]> {
             .is_some_and(|items| items.iter().any(|p| p["id"] == open));
         let key_optional = vendor::is_key_optional_vendor(saved_vendor);
         let has_key = saved_vendor["has_key"] == true;
+        let unsaved = vendor::pending_changes(s, &id);
         if has_key
             && !key_optional
             && s.providers_computer.is_none()
@@ -829,7 +850,7 @@ fn more_menu(s: &State, k: &Kit) -> Option<[El; 2]> {
                         vendor::open_sync(s, &vid);
                     },
                 )
-                .disabled(locked(s));
+                .disabled(locked(s) || unsaved);
             has_items = true;
         }
         if let Some(computer) = s
@@ -844,6 +865,13 @@ fn more_menu(s: &State, k: &Kit) -> Option<[El; 2]> {
                     tr("重新同步"),
                     move |s: &mut State| {
                         close_more_menu(s);
+                        if locked(s)
+                            || vendor::pending_changes(s, &vid)
+                            || s.providers_computer.as_ref() != Some(&computer)
+                        {
+                            return;
+                        }
+                        s.edits.remove(&format!("vendor-sync-done-{vid}"));
                         s.dispatch(Action::ProviderOperation {
                             id: vid.clone(),
                             operation: "sync-key".into(),
@@ -852,8 +880,11 @@ fn more_menu(s: &State, k: &Kit) -> Option<[El; 2]> {
                         });
                     },
                 )
-                .disabled(locked(s));
+                .disabled(locked(s) || unsaved);
             has_items = true;
+        }
+        if has_items && unsaved {
+            list = list.detail(tr(vendor::SAVE_FIRST));
         }
         if has_items {
             list = list.sep();
@@ -896,9 +927,10 @@ fn add_menu(s: &State, k: &Kit) -> Option<[El; 2]> {
     let data = s.providers_data();
     let (unlisted, custom) = unlisted_vendors(s, data);
     let open = |id: String| {
-        move |s: &mut State| {
+        move |s: &mut State, tx: &mut rune::Tx| {
             crate::view::toggle_select(s, ADD);
             s.edits.insert("providers-open".into(), TextEdit::new(&id));
+            tx.instant();
         }
     };
     let mut list = crate::view::menu::Menu::new(368.0);
@@ -906,11 +938,11 @@ fn add_menu(s: &State, k: &Kit) -> Option<[El; 2]> {
         let id = preset["id"].as_str().unwrap_or_default();
         let name = tr(preset["name"].as_str().unwrap_or(id));
         list = list
-            .item(format!("vendor-add-{id}"), name, open(id.to_owned()))
+            .item_tx(format!("vendor-add-{id}"), name, open(id.to_owned()))
             .lead(brands::mark(id, k));
     }
     if custom {
-        list = list.item("vendor-add-new", tr("自定义"), open("new".into()));
+        list = list.item_tx("vendor-add-new", tr("自定义"), open("new".into()));
     }
     Some(crate::view::hung_menu(s, k, ADD, &tr("添加"), list, 176.0))
 }
@@ -940,8 +972,7 @@ fn unlisted_vendors<'a>(s: &State, data: &'a Value) -> (Vec<&'a Value>, bool) {
     (unlisted, custom)
 }
 
-/// A full-width inset list row (BoltAI / macOS System Settings style) with brand icon,
-/// title + optional default pill, quiet subtitle, status dot, and trailing disclosure chevron.
+/// Keep the status next to the name instead of at the far edge of a wide pane.
 #[allow(clippy::too_many_arguments)]
 fn list_row(
     k: &Kit,
@@ -949,19 +980,11 @@ fn list_row(
     id: &str,
     name: &str,
     badge: Option<El>,
-    subtitle: Option<&str>,
+    subtitle: &str,
     failed: bool,
-    status: Option<El>,
+    detail: Option<El>,
 ) -> El {
     let pid = id.to_owned();
-    let chip = row()
-        .size(30.0, 30.0)
-        .min_w(30.0)
-        .center()
-        .radius(crate::theme::radius::MD)
-        .fill(crate::theme::tint(k))
-        .border(0.5, crate::theme::separator(k))
-        .child(brands::mark_at(id, k, 16.0));
     let title_row = row()
         .w_full()
         .gap(6.0)
@@ -971,33 +994,39 @@ fn list_row(
                 .font(crate::theme::font(k, 14.0, 500.0))
                 .color(k.c.text_base)
                 .truncate()
+                .min_w(0.0)
                 .shrink(),
         )
         .children(badge);
-    let copy = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(2.0)
-        .child(title_row)
-        .children(subtitle.filter(|s| !s.is_empty()).map(|s| {
-            text(s.to_owned())
-                .font(crate::theme::font(k, 12.0, 400.0))
-                .color(if failed {
-                    crate::theme::danger(k)
-                } else {
-                    k.c.text_muted
-                })
-                .truncate()
-        }));
+    let copy = col().grow(1.0).min_w(0.0).gap(2.0).child(title_row).child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .child(
+                text(subtitle.to_owned())
+                    .font(crate::theme::font(k, 12.0, 400.0))
+                    .color(if failed {
+                        crate::theme::danger(k)
+                    } else {
+                        k.c.text_muted
+                    })
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            )
+            .children(detail),
+    );
     let line = row()
         .key(key)
         .role("button")
         .label(name.to_owned())
         .focusable(true)
         .w_full()
-        .min_h(52.0)
+        .min_h(48.0)
         .px(14.0)
-        .py(10.0)
+        .py(8.0)
         .gap(12.0)
         .center_y()
         .hover(crate::theme::hover_fill(k))
@@ -1006,9 +1035,8 @@ fn list_row(
             s.edits.insert("providers-open".into(), TextEdit::new(&pid));
             tx.instant();
         })
-        .child(chip)
+        .child(brands::mark_at(id, k, 20.0))
         .child(copy)
-        .children(status)
         .child(
             rune::icon(&crate::view::icons::CHEVRON_RIGHT, 14.0)
                 .color(k.c.text_faint)
@@ -1017,103 +1045,63 @@ fn list_row(
     crate::theme::focus_ring(k, line, crate::theme::radius::SM)
 }
 
-/// A subtle green readiness dot when ready, crimson alert when failed, quiet when unconfigured.
-fn status_mark(k: &Kit, failed: bool, ready: bool) -> Option<El> {
-    if failed {
-        return Some(
-            rune::icon(&crate::view::icons::CIRCLE_ALERT, 13.0)
-                .color(crate::theme::danger(k))
-                .role("status")
-                .label(tr("出错了")),
-        );
-    }
-    if ready {
-        return Some(
-            el().size(7.0, 7.0)
-                .radius(crate::theme::radius::PILL)
-                .fill(crate::theme::status(k.dark, crate::theme::Kind::Success).fill)
-                .role("status")
-                .label(tr("可用")),
-        );
-    }
-    None
-}
-
-/// The chosen provider's calm top identity row inside its primary card: brand icon tile,
-/// title + optional default badge, quiet status line, and at most one primary action + `⋯`.
-#[allow(clippy::too_many_arguments)]
+/// The provider name is already in the navigation header. Give its actions a second
+/// line if they would squeeze the status into a few letters.
 fn head(
     k: &Kit,
     mark: &str,
-    name: &str,
     default: Option<El>,
-    status_dot: Option<rune::Color>,
-    subtitle: Option<&str>,
+    subtitle: &str,
     failed: bool,
     tail: Vec<El>,
 ) -> El {
-    let subtitle = subtitle.filter(|s| !s.is_empty()).map(|s| {
-        row()
-            .w_full()
-            .gap(6.0)
-            .center_y()
-            .children(status_dot.map(|color| {
-                el().size(7.0, 7.0)
-                    .min_w(7.0)
-                    .radius(crate::theme::radius::PILL)
-                    .fill(color)
-                    .a11y_hidden()
-            }))
-            .child(
-                text(s.to_owned())
-                    .font(crate::theme::font(k, 12.0, 400.0))
-                    .color(if failed {
-                        crate::theme::danger(k)
-                    } else {
-                        k.c.text_muted
-                    })
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .wrap_anywhere(),
-            )
-    });
-    let title_row = row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .flex_wrap()
-        .child(
-            text(name)
-                .role("heading")
-                .font(crate::theme::font(k, 15.0, 600.0))
-                .color(k.c.text_base)
-                .max_lines(1)
-                .shrink(),
-        )
-        .children(default);
-    let copy = col()
+    let status = row()
         .grow(1.0)
-        .min_w(0.0)
-        .gap(3.0)
-        .child(title_row)
-        .children(subtitle);
-    let badge = row()
-        .size(38.0, 38.0)
-        .min_w(38.0)
-        .center()
-        .radius(crate::theme::radius::LG)
-        .fill(crate::theme::tint(k))
-        .border(0.5, crate::theme::separator(k))
-        .child(brands::mark_at(mark, k, 20.0));
+        .min_w(116.0)
+        .gap(10.0)
+        .center_y()
+        .child(brands::mark_at(mark, k, 20.0))
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    text(subtitle.to_owned())
+                        .role("status")
+                        .font(crate::theme::font(k, 13.0, 500.0))
+                        .color(if failed {
+                            crate::theme::danger(k)
+                        } else {
+                            k.c.text_base
+                        })
+                        .wrap_anywhere()
+                        .min_w(0.0)
+                        .shrink(),
+                )
+                .children(default),
+        );
     row()
         .w_full()
         .px(16.0)
-        .py(14.0)
-        .gap(12.0)
+        .py(10.0)
+        .gap(8.0)
+        .flex_wrap()
         .center_y()
-        .child(badge)
-        .child(copy)
-        .children((!tail.is_empty()).then(|| row().gap(8.0).center_y().children(tail)))
+        .justify_end()
+        .child(status)
+        .children((!tail.is_empty()).then(|| {
+            row()
+                .gap(8.0)
+                .flex_wrap()
+                .justify_end()
+                .center_y()
+                .min_w(0.0)
+                .shrink()
+                .children(tail)
+        }))
 }
 
 fn caption(line: &str, k: &Kit) -> El {
@@ -1457,6 +1445,14 @@ fn cli_job_failed(provider: &Value, job: Option<&Value>) -> bool {
     })
 }
 
+/// OpenCode can report a failed free-model check alongside a working Console account.
+fn opencode_check_failed(provider: &Value, job: Option<&Value>) -> bool {
+    provider["id"] == "opencode"
+        && provider["installed"] == true
+        && provider["team_console"] != true
+        && job.is_some_and(|job| job["stage"] == "failed" && job["error"].is_string())
+}
+
 fn cli_row(s: &State, k: &Kit, provider: &Value, job: Option<&Value>, wide: bool) -> El {
     let id = provider["id"].as_str().unwrap_or("");
     // Whether Bots may run it (`enabled`) is the model menu's to say, not this page's.
@@ -1471,55 +1467,9 @@ fn cli_row(s: &State, k: &Kit, provider: &Value, job: Option<&Value>, wide: bool
     let needs_key = opencode && provider["account"].is_null();
     let key_open =
         can_configure && needs_key && usable && !active && s.edits.contains_key(OPENCODE_KEY);
-    let free_check_failed = can_configure && opencode && usable && stage == "failed";
+    let free_check_failed = opencode_check_failed(provider, job);
     let failed = cli_job_failed(provider, job);
-    let (status_dot, subtitle) = match stage {
-        "installing" => (Some(k.c.text_accent), Some(tr("正在安装…"))),
-        "upgrading" => (Some(k.c.text_accent), Some(tr("正在升级…"))),
-        "signing_in" if job.is_some_and(|job| job["confirming"] == true) => {
-            (Some(k.c.text_accent), Some(tr("已提交，等 CLI 确认…")))
-        }
-        "signing_in" => (Some(k.c.text_accent), Some(tr("等你登录"))),
-        "failed" if failed && !free_check_failed => (
-            Some(crate::theme::danger(k)),
-            Some(
-                job.and_then(|j| j["error"].as_str())
-                    .filter(|e| !e.is_empty())
-                    .map(genmubot_client_core::i18n::t_server)
-                    .unwrap_or_else(|| tr("出错了")),
-            ),
-        ),
-        _ if provider["installed"] == false => (None, Some(tr("未安装"))),
-        _ if !can_configure && provider["signed_in"] == false => {
-            (Some(k.c.warning.fg), Some(tr("未登录")))
-        }
-        // OpenCode's model readiness and its Console account are separate.
-        _ if can_configure && (needs_key || (!opencode && provider["signed_in"] == false)) => {
-            (Some(k.c.warning.fg), Some(tr("未登录")))
-        }
-        // Antigravity only reports model availability unless an account session is confirmed.
-        _ if id == "antigravity"
-            && provider["signed_in"] == true
-            && provider["account"].as_str().is_none() =>
-        {
-            (
-                Some(crate::theme::status(k.dark, crate::theme::Kind::Success).fill),
-                Some(tr("可用")),
-            )
-        }
-        _ => match (provider["signed_in"] == true, provider["account"].as_str()) {
-            (true, Some(account)) => (
-                Some(crate::theme::status(k.dark, crate::theme::Kind::Success).fill),
-                Some(format!("{} · {account}", tr("已登录"))),
-            ),
-            (true, None) => (
-                Some(crate::theme::status(k.dark, crate::theme::Kind::Success).fill),
-                Some(tr("已登录")),
-            ),
-            (false, Some(account)) => (None, Some(format!("{} · {account}", tr("已安装")))),
-            (false, None) => (None, Some(tr("已安装"))),
-        },
-    };
+    let subtitle = cli_status(provider, job);
     let mut actions = Vec::new();
     let target = id.to_owned();
     if active {
@@ -1552,10 +1502,16 @@ fn cli_row(s: &State, k: &Kit, provider: &Value, job: Option<&Value>, wide: bool
                 ));
             }
             if needs_key {
-                actions.push(primary(s, k, "provider-login-opencode", "登录", |s| {
-                    s.edits
-                        .insert(OPENCODE_KEY.into(), TextEdit::new("").secure());
-                }));
+                actions.push(primary(
+                    s,
+                    k,
+                    "provider-login-opencode",
+                    "登录 Console",
+                    |s| {
+                        s.edits
+                            .insert(OPENCODE_KEY.into(), TextEdit::new("").secure());
+                    },
+                ));
             }
         }
     } else if can_configure
@@ -1608,17 +1564,14 @@ fn cli_row(s: &State, k: &Kit, provider: &Value, job: Option<&Value>, wide: bool
     if failed_output.is_some() || can_logout || can_uninstall {
         actions.push(more_trigger(k));
     }
-    let name = provider["name"].as_str().unwrap_or(id).to_owned();
     let reason = provider["unavailable_reason"]
         .as_str()
         .filter(|reason| !reason.is_empty());
     let mut hero_rows = vec![head(
         k,
         id,
-        &name,
         is_default.then(|| default_badge(k)),
-        status_dot,
-        subtitle.as_deref(),
+        &subtitle,
         failed && !free_check_failed,
         actions,
     )];
@@ -2473,7 +2426,7 @@ mod tests {
         assert!(!has_text(&rt, "获取 API Key"));
         assert!(rt.find("vendor-sync-lmstudio").is_none());
         assert!(has_text(&rt, "刷新模型"));
-        assert!(has_text(&rt, "1 个模型"));
+        assert!(has_text(&rt, "已显示 1 / 1"));
 
         // Brand marks for ollama and lmstudio render custom icons.
         let k = crate::theme::kit(false);

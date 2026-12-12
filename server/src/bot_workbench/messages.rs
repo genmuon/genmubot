@@ -552,7 +552,7 @@ pub fn enqueue_approval_result(
     previous: &str,
     room: Option<(&str, i64)>,
 ) -> Result<String, ApiError> {
-    let model = mentions::for_task(c, previous)
+    let model = mentions::for_run(a, c, previous)
         .map_err(bad)?
         .and_then(mentions::Mentions::into_model_only);
     let payload = model.map_or_else(
@@ -886,10 +886,14 @@ async fn send_as(
             }
             if mentions.has_run_options() {
                 if mentions.picks_model() {
-                    // A member's turn uses the server catalogue even when admin turns use a desk.
+                    if member {
+                        return Err(ApiError(
+                            StatusCode::FORBIDDEN,
+                            "只有管理员能更改团队 Bot 的模型".into(),
+                        ));
+                    }
                     if a.hooks.policy().company_models(&a)
-                        && (member
-                            || !a.hooks.policy().shared(&a)
+                        && (!a.hooks.policy().shared(&a)
                             || a.hooks.execution().chosen(&a, &tx, &bot_id).is_none())
                     {
                         a.hooks
@@ -902,11 +906,6 @@ async fn send_as(
                                 Some(mentions),
                             )
                             .map_err(bad)?;
-                    } else if member {
-                        return Err(ApiError(
-                            StatusCode::FORBIDDEN,
-                            providers::COMPANY_MODEL_REQUIRED.into(),
-                        ));
                     } else {
                         let provider = bot["provider"].as_str().unwrap_or_default();
                         let mut choice = threads::choice(&a, &tx, &bot_id, &m.thread);

@@ -2,7 +2,7 @@ use super::super::menu::Menu;
 use super::{action, note, tr};
 use crate::composition::models;
 use crate::model::{
-    Action, ModelChangeStatus, ModelTarget, NODE_API_UPGRADE, State,
+    Action, CatalogueRead, ModelChangeStatus, ModelTarget, NODE_API_UPGRADE, State,
     node_catalogue_needs_api_upgrade,
 };
 use crate::theme::FocusHalo as _;
@@ -129,14 +129,16 @@ fn history(s: &State, k: &Kit) -> El {
 }
 
 const OLDER: &str = "about-history-older";
+const MODEL_SEARCH: &str = "chat-model-search";
 
 #[derive(Default)]
 pub(crate) struct ModelMenuState {
     pub(crate) target: Option<String>,
     expanded: Option<String>,
+    revealed: bool,
     effort_preview: Option<usize>,
     /// A Bot-wide model choice waiting for confirmation: its name and the change.
-    pub(in crate::view) asked: Option<(String, Value)>,
+    pub(crate) asked: Option<(String, Value)>,
     /// The level last let go at, written and not yet back on the Bot.
     effort_pending: Option<usize>,
 }
@@ -656,6 +658,7 @@ pub(in crate::view) fn model_chips(s: &State, k: &Kit, narrow: bool) -> El {
         });
         let id = id.to_owned();
         chips = chips.child(chip.on_press(move |s: &mut State| {
+            s.edits.remove(MODEL_SEARCH);
             s.model_menu = ModelMenuState {
                 target: Some(id.clone()),
                 ..Default::default()
@@ -669,8 +672,8 @@ pub(in crate::view) fn model_chips(s: &State, k: &Kit, narrow: bool) -> El {
 }
 
 fn write_model(s: &mut State, id: &str, body: &Value) -> bool {
-    let Some(bot) =
-        model_target(s, s.model_menu.target.as_deref()).filter(|bot| s.ready && bot["id"] == id)
+    let Some(bot) = model_target(s, s.model_menu.target.as_deref())
+        .filter(|bot| s.ready && bot["id"] == id && !s.stale_chat_models(id))
     else {
         return false;
     };
@@ -734,6 +737,7 @@ pub(crate) fn chat_model_node_changed(s: &mut State, bot: &str) {
     s.pending_composer_speeds
         .retain(|target, _| target.bot != bot);
     if s.model_menu.target.as_deref() == Some(bot) {
+        s.edits.remove(MODEL_SEARCH);
         s.model_menu = ModelMenuState {
             target: Some(bot.to_owned()),
             ..Default::default()
@@ -775,7 +779,7 @@ pub(crate) fn composer_catalogue_paths(s: &State) -> Vec<String> {
 /// A single step in the cycle, including where it will be saved.
 fn speed_step(s: &State, id: &str) -> Option<(usize, String, ModelTarget, Action)> {
     let bot = model_target(s, Some(id))?;
-    if bot["shown_company_model"]["available"] == false {
+    if bot["shown_company_model"]["available"] == false || s.stale_chat_models(id) {
         return None;
     }
     let groups = catalogue(s, &bot, s.catalogue(Some(id)));
@@ -1035,16 +1039,55 @@ fn model_list(
     k: &Kit,
     groups: &[Value],
     expanded: Option<&str>,
+    query: &str,
     mut option: impl FnMut(&Value, &Value) -> El,
 ) -> (El, usize) {
     use super::super::menu::line;
-    let mut list = col().key("model-list").w_full();
+    let mut list = col().key("model-list").w_full().instant_changes();
     let mut rows = 0;
     for group in groups {
         let Some(key) = group["key"].as_str() else {
             continue;
         };
         let name = group["name"].as_str().unwrap_or(key);
+        let items = group["rows"].as_array().map_or(&[][..], Vec::as_slice);
+        if !query.is_empty() {
+            // Show every matching source together without changing the user's expanded group.
+            let source_matches =
+                name.to_lowercase().contains(query) || key.to_lowercase().contains(query);
+            let mut matches = items
+                .iter()
+                .filter(|item| {
+                    source_matches
+                        || ["id", "name"].iter().any(|field| {
+                            item[*field]
+                                .as_str()
+                                .is_some_and(|s| s.to_lowercase().contains(query))
+                        })
+                })
+                .peekable();
+            if group["unavailable"].is_string() || matches.peek().is_none() {
+                continue;
+            }
+            rows += 1;
+            list = list.child(
+                row()
+                    .h(28.0)
+                    .center_y()
+                    .gap(8.0)
+                    .px(8.0)
+                    .key(format!("model-source-{key}"))
+                    .child(super::providers::brands::mark(key, k))
+                    .child(note(name, k).truncate().min_w(0.0).grow(1.0)),
+            );
+            let mut options = col().role("radiogroup").label(name).w_full();
+            for item in matches {
+                rows += 1;
+                options = options.child(option(group, item).pl(30.0));
+            }
+            list = list.child(options);
+            continue;
+        }
         // An engine this Bot can't run: greyed out, the reason on hover, never opened.
         if let Some(reason) = group["unavailable"].as_str() {
             rows += 1;
@@ -1074,34 +1117,45 @@ fn model_list(
             &super::super::icons::CHEVRON_RIGHT
         };
         rows += 1;
-        list = list.child(
-            line(
-                k,
-                format!("model-source-{key}"),
-                name.to_owned(),
-                Some(super::providers::brands::mark(key, k)),
-                Some(icon(chevron, 16.0).color(k.c.text_muted)),
-                false,
-                None,
-                false,
-            )
-            .role("button")
-            .expanded(open)
-            .on_press(move |s: &mut State| s.model_menu.expanded = Some(next.clone())),
-        );
+        let header = line(
+            k,
+            format!("model-source-{key}"),
+            name.to_owned(),
+            Some(super::providers::brands::mark(key, k)),
+            Some(icon(chevron, 16.0).color(k.c.text_muted)),
+            false,
+            None,
+            false,
+        )
+        .role("button")
+        .expanded(open)
+        .on_press(move |s: &mut State| s.model_menu.expanded = Some(next.clone()));
         if open {
+            // Keep keyboard focus off the search field until it is tapped. Long lists keep
+            // the source in sight as the current selection scrolls into view.
+            let header = header.autofocus();
+            let header = if items.len() > 12 {
+                header.fill(k.c.page).sticky_top(0.0)
+            } else {
+                header
+            };
             let mut options = col().role("radiogroup").label(name).w_full();
-            for item in group["rows"].as_array().into_iter().flatten() {
+            for item in items {
                 rows += 1;
                 options = options.child(option(group, item).pl(30.0));
             }
-            list = list.child(options);
+            list = list.child(col().w_full().child(header).child(options));
+        } else {
+            list = list.child(header);
         }
     }
     (list, rows)
 }
 
 fn select_model(s: &mut State, id: &str, body: &Value, ask: Option<&str>) {
+    if s.stale_chat_models(id) {
+        return;
+    }
     if let Some(name) = ask {
         s.model_menu.asked = Some((name.to_owned(), body.clone()));
     } else {
@@ -1118,14 +1172,21 @@ pub(in crate::view) fn model_menu(s: &State, k: &Kit) -> Menu {
     };
     let id = bot["id"].as_str().unwrap_or("");
     let data = s.catalogue(Some(id));
+    let path = s.providers_path(Some(id));
+    let read = s.chat_model_reads.get(&path);
+    let stale = read.is_some_and(CatalogueRead::stale);
+    let pending = matches!(read, Some(CatalogueRead::Pending { .. }));
     let company = data["company"] == true;
     let shared = bot["team"].is_object();
     let chosen = &bot["shown_company_model"];
     let status = s.model_change_status(id);
     let in_tab = !company && tab_of(s, &bot).is_some();
     let recover = in_tab && s.node_model_unavailable(id);
-    let blocked =
-        !s.ready || s.computer_move_pending(id) || (in_tab && s.bot_model_save_pending(id));
+    let blocked = stale
+        || !s.ready
+        || s.computer_move_pending(id)
+        || (in_tab && s.bot_model_save_pending(id))
+        || (company && matches!(status, Some(ModelChangeStatus::Saving(_))));
     if let Some((name, body)) = s.model_menu.asked.clone().filter(|_| shared || recover) {
         let title = genmubot_client_core::i18n::t("换成 {0}？", &[&name]);
         let (details, cancel_key, confirm_key) = if shared {
@@ -1248,10 +1309,11 @@ pub(in crate::view) fn model_menu(s: &State, k: &Kit) -> Menu {
         );
         fixed += height + 4.0;
     }
-    if recover
-        || current["unavailable"] == true
-        || chosen["available"] == false
-        || missing_node_model(&bot, data, &groups)
+    if !(stale || company && groups.is_empty())
+        && (recover
+            || current["unavailable"] == true
+            || chosen["available"] == false
+            || missing_node_model(&bot, data, &groups))
     {
         menu = menu.raw(
             note(
@@ -1287,35 +1349,129 @@ pub(in crate::view) fn model_menu(s: &State, k: &Kit) -> Menu {
         );
         fixed += height + 4.0;
     }
-    if company {
-        let default = &data["default_model"];
-        let default_name = groups
-            .iter()
-            .find(|group| group["vendor"] == default["vendor"])
-            .and_then(|group| group["rows"].as_array())
-            .and_then(|rows| rows.iter().find(|row| row["id"] == default["model"]))
-            .and_then(|row| row["name"].as_str());
-        let follow = default_name.map_or_else(
-            || tr("跟随团队默认"),
-            |name| genmubot_client_core::i18n::t("跟随团队默认 · {0}", &[name]),
+    if stale || groups.is_empty() {
+        let retry = action(
+            k,
+            "load-models",
+            if pending {
+                "正在读取模型供应商…"
+            } else if stale {
+                "重试"
+            } else if company {
+                "刷新模型"
+            } else {
+                "读取模型"
+            },
+            !s.ready || s.busy || pending,
+            |s| {
+                let path = s.providers_path(s.model_menu.target.as_deref());
+                s.read_chat_models(path, true);
+            },
         );
-        let following = chosen["follows_team"] == true;
-        let ask = (shared && (!following || status.is_some())).then(|| follow.clone());
-        let id = id.to_owned();
-        menu = menu
-            .item("model-follow-company", follow, move |s| {
-                select_model(s, &id, &json!({"model":null}), ask.as_deref());
-            })
-            .checked(following)
-            .disabled(blocked || (following && status.is_none()));
-        fixed += 32.0;
+        let mut controls = row().w_full().center_y().gap(8.0).px(8.0);
+        if let Some(CatalogueRead::Failed(error)) = read {
+            controls = controls.child(
+                note("刷新失败", k)
+                    .color(crate::theme::danger(k))
+                    .role("alert")
+                    .help(error.clone())
+                    .key("model-node-read-error")
+                    .grow(1.0)
+                    .min_w(0.0),
+            );
+        } else if company && !pending {
+            controls = controls.child(
+                note("团队暂无可用模型", k)
+                    .role("status")
+                    .key("model-company-empty")
+                    .grow(1.0)
+                    .min_w(0.0),
+            );
+        }
+        menu = menu.raw(controls.child(retry), 288.0, 44.0);
+        fixed += 48.0;
+    }
+    let searchable = groups
+        .iter()
+        .filter(|g| g["unavailable"].is_null())
+        .filter_map(|g| g["rows"].as_array())
+        .map(Vec::len)
+        .sum::<usize>()
+        > 12;
+    let query = if searchable {
+        let search =
+            super::search_well_with(s, k, MODEL_SEARCH, "搜索模型", Vec::new(), |input| {
+                input.on_change(|s: &mut State, tx| {
+                    s.model_menu.revealed = false;
+                    tx.scroll_to_instant("model-list", 0.0, 0.0);
+                    tx.instant();
+                })
+            });
+        menu = menu.raw(
+            col().w_full().padding(4.0).child(search),
+            288.0,
+            super::TOOLBAR + 8.0,
+        );
+        fixed += super::TOOLBAR + 12.0;
+        s.edits
+            .get(MODEL_SEARCH)
+            .map_or_else(String::new, |edit| edit.text.trim().to_lowercase())
+    } else {
+        String::new()
+    };
+    // No thread row means inheritance. An explicit null follows the team directly
+    // even if the Bot's own default is later changed.
+    let scoped = company && company_thread(s, &bot).is_some();
+    let base = &bot["company_model"];
+    let matching_name = |choice: &Value| {
+        groups
+            .iter()
+            .find(|group| group["vendor"] == choice["vendor"])
+            .and_then(|group| group["rows"].as_array())
+            .and_then(|rows| rows.iter().find(|row| row["id"] == choice["model"]))
+            .and_then(|row| row["name"].as_str())
+    };
+    let inherited_name = scoped
+        .then(|| matching_name(base))
+        .flatten()
+        .filter(|_| base["available"] == true && chosen["overridden"].is_boolean());
+    let inherited = inherited_name.is_some() && chosen["overridden"] == false;
+    if company && !groups.is_empty() && query.is_empty() {
+        if scoped {
+            menu = menu.raw(heading(k, "当前对话", None).px(8.0), 288.0, 24.0);
+            fixed += 28.0;
+        }
+        if let Some(name) = inherited_name {
+            let id = id.to_owned();
+            let follow = genmubot_client_core::i18n::t("跟随 Bot 默认 · {0}", &[name]);
+            menu = menu
+                .item("model-inherit-bot", follow, move |s| {
+                    write_model(s, &id, &json!({"inherit":true}));
+                })
+                .checked(inherited)
+                .disabled(blocked || (inherited && status.is_none()));
+            fixed += 32.0;
+        }
+        if let Some(name) = matching_name(&data["default_model"]) {
+            let follow = genmubot_client_core::i18n::t("跟随团队默认 · {0}", &[name]);
+            let following = !inherited && chosen["follows_team"] == true;
+            let ask = (shared && (!following || status.is_some())).then(|| follow.clone());
+            let id = id.to_owned();
+            menu = menu
+                .item("model-follow-company", follow, move |s| {
+                    select_model(s, &id, &json!({"model":null}), ask.as_deref());
+                })
+                .checked(following)
+                .disabled(blocked || (following && status.is_none()));
+            fixed += 32.0;
+        }
     }
     let choice_base = if recover {
         s.bots.iter().find(|row| row["id"] == id).unwrap_or(&bot)
     } else {
         &bot
     };
-    let (list, rows) = model_list(k, &groups, open, |group, item| {
+    let (list, rows) = model_list(k, &groups, open, &query, |group, item| {
         let key = group["key"].as_str().unwrap_or("");
         let mid = item["id"].as_str().unwrap_or("default");
         let name = item["name"].as_str().unwrap_or(mid);
@@ -1323,8 +1479,14 @@ pub(in crate::view) fn model_menu(s: &State, k: &Kit) -> Menu {
             Some(effort) => format!("{name} · {}", effort_name(Some(effort))),
             None => name.to_owned(),
         };
+        let display = if item["id"].is_null() && name != tr("默认") {
+            genmubot_client_core::i18n::t("跟随首选 · {0}", &[&display])
+        } else {
+            display
+        };
         let here = models::same_source(&bot, group);
         let picked = here
+            && !inherited
             && current["id"] == item["id"]
             && (!company || (chosen["follows_team"] != true && chosen["available"] != false));
         let body = if company {
@@ -1345,16 +1507,20 @@ pub(in crate::view) fn model_menu(s: &State, k: &Kit) -> Menu {
         } else {
             format!("model-{key}-{mid}")
         };
-        let tag = (item["id"].is_null() && name != tr("默认")).then(|| {
-            text(tr("默认"))
-                .font(crate::theme::font(k, 12.0, 400.0))
-                .color(k.c.text_muted)
-        });
         let id = id.to_owned();
         let ask = (recover || (shared && (!picked || status.is_some()))).then(|| display.clone());
-        let option = line(k, key, display, None, tag, false, Some(picked), false).role("radio");
+        let mut option =
+            line(k, &key, display, None, None, false, Some(picked), false).role("radio");
+        if picked && query.is_empty() && !s.model_menu.revealed {
+            option = option.on_layout_tx(move |s: &mut State, _, tx| {
+                if !s.model_menu.revealed {
+                    s.model_menu.revealed = true;
+                    tx.scroll_center_in_instant("model-list", key.clone());
+                }
+            });
+        }
         if off {
-            option.disabled(true).opacity(0.45)
+            option.disabled(true).focusable(false).opacity(0.45)
         } else if company && picked && status.is_none() {
             option.disabled(true)
         } else {
@@ -1365,57 +1531,25 @@ pub(in crate::view) fn model_menu(s: &State, k: &Kit) -> Menu {
             })
         }
     });
-    let mut tail = Vec::new();
-    if groups.is_empty() {
-        let path = s.providers_path(Some(id));
-        if let Some(crate::model::CatalogueRead::Failed(error)) = s.chat_model_reads.get(&path) {
-            let style = crate::theme::font(k, 12.0, 400.0).lh(crate::theme::line(k, 16.8));
-            let (_, height) = rune::text::measure(error, &[], style, Some(270.0));
-            tail.push((
-                text(error.clone())
-                    .font(style)
-                    .color(crate::theme::danger(k))
-                    .wrap_anywhere()
-                    .padding(8.0)
-                    .role("alert")
-                    .key("model-node-read-error"),
-                height.max(20.0) + 16.0,
-            ));
-        }
-        let pending = matches!(
-            s.chat_model_reads.get(&path),
-            Some(crate::model::CatalogueRead::Pending(_))
-        );
-        tail.push((
-            action(
-                k,
-                "load-models",
-                if pending {
-                    "正在读取模型供应商…"
-                } else {
-                    "读取模型"
-                },
-                !s.ready || s.busy || pending,
-                |s| {
-                    let path = s.providers_path(s.model_menu.target.as_deref());
-                    s.read_chat_models(path, true);
-                },
-            ),
-            36.0,
-        ));
-    }
-    tail.extend(tuning_controls(s, k, &bot, &groups, &current));
-    let manage = !s.fixture && s.moves_bots() && !company;
-    let bot_default = company && company_thread(s, &bot).is_some() && chosen["available"] == true;
-    let inherit = company && !shared && chosen["overridden"] == true;
+    let tail = tuning_controls(s, k, &bot, &groups, &current);
+    let manage = !s.fixture && s.moves_bots() && (!company || groups.is_empty());
+    let bot_default = scoped
+        && !stale
+        && query.is_empty()
+        && chosen["available"] == true
+        && !inherited
+        && matching_name(chosen).is_some()
+        && !matches!(status, Some(ModelChangeStatus::Saving(_)))
+        && ["vendor", "model", "follows_team", "effort", "speed"]
+            .iter()
+            .any(|key| base[*key] != chosen[*key]);
     let others = tail.iter().map(|(_, h)| h + 4.0).sum::<f32>()
-        + 32.0
-            * [manage, bot_default, inherit]
-                .into_iter()
-                .filter(|row| *row)
-                .count() as f32;
+        + if manage { 32.0 } else { 0.0 }
+        + if bot_default { 43.0 } else { 0.0 };
     if rows > 0 {
-        let height = (rows as f32 * 28.0).min((480.0 - fixed - others).max(28.0));
+        // Never open on a partial row next to the search field.
+        let capacity = ((480.0 - fixed - others) / 28.0).floor().max(1.0) as usize;
+        let height = rows.min(capacity) as f32 * 28.0;
         menu = menu.raw(
             crate::view::parts::scrollbar(
                 k,
@@ -1425,6 +1559,12 @@ pub(in crate::view) fn model_menu(s: &State, k: &Kit) -> Menu {
             ),
             288.0,
             height,
+        );
+    } else if !query.is_empty() {
+        menu = menu.raw(
+            note("无匹配", k).key("model-search-empty").padding(8.0),
+            288.0,
+            36.0,
         );
     }
     for (content, h) in tail {
@@ -1440,16 +1580,9 @@ pub(in crate::view) fn model_menu(s: &State, k: &Kit) -> Menu {
             json!({"thread":null,"model":model,"effort":chosen["effort"],"speed":chosen["speed"]});
         let id = id.to_owned();
         menu = menu
+            .sep()
             .item("model-set-bot-default", tr("设为 Bot 默认"), move |s| {
                 write_model(s, &id, &request);
-            })
-            .disabled(blocked);
-    }
-    if inherit {
-        let id = id.to_owned();
-        menu = menu
-            .item("model-inherit-bot", tr("恢复 Bot 默认"), move |s| {
-                write_model(s, &id, &json!({"inherit":true}));
             })
             .disabled(blocked);
     }
@@ -1476,7 +1609,7 @@ fn tuning_controls(
     current: &Value,
 ) -> Vec<(El, f32)> {
     let id = bot["id"].as_str().unwrap_or_default();
-    let blocked = !s.ready || s.model_change_status(id).is_some();
+    let blocked = !s.ready || s.model_change_status(id).is_some() || s.stale_chat_models(id);
     let mut tail = Vec::new();
     if let Some(efforts) = current["efforts"]
         .as_array()

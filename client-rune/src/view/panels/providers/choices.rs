@@ -104,6 +104,27 @@ fn is_hidden(p: &Value, hidden: &[String], id: &str) -> bool {
     hidden.iter().any(|entry| matches_model_id(p, entry, id))
 }
 
+/// Count only discoverable models; hidden IDs may also include historical entries.
+pub(super) fn summary(s: &State, p: &Value) -> String {
+    let hidden = list(p, "hidden");
+    let mut total = 0;
+    let mut visible = 0;
+    for model in listed_models(p) {
+        total += 1;
+        if !is_hidden(p, &hidden, model["id"].as_str().unwrap_or_default()) {
+            visible += 1;
+        }
+    }
+    genmubot_client_core::i18n::t(
+        if shared_vendor(s, p) {
+            "已开放 {0} / {1}"
+        } else {
+            "已显示 {0} / {1}"
+        },
+        &[&visible.to_string(), &total.to_string()],
+    )
+}
+
 fn set_hidden(provider: &Value, body: &mut Value, hidden: Vec<String>) {
     if body["preferred"].as_str().is_some_and(|pref| {
         is_hidden(provider, &hidden, pref)
@@ -174,15 +195,33 @@ fn unset(p: &Value, options: &[(String, String)]) -> usize {
 fn preferred(s: &State, k: &Kit, p: &Value, vendor: bool, layer: Option<&mut Vec<El>>) -> El {
     let id = p["id"].as_str().unwrap_or("");
     let key = pref_key(id);
-    let pref = p["preferred"].as_str().unwrap_or("");
     let options = preferred_options(p);
     if options.is_empty() {
         return el();
     }
-    let at = options
-        .iter()
-        .position(|(id, _)| matches_model_id(p, id, pref))
-        .unwrap_or_else(|| unset(p, &options));
+    let shared = shared_vendor(s, p);
+    let label = tr(if shared {
+        "团队默认"
+    } else {
+        "首选模型"
+    });
+    // A shared vendor that is not the team's default must not show a tick on its
+    // first model. The next explicit selection moves the whole team's default.
+    let pref = if shared {
+        let active = &s.providers_data()["default_model"];
+        (active["vendor"] == id)
+            .then(|| active["model"].as_str())
+            .flatten()
+    } else {
+        p["preferred"].as_str()
+    };
+    let at = pref
+        .and_then(|pref| {
+            options
+                .iter()
+                .position(|(model, _)| matches_model_id(p, model, pref))
+        })
+        .or_else(|| (!shared).then(|| unset(p, &options)));
     if let Some(layer) = layer {
         let labels = options
             .iter()
@@ -194,9 +233,9 @@ fn preferred(s: &State, k: &Kit, p: &Value, vendor: bool, layer: Option<&mut Vec
             s,
             k,
             &key,
-            &tr("首选模型"),
+            &label,
             &labels,
-            Some(at),
+            at,
             240.0,
             move |s: &mut State, chosen, _| {
                 let mut body = body.clone();
@@ -207,16 +246,20 @@ fn preferred(s: &State, k: &Kit, p: &Value, vendor: bool, layer: Option<&mut Vec
         return el();
     }
     let toggle = key.clone();
+    let current = at
+        .map(|at| options[at].1.clone())
+        .unwrap_or_else(|| tr("设为团队默认"));
     crate::view::select_field(
         k,
         &format!("{key}-trigger"),
-        &tr("首选模型"),
-        &options[at].1,
+        &label,
+        &current,
         crate::view::select_open(s, &key),
         locked(s),
         move |s: &mut State| crate::view::toggle_select(s, &toggle),
     )
-    .w(240.0)
+    .min_w(0.0)
+    .shrink()
 }
 
 pub(super) fn overlays(s: &State, k: &Kit) -> Vec<El> {
@@ -286,34 +329,59 @@ pub(super) fn choices(
         .cloned()
         .collect::<Vec<_>>();
     let mut content = Vec::new();
+    let paired = s.edits.get(ACROSS).map_or(wide, |edit| edit.text == "2");
     if !preferred_options(p).is_empty() {
-        content.push(setting(k, "首选模型", preferred(s, k, p, vendor, None)));
+        let title = if shared_vendor(s, p) {
+            "团队默认"
+        } else {
+            "首选模型"
+        };
+        let control = preferred(s, k, p, vendor, None);
+        content.push(if paired {
+            setting(k, title, control.w(240.0))
+        } else {
+            col()
+                .w_full()
+                .px(16.0)
+                .py(10.0)
+                .gap(6.0)
+                .child(named(k, title))
+                .child(control)
+        });
     }
     if !all.is_empty() {
         let hidden = list(p, "hidden");
-        let visible_count = all
-            .iter()
-            .filter(|(mid, _)| !is_hidden(p, &hidden, mid))
-            .count();
-        // One row: the list's search when it is long (its name + visible count otherwise), then compact keys.
         let mut heading = row()
             .w_full()
             .min_h(crate::view::panels::TOOLBAR)
             .px(6.0)
             .gap(8.0)
+            .flex_wrap()
+            .justify_end()
             .center_y()
-            .child(if all.len() > 12 {
+            .child(
+                text(summary(s, p))
+                    .key(format!("provider-count-{id}"))
+                    .font(crate::theme::tnum(crate::theme::font(k, 12.0, 500.0)))
+                    .color(k.c.text_muted)
+                    .grow(1.0),
+            );
+        let search = all.len() > 12 || !needle.is_empty();
+        if paired && search {
+            heading = heading.child(
                 crate::view::panels::search_well(s, k, &filter, "搜索模型", Vec::new())
-                    .grow(1.0)
+                    .w(180.0)
                     .min_w(0.0)
-            } else {
-                row().grow(1.0).min_w(0.0).gap(6.0).center_y().child(
-                    text(format!("{visible_count} / {}", all.len()))
-                        .font(crate::theme::tnum(crate::theme::font(k, 12.0, 500.0)))
-                        .color(k.c.text_muted),
-                )
-            });
-        for (hide, title) in [(false, "全部显示"), (true, "全部隐藏")] {
+                    .shrink(),
+            );
+        }
+        let actions = if needle.is_empty() {
+            [(false, "全部显示"), (true, "全部隐藏")]
+        } else {
+            [(false, "显示结果"), (true, "隐藏结果")]
+        };
+        let mut buttons = Vec::new();
+        for (hide, title) in actions {
             let ids = shown
                 .iter()
                 .map(|(id, _)| id)
@@ -326,7 +394,7 @@ pub(super) fn choices(
             let pid = id.to_owned();
             let provider = p.clone();
             let body = payload(p, vendor);
-            heading = heading.child(button(
+            buttons.push(button(
                 s,
                 k,
                 &format!(
@@ -351,6 +419,18 @@ pub(super) fn choices(
                 },
             ));
         }
+        if !buttons.is_empty() {
+            heading = heading.child(
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .justify_end()
+                    .flex_wrap()
+                    .min_w(0.0)
+                    .shrink()
+                    .children(buttons),
+            );
+        }
         // Its width says whether two columns fit; a scroll that only moves it runs no view.
         let mut section = col()
             .w_full()
@@ -359,6 +439,13 @@ pub(super) fn choices(
             .py(10.0)
             .gap(8.0)
             .child(heading)
+            .children((!paired && search).then(|| {
+                row().w_full().px(6.0).child(
+                    crate::view::panels::search_well(s, k, &filter, "搜索模型", Vec::new())
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+            }))
             .on_layout_tx(|s: &mut State, [_, _, width, _], tx| {
                 let fits = if width - 20.0 >= 2.0 * MODEL_COLUMN + 16.0 {
                     "2"
@@ -374,7 +461,6 @@ pub(super) fn choices(
         if !shown.is_empty() {
             let record = p.clone();
             let kit = k.clone();
-            let paired = s.edits.get(ACROSS).map_or(wide, |edit| edit.text == "2");
             let across = if paired && shown.len() > PAIRED { 2 } else { 1 };
             let keys: Vec<String> = shown.iter().step_by(across).map(|m| m.0.clone()).collect();
             section = section.child(crate::view::parts::scrollbar(
