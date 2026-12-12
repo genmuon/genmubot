@@ -536,6 +536,12 @@ impl Dialog<'_> {
             buttons,
             error,
         } = self;
+        // First-run setup picks an avatar; everywhere else changes one.
+        let title = if matches!(choices, Choices::Appearance) {
+            "选择 Bot 头像"
+        } else {
+            "更改 Bot 头像"
+        };
         let (controls, height) = match choices {
             Choices::AngleOnly(bot) => {
                 let mut preview = bot.clone();
@@ -561,7 +567,12 @@ impl Dialog<'_> {
             ),
             Choices::Appearance => (
                 picker(s, k, look, "🤖", disabled, edit, use_robot, false),
-                dialog_height(look, view[0], 510.0),
+                // Room for the error notice under the controls when there is one.
+                dialog_height(
+                    look,
+                    view[0],
+                    470.0 + if error.is_some() { 46.0 } else { 0.0 },
+                ),
             ),
         };
         let body = col()
@@ -574,7 +585,7 @@ impl Dialog<'_> {
             s,
             k,
             "bot-avatar-dialog",
-            &tr("更改 Bot 头像"),
+            &tr(title),
             body,
             Vec::from(buttons),
             close,
@@ -733,6 +744,7 @@ fn picker(
                         }
                     },
                 )
+                .help(tr("随机"))
                 // .bf-random: a quiet well holding the question mark.
                 .fill(if rolled {
                     rune::Color::TRANSPARENT
@@ -1380,7 +1392,7 @@ mod tests {
                             crate::theme::Button::new(tr("返回"))
                                 .variant(rune_kit::ButtonVariant::Neutral)
                                 .build(&k),
-                            crate::theme::Button::new(tr("下一步"))
+                            crate::theme::Button::new(tr("继续"))
                                 .variant(rune_kit::ButtonVariant::Submit)
                                 .build(&k),
                         ];

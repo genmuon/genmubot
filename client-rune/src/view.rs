@@ -948,7 +948,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             } else if panel == panels::routines::PAGE {
                 680.0_f32.min(height - 48.0)
             } else if panel == "new-bot" {
-                panels::new_bot_height(s).min(760.0).min(height - 32.0)
+                panels::new_bot_height(s, &k, w)
+                    .min(760.0)
+                    .min(height - 32.0)
             } else if s.hooks.navigation().account_pay_open(s) {
                 // The ways to pay and the pay page under them: room for the page to fit whole.
                 760.0_f32.min(height - 64.0)

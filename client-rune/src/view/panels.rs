@@ -718,6 +718,12 @@ pub(crate) fn owned_team_rows(
         };
         let online = team["host"]["online"] == true;
         let deleting = team["deleting"] == true;
+        // Touch and keyboard never see the tooltip, so a greyed Connect says why in the row too.
+        let status = (!online && !deleting).then(|| {
+            text(tr(owned_team_server_status(team)))
+                .font(crate::theme::font(k, 12.0, 400.0))
+                .color(k.c.text_muted)
+        });
         let action = if deleting {
             let key = format!("owned-team-retry-deletion-{id}");
             let id = id.to_owned();
@@ -752,6 +758,7 @@ pub(crate) fn owned_team_rows(
                 .gap(8.0)
                 .padding(8.0)
                 .child(super::copy(name, k).grow(1.0).min_w(0.0))
+                .children(status)
                 .children(action),
         );
     }
@@ -2015,8 +2022,8 @@ pub(in crate::view) fn stacked_w(
         )
 }
 
-/// The new-bot dialog's height: it hugs its content.
-pub(super) fn new_bot_height(s: &State) -> f32 {
+/// The new-bot dialog's height, `width` wide: it hugs its content.
+pub(super) fn new_bot_height(s: &State, k: &Kit, width: f32) -> f32 {
     let mut height = if team_bot(s) {
         398.0
     } else if crate::capabilities::local_chat_import(s) {
@@ -2024,8 +2031,8 @@ pub(super) fn new_bot_height(s: &State) -> f32 {
     } else {
         292.0
     };
-    // Starter preset chips above the purpose input.
-    height += 36.0;
+    // Starter preset chips above the purpose input: one row, and 30pt for each row they wrap to.
+    height += 36.0 + (preset_rows(k, width) - 1) as f32 * 30.0;
     if !team_bot(s) && new_bot_provider_choices(s).len() > 1 {
         height += 62.0;
     }
@@ -2040,6 +2047,25 @@ pub(super) fn new_bot_height(s: &State) -> f32 {
         height += 276.0;
     }
     height
+}
+
+/// How many rows the preset chips wrap to in a new-bot dialog `width` wide.
+fn preset_rows(k: &Kit, width: f32) -> usize {
+    // The body sits between panel-body's 12pt sides and the scrollbar's room.
+    let room = width - 24.0 - super::parts::SCROLL_ROOM;
+    let face = crate::theme::font(k, 12.0, 500.0);
+    let (mut rows, mut line) = (1, 0.0);
+    for (title, _) in NEW_BOT_PRESETS {
+        // Each chip is its title padded 8pt a side; chips sit 6pt apart.
+        let chip = rune::text::measure(&tr(title), &[], face, None).0 + 16.0;
+        if line > 0.0 && line + 6.0 + chip > room {
+            rows += 1;
+            line = chip;
+        } else {
+            line += if line > 0.0 { 6.0 } else { 0.0 } + chip;
+        }
+    }
+    rows
 }
 
 pub const TEAM_BOT: &str = "new-bot-team";
@@ -2652,6 +2678,28 @@ mod tests {
             ..State::default()
         };
         min_font.edits.insert(TEAM_BOT.into(), TextEdit::new("on"));
-        assert_eq!(new_bot_height(&below_min_font), new_bot_height(&min_font));
+        let width = crate::view::bot_avatar::SHEET_W;
+        assert_eq!(
+            new_bot_height(
+                &below_min_font,
+                &crate::theme::for_state(&below_min_font),
+                width
+            ),
+            new_bot_height(&min_font, &crate::theme::for_state(&min_font), width)
+        );
+    }
+
+    #[test]
+    fn new_bot_height_makes_room_for_preset_chips_that_wrap() {
+        let s = State::default();
+        let k = crate::theme::for_state(&s);
+        let wide = crate::view::bot_avatar::SHEET_W;
+        assert_eq!(preset_rows(&k, wide), 1);
+        let rows = preset_rows(&k, 200.0);
+        assert!(rows > 1);
+        assert_eq!(
+            new_bot_height(&s, &k, 200.0) - new_bot_height(&s, &k, wide),
+            (rows - 1) as f32 * 30.0
+        );
     }
 }
