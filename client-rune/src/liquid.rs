@@ -11,6 +11,9 @@ use rune::{
 use rune_fx::{Fx, FxOptions, FxRenderer, FxSlot, LensParams, Shape};
 use std::collections::HashSet;
 
+mod backdrop;
+use backdrop::Backdrop;
+
 #[path = "liquid/paint.rs"]
 mod paint;
 
@@ -336,6 +339,7 @@ fn target_supports_backdrop(tex: &wgpu::Texture) -> bool {
 pub struct Liquid {
     device: Option<DeviceKey>,
     fx: Option<FxRenderer>,
+    backdrop: Option<Backdrop>,
     /// The last unlayered slot's backdrop: the page as the previous frame left it (around each
     /// glass as that glass saw it, elsewhere as the page probe did; see `BACKDROP_REACH`).
     page: Option<wgpu::TextureView>,
@@ -350,12 +354,17 @@ pub struct Liquid {
 }
 
 impl Compositor<State> for Liquid {
+    fn release_gpu(&mut self) {
+        *self = Self::default();
+    }
+
     fn render(&mut self, f: &mut Frame<'_, State>) {
         let key = f.device_key();
         if self.device != Some(key) {
             self.fx = None;
             self.page = None;
             self.under = None;
+            self.backdrop = None;
             self.video = Default::default();
             self.device = Some(key);
         }
@@ -379,6 +388,7 @@ impl Compositor<State> for Liquid {
         if mounted.is_empty() {
             self.fx = None;
             self.under = None;
+            self.backdrop = None;
             f.ui.prepare(device, queue, &mut f.rt.text.atlas, &raw_instances, size);
             std::mem::drop(raw_instances);
             let page = &mut self.page;
@@ -467,6 +477,7 @@ impl Compositor<State> for Liquid {
         std::mem::drop(raw_instances);
         if !can_backdrop {
             self.under = None;
+            self.backdrop = None;
             f.ui.prepare(device, queue, &mut f.rt.text.atlas, &instances, size);
             f.ui.draw_with_backdrop(f.encoder, f.target, clear, &mut |phase, s| {
                 if s.mark == crate::video::MARK
@@ -477,6 +488,16 @@ impl Compositor<State> for Liquid {
             });
             return;
         }
+        let cut = Backdrop::cut(&mut instances).unwrap_or(0);
+        f.ui.prepare(device, queue, &mut f.rt.text.atlas, &instances, size);
+        let stable = Backdrop::prepare(&mut self.backdrop, f, &instances[..cut as usize], &paint);
+        let (reuse, mut capture) = match self.backdrop.as_mut() {
+            Some(b) if stable && b.pixels().is_some() => (b.pixels(), None),
+            Some(b) if stable => (None, Some(b)),
+            _ => (None, None),
+        };
+        let start = if reuse.is_some() { cut } else { 0 };
+        let slots = &slots[slots.partition_point(|(at, _)| *at < start)..];
         let layers: Vec<_> = slots
             .iter()
             .map(|(_, i)| {
@@ -498,7 +519,7 @@ impl Compositor<State> for Liquid {
             .fx
             .get_or_insert_with(|| FxRenderer::new(device, f.format, FxOptions::default()));
         fx.set_srgb_blend(f.srgb_blend());
-        fx.add_format(device, wgpu::TextureFormat::Rgba16Float);
+        fx.add_format(device, f.ui.layer_format());
         let placements: Vec<_> = slots
             .iter()
             .map(|(_, i)| FxSlot::default().scale(i.params[3]).clip(i.clip, i.fade))
@@ -516,7 +537,6 @@ impl Compositor<State> for Liquid {
             },
             &placements,
         );
-        f.ui.prepare(device, queue, &mut f.rt.text.atlas, &instances, size);
         let page = &mut self.page;
         let (under, wrote_under) = (&mut self.under, &mut self.under_fresh);
         let target = f.target;
@@ -525,7 +545,7 @@ impl Compositor<State> for Liquid {
         // Fail closed: only draw a slot's optical lens after `blur_backdrop` ran with a real
         // backdrop texture for it this frame (never over `FxRenderer`'s transparent-black dummy).
         let mut ready = vec![false; slots.len()];
-        f.ui.draw_with_backdrop(f.encoder, f.target, clear, &mut |mut phase, s| {
+        let mut draw = |mut phase: EffectPhase<'_, '_>, s: &rune::render::EffectSite<'_>| {
             if s.mark == crate::video::MARK {
                 if let EffectPhase::Draw(pass) = phase {
                     video.draw(device, queue, pass, s);
@@ -533,6 +553,12 @@ impl Compositor<State> for Liquid {
                 return;
             }
             if let EffectPhase::Backdrop(enc) = &mut phase {
+                if !s.in_layer
+                    && s.index == cut
+                    && let Some(b) = capture.take()
+                {
+                    b.capture(device, enc, target);
+                }
                 if s.in_layer {
                     layered = Some(layered.map_or(s.index, |first| first.min(s.index)));
                 } else if let Some(like) = s.backdrop
@@ -582,7 +608,7 @@ impl Compositor<State> for Liquid {
                 }
                 return;
             }
-            let Some(k) = slots.iter().position(|(at, _)| *at == s.index) else {
+            let Ok(k) = slots.binary_search_by_key(&s.index, |(at, _)| *at) else {
                 return;
             };
             match phase {
@@ -625,7 +651,21 @@ impl Compositor<State> for Liquid {
                 }
                 EffectPhase::Draw(_) => {}
             }
-        });
+        };
+        if let Some((kept, blitter)) = reuse {
+            f.ui.encode_layers_with_backdrop(f.encoder, &mut draw);
+            blitter.copy(device, f.encoder, kept, target);
+            f.ui.draw_target_range_with(
+                f.encoder,
+                target,
+                f.format,
+                wgpu::LoadOp::Load,
+                start..instances.len() as u32,
+                &mut draw,
+            );
+        } else {
+            f.ui.draw_with_backdrop(f.encoder, target, clear, &mut draw);
+        }
         // Release the full-window offscreen backdrop texture as soon as no fading glass writes it.
         if !self.under_fresh {
             self.under = None;

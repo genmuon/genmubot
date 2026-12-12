@@ -325,3 +325,86 @@ fn glass_without_backdrop_falls_back_to_light_sheet_instead_of_dark_charcoal() {
         "missing backdrop must render a light readable sheet, not dark charcoal: {center:?}"
     );
 }
+
+#[test]
+fn stationary_sheet_keeps_pixels_but_tracks_live_images_and_foreground() {
+    thread_local! { static IMAGE: rune::Pixels = rune::Pixels::new(); }
+    fn sheet(s: &State, _: &mut Cx<State>) -> El {
+        let page = el()
+            .size(160., 110.)
+            .fill(rgb(0xeff0f4))
+            .child(page_probe())
+            .child(IMAGE.with(|p| el().absolute(0., 0.).size(80., 80.).pixels(p)))
+            .child(slot(
+                el().absolute(90., 0.).size(45., 50.),
+                3,
+                Weight::Pill,
+                1.,
+            ));
+        if s.composer.text == "closed" {
+            return page;
+        }
+        page.child(el().absolute(0., 0.).size(160., 110.).backdrop_blur(4.))
+            .child(page_probe())
+            .child(slot(
+                el().absolute(50., 30.).size(100., 70.),
+                2,
+                Weight::Sheet,
+                1.,
+            ))
+            .child(
+                el().absolute(100., 90.)
+                    .size(10., 10.)
+                    .fill(if s.composer.text.is_empty() {
+                        rgb(0xff0000)
+                    } else {
+                        rgb(0x0000ff)
+                    }),
+            )
+    }
+    let gpu = Gpu::headless();
+    let mut rt = Runtime::new(State::default(), sheet, (160., 110.), Env::new(false, 1.));
+    rt.set_srgb_blend(true);
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let mut ui = Renderer::new(&gpu.device, format);
+    ui.set_srgb_blend(true);
+    let mut liquid = Liquid::default();
+    let mut frame = |liquid: &mut Liquid, value: &str| {
+        rt.update(|s, _| s.composer.text = value.into());
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        ui.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
+        // A new drawable each frame catches accidental dependence on old surface pixels.
+        let target = Offscreen::with_format(&gpu.device, 160, 110, format);
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        liquid.render(&mut Frame {
+            device: &gpu.device,
+            queue: &gpu.queue,
+            encoder: &mut encoder,
+            target: &target.view,
+            format,
+            size: (160, 110),
+            dt: 0.,
+            update_ms: 0.,
+            rt: &mut rt,
+            ui: &mut ui,
+        });
+        target.copy(&mut encoder);
+        gpu.queue.submit([encoder.finish()]);
+        target.read(&gpu.device)
+    };
+    IMAGE.with(|p| p.set(16, 16, [255, 0, 0, 255].repeat(256)));
+    let first = frame(&mut liquid, "");
+    assert_eq!(first, frame(&mut liquid, ""));
+    assert!(liquid.backdrop.as_ref().unwrap().pixels().is_some());
+    let changed = frame(&mut liquid, "blue");
+    assert_ne!(pixel(&changed, 160, 105, 95), pixel(&first, 160, 105, 95));
+    assert_eq!(changed, frame(&mut Liquid::default(), "blue"));
+    IMAGE.with(|p| p.set(16, 16, [0, 255, 0, 255].repeat(256)));
+    let updated = frame(&mut liquid, "blue");
+    assert_ne!(pixel(&updated, 160, 10, 10), pixel(&changed, 160, 10, 10));
+    assert_eq!(updated, frame(&mut Liquid::default(), "blue"));
+    frame(&mut liquid, "closed");
+    assert!(liquid.backdrop.is_none());
+}

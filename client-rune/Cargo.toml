@@ -117,29 +117,30 @@ rune-motion = { git = "https://github.com/anomalyco/rune", rev = "6491e8e627e251
 [workspace]
 
 [patch."https://github.com/anomalyco/rune"]
-# Upstream anomalyco/rune rev 6491e8e627 plus three minimal Genmubot patches on genmuon/rune
+# Upstream anomalyco/rune rev 6491e8e627 plus four minimal Genmubot patches on genmuon/rune
 # branch `genmubot-rune-2026-12`:
 # 1. `fx: smoothed lens depth, 7-tap dispersion, and iOS 26.1 edge-bright rim` (distort.wgsl)
 # 2. `render: an effect slot's backdrop copy can cover only the window it reads` (`El::effect_backdrop_reach`)
 # 3. `runtime: a pick read that calls live_only runs no view`
+# 4. `render: expose prepared prefix resource changes to compositors`
 # Drop the pin once upstream carries these changes.
-rune-kit = { git = "https://github.com/genmuon/rune", rev = "70477499106ef04bd20cc3750ecf91c64ecb5f3a" }
-rune = { git = "https://github.com/genmuon/rune", rev = "70477499106ef04bd20cc3750ecf91c64ecb5f3a" }
-rune-fx = { git = "https://github.com/genmuon/rune", rev = "70477499106ef04bd20cc3750ecf91c64ecb5f3a" }
-rune-mac = { git = "https://github.com/genmuon/rune", rev = "70477499106ef04bd20cc3750ecf91c64ecb5f3a" }
-rune-motion = { git = "https://github.com/genmuon/rune", rev = "70477499106ef04bd20cc3750ecf91c64ecb5f3a" }
+rune-kit = { git = "https://github.com/genmuon/rune", rev = "6bcbe65fb4123985b42892953b7492d5421d5e67" }
+rune = { git = "https://github.com/genmuon/rune", rev = "6bcbe65fb4123985b42892953b7492d5421d5e67" }
+rune-fx = { git = "https://github.com/genmuon/rune", rev = "6bcbe65fb4123985b42892953b7492d5421d5e67" }
+rune-mac = { git = "https://github.com/genmuon/rune", rev = "6bcbe65fb4123985b42892953b7492d5421d5e67" }
+rune-motion = { git = "https://github.com/genmuon/rune", rev = "6bcbe65fb4123985b42892953b7492d5421d5e67" }
 
 [patch.crates-io]
 # Vendored patches required by Rune's own Cargo.toml (Cargo does not inherit `[patch]` from dependencies).
-wgpu-hal = { git = "https://github.com/genmuon/rune", rev = "70477499106ef04bd20cc3750ecf91c64ecb5f3a" }
-naga = { git = "https://github.com/genmuon/rune", rev = "70477499106ef04bd20cc3750ecf91c64ecb5f3a" }
-winit = { git = "https://github.com/genmuon/rune", rev = "70477499106ef04bd20cc3750ecf91c64ecb5f3a" }
-sctk-adwaita = { git = "https://github.com/genmuon/rune", rev = "70477499106ef04bd20cc3750ecf91c64ecb5f3a" }
-parley_engine = { git = "https://github.com/genmuon/rune", rev = "70477499106ef04bd20cc3750ecf91c64ecb5f3a" }
-accesskit_windows = { git = "https://github.com/genmuon/rune", rev = "70477499106ef04bd20cc3750ecf91c64ecb5f3a" }
-accesskit_atspi_common = { git = "https://github.com/genmuon/rune", rev = "70477499106ef04bd20cc3750ecf91c64ecb5f3a" }
-accesskit_unix = { git = "https://github.com/genmuon/rune", rev = "70477499106ef04bd20cc3750ecf91c64ecb5f3a" }
-accesskit_macos = { git = "https://github.com/genmuon/rune", rev = "70477499106ef04bd20cc3750ecf91c64ecb5f3a" }
+wgpu-hal = { git = "https://github.com/genmuon/rune", rev = "6bcbe65fb4123985b42892953b7492d5421d5e67" }
+naga = { git = "https://github.com/genmuon/rune", rev = "6bcbe65fb4123985b42892953b7492d5421d5e67" }
+winit = { git = "https://github.com/genmuon/rune", rev = "6bcbe65fb4123985b42892953b7492d5421d5e67" }
+sctk-adwaita = { git = "https://github.com/genmuon/rune", rev = "6bcbe65fb4123985b42892953b7492d5421d5e67" }
+parley_engine = { git = "https://github.com/genmuon/rune", rev = "6bcbe65fb4123985b42892953b7492d5421d5e67" }
+accesskit_windows = { git = "https://github.com/genmuon/rune", rev = "6bcbe65fb4123985b42892953b7492d5421d5e67" }
+accesskit_atspi_common = { git = "https://github.com/genmuon/rune", rev = "6bcbe65fb4123985b42892953b7492d5421d5e67" }
+accesskit_unix = { git = "https://github.com/genmuon/rune", rev = "6bcbe65fb4123985b42892953b7492d5421d5e67" }
+accesskit_macos = { git = "https://github.com/genmuon/rune", rev = "6bcbe65fb4123985b42892953b7492d5421d5e67" }
 
 # build.rs packs pdf.js, its character maps and the emoji catalogue; already built for png.
 [build-dependencies]
