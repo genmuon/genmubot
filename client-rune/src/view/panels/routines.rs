@@ -509,7 +509,7 @@ pub(crate) fn header_actions(s: &State, k: &Kit) -> El {
             open_create(s, None)
         });
         if no_bots {
-            create = create.help(tr("暂无可创建例行任务的 Bot"));
+            create = create.help(tr("暂无可创建定时任务的 Bot"));
         }
         actions = actions.child(create).child(super::super::icon_button_off(
             "routines-refresh",
@@ -554,7 +554,7 @@ pub(in crate::view) fn handoff_ai_fix(
     if !jump_to_bot(s, bot_id, None) {
         return;
     }
-    let mut lines = vec![t("请帮我排查并修复例行任务「{0}」的报错。", &[name])];
+    let mut lines = vec![t("请帮我排查并修复定时任务「{0}」的报错。", &[name])];
     if !schedule_text.trim().is_empty() {
         lines.push(t("执行计划：{0}", &[schedule_text.trim()]));
     }
@@ -574,7 +574,7 @@ pub(in crate::view) fn handoff_ai_fix(
 pub(crate) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
     let mut layer = Vec::new();
     if let Some((rid, bot_id, name)) = s.routines.confirm_delete.clone() {
-        let title = t("删除例行任务「{0}」？", &[&name]);
+        let title = t("删除定时任务「{0}」？", &[&name]);
         let details = tr("删除后将不再按计划自动运行，无法恢复。");
         let accept_rid = rid.clone();
         let accept_bot = bot_id.clone();
@@ -702,7 +702,7 @@ pub(super) fn page(s: &State, k: &Kit) -> El {
     };
     let iconic = super::super::island_dock::window_width(s) < 520.0;
     let strip = "routines-filters";
-    let filters = tabs::choices(k, strip, "筛选例行任务")
+    let filters = tabs::choices(k, strip, "筛选定时任务")
         .child(tabs::named(
             s,
             k,
@@ -785,10 +785,10 @@ pub(super) fn page(s: &State, k: &Kit) -> El {
 
     if filtered.is_empty() {
         let empty = match s.routines.filter {
-            Filter::All => "还没有例行任务",
-            Filter::Enabled => "没有启用中的例行任务",
-            Filter::Failing => "没有报错的例行任务",
-            Filter::Paused => "没有已暂停的例行任务",
+            Filter::All => "还没有定时任务",
+            Filter::Enabled => "没有启用中的定时任务",
+            Filter::Failing => "没有报错的定时任务",
+            Filter::Paused => "没有已暂停的定时任务",
         };
         return body.child(super::super::empty_note(k, empty));
     }
@@ -1374,9 +1374,9 @@ fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
     let locked = !s.ready || s.busy;
     let editing = form.editing_id.is_some();
     let heading_text = if editing {
-        tr("编辑例行任务")
+        tr("编辑定时任务")
     } else {
-        tr("新建例行任务")
+        tr("新建定时任务")
     };
 
     let field_label = |label: &str| {

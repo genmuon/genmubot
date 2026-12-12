@@ -782,7 +782,7 @@ pub(crate) fn chat_gallery_page(s: &mut State, page: Option<&str>) {
                 reply,
                 json!({"id":"f1","entry":4,"role":"file","text":"","file":{"id":"file-1","filename":t("周五聚餐安排.pdf", "friday-dinner-plan.pdf", "金曜懇親会プラン.pdf"),"size_bytes":284_112},"created_at":at(18, 6)}),
                 json!({"id":"r1","role":"system","origin":"routine","text":t(
-                    "每天 9:00 的例行任务：检查订位有没有变化。",
+                    "每天 9:00 的定时任务：检查订位有没有变化。",
                     "Daily 9:00 routine: check whether the reservation changed.",
                     "毎日 9:00 の定期タスク：予約状況に変更がないか確認。",
                 ),"created_at":at(19, 0)}),

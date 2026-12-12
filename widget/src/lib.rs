@@ -30,8 +30,8 @@ pub const CHANGES: [(&str, &str, &str); 7] = [
     ("PATCH", "/settings", "设置"),
     ("POST", "/bots/*/messages", "给 Bot 发消息"),
     ("POST", "/tasks/*/stop", "停止任务"),
-    ("POST", "/routines/*/run", "运行例行任务"),
-    ("PATCH", "/routines/*", "开关例行任务"),
+    ("POST", "/routines/*/run", "运行定时任务"),
+    ("PATCH", "/routines/*", "开关定时任务"),
     ("POST", "/bots/*/processes/*/stop", "停止后台进程"),
 ];
 /// Only a current user event may change the look without a separate confirmation.

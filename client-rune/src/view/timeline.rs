@@ -180,7 +180,7 @@ fn system_note(s: &State, message: &Value, k: &Kit) -> El {
     let from = message["from"].as_str().unwrap_or("");
     let title = match origin {
         "setup" => tr("本地对话总结"),
-        "routine" => tr("例行任务"),
+        "routine" => tr("定时任务"),
         "pulls" => tr("PR 有新进展"),
         "delegate" => genmubot_client_core::i18n::t("{0} 派来的活", &[from]),
         "report" => genmubot_client_core::i18n::t("{0} 交回的结果", &[from]),

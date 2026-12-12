@@ -373,7 +373,7 @@ pub(super) fn label(tab: Tab) -> &'static str {
         Tab::Profile => "资料",
         Tab::Memory => "人格和记忆",
         Tab::Access => "权限和连接",
-        Tab::Routines => "例行任务",
+        Tab::Routines => "定时任务",
         Tab::Library => "资料空间",
     }
 }
@@ -1359,7 +1359,7 @@ fn confirm(s: &State, k: &Kit, bot: &Value, width: f32) -> Option<(El, f32)> {
             false,
         ),
         Confirmation::DeleteRoutine(_) => (
-            tr("删除这个例行任务？"),
+            tr("删除这个定时任务？"),
             tr("删除后将不再按计划自动运行，已有的对话记录会保留，无法恢复。"),
             tr("删除"),
             true,

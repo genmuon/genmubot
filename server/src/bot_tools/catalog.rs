@@ -32,7 +32,7 @@ null、false、"" 会被跳过，可以写 cond && 零件。
 - { get: "https://..." } 或 { post: "https://...", body } 取公网接口。
 - 要密钥就在 needs 写 "secret:名字"，header 里写 "{secret:名字}"，主人在挂件里填，程序读不到值。密钥、令牌绝不写进代码。
 - 要在面板关着时也定时检查并提醒，needs 写 "schedule"，加 schedule: { every: 秒（至少 300）, run(ctx) { notify(标题, 正文) } }。
-改 Genmubot 里的东西用 request({ connector: "genmubot", method: "PATCH", path: "/desktop/preferences", body: { themeMode: "dark" } })。能改的只有：{genmubot_changes}。外观的 body 只能带 themeMode（system/dark/light）、glassMode（flow/solid/clay）、glassClay（sky/sakura/mint/milk）、glassTint（0–100）、fontSize（12–18）、uiSize（80–130），只有主人在当前挂件中直接交互同步发出的外观请求才免确认；初始化、定时器和异步回复回调中的外观请求，以及其他修改，每次都要主人确认。开关例行任务的 body 只接受 { enabled: true }（或 false），不能改通知等其他设置。给 Bot 发消息的 body 是 { content, request_id }，request_id 每次用新的（如 String(Date.now())）。
+改 Genmubot 里的东西用 request({ connector: "genmubot", method: "PATCH", path: "/desktop/preferences", body: { themeMode: "dark" } })。能改的只有：{genmubot_changes}。外观的 body 只能带 themeMode（system/dark/light）、glassMode（flow/solid/clay）、glassClay（sky/sakura/mint/milk）、glassTint（0–100）、fontSize（12–18）、uiSize（80–130），只有主人在当前挂件中直接交互同步发出的外观请求才免确认；初始化、定时器和异步回复回调中的外观请求，以及其他修改，每次都要主人确认。开关定时任务的 body 只接受 { enabled: true }（或 false），不能改通知等其他设置。给 Bot 发消息的 body 是 { content, request_id }，request_id 每次用新的（如 String(Date.now())）。
 needs 里有东西、读 Genmubot 的数据，或者同时读连接器和公网地址，主人要先在挂件里点允许一次，改了 needs 或 sources 要重新允许。读连接器或密钥数据的挂件，图片和链接只能用代码或数据里原样出现的网址。
 
 保存时服务器会先试跑：数据还没取到、数据源出错、取到数据三种情况各画一遍，再把每个按钮、输入框、开关、画布依次点一遍。哪一步报错或超过 50 毫秒都不保存，返回是哪一步、哪一行。所以读数据一律写成 data.x?.items ?? [] 这样；算得久的（搜索、模拟）用 Date.now() 限时，或拆进 every(16, …) 分几次算。成功会返回 preview，是画出来的零件大纲，看一眼对不对。owner_will_be_asked 是主人要允许的事，告诉用户在挂件里点允许。
@@ -208,8 +208,8 @@ pub fn definitions_with_provider(
             "additionalProperties":false,
             "properties":{"query":{"type":"string","description":"一个词或短语，比如人名、项目名"}}
         })),
-        tool("routine_list", "列出这个 bot 的例行任务。", empty.clone()),
-        tool("routine_create","新建一个例行任务。按计划重复运行的写 schedule：本机时区的五段 cron，分 时 日 月 周，例如 0 9 * * 1-5 表示工作日 9 点。只在某个时间运行一次的（明天回来看效果、下周一提醒）写 at，不写 schedule。不按时间、而是资料空间里有人改了某个文件或文件夹时运行的，写 watch。", json!({
+        tool("routine_list", "列出这个 bot 的定时任务。", empty.clone()),
+        tool("routine_create","新建一个定时任务。按计划重复运行的写 schedule：本机时区的五段 cron，分 时 日 月 周，例如 0 9 * * 1-5 表示工作日 9 点。只在某个时间运行一次的（明天回来看效果、下周一提醒）写 at，不写 schedule。不按时间、而是资料空间里有人改了某个文件或文件夹时运行的，写 watch。", json!({
             "type":"object",
             "required":["name","prompt"],
             "additionalProperties":false,
@@ -222,7 +222,7 @@ pub fn definitions_with_provider(
                 "quiet":{"type":"boolean","description":"有事才说。盯着某件事等变化时用，比如新邮件、价格、比分：可以设得频繁，没变化时用户什么也看不到"}
             }
         })),
-        tool("routine_delete", "删除一个例行任务。", json!({
+        tool("routine_delete", "删除一个定时任务。", json!({
             "type":"object",
             "required":["id"],
             "additionalProperties":false,
