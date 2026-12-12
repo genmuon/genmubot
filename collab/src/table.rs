@@ -3,6 +3,7 @@
 //! rows added at once both land at the end.
 use serde::{Deserialize, Serialize};
 use serde_json::{Map as Object, Value};
+use std::collections::HashSet;
 use std::sync::Arc;
 use yrs::any::Number;
 use yrs::{Any, Doc, Map, MapPrelim, MapRef, Out, ReadTxn, Transact, TransactionMut};
@@ -120,7 +121,7 @@ pub fn to_text(table: &Table) -> String {
 }
 
 pub fn normalize(table: &mut Table) {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     table
         .fields
         .retain(|f| !f.id.is_empty() && f.id != ORDER && f.id != "id" && seen.insert(f.id.clone()));
@@ -130,7 +131,7 @@ pub fn normalize(table: &mut Table) {
             field.kind = plain();
         }
         field.name = field.name.trim().to_owned();
-        let mut options = std::collections::HashSet::new();
+        let mut options = HashSet::new();
         field
             .options
             .retain(|o| !o.trim().is_empty() && options.insert(o.clone()));
@@ -153,7 +154,7 @@ pub fn normalize(table: &mut Table) {
     view.filters.truncate(FIELD_LIMIT);
     view.group = view.group.take().filter(|g| kind(g).is_some());
     view.board = view.board && view.group.as_deref().and_then(kind) == Some("select");
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     table
         .rows
         .retain(|r| !r.id.is_empty() && seen.insert(r.id.clone()));
@@ -192,7 +193,7 @@ pub fn cell(field: &Field, value: Value) -> Option<Value> {
                 other => text(other).into_iter().collect(),
             };
             picked.retain(|s| !s.trim().is_empty());
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = HashSet::new();
             picked.retain(|s| seen.insert(s.clone()));
             (!picked.is_empty()).then(|| Value::from(picked))
         }
@@ -481,11 +482,14 @@ fn exact(txn: &mut TransactionMut, entry: &MapRef, wanted: Vec<(String, Value)>)
 
 /// Makes `map` hold `wanted`, in that order, touching only what differs.
 fn sync(txn: &mut TransactionMut, map: &MapRef, wanted: Vec<(String, Vec<(String, Value)>)>) {
-    let ids: Vec<String> = map.keys(txn).map(str::to_owned).collect();
-    for id in ids {
-        if !wanted.iter().any(|(w, _)| *w == id) {
-            map.remove(txn, &id);
-        }
+    let keep: HashSet<_> = wanted.iter().map(|(id, _)| id.as_str()).collect();
+    let removed: Vec<_> = map
+        .keys(txn)
+        .filter(|id| !keep.contains(id))
+        .map(str::to_owned)
+        .collect();
+    for id in removed {
+        map.remove(txn, &id);
     }
     for (index, (id, values)) in wanted.into_iter().enumerate() {
         let entry = match map.get(txn, &id) {
@@ -517,8 +521,8 @@ pub fn write(doc: &Doc, target: &Table) -> Vec<u8> {
         &rows,
         target
             .rows
-            .iter()
-            .map(|r| (r.id.clone(), r.cells.clone().into_iter().collect()))
+            .into_iter()
+            .map(|r| (r.id, r.cells.into_iter().collect()))
             .collect(),
     );
     exact(&mut txn, &view, view_values(&target.view));
@@ -567,7 +571,14 @@ pub fn edit(doc: &Doc, edits: &[Edit]) -> Vec<u8> {
     let (fields, rows) = roots(doc);
     let view = view_root(doc);
     let mut txn = doc.transact_mut();
+    // Consecutive appends share a transaction, so only the first needs to find the tail.
+    let mut next_append = None;
+    let mut specs = None;
     for edit in edits {
+        if !matches!(edit, Edit::AddRow { after: None, .. }) {
+            next_append = None;
+            specs = None;
+        }
         match edit {
             Edit::Cell { row, field, value } => {
                 let Some(Out::YMap(entry)) = rows.get(&txn, row) else {
@@ -590,30 +601,40 @@ pub fn edit(doc: &Doc, edits: &[Edit]) -> Vec<u8> {
                 if rows.len(&txn) as usize >= ROW_LIMIT || rows.get(&txn, id).is_some() {
                     continue;
                 }
-                let all = entries(&txn, &rows);
-                let at = after
-                    .as_ref()
-                    .and_then(|after| all.iter().position(|(id, _)| id == after));
-                let place = match at {
-                    Some(i) => {
+                let place = if let Some(place) = next_append {
+                    next_append = Some(place + 1.0);
+                    place
+                } else {
+                    let all = entries(&txn, &rows);
+                    let at = after
+                        .as_ref()
+                        .and_then(|after| all.iter().position(|(id, _)| id == after));
+                    if let Some(i) = at {
                         let here = order(&txn, &all[i].1);
                         all.get(i + 1)
                             .map_or(here + 1.0, |(_, next)| (here + order(&txn, next)) / 2.0)
+                    } else {
+                        let place = all.last().map_or(0.0, |(_, last)| order(&txn, last) + 1.0);
+                        // A malformed row lacking an order sorts last, even after an append.
+                        if all.last().is_none_or(|(_, last)| {
+                            matches!(last.get(&txn, ORDER), Some(Out::Any(Any::Number(_))))
+                        }) {
+                            next_append = Some(place + 1.0);
+                        }
+                        place
                     }
-                    None => all.last().map_or(0.0, |(_, last)| order(&txn, last) + 1.0),
                 };
-                let specs: Vec<(String, Field)> = entries(&txn, &fields)
-                    .into_iter()
-                    .map(|(id, spec)| {
-                        let field = field_of(&txn, &id, &spec);
-                        (id, field)
-                    })
-                    .collect();
+                let fields = specs.get_or_insert_with(|| {
+                    entries(&txn, &fields)
+                        .into_iter()
+                        .map(|(id, spec)| field_of(&txn, &id, &spec))
+                        .collect::<Vec<_>>()
+                });
                 let entry = rows.insert(&mut txn, id.clone(), MapPrelim::default());
                 entry.insert(&mut txn, ORDER, Any::Number(Number::Float(place)));
-                for (id, spec) in specs {
-                    if let Some(value) = cells.get(&id).cloned().and_then(|v| cell(&spec, v)) {
-                        entry.insert(&mut txn, id, any(&value));
+                for spec in fields {
+                    if let Some(value) = cells.get(&spec.id).cloned().and_then(|v| cell(spec, v)) {
+                        entry.insert(&mut txn, spec.id.clone(), any(&value));
                     }
                 }
             }
@@ -621,16 +642,14 @@ pub fn edit(doc: &Doc, edits: &[Edit]) -> Vec<u8> {
                 rows.remove(&mut txn, id);
             }
             Edit::PutField(field) => {
-                let mut field = field.clone();
                 let mut one = Table {
                     fields: vec![field.clone()],
                     ..Table::default()
                 };
                 normalize(&mut one);
-                let Some(clean) = one.fields.pop() else {
+                let Some(field) = one.fields.pop() else {
                     continue;
                 };
-                field = clean;
                 let entry = match fields.get(&txn, &field.id) {
                     Some(Out::YMap(entry)) => entry,
                     _ if fields.len(&txn) as usize >= FIELD_LIMIT => continue,
@@ -855,4 +874,39 @@ pub fn from_csv(text: &str) -> Result<Table, String> {
     };
     normalize(&mut table);
     Ok(table)
+}
+
+#[test]
+fn batched_appends_keep_the_same_order_as_single_edits() {
+    let add = |id: &str, after: Option<&str>| Edit::AddRow {
+        id: id.into(),
+        after: after.map(str::to_owned),
+        cells: Object::new(),
+    };
+    let edits = [
+        add("a", None),
+        add("b", None),
+        add("b", None),
+        add("c", Some("a")),
+        add("d", None),
+        Edit::DeleteRow("d".into()),
+        add("e", None),
+        add("f", Some("missing")),
+        add("g", None),
+    ];
+    let batch = Doc::new();
+    let single = Doc::new();
+    edit(&batch, &edits);
+    for change in &edits {
+        edit(&single, std::slice::from_ref(change));
+    }
+    let positions = |doc: &Doc| {
+        let (_, rows) = roots(doc);
+        let txn = doc.transact();
+        entries(&txn, &rows)
+            .into_iter()
+            .map(|(id, entry)| (id, order(&txn, &entry)))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(positions(&batch), positions(&single));
 }
