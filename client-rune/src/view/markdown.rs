@@ -332,6 +332,14 @@ pub(crate) const CHAT_HEADINGS: [(f32, f32, f32); 3] = [
     (14.0, 18.9, 600.0),
 ];
 
+/// A Bot reply's h1, h2 and h3: its body is 15, so even h3 stands a step above it, where
+/// [`CHAT_HEADINGS`] would set h2 at the body's size and h3 under it.
+const REPLY_HEADINGS: [(f32, f32, f32); 3] = [
+    (20.0, 28.0, 650.0),
+    (17.5, 25.0, 650.0),
+    (15.5, 22.0, 600.0),
+];
+
 /// A block of a space page, set as quiet.md's Craft theme sets it (space::page::spacing).
 pub(crate) fn document(s: &State, source: &str, k: &Kit) -> El {
     draw(s, source, false, 15.0, k, Prose::Plain)
@@ -352,7 +360,7 @@ fn style(size: f32, k: &Kit, reply: bool) -> rune_kit::markdown::MarkdownStyle {
         let [h1, h2, h3] = PAGE_HEADINGS;
         (h1, h2, h3, 25.0 / 15.0)
     } else {
-        let [h1, h2, h3] = CHAT_HEADINGS;
+        let [h1, h2, h3] = if reply { REPLY_HEADINGS } else { CHAT_HEADINGS };
         (h1, h2, h3, if reply { 1.7 } else { 1.6 })
     };
     let heading = |size: f32, height: f32, weight: f32| font(k, size, weight).lh(line(k, height));
@@ -579,6 +587,32 @@ mod tests {
         let a = byte_cache.get_or_insert(&oversized);
         let b = byte_cache.get_or_insert(&oversized);
         assert!(!Arc::ptr_eq(&a, &b));
+    }
+
+    #[test]
+    fn reply_headings_stand_above_the_reply_body() {
+        use rune::{Env, Runtime};
+
+        let mut rt = Runtime::new(
+            State::default(),
+            |s, _| {
+                let md = "## 先说结论\n\n正文\n\n### 照着做";
+                reply(s, md, false, &crate::theme::kit(false), None, false)
+            },
+            (560.0, 240.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let size = |words: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.text.as_deref() == Some(words))
+                .and_then(|e| e.text_style)
+                .map(|style| style.size)
+                .unwrap_or_else(|| panic!("no text {words:?}"))
+        };
+        let body = size("正文");
+        assert!(size("先说结论") > body && size("照着做") > body);
     }
 
     #[test]

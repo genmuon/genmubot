@@ -1,11 +1,12 @@
 //! Toolbar controls, quality/display/actions/clipboard menus, stats HUD, lock confirmation,
 //! file-upload progress, and mobile shortcut bar for the remote screen.
-use super::super::{small_action, tr};
+use super::super::tr;
 use super::{
     Ask, DisplayInfo, Quality, Screen, ask, can_input, computer, feed, send, send_clipboard_write,
 };
 use crate::model::State;
 use crate::view::confirm_dialog::{self, Confirm};
+use crate::view::icon_key::{Look, round_icon_key};
 use crate::view::menu::Menu;
 use crate::view::{hung_menu, icons, select_open, toggle_select};
 use genmubot_client_core::i18n::t;
@@ -303,29 +304,35 @@ pub(super) fn toolbar(s: &State, k: &Kit, mobile: bool) -> El {
             },
         ));
         bar = bar
-            .child(small_action(
-                k,
+            .child(round_icon_key(
                 "screen-zoom-out",
-                "-",
-                s.screen.zoom <= 1.0,
+                tr("缩小视图"),
+                &icons::MINUS,
+                28.0,
+                k,
+                Look::default().disabled(s.screen.zoom <= 1.0),
                 |s| {
                     super::set_zoom(s, (s.screen.zoom - 0.25).max(1.0));
                 },
             ))
-            .child(small_action(
-                k,
+            .child(round_icon_key(
                 "screen-zoom-in",
-                "+",
-                s.screen.zoom >= 3.0,
+                tr("放大视图"),
+                &icons::PLUS,
+                28.0,
+                k,
+                Look::default().disabled(s.screen.zoom >= 3.0),
                 |s| {
                     super::set_zoom(s, (s.screen.zoom + 0.25).min(3.0));
                 },
             ))
-            .child(small_action(
-                k,
+            .child(round_icon_key(
                 "screen-zoom-fit",
-                "适应",
-                s.screen.zoom <= 1.0,
+                tr("适应"),
+                &icons::MAXIMIZE2,
+                28.0,
+                k,
+                Look::default().disabled(s.screen.zoom <= 1.0),
                 |s| super::set_zoom(s, 1.0),
             ));
     } else {

@@ -4686,6 +4686,29 @@ mod localization_tests {
     }
 
     #[test]
+    #[ignore = "switches the whole process's language; run alone: cargo test --lib localization_tests -- --ignored --test-threads=1"]
+    fn a_narrow_room_shows_its_whole_english_speaking_mode() {
+        let _guard = LanguageGuard;
+        genmubot_client_core::i18n::set_language("en");
+        let mut s = State {
+            language: "en".into(),
+            ..State::default()
+        };
+        working_room(&mut s);
+        let mut rt = Runtime::new(s, window, (720.0, 860.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let name = genmubot_client_core::i18n::t("智能协作", &[]);
+        let mode = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.text.as_deref() == Some(name.as_str()))
+            .unwrap_or_else(|| panic!("no {name:?}"));
+        assert!(!mode.text_cut, "{name:?} is cut at {:?}", mode.rect);
+    }
+
+    #[test]
     #[ignore = "mutates process-wide language; run alone with --ignored --test-threads=1"]
     fn all_languages_keep_keyed_controls_within_window_bounds() {
         type SceneSetup = (&'static str, fn(&mut State));

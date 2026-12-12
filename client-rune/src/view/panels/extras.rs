@@ -507,7 +507,10 @@ pub(in crate::view) fn model_chips(s: &State, k: &Kit, narrow: bool) -> El {
         };
         let provider = bot["provider"].as_str().unwrap_or("codex");
         let source = bot["vendor"].as_str().unwrap_or(provider);
+        // The interactive chip's geometry, so the label keeps its distance from the placeholder.
         return row()
+            .h(MODEL_CHIP)
+            .px(10.0)
             .gap(4.0)
             .center_y()
             .child(super::providers::brands::mark(source, k))

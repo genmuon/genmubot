@@ -864,6 +864,7 @@ pub(crate) fn window<S: 'static>(
             .child(rune::auto_grow(field_inner, 1, 4)),
         w.edit.focused,
     )
+    .pl(8.0)
     .key("aside-question")
     .grow(1.0)
     .min_w(0.0);

@@ -1274,6 +1274,21 @@ pub fn panel(s: &State, k: &Kit, width: f32) -> El {
         .then(|| s.hooks.navigation().account_pay_page(s, k, mobile))
         .flatten();
     let page_content = page_content.child(paying.unwrap_or_else(|| {
+        let body = col()
+            .key("panel-body")
+            .w_full()
+            .pt(if mobile { 4.0 } else { 2.0 })
+            .px(if mobile { 12.0 } else { 20.0 })
+            .pb(if mobile { 16.0 } else { 20.0 })
+            .gap(16.0)
+            .child(content);
+        // The remote terminal takes the sheet's whole height; a shorter sheet still scrolls
+        // to the rest, since the body never gets smaller than its content.
+        let body = if page == screen::PAGE {
+            body.grow(1.0)
+        } else {
+            body
+        };
         super::parts::scrollbar(
             k,
             col()
@@ -1283,16 +1298,7 @@ pub fn panel(s: &State, k: &Kit, width: f32) -> El {
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
-                .child(
-                    col()
-                        .key("panel-body")
-                        .w_full()
-                        .pt(if mobile { 4.0 } else { 2.0 })
-                        .px(if mobile { 12.0 } else { 20.0 })
-                        .pb(if mobile { 16.0 } else { 20.0 })
-                        .gap(16.0)
-                        .child(content),
-                ),
+                .child(body),
         )
     }));
     // Small print at the card's lower right, under whatever the page scrolls.

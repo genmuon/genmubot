@@ -2312,9 +2312,14 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
         if let Some((prompt, command, cwd)) = terminal_command {
             terminal_card_view = true;
             let mut header_copy = col().grow(1.0).min_w(0.0).gap(1.0).child(
-                text(tr("需在终端执行"))
-                    .font(font(k, 14.0, 600.0))
-                    .color(k.c.text_base),
+                // A finished card names the tool; the status line below says how it ended.
+                text(tr(if pending {
+                    "需在终端执行"
+                } else {
+                    "终端"
+                }))
+                .font(font(k, 14.0, 600.0))
+                .color(k.c.text_base),
             );
             if let Some(dir) = cwd {
                 header_copy = header_copy.child(
@@ -2357,6 +2362,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                 body.push(
                     super::quiet_disclosure(k, key, tr("查看命令"), open)
                         .self_start()
+                        .ml(-6.0)
                         .on_press(move |s: &mut State| {
                             if s.edits.remove(&toggle).is_none() {
                                 s.edits.insert(toggle.clone(), rune::TextEdit::default());
@@ -2642,6 +2648,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
             body.push(
                 super::quiet_disclosure(k, key, tr("查看问题"), open)
                     .self_start()
+                    .ml(-6.0)
                     .on_press(move |s: &mut State| {
                         if s.edits.remove(&toggle).is_none() {
                             s.edits.insert(toggle.clone(), rune::TextEdit::default());
@@ -2901,7 +2908,9 @@ fn terminal_card(
             .on_edit(move |s: &mut State| s.edit_mut(&bind))
             .build(k);
         body.push(
-            crate::theme::well(k, area.w_full(), focused).key(format!("terminal-output-{id}")),
+            crate::theme::well(k, area.w_full(), focused)
+                .pl(8.0)
+                .key(format!("terminal-output-{id}")),
         );
     }
 

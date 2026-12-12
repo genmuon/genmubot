@@ -2685,3 +2685,26 @@ fn remote_audio_toggle_enables_stream_mutes_without_reconnect_and_resets_cleanly
     assert!(!rt.state.screen.audio_enabled);
     assert!(!rt.state.screen.audio_muted);
 }
+
+#[test]
+fn mobile_zoom_keys_are_named_for_screen_readers() {
+    let mut rt = rune::Runtime::new(
+        human(),
+        |s, _| controls::toolbar(s, &crate::theme::kit(false), true),
+        (390.0, 200.0),
+        rune::Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    let elements = rt.elements();
+    for (key, name) in [
+        ("screen-zoom-out", "缩小视图"),
+        ("screen-zoom-in", "放大视图"),
+        ("screen-zoom-fit", "适应"),
+    ] {
+        let el = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("{key} must render on mobile"));
+        assert_eq!(el.label.as_deref(), Some(tr(name).as_str()), "{key}");
+    }
+}
