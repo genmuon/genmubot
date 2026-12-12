@@ -128,7 +128,7 @@ fn glyph(kind: &str) -> &'static Icon {
         "check" => &TICKED,
         "person" => &icons::USER,
         "file" => &icons::PAPERCLIP,
-        "link" => &icons::LINK,
+        "link" => &icons::HYPERLINK,
         _ => &TEXT,
     }
 }

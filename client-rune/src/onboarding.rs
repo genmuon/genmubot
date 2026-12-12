@@ -4139,20 +4139,39 @@ fn team_page(k: &Kit, card: El, o: &Onboarding) -> El {
                         .color(k.c.text_base)
                         .selectable(true),
                 )
-                .child(label(k, &tr("等管理员批准这台设备")))
-                .child(label(k, &tr("批准后这里会自动继续"))),
+                .child(label(k, &tr("等管理员批准这台设备")).align(rune::Align::Center))
+                .child(
+                    label(k, &tr("把上面的数字告诉管理员，批准后这里会自动继续"))
+                        .align(rune::Align::Center),
+                ),
         );
     }
     let hooks = crate::hooks::default_hooks();
     let ready = f.names(hooks.as_ref()).is_some() && f.secret().is_some();
     let submit = when(!busy && ready, |s| s.onboarding.team_submit());
-    card.child(input(
-        k,
-        "onboarding-team-company",
-        &tr("团队 ID 或主账号 GenmuID"),
-        &f.company,
-        |o| &mut o.team.company,
-        submit,
+    // A field filled in (from a team link, say) has lost its placeholder, so every field keeps its
+    // name above it; always drawn, so the card does not grow on the first keystroke. The field
+    // already carries the name for screen readers.
+    let named = |name: &str, field: El| {
+        col()
+            .w_full()
+            .gap(4.0)
+            .child(label(k, name).a11y_hidden())
+            .child(field)
+    };
+    let company = tr("团队 ID 或主账号 GenmuID");
+    let user = tr("子账号");
+    let password = tr("密码");
+    card.child(named(
+        &company,
+        input(
+            k,
+            "onboarding-team-company",
+            &company,
+            &f.company,
+            |o| &mut o.team.company,
+            submit,
+        ),
     ))
     .children(
         hooks
@@ -4160,13 +4179,16 @@ fn team_page(k: &Kit, card: El, o: &Onboarding) -> El {
             .team_company_invalid(&f.company.text)
             .then(|| label(k, &tr("填管理员给你的团队 ID，或主账号的 GenmuID"))),
     )
-    .child(input(
-        k,
-        "onboarding-team-user",
-        &tr("子账号"),
-        &f.user,
-        |o| &mut o.team.user,
-        submit,
+    .child(named(
+        &user,
+        input(
+            k,
+            "onboarding-team-user",
+            &user,
+            &f.user,
+            |o| &mut o.team.user,
+            submit,
+        ),
     ))
     .children(
         hooks
@@ -4174,13 +4196,16 @@ fn team_page(k: &Kit, card: El, o: &Onboarding) -> El {
             .team_user_invalid(&f.user.text)
             .then(|| label(k, &tr("子账号是 2 到 32 位字母或数字，或邮箱"))),
     )
-    .child(input(
-        k,
-        "onboarding-team-password",
-        &tr("密码"),
-        &f.password,
-        |o| &mut o.team.password,
-        submit,
+    .child(named(
+        &password,
+        input(
+            k,
+            "onboarding-team-password",
+            &password,
+            &f.password,
+            |o| &mut o.team.password,
+            submit,
+        ),
     ))
     .child(primary(
         k,

@@ -900,7 +900,7 @@ pub(crate) fn card(s: &State, k: &Kit) -> El {
         header = header.child(icon_button(
             "notion-card-open",
             tr("在 Notion 打开"),
-            super::super::panels::connections::brands::glyph("notion").unwrap_or(&icons::LINK),
+            super::super::panels::connections::brands::glyph("notion").unwrap_or(&icons::HYPERLINK),
             28.0,
             k,
             move |s| s.dispatch(Action::OpenUrl(url.clone())),
