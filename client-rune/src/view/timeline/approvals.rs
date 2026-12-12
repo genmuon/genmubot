@@ -1238,7 +1238,7 @@ pub(super) fn details(s: &State, action: &Value, k: &Kit) -> Parts {
                 }
                 Some(Value::String(words)) => words.clone(),
                 Some(Value::Number(number)) => number.to_string(),
-                Some(Value::Bool(enabled)) => tr(if *enabled { "开启" } else { "关闭" }),
+                Some(Value::Bool(enabled)) => tr(if *enabled { "开启" } else { "关" }),
                 None if default_on_create => tr("默认"),
                 _ => continue,
             };

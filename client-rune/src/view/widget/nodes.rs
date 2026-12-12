@@ -158,9 +158,11 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
                     _ => e.grow(1.0).min_w(0.0).w(0.0),
                 }),
         ),
+        // Parts that do not fit wrap onto the next line, never past the card's edge.
         "spread" => row()
             .w_full()
             .gap(GAP)
+            .flex_wrap()
             .center_y()
             .justify_between()
             .children(children(cx, node, path)),

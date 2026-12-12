@@ -108,7 +108,7 @@ pub(crate) fn selectable_text(
 /// Renders a selectable question prompt for the main workbench `State`:
 /// - Full text is drag-selectable and copyable (`Cmd/Ctrl+C` or right-click Copy).
 /// - Detected `http://`/`https://` URLs are directly clickable and support right-click Open/Copy Link.
-/// - When one or more URLs are present, a compact quiet "Copy Link" button row appears underneath.
+/// - When one or more URLs are present, a compact quiet "Copy link" button row appears underneath.
 pub(crate) fn prompt(
     s: &State,
     k: &Kit,

@@ -1006,6 +1006,19 @@ fn a_pr_goes_to_the_bot_chosen_from_the_menu_at_the_end_of_its_tab_row() {
     assert!(rt.state.menu_over.is_none());
 }
 
+/// The subject is shown nowhere else on the card, so a long one wraps instead of being cut.
+#[test]
+fn a_long_pr_subject_takes_a_second_line_above_the_tabs() {
+    let mut rt = open_rt((1280.0, 860.0), fixtures::pull_card);
+    settle_rt(&mut rt);
+    let [_, y, _, h] = rect(&rt, "pull-card-title");
+    assert!(h > 40.0, "two lines of the 20pt title, got {h}");
+    assert!(
+        y + h <= rect(&rt, "pull-tab-discussion")[1],
+        "the tabs stay under it"
+    );
+}
+
 #[test]
 fn a_pr_row_opens_its_card_in_the_app_and_github_stays_one_key_away() {
     use crate::view::connector_widget::{answer, pull};

@@ -2408,8 +2408,11 @@ pub(crate) fn card(s: &State, k: &Kit) -> El {
         .as_ref()
         .ok()
         .and_then(|value| header_preview(s, k, pull, value));
+    // The subject is not repeated in the body, so a long one gets a second line; the padding
+    // only shows then, a one-line title keeps the bar's 48.
     let header = super::super::reader::bar("pull-card-header")
-        .child(super::super::reader::title(s, k, "pull-card-title", title))
+        .py(8.0)
+        .child(super::super::reader::title(s, k, "pull-card-title", title).max_lines(2))
         .children(preview_action)
         .child(icon_button(
             "pull-card-github",
