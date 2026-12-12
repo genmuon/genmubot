@@ -11,6 +11,7 @@ Run any test by name with `cargo test <name>`.
 
 | Source | Invariant | How it holds | Test |
 |---|---|---|---|
+| Database format 14 | A new database and a format 13 database upgraded after backup can both query the queued and forgotten turns by Bot using their indexes. Older databases can still upgrade before workbench tables exist. | Counterexample | `format_14_indexes_queued_and_forgotten_turns_on_creation_and_upgrade`, `format_14_allows_older_databases_missing_workbench_tables` |
 | Desktop rendering | A retained sheet background matches a full redraw, reflects new pixels at unchanged image coordinates and is released when the sheet closes | Exact instance comparison and renderer resource generations | `stationary_sheet_keeps_pixels_but_tracks_live_images_and_foreground` |
 | Desktop lists | In a large roster the last team Bot and subsequent personal Bots stay reachable after folding, unfolding and scrolling | Counterexample | `team_roster_scrolls_inside_the_card_and_keeps_the_following_personal_rows` |
 | Desktop lists | Moving the cursor reveals a cell even when its row has been unmounted | Counterexample | `arrow_keys_reveal_a_grid_cell_after_its_row_was_unmounted`, `moving_the_cursor_mounts_the_target_sheet_row_in_both_directions` |

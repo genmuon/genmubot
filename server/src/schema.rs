@@ -206,6 +206,21 @@ const STEPS: &[Step] = &[
         }
         Ok(())
     },
+    // 14: find each Bot's queued tasks in order and its forgotten turns by Bot.
+    |c| {
+        if column_exists(c, "tasks", "bot_id")?
+            && column_exists(c, "tasks", "created_at")?
+            && column_exists(c, "tasks", "status")?
+        {
+            c.execute_batch(
+                "CREATE INDEX IF NOT EXISTS tasks_queued ON tasks(bot_id,created_at) WHERE status='queued';",
+            )?;
+        }
+        c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS forgotten_turns(task_id TEXT PRIMARY KEY REFERENCES tasks(id),bot_id TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS forgotten_by_bot ON forgotten_turns(bot_id);",
+        )
+    },
 ];
 pub const CURRENT: i64 = FIRST + STEPS.len() as i64;
 
@@ -610,6 +625,53 @@ mod tests {
             )
             .unwrap();
         assert_eq!(preferred, "gemini-2.5-pro");
+    }
+
+    #[test]
+    fn format_14_indexes_queued_and_forgotten_turns_on_creation_and_upgrade() {
+        let c = Connection::open_in_memory().unwrap();
+        crate::init_db(&c).unwrap();
+        c.execute_batch(
+            "INSERT INTO bots(id,name,provider,project) VALUES('b','Bot','codex','.');
+             INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES
+                ('q','b','next','queued','one'),('f','b','past','done','two');
+             INSERT INTO forgotten_turns(task_id,bot_id) VALUES('f','b');",
+        )
+        .unwrap();
+        let check_indexes = || {
+            for (query, expected) in [
+                ("SELECT id FROM tasks INDEXED BY tasks_queued
+                  WHERE bot_id='b' AND status='queued' ORDER BY created_at", "q"),
+                ("SELECT task_id FROM forgotten_turns INDEXED BY forgotten_by_bot WHERE bot_id='b'", "f"),
+            ] {
+                let found: String = c.query_row(query, [], |r| r.get(0)).unwrap();
+                assert_eq!(found, expected);
+            }
+        };
+        check_indexes();
+        c.execute_batch(
+            "DROP INDEX tasks_queued; DROP INDEX forgotten_by_bot; PRAGMA user_version=13;",
+        )
+        .unwrap();
+        let mut backup = None;
+        upgrade(&c, |from| {
+            backup = Some(from);
+            Ok(())
+        })
+        .unwrap();
+        check_indexes();
+        assert_eq!(backup, Some(13));
+        assert_eq!(version(&c), CURRENT);
+        upgrade(&c, |_| panic!("already upgraded")).unwrap();
+    }
+
+    #[test]
+    fn format_14_allows_older_databases_missing_workbench_tables() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE bots(id TEXT PRIMARY KEY); PRAGMA user_version=11;")
+            .unwrap();
+        upgrade(&c, |_| Ok(())).unwrap();
+        assert_eq!(version(&c), CURRENT);
     }
 
     #[test]
