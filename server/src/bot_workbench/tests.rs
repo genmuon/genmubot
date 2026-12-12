@@ -1207,6 +1207,41 @@ fn a_personal_bots_tabs_run_side_by_side_with_one_turn_per_tab() {
     assert_eq!(next(), None);
 }
 
+#[test]
+fn a_registered_turn_holds_only_its_own_tab_until_cleanup() {
+    let (a, _d) = fixture();
+    let c = a.db();
+    c.execute(
+        "INSERT INTO bots(id,name,provider,project) VALUES('peer','Peer','codex','')",
+        [],
+    )
+    .unwrap();
+    let chat = |bot, key| insert_from(&a, &c, bot, key, "work", "work", "{}", "user").unwrap();
+    let peer = chat("peer", "other-bot");
+    let worker = chat("b", "worker");
+    let same = chat("b", "same-tab");
+    let other = chat("b", "other-tab");
+    threads::place(&c, "b", "another", &other).unwrap();
+    c.execute("UPDATE tasks SET created_at='2026-01-01'", [])
+        .unwrap();
+
+    let (tx, _rx) = watch::channel(false);
+    a.stops.lock().unwrap().insert(peer, tx.clone());
+    let next = || super::execution::next_run(&a, &c, "b").unwrap();
+    assert_eq!(next(), Some(worker.clone()));
+    a.stops.lock().unwrap().insert(worker.clone(), tx);
+    for status in ["queued", "running", "completed", "failed", "stopped"] {
+        c.execute(
+            "UPDATE tasks SET status=?2 WHERE id=?1",
+            params![worker, status],
+        )
+        .unwrap();
+        assert_eq!(next().as_deref(), Some(other.as_str()), "{status}");
+    }
+    a.stops.lock().unwrap().remove(&worker);
+    assert_eq!(next(), Some(same));
+}
+
 #[tokio::test]
 async fn a_message_sent_while_the_run_waits_on_an_approval_card_queues_and_keeps_the_card() {
     let (a, _d) = fixture();

@@ -2076,15 +2076,12 @@ fn done_so_far_for(seen: &[Value], reason: &str) -> Result<Option<String>, Strin
 /// An ordinary member chat can read the shared Bot workspace in parallel. Its writable
 /// directory belongs to its own conversation, including a private subfolder on the main tab.
 fn parallel_team_chat(c: &Connection, task: &str) -> rusqlite::Result<Option<String>> {
-    c.query_row(
-        &format!(
-            "SELECT {} FROM bot_messages m WHERE m.task_id=?1 AND m.origin IN ('user','compact')
-             AND m.author IS NOT NULL AND json_extract(m.payload,'$.team_admin') IS NOT 1",
-            bot_workbench::thread_sql("m.task_id"),
-        ),
-        [task],
-        |row| row.get(0),
-    )
+    c.prepare_cached(&format!(
+        "SELECT {} FROM bot_messages m WHERE m.task_id=?1 AND m.origin IN ('user','compact')
+         AND m.author IS NOT NULL AND json_extract(m.payload,'$.team_admin') IS NOT 1",
+        bot_workbench::thread_sql("m.task_id"),
+    ))?
+    .query_row([task], |row| row.get(0))
     .optional()
 }
 

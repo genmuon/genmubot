@@ -356,30 +356,16 @@ fn record_plan(
     )?;
     Ok(())
 }
-// Background runs (`fleet::background`) take their own way through [`next_run`] and are left
-// out of everything below: they neither wait for the Bot's other runs nor hold them up.
-fn oldest_queued(c: &Connection, bot_id: &str) -> rusqlite::Result<Option<String>> {
-    c.query_row(
-        &format!("SELECT id FROM tasks WHERE bot_id=?1 AND status='queued' AND NOT {} ORDER BY created_at,rowid LIMIT 1", fleet::background::sql("id")),
-        [bot_id],
-        |r| r.get(0),
-    )
-    .optional()
-}
-
 /// The tab an ordinary chat turn of a personal Bot runs in, beside its other tabs' turns, the way
 /// two sessions of one CLI share a folder. A group's turn is the member's tab for that group.
 /// Work handed in or on, workflows and automation need the Bot to themselves: `None`.
 pub fn personal_chat(c: &Connection, task: &str) -> rusqlite::Result<Option<String>> {
-    c.query_row(
-        &format!(
-            "SELECT {} FROM bot_messages m WHERE m.task_id=?1 AND m.origin IN ('user','room','compact')
-             AND NOT EXISTS(SELECT 1 FROM delegations d WHERE d.task_id=m.task_id)",
-            super::threads::of("m.task_id"),
-        ),
-        [task],
-        |row| row.get(0),
-    )
+    c.prepare_cached(&format!(
+        "SELECT {} FROM bot_messages m WHERE m.task_id=?1 AND m.origin IN ('user','room','compact')
+         AND NOT EXISTS(SELECT 1 FROM delegations d WHERE d.task_id=m.task_id)",
+        super::threads::of("m.task_id"),
+    ))?
+    .query_row([task], |row| row.get(0))
     .optional()
 }
 
@@ -391,20 +377,22 @@ fn next_parallel(
     registered: &[String],
     lane: fn(&Connection, &str) -> rusqlite::Result<Option<String>>,
 ) -> rusqlite::Result<Option<String>> {
-    // A worker claims its task before it marks it running, and stays registered through cleanup.
+    // Workers register before running and stay registered through cleanup. Look them up
+    // by ID separately so the status index can skip this Bot's entire finished history.
     let mut running = c.prepare_cached(&format!(
-        "SELECT id FROM tasks WHERE bot_id=?1 AND NOT {} AND
-         (status='running' OR id IN (SELECT value FROM json_each(?2)))",
+        "SELECT id FROM (
+             SELECT id FROM tasks INDEXED BY tasks_bot_status WHERE bot_id=?1 AND status='running'
+             UNION ALL
+             SELECT t.id FROM json_each(?2) w CROSS JOIN tasks t ON t.id=w.value WHERE t.bot_id=?1
+         ) WHERE NOT {}",
         fleet::background::sql("id")
     ))?;
     let active = running
-        .query_map(params![bot, json!(registered).to_string()], |r| {
-            r.get::<_, String>(0)
-        })?
+        .query_map(
+            params![bot, serde_json::to_string(registered).unwrap()],
+            |r| r.get::<_, String>(0),
+        )?
         .collect::<rusqlite::Result<HashSet<_>>>()?;
-    if active.is_empty() {
-        return oldest_queued(c, bot);
-    }
     let mut occupied = HashSet::new();
     for id in &active {
         let Some(thread) = lane(c, id)? else {
@@ -413,11 +401,15 @@ fn next_parallel(
         occupied.insert(thread);
     }
     let mut queued = c.prepare_cached(&format!(
-        "SELECT id FROM tasks WHERE bot_id=?1 AND status='queued' AND NOT {} ORDER BY created_at,rowid",
+        "SELECT id FROM tasks INDEXED BY tasks_bot_status
+         WHERE bot_id=?1 AND status='queued' AND NOT {} ORDER BY created_at,rowid",
         fleet::background::sql("id")
     ))?;
     for id in queued.query_map([bot], |r| r.get::<_, String>(0))? {
         let id = id?;
+        if active.is_empty() {
+            return Ok(Some(id));
+        }
         if active.contains(&id) {
             continue;
         }
