@@ -36,6 +36,7 @@ pub(crate) mod preview;
 #[path = "bot_details/routines.rs"]
 pub(in crate::view) mod routines;
 
+const ACCESS_REFRESH: Duration = Duration::from_secs(3);
 pub(super) const APPROVAL_MENU: &str = "composer-approval";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,6 +217,11 @@ pub(super) fn showing(s: &State) -> bool {
     }
 }
 fn reset_access_view(s: &mut State) {
+    if s.edits.get(crate::view::SELECT_OPEN).is_some_and(|edit| {
+        edit.text.starts_with("bot-") || edit.text.starts_with("team-approval-")
+    }) {
+        s.edits.remove(crate::view::SELECT_OPEN);
+    }
     s.bot_details.access_page = access::Page::Home;
     s.bot_details.access_scroll = rune::Live::new(0.0);
     s.bot_details.grants_collapsed = false;
@@ -396,11 +402,8 @@ pub(super) fn select_tab(s: &mut State, tab: Tab) {
             if channels::supported(&found) {
                 channels::read(s, &bot);
             }
-            if found["team"].is_object() && access::moves(s, &found) {
-                s.dispatch(Action::ReadPanel(crate::model::computers_for(&found)));
-            } else if found["computer_use"] == true || access::moves(s, &found) {
-                request(s, BotAction::ReadComputers { bot }, Resource::Computers);
-            }
+            read_access_computers(s, &bot);
+            s.bot_details.next_poll = Some(Instant::now() + ACCESS_REFRESH);
         }
         Tab::Routines => request(
             s,
@@ -1687,6 +1690,25 @@ pub fn apply_error(s: &mut State, action: &BotAction, error: &BotError) {
     channels::failed(s, action, error);
     super::bot_menu::apply_error(s, action, error);
 }
+
+fn read_access_computers(s: &mut State, bot: &str) {
+    let Some(current) = s.bots.iter().find(|item| item["id"] == bot) else {
+        return;
+    };
+    let can_move = access::moves(s, current);
+    if can_move && current["team"].is_object() {
+        s.dispatch(Action::ReadPanel(crate::model::computers_for(current)));
+    } else if can_move
+        || (crate::capabilities::node_computer_use(s) && current["computer_use"] == true)
+    {
+        request(
+            s,
+            BotAction::ReadComputers { bot: bot.into() },
+            Resource::Computers,
+        );
+    }
+}
+
 pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     let changed = channels::poll_photo(s, tx, crate::desktop::focused());
     if s.fixture || !showing(s) || !s.ready {
@@ -1698,11 +1720,11 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
         tx.wake_after(due - now);
         return changed;
     }
-    let cadence = Duration::from_secs(if s.bot_details.tab == Some(Tab::Access) {
-        3
+    let cadence = if s.bot_details.tab == Some(Tab::Access) {
+        ACCESS_REFRESH
     } else {
-        5
-    });
+        Duration::from_secs(5)
+    };
     s.bot_details.next_poll = Some(now + cadence);
     tx.wake_after(cadence);
     let Some(bot) = s.bot_details.bot.clone() else {
@@ -1729,8 +1751,11 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
                 );
             }
         }
+        Some(Tab::Access) if s.bot_details.access_page == access::Page::Home => {
+            read_access_computers(s, &bot);
+        }
         Some(Tab::Access) => {
-            // Snapshot the overview on entry. Only the visible detail needs live refresh.
+            // Only refresh controls visible on the current page.
             let Some(current) = s.bots.iter().find(|item| item["id"] == bot) else {
                 return changed;
             };
@@ -1741,16 +1766,6 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
                     Resource::Processes(bot),
                 ),
                 access::Page::Channels if channels::supported(current) => channels::read(s, &bot),
-                access::Page::Computer if current["computer_use"] == true => {
-                    request(s, BotAction::ReadComputers { bot }, Resource::Computers)
-                }
-                access::Page::Node if access::moves(s, current) => {
-                    if current["team"].is_object() {
-                        s.dispatch(Action::ReadPanel(crate::model::computers_for(current)));
-                    } else {
-                        request(s, BotAction::ReadComputers { bot }, Resource::Computers);
-                    }
-                }
                 _ => {}
             }
         }

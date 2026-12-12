@@ -604,6 +604,10 @@ pub fn chat_side(s: &mut State, tab: view::bot_details::Tab) {
                 entry["team"] =
                     json!({"role":"admin","department":"design","department_name":"Studio"});
                 s.boot["team"] = json!({"user":"owner","admin":true});
+                s.put(
+                    format!("/computers?bot={bot}"),
+                    json!({"computers":[{"id":"primary"},{"id":"studio","name":"Studio","online":true}]}),
+                );
                 s.put(format!("/connectors?bot={bot}"), json!({"connectors":apps}));
                 s.put(format!("/team/bots/{bot}/deployment"),json!({"ssh_enabled":true,"can_manage_ssh":true,"deployments":[{"name":"Demo"},{"name":"Staging"}]}));
             } else {
