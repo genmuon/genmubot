@@ -754,6 +754,7 @@ fn shared_skill_row(s: &State, skill: &Value, k: &Kit) -> El {
                         });
                     })
                     .build(k)
+                    .help(tr("启用共享技能"))
                     .key(format!("shared-skill-toggle-{name}")),
             )
             .child(super::super::icon_button_off(
@@ -983,6 +984,7 @@ fn skill_row(s: &State, skill: &Value, k: &Kit) -> El {
                     });
                 })
                 .build(k)
+                .help(tr("启用技能"))
                 .key(format!("skill-toggle-{path}")),
         )
 }
@@ -1407,6 +1409,21 @@ mod tests {
         assert!(rt.find("shared-skill-delete-weekly").is_some());
         assert!(rt.find("skill-share-bots/b1/skills/deploy.md").is_some());
         assert!(rt.find("skill-toggle-bots/b1/skills/deploy.md").is_some());
+        // The bare switches beside the share and delete actions name themselves on hover.
+        let help = |key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .and_then(|e| e.help)
+        };
+        assert_eq!(
+            help("skill-toggle-bots/b1/skills/deploy.md").as_deref(),
+            Some("启用技能")
+        );
+        assert_eq!(
+            help("shared-skill-toggle-weekly").as_deref(),
+            Some("启用共享技能")
+        );
 
         // Toggle shared skill -> PATCH /shared-skills/weekly
         let (tx, ty) = rt.find("shared-skill-toggle-weekly").unwrap();
