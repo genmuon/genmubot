@@ -781,7 +781,7 @@ fn shared_skill_row(s: &State, skill: &Value, k: &Kit) -> El {
             .gap(8.0)
             .flex_wrap()
             .center_y()
-            .child(super::super::panels::small_action(
+            .child(super::super::panels::quiet_action(
                 k,
                 &format!("shared-skill-delete-cancel-{name}"),
                 "取消",
@@ -1244,7 +1244,7 @@ fn template_card(s: &State, k: &Kit, item: &Value, admin: bool) -> El {
     let mut actions = row().w_full().justify_end().gap(6.0).center_y().flex_wrap();
     if confirming {
         actions = actions
-            .child(super::super::panels::small_action(
+            .child(super::super::panels::quiet_action(
                 k,
                 &format!("team-template-delete-cancel-{id}"),
                 "取消",

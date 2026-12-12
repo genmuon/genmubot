@@ -326,7 +326,7 @@ pub(super) fn diff_interactive(s: &State, k: &Kit, key: &str, path: &str, diff_t
                                     submit_diff_note(s, &send_key, &send_loc, &excerpt);
                                 },
                             ))
-                            .child(button(
+                            .child(ghost(
                                 format!("{note_key}-cancel"),
                                 tr("取消"),
                                 k,
@@ -1014,7 +1014,7 @@ fn rollback_preview_card(
                             }
                         },
                     ))
-                    .child(button(
+                    .child(ghost(
                         format!("{key}-rollback-cancel"),
                         tr("取消"),
                         k,
@@ -1130,7 +1130,7 @@ fn list_with(s: &State, m: &Value, k: &Kit, prefix: &str) -> El {
                         off,
                         go,
                     ))
-                    .child(button(format!("{key}-revert-cancel"), tr("取消"), k, ask));
+                    .child(ghost(format!("{key}-revert-cancel"), tr("取消"), k, ask));
             } else {
                 let ask = toggle(confirm.clone());
                 let label = if !selected_paths.is_empty() {

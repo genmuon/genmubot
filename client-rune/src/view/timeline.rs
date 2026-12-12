@@ -2555,7 +2555,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
             }
             let skip_id = id.clone();
             let skip_hash = payload_hash.clone();
-            footer.push(button_off(
+            footer.push(ghost_off(
                 format!("question-skip-{id}"),
                 tr("跳过"),
                 k,
@@ -3095,7 +3095,7 @@ fn secret_card(
         move |s, _| submit_input(s),
     ));
     let skip_id = id.clone();
-    footer.push(button_off(
+    footer.push(ghost_off(
         format!("secret-skip-{id}"),
         tr("跳过"),
         k,

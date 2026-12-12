@@ -30,7 +30,7 @@ fn views() -> Vec<(String, String)> {
                 continue;
             }
             let text = std::fs::read_to_string(&path).unwrap();
-            let end = text.find("#[cfg(test)]\nmod tests").unwrap_or(text.len());
+            let end = text.find("#[cfg(test)]\nmod tests {").unwrap_or(text.len());
             found.push((name, text[..end].to_owned()));
         }
     }
@@ -612,6 +612,30 @@ fn reaching_rows_have_a_bold_face() {
     assert!(
         by_hand.is_empty(),
         "bold picked by hand, not hover_glyph: {by_hand:?}"
+    );
+}
+
+/// A Cancel, Skip or Later built straight from `theme::Button` backs out of the action beside
+/// it, so its builder sets the Ghost look `confirm_dialog` gives its Cancel; left at the default
+/// it would be a second accent key next to the primary.
+#[test]
+fn dismiss_buttons_built_by_hand_are_ghost() {
+    let mut found = Vec::new();
+    for (name, text) in views() {
+        for label in ["取消", "跳过", "稍后"] {
+            for (at, call) in text.match_indices(&format!("Button::new(tr(\"{label}\"))")) {
+                let end = text[at..].find(".build(").map_or(text.len(), |n| at + n);
+                let chain = &text[at..end];
+                if !chain.contains("ButtonVariant::Ghost") && !chain.contains(".danger_ghost()") {
+                    found.push(format!("{name}:{}: {call}", line(&text, at)));
+                }
+            }
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "dismiss keys without the Ghost look:\n{}",
+        found.join("\n")
     );
 }
 

@@ -1346,6 +1346,33 @@ fn button_off(
         .key(key)
 }
 
+/// `button` for a Cancel or Skip beside the action it backs out of: the Ghost key
+/// `confirm_dialog` gives its Cancel, so it never reads as a second primary.
+fn ghost(
+    key: impl Into<String>,
+    caption: impl Into<String>,
+    k: &Kit,
+    action: impl Fn(&mut State) + 'static,
+) -> El {
+    ghost_off(key, caption, k, false, action)
+}
+
+/// `ghost` that may be unavailable, as `button_off` is.
+fn ghost_off(
+    key: impl Into<String>,
+    caption: impl Into<String>,
+    k: &Kit,
+    off: bool,
+    action: impl Fn(&mut State) + 'static,
+) -> El {
+    crate::theme::Button::new(caption)
+        .variant(rune_kit::ButtonVariant::Ghost)
+        .disabled(off)
+        .on_press(action)
+        .build(k)
+        .key(key)
+}
+
 /// EmptyState: a well waiting to be filled, its mark on a raised key over a serif title.
 /// `small` is data-size="sm".
 /// A choice key's mark: Solar's check when chosen, an empty ring otherwise (no text glyphs).

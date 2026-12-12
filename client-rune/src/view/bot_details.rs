@@ -752,9 +752,13 @@ fn profile(s: &State, k: &Kit, bot: &Value) -> El {
                 )
                 .default_button(),
             )
-            .child(button(k, "bot-name-cancel", tr("取消"), disabled, |s| {
-                s.bot_details.renaming = false
-            }));
+            .child(super::panels::quiet_action(
+                k,
+                "bot-name-cancel",
+                "取消",
+                disabled,
+                |s| s.bot_details.renaming = false,
+            ));
     } else {
         name = name
             .child(muted(bot["name"].as_str().unwrap_or("Bot"), k))
@@ -1019,9 +1023,15 @@ fn identity(s: &State, k: &Kit, bot: &Value) -> El {
                     .w_full()
                     .gap(6.0)
                     .justify_end()
-                    .child(button(k, "bot-name-cancel", tr("取消"), disabled, |s| {
-                        s.bot_details.renaming = false;
-                    }))
+                    .child(super::panels::quiet_action(
+                        k,
+                        "bot-name-cancel",
+                        "取消",
+                        disabled,
+                        |s| {
+                            s.bot_details.renaming = false;
+                        },
+                    ))
                     .child(
                         button(
                             k,
@@ -1234,7 +1244,7 @@ fn avatar_dialog(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
         use_robot: |s| s.bot_details.avatar.replace_text("🤖"),
         close,
         buttons: [
-            super::panels::action(k, "bot-avatar-cancel", "取消", disabled, close),
+            super::panels::ghost_action(k, "bot-avatar-cancel", "取消", disabled, close),
             save,
         ],
         error: s.error.as_deref(),

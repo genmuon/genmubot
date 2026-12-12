@@ -1535,7 +1535,7 @@ fn edit_buttons(
     let action = action.clone();
     vec![
         crate::theme::Button::new(tr("取消"))
-            .variant(ButtonVariant::Neutral)
+            .variant(ButtonVariant::Ghost)
             .disabled(disabled)
             .on_press(cancel)
             .build(k)

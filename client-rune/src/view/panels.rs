@@ -89,7 +89,7 @@ pub(super) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
                     use_robot: |_| {},
                     close: cancel,
                     buttons: [
-                        action(k, "bot-avatar-cancel", "取消", disabled, cancel),
+                        ghost_action(k, "bot-avatar-cancel", "取消", disabled, cancel),
                         primary(
                             k,
                             "new-bot-avatar-done",
@@ -162,6 +162,25 @@ pub fn action(
         key,
         label,
         ButtonVariant::Neutral,
+        ControlSize::Regular,
+        disabled,
+        f,
+    )
+}
+
+/// `action` for a Cancel beside a dialog's primary: the Ghost look of `confirm_dialog`.
+pub fn ghost_action(
+    k: &Kit,
+    key: &str,
+    label: &str,
+    disabled: bool,
+    f: impl Fn(&mut State) + 'static,
+) -> El {
+    button(
+        k,
+        key,
+        label,
+        ButtonVariant::Ghost,
         ControlSize::Regular,
         disabled,
         f,
@@ -1904,7 +1923,10 @@ fn new_bot(s: &State, k: &Kit) -> El {
             "创建新 Bot"
         }),
         body,
-        vec![action(k, "new-bot-cancel", "取消", locked, close), create],
+        vec![
+            ghost_action(k, "new-bot-cancel", "取消", locked, close),
+            create,
+        ],
         close,
     )
 }

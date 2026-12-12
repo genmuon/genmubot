@@ -473,7 +473,7 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
             row()
                 .gap(8.0)
                 .justify_end()
-                .child(button_off("room-cancel", tr("取消"), k, s.busy, close))
+                .child(ghost_off("room-cancel", tr("取消"), k, s.busy, close))
                 .child(
                     crate::theme::Button::new(tr(if editing { "保存" } else { "创建" }))
                         .variant(ButtonVariant::Submit)

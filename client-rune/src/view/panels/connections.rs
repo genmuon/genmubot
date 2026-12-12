@@ -1,6 +1,6 @@
 //! The owner’s connection catalog and transient authorization state.
 use super::*;
-use crate::view::{button, button_off, icons as glyphs};
+use crate::view::{button, button_off, ghost, icons as glyphs};
 use genmubot_client_core::{Api, i18n::t_server};
 use rune::Tx;
 use rune_kit::ButtonVariant;
@@ -2129,7 +2129,7 @@ fn detail(s: &State, k: &Kit, item: &Value) -> El {
                         k,
                         refresh_catalog,
                     ))
-                    .child(button("connection-auth-cancel", tr("取消"), k, cancel_wait)),
+                    .child(ghost("connection-auth-cancel", tr("取消"), k, cancel_wait)),
             );
     } else if !stdio && item["status"] != "connected" && (keyed || !PHONE) {
         // A phone cannot start a sign-in and its button says so; steps to press it would not.
