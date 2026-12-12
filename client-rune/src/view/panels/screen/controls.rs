@@ -410,7 +410,7 @@ pub(super) fn transfer_banner(s: &State, k: &Kit) -> Option<El> {
                 .border(1.0, crate::theme::separator(k))
                 .child(
                     icon(&icons::UPLOAD, 14.0)
-                        .color(k.c.bg_accent)
+                        .color(k.c.icon_accent)
                         .a11y_hidden(),
                 )
                 .child(
@@ -466,7 +466,7 @@ pub(super) fn drop_overlay(k: &Kit) -> El {
         .radius(crate::theme::radius::MD)
         .child(
             icon(&icons::UPLOAD, 24.0)
-                .color(k.c.bg_accent)
+                .color(k.c.icon_accent)
                 .a11y_hidden(),
         )
         .child(

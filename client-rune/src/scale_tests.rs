@@ -542,6 +542,34 @@ fn hover_and_chosen_come_from_the_theme() {
     );
 }
 
+/// The accent itself is a fill, and a pale one sits close to light paper, so words or a glyph
+/// drawn in it fade out. Ink on the page is `text_accent` or `icon_accent`, which keep 4.5:1;
+/// ink on an accent fill is `submit_fg`. Known limit: this sees only a `bg_accent` written inside
+/// the `.color(...)` call; one that arrives through a variable, a parameter or a helper's return
+/// is not seen (so the widget nodes map a Bot's `accent` tone through `ink`, not `color`).
+#[test]
+fn the_accent_fill_is_never_ink() {
+    let call = regex::Regex::new(r"\.color\(").unwrap();
+    let mut off = Vec::new();
+    for (name, text) in views() {
+        let code = mask_rust_literals(&text);
+        for m in call.find_iter(&code) {
+            let open = m.end() - 1;
+            let Some(close) = matching_close(&code, open) else {
+                continue;
+            };
+            if code[open + 1..close].contains("bg_accent") {
+                off.push(format!("{name}:{}", code[..m.start()].lines().count()));
+            }
+        }
+    }
+    assert!(
+        off.is_empty(),
+        "the accent fill as ink:\n{}",
+        off.join("\n")
+    );
+}
+
 /// Every row a page or entry is reached by turns its glyph to the Bold Duotone drawing under
 /// the pointer and when chosen (`icons::hover_glyph`), so each glyph the settings rail and the
 /// entries use has one in `icons::bold`; and no view picks the bold drawing by hand.

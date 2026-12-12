@@ -1615,7 +1615,6 @@ fn discussion_tab(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
         let label = label["label"].as_str().unwrap_or("");
         let tone = match mark(label) {
             Mark::Unreported => continue,
-            Mark::Merged => Tone::Iris,
             Mark::Open => Tone::Success,
             Mark::Wrong => Tone::Danger,
             _ => Tone::Plain,

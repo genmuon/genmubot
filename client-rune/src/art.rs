@@ -952,7 +952,7 @@ fn stage<S: 'static>(
                 text("z")
                     .key(format!("character-sleep-z-{index}"))
                     .font(crate::theme::ui(9.0 * unit, 700.0))
-                    .color(crate::theme::with_system(s, dark).c.bg_accent)
+                    .color(crate::theme::with_system(s, dark).c.text_accent)
                     .absolute(42.0 * unit, 9.0 * unit)
                     .live_offset(offset)
                     .live_opacity(opacity),
