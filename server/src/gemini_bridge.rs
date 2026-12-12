@@ -8,7 +8,7 @@ use base64::{
     Engine as _,
 };
 use ring::{rand::SystemRandom, signature};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::{
     collections::HashSet,
@@ -19,7 +19,10 @@ use std::{
 use tokio::io::AsyncReadExt;
 
 use crate::bridge_extras::{
-    classify_reqwest_error, read_response_capped, zeroize_bytes, zeroize_string,
+    classify_reqwest_error, finish_conversation_summary, finish_summary, read_response_capped,
+    remember_tool_name, start_conversation_summary, start_summary, utf8_prefix, zeroize_bytes,
+    zeroize_string, COMPACT_STEPS_CONTINUE, COMPACT_STEP_SUMMARY_PREFIX, COMPACT_SUMMARY_MAX_BYTES,
+    COMPACT_SUMMARY_PREFIX,
 };
 #[cfg(test)]
 use crate::bridge_extras::{is_sensitive_env_key, strip_sensitive_env};
@@ -56,48 +59,14 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(300);
 const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(60);
 
-#[derive(Serialize, Deserialize)]
-pub struct LaunchEnvelope {
-    pub prompt: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credential: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lease_endpoint: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lease_token: Option<String>,
-}
-
-impl Drop for LaunchEnvelope {
-    fn drop(&mut self) {
-        if let Some(cred) = self.credential.as_mut() {
-            zeroize_string(cred);
-        }
-        if let Some(tok) = self.lease_token.as_mut() {
-            zeroize_string(tok);
-        }
-    }
-}
+pub use crate::bridge_extras::LaunchEnvelope;
 
 pub fn encode_launch_envelope(envelope: &LaunchEnvelope) -> Result<String, String> {
-    let body =
-        serde_json::to_string(envelope).map_err(|_| "Cannot encode Gemini launch payload")?;
-    Ok(format!("{LAUNCH_ENVELOPE_PREFIX}{body}"))
+    envelope.encode(LAUNCH_ENVELOPE_PREFIX, "Gemini")
 }
 
-fn decode_launch_stdin(mut raw: String) -> Result<LaunchEnvelope, String> {
-    if let Some(rest) = raw.strip_prefix(LAUNCH_ENVELOPE_PREFIX) {
-        let parsed = serde_json::from_str::<LaunchEnvelope>(rest)
-            .map_err(|_| "Invalid Gemini launch payload".into());
-        zeroize_string(&mut raw);
-        parsed
-    } else {
-        Ok(LaunchEnvelope {
-            prompt: raw,
-            credential: None,
-            lease_endpoint: None,
-            lease_token: None,
-        })
-    }
+fn decode_launch_stdin(raw: String) -> Result<LaunchEnvelope, String> {
+    LaunchEnvelope::decode(raw, LAUNCH_ENVELOPE_PREFIX, "Gemini")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1536,7 +1505,6 @@ struct SseAssembler {
     stream_error: Option<String>,
     block_reason: Option<String>,
     finish_reason: Option<String>,
-    call_counter: usize,
     msg_id: String,
     started_message: bool,
     open_block: Option<(i64, &'static str)>,
@@ -1552,41 +1520,33 @@ impl SseAssembler {
     }
 
     fn feed_bytes(&mut self, chunk: &[u8], out: &mut Vec<Value>) -> Result<(), String> {
-        let mut rest = chunk;
-        while !rest.is_empty() {
-            if let Some(pos) = rest.iter().position(|&b| b == b'\n') {
-                let piece = &rest[..pos];
-                if self.buf.len().saturating_add(piece.len()) > MAX_SSE_LINE_BYTES {
-                    self.buf.clear();
-                    return Err("SSE event line exceeded 4 MiB limit".into());
-                }
-                self.buf.extend_from_slice(piece);
-                let mut line = std::mem::take(&mut self.buf);
-                while matches!(line.last(), Some(b'\n' | b'\r')) {
-                    line.pop();
-                }
-                self.process_line(&line, out);
-                rest = &rest[pos + 1..];
-            } else {
-                if self.buf.len().saturating_add(rest.len()) > MAX_SSE_LINE_BYTES {
-                    self.buf.clear();
-                    return Err("SSE event line exceeded 4 MiB limit".into());
-                }
-                self.buf.extend_from_slice(rest);
-                break;
+        for piece in chunk.split_inclusive(|b| *b == b'\n') {
+            let line = piece.strip_suffix(b"\n");
+            let bytes = line.unwrap_or(piece);
+            if self.buf.len().saturating_add(bytes.len()) > MAX_SSE_LINE_BYTES {
+                self.buf.clear();
+                return Err("SSE event line exceeded 4 MiB limit".into());
+            }
+            self.buf.extend_from_slice(bytes);
+            if line.is_some() {
+                self.flush_line(out);
             }
         }
         Ok(())
     }
 
-    fn finish_stream(&mut self, out: &mut Vec<Value>) {
-        if !self.buf.is_empty() {
-            let mut line = std::mem::take(&mut self.buf);
-            while matches!(line.last(), Some(b'\n' | b'\r')) {
-                line.pop();
-            }
-            self.process_line(&line, out);
+    fn flush_line(&mut self, out: &mut Vec<Value>) {
+        let mut line = std::mem::take(&mut self.buf);
+        while line.last() == Some(&b'\r') {
+            line.pop();
         }
+        self.process_line(&line, out);
+        line.clear();
+        self.buf = line;
+    }
+
+    fn finish_stream(&mut self, out: &mut Vec<Value>) {
+        self.flush_line(out);
         self.close_open_block(out);
         if self.started_message {
             out.push(json!({
@@ -1715,13 +1675,9 @@ impl SseAssembler {
             return;
         };
         for part in parts {
-            let sig = part
-                .get("thoughtSignature")
-                .map(|v| ("thoughtSignature", v.clone()))
-                .or_else(|| {
-                    part.get("thought_signature")
-                        .map(|v| ("thought_signature", v.clone()))
-                });
+            let sig = ["thoughtSignature", "thought_signature"]
+                .into_iter()
+                .find(|key| part.get(*key).is_some());
 
             if let Some(fc) = part.get("functionCall").and_then(Value::as_object) {
                 let name = fc
@@ -1733,8 +1689,7 @@ impl SseAssembler {
                     continue;
                 }
                 let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
-                self.call_counter += 1;
-                let id = format!("{}-call-{}", self.msg_id, self.call_counter);
+                let id = format!("{}-call-{}", self.msg_id, self.function_calls.len() + 1);
                 self.function_calls.push(FunctionCall { id, name, args });
                 // Preserve exact part verbatim (including thoughtSignature / thought_signature!).
                 self.model_parts.push(part.clone());
@@ -1750,35 +1705,23 @@ impl SseAssembler {
                     self.answer_text.push_str(text);
                     self.emit_delta("text", text, out);
                 }
-                // Merge consecutive text parts of the same kind only if neither has a conflicting
-                // thoughtSignature; otherwise keep/attach thoughtSignature verbatim!
-                let merged = if let Some(last) = self.model_parts.last_mut() {
-                    let same_kind = last.get("functionCall").is_none()
-                        && last.get("text").is_some()
-                        && (last["thought"] == true) == is_thought;
-                    let last_has_sig = last.get("thoughtSignature").is_some()
-                        || last.get("thought_signature").is_some();
-                    if same_kind && !last_has_sig {
-                        if let Some(existing) =
-                            last.get("text").and_then(Value::as_str).map(str::to_owned)
-                        {
-                            last["text"] = json!(format!("{existing}{text}"));
-                            if let Some((k, v)) = sig.clone() {
-                                last[k] = v;
-                            }
-                            true
-                        } else {
-                            false
+                // A signature closes a part. Append in place so a long stream never
+                // copies its entire accumulated answer for each incoming delta.
+                if let Some(last) = self.model_parts.last_mut().filter(|last| {
+                    last.get("functionCall").is_none()
+                        && (last["thought"] == true) == is_thought
+                        && last.get("thoughtSignature").is_none()
+                        && last.get("thought_signature").is_none()
+                }) {
+                    if let Some(Value::String(existing)) = last.get_mut("text") {
+                        existing.push_str(text);
+                        if let Some(key) = sig {
+                            last[key] = part[key].clone();
                         }
-                    } else {
-                        false
+                        continue;
                     }
-                } else {
-                    false
-                };
-                if !merged {
-                    self.model_parts.push(part.clone());
                 }
+                self.model_parts.push(part.clone());
             } else if sig.is_some() {
                 // Standalone thoughtSignature part: preserve verbatim in model history!
                 self.model_parts.push(part.clone());
@@ -1823,16 +1766,7 @@ fn scrub_error(text: &str, secrets: &[String]) -> String {
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
-    let trimmed = single_line.trim();
-    if trimmed.len() <= 300 {
-        trimmed.to_owned()
-    } else {
-        let mut end = 300;
-        while end > 0 && !trimmed.is_char_boundary(end) {
-            end -= 1;
-        }
-        trimmed[..end].to_owned()
-    }
+    utf8_prefix(single_line.trim(), 300).to_owned()
 }
 
 fn extract_api_error_message(body: &str, secrets: &[String]) -> String {
@@ -1915,14 +1849,6 @@ fn build_user_content(workspace_root: &Path, prompt: &str) -> Value {
 
 const COMPACT_FUNC_RESPONSE_THRESHOLD_BYTES: usize = 600;
 const COMPACT_FUNC_RESPONSE_EXCERPT_BYTES: usize = 240;
-const COMPACT_SUMMARY_MAX_BYTES: usize = 12 * 1024;
-const COMPACT_SUMMARY_PREFIX: &str =
-    "[Earlier conversation summary — compacted to stay within context window]\n";
-const COMPACT_TOOL_STEPS_PREFIX: &str =
-    "[Prior tool steps summary — compacted to stay within context window]\n";
-const COMPACT_TOOL_STEPS_CONTINUE: &str =
-    "[Context compacted: continue fulfilling the user's request above using the prior tool steps summary.]";
-
 fn entry_first_text(entry: &Value) -> Option<&str> {
     entry
         .get("parts")
@@ -1954,11 +1880,11 @@ fn is_compacted_summary_entry(entry: &Value) -> bool {
 
 fn is_tool_steps_summary_entry(entry: &Value) -> bool {
     entry["role"] == "model"
-        && entry_first_text(entry).is_some_and(|t| t.starts_with(COMPACT_TOOL_STEPS_PREFIX))
+        && entry_first_text(entry).is_some_and(|t| t.starts_with(COMPACT_STEP_SUMMARY_PREFIX))
 }
 
 fn is_tool_steps_continue_entry(entry: &Value) -> bool {
-    entry["role"] == "user" && entry_first_text(entry) == Some(COMPACT_TOOL_STEPS_CONTINUE)
+    entry["role"] == "user" && entry_first_text(entry) == Some(COMPACT_STEPS_CONTINUE)
 }
 
 fn is_real_user_turn(entry: &Value) -> bool {
@@ -1972,120 +1898,13 @@ fn gemini_contents_bytes(contents: &[Value]) -> usize {
         .fold(0usize, usize::saturating_add)
 }
 
-fn summarize_gemini_prefix(prefix: &[Value]) -> (String, String) {
-    let mut user_lines = vec![COMPACT_SUMMARY_PREFIX.trim_end().to_owned()];
-    let mut model_lines = Vec::new();
-    let entries_to_summarize = if prefix.len() >= 2 && is_compacted_summary_entry(&prefix[0]) {
-        if let Some(prev_user) = entry_first_text(&prefix[0]) {
-            let body = prev_user
-                .strip_prefix(COMPACT_SUMMARY_PREFIX)
-                .unwrap_or(prev_user)
-                .trim();
-            if !body.is_empty() {
-                user_lines.push(body.to_owned());
-            }
-        }
-        if let Some(prev_model) = entry_first_text(&prefix[1]) {
-            let body = prev_model.trim();
-            if !body.is_empty() && body != "Acknowledged earlier conversation context summary." {
-                model_lines.push(body.to_owned());
-            }
-        }
-        &prefix[2..]
-    } else {
-        prefix
-    };
-
-    for entry in entries_to_summarize {
-        if is_tool_steps_continue_entry(entry) {
-            continue;
-        }
-        let role = entry["role"].as_str().unwrap_or("");
-        let Some(parts) = entry.get("parts").and_then(Value::as_array) else {
-            continue;
-        };
-        let mut texts = Vec::new();
-        let mut calls = Vec::new();
-        let mut responses = Vec::new();
-        for part in parts {
-            if part["thought"] == true {
-                continue;
-            }
-            if let Some(t) = part.get("text").and_then(Value::as_str) {
-                let trimmed = t.trim();
-                if !trimmed.is_empty() {
-                    texts.push(crate::bridge_extras::utf8_prefix(trimmed, 240));
-                }
-            } else if let Some(name) = part.pointer("/functionCall/name").and_then(Value::as_str) {
-                if !calls.contains(&name) && calls.len() < 8 {
-                    calls.push(name);
-                }
-            } else if let Some(name) = part
-                .pointer("/functionResponse/name")
-                .and_then(Value::as_str)
-            {
-                if !responses.contains(&name) && responses.len() < 8 {
-                    responses.push(name);
-                }
-            }
-        }
-        if role == "user" {
-            if !texts.is_empty() {
-                user_lines.push(format!("- User: {}", texts.join(" ")));
-            } else if !responses.is_empty() {
-                user_lines.push(format!("- Tool results: {}", responses.join(", ")));
-            }
-        } else if role == "model" {
-            let mut item = String::new();
-            if !calls.is_empty() {
-                item.push_str(&format!("[calls: {}] ", calls.join(", ")));
-            }
-            if !texts.is_empty() {
-                item.push_str(&texts.join(" "));
-            }
-            if !item.is_empty() {
-                model_lines.push(format!("- Model: {item}"));
-            }
-        }
-    }
-    let half_cap = COMPACT_SUMMARY_MAX_BYTES / 2;
-    let user_raw = user_lines.join("\n");
-    let user_summary = if user_raw.len() <= half_cap {
-        user_raw
-    } else {
-        let body = crate::bridge_extras::compact_tool_output(
-            user_raw
-                .strip_prefix(COMPACT_SUMMARY_PREFIX)
-                .unwrap_or(&user_raw),
-            half_cap.saturating_sub(COMPACT_SUMMARY_PREFIX.len()),
-        );
-        format!("{COMPACT_SUMMARY_PREFIX}{body}")
-    };
-    let model_raw = if model_lines.is_empty() {
-        "Acknowledged earlier conversation context summary.".to_owned()
-    } else {
-        model_lines.join("\n")
-    };
-    let model_summary = crate::bridge_extras::compact_tool_output(&model_raw, half_cap);
-    (user_summary, model_summary)
-}
-
-fn summarize_gemini_tool_steps(entries: &[Value], existing_summary: Option<&str>) -> String {
-    let mut lines = vec![COMPACT_TOOL_STEPS_PREFIX.trim_end().to_owned()];
-    if let Some(prev) = existing_summary {
-        let prev_body = prev
-            .strip_prefix(COMPACT_TOOL_STEPS_PREFIX)
-            .unwrap_or(prev)
-            .trim();
-        if !prev_body.is_empty() {
-            lines.push(prev_body.to_owned());
-        }
-    }
+// Completed turns have separate user/model summaries. Active tool steps stay in entry order.
+fn append_gemini_entries(entries: &[Value], summary: &mut String, mut model: Option<&mut String>) {
+    use std::fmt::Write;
     for entry in entries {
         if is_tool_steps_continue_entry(entry) {
             continue;
         }
-        let role = entry["role"].as_str().unwrap_or("");
         let Some(parts) = entry.get("parts").and_then(Value::as_array) else {
             continue;
         };
@@ -2096,49 +1915,65 @@ fn summarize_gemini_tool_steps(entries: &[Value], existing_summary: Option<&str>
             if part["thought"] == true {
                 continue;
             }
-            if let Some(t) = part.get("text").and_then(Value::as_str) {
-                let trimmed = t.trim();
-                if !trimmed.is_empty() {
-                    texts.push(crate::bridge_extras::utf8_prefix(trimmed, 240));
+            if let Some(text) = part.get("text").and_then(Value::as_str) {
+                let text = text.trim();
+                if !text.is_empty() {
+                    texts.push(utf8_prefix(text, 240));
                 }
             } else if let Some(name) = part.pointer("/functionCall/name").and_then(Value::as_str) {
-                if !calls.contains(&name) && calls.len() < 8 {
-                    calls.push(name);
-                }
+                remember_tool_name(&mut calls, name);
             } else if let Some(name) = part
                 .pointer("/functionResponse/name")
                 .and_then(Value::as_str)
             {
-                if !responses.contains(&name) && responses.len() < 8 {
-                    responses.push(name);
+                remember_tool_name(&mut responses, name);
+            }
+        }
+        if entry["role"] == "user" {
+            if model.is_some() && !texts.is_empty() {
+                let _ = write!(summary, "\n- User: {}", texts.join(" "));
+            } else if !responses.is_empty() {
+                let _ = write!(summary, "\n- Tool results: {}", responses.join(", "));
+            }
+        } else if entry["role"] == "model" && (!calls.is_empty() || !texts.is_empty()) {
+            let out = if let Some(out) = model.as_deref_mut() {
+                if !out.is_empty() {
+                    out.push('\n');
                 }
-            }
-        }
-        if role == "model" {
-            let mut item = String::new();
+                out.push_str("- Model: ");
+                out
+            } else {
+                summary.push_str("\n- Step: ");
+                &mut *summary
+            };
             if !calls.is_empty() {
-                item.push_str(&format!("[calls: {}] ", calls.join(", ")));
+                let _ = write!(out, "[calls: {}] ", calls.join(", "));
             }
-            if !texts.is_empty() {
-                item.push_str(&texts.join(" "));
-            }
-            if !item.is_empty() {
-                lines.push(format!("- Step: {item}"));
-            }
-        } else if role == "user" && !responses.is_empty() {
-            lines.push(format!("- Tool results: {}", responses.join(", ")));
+            out.push_str(&texts.join(" "));
         }
     }
-    let raw = lines.join("\n");
-    if raw.len() <= COMPACT_SUMMARY_MAX_BYTES {
-        raw
-    } else {
-        let body = crate::bridge_extras::compact_tool_output(
-            raw.strip_prefix(COMPACT_TOOL_STEPS_PREFIX).unwrap_or(&raw),
-            COMPACT_SUMMARY_MAX_BYTES.saturating_sub(COMPACT_TOOL_STEPS_PREFIX.len()),
-        );
-        format!("{COMPACT_TOOL_STEPS_PREFIX}{body}")
-    }
+}
+
+fn summarize_gemini_prefix(prefix: &[Value]) -> (String, String) {
+    let (prev_user, prev_model, entries) = match prefix {
+        [user, model, rest @ ..] if is_compacted_summary_entry(user) => {
+            (entry_first_text(user), entry_first_text(model), rest)
+        }
+        _ => (None, None, prefix),
+    };
+    let (mut user, mut model) = start_conversation_summary(prev_user, prev_model);
+    append_gemini_entries(entries, &mut user, Some(&mut model));
+    finish_conversation_summary(user, model)
+}
+
+fn summarize_gemini_tool_steps(entries: &[Value], existing_summary: Option<&str>) -> String {
+    let mut summary = start_summary(COMPACT_STEP_SUMMARY_PREFIX, existing_summary);
+    append_gemini_entries(entries, &mut summary, None);
+    finish_summary(
+        summary,
+        COMPACT_STEP_SUMMARY_PREFIX,
+        COMPACT_SUMMARY_MAX_BYTES,
+    )
 }
 
 /// Automatic in-loop context window compaction for Gemini `contents`.
@@ -2196,11 +2031,7 @@ fn compact_gemini_contents_inner(
             let serialized = resp.to_string();
             if serialized.len() > COMPACT_FUNC_RESPONSE_THRESHOLD_BYTES {
                 let orig_len = serialized.len();
-                let excerpt = crate::bridge_extras::utf8_prefix(
-                    &serialized,
-                    COMPACT_FUNC_RESPONSE_EXCERPT_BYTES,
-                )
-                .to_owned();
+                let excerpt = utf8_prefix(&serialized, COMPACT_FUNC_RESPONSE_EXCERPT_BYTES);
                 *resp = json!({
                     "compacted": true,
                     "original_bytes": orig_len,
@@ -2222,100 +2053,76 @@ fn compact_gemini_contents_inner(
                 > threshold_80
     };
 
-    if over_pass2(contents) && contents.len() > keep_tail + 2 {
-        // Step 2A: Multi-turn prefix folding — only when >= 2 real user turns exist.
-        // Never re-fold an already-compacted summary pair (`contents[0..2]`) without absorbing at
-        // least one real non-summary turn (`split_idx > 2`), and never fold `contents[0]` when it
-        // is the only real user turn.
-        let real_user_indices: Vec<usize> = (0..contents.len())
-            .filter(|&i| is_real_user_turn(&contents[i]))
-            .collect();
-        if real_user_indices.len() >= 2 {
-            let max_split = contents.len().saturating_sub(keep_tail);
-            let active_turn_start = *real_user_indices.last().unwrap();
-            if let Some(&split_idx) = real_user_indices
-                .iter()
-                .rev()
-                .find(|&&idx| idx >= 2 && idx <= max_split && idx <= active_turn_start)
+    if contents.len() <= keep_tail + 2 || !over_pass2(contents) {
+        return compacted;
+    }
+
+    // Step 2A: Fold completed turns only when another real user turn exists.
+    // Replacing an existing summary must absorb at least one more entry.
+    let real_users: Vec<_> = (0..contents.len())
+        .filter(|&i| is_real_user_turn(&contents[i]))
+        .collect();
+    if real_users.len() >= 2 {
+        let min_split = if is_compacted_summary_entry(&contents[0]) {
+            3
+        } else {
+            2
+        };
+        let max_split = contents.len() - keep_tail;
+        if let Some(&split) = real_users
+            .iter()
+            .rfind(|&&i| (min_split..=max_split).contains(&i))
+        {
+            let (user, model) = summarize_gemini_prefix(&contents[..split]);
+            let replacement = [
+                json!({"role": "user", "parts": [{"text": user}]}),
+                json!({"role": "model", "parts": [{"text": model}]}),
+            ];
+            // A single turn must shrink meaningfully to justify replacement.
+            if split > 2
+                || gemini_contents_bytes(&replacement).saturating_add(256)
+                    < gemini_contents_bytes(&contents[..split])
             {
-                let first_is_summary = is_compacted_summary_entry(&contents[0]);
-                let allow_prefix_fold = if first_is_summary {
-                    split_idx > 2
-                } else {
-                    true
-                };
-                if allow_prefix_fold {
-                    let (user_summary, model_summary) =
-                        summarize_gemini_prefix(&contents[..split_idx]);
-                    let replacement = [
-                        json!({"role": "user", "parts": [{"text": user_summary}]}),
-                        json!({"role": "model", "parts": [{"text": model_summary}]}),
-                    ];
-                    let old_bytes = gemini_contents_bytes(&contents[..split_idx]);
-                    let new_bytes = gemini_contents_bytes(&replacement);
-                    // When replacing a single turn (split_idx == 2), require meaningful shrinkage
-                    // so tiny Turn 1 entries fall through to Step 2B instead of churn/deadlock.
-                    let meaningful_shrink = if split_idx == 2 {
-                        new_bytes.saturating_add(256) < old_bytes
-                    } else {
-                        true
-                    };
-                    if meaningful_shrink {
-                        contents.splice(0..split_idx, replacement);
-                        compacted = true;
-                    }
+                contents.splice(..split, replacement);
+                compacted = true;
+                if !over_pass2(contents) {
+                    return true;
                 }
             }
         }
+    }
 
-        // Step 2B: Active-turn middle tool-steps folding. Preserves `contents[active_turn_start]`
-        // (including `contents[0]` in single-turn sessions, with all instructions & attachments)
-        // completely untouched, and replaces `(active_turn_start + 1)..split_idx` with a clean
-        // `(model summary, user continue)` pair right before `contents[split_idx]` (`role: model`).
-        if over_pass2(contents) && (emergency || contents.len() > 6) {
-            let active_turn_start = (0..contents.len())
-                .rev()
-                .find(|&i| is_real_user_turn(&contents[i]))
-                .unwrap_or(0);
-            let max_split = contents.len().saturating_sub(keep_tail);
-            let has_existing_step_summary = contents.len() > active_turn_start + 2
-                && is_tool_steps_summary_entry(&contents[active_turn_start + 1])
-                && is_tool_steps_continue_entry(&contents[active_turn_start + 2]);
-            let min_split = if has_existing_step_summary {
-                // Must absorb at least one real (model, user) tool step after the summary pair!
-                active_turn_start + 5
-            } else {
-                active_turn_start + 3
-            };
-            if min_split <= max_split {
-                if let Some(split_idx) = (min_split..=max_split).rev().find(|&idx| {
-                    contents[idx]["role"] == "model" && contents[idx - 1]["role"] == "user"
-                }) {
-                    let step_summary = if has_existing_step_summary {
-                        let prev = entry_first_text(&contents[active_turn_start + 1]);
-                        summarize_gemini_tool_steps(
-                            &contents[active_turn_start + 3..split_idx],
-                            prev,
-                        )
-                    } else {
-                        summarize_gemini_tool_steps(
-                            &contents[active_turn_start + 1..split_idx],
-                            None,
-                        )
-                    };
-                    let replacement = [
-                        json!({"role": "model", "parts": [{"text": step_summary}]}),
-                        json!({"role": "user", "parts": [{"text": COMPACT_TOOL_STEPS_CONTINUE}]}),
-                    ];
-                    let fold_range = (active_turn_start + 1)..split_idx;
-                    let old_bytes = gemini_contents_bytes(&contents[fold_range.clone()]);
-                    let new_bytes = gemini_contents_bytes(&replacement);
-                    if fold_range.len() > 2 || new_bytes < old_bytes {
-                        contents.splice(fold_range, replacement);
-                        compacted = true;
-                    }
-                }
-            }
+    // Step 2B: Keep the active prompt with its attachments and the latest paired tool steps.
+    if !emergency && contents.len() <= 6 {
+        return compacted;
+    }
+    let active = contents.iter().rposition(is_real_user_turn).unwrap_or(0);
+    let start = active + 1;
+    let (steps_start, previous) = match &contents[start..] {
+        [summary, continuation, ..]
+            if is_tool_steps_summary_entry(summary)
+                && is_tool_steps_continue_entry(continuation) =>
+        {
+            (start + 2, entry_first_text(summary))
+        }
+        _ => (start, None),
+    };
+    // Require a new model/user pair, even when extending a previous summary.
+    let max_split = contents.len() - keep_tail;
+    if let Some(split) = (steps_start + 2..=max_split)
+        .rev()
+        .find(|&i| contents[i]["role"] == "model" && contents[i - 1]["role"] == "user")
+    {
+        let summary = summarize_gemini_tool_steps(&contents[steps_start..split], previous);
+        let replacement = [
+            json!({"role": "model", "parts": [{"text": summary}]}),
+            json!({"role": "user", "parts": [{"text": COMPACT_STEPS_CONTINUE}]}),
+        ];
+        if split - start > 2
+            || gemini_contents_bytes(&replacement) < gemini_contents_bytes(&contents[start..split])
+        {
+            contents.splice(start..split, replacement);
+            compacted = true;
         }
     }
 
@@ -3352,6 +3159,37 @@ dK0Hj/rEB9f6KPUBp4Kys8U=
     }
 
     #[test]
+    fn streamed_text_preserves_signed_part_boundaries() {
+        let mut stream = SseAssembler::new("sample".into());
+        let mut events = Vec::new();
+        let text = "abc界";
+        let delta = json!({"candidates":[{"content":{"parts":[{"text":text}]}}]});
+        for _ in 0..1024 {
+            events.clear();
+            stream.process_chunk(&delta, &mut events);
+        }
+        stream.process_chunk(
+            &json!({"candidates":[{"content":{"parts":[
+                {"text":"!", "thought_signature":"a"},
+                {"text":"next"}, {"text":"?", "thoughtSignature":"b"},
+                {"thought":true,"text":"note"}, {"text":"end"}
+            ]}}]}),
+            &mut events,
+        );
+        let first = text.repeat(1024);
+        assert_eq!(stream.answer_text, format!("{first}!next?end"));
+        assert_eq!(
+            stream.model_parts,
+            [
+                json!({"text":format!("{first}!"),"thought_signature":"a"}),
+                json!({"text":"next?", "thoughtSignature":"b"}),
+                json!({"thought":true,"text":"note"}),
+                json!({"text":"end"}),
+            ]
+        );
+    }
+
+    #[test]
     fn service_account_parses_and_signs_verifiable_rs256_jwt() {
         let sa_json = json!({
             "type": "service_account",
@@ -4125,6 +3963,40 @@ dK0Hj/rEB9f6KPUBp4Kys8U=
         assert!(!scrubbed_err.contains("tvly-leak-test-123"));
         assert!(!scrubbed_err.contains("BSA-leak-test-456"));
         assert!(scrubbed_err.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn gemini_summaries_preserve_entry_order_and_ignore_thoughts() {
+        let text = "x".repeat(239);
+        let entries = [
+            json!({"role":"model","parts":[
+                {"thought":true,"text":"hidden","thoughtSignature":"signed"},
+                {"text":" first "},{"text":format!("{text}🌍")},
+                {"functionCall":{"name":"read"},"thought_signature":"signed"},
+                {"functionCall":{"name":"read"}},{"functionCall":{"name":"edit"}}
+            ]}),
+            json!({"role":"user","parts":[
+                {"functionResponse":{"name":"edit"}},{"text":" request "},
+                {"functionResponse":{"name":"edit"}},{"functionResponse":{"name":"read"}}
+            ]}),
+            json!({"role":"model","parts":[{"functionCall":{"name":"last"}}]}),
+            json!({"role":"user","parts":[{"text":COMPACT_STEPS_CONTINUE}]}),
+        ];
+        let prev = "a".repeat(8000);
+        assert_eq!(summarize_gemini_tool_steps(&entries, Some(&prev)),
+            format!("{COMPACT_STEP_SUMMARY_PREFIX}{prev}\n- Step: [calls: read, edit] first {text}\n- Tool results: edit, read\n- Step: [calls: last] "));
+        let mut history = vec![
+            json!({"role":"user","parts":[{"text":format!("{COMPACT_SUMMARY_PREFIX} prior ")}]}),
+            json!({"role":"model","parts":[{"text":"Acknowledged earlier conversation context summary."}]}),
+        ];
+        history.extend(entries);
+        assert_eq!(
+            summarize_gemini_prefix(&history),
+            (
+                format!("{COMPACT_SUMMARY_PREFIX}prior\n- User: request"),
+                format!("- Model: [calls: read, edit] first {text}\n- Model: [calls: last] "),
+            )
+        );
     }
 
     #[test]

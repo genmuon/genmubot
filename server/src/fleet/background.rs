@@ -264,9 +264,10 @@ pub fn going(
     thread: &str,
     author: Option<&str>,
 ) -> rusqlite::Result<Vec<Value>> {
+    // Prefer the few active rows over scanning this Bot's entire history in date order.
     c.prepare_cached(&format!(
-        "SELECT b.task_id,b.title FROM background_runs b JOIN tasks t ON t.id=b.task_id
-         JOIN bot_messages m ON m.task_id=t.id
+        "SELECT b.task_id,b.title FROM tasks t INDEXED BY tasks_bot_status
+         CROSS JOIN background_runs b ON t.id=b.task_id CROSS JOIN bot_messages m ON m.task_id=t.id
          WHERE t.bot_id=?1 AND t.status IN ('queued','running') AND m.author IS ?3
            AND {}=?2 ORDER BY t.created_at,t.rowid",
         bot_workbench::threads::of("b.parent_task"),
@@ -280,11 +281,15 @@ pub fn going(
 /// The oldest queued background run of `bot` no worker has taken yet (`registered`).
 pub fn next(c: &Connection, bot: &str, registered: &[String]) -> rusqlite::Result<Option<String>> {
     c.prepare_cached(
-        "SELECT t.id FROM background_runs b JOIN tasks t ON t.id=b.task_id
+        "SELECT t.id FROM tasks t INDEXED BY tasks_queued
+         CROSS JOIN background_runs b ON t.id=b.task_id
          WHERE t.bot_id=?1 AND t.status='queued' AND t.id NOT IN (SELECT value FROM json_each(?2))
          ORDER BY t.created_at,t.rowid LIMIT 1",
     )?
-    .query_row(params![bot, json!(registered).to_string()], |r| r.get(0))
+    .query_row(
+        params![bot, serde_json::to_string(registered).unwrap()],
+        |r| r.get(0),
+    )
     .optional()
 }
 

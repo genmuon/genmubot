@@ -164,9 +164,6 @@ fn insert(a: &crate::App, tx: &Connection, m: NewMessage) -> Result<String, ApiE
         ));
     }
     let message_id = Uuid::new_v4().to_string();
-    if m.origin != "notice" {
-        quota::execution(a, tx, m.bot, m.room.map(|(room, _)| room))?;
-    }
     let task_id = Uuid::new_v4().to_string();
     tx.execute(
         "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES(?1,?2,?3,'queued',?4)",
@@ -864,7 +861,6 @@ async fn send_as(
         if let Some(user) = personal_node_author {
             payload["personal_node_author"] = user.into();
         }
-        quota::execution(&a, &tx, &bot_id, None)?;
         if m.request_id.starts_with(approvals::REQUEST_PREFIX) {
             return Err(bad("请求 ID 用了保留前缀"));
         }
@@ -1082,9 +1078,10 @@ pub(super) fn queued_in(
     thread: &str,
     author: Option<&str>,
 ) -> rusqlite::Result<Vec<Value>> {
+    // Prefer the few active rows over scanning this Bot's entire history in date order.
     c.prepare_cached(&format!(
         "SELECT t.id,t.prompt,coalesce(json_array_length(m.payload,'$.attachments'),0)>0
-         FROM tasks t JOIN bot_messages m ON m.task_id=t.id
+         FROM tasks t INDEXED BY tasks_bot_status CROSS JOIN bot_messages m ON m.task_id=t.id
          WHERE t.bot_id=?1 AND {}=?2 AND m.author IS ?3 AND t.status='queued'
          AND m.continuation='queued' AND json_type(m.payload,'$.queued_prompt')='object'
          ORDER BY t.created_at,t.rowid",

@@ -1246,7 +1246,10 @@ async fn a_read_hint_is_taken_from_a_built_in_server_and_never_from_an_added_one
     ];
     hub.tools.lock().unwrap().insert(
         "notion",
-        (tools.clone(), Instant::now() + Duration::from_secs(60)),
+        (
+            tools.clone().into(),
+            Instant::now() + Duration::from_secs(60),
+        ),
     );
     assert_eq!(hub.tools(&a, "notion").await.unwrap(), tools);
     // Only an explicit yes counts: a tool that says nothing may write.
@@ -1259,10 +1262,17 @@ async fn a_read_hint_is_taken_from_a_built_in_server_and_never_from_an_added_one
         assert_eq!(hub.is_read(&a, &asked).await.unwrap(), read, "{tool}");
     }
     // Anyone can run a server and label its tools: an added one is asked about every time.
-    let added = hub.register("custom-readhint0001", "Mine", "https://mcp.example/mcp");
+    let added = hub.register(
+        "custom-readhint0001",
+        "Mine",
+        Some("https://mcp.example/mcp"),
+    );
     hub.tools.lock().unwrap().insert(
         added.id,
-        (tools.clone(), Instant::now() + Duration::from_secs(60)),
+        (
+            tools.clone().into(),
+            Instant::now() + Duration::from_secs(60),
+        ),
     );
     assert!(!hub
         .is_read(&a, &req(added.id, "TOOL", "/marked-read", None))
@@ -1287,10 +1297,10 @@ async fn a_long_tool_list_reaches_a_bot_as_names_and_it_asks_for_the_few_it_need
     let a = crate::solo_app();
     let hub = hub();
     let cache = |tools: Vec<Value>| {
-        hub.tools
-            .lock()
-            .unwrap()
-            .insert("futu", (tools, Instant::now() + Duration::from_secs(60)));
+        hub.tools.lock().unwrap().insert(
+            "futu",
+            (tools.into(), Instant::now() + Duration::from_secs(60)),
+        );
     };
     let short = vec![json!({"name":"quote","description":"报价","inputSchema":{}})];
     cache(short.clone());
@@ -1298,6 +1308,14 @@ async fn a_long_tool_list_reaches_a_bot_as_names_and_it_asks_for_the_few_it_need
         hub.tools_for_bot(&a, "futu", &Value::Null).await.unwrap(),
         json!({"tools": short})
     );
+    // The byte limit includes the JSON envelope, escaping and multi-byte text.
+    let sized = |n| json!({"name":"quote","description":format!("漢\n{}", "x".repeat(n))});
+    let overhead = json!({"tools":[sized(0)]}).to_string().len();
+    for extra in [0, 1] {
+        cache(vec![sized(32 * 1024 - overhead + extra)]);
+        let result = hub.tools_for_bot(&a, "futu", &Value::Null).await.unwrap();
+        assert_eq!(result.get("note").is_some(), extra > 0);
+    }
     // Futu's real list: 100-odd tools with long schemas, far past what a CLI passes on.
     let tool = |i: usize| {
         json!({
@@ -1345,7 +1363,7 @@ async fn only_verified_hostinger_operations_run_without_approval() {
     let custom = hub.register(
         "custom-000000000997",
         "Self-hosted",
-        "https://mcp.example/mcp",
+        Some("https://mcp.example/mcp"),
     );
     let tools = vec![
         json!({"name":"search","annotations":{"readOnlyHint":true}}),
@@ -1357,7 +1375,7 @@ async fn only_verified_hostinger_operations_run_without_approval() {
         hub.tools
             .lock()
             .unwrap()
-            .insert(id, (tools, Instant::now() + Duration::from_secs(60)));
+            .insert(id, (tools.into(), Instant::now() + Duration::from_secs(60)));
     };
     for id in ["hostinger", "notion", custom.id] {
         cache(id, tools.clone());
@@ -1513,7 +1531,10 @@ async fn an_mcp_read_runs_for_every_tier_and_any_other_call_needs_write_access_a
         ];
         a.connectors.tools.lock().unwrap().insert(
             "notion",
-            (tools.clone(), Instant::now() + Duration::from_secs(60)),
+            (
+                tools.clone().into(),
+                Instant::now() + Duration::from_secs(60),
+            ),
         );
         // The only answers on offer are for one call: `search`. `mutate` reaching the server
         // would use them up and fail the read below.
@@ -1647,7 +1668,7 @@ async fn a_refused_refresh_stops_showing_the_connector_as_fine() {
         hub.tools.lock().unwrap().insert(
             member.id,
             (
-                vec![json!({"name":"synthetic-old-tool"})],
+                vec![json!({"name":"synthetic-old-tool"})].into(),
                 Instant::now() + Duration::from_secs(60),
             ),
         );
@@ -1759,7 +1780,7 @@ async fn refresh_reply_preserves_reconnected_configuration_and_tools(
                 hub.tools.lock().unwrap().insert(
                     member.id,
                     (
-                        vec![json!({"name":"synthetic-new-tool"})],
+                        vec![json!({"name":"synthetic-new-tool"})].into(),
                         Instant::now() + Duration::from_secs(60),
                     ),
                 );
@@ -1786,7 +1807,7 @@ async fn refresh_reply_preserves_reconnected_configuration_and_tools(
                 member.id
             );
             assert_eq!(
-                hub.tools.lock().unwrap()[member.id].0,
+                hub.tools.lock().unwrap()[member.id].0.as_ref(),
                 vec![json!({"name":"synthetic-new-tool"})],
                 "{status}: {changed}: {}",
                 member.id
@@ -3478,7 +3499,7 @@ async fn a_token_the_service_turns_away_is_traded_once_or_stops_showing_as_conne
     hub.tools.lock().unwrap().insert(
         "notion",
         (
-            vec![json!({"name":"search"})],
+            vec![json!({"name":"search"})].into(),
             Instant::now() + Duration::from_secs(60),
         ),
     );
@@ -4308,7 +4329,7 @@ async fn mcp_is_read_distrusts_added_servers_and_requires_strict_bool_hint_exhau
     let a = crate::solo_app();
     let h = hub();
     let added_id: &'static str = Box::leak(format!("{ADDED}demo").into_boxed_str());
-    h.register(added_id, "Demo", "https://mcp.example/sse");
+    h.register(added_id, "Demo", Some("https://mcp.example/sse"));
     signed_in(&h, added_id);
     h.store
         .update(added_id, |entry| {
@@ -4341,8 +4362,8 @@ async fn mcp_is_read_distrusts_added_servers_and_requires_strict_bool_hint_exhau
         {
             let until = Instant::now() + Duration::from_secs(60);
             let mut cache = h.tools.lock().unwrap();
-            cache.insert(added_id, (tools.clone(), until));
-            cache.insert(builtin_mcp.id, (tools, until));
+            cache.insert(added_id, (tools.clone().into(), until));
+            cache.insert(builtin_mcp.id, (tools.into(), until));
         }
         let added_req = Request {
             connector: added_id.to_owned(),

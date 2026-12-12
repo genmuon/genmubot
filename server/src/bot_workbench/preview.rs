@@ -112,24 +112,28 @@ fn message_line(output: &Value) -> Option<String> {
     }
 }
 
-/// The newest chat message from the requested tab, or across all open tabs for a personal Bot.
-/// For an admin, also include private tabs they started, identified by their first author.
-pub(super) fn latest_message(
-    c: &Connection,
-    previews: &LivePreviews,
-    bot: &str,
-    tabs: Option<&[&str]>,
-    admin: Option<&str>,
-) -> rusqlite::Result<String> {
-    let live_by_event: HashMap<i64, String> = {
-        let live = previews.0.lock().unwrap();
-        live.values()
-            .filter_map(|slot| slot.as_ref().map(|u| (u.event, u.line.clone())))
-            .collect()
-    };
-    let live_event_ids = (!live_by_event.is_empty())
-        .then(|| json!(live_by_event.keys().copied().collect::<Vec<_>>()).to_string());
-    let mut query = c.prepare_cached(
+/// One snapshot per list request. Never hold the writer's mutex while reading SQLite.
+#[derive(Default)]
+pub(super) struct ListPreviews {
+    pub working: HashMap<String, String>,
+    by_event: HashMap<i64, String>,
+    event_ids: Option<String>,
+}
+
+impl ListPreviews {
+    /// Seek from the newest entry for this bot and stop on the first visible message.
+    /// Ranking every entry first makes each live update proportional to the entire history.
+    pub(super) fn latest_message(
+        &self,
+        c: &Connection,
+        bot: &str,
+        tabs: Option<&[&str]>,
+        admin: Option<&str>,
+    ) -> rusqlite::Result<String> {
+        if tabs == Some(&[]) && admin.is_none() {
+            return Ok(String::new());
+        }
+        let mut query = c.prepare_cached(
         "SELECT
            CASE WHEN ce.kind='user_message' THEN
              COALESCE(NULLIF(TRIM(COALESCE(json_extract(m.payload,'$.display_content'),ce.content)), ''),
@@ -137,7 +141,7 @@ pub(super) fn latest_message(
                  WHERE ta.task_id=ce.task_id ORDER BY ta.position LIMIT 1))
            WHEN e.kind='bot_file' THEN json_extract(e.data,'$.file.filename') END,
            CASE WHEN e.kind='output' THEN e.data END,
-           ce.task_id, ce.event_id
+           ce.event_id
          FROM bot_chat_entries ce
          LEFT JOIN bot_messages m ON m.task_id=ce.task_id
          LEFT JOIN events e ON e.id=ce.event_id
@@ -146,11 +150,13 @@ pub(super) fn latest_message(
            AND COALESCE(x.thread_id,'') NOT LIKE 'bg:%'
            AND NOT EXISTS(SELECT 1 FROM closed_bot_threads WHERE thread_id=x.thread_id)
            AND (?2 IS NULL OR COALESCE(x.thread_id,'') IN (SELECT value FROM json_each(?2))
-                OR (?3 IS NOT NULL AND x.thread_id NOT LIKE 'u-%' AND ?3=(
-                    SELECT first.author FROM thread_tasks starts
-                    JOIN bot_messages first ON first.task_id=starts.task_id
-                    WHERE starts.thread_id=x.thread_id AND first.bot_id=ce.bot_id
-                      AND first.author IS NOT NULL ORDER BY first.rowid LIMIT 1)))
+                OR (?3 IS NOT NULL AND x.thread_id IN (
+                    SELECT s.tab FROM (
+                        SELECT starts.thread_id AS tab, MIN(first.rowid) AS first_id
+                        FROM bot_messages first JOIN thread_tasks starts ON starts.task_id=first.task_id
+                        WHERE first.bot_id=?1 AND first.author IS NOT NULL AND starts.thread_id NOT LIKE 'u-%'
+                        GROUP BY starts.thread_id
+                    ) s JOIN bot_messages author ON author.rowid=s.first_id WHERE author.author=?3)))
            AND ((ce.kind='user_message' AND COALESCE(m.origin,'user') IN ('user','notice','room'))
                 OR e.kind='bot_file'
                 OR (e.kind='output' AND (json_extract(e.data,'$.type') IN ('assistant','result')
@@ -161,134 +167,35 @@ pub(super) fn latest_message(
                         AND json_extract(e.data,'$.item.type')='agent_message'))))
          ORDER BY ce.id DESC",
     )?;
-    let mut rows = query.query(params![
-        bot,
-        tabs.map(|tabs| json!(tabs).to_string()),
-        admin,
-        live_event_ids
-    ])?;
-    while let Some(row) = rows.next()? {
-        if let Some(content) = row.get::<_, Option<String>>(0)? {
-            if let Some(text) = preview_text_line(&content) {
-                return Ok(text);
-            }
-        }
-        let output = row
-            .get::<_, Option<String>>(1)?
-            .and_then(|data| serde_json::from_str::<Value>(&data).ok())
-            .filter(|output| output["truncated"] != true && !output_failed(output));
-        if let Some(output) = output {
-            if output["type"] == "stream_event" {
-                let event: i64 = row.get(3)?;
-                if let Some(line) = live_by_event.get(&event) {
-                    return Ok(line.clone());
-                }
-            } else if let Some(line) = message_line(&output) {
-                return Ok(line);
-            }
-        }
-    }
-    Ok(String::new())
-}
-
-/// Batched version of `latest_message(c, previews, bot, None, None)` across multiple personal bots
-/// in one SQL query.
-pub(super) fn latest_messages_personal(
-    c: &Connection,
-    previews: &LivePreviews,
-    bots: &[&str],
-) -> rusqlite::Result<HashMap<String, String>> {
-    if bots.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let live_by_event: HashMap<i64, String> = {
-        let live = previews.0.lock().unwrap();
-        live.values()
-            .filter_map(|slot| slot.as_ref().map(|u| (u.event, u.line.clone())))
-            .collect()
-    };
-    let live_event_ids = (!live_by_event.is_empty())
-        .then(|| json!(live_by_event.keys().copied().collect::<Vec<_>>()).to_string());
-    let mut query = c.prepare_cached(
-        "WITH ranked AS (
-           SELECT
-             ce.bot_id,
-             CASE WHEN ce.kind='user_message' THEN
-               COALESCE(NULLIF(TRIM(COALESCE(json_extract(m.payload,'$.display_content'),ce.content)), ''),
-                  (SELECT a.filename FROM task_attachments ta JOIN attachments a ON a.id=ta.attachment_id
-                   WHERE ta.task_id=ce.task_id ORDER BY ta.position LIMIT 1))
-             WHEN e.kind='bot_file' THEN json_extract(e.data,'$.file.filename') END AS text_val,
-             CASE WHEN e.kind='output' THEN e.data END AS output_val,
-             ce.event_id,
-             ROW_NUMBER() OVER (PARTITION BY ce.bot_id ORDER BY ce.id DESC) AS rn
-           FROM bot_chat_entries ce
-           LEFT JOIN bot_messages m ON m.task_id=ce.task_id
-           LEFT JOIN events e ON e.id=ce.event_id
-           LEFT JOIN thread_tasks x ON x.task_id=ce.task_id
-           WHERE ce.bot_id IN (SELECT value FROM json_each(?1))
-             AND json_extract(m.payload,'$.hidden') IS NULL
-             AND COALESCE(x.thread_id,'') NOT LIKE 'bg:%'
-             AND NOT EXISTS(SELECT 1 FROM closed_bot_threads WHERE thread_id=x.thread_id)
-             AND ((ce.kind='user_message' AND COALESCE(m.origin,'user') IN ('user','notice','room'))
-                  OR e.kind='bot_file'
-                  OR (e.kind='output' AND (json_extract(e.data,'$.type') IN ('assistant','result')
-                      OR (?2 IS NOT NULL AND ce.event_id IN (SELECT value FROM json_each(?2))
-                          AND json_extract(e.data,'$.type')='stream_event' AND EXISTS(
-                          SELECT 1 FROM tasks WHERE id=ce.task_id AND status='running'))
-                      OR (json_extract(e.data,'$.type') IN ('item.started','item.updated','item.completed')
-                          AND json_extract(e.data,'$.item.type')='agent_message'))))
-         )
-         SELECT bot_id, text_val, output_val, event_id, rn
-         FROM ranked
-         WHERE rn <= 50
-         ORDER BY bot_id, rn",
-    )?;
-    let mut out = HashMap::with_capacity(bots.len());
-    let mut needs_fallback: Vec<String> = Vec::new();
-    {
-        let mut rows = query.query(params![json!(bots).to_string(), live_event_ids])?;
+        let mut rows = query.query(params![
+            bot,
+            tabs.map(|tabs| json!(tabs).to_string()),
+            admin,
+            self.event_ids
+        ])?;
         while let Some(row) = rows.next()? {
-            let bot_id: String = row.get(0)?;
-            if out.contains_key(&bot_id) {
-                continue;
-            }
-            if let Some(content) = row.get::<_, Option<String>>(1)? {
+            if let Some(content) = row.get::<_, Option<String>>(0)? {
                 if let Some(text) = preview_text_line(&content) {
-                    out.insert(bot_id, text);
-                    continue;
+                    return Ok(text);
                 }
             }
             let output = row
-                .get::<_, Option<String>>(2)?
+                .get::<_, Option<String>>(1)?
                 .and_then(|data| serde_json::from_str::<Value>(&data).ok())
                 .filter(|output| output["truncated"] != true && !output_failed(output));
             if let Some(output) = output {
                 if output["type"] == "stream_event" {
-                    let event: i64 = row.get(3)?;
-                    if let Some(line) = live_by_event.get(&event) {
-                        out.insert(bot_id, line.clone());
-                        continue;
+                    let event: i64 = row.get(2)?;
+                    if let Some(line) = self.by_event.get(&event) {
+                        return Ok(line.clone());
                     }
                 } else if let Some(line) = message_line(&output) {
-                    out.insert(bot_id, line);
-                    continue;
+                    return Ok(line);
                 }
             }
-            let rn: i64 = row.get(4)?;
-            if rn == 50 {
-                needs_fallback.push(bot_id);
-            }
         }
+        Ok(String::new())
     }
-    for bot_id in needs_fallback {
-        if let std::collections::hash_map::Entry::Vacant(entry) = out.entry(bot_id) {
-            let fallback = latest_message(c, previews, entry.key(), None, None)?;
-            if !fallback.is_empty() {
-                entry.insert(fallback);
-            }
-        }
-    }
-    Ok(out)
 }
 
 fn one_line(text: &str) -> Option<String> {
@@ -304,6 +211,7 @@ fn one_line(text: &str) -> Option<String> {
 #[derive(Default)]
 pub struct LivePreviews(Mutex<HashMap<String, Option<PreviewUpdate>>>);
 
+#[derive(Clone)]
 struct PreviewUpdate {
     event: i64,
     line: String,
@@ -321,10 +229,6 @@ impl LivePreviews {
             .remove(task);
     }
 
-    pub fn has_updates(&self) -> bool {
-        self.0.lock().unwrap().values().any(Option::is_some)
-    }
-
     pub fn publish(&self, task: &str, event: i64, line: &str) {
         // A late writer after its worker died must not put a finished registration back.
         if let Some(slot) = self.0.lock().unwrap().get_mut(task) {
@@ -335,12 +239,21 @@ impl LivePreviews {
         }
     }
 
-    pub(super) fn by_bot(
+    pub(super) fn snapshot(
         &self,
         a: &crate::App,
         c: &Connection,
-    ) -> rusqlite::Result<HashMap<String, String>> {
-        let previews = self.0.lock().unwrap();
+    ) -> rusqlite::Result<ListPreviews> {
+        let previews: Vec<_> = self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(task, slot)| Some((task.clone(), slot.as_ref()?.clone())))
+            .collect();
+        if previews.is_empty() {
+            return Ok(ListPreviews::default());
+        }
         // Look up only live tasks with something to preview, by ID. Group output belongs
         // to the group row, and shared workbenches preview only their main conversation.
         let mut visible = c.prepare_cached(
@@ -356,8 +269,7 @@ impl LivePreviews {
         )?;
         let shared = a.hooks.policy().shared(a);
         let mut by_bot = HashMap::new();
-        for (task, update) in &*previews {
-            let Some(update) = update else { continue };
+        for (task, update) in &previews {
             let bot: Option<String> = visible
                 .query_row(params![task, shared], |row| row.get(0))
                 .optional()?;
@@ -368,10 +280,21 @@ impl LivePreviews {
                 }
             }
         }
-        Ok(by_bot
+        let working = by_bot
             .into_iter()
             .map(|(bot, update)| (bot, update.line.clone()))
-            .collect())
+            .collect();
+        let event_ids =
+            Some(json!(previews.iter().map(|(_, u)| u.event).collect::<Vec<_>>()).to_string());
+        let by_event = previews
+            .into_iter()
+            .map(|(_, u)| (u.event, u.line))
+            .collect();
+        Ok(ListPreviews {
+            working,
+            by_event,
+            event_ids,
+        })
     }
 }
 
@@ -379,8 +302,8 @@ impl LivePreviews {
 mod tests {
     use super::*;
 
-    #[test]
-    fn preview_survives_more_than_50_tool_use_only_assistant_events() {
+    #[tokio::test]
+    async fn preview_survives_more_than_50_tool_use_only_assistant_events() {
         let c = Connection::open_in_memory().unwrap();
         crate::init_db(&c).unwrap();
         c.execute(
@@ -434,17 +357,19 @@ mod tests {
             .unwrap();
         }
 
-        let previews = LivePreviews::default();
+        let a = app(c);
+        {
+            let c = a.db();
+            let previews = a.live_previews.snapshot(&a, &c).unwrap();
+            assert_eq!(
+                previews.latest_message(&c, "b1", None, None).unwrap(),
+                "Earlier real reply"
+            );
+        }
+        let Json(listed) = list(State(a)).await.unwrap();
         assert_eq!(
-            latest_message(&c, &previews, "b1", None, None).unwrap(),
-            "Earlier real reply",
-            "single-bot latest_message must scan past >50 tool_use-only assistant events"
-        );
-        let batched = latest_messages_personal(&c, &previews, &["b1"]).unwrap();
-        assert_eq!(
-            batched.get("b1").map(String::as_str),
-            Some("Earlier real reply"),
-            "batched latest_messages_personal must fall back past 50 tool_use-only assistant events"
+            listed["bots"][0]["last_message_preview"],
+            "Earlier real reply"
         );
     }
 }

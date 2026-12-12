@@ -14,7 +14,7 @@ mod requests;
 mod tests;
 
 pub use catalog::{added, known};
-use catalog::{builtin, register, register_stdio, steps, Auth, Connector, ADDED, CONNECTORS};
+use catalog::{builtin, register, steps, Auth, Connector, ADDED, CONNECTORS};
 #[cfg(any(unix, test))]
 pub use oauth::TEAM_BOTS_STATE;
 use oauth::{github_scope_error, Flow, GITHUB_TEAM_APP_FIELD};
@@ -126,11 +126,9 @@ fn extract_bearer_from_headers(entry: &Map<String, Value>) -> Option<String> {
     let headers = entry.get("headers")?.as_object()?;
     for (k, v) in headers {
         if k.eq_ignore_ascii_case("authorization") {
-            let raw = v.as_str()?.trim();
-            if raw.len() > 7 && raw[..7].eq_ignore_ascii_case("bearer ") {
-                let token = raw[7..].trim();
-                if !token.is_empty() {
-                    return Some(token.to_owned());
+            if let Some((scheme, token)) = v.as_str()?.trim().split_once(' ') {
+                if scheme.eq_ignore_ascii_case("bearer") {
+                    return Some(token.trim().to_owned());
                 }
             }
         }
@@ -369,6 +367,14 @@ fn connector_scope_error(
         })
 }
 
+// Only an explicit 401 from an anonymous probe indicates a sign-in is needed.
+// Compare the suffix because the connector name is chosen by its owner.
+fn needs_sign_in(entry: &Value) -> bool {
+    entry["error"]
+        .as_str()
+        .is_some_and(|message| message.ends_with(" answered HTTP 401"))
+}
+
 fn needs_oauth_setup(c: &Connector, saved: &crate::credentials::Entry) -> bool {
     (c.auth == Auth::Google || c.registered_mcp_client())
         && c.fields.iter().any(|field| {
@@ -391,6 +397,18 @@ fn verified(status: &crate::credentials::Entry) -> bool {
     status.verified_at.is_some() && status.error.is_none()
 }
 
+/// Shared vaults keep per-service verification separately from the sign-in.
+/// Discovery needs neither a copy of the credential fields nor the settings UI.
+fn connected(store: &Store, c: &Connector, team: bool) -> bool {
+    let linked_here =
+        |e: &crate::credentials::Entry| linked(c, e) && connector_scope_error(team, c, e).is_none();
+    if c.vault == c.id {
+        return store.with_entry(c.id, |e| e.is_some_and(|e| verified(e) && linked_here(e)));
+    }
+    store.with_entry(c.id, |e| e.is_some_and(verified))
+        && store.with_entry(c.vault, |e| e.is_some_and(linked_here))
+}
+
 /// App IDs and labels for an administrator setting one person's connector limits.
 #[cfg(unix)]
 pub fn builtin_name(id: &str) -> Option<&'static str> {
@@ -404,14 +422,7 @@ pub fn builtin_name(id: &str) -> Option<&'static str> {
 pub fn member_catalog(store: &Store) -> Vec<Value> {
     let mut rows: Vec<Value> = CONNECTORS
         .iter()
-        .filter(|c| {
-            store.with_entry(c.id, |status| status.is_some_and(verified))
-                && store.with_entry(c.vault, |saved| {
-                    saved.is_some_and(|saved| {
-                        linked(c, saved) && connector_scope_error(false, c, saved).is_none()
-                    })
-                })
-        })
+        .filter(|c| connected(store, c, false))
         .map(|c| json!({"id": c.id, "name": c.name}))
         .collect();
     rows.extend(store.ids(ADDED).into_iter().filter_map(|id| {
@@ -428,6 +439,8 @@ pub fn member_catalog(store: &Store) -> Vec<Value> {
     rows
 }
 
+type ToolCatalog = Arc<[Value]>;
+
 pub struct Hub {
     pub store: Store,
     // Known limit: one lock for every vendor, per-vault locks if refreshes ever queue up.
@@ -438,9 +451,9 @@ pub struct Hub {
     /// Failed desktop attempts, keyed by their existing OAuth state until the flow timeout.
     /// A late result must only end the desktop wait that started that exact attempt.
     failed: Mutex<HashMap<String, (&'static str, Instant)>>,
-    tools: Mutex<HashMap<&'static str, (Vec<Value>, Instant)>>,
+    tools: Mutex<HashMap<&'static str, (ToolCatalog, Instant)>>,
     /// The servers this owner added, from this hub's vault only.
-    added: std::sync::RwLock<Vec<&'static Connector>>,
+    added: std::sync::RwLock<HashMap<&'static str, &'static Connector>>,
     /// One install of the 1Password CLI at a time.
     op_install: tokio::sync::Mutex<()>,
     #[cfg(any(test, feature = "test-support"))]
@@ -458,14 +471,18 @@ impl Hub {
             .ids(ADDED)
             .into_iter()
             .filter_map(|id| {
-                let saved = store.get(&id).unwrap_or_default();
-                let name = saved.fields.get("name")?;
-                if saved.fields.get("transport").map(String::as_str) == Some("stdio") {
-                    saved.fields.get("command").filter(|c| !c.is_empty())?;
-                    return Some(register_stdio(&id, name));
-                }
-                let url = saved.fields.get("url")?;
-                Some(register(&id, name, url))
+                store.with_entry(&id, |saved| {
+                    let fields = &saved?.fields;
+                    let name = fields.get("name")?;
+                    let url = if fields.get("transport").map(String::as_str) == Some("stdio") {
+                        fields.get("command").filter(|c| !c.is_empty())?;
+                        None
+                    } else {
+                        Some(fields.get("url")?.as_str())
+                    };
+                    let c = register(&id, name, url);
+                    Some((c.id, c))
+                })
             })
             .collect();
         Self {
@@ -515,10 +532,15 @@ impl Hub {
     }
     /// A built-in service or a server this owner added.
     fn connector(&self, id: &str) -> Result<&'static Connector, String> {
-        builtin(id).or_else(|error| {
-            let added = self.added.read().unwrap();
-            added.iter().copied().find(|c| c.id == id).ok_or(error)
-        })
+        if !id.starts_with(ADDED) {
+            return builtin(id);
+        }
+        self.added
+            .read()
+            .unwrap()
+            .get(id)
+            .copied()
+            .ok_or_else(|| "Unknown connector".to_string())
     }
     pub fn exists(&self, id: &str) -> bool {
         id == crate::mail::CONNECTOR || self.connector(id).is_ok()
@@ -526,28 +548,21 @@ impl Hub {
     pub fn display_name(&self, id: &str) -> Option<&'static str> {
         self.connector(id).ok().map(|connector| connector.name)
     }
-    fn register(&self, id: &str, name: &str, url: &str) -> &'static Connector {
-        let added = register(id, name, url);
-        let mut all = self.added.write().unwrap();
-        all.retain(|c| c.id != id);
-        all.push(added);
-        added
-    }
-    fn register_stdio(&self, id: &str, name: &str) -> &'static Connector {
-        let added = register_stdio(id, name);
-        let mut all = self.added.write().unwrap();
-        all.retain(|c| c.id != id);
-        all.push(added);
-        added
+    fn register(&self, id: &str, name: &str, url: Option<&str>) -> &'static Connector {
+        let c = register(id, name, url);
+        self.added.write().unwrap().insert(c.id, c);
+        c
     }
     fn is_stdio(&self, c: &Connector) -> bool {
         c.id.starts_with(ADDED)
-            && self.store.get(c.vault).is_some_and(|saved| {
-                saved.fields.get("transport").map(String::as_str) == Some("stdio")
+            && self.store.with_entry(c.vault, |e| {
+                e.is_some_and(|saved| {
+                    saved.fields.get("transport").map(String::as_str) == Some("stdio")
+                })
             })
     }
     fn forget(&self, id: &str) {
-        self.added.write().unwrap().retain(|c| c.id != id);
+        self.added.write().unwrap().remove(id);
     }
     fn base(&self, c: &Connector) -> String {
         #[cfg(any(test, feature = "test-support"))]
@@ -558,10 +573,11 @@ impl Hub {
     }
     /// The built-in services, then the servers this owner added.
     fn all(&self) -> Vec<&'static Connector> {
-        let added = self.store.ids(ADDED);
+        let ids = self.store.ids(ADDED);
+        let added = self.added.read().unwrap();
         CONNECTORS
             .iter()
-            .chain(added.iter().filter_map(|id| self.connector(id).ok()))
+            .chain(ids.iter().filter_map(|id| added.get(id.as_str()).copied()))
             .collect()
     }
     /// Field values never leave; clients see only whether each one is filled.
@@ -709,13 +725,16 @@ impl Hub {
         self.forget_proof(c)
     }
     fn forget_proof(&self, c: &Connector) -> Result<(), String> {
-        for member in self.all().into_iter().filter(|m| m.vault == c.vault) {
-            self.store.update(member.id, |e| {
+        let members = self.all();
+        self.store.update_entries(c.vault, |entries| {
+            for member in members.iter().filter(|m| m.vault == c.vault) {
+                let e = entries.entry(member.id.to_owned()).or_default();
                 e.account = None;
                 e.verified_at = None;
                 e.error = None;
-            })?;
-        }
+            }
+            Ok(true)
+        })?;
         self.tools.lock().unwrap().remove(c.id);
         Ok(())
     }
@@ -791,9 +810,15 @@ impl Hub {
             "{ADDED}{}",
             &uuid::Uuid::new_v4().simple().to_string()[..12]
         );
-        Ok(self.entry(a, self.install(a, &id, name, url, key, false).await?))
+        let c = self.keep(&id, name, url, key, false)?;
+        let tried = self.verify(a, &id).await?;
+        if key.is_empty() && needs_sign_in(&tried) {
+            self.clear_anonymous(c)?;
+            return Ok(self.entry(a, c));
+        }
+        Ok(tried)
     }
-    /// Saves and registers a local stdio MCP server before probing it.
+    /// Both direct entry and JSON import validate the stdio spec before saving it.
     fn keep_stdio(
         &self,
         id: &str,
@@ -802,20 +827,19 @@ impl Hub {
         args: &[String],
         env: &BTreeMap<String, String>,
     ) -> Result<&'static Connector, String> {
-        let (name, command) = validate_stdio(name, command, args, env)?;
         let args_json =
             serde_json::to_string(args).map_err(|_| "Failed to serialize args".to_owned())?;
         let env_json =
             serde_json::to_string(env).map_err(|_| "Failed to serialize env".to_owned())?;
         self.store.update(id, |e| {
             e.fields.insert("transport".into(), "stdio".into());
-            e.fields.insert("name".into(), name.clone());
-            e.fields.insert("command".into(), command.clone());
+            e.fields.insert("name".into(), name.into());
+            e.fields.insert("command".into(), command.into());
             e.fields.insert("args".into(), args_json);
             e.fields.insert("env".into(), env_json);
             e.fields.insert("open".into(), "1".into());
         })?;
-        Ok(self.register_stdio(id, &name))
+        Ok(self.register(id, name, None))
     }
     fn mark_import_timeout(&self, a: &crate::App, id: &str) -> Result<Value, String> {
         let c = self.connector(id)?;
@@ -852,7 +876,7 @@ impl Hub {
     }
     /// Batch-imports MCP servers from a Claude Desktop-style JSON config (personal mode only).
     pub async fn import_mcp_json(&self, a: &crate::App, raw: &str) -> Result<Value, String> {
-        use futures_util::stream::{FuturesUnordered, StreamExt};
+        use futures_util::stream::{self, StreamExt};
 
         if a.hooks.policy().shared(a) || a.hooks.policy().member(a).is_some() {
             return Err("团队里的连接器由管理员在权限页添加".into());
@@ -861,15 +885,14 @@ impl Hub {
             specs,
             skipped: skipped_parse,
         } = parse_mcp_json_config_with_skips(raw)?;
-        let mut existing_names: std::collections::HashSet<String> = self
-            .store
-            .ids(ADDED)
+        let existing = self.store.ids(ADDED);
+        let mut remaining_slots = ADDED_LIMIT.saturating_sub(existing.len());
+        let mut existing_names: std::collections::HashSet<_> = existing
             .into_iter()
             .filter_map(|id| {
-                self.store
-                    .get(&id)
-                    .and_then(|e| e.fields.get("name").cloned())
-                    .map(|n| n.trim().to_ascii_lowercase())
+                self.store.with_entry(&id, |e| {
+                    Some(e?.fields.get("name")?.trim().to_ascii_lowercase())
+                })
             })
             .collect();
         let mut added = Vec::new();
@@ -878,8 +901,7 @@ impl Hub {
             .map(|(name, reason)| json!({"name": name, "reason": reason}))
             .collect();
 
-        let mut prepared: Vec<(usize, String, String, bool)> = Vec::new();
-        let mut remaining_slots = ADDED_LIMIT.saturating_sub(self.store.ids(ADDED).len());
+        let mut prepared = Vec::new();
         for spec in specs {
             let norm = spec.name.trim().to_ascii_lowercase();
             if existing_names.contains(&norm) {
@@ -912,7 +934,7 @@ impl Hub {
                 Ok(is_http_open) => {
                     existing_names.insert(norm);
                     remaining_slots -= 1;
-                    prepared.push((prepared.len(), id, spec.name, is_http_open));
+                    prepared.push((id, spec.name, is_http_open));
                 }
                 Err(reason) => {
                     skipped.push(json!({
@@ -923,22 +945,9 @@ impl Hub {
             }
         }
 
-        let prepared_len = prepared.len();
-        let semaphore = tokio::sync::Semaphore::new(MCP_IMPORT_CONCURRENCY);
         let batch_deadline = tokio::time::Instant::now() + MCP_IMPORT_BATCH_TIMEOUT;
-        let mut jobs = FuturesUnordered::new();
-
-        for (index, id, name, is_http_open) in prepared {
-            let sem = &semaphore;
-            jobs.push(async move {
-                let remaining =
-                    batch_deadline.saturating_duration_since(tokio::time::Instant::now());
-                if remaining.is_zero() {
-                    return (index, name, self.mark_import_timeout(a, &id));
-                }
-                let Ok(Ok(_permit)) = tokio::time::timeout(remaining, sem.acquire()).await else {
-                    return (index, name, self.mark_import_timeout(a, &id));
-                };
+        let jobs = stream::iter(prepared).enumerate().map(
+            |(index, (id, name, is_http_open))| async move {
                 let remaining =
                     batch_deadline.saturating_duration_since(tokio::time::Instant::now());
                 let budget = remaining.min(MCP_IMPORT_ENTRY_TIMEOUT);
@@ -947,16 +956,9 @@ impl Hub {
                 }
                 let row = match tokio::time::timeout(budget, self.verify(a, &id)).await {
                     Ok(Ok(entry)) => {
-                        if is_http_open
-                            && entry["error"]
-                                .as_str()
-                                .is_some_and(|error| error.ends_with(" answered HTTP 401"))
-                        {
+                        if is_http_open && needs_sign_in(&entry) {
                             if let Ok(c) = self.connector(&id) {
-                                let _ = self.store.update(&id, |e| {
-                                    e.fields.remove("open");
-                                });
-                                let _ = self.forget_proof(c);
+                                let _ = self.clear_anonymous(c);
                                 return (index, name, Ok(self.entry(a, c)));
                             }
                         }
@@ -966,14 +968,13 @@ impl Hub {
                     Err(_) => self.mark_import_timeout(a, &id),
                 };
                 (index, name, row)
-            });
-        }
-
-        let mut results: Vec<(usize, String, Result<Value, String>)> =
-            Vec::with_capacity(prepared_len);
-        while let Some(item) = jobs.next().await {
-            results.push(item);
-        }
+            },
+        );
+        // Complete whichever probe is ready, then restore the order of the config.
+        let mut results: Vec<_> = jobs
+            .buffer_unordered(MCP_IMPORT_CONCURRENCY)
+            .collect()
+            .await;
         results.sort_by_key(|(index, _, _)| *index);
         for (_, name, outcome) in results {
             match outcome {
@@ -1013,34 +1014,17 @@ impl Hub {
                 e.fields.insert(COMPANY.into(), "1".into());
             }
         })?;
-        Ok(self.register(id, name, url))
+        Ok(self.register(id, name, Some(url)))
     }
-    /// Keeps an added server and tries it. `company` marks one the company's entry sent.
-    async fn install(
-        &self,
-        a: &crate::App,
-        id: &str,
-        name: &str,
-        url: &str,
-        key: &str,
-        company: bool,
-    ) -> Result<&'static Connector, String> {
-        let c = self.keep(id, name, url, key, company)?;
-        let tried = self.verify(a, id).await?;
-        // Being asked who you are is no fault: it is a server still to sign in to. Any other
-        // failure may pass, so the server stays one to try again just as it is. The name is the
-        // owner's to choose, hence the ending.
-        if key.is_empty()
-            && tried["error"]
-                .as_str()
-                .is_some_and(|error| error.ends_with(" answered HTTP 401"))
-        {
-            self.store.update(id, |e| {
-                e.fields.remove("open");
-            })?;
-            self.forget_proof(c)?;
-        }
-        Ok(c)
+    fn clear_anonymous(&self, c: &Connector) -> Result<(), String> {
+        self.store.update(c.id, |e| {
+            e.fields.remove("open");
+            e.account = None;
+            e.verified_at = None;
+            e.error = None;
+        })?;
+        self.tools.lock().unwrap().remove(c.id);
+        Ok(())
     }
     /// Tests: `company` waits for as long as this is held. Only the team entry's tests (Unix) use it.
     #[cfg(all(unix, any(test, feature = "test-support")))]
@@ -1335,11 +1319,8 @@ impl Hub {
             .into_iter()
             .filter(|c| allowed_by_selection(a, allowed, c.id))
             .filter(|c| a.hooks.policy().connector_allowed(a, c.id))
-            .filter_map(|c| {
-                let state = self.entry(a, c);
-                if state["status"] != "connected" {
-                    return None;
-                }
+            .filter(|c| connected(&self.store, c, a.hooks.policy().shared(a)))
+            .map(|c| {
                 let hint = if c.auth == Auth::GitHub {
                     r#"用 connector_list({"connector":"github"}) 查看本任务可访问的仓库，再用 connector_request 读取对应仓库。"#
                 } else {
@@ -1347,9 +1328,11 @@ impl Hub {
                 };
                 let mut entry = json!({"id": c.id, "name": c.name, "how_to_call": hint});
                 if c.id == "google_play" {
-                    entry["verified_package"] = state["account"].clone();
+                    entry["verified_package"] = self.store.with_entry(c.id, |e| {
+                        json!(e.and_then(|e| e.account.as_deref()))
+                    });
                 }
-                Some(entry)
+                entry
             })
             .collect();
         // The owner's mailboxes come with the islands, not with each bot's list.

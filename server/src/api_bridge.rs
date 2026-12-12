@@ -5,7 +5,10 @@
 //! never use this module.
 
 use crate::bridge_extras::{
-    classify_reqwest_error, read_response_capped, zeroize_bytes, zeroize_string,
+    classify_reqwest_error, finish_conversation_summary, finish_summary, read_response_capped,
+    remember_tool_name, start_conversation_summary, start_summary, utf8_prefix, zeroize_bytes,
+    zeroize_string, COMPACT_STEPS_CONTINUE, COMPACT_STEP_SUMMARY_PREFIX, COMPACT_SUMMARY_MAX_BYTES,
+    COMPACT_SUMMARY_PREFIX,
 };
 #[cfg(test)]
 use crate::bridge_extras::{is_sensitive_env_key, strip_sensitive_env};
@@ -61,45 +64,14 @@ const BUILTIN_TOOL_NAMES: [&str; 9] = [
     "spawn_subagent",
 ];
 
-#[derive(Serialize, Deserialize)]
-pub struct LaunchEnvelope {
-    pub prompt: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credential: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lease_endpoint: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lease_token: Option<String>,
-}
-
-impl Drop for LaunchEnvelope {
-    fn drop(&mut self) {
-        if let Some(cred) = self.credential.as_mut() {
-            zeroize_string(cred);
-        }
-        if let Some(tok) = self.lease_token.as_mut() {
-            zeroize_string(tok);
-        }
-    }
-}
+pub use crate::bridge_extras::LaunchEnvelope;
 
 pub fn encode_launch_envelope(envelope: &LaunchEnvelope) -> Result<String, String> {
-    let body = serde_json::to_string(envelope).map_err(|_| "Cannot encode API launch payload")?;
-    Ok(format!("{LAUNCH_ENVELOPE_PREFIX}{body}"))
+    envelope.encode(LAUNCH_ENVELOPE_PREFIX, "API")
 }
 
-fn decode_launch_stdin(raw: &str) -> Result<LaunchEnvelope, String> {
-    if let Some(rest) = raw.strip_prefix(LAUNCH_ENVELOPE_PREFIX) {
-        serde_json::from_str::<LaunchEnvelope>(rest)
-            .map_err(|_| "Invalid API launch payload".into())
-    } else {
-        Ok(LaunchEnvelope {
-            prompt: raw.to_owned(),
-            credential: None,
-            lease_endpoint: None,
-            lease_token: None,
-        })
-    }
+fn decode_launch_stdin(raw: String) -> Result<LaunchEnvelope, String> {
+    LaunchEnvelope::decode(raw, LAUNCH_ENVELOPE_PREFIX, "API")
 }
 
 struct SecretKey(String);
@@ -1495,6 +1467,22 @@ struct SseEvent {
 }
 
 impl SseDecoder {
+    async fn read_batch(
+        &mut self,
+        response: &mut reqwest::Response,
+    ) -> Result<(Vec<SseEvent>, bool), CallError> {
+        let chunk = tokio::time::timeout(STREAM_CHUNK_TIMEOUT, response.chunk())
+            .await
+            .map_err(|_| CallError::Other("API Error: stream timed out".to_owned()))?
+            .map_err(|e| {
+                CallError::Other(format!("API Error: stream {}", classify_reqwest_error(&e)))
+            })?;
+        Ok(match chunk {
+            Some(bytes) => (self.push_chunk(&bytes)?, false),
+            None => (self.finish()?, true),
+        })
+    }
+
     fn push_chunk(&mut self, bytes: &[u8]) -> Result<Vec<SseEvent>, String> {
         let mut events = Vec::new();
         let mut rest = bytes;
@@ -1634,14 +1622,6 @@ fn system_prompt(
 const COMPACT_TOOL_RESULT_THRESHOLD_BYTES: usize = 600;
 const COMPACT_TOOL_INPUT_THRESHOLD_BYTES: usize = 1024;
 const COMPACT_TOOL_RESULT_EXCERPT_BYTES: usize = 240;
-const COMPACT_SUMMARY_TURN_MAX_BYTES: usize = 12 * 1024;
-const COMPACT_SUMMARY_PREFIX: &str =
-    "[Earlier conversation summary — compacted to stay within context window]\n";
-const COMPACT_STEP_SUMMARY_PREFIX: &str =
-    "[Prior tool steps summary — compacted to stay within context window]\n";
-const COMPACT_STEPS_CONTINUE: &str =
-    "[Context compacted: continue fulfilling the user's request above using the prior tool steps summary.]";
-
 fn is_summary_turn(turn: &Turn) -> bool {
     turn.user.starts_with(COMPACT_SUMMARY_PREFIX)
 }
@@ -1650,13 +1630,15 @@ fn is_steps_continue_turn(turn: &Turn) -> bool {
     turn.user == COMPACT_STEPS_CONTINUE
 }
 
-fn is_step_summary_step(step: &Step) -> bool {
-    step.tool_results.is_empty()
-        && step.assistant.len() == 1
-        && matches!(
-            &step.assistant[0],
-            ContentBlock::Text { text } if text.starts_with(COMPACT_STEP_SUMMARY_PREFIX)
-        )
+fn step_summary_text(step: &Step) -> Option<&str> {
+    match step.assistant.as_slice() {
+        [ContentBlock::Text { text }]
+            if step.tool_results.is_empty() && text.starts_with(COMPACT_STEP_SUMMARY_PREFIX) =>
+        {
+            Some(text)
+        }
+        _ => None,
+    }
 }
 
 fn estimate_attachments_bytes(
@@ -1718,158 +1700,100 @@ fn estimate_turns_bytes(
     total
 }
 
-fn summarize_folded_turns(folded: &[Turn]) -> Turn {
-    let mut user_lines = vec![COMPACT_SUMMARY_PREFIX.trim_end().to_owned()];
-    let mut assistant_lines = Vec::new();
-    let turns_to_summarize = if folded.first().is_some_and(is_summary_turn) {
-        let prev = &folded[0];
-        let prev_user = prev
-            .user
-            .strip_prefix(COMPACT_SUMMARY_PREFIX)
-            .unwrap_or(&prev.user)
-            .trim();
-        if !prev_user.is_empty() {
-            user_lines.push(prev_user.to_owned());
-        }
-        if let Some(ContentBlock::Text { text }) =
-            prev.steps.first().and_then(|s| s.assistant.first())
-        {
-            let prev_asst = text.trim();
-            if !prev_asst.is_empty()
-                && prev_asst != "Acknowledged earlier conversation context summary."
-            {
-                assistant_lines.push(prev_asst.to_owned());
-            }
-        }
-        &folded[1..]
-    } else {
-        folded
-    };
-
-    for (idx, turn) in turns_to_summarize.iter().enumerate() {
-        let turn_no = idx + 1;
-        if !is_steps_continue_turn(turn) {
-            let user_snippet = crate::bridge_extras::utf8_prefix(turn.user.trim(), 300);
-            if !user_snippet.is_empty() {
-                user_lines.push(format!("- Turn {turn_no} user: {user_snippet}"));
-            }
-        }
-        let mut last_text = String::new();
-        let mut tool_names: Vec<&str> = Vec::new();
-        for step in &turn.steps {
-            for block in &step.assistant {
-                match block {
-                    ContentBlock::Text { text } if !text.trim().is_empty() => {
-                        last_text = text.trim().to_owned();
-                    }
-                    ContentBlock::ToolUse { name, .. }
-                        if !tool_names.contains(&name.as_str()) && tool_names.len() < 8 =>
-                    {
-                        tool_names.push(name.as_str());
-                    }
-                    _ => {}
+// Summarize a completed turn as one line, or each step of the active turn individually.
+fn append_folded_steps(summary: &mut String, steps: &[Step], turn: Option<usize>) {
+    use std::fmt::Write;
+    let mut tools = Vec::new();
+    let mut last_text = "";
+    for block in steps.iter().flat_map(|s| &s.assistant) {
+        match block {
+            ContentBlock::Text { text } => {
+                let text = text.trim();
+                if !text.is_empty() {
+                    last_text = text;
                 }
             }
-        }
-        let mut recap = String::new();
-        if !tool_names.is_empty() {
-            recap.push_str(&format!("[tools: {}] ", tool_names.join(", ")));
-        }
-        if !last_text.is_empty() {
-            recap.push_str(crate::bridge_extras::utf8_prefix(&last_text, 300));
-        }
-        if !recap.is_empty() {
-            assistant_lines.push(format!("- Turn {turn_no} assistant: {recap}"));
+            ContentBlock::ToolUse { name, .. } => remember_tool_name(&mut tools, name),
+            ContentBlock::Thinking { .. } => {}
         }
     }
-    let half_cap = COMPACT_SUMMARY_TURN_MAX_BYTES / 2;
-    let user_raw = user_lines.join("\n");
-    let user_text = if user_raw.len() <= half_cap {
-        user_raw
+    if tools.is_empty() && last_text.is_empty() {
+        return;
+    }
+    if !summary.is_empty() {
+        summary.push('\n');
+    }
+    if let Some(number) = turn {
+        let _ = write!(summary, "- Turn {number} assistant: ");
     } else {
-        let body = crate::bridge_extras::compact_tool_output(
-            user_raw
-                .strip_prefix(COMPACT_SUMMARY_PREFIX)
-                .unwrap_or(&user_raw),
-            half_cap.saturating_sub(COMPACT_SUMMARY_PREFIX.len()),
-        );
-        format!("{COMPACT_SUMMARY_PREFIX}{body}")
+        summary.push_str("- Step: ");
+    }
+    if !tools.is_empty() {
+        let _ = write!(summary, "[tools: {}]", tools.join(", "));
+        if turn.is_none() {
+            let errors = steps
+                .iter()
+                .flat_map(|s| &s.tool_results)
+                .filter(|r| r.is_error)
+                .count();
+            if errors > 0 {
+                let _ = write!(summary, " ({errors} error)");
+            }
+        }
+        if turn.is_some() || !last_text.is_empty() {
+            summary.push(' ');
+        }
+    }
+    summary.push_str(utf8_prefix(
+        last_text,
+        if turn.is_some() { 300 } else { 240 },
+    ));
+}
+
+fn summarize_folded_turns(folded: &[Turn]) -> Turn {
+    use std::fmt::Write;
+    let (prev_user, prev_assistant, turns) = match folded {
+        [prev, rest @ ..] if is_summary_turn(prev) => {
+            let assistant = match prev.steps.first().and_then(|s| s.assistant.first()) {
+                Some(ContentBlock::Text { text }) => Some(text.as_str()),
+                _ => None,
+            };
+            (Some(prev.user.as_str()), assistant, rest)
+        }
+        _ => (None, None, folded),
     };
-    let assistant_raw = if assistant_lines.is_empty() {
-        "Acknowledged earlier conversation context summary.".to_owned()
-    } else {
-        assistant_lines.join("\n")
-    };
-    let assistant_text = crate::bridge_extras::compact_tool_output(&assistant_raw, half_cap);
+    let (mut user, mut assistant) = start_conversation_summary(prev_user, prev_assistant);
+    for (idx, turn) in turns.iter().enumerate() {
+        let number = idx + 1;
+        if !is_steps_continue_turn(turn) {
+            let snippet = utf8_prefix(turn.user.trim(), 300);
+            if !snippet.is_empty() {
+                let _ = write!(user, "\n- Turn {number} user: {snippet}");
+            }
+        }
+        append_folded_steps(&mut assistant, &turn.steps, Some(number));
+    }
+    let (user, text) = finish_conversation_summary(user, assistant);
     Turn {
-        user: user_text,
+        user,
         attachments: Vec::new(),
         steps: vec![Step {
-            assistant: vec![ContentBlock::Text {
-                text: assistant_text,
-            }],
+            assistant: vec![ContentBlock::Text { text }],
             tool_results: Vec::new(),
         }],
     }
 }
 
 fn summarize_folded_steps(steps: &[Step], existing_summary: Option<&str>) -> String {
-    let mut lines = vec![COMPACT_STEP_SUMMARY_PREFIX.trim_end().to_owned()];
-    if let Some(prev) = existing_summary {
-        let prev_body = prev
-            .strip_prefix(COMPACT_STEP_SUMMARY_PREFIX)
-            .unwrap_or(prev)
-            .trim();
-        if !prev_body.is_empty() {
-            lines.push(prev_body.to_owned());
-        }
-    }
+    let mut summary = start_summary(COMPACT_STEP_SUMMARY_PREFIX, existing_summary);
     for step in steps {
-        let mut tool_names: Vec<&str> = Vec::new();
-        let mut last_text = String::new();
-        for block in &step.assistant {
-            match block {
-                ContentBlock::Text { text } if !text.trim().is_empty() => {
-                    last_text = text.trim().to_owned();
-                }
-                ContentBlock::ToolUse { name, .. }
-                    if !tool_names.contains(&name.as_str()) && tool_names.len() < 8 =>
-                {
-                    tool_names.push(name.as_str());
-                }
-                _ => {}
-            }
-        }
-        let err_count = step.tool_results.iter().filter(|r| r.is_error).count();
-        let mut recap = String::new();
-        if !tool_names.is_empty() {
-            recap.push_str(&format!("[tools: {}]", tool_names.join(", ")));
-            if err_count > 0 {
-                recap.push_str(&format!(" ({err_count} error)"));
-            }
-            if !last_text.is_empty() {
-                recap.push(' ');
-            }
-        }
-        if !last_text.is_empty() {
-            recap.push_str(crate::bridge_extras::utf8_prefix(&last_text, 240));
-        }
-        if !recap.is_empty() {
-            lines.push(format!("- Step: {recap}"));
-        }
+        append_folded_steps(&mut summary, std::slice::from_ref(step), None);
     }
-    let cap = COMPACT_SUMMARY_TURN_MAX_BYTES / 2;
-    let raw = lines.join("\n");
-    if raw.len() <= cap {
-        raw
-    } else {
-        let body = crate::bridge_extras::compact_tool_output(
-            raw.strip_prefix(COMPACT_STEP_SUMMARY_PREFIX)
-                .unwrap_or(&raw),
-            cap.saturating_sub(COMPACT_STEP_SUMMARY_PREFIX.len()),
-        );
-        format!("{COMPACT_STEP_SUMMARY_PREFIX}{body}")
-    }
+    finish_summary(
+        summary,
+        COMPACT_STEP_SUMMARY_PREFIX,
+        COMPACT_SUMMARY_MAX_BYTES / 2,
+    )
 }
 
 /// Automatic in-loop context window compaction for Anthropic/OpenAI turns.
@@ -1940,10 +1864,7 @@ fn compact_turns_inner(
                     && r.content.len() > COMPACT_TOOL_RESULT_THRESHOLD_BYTES
                 {
                     let orig_len = r.content.len();
-                    let excerpt = crate::bridge_extras::utf8_prefix(
-                        &r.content,
-                        COMPACT_TOOL_RESULT_EXCERPT_BYTES,
-                    );
+                    let excerpt = utf8_prefix(&r.content, COMPACT_TOOL_RESULT_EXCERPT_BYTES);
                     r.content = format!(
                         "[compacted earlier tool result ({orig_len} bytes): {excerpt} ...]"
                     );
@@ -1955,18 +1876,13 @@ fn compact_turns_inner(
                     if input.get("_compacted").and_then(Value::as_bool) != Some(true) {
                         let serialized = input.to_string();
                         if serialized.len() > COMPACT_TOOL_INPUT_THRESHOLD_BYTES {
-                            let excerpt = crate::bridge_extras::utf8_prefix(
-                                &serialized,
-                                COMPACT_TOOL_RESULT_EXCERPT_BYTES,
-                            );
+                            let excerpt =
+                                utf8_prefix(&serialized, COMPACT_TOOL_RESULT_EXCERPT_BYTES);
                             let mut obj = serde_json::Map::new();
                             obj.insert("_compacted".into(), json!(true));
                             obj.insert("original_bytes".into(), json!(serialized.len()));
                             if let Some(path) = input.get("path").and_then(Value::as_str) {
-                                obj.insert(
-                                    "path".into(),
-                                    json!(crate::bridge_extras::utf8_prefix(path, 200)),
-                                );
+                                obj.insert("path".into(), json!(utf8_prefix(path, 200)));
                             }
                             obj.insert("excerpt".into(), json!(excerpt));
                             *input = Value::Object(obj);
@@ -2006,88 +1922,64 @@ fn compact_turns_inner(
             )) > threshold_80
     };
 
-    if over_pass2(turns) {
-        let active_is_split = turns.last().is_some_and(is_steps_continue_turn);
-        let keep_turns = if emergency {
-            if active_is_split {
-                2
-            } else {
-                1
-            }
-        } else {
-            2
-        };
-        if turns.len() > keep_turns {
-            let fold_end = turns.len() - keep_turns;
-            let first_is_summary = is_summary_turn(&turns[0]);
-            let can_fold = if first_is_summary {
-                fold_end >= 2
-            } else {
-                fold_end >= 1
-            };
-            if can_fold {
-                let summary_turn = summarize_folded_turns(&turns[..fold_end]);
-                let should_splice = if !first_is_summary && fold_end == 1 {
-                    estimate_turns_bytes(std::slice::from_ref(&summary_turn), 0, &[])
-                        < estimate_turns_bytes(&turns[..1], 0, &[])
-                } else {
-                    true
-                };
-                if should_splice {
-                    turns.splice(0..fold_end, std::iter::once(summary_turn));
-                    compacted = true;
-                }
+    if !over_pass2(turns) {
+        return compacted;
+    }
+    let keep_turns = if emergency && !turns.last().is_some_and(is_steps_continue_turn) {
+        1
+    } else {
+        2
+    };
+    let fold_end = turns.len().saturating_sub(keep_turns);
+    if fold_end > 1 || (fold_end == 1 && !is_summary_turn(&turns[0])) {
+        let summary_turn = summarize_folded_turns(&turns[..fold_end]);
+        if fold_end > 1
+            || estimate_turns_bytes(std::slice::from_ref(&summary_turn), 0, &[])
+                < estimate_turns_bytes(&turns[..1], 0, &[])
+        {
+            turns.splice(0..fold_end, std::iter::once(summary_turn));
+            compacted = true;
+            if !over_pass2(turns) {
+                return true;
             }
         }
     }
 
-    if over_pass2(turns) && !turns.is_empty() {
-        let active_is_split = turns.len() >= 2
-            && is_steps_continue_turn(&turns[turns.len() - 1])
-            && turns[turns.len() - 2]
-                .steps
-                .first()
-                .is_some_and(is_step_summary_step);
-        if active_is_split {
-            let cont_idx = turns.len() - 1;
-            let head_idx = turns.len() - 2;
-            if turns[cont_idx].steps.len() > keep_recent_steps {
-                let fold_count = turns[cont_idx].steps.len() - keep_recent_steps;
-                let existing = match turns[head_idx].steps[0].assistant.first() {
-                    Some(ContentBlock::Text { text }) => Some(text.as_str()),
-                    _ => None,
-                };
-                let updated_summary =
-                    summarize_folded_steps(&turns[cont_idx].steps[..fold_count], existing);
-                turns[head_idx].steps[0].assistant = vec![ContentBlock::Text {
-                    text: updated_summary,
-                }];
-                turns[cont_idx].steps.drain(..fold_count);
-                compacted = true;
-            }
-        } else {
-            let min_steps_to_split = if emergency { keep_recent_steps + 1 } else { 5 };
-            let active_idx = turns.len() - 1;
-            if turns[active_idx].steps.len() >= min_steps_to_split {
-                let fold_count = turns[active_idx].steps.len() - keep_recent_steps;
-                let summary_text =
-                    summarize_folded_steps(&turns[active_idx].steps[..fold_count], None);
-                let remaining_steps = turns[active_idx].steps.split_off(fold_count);
-                turns[active_idx].steps = vec![Step {
-                    assistant: vec![ContentBlock::Text { text: summary_text }],
-                    tool_results: Vec::new(),
-                }];
-                turns.push(Turn {
-                    user: COMPACT_STEPS_CONTINUE.to_owned(),
-                    attachments: Vec::new(),
-                    steps: remaining_steps,
-                });
-                compacted = true;
-            }
+    let previous = match turns.as_slice() {
+        [.., head, tail] if is_steps_continue_turn(tail) => {
+            head.steps.first().and_then(step_summary_text)
         }
+        _ => None,
+    };
+    let active = turns.len() - 1;
+    let steps = &turns[active].steps;
+    let minimum = if emergency || previous.is_some() {
+        keep_recent_steps + 1
+    } else {
+        5
+    };
+    if steps.len() < minimum {
+        return compacted;
     }
-
-    compacted
+    let fold_count = steps.len() - keep_recent_steps;
+    let text = summarize_folded_steps(&steps[..fold_count], previous);
+    let summary = Step {
+        assistant: vec![ContentBlock::Text { text }],
+        tool_results: Vec::new(),
+    };
+    if previous.is_some() {
+        turns[active - 1].steps[0] = summary;
+        turns[active].steps.drain(..fold_count);
+    } else {
+        let remaining = turns[active].steps.split_off(fold_count);
+        turns[active].steps = vec![summary];
+        turns.push(Turn {
+            user: COMPACT_STEPS_CONTINUE.to_owned(),
+            attachments: Vec::new(),
+            steps: remaining,
+        });
+    }
+    true
 }
 
 fn anthropic_thinking_budget(effort: &str) -> u64 {
@@ -2677,6 +2569,48 @@ impl From<&str> for CallError {
     }
 }
 
+// The provider decides which optional feature can be dropped from the next request.
+// Context-length failures go straight to history compaction without changing those options.
+async fn send_sse<Compat, Meta>(
+    api_key: &str,
+    compat: &mut Compat,
+    build: impl Fn(&Compat) -> (reqwest::RequestBuilder, Meta),
+    fallback: impl Fn(&mut Compat, Meta, &str) -> bool,
+) -> Result<reqwest::Response, CallError> {
+    let mut retries = 0;
+    loop {
+        let (request, meta) = build(compat);
+        let response = request.send().await.map_err(|e| {
+            CallError::Other(format!("API Error: network {}", classify_reqwest_error(&e)))
+        })?;
+        let status = response.status();
+        if status.is_success() && !is_non_sse_content_type(response.headers()) {
+            return Ok(response);
+        }
+
+        let bytes = read_response_capped(response, MAX_HTTP_ERROR_BODY_BYTES)
+            .await
+            .unwrap_or_default();
+        let text = String::from_utf8_lossy(&bytes);
+        if status == reqwest::StatusCode::BAD_REQUEST {
+            if crate::bridge_extras::is_context_length_error(&text) {
+                let detail = extract_error_message(&text, api_key);
+                return Err(CallError::ContextLength(format!("API Error: 400 {detail}")));
+            }
+            if retries < 3 && fallback(compat, meta, &text) {
+                retries += 1;
+                continue;
+            }
+        }
+        let detail = extract_error_message(&text, api_key);
+        return Err(CallError::Other(if status.is_success() {
+            format!("API Error: unexpected non-SSE response: {detail}")
+        } else {
+            format!("API Error: {} {detail}", status.as_u16())
+        }));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn call_anthropic<W: AsyncWrite + Unpin>(
     client: &reqwest::Client,
@@ -2691,69 +2625,35 @@ async fn call_anthropic<W: AsyncWrite + Unpin>(
 ) -> Result<StepOutcome, CallError> {
     let url = anthropic_messages_url(&config.base_url);
 
-    let mut retries = 0usize;
-    let mut response = loop {
-        let (body, meta) = build_anthropic_request_body(
-            &config.model,
-            system,
-            turns,
-            active_attachments,
-            tools,
-            config.effort.as_deref(),
-            *compat,
-        );
-        let mut req = client
-            .post(&url)
-            .header("anthropic-version", ANTHROPIC_VERSION)
-            .header("content-type", "application/json")
-            .json(&body);
-        if !api_key.is_empty() {
-            req = req.header("x-api-key", api_key);
-        }
-        let resp = req.send().await.map_err(|e| {
-            CallError::Other(format!("API Error: network {}", classify_reqwest_error(&e)))
-        })?;
-
-        if resp.status() == reqwest::StatusCode::BAD_REQUEST {
-            let bytes = read_response_capped(resp, MAX_HTTP_ERROR_BODY_BYTES)
-                .await
-                .unwrap_or_default();
-            let text = String::from_utf8_lossy(&bytes);
-            if crate::bridge_extras::is_context_length_error(&text) {
-                let detail = extract_error_message(&text, api_key);
-                return Err(CallError::ContextLength(format!("API Error: 400 {detail}")));
+    let mut response = send_sse(
+        api_key,
+        compat,
+        |compat| {
+            let (body, meta) = build_anthropic_request_body(
+                &config.model,
+                system,
+                turns,
+                active_attachments,
+                tools,
+                config.effort.as_deref(),
+                *compat,
+            );
+            let mut req = client
+                .post(&url)
+                .header("anthropic-version", ANTHROPIC_VERSION)
+                .header("content-type", "application/json")
+                .json(&body);
+            if !api_key.is_empty() {
+                req = req.header("x-api-key", api_key);
             }
+            (req, meta)
+        },
+        |compat, meta, text| {
             let want_thinking = compat.thinking && config.effort.is_some();
-            if retries < 3 && choose_anthropic_400_fallback(&text, compat, meta, want_thinking) {
-                retries += 1;
-                continue;
-            }
-            let detail = extract_error_message(&text, api_key);
-            return Err(CallError::Other(format!("API Error: 400 {detail}")));
-        }
-        break resp;
-    };
-
-    if !response.status().is_success() {
-        let status = response.status().as_u16();
-        let bytes = read_response_capped(response, MAX_HTTP_ERROR_BODY_BYTES)
-            .await
-            .unwrap_or_default();
-        let text = String::from_utf8_lossy(&bytes);
-        let detail = extract_error_message(&text, api_key);
-        return Err(CallError::Other(format!("API Error: {status} {detail}")));
-    }
-
-    if is_non_sse_content_type(response.headers()) {
-        let bytes = read_response_capped(response, MAX_HTTP_ERROR_BODY_BYTES)
-            .await
-            .unwrap_or_default();
-        let text = String::from_utf8_lossy(&bytes);
-        let detail = extract_error_message(&text, api_key);
-        return Err(CallError::Other(format!(
-            "API Error: unexpected non-SSE response: {detail}"
-        )));
-    }
+            choose_anthropic_400_fallback(text, compat, meta, want_thinking)
+        },
+    )
+    .await?;
 
     let mut decoder = SseDecoder::default();
     let mut blocks: BTreeMap<usize, AnthropicBlockAcc> = BTreeMap::new();
@@ -2762,16 +2662,7 @@ async fn call_anthropic<W: AsyncWrite + Unpin>(
     let mut saw_any_event = false;
 
     loop {
-        let chunk = tokio::time::timeout(STREAM_CHUNK_TIMEOUT, response.chunk())
-            .await
-            .map_err(|_| CallError::Other("API Error: stream timed out".to_owned()))?
-            .map_err(|e| {
-                CallError::Other(format!("API Error: stream {}", classify_reqwest_error(&e)))
-            })?;
-        let (events, done_stream) = match chunk {
-            Some(bytes) => (decoder.push_chunk(&bytes)?, false),
-            None => (decoder.finish()?, true),
-        };
+        let (events, done_stream) = decoder.read_batch(&mut response).await?;
 
         for ev in events {
             let trimmed = ev.data.trim();
@@ -3089,90 +2980,52 @@ async fn call_openai<W: AsyncWrite + Unpin>(
 ) -> Result<StepOutcome, CallError> {
     let url = openai_chat_url(&config.base_url);
 
-    let mut retries = 0usize;
-    let mut response = loop {
-        let (messages, had_pdf) =
-            build_openai_messages(system, turns, active_attachments, compat.pdf_documents);
-        let want_reasoning = compat.reasoning_effort && config.effort.is_some();
-        let want_stream_options = compat.stream_options;
+    let mut response = send_sse(
+        api_key,
+        compat,
+        |compat| {
+            let (messages, had_pdf) =
+                build_openai_messages(system, turns, active_attachments, compat.pdf_documents);
 
-        let mut body = json!({
-            "model": config.model,
-            "stream": true,
-            "messages": messages,
-        });
-        if !tools.is_empty() {
-            body["tools"] = json!(tools);
-        }
-        if want_stream_options {
-            body["stream_options"] = json!({"include_usage": true});
-        }
-        if want_reasoning {
-            if let Some(effort) = config.effort.as_deref() {
-                body["reasoning_effort"] = json!(openai_reasoning_effort(effort));
+            let mut body = json!({
+                "model": config.model,
+                "stream": true,
+                "messages": messages,
+            });
+            if !tools.is_empty() {
+                body["tools"] = json!(tools);
             }
-        }
-        let mut req = client
-            .post(&url)
-            .header("content-type", "application/json")
-            .json(&body);
-        if !api_key.is_empty() {
-            req = req.header("authorization", format!("Bearer {api_key}"));
-        }
-        let resp = req.send().await.map_err(|e| {
-            CallError::Other(format!("API Error: network {}", classify_reqwest_error(&e)))
-        })?;
-
-        if resp.status() == reqwest::StatusCode::BAD_REQUEST {
-            let bytes = read_response_capped(resp, MAX_HTTP_ERROR_BODY_BYTES)
-                .await
-                .unwrap_or_default();
-            let text = String::from_utf8_lossy(&bytes);
-            if crate::bridge_extras::is_context_length_error(&text) {
-                let detail = extract_error_message(&text, api_key);
-                return Err(CallError::ContextLength(format!("API Error: 400 {detail}")));
+            if compat.stream_options {
+                body["stream_options"] = json!({"include_usage": true});
             }
-            if retries < 3 {
-                if had_pdf && compat.pdf_documents {
-                    compat.pdf_documents = false;
-                    retries += 1;
-                    continue;
-                } else if want_reasoning {
-                    compat.reasoning_effort = false;
-                    retries += 1;
-                    continue;
-                } else if want_stream_options {
-                    compat.stream_options = false;
-                    retries += 1;
-                    continue;
+            if compat.reasoning_effort {
+                if let Some(effort) = config.effort.as_deref() {
+                    body["reasoning_effort"] = json!(openai_reasoning_effort(effort));
                 }
             }
-            let detail = extract_error_message(&text, api_key);
-            return Err(CallError::Other(format!("API Error: 400 {detail}")));
-        }
-        break resp;
-    };
-
-    if !response.status().is_success() {
-        let status = response.status().as_u16();
-        let bytes = read_response_capped(response, MAX_HTTP_ERROR_BODY_BYTES)
-            .await
-            .unwrap_or_default();
-        let text = String::from_utf8_lossy(&bytes);
-        let detail = extract_error_message(&text, api_key);
-        return Err(CallError::Other(format!("API Error: {status} {detail}")));
-    }
-
-    if is_non_sse_content_type(response.headers()) {
-        let bytes = read_response_capped(response, MAX_HTTP_ERROR_BODY_BYTES)
-            .await
-            .unwrap_or_default();
-        let text = String::from_utf8_lossy(&bytes);
-        let detail = extract_error_message(&text, api_key);
-        return Err(CallError::Other(format!(
-            "API Error: unexpected non-SSE response: {detail}"
-        )));
-    }
+            let mut req = client
+                .post(&url)
+                .header("content-type", "application/json")
+                .json(&body);
+            if !api_key.is_empty() {
+                req = req.header("authorization", format!("Bearer {api_key}"));
+            }
+            (req, had_pdf)
+        },
+        |compat, had_pdf, _| {
+            if had_pdf && compat.pdf_documents {
+                compat.pdf_documents = false;
+            } else if compat.reasoning_effort && config.effort.is_some() {
+                compat.reasoning_effort = false;
+            } else if compat.stream_options {
+                compat.stream_options = false;
+            } else {
+                return false;
+            }
+            true
+        },
+    )
+    .await?;
 
     let mut decoder = SseDecoder::default();
     let mut reasoning_buf = String::new();
@@ -3186,16 +3039,7 @@ async fn call_openai<W: AsyncWrite + Unpin>(
     let mut done_marker = false;
 
     loop {
-        let chunk = tokio::time::timeout(STREAM_CHUNK_TIMEOUT, response.chunk())
-            .await
-            .map_err(|_| CallError::Other("API Error: stream timed out".to_owned()))?
-            .map_err(|e| {
-                CallError::Other(format!("API Error: stream {}", classify_reqwest_error(&e)))
-            })?;
-        let (events, done_stream) = match chunk {
-            Some(bytes) => (decoder.push_chunk(&bytes)?, false),
-            None => (decoder.finish()?, true),
-        };
+        let (events, done_stream) = decoder.read_batch(&mut response).await?;
 
         for ev in events {
             let trimmed = ev.data.trim();
@@ -3964,11 +3808,9 @@ pub async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     {
         tokio::io::stdin().read_to_end(&mut raw_bytes).await?;
     }
-    let mut raw_stdin = String::from_utf8_lossy(&raw_bytes).into_owned();
+    let raw_stdin = String::from_utf8_lossy(&raw_bytes).into_owned();
     zeroize_bytes(&mut raw_bytes);
-    let envelope_res = decode_launch_stdin(&raw_stdin);
-    zeroize_string(&mut raw_stdin);
-    let mut envelope = envelope_res?;
+    let mut envelope = decode_launch_stdin(raw_stdin)?;
 
     let api_key = match envelope
         .credential

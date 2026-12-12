@@ -311,7 +311,7 @@ impl TableEdit {
             return Err(format!("表格最多 {} 行", collab::table::ROW_LIMIT));
         }
         let mut edits = Vec::new();
-        let mut fields = table.fields.clone();
+        let mut fields = table.fields;
         for spec in &edit.fields {
             let name = spec.name.trim();
             if name.is_empty() {
@@ -365,8 +365,12 @@ impl TableEdit {
             });
             added.push(id);
         }
+        let mut row_ids = std::collections::HashSet::new();
+        if !edit.update.is_empty() {
+            row_ids.extend(table.rows.iter().map(|row| row.id.as_str()));
+        }
         for update in &edit.update {
-            if !table.rows.iter().any(|r| r.id == update.id) {
+            if !row_ids.contains(update.id.as_str()) {
                 return Err(format!("没有 id 是 {} 的行", update.id));
             }
             for (field, value) in cells(&update.values)? {

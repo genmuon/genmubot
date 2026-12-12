@@ -100,7 +100,6 @@ pub fn render_thread_markdown(
     bot_id: &str,
     thread: &str,
 ) -> Result<(String, String), ApiError> {
-    quota::execution(a, c, bot_id, None)?;
     let bot_info = super::bot(a, c, bot_id)?;
     threads::validate(c, bot_id, thread)?;
     let raw_bot_name = bot_info["name"]

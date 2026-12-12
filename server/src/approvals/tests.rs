@@ -2010,3 +2010,65 @@ async fn thread_grants_lists_open_tabs_excludes_closed_and_revoke_removes_cleanl
         json!([{"connector":"permission@","thread":"","tool":"Bash(pwd)"}])
     );
 }
+
+#[test]
+fn team_pending_scopes_questions_and_approvals_to_each_bot_and_reader() {
+    struct Tabs;
+    impl hooks::PolicyHooks for Tabs {
+        fn central_archived_main(&self, tab: &str, main: &str) -> bool {
+            !tab.starts_with("u-") && tab != main
+        }
+        fn central_owns_private_thread(&self, user: &str, bot: &str, tab: &str) -> bool {
+            tab == format!("u-{bot}-{user}")
+        }
+        fn central_approval_thread(
+            &self,
+            tab: &str,
+            main: &str,
+            private: bool,
+            admin: bool,
+        ) -> bool {
+            tab == main || (private && admin)
+        }
+    }
+    let a = fixture();
+    let c = a.db();
+    c.execute_batch(
+        "INSERT INTO bots(id,name,provider,project) VALUES('c','Second','codex','project');
+         INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
+           VALUES('p','b','','completed','p'),('s','c','','completed','s'),('o','c','','completed','o');
+         INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason,author)
+           SELECT id,bot_id,id,id,'{}','fresh','',CASE WHEN id='s' THEN 'bob' ELSE 'alice' END FROM tasks;
+         INSERT INTO thread_tasks VALUES('p','u-b-alice'),('s','new'),('o','old');
+         INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,expires_at)
+           SELECT t.id||g.kind,bot_id,t.id,g.kind,'{}','hash','pending',4102444800
+           FROM tasks t CROSS JOIN (SELECT 'question' AS kind UNION ALL SELECT 'github') g;
+         INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,expires_at)
+           VALUES('expired','b','t','question','{}','hash','pending',0),
+                 ('done','b','t','question','{}','hash','approved',4102444800),
+                 ('import','c','s','ssh-deploy','{\"path\":\"/ssh/import\"}','hash','pending',4102444800);"
+    ).unwrap();
+    let scope = HashMap::from([("b", ""), ("c", "new")]);
+    let alice = team_pending_for(&c, &Tabs, "alice", scope).unwrap();
+    assert_eq!(
+        json!(alice["b"]),
+        json!({
+            "main":1,"private":1,"all":2,"approvals":1,"other_approvals":0,
+            "private_approvals":1,"other_private_approvals":0
+        })
+    );
+    assert_eq!(
+        json!(alice["c"]),
+        json!({
+            "main":0,"private":0,"all":0,"approvals":2,"other_approvals":1,
+            "private_approvals":0,"other_private_approvals":0
+        })
+    );
+    let bob = team_pending_for(&c, &Tabs, "bob", HashMap::from([("c", "new")])).unwrap();
+    assert_eq!(bob.len(), 1);
+    assert_eq!(bob["c"].main, 1);
+    assert_eq!(bob["c"].other_approvals, 0);
+    assert!(team_pending_for(&c, &Tabs, "alice", HashMap::new())
+        .unwrap()
+        .is_empty());
+}

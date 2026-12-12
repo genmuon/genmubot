@@ -32,6 +32,7 @@ pub use windows::release_input;
 pub use agent::{id as device_id, name as device_name, spawn as spawn_agent};
 pub use direct::{watch as watch_directly, ControlChannel as DirectControl, MAX_CONTROL_LINE};
 pub use routes::{control, control_status, finish, list, permissions, poll};
+pub(crate) use screen::Input as ScreenInput;
 pub use screen::TRANSPORT_HEADER;
 pub use screen::{
     browser, clipboard, direct, displays, files_route, input, ping, power, relay_stream, screen,
@@ -241,32 +242,20 @@ fn task_granted(
     }
     Ok(!lineage.is_empty() && ordinary)
 }
-pub fn grants(c: &Connection, bot: &str) -> rusqlite::Result<Vec<Value>> {
-    let mut q = c.prepare_cached(
-        "SELECT computer,app,name,expires_at FROM computer_grants WHERE bot_id=?1 AND (expires_at IS NULL OR expires_at>?2) ORDER BY name",
-    )?;
-    let rows = q
-        .query_map(params![bot, approvals::now()], |r| {
-            Ok(json!({
-                "computer":r.get::<_,String>(0)?,
-                "app":r.get::<_,String>(1)?,
-                "name":r.get::<_,String>(2)?,
-                "expires_at":r.get::<_,Option<i64>>(3)?
-            }))
-        })?
-        .collect();
-    rows
-}
-
-pub fn grants_all(c: &Connection) -> rusqlite::Result<HashMap<String, Vec<Value>>> {
-    let mut q = c.prepare_cached(
-        "SELECT bot_id,computer,app,name,expires_at FROM computer_grants WHERE expires_at IS NULL OR expires_at>?1 ORDER BY bot_id,name",
-    )?;
+fn read_grants(c: &Connection, bot: Option<&str>) -> rusqlite::Result<HashMap<String, Vec<Value>>> {
+    let filter = if bot.is_some() { "bot_id=?2 AND" } else { "" };
+    let mut q = c.prepare_cached(&format!(
+        "SELECT bot_id,computer,app,name,expires_at FROM computer_grants
+         WHERE {filter} (expires_at IS NULL OR expires_at>?1) ORDER BY bot_id,name",
+    ))?;
     let mut out: HashMap<String, Vec<Value>> = HashMap::new();
-    let mut rows = q.query([approvals::now()])?;
+    let now = approvals::now();
+    let mut rows = match bot {
+        Some(id) => q.query(params![now, id])?,
+        None => q.query([now])?,
+    };
     while let Some(r) = rows.next()? {
-        let bot_id: String = r.get(0)?;
-        out.entry(bot_id).or_default().push(json!({
+        out.entry(r.get(0)?).or_default().push(json!({
             "computer": r.get::<_, String>(1)?,
             "app": r.get::<_, String>(2)?,
             "name": r.get::<_, String>(3)?,
@@ -274,6 +263,14 @@ pub fn grants_all(c: &Connection) -> rusqlite::Result<HashMap<String, Vec<Value>
         }));
     }
     Ok(out)
+}
+
+pub fn grants(c: &Connection, bot: &str) -> rusqlite::Result<Vec<Value>> {
+    Ok(read_grants(c, Some(bot))?.remove(bot).unwrap_or_default())
+}
+
+pub fn grants_all(c: &Connection) -> rusqlite::Result<HashMap<String, Vec<Value>>> {
+    read_grants(c, None)
 }
 
 pub fn retain_member_grants(grants: &mut Value, member: &str) {

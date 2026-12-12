@@ -760,7 +760,9 @@ impl Hub {
                 result: done,
             },
         );
-        let sent = jobs.send(json!({"id":id,"tool":tool,"arguments":arguments}));
+        let mut job = json!({"id":id,"tool":tool});
+        job["arguments"] = arguments;
+        let sent = jobs.send(job);
         let reply = tokio::time::timeout(Duration::from_secs(CALL_SECONDS), reply);
         let outcome = match sent {
             Ok(()) => reply.await.map_err(|_| "电脑操作超时了。").map(|r| r.ok()),

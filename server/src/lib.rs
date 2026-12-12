@@ -444,6 +444,7 @@ CREATE TABLE IF NOT EXISTS bot_requests(key TEXT PRIMARY KEY,bot_id TEXT NOT NUL
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT,task_id TEXT NOT NULL REFERENCES tasks(id),kind TEXT NOT NULL,data TEXT NOT NULL,created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));
 CREATE INDEX IF NOT EXISTS tasks_bot_created ON tasks(bot_id,created_at);
 CREATE INDEX IF NOT EXISTS tasks_bot_status ON tasks(bot_id,status);
+CREATE INDEX IF NOT EXISTS tasks_queued ON tasks(bot_id,created_at) WHERE status='queued';
 CREATE INDEX IF NOT EXISTS idx_tasks_status_updated ON tasks(status, updated_at);
 CREATE INDEX IF NOT EXISTS idx_tasks_bot_updated ON tasks(bot_id, updated_at);
 CREATE INDEX IF NOT EXISTS events_task_cursor ON events(task_id,id);
@@ -517,26 +518,35 @@ pub fn event(c: &Connection, id: &str, kind: &str, data: Value) -> rusqlite::Res
 }
 /// Save an event without indexing it as a chat entry.
 pub fn store_event(c: &Connection, id: &str, kind: &str, data: Value) -> rusqlite::Result<i64> {
+    insert_event(c, id, kind, &data)
+}
+fn insert_event(c: &Connection, id: &str, kind: &str, data: &Value) -> rusqlite::Result<i64> {
     c.prepare_cached("INSERT INTO events(task_id,kind,data) VALUES(?1,?2,?3)")?
         .execute(params![id, kind, data.to_string()])?;
     Ok(c.last_insert_rowid())
 }
+const TASK_SELECT: &str = "SELECT t.id,t.bot_id,t.prompt,t.status,t.created_at,t.updated_at,tc.provider,tc.project,ta.access
+    FROM tasks t JOIN task_context tc ON tc.task_id=t.id
+    LEFT JOIN task_access ta ON ta.task_id=t.id";
+
+fn task_row(r: &rusqlite::Row) -> rusqlite::Result<Value> {
+    Ok(json!({
+        "id": r.get::<_,String>(0)?,
+        "bot_id": r.get::<_,String>(1)?,
+        "prompt": r.get::<_,String>(2)?,
+        "status": r.get::<_,String>(3)?,
+        "created_at": r.get::<_,String>(4)?,
+        "updated_at": r.get::<_,String>(5)?,
+        "provider": r.get::<_,String>(6)?,
+        "project": r.get::<_,String>(7)?,
+        "access": r.get::<_,Option<String>>(8)?,
+    }))
+}
+
 pub fn task(c: &Connection, id: &str) -> rusqlite::Result<Value> {
-    let mut value = c.query_row(
-        "SELECT id,bot_id,prompt,status,created_at,updated_at FROM tasks WHERE id=?1",
-        [id],
-        task_row,
-    )?;
-    let (provider, project, _) = task_context::get(c, id)?;
-    value["provider"] = json!(provider);
-    value["project"] = json!(project);
-    value["access"] = json!(c
-        .query_row(
-            "SELECT access FROM task_access WHERE task_id=?1",
-            [id],
-            |r| { r.get::<_, String>(0) }
-        )
-        .optional()?);
+    let mut value = c
+        .prepare_cached(&format!("{TASK_SELECT} WHERE t.id=?1"))?
+        .query_row([id], task_row)?;
     value["active_descendants"] = json!(fleet::active_descendants(c, id)?);
     if let Some(files) = checkpoints::live(id) {
         value["changing"] = files;
@@ -548,29 +558,13 @@ pub fn tasks_batch(c: &Connection, ids: &[&str]) -> rusqlite::Result<Vec<Value>>
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let mut stmt = c.prepare_cached(
-        "SELECT t.id,t.bot_id,t.prompt,t.status,t.created_at,t.updated_at,tc.provider,tc.project,ta.access
-         FROM tasks t
-         JOIN task_context tc ON tc.task_id=t.id
-         LEFT JOIN task_access ta ON ta.task_id=t.id
-         WHERE t.id IN (SELECT value FROM json_each(?1))",
-    )?;
-    let mut by_id: HashMap<String, Value> = HashMap::with_capacity(ids.len());
-    let mut rows = stmt.query([json!(ids).to_string()])?;
+    let mut stmt = c.prepare_cached(&format!(
+        "{TASK_SELECT} WHERE t.id IN (SELECT value FROM json_each(?1))"
+    ))?;
+    let mut by_id = HashMap::with_capacity(ids.len());
+    let mut rows = stmt.query([serde_json::to_string(ids).unwrap()])?;
     while let Some(r) = rows.next()? {
-        let id: String = r.get(0)?;
-        let value = json!({
-            "id": id,
-            "bot_id": r.get::<_, String>(1)?,
-            "prompt": r.get::<_, String>(2)?,
-            "status": r.get::<_, String>(3)?,
-            "created_at": r.get::<_, String>(4)?,
-            "updated_at": r.get::<_, String>(5)?,
-            "provider": r.get::<_, String>(6)?,
-            "project": r.get::<_, String>(7)?,
-            "access": r.get::<_, Option<String>>(8)?,
-        });
-        by_id.insert(id, value);
+        by_id.insert(r.get::<_, String>(0)?, task_row(r)?);
     }
     let descendants = fleet::active_descendants_batch(c, ids)?;
     let mut live = checkpoints::live_batch(ids);
@@ -586,11 +580,6 @@ pub fn tasks_batch(c: &Connection, ids: &[&str]) -> rusqlite::Result<Vec<Value>>
         out.push(value);
     }
     Ok(out)
-}
-fn task_row(r: &rusqlite::Row) -> rusqlite::Result<Value> {
-    Ok(
-        json!({"id":r.get::<_,String>(0)?,"bot_id":r.get::<_,String>(1)?,"prompt":r.get::<_,String>(2)?,"status":r.get::<_,String>(3)?,"created_at":r.get::<_,String>(4)?,"updated_at":r.get::<_,String>(5)?}),
-    )
 }
 pub async fn bootstrap(State(a): State<App>) -> ApiResult {
     settings::place_currency(&a).await;
@@ -750,9 +739,6 @@ fn task_bot(c: &Connection, id: &str) -> rusqlite::Result<Option<String>> {
 }
 async fn events(State(a): State<App>, Path(id): Path<String>, Query(q): Query<After>) -> ApiResult {
     let c = a.read_db();
-    if let Some(bot) = task_bot(&c, &id)? {
-        quota::task(&a, &c, &bot, &id)?;
-    }
     let mut s=c.prepare("SELECT id,task_id,kind,data,created_at FROM events WHERE task_id=?1 AND id>?2 ORDER BY id LIMIT 500")?;
     let events=s.query_map(params![id,q.after],|r|{let data:String=r.get(3)?;Ok(json!({"id":r.get::<_,i64>(0)?,"task_id":r.get::<_,String>(1)?,"kind":r.get::<_,String>(2)?,"data":serde_json::from_str::<Value>(&data).unwrap_or(json!({"text":data})),"created_at":r.get::<_,String>(4)?}))})?.collect::<Result<Vec<_>,_>>()?;
     Ok(Json(json!({"events":events})))
@@ -855,15 +841,7 @@ pub async fn stop(State(a): State<App>, Path(id): Path<String>, headers: HeaderM
         };
         let mut bots = halt(&a, &tx, &id)?;
         bots.extend(rooms::hush(&a, &tx, &id)?);
-        let stopped = match quota::task(&a, &tx, &bot, &id) {
-            Ok(()) => task(&tx, &id)?,
-            Err(ApiError(StatusCode::PAYMENT_REQUIRED, _)) => {
-                let status: String =
-                    tx.query_row("SELECT status FROM tasks WHERE id=?1", [&id], |r| r.get(0))?;
-                json!({"id":id,"status":status})
-            }
-            Err(error) => return Err(error),
-        };
+        let stopped = task(&tx, &id)?;
         tx.commit()?;
         (stopped, bot, bots, thread)
     };
@@ -1329,44 +1307,45 @@ pub async fn persist_output(
                     reset = true;
                     continue;
                 }
-                let events = if kind == runner::REMOTE_BATCH {
+                if kind == runner::REMOTE_BATCH {
                     let Some(number) = data["n"].as_i64() else {
                         continue;
                     };
+                    // A retry can arrive before the first request returns. Only advance
+                    // the persisted cursor for consecutive batches of this run.
                     let cursor = match &remote {
                         Some(cursor) => Some(cursor.clone()),
                         None => tx
-                            .query_row("SELECT run,batch FROM runs WHERE task_id=?1", [id], |row| {
+                            .prepare_cached("SELECT run,batch FROM runs WHERE task_id=?1")?
+                            .query_row([id], |row| {
                                 Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
                             })
                             .optional()?,
                     };
                     let Some((run, saved)) = cursor else { continue };
-                    // A retry can arrive before the first request returns. The SQLite cursor
-                    // decides which copy of a batch becomes part of the conversation.
                     if saved.checked_add(1) != Some(number) {
                         continue;
                     }
                     remote = Some((run, number));
-                    bundled(&data)
                 } else if kind == runner::LINES {
                     let n = data["n"].as_i64().unwrap_or_default();
                     let (out, err) = lines.get_or_insert((None, None));
                     *if data["stream"] == "output" { out } else { err } = Some(n);
-                    bundled(&data)
-                } else {
-                    vec![(kind, data)]
-                };
-                for (kind, data) in events {
-                    if let Some(path) = picture(&kind, &data) {
+                }
+                for (kind, data) in event_parts(&kind, &data) {
+                    if let Some(path) = picture(kind, data) {
                         pictures.push(path);
                     }
                     let is_stream_delta = kind == "output" && data["type"] == "stream_event";
-                    let changed = kind == "output" && preview.observe(&data);
-                    let event = store_event(&tx, id, &kind, data)?;
-                    if let Some(entry_id) =
+                    let changed = kind == "output" && preview.observe(data);
+                    let event = insert_event(&tx, id, kind, data)?;
+                    // The task and its prompt cannot change within this transaction.
+                    let entry = if last_batch_entry.is_none() {
                         bot_workbench::record_event(&tx, id, event, is_stream_delta)?
-                    {
+                    } else {
+                        bot_workbench::append_event(&tx, event, is_stream_delta)?
+                    };
+                    if let Some(entry_id) = entry {
                         if is_stream_delta && first_skipped_entry.is_none() {
                             first_skipped_entry = Some(entry_id);
                         }
@@ -1469,31 +1448,33 @@ pub async fn persist_output(
     }
     Ok(())
 }
-/// The events a bundle (`runner::LINES`, `runner::REMOTE_BATCH`) carries.
-fn bundled(data: &Value) -> Vec<(String, Value)> {
-    data["events"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|it| Some((it[0].as_str()?.to_owned(), it[1].clone())))
-        .collect()
+/// Borrow the events in a line or remote batch, or the individual event itself.
+fn event_parts<'a>(kind: &'a str, data: &'a Value) -> impl Iterator<Item = (&'a str, &'a Value)> {
+    let (single, batch) = if matches!(kind, runner::LINES | runner::REMOTE_BATCH) {
+        (None, data["events"].as_array())
+    } else {
+        (Some((kind, data)), None)
+    };
+    single.into_iter().chain(
+        batch
+            .into_iter()
+            .flatten()
+            .filter_map(|it| Some((it[0].as_str()?, &it[1]))),
+    )
 }
 /// One event as it was said: a bundle's own events, or itself.
 pub fn unbundled(kind: &str, data: &Value) -> Vec<(String, Value)> {
-    if kind == runner::LINES || kind == runner::REMOTE_BATCH {
-        bundled(data)
-    } else {
-        vec![(kind.to_owned(), data.clone())]
-    }
+    event_parts(kind, data)
+        .map(|(kind, data)| (kind.to_owned(), data.clone()))
+        .collect()
 }
-/// What a backup engine is told the run did so far, from one event: a bundle's own events too.
+/// A backup engine only needs warnings and non-stream output.
 fn handed_over(kind: &str, data: &Value) -> Vec<Value> {
-    unbundled(kind, data)
-        .into_iter()
+    event_parts(kind, data)
         .filter(|(kind, data)| {
-            kind == "warning" || (kind == "output" && data["type"] != "stream_event")
+            *kind == "warning" || (*kind == "output" && data["type"] != "stream_event")
         })
-        .map(|(_, data)| data)
+        .map(|(_, data)| data.clone())
         .collect()
 }
 fn picture(kind: &str, data: &Value) -> Option<String> {
@@ -2099,19 +2080,28 @@ fn done_so_far_for(seen: &[Value], reason: &str) -> Result<Option<String>, Strin
         format!("{lead}下面先列工具操作及实际结果，再列最近的文字进展（从新到旧）。成功的操作不要再做一遍，尤其是发送、创建、付款。失败不代表没有副作用，重试前先核实外部状态；只从未完成且已核实的部分接着做：\n<done_so_far>\n{done}</done_so_far>")
     }))
 }
+/// The scheduler and the workspace lock must agree on which conversations can run together.
+/// An exclusive task has no row. A parallel chat on the main tab has an empty tab ID.
+fn parallel_chat_sql(task: &str, team: bool) -> String {
+    let allowed = if team {
+        "m.origin IN ('user','compact') AND m.author IS NOT NULL
+         AND json_extract(m.payload,'$.team_admin') IS NOT 1"
+    } else {
+        "m.origin IN ('user','room','compact')
+         AND NOT EXISTS(SELECT 1 FROM delegations d WHERE d.task_id=m.task_id)"
+    };
+    format!(
+        "SELECT {} FROM bot_messages m WHERE m.task_id={task} AND {allowed}",
+        bot_workbench::thread_sql("m.task_id"),
+    )
+}
+
 /// An ordinary member chat can read the shared Bot workspace in parallel. Its writable
 /// directory belongs to its own conversation, including a private subfolder on the main tab.
 fn parallel_team_chat(c: &Connection, task: &str) -> rusqlite::Result<Option<String>> {
-    c.query_row(
-        &format!(
-            "SELECT {} FROM bot_messages m WHERE m.task_id=?1 AND m.origin IN ('user','compact')
-             AND m.author IS NOT NULL AND json_extract(m.payload,'$.team_admin') IS NOT 1",
-            bot_workbench::thread_sql("m.task_id"),
-        ),
-        [task],
-        |row| row.get(0),
-    )
-    .optional()
+    c.prepare_cached(&parallel_chat_sql("?1", true))?
+        .query_row([task], |row| row.get(0))
+        .optional()
 }
 
 fn paths_overlap(a: &std::path::Path, b: &std::path::Path) -> bool {
@@ -2129,15 +2119,22 @@ fn overlapped(
     task: &str,
     since: i64,
 ) -> rusqlite::Result<bool> {
-    let mine = project_lock_key(std::path::Path::new(project), workspace_root);
-    let mut q = c.prepare(
-        "SELECT DISTINCT o.bot_id, COALESCE(x.project,'') FROM tasks o
-         LEFT JOIN task_context x ON x.task_id=o.id
-         WHERE o.id<>?1
-           AND (o.status='running'
-                OR EXISTS(SELECT 1 FROM events e
-                    WHERE e.id>?2 AND e.task_id=o.id
-                      AND EXISTS(SELECT 1 FROM events r WHERE r.task_id=o.id AND r.kind='running')))",
+    let mut mine = None;
+    // Start with live tasks and the event tail. Check for a run only once per changed
+    // task, including runs that started before the checkpoint and have since finished.
+    let mut q = c.prepare_cached(
+        "WITH changed AS (
+             SELECT DISTINCT task_id FROM events NOT INDEXED WHERE id>?2 AND task_id<>?1
+         ), candidates AS (
+             SELECT id FROM tasks WHERE status='running'
+             UNION ALL
+             SELECT task_id FROM changed c WHERE EXISTS(
+                 SELECT 1 FROM events r INDEXED BY events_task_cursor
+                 WHERE r.task_id=c.task_id AND r.kind='running')
+         )
+         SELECT DISTINCT o.bot_id, COALESCE(x.project,'') FROM candidates i
+         CROSS JOIN tasks o ON o.id=i.id LEFT JOIN task_context x ON x.task_id=o.id
+         WHERE o.id<>?1",
     )?;
     let rows = q.query_map(params![task, since], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -2149,7 +2146,10 @@ fn overlapped(
         }
         if !other_project.is_empty() {
             let other_key = project_lock_key(std::path::Path::new(&other_project), workspace_root);
-            if paths_overlap(&mine, &other_key) {
+            let key = mine.get_or_insert_with(|| {
+                project_lock_key(std::path::Path::new(project), workspace_root)
+            });
+            if paths_overlap(key, &other_key) {
                 return Ok(true);
             }
         }
@@ -2322,13 +2322,6 @@ fn claim_and_plan_turn(
     // A removed room member can be stopped by brief while its turn is still queued.
     let room = rooms::brief(a, &c, id).ok().flatten();
     if task(&c, id).ok().is_none_or(|t| t["status"] != "queued") {
-        return None;
-    }
-    if let Err(error) = quota::task(a, &c, bot, id) {
-        if let Err(storage) = quota::stop_queued(&c, id, &error.1) {
-            drop(c);
-            pause_for_storage_failure(a, &storage);
-        }
         return None;
     }
     // Take the starting ceiling. Connector revocations can narrow it during the run.
@@ -2870,13 +2863,18 @@ async fn start_turn_checkpoints(
         let root = std::path::PathBuf::from(&meta.project);
         (checkpoints::store(data, &root), root)
     });
-    let since: i64 = a
-        .read_db()
-        .query_row("SELECT COALESCE(MAX(id),0) FROM events", [], |r| r.get(0))
-        .unwrap_or_default();
-    let before = match &checkpoint {
-        Some((store, root)) => checkpoints::take_async(store.clone(), root.clone()).await,
-        None => None,
+    let (since, before) = match &checkpoint {
+        Some((store, root)) => {
+            let since = a
+                .read_db()
+                .query_row("SELECT COALESCE(MAX(id),0) FROM events", [], |r| r.get(0))
+                .unwrap_or_default();
+            (
+                since,
+                checkpoints::take_async(store.clone(), root.clone()).await,
+            )
+        }
+        None => (0, None),
     };
     let private_before = match &private_work {
         Some((store, root)) => checkpoints::team_baseline(store.clone(), root.clone()).await,
@@ -3115,7 +3113,7 @@ async fn run_turn_engine_loop(
             stop_rx.clone(),
             sink,
         );
-        result = quota::guard_run(a, bot, id, ran).await;
+        result = ran.await;
         // What the engine found of the owner's key shows in settings.
         // Company keys are the entry's to check; local key-optional vendors never mark KEY_REJECTED.
         let active_vendor = took

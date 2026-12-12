@@ -76,8 +76,7 @@ pub fn list(c: &Connection, bot: &str) -> rusqlite::Result<Value> {
     Ok(json!({"routines":routines}))
 }
 
-pub fn all(a: &App, c: &Connection) -> rusqlite::Result<Value> {
-    let sleeping: std::collections::HashSet<String> = quota::sleeping(a, c)?.into_iter().collect();
+pub fn all(_a: &App, c: &Connection) -> rusqlite::Result<Value> {
     let mut q = c.prepare(&format!(
         "SELECT {COLUMNS},b.name
          FROM routines r
@@ -101,9 +100,6 @@ pub fn all(a: &App, c: &Connection) -> rusqlite::Result<Value> {
         {
             continue;
         }
-        let bot_sleeping = item["bot_id"]
-            .as_str()
-            .is_some_and(|id| sleeping.contains(id));
         let enabled = item["enabled"] == true;
         let failures = item["failure_count"].as_i64().unwrap_or(0);
         if enabled {
@@ -116,7 +112,7 @@ pub fn all(a: &App, c: &Connection) -> rusqlite::Result<Value> {
             paused_count += 1;
         }
         item["bot_name"] = json!(bot_name);
-        item["bot_sleeping"] = json!(bot_sleeping);
+        item["bot_sleeping"] = Value::Bool(false);
         routines.push(item);
     }
     let total = routines.len();
@@ -770,7 +766,6 @@ pub async fn runs(State(a): State<App>, headers: HeaderMap, Path(id): Path<Strin
     if a.hooks.policy().shared(&a) && !a.hooks.policy().central_bot_allowed(&headers, bot_id) {
         return Err(ApiError(StatusCode::NOT_FOUND, "找不到这个例行任务".into()));
     }
-    quota::execution(&a, &c, bot_id, None)?;
     let main = if a.hooks.policy().shared(&a) {
         let from_entry = a.hooks.policy().central_main_thread(&a, bot_id)?;
         if from_entry.is_empty() {
