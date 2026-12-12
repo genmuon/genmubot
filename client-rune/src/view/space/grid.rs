@@ -2126,6 +2126,7 @@ fn toolbar(_s: &State, k: &Kit, data: &Rc<Rows>) -> El {
             k,
             "grid-sort",
             sort,
+            view.sort.as_ref().map(|sort| sort.desc),
             view.sort.is_some(),
             off,
             Open::Sort,
@@ -2134,6 +2135,7 @@ fn toolbar(_s: &State, k: &Kit, data: &Rc<Rows>) -> El {
             k,
             "grid-filter",
             filter,
+            None,
             !view.filters.is_empty(),
             off,
             Open::Filter,
@@ -2142,6 +2144,7 @@ fn toolbar(_s: &State, k: &Kit, data: &Rc<Rows>) -> El {
             k,
             "grid-group",
             group,
+            None,
             view.group.is_some(),
             off,
             Open::Group,
@@ -2161,8 +2164,41 @@ fn toolbar(_s: &State, k: &Kit, data: &Rc<Rows>) -> El {
         )
 }
 
-fn tool(k: &Kit, key: &str, label: String, on: bool, off: bool, open: Open) -> El {
-    crate::theme::Button::new(label)
+/// A pill of the table's tools. `desc` is a sort's direction: an arrow after the label, and
+/// the direction's word in what a screen reader hears.
+fn tool(
+    k: &Kit,
+    key: &str,
+    label: String,
+    desc: Option<bool>,
+    on: bool,
+    off: bool,
+    open: Open,
+) -> El {
+    let heard = match desc {
+        Some(desc) => format!(
+            "{label}{}{}",
+            tr("，"),
+            tr(if desc { "降序" } else { "升序" })
+        ),
+        None => label.clone(),
+    };
+    let mut button = crate::theme::Button::new(heard);
+    if let Some(desc) = desc {
+        button = button.label_with(move |style, color| {
+            row()
+                .gap(4.0)
+                .center_y()
+                .child(text(label).font(style).color(color).max_lines(1))
+                .child(
+                    rune::icon(&icons::ARROW_UP, 14.0)
+                        .color(color)
+                        .rotate(if desc { std::f32::consts::PI } else { 0.0 })
+                        .a11y_hidden(),
+                )
+        });
+    }
+    button
         .variant(if on {
             rune_kit::ButtonVariant::Neutral
         } else {
@@ -3080,6 +3116,43 @@ mod tests {
             assert!(rt.presented("grid-scroll-scroll-area").is_some());
             assert!(rt.find("grid-scroll-scroll-area/scroll-bar-x").is_some());
         }
+    }
+
+    #[test]
+    fn the_sort_pill_says_which_way_it_sorts() {
+        let mut s = State::default();
+        crate::fixtures::space_table_view(&mut s);
+        let mut rt = rune::Runtime::new(
+            s,
+            crate::fixtures::window,
+            (1180.0, 800.0),
+            rune::Env::new(false, 1.0),
+        );
+        for _ in 0..4 {
+            rt.frame(0.0);
+        }
+        fn heard(node: &Value) -> Option<String> {
+            if node["key"] == "grid-sort" {
+                return node["name"].as_str().map(str::to_owned);
+            }
+            node["children"].as_array()?.iter().find_map(heard)
+        }
+        assert_eq!(
+            heard(&rt.accessibility_json()).as_deref(),
+            Some("排序：数量，降序")
+        );
+        rt.update(|s, _| {
+            set_view(s, "mine/进货.table", |v, _| {
+                if let Some(sort) = &mut v.sort {
+                    sort.desc = false;
+                }
+            })
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            heard(&rt.accessibility_json()).as_deref(),
+            Some("排序：数量，升序")
+        );
     }
 
     #[test]

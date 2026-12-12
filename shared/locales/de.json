@@ -964,6 +964,7 @@
     "卸载 CLI": "CLI deinstallieren",
     "卸载失败（{0}）": "Deinstallation fehlgeschlagen ({0})",
     "历史": "Verlauf",
+    "历史 · {0}": "Verlauf · {0}",
     "历史对话": "Past conversation",
     "历史版本": "Verlauf",
     "历年决算": "Jahresabschlüsse",

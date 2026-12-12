@@ -1709,6 +1709,10 @@ fn place_name(s: &State, path: &str) -> String {
 }
 
 pub(crate) fn title(item: &Value) -> String {
+    // A file's history names the file after the word, so a long name is what gets cut.
+    if item["kind"] == "history" && item["of"].is_object() {
+        return genmubot_client_core::i18n::t("历史 · {0}", &[&title(&item["of"])]);
+    }
     let name = item["name"].as_str().unwrap_or_default();
     if item["fixed"] == true {
         tr(name)
@@ -5721,6 +5725,20 @@ mod tests {
         assert_eq!(rt.state.selected.as_deref(), Some("b1"));
         assert_eq!(rt.state.composer.text, "资料空间里的「周报.md」 ");
         assert!(rt.state.composer.focused);
+    }
+
+    #[test]
+    fn a_history_card_is_titled_with_its_file() {
+        let mut rt = shelf((1180.0, 800.0));
+        rt.update(|s, _| fixture(s, "mine"));
+        tap(&mut rt, "space-item-mine/周报.md");
+        tap(&mut rt, "space-history");
+        let title = rt
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("space-card-title"))
+            .and_then(|e| e.text.clone());
+        assert_eq!(title.as_deref(), Some("历史 · 周报.md"));
     }
 
     #[test]
