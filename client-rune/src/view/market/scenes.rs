@@ -11,6 +11,8 @@ pub(crate) fn fixture_page(s: &mut State, page: &str) {
     s.market.catalog_sent = true;
     s.stage.market = sheet::ASSISTANTS;
     s.stage.open = Some(crate::view::stage::MARKET);
+    // A narrow card shows the page itself, not its list of pages, for every scene but the first.
+    s.stage.reading = !page.is_empty();
     if matches!(page, "detail" | "buy" | "review") {
         s.market.select("travel");
         s.market.listing_sent = true;
