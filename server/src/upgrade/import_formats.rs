@@ -3,7 +3,7 @@
 //! - Claude.ai official `.zip` archive / `conversations.json` / `memories.json`
 //! - Open community migration JSON (`{ version, source, memory, instructions, conversations }`)
 //! - Plain Markdown / agent rules (`CLAUDE.md`, `AGENTS.md`, `.cursorrules`, `.windsurfrules`, `*.md`, `*.txt`, `*.mdc`)
-use super::{Source, EXPORT_MESSAGES};
+use super::{Source, EXPORT_MESSAGES, MEMORY_LIMIT};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -16,9 +16,6 @@ pub const MAX_RAW_FILE_BYTES: usize = 20 * 1024 * 1024;
 /// Cumulative decompressed + plain-file byte budget across all uploaded files and ZIP entries.
 pub(super) const MAX_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
 const MAX_TEXT_FILE_BYTES: usize = 2 * 1024 * 1024;
-/// Matches `MEMORY_LIMIT` (1 MiB) so pasted/imported inline memory never balloons workspace disk or queue.
-pub const MAX_PASTED_BYTES: usize = 1024 * 1024;
-pub(super) const MAX_MEMORY_BYTES: usize = 1024 * 1024;
 pub(super) const MAX_MEMORY_ITEMS: usize = 64;
 const MAX_ZIP_ENTRIES: usize = 4096;
 const MAX_ZIP_MATCHED_ENTRIES: usize = 64;
@@ -72,7 +69,7 @@ impl ParsedFiles {
             });
             return false;
         }
-        if self.memory_bytes >= MAX_MEMORY_BYTES {
+        if self.memory_bytes >= MEMORY_LIMIT {
             self.skipped.push(SkippedItem {
                 source: label,
                 reason: "记忆资料总大小超过 1 MB 上限".into(),
@@ -80,7 +77,7 @@ impl ParsedFiles {
             });
             return false;
         }
-        let room = MAX_MEMORY_BYTES - self.memory_bytes;
+        let room = MEMORY_LIMIT - self.memory_bytes;
         let stored = if trimmed.len() <= room {
             trimmed.to_owned()
         } else {

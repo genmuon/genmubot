@@ -32,7 +32,7 @@ use secret_values::{mask, redact, scan, secrets, walk, write_secrets};
 const CHAT_LIMIT: usize = 50;
 const EXPORT_MESSAGES: usize = 20_000;
 const SECRET_LIMIT: usize = 200;
-const MEMORY_LIMIT: u64 = 1024 * 1024;
+const MEMORY_LIMIT: usize = 1024 * 1024;
 const SECRET_FILE: &str = ".genmubot/secrets.env";
 /// An exported file the bot can read in one go.
 const PART_BYTES: usize = 40_000;
@@ -153,14 +153,14 @@ struct Gathered {
 }
 
 fn remember(path: PathBuf, into: &mut Gathered) {
-    let small = fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MEMORY_LIMIT);
+    let small = fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MEMORY_LIMIT as u64);
     let key = path.to_string_lossy().into_owned();
     if small
         && !into.memory.contains_key(&key)
         && into.memory.len() < import_formats::MAX_MEMORY_ITEMS
     {
         if let Ok(text) = fs::read_to_string(&path) {
-            if into.memory_bytes.saturating_add(text.len()) > MEMORY_LIMIT as usize {
+            if into.memory_bytes.saturating_add(text.len()) > MEMORY_LIMIT {
                 return;
             }
             scan(&text, &mut into.secrets);
@@ -190,7 +190,7 @@ fn remember_inline(label: String, text: String, into: &mut Gathered) {
         into.skipped_files += 1;
         return;
     }
-    let limit = MEMORY_LIMIT as usize;
+    let limit = MEMORY_LIMIT;
     if into.memory_bytes >= limit {
         into.skipped.push(SkippedItem {
             source: clean_label,
@@ -240,7 +240,7 @@ fn gather_migration(roots: Option<&Roots>, input: &MigrationInput) -> Result<Gat
         return Err(format!("Pick 1 to {CHAT_LIMIT} conversations"));
     }
     if let Some(text) = pasted {
-        if text.len() > import_formats::MAX_PASTED_BYTES {
+        if text.len() > MEMORY_LIMIT {
             return Err("粘贴的内容过长".into());
         }
     }
@@ -487,16 +487,9 @@ fn resolve_provider_and_vendor(
     (provider, vendor)
 }
 
-pub async fn preview(State(a): State<App>, Json(req): Json<PreviewRequest>) -> ApiResult {
-    if a.hooks.policy().in_team(&a) {
-        return Err(ApiError(
-            StatusCode::FORBIDDEN,
-            "团队版不支持迁移导入".into(),
-        ));
-    }
-    let input = req.into_input();
+async fn read_migration(a: &App, input: MigrationInput) -> Result<Gathered, ApiError> {
     let profile = a.profile.clone();
-    let all = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let roots = if input.chats.is_empty() {
             None
         } else {
@@ -506,7 +499,17 @@ pub async fn preview(State(a): State<App>, Json(req): Json<PreviewRequest>) -> A
     })
     .await
     .map_err(|_| bad("没能读取这些对话"))?
-    .map_err(bad)?;
+    .map_err(bad)
+}
+
+pub async fn preview(State(a): State<App>, Json(req): Json<PreviewRequest>) -> ApiResult {
+    if a.hooks.policy().in_team(&a) {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "团队版不支持迁移导入".into(),
+        ));
+    }
+    let all = read_migration(&a, req.into_input()).await?;
     let known = secrets(&all.secrets);
     let engines = engines(&a);
     let first = all
@@ -710,12 +713,8 @@ fn first_prompt(chats: usize, memory_files: usize, purpose: &str) -> String {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Upgrade {
-    #[serde(default)]
-    chats: Vec<Pick>,
-    #[serde(default)]
-    pasted_text: Option<String>,
-    #[serde(default)]
-    files: Vec<ImportedFile>,
+    #[serde(flatten)]
+    input: MigrationInput,
     name: String,
     #[serde(default)]
     purpose: String,
@@ -739,23 +738,7 @@ pub async fn upgrade(State(a): State<App>, Json(u): Json<Upgrade>) -> ApiResult 
         ));
     }
     let access = runner::Access::parse(&u.access).ok_or_else(|| bad("未知的权限级别"))?;
-    let input = MigrationInput {
-        chats: u.chats,
-        pasted_text: u.pasted_text,
-        files: u.files,
-    };
-    let profile = a.profile.clone();
-    let all = tokio::task::spawn_blocking(move || {
-        let roots = if input.chats.is_empty() {
-            None
-        } else {
-            Some(Roots::from_profile(&profile)?)
-        };
-        gather_migration(roots.as_ref(), &input)
-    })
-    .await
-    .map_err(|_| bad("没能读取这些对话"))?
-    .map_err(bad)?;
+    let all = read_migration(&a, u.input).await?;
     let known = secrets(&all.secrets);
     if !u.secrets.iter().all(|id| known.iter().any(|s| s.id == *id)) {
         return Err(bad("找不到这个密钥"));
