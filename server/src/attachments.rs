@@ -585,7 +585,17 @@ async fn load(a: &App, bot: &str, id: &str) -> Result<(String, Vec<u8>), ApiErro
         Some(path) => read_stored(a, &project, &thread, path).await?,
         None => content,
     };
-    Ok((file["filename"].as_str().unwrap().to_owned(), bytes))
+    // Hash the very buffer we hand off, outside the DB lock and the async worker.
+    tokio::task::spawn_blocking(move || {
+        if file["size_bytes"].as_u64() != Some(bytes.len() as u64)
+            || file["sha256"] != format!("{:x}", Sha256::digest(&bytes))
+        {
+            return Err(conflict("上传文件已变更，请重新提交。"));
+        }
+        Ok((file["filename"].as_str().unwrap().to_owned(), bytes))
+    })
+    .await
+    .map_err(|_| missing())?
 }
 /// Interpret a stored path only in its original storage scope. The relative form also names
 /// the file in an authorized desktop's local copy of the Bot's folder.

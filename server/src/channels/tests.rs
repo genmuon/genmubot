@@ -2305,3 +2305,84 @@ mod inline_approval_tests {
         assert!(!latest_bot_event_was_action_decision(&c, "b", "slack").unwrap());
     }
 }
+
+#[tokio::test]
+async fn retry_only_the_failed_file_and_report_missing_content() {
+    use sha2::{Digest, Sha256};
+    let calls = Calls::default();
+    let log = calls.clone();
+    let base = serve(|_| {
+        Router::new().fallback(move |body: Bytes| {
+            let mut rows = log.lock().unwrap();
+            rows.push(String::from_utf8_lossy(&body).into_owned());
+            let status = if rows.len() == 3 {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::OK
+            };
+            async move { (status, Json(json!({}))) }
+        })
+    })
+    .await;
+    let client = Client::Discord(Discord {
+        base,
+        token: "fixture".into(),
+    });
+    let d = tempfile::tempdir().unwrap();
+    let a = fixture(d.path().to_str().unwrap(), "discord", Some("D1"), None);
+    let requests = ["routine:yesterday", "routine:today"];
+    for request in requests {
+        {
+            let mut c = a.db.lock().unwrap();
+            bot_workbench::enqueue(&a, &mut c, "b", request, "q", "q", "routine").unwrap();
+            let task: String = c
+                .query_row(
+                    "SELECT task_id FROM bot_messages WHERE request_id=?1",
+                    [request],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            event(
+                &c,
+                &task,
+                "output",
+                json!({"type":"item.completed","item":{"type":"agent_message","text":request}}),
+            )
+            .unwrap();
+            event(&c, &task, "completed", json!({})).unwrap();
+            if request == requests[1] {
+                let bytes = b"checked body";
+                let hash = format!("{:x}", Sha256::digest(bytes));
+                c.execute("INSERT INTO attachments(id,bot_id,filename,content,size_bytes,sha256,status) VALUES('f','b','file.txt',?1,?2,?3,'sent')",params![bytes.as_slice(),bytes.len() as i64,hash]).unwrap();
+                for id in ["f", "missing"] {
+                    event(
+                        &c,
+                        &task,
+                        "bot_file",
+                        json!({"file":{"bot_id":"b","id":id,"filename":"file.txt"}}),
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        assert!(speak_once(&a, "b", "l", &client, &mut None).await);
+    }
+    assert_eq!(calls.lock().unwrap().len(), 3);
+    for _ in 0..2 {
+        assert!(speak_once(&a, "b", "l", &client, &mut None).await);
+    }
+    assert_eq!(messages(&a), requests);
+    let rows = calls.lock().unwrap();
+    assert_eq!(rows.len(), 5);
+    for i in 0..2 {
+        assert_eq!(
+            serde_json::from_str::<Value>(&rows[i]).unwrap()["content"],
+            requests[i]
+        );
+        assert!(rows[i + 2].contains("checked body"));
+    }
+    assert!(!rows[4].contains("checked body"));
+    assert!(serde_json::from_str::<Value>(&rows[4]).unwrap()["content"]
+        .as_str()
+        .is_some());
+}

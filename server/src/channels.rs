@@ -151,72 +151,93 @@ pub enum ChannelPhrase {
     Waiting,
     Asked,
     Failed,
+    FileUnavailable,
 }
 
 pub fn channel_text(lang: &str, key: ChannelPhrase) -> &'static str {
     match (lang, key) {
         ("zh", ChannelPhrase::Waiting) => WAITING,
         ("zh", ChannelPhrase::Asked) => ASKED,
+        ("zh", ChannelPhrase::FileUnavailable) => "附件不可用，未发送。",
         ("zh", ChannelPhrase::Failed) => "执行失败",
 
         ("zh-Hant", ChannelPhrase::Waiting) => "⏳ 有一步操作需要你在 Genmubot 裡批准",
         ("zh-Hant", ChannelPhrase::Asked) => "❓ Bot 在 Genmubot 裡問你一件事，等你回答",
+        ("zh-Hant", ChannelPhrase::FileUnavailable) => "附件無法使用，未傳送。",
         ("zh-Hant", ChannelPhrase::Failed) => "執行失敗",
 
         ("en", ChannelPhrase::Waiting) => "⏳ An action is waiting for your approval in Genmubot",
         ("en", ChannelPhrase::Asked) => "❓ Your Bot asked you a question in Genmubot",
+        ("en", ChannelPhrase::FileUnavailable) => "Attachment unavailable. File not sent.",
         ("en", ChannelPhrase::Failed) => "Failed",
 
         ("ja", ChannelPhrase::Waiting) => "⏳ Genmubot で承認待ちの操作があります",
         ("ja", ChannelPhrase::Asked) => "❓ Bot が Genmubot で質問しています",
+        ("ja", ChannelPhrase::FileUnavailable) => {
+            "添付ファイルを利用できないため、送信できませんでした。"
+        }
         ("ja", ChannelPhrase::Failed) => "失敗しました",
 
         ("ko", ChannelPhrase::Waiting) => "⏳ Genmubot에서 승인을 기다리는 작업이 있습니다",
         ("ko", ChannelPhrase::Asked) => "❓ Bot이 Genmubot에서 답변을 기다리고 있습니다",
+        ("ko", ChannelPhrase::FileUnavailable) => "첨부 파일을 사용할 수 없어 보내지 못했습니다.",
         ("ko", ChannelPhrase::Failed) => "실패했습니다",
 
         ("de", ChannelPhrase::Waiting) => "⏳ Eine Aktion wartet in Genmubot auf deine Genehmigung",
         ("de", ChannelPhrase::Asked) => "❓ Dein Bot hat dir in Genmubot eine Frage gestellt",
+        ("de", ChannelPhrase::FileUnavailable) => "Anhang nicht verfügbar. Datei nicht gesendet.",
         ("de", ChannelPhrase::Failed) => "Fehlgeschlagen",
 
         ("es", ChannelPhrase::Waiting) => "⏳ Hay una acción esperando tu aprobación en Genmubot",
         ("es", ChannelPhrase::Asked) => "❓ Tu Bot te hizo una pregunta en Genmubot",
+        ("es", ChannelPhrase::FileUnavailable) => "Adjunto no disponible. No se envió el archivo.",
         ("es", ChannelPhrase::Failed) => "Error",
 
         ("fr", ChannelPhrase::Waiting) => "⏳ Une action attend votre approbation dans Genmubot",
         ("fr", ChannelPhrase::Asked) => "❓ Votre Bot vous a posé une question dans Genmubot",
+        ("fr", ChannelPhrase::FileUnavailable) => "Pièce jointe indisponible. Fichier non envoyé.",
         ("fr", ChannelPhrase::Failed) => "Échec",
 
         ("id", ChannelPhrase::Waiting) => "⏳ Ada tindakan yang menunggu persetujuanmu di Genmubot",
         ("id", ChannelPhrase::Asked) => "❓ Bot mengajukan pertanyaan di Genmubot",
+        ("id", ChannelPhrase::FileUnavailable) => "Lampiran tidak tersedia. File tidak terkirim.",
         ("id", ChannelPhrase::Failed) => "Gagal",
 
         ("it", ChannelPhrase::Waiting) => "⏳ Un'azione attende la tua approvazione in Genmubot",
         ("it", ChannelPhrase::Asked) => "❓ Il tuo Bot ti ha fatto una domanda in Genmubot",
+        ("it", ChannelPhrase::FileUnavailable) => "Allegato non disponibile. File non inviato.",
         ("it", ChannelPhrase::Failed) => "Operazione non riuscita",
 
         ("nl", ChannelPhrase::Waiting) => "⏳ Een actie wacht op je goedkeuring in Genmubot",
         ("nl", ChannelPhrase::Asked) => "❓ Je Bot heeft je een vraag gesteld in Genmubot",
+        ("nl", ChannelPhrase::FileUnavailable) => {
+            "Bijlage niet beschikbaar. Bestand niet verzonden."
+        }
         ("nl", ChannelPhrase::Failed) => "Mislukt",
 
         ("pl", ChannelPhrase::Waiting) => "⏳ Działanie czeka na Twoje zatwierdzenie w Genmubot",
         ("pl", ChannelPhrase::Asked) => "❓ Twój Bot zadał Ci pytanie w Genmubot",
+        ("pl", ChannelPhrase::FileUnavailable) => "Załącznik niedostępny. Plik nie został wysłany.",
         ("pl", ChannelPhrase::Failed) => "Niepowodzenie",
 
         ("pt", ChannelPhrase::Waiting) => "⏳ Uma ação aguarda sua aprovação no Genmubot",
         ("pt", ChannelPhrase::Asked) => "❓ Seu Bot fez uma pergunta no Genmubot",
+        ("pt", ChannelPhrase::FileUnavailable) => "Anexo indisponível. O arquivo não foi enviado.",
         ("pt", ChannelPhrase::Failed) => "Falha",
 
         ("ru", ChannelPhrase::Waiting) => "⏳ Действие ожидает вашего подтверждения в Genmubot",
         ("ru", ChannelPhrase::Asked) => "❓ Бот задал вам вопрос в Genmubot",
+        ("ru", ChannelPhrase::FileUnavailable) => "Вложение недоступно. Файл не отправлен.",
         ("ru", ChannelPhrase::Failed) => "Ошибка",
 
         ("tr", ChannelPhrase::Waiting) => "⏳ Genmubot'ta onayını bekleyen bir işlem var",
         ("tr", ChannelPhrase::Asked) => "❓ Botun Genmubot'ta sana bir soru sordu",
+        ("tr", ChannelPhrase::FileUnavailable) => "Ek kullanılamıyor. Dosya gönderilmedi.",
         ("tr", ChannelPhrase::Failed) => "Başarısız",
 
         (_, ChannelPhrase::Waiting) => WAITING,
         (_, ChannelPhrase::Asked) => ASKED,
+        (_, ChannelPhrase::FileUnavailable) => "附件不可用，未发送。",
         (_, ChannelPhrase::Failed) => "执行失败",
     }
 }
@@ -1951,7 +1972,13 @@ async fn deliver(a: &App, client: &Client, chat: &str, item: Out) -> Delivery {
         }
         Out::File { bot, id, name } => match attachments::bytes(a, &bot, &id).await {
             Ok(bytes) => client.file(chat, &name, bytes).await,
-            Err(_) => Ok(()),
+            Err(_) => {
+                let lang =
+                    crate::settings::language(&a.db.lock().unwrap()).map_or("zh", |(code, _)| code);
+                client
+                    .text(chat, channel_text(lang, ChannelPhrase::FileUnavailable))
+                    .await
+            }
         },
     };
     match sent {
