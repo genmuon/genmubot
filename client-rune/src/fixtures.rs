@@ -2573,9 +2573,9 @@ pub fn terminal(s: &mut State) {
     let prompt = "\x1b[1;32mboss@nas\x1b[0m:\x1b[1;34m~\x1b[0m$ ";
     let log1 = loc(
         s,
-        "支持者计划改为 $10",
-        "Update Supporter plan to $10",
-        "サポータープランを $10 に変更",
+        "支持者计划改为 $25 一次性买断",
+        "Update Supporter plan to $25 one-time",
+        "サポータープランを $25 買い切りに変更",
     );
     let log2 = loc(
         s,

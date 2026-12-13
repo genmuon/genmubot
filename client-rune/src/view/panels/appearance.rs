@@ -57,9 +57,7 @@ fn bar_buttons(s: &State, k: &Kit) -> El {
 }
 
 /// Shared theme, dark/light mode, colour swatches, custom palette trigger and glass opacity card.
-/// `unrestricted_picker` lets first-run onboarding open the custom palette before account quota
-/// caches are loaded, while Settings keeps normal plan gating.
-pub(crate) fn colour_controls(s: &State, k: &Kit, compact: bool, unrestricted_picker: bool) -> El {
+pub(crate) fn colour_controls(s: &State, k: &Kit, compact: bool) -> El {
     let mut material = choices(k, "glass-material", "主题");
     for (mode, name) in [("flow", "流光"), ("solid", "纯色"), ("clay", "软陶")] {
         material = material.child(choice(
@@ -107,16 +105,16 @@ pub(crate) fn colour_controls(s: &State, k: &Kit, compact: bool, unrestricted_pi
     }
     match s.glass_mode.as_str() {
         "solid" => {
-            colours = colours.child(swatches(s, k, "solid", compact, unrestricted_picker));
+            colours = colours.child(swatches(s, k, "solid", compact));
         }
         "clay" => {
-            colours = colours.child(swatches(s, k, "clay", compact, unrestricted_picker));
+            colours = colours.child(swatches(s, k, "clay", compact));
         }
         _ => {
             colours = colours
-                .child(swatches(s, k, "flow-0", compact, unrestricted_picker))
+                .child(swatches(s, k, "flow-0", compact))
                 .child(divider(k).key("appearance-flow-div-1"))
-                .child(swatches(s, k, "flow-1", compact, unrestricted_picker))
+                .child(swatches(s, k, "flow-1", compact))
                 .child(divider(k).key("appearance-flow-div-2"))
                 .child(
                     slider(
@@ -138,7 +136,7 @@ pub(crate) fn colour_controls(s: &State, k: &Kit, compact: bool, unrestricted_pi
 
 /// `bar`: the window has the owner bar (a phone has tabs instead).
 pub(super) fn appearance(s: &State, k: &Kit, compact: bool, bar: bool) -> El {
-    let colours = colour_controls(s, k, compact, false);
+    let colours = colour_controls(s, k, compact);
     let section = |title: &str, card: El| {
         col()
             .w_full()
@@ -253,13 +251,7 @@ fn choose_swatch(s: &mut State, slot: &str, colour: &str) {
     }
 }
 
-fn swatches(
-    s: &State,
-    k: &Kit,
-    slot: &'static str,
-    compact: bool,
-    unrestricted_picker: bool,
-) -> El {
+fn swatches(s: &State, k: &Kit, slot: &'static str, compact: bool) -> El {
     let side = if compact { 36.0 } else { 20.0 };
     let kept = |hue: &str| crate::view::quota::owns(s, &format!("theme:{hue}"));
     let clay: Vec<_> = CLAY_PALETTE
@@ -364,11 +356,6 @@ fn swatches(
             FLOW_PALETTE[0].0
         }
         .to_owned();
-        let appearance_quota = if unrestricted_picker {
-            Some(true)
-        } else {
-            crate::view::quota::appearance(s)
-        };
         let mut picker = el()
             .key(format!("colour-picker-{slot}"))
             .role("button")
@@ -381,22 +368,6 @@ fn swatches(
             .radius(side / 2.0)
             .border(0.5, k.c.border_muted)
             .on_press(move |s: &mut State| {
-                if !unrestricted_picker {
-                    match crate::view::quota::appearance(s) {
-                        Some(true) => {}
-                        Some(false) => return crate::view::quota::open_upgrade(s),
-                        None => {
-                            let hooks = std::sync::Arc::clone(&s.hooks);
-                            if !hooks.session().account_refresh_plan(s)
-                                && !hooks.session().has_account(s)
-                                && let Some(path) = hooks.session().account_status_path()
-                            {
-                                s.dispatch(crate::model::Action::ReadPanel(path.into()));
-                            }
-                            return;
-                        }
-                    }
-                }
                 if s.edits.remove(&key).is_none() {
                     for other in SLOTS {
                         s.edits.remove(&format!("custom-{other}"));
@@ -404,13 +375,6 @@ fn swatches(
                     s.edits.insert(key.clone(), TextEdit::new(&initial));
                 }
             });
-        if !disabled {
-            match appearance_quota {
-                None => picker = picker.help(tr("正在检查会员权限…")),
-                Some(false) => picker = picker.help(tr("升级解锁自定义颜色")),
-                Some(true) => {}
-            }
-        }
         picker = if let Some(colour) = custom_colour {
             picker.fill(colour)
         } else {
@@ -430,7 +394,7 @@ fn swatches(
             k,
             side,
             custom_colour.is_some(),
-            disabled || appearance_quota.is_none(),
+            disabled,
         ));
     }
     let hint = disabled
@@ -527,11 +491,7 @@ fn open_slot(s: &State) -> Option<&'static str> {
 }
 
 /// Moves one part of the open colour and shows it on the glass right away.
-fn drag_colour(s: &mut State, slot: &'static str, d: &Drag, hue: bool, unrestricted_picker: bool) {
-    if !unrestricted_picker && crate::view::quota::appearance(s) != Some(true) {
-        close_colour_card(s);
-        return;
-    }
+fn drag_colour(s: &mut State, slot: &'static str, d: &Drag, hue: bool) {
     let key = format!("custom-{slot}");
     let Some(edit) = s.edits.get_mut(&key) else {
         return;
@@ -559,16 +519,8 @@ fn knob(x: f32, y: f32) -> El {
         .a11y_hidden()
 }
 
-/// The custom colour card, floating by the swatch that opened it, over the settings page.
-pub(super) fn colour_card(s: &State, k: &Kit) -> Vec<El> {
-    colour_card_for(s, k, false)
-}
-
 /// The custom colour card, floating by the swatch that opened it.
-pub(crate) fn colour_card_for(s: &State, k: &Kit, unrestricted_picker: bool) -> Vec<El> {
-    if !unrestricted_picker && crate::view::quota::appearance(s) != Some(true) {
-        return Vec::new();
-    }
+pub(crate) fn colour_card(s: &State, k: &Kit) -> Vec<El> {
     let Some(slot) = open_slot(s) else {
         return Vec::new();
     };
@@ -608,7 +560,7 @@ pub(crate) fn colour_card_for(s: &State, k: &Kit, unrestricted_picker: bool) -> 
         .child(knob(sat * w, (1.0 - v) * fh))
         .on_drag(move |s: &mut State, d: &mut Drag, tx| {
             if d.phase != Phase::Up {
-                drag_colour(s, slot, d, false, unrestricted_picker);
+                drag_colour(s, slot, d, false);
                 tx.instant();
             }
         });
@@ -631,7 +583,7 @@ pub(crate) fn colour_card_for(s: &State, k: &Kit, unrestricted_picker: bool) -> 
         .child(knob(h * w, 7.0))
         .on_drag(move |s: &mut State, d: &mut Drag, tx| {
             if d.phase != Phase::Up {
-                drag_colour(s, slot, d, true, unrestricted_picker);
+                drag_colour(s, slot, d, true);
                 tx.instant();
             }
         });
@@ -654,7 +606,7 @@ pub(crate) fn colour_card_for(s: &State, k: &Kit, unrestricted_picker: bool) -> 
                     .label(tr("自定义"))
                     .width(None)
                     .on_edit(move |s: &mut State| s.edits.get_mut(&edit_key).unwrap())
-                    .on_submit(move |s: &mut State, _| apply_custom(s, slot, unrestricted_picker))
+                    .on_submit(move |s: &mut State, _| apply_custom(s, slot))
                     .plain()
                     .build(k),
                 edit.focused,
@@ -667,7 +619,7 @@ pub(crate) fn colour_card_for(s: &State, k: &Kit, unrestricted_picker: bool) -> 
             crate::theme::Button::new(tr("应用"))
                 .control_size(ControlSize::Mini)
                 .disabled(!valid)
-                .on_press(move |s: &mut State| apply_custom(s, slot, unrestricted_picker))
+                .on_press(move |s: &mut State| apply_custom(s, slot))
                 .build(k)
                 .key(format!("apply-custom-{slot}")),
         );
@@ -705,11 +657,7 @@ pub(crate) fn colour_card_for(s: &State, k: &Kit, unrestricted_picker: bool) -> 
     ]
 }
 
-fn apply_custom(s: &mut State, slot: &str, unrestricted_picker: bool) {
-    if !unrestricted_picker && crate::view::quota::appearance(s) != Some(true) {
-        close_colour_card(s);
-        return;
-    }
+fn apply_custom(s: &mut State, slot: &str) {
     if slot == "flow-1" && s.glass_colors.is_empty() {
         return;
     }
@@ -890,19 +838,14 @@ mod tests {
         }
     }
 
-    /// An account with the appearance plan, which opens the colour picker.
-    fn sponsor() -> State {
-        State {
-            boot: serde_json::json!({"entitlements":{"items":["plan:appearance"]}}),
-            ready: true,
-            bots_loaded: true,
-            ..State::default()
-        }
-    }
-
     #[test]
     fn custom_colour_opens_as_a_card_and_closes_from_outside() {
-        let mut rt = Runtime::new(sponsor(), view, (820.0, 1500.0), Env::new(false, 1.0));
+        let mut rt = Runtime::new(
+            State::default(),
+            view,
+            (820.0, 1500.0),
+            Env::new(false, 1.0),
+        );
         rt.frame(0.0);
         tap(&mut rt, "colour-picker-flow-0");
         assert!(rt.find("colour-card").is_some());
@@ -912,7 +855,12 @@ mod tests {
 
     #[test]
     fn custom_colour_reopens_from_the_applied_value() {
-        let mut rt = Runtime::new(sponsor(), view, (820.0, 1500.0), Env::new(false, 1.0));
+        let mut rt = Runtime::new(
+            State::default(),
+            view,
+            (820.0, 1500.0),
+            Env::new(false, 1.0),
+        );
         rt.frame(0.0);
         tap(&mut rt, "colour-picker-flow-0");
         assert_eq!(rt.state.edits["custom-flow-0"].text, "#3a4fd1");

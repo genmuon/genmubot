@@ -3922,19 +3922,9 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
         }
         Phase::Look => {
             let compact = window_width < 560.0;
-            // Respect the account's appearance entitlement consistently between onboarding and
-            // Settings (OSS always returns `Some(true)`).
-            let unrestricted_picker = s
-                .hooks
-                .session()
-                .account_appearance_unlocked(s)
-                .unwrap_or(false);
             card = card
                 .child(crate::view::panels::appearance::colour_controls(
-                    s,
-                    k,
-                    compact,
-                    unrestricted_picker,
+                    s, k, compact,
                 ))
                 // Like every other step: the main action first, the way back under it.
                 .child(primary(
@@ -4103,7 +4093,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
         root = root.child(crate::liquid::page_probe().key("page"));
     }
     if look_phase {
-        let colour_layer = crate::view::panels::appearance::colour_card_for(s, k, true);
+        let colour_layer = crate::view::panels::appearance::colour_card(s, k);
         if !colour_layer.is_empty() {
             root = root.child(
                 el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
