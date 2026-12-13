@@ -13,7 +13,7 @@ pub(super) const SUPPORTED: bool = cfg!(any(
 ));
 
 pub(super) fn allowed(s: &State, id: &str) -> bool {
-    SUPPORTED && s.ready && id != BOT && visible_pane(s, id) && !super::super::quota::frozen(s, id)
+    SUPPORTED && s.ready && visible_pane(s, id) && !super::super::quota::frozen(s, id)
 }
 
 // Only the local navigation snapshot knows about desktop windows. Never serialize
@@ -263,14 +263,13 @@ pub(super) fn tear_off(s: &mut State, id: &str, pointer: Option<(i32, i32)>, tx:
 }
 
 fn spawn(s: &mut State, id: &str, pointer: Option<(i32, i32)>, tx: &mut Tx) {
-    let title = if id == SPACE {
-        tr("资料空间")
-    } else {
-        island(s, id)
-            .and_then(super::super::connector_widget::name)
-            .filter(|name| !name.contains('@'))
-            .unwrap_or_else(|| tr("挂件"))
-    };
+    if id == BOT {
+        super::super::bot_pulls::dismiss(s);
+    }
+    let title = pane_bookmark(s, id)
+        .map(|item| item.name)
+        .filter(|name| !name.contains('@'))
+        .unwrap_or_else(|| tr("挂件"));
     // Never reuse an old window key, even if the next workbench has a pane with the same ID.
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let key = format!("widget-{}", NEXT.fetch_add(1, Ordering::Relaxed));
@@ -403,6 +402,9 @@ fn placed(s: &mut State, p: WindowPlacement, tx: &mut Tx) -> bool {
 }
 
 fn dock(s: &mut State, id: &str) {
+    if id == BOT {
+        super::super::bot_pulls::dismiss(s);
+    }
     s.island_dock.remove_window(id);
     if allowed(s, id) {
         s.island_dock.collapsed = false;
@@ -526,21 +528,44 @@ fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
     if entry.compact() {
         return compact_view(s, &k, id, entry.mode);
     }
-    col()
+    let title_bar = cfg!(target_os = "macos") && cx.titlebar_inset() > 0.0;
+    let top = if title_bar {
+        super::super::TRAFFIC_LIGHT_BOTTOM + 8.0
+    } else {
+        0.0
+    };
+    let window = col()
         .key("widget-window")
         .w_full()
         .h_full()
         .fill(k.c.page)
         // Keep the system buttons and drag strip separate from every widget's own header.
-        .children(
-            (cfg!(target_os = "macos") && cx.titlebar_inset() > 0.0).then(|| {
-                row()
-                    .key("widget-titlebar")
-                    .w_full()
-                    .h(super::super::TRAFFIC_LIGHT_BOTTOM + 8.0)
-                    .window_drag()
-            }),
-        )
+        .children(title_bar.then(|| row().key("widget-titlebar").w_full().h(top).window_drag()));
+    if id == BOT {
+        let (width, height) = cx.window_size();
+        let zoom = crate::theme::zoom(s);
+        let view = [width / zoom, (height - top).max(0.0) / zoom];
+        s.characters.begin_view();
+        crate::art::sharpness(s, cx.env().scale * zoom);
+        let mut list = col()
+            .absolute(0.0, top)
+            .size(view[0], view[1])
+            .origin(0.0, 0.0)
+            .scale(zoom)
+            .child(super::super::sidebar(s, &k, false, view[0]))
+            .children(
+                super::super::bot_pulls::peek(s, &k).map(|peek| peek.anchored_in("bot-panel")),
+            );
+        if s.bot_carried.is_some() {
+            list = list.children(
+                super::super::mail::drag_chip(s, &k, view[0].min(220.0))
+                    .into_iter()
+                    .flatten(),
+            );
+        }
+        return window.child(list);
+    }
+    window
         .child(
             col()
                 .w_full()
@@ -552,11 +577,7 @@ fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
 }
 
 fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
-    let Some(item) = (if id == SPACE {
-        Some(space_bookmark())
-    } else {
-        island(s, id).and_then(|item| bookmark(s, item))
-    }) else {
+    let Some(item) = pane_bookmark(s, id) else {
         return el();
     };
     let folded = mode == Mode::Icon;
@@ -594,9 +615,14 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
                 change_mode(s, &id, if folded { Mode::Island } else { Mode::Full }, tx);
             }
         });
-    let face = crate::theme::focus_ring(k, face, ISLAND / 2.0);
+    let mut face = crate::theme::focus_ring(k, face, ISLAND / 2.0);
     let mut line = row().center_y().size(mode.size().0, ISLAND);
     if folded {
+        if id == BOT
+            && let Some(dot) = super::super::sidebar::news_dot(s, k)
+        {
+            face = face.child(dot.absolute(ISLAND - 13.0, 6.0));
+        }
         line = line.child(movable(face, id));
     } else {
         let face = face
@@ -612,7 +638,7 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
                 item.team
                     .and_then(|item| super::super::connector_widget::team_mark(item, k)),
             )
-            .children(shelf_badge(s, id, k))
+            .children(shelf_badge(s, id, k, true))
             .pr(6.0);
         line = line
             .child(movable(face, id))
@@ -715,6 +741,271 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.0);
+    }
+
+    #[test]
+    fn bots_can_leave_from_the_header_or_bookmark_and_return_as_one_list() {
+        for (source, zoom) in [("bot-panel-header", 100.0), ("sidebar-restore", 130.0)] {
+            let mut rt = runtime();
+            rt.state.ui_size = zoom;
+            rt.state.bots = vec![json!({"id":"first","name":"First","pinned":true})];
+            if source == "sidebar-restore" {
+                press(&mut rt, "sidebar-minimize");
+            }
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let ([x, y, _, h], _) = rt.presented(source).unwrap();
+            let y = y + h * 0.5;
+            rt.pointer_down(x + 20.0, y);
+            rt.pointer_move(1220.0, y);
+            rt.frame(0.0);
+            rt.pointer_up(1220.0, y);
+            rt.frame(0.0);
+            assert!(detached(&rt.state, BOT), "{source}");
+            assert!(rt.find("bot-panel-header").is_none());
+            press(&mut rt, "sidebar-restore");
+            assert_eq!(rt.shared_window_keys().len(), 1);
+            let key = rt.shared_window_keys()[0].to_owned();
+            rt.with_window(&key, |w| {
+                press(w, "bot-first");
+                assert_eq!(w.state.selected.as_deref(), Some("first"));
+                w.update(|s, _| dock(s, BOT));
+            })
+            .unwrap();
+            rt.frame(0.0);
+            assert!(rt.shared_window_keys().is_empty());
+            assert!(rt.find("bot-first").is_some());
+            assert!(rt.find("sidebar-restore").is_none());
+        }
+    }
+
+    #[test]
+    fn a_detached_list_reuses_faces_without_a_workbench_frame() {
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.bots = vec![json!({"id":"bot1","name":"Project","avatar_shape":"shape_02"})];
+            open(s, BOT, tx);
+        });
+        rt.frame(0.0);
+        let key = rt.shared_window_keys()[0].to_owned();
+        rt.with_window(&key, |w| {
+            let face_path = |w: &rune::Runtime<State>| {
+                w.elements()
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some("character-head"))
+                    .unwrap()
+                    .path
+                    .clone()
+            };
+            w.frame(0.0);
+            let first = face_path(w);
+            for unread in [true, false, true] {
+                w.update(|s, _| s.bots[0]["unread"] = json!(unread));
+                w.frame(0.0);
+                assert_eq!(first, face_path(w));
+            }
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_bot_pull_preview_fits_the_smallest_desktop_list_at_both_zooms() {
+        for zoom in [80.0, 130.0] {
+            let mut rt = runtime();
+            rt.update(|s, tx| {
+                crate::fixtures::pulls(s);
+                s.bots.retain(|bot| bot["id"] == "fixture-work");
+                s.ui_size = zoom;
+                open(s, BOT, tx);
+            });
+            rt.frame(0.0);
+            let key = rt.shared_window_keys()[0].to_owned();
+            rt.with_window(&key, |w| {
+                let size = (280.0, 240.0);
+                w.set_viewport(size, 1.0);
+                w.set_titlebar_inset(32.0);
+                w.frame(0.0);
+                w.settle_all();
+                w.frame(0.0);
+                let (x, y) = w.find("bot-avatar-fixture-work").unwrap();
+                w.pointer_move(x, y);
+                w.frame(0.0);
+                w.settle_all();
+                w.frame(0.0);
+                let ([_, top, _, _], _) = w.presented("bot-panel").unwrap();
+                for key in [
+                    "bot-pulls-peek",
+                    "bot-pulls-header-fixture-work",
+                    "bot-pull-org/genmubot-128",
+                ] {
+                    let (bounds @ [x, y, width, height], _) = w.presented(key).unwrap();
+                    assert!(
+                        x >= 0.0 && y >= top && x + width <= size.0 && y + height <= size.1,
+                        "{zoom}% {key} {bounds:?}"
+                    );
+                }
+            })
+            .unwrap();
+            rt.frame(0.0);
+            assert!(rt.find("bot-pulls-peek").is_none());
+        }
+    }
+
+    #[test]
+    fn desktop_bots_and_both_github_widgets_keep_their_own_access_and_lifetime() {
+        let mut rt = runtime();
+        let personal = "fixture-github";
+        let team = "team-github-shared";
+        rt.update(|s, tx| {
+            crate::fixtures::member_team_github_coexists(s);
+            for id in [BOT, personal, team] {
+                open(s, id, tx);
+            }
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.shared_window_keys().len(), 3);
+        for id in [personal, team] {
+            let key = rt.state.island_dock.window(id).unwrap().key().to_owned();
+            rt.with_window(&key, |w| {
+                w.frame(0.0);
+                assert!(w.find(&format!("island-refresh-{id}")).is_some());
+                assert_eq!(
+                    w.find(&format!("island-repositories-{id}")).is_some(),
+                    id == personal
+                );
+                assert!(w.find("bot-panel-header").is_none());
+            })
+            .unwrap();
+        }
+        rt.update(|s, _| {
+            s.islands.retain(|item| item["id"] != team);
+            super::sync(s);
+        });
+        rt.frame(0.0);
+        assert!(!detached(&rt.state, team));
+        assert!(detached(&rt.state, personal));
+        assert!(detached(&rt.state, BOT));
+        assert_eq!(rt.shared_window_keys().len(), 2);
+    }
+
+    #[test]
+    fn desktop_bot_rows_route_only_visible_work_and_keep_menus_on_the_workbench() {
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.bots = vec![
+                json!({"id":"home","name":"Home","main":true}),
+                json!({"id":"team","name":"Team","team":{"role":"member","private":true}}),
+            ];
+            s.select_bot("home".into());
+            s.composer = TextEdit::new("unfinished");
+            open(s, BOT, tx);
+        });
+        rt.frame(0.0);
+        let key = rt.shared_window_keys()[0].to_owned();
+        rt.update(|s, _| {
+            s.bots[1]["pending_actions"] = json!(1);
+            s.waiting = vec![
+                json!({"id":"hidden","bot_id":"team","thread":"other","can_decide":false}),
+                json!({"id":"mine","bot_id":"team","thread":"review","connector":"question"}),
+            ];
+        });
+        rt.with_window(&key, |w| {
+            w.frame(0.0);
+            assert!(w.find("waiting-tray-item-hidden").is_none());
+            press(w, "waiting-tray-item-mine");
+            assert_eq!(w.state.selected.as_deref(), Some("team"));
+            assert_eq!(w.state.thread.as_deref(), Some("review"));
+            press(w, "bot-home");
+            assert_eq!(w.state.composer.text, "unfinished");
+            for id in ["team", "home"] {
+                let (x, y) = w.find(&format!("bot-{id}")).unwrap();
+                w.secondary_down(x, y);
+                w.secondary_up(x, y);
+                w.frame(0.0);
+                assert_eq!(w.state.menu_at, None);
+                assert_eq!(w.state.panel.is_some(), id == "home");
+            }
+        })
+        .unwrap();
+        rt.frame(0.0);
+        assert!(rt.find("bot-menu-pin").is_some());
+        rt.state.panel = None;
+        rt.with_window(&key, |w| press(w, "new-bot")).unwrap();
+        rt.frame(0.0);
+        assert!(rt.find("bot-add-new").is_some());
+        rt.state.panel = None;
+        rt.with_window(&key, |w| press(w, "sidebar-search"))
+            .unwrap();
+        assert_eq!(rt.state.panel.as_deref(), Some("search"));
+    }
+
+    #[test]
+    fn desktop_bots_follow_live_status_without_duplicating_the_narrow_list() {
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.bots = vec![json!({"id":"bot1","name":"Project","working":true})];
+            open(s, BOT, tx);
+        });
+        rt.frame(0.0);
+        rt.set_viewport((390.0, 780.0), 1.0);
+        rt.frame(0.0);
+        assert_eq!(shown_ids(&rt.state), ["item", BOT]);
+        assert!(!on_bots_tab(&rt.state));
+        rt.update(|s, _| minimize(s, "item"));
+        rt.frame(0.0);
+        assert!(on_bots_tab(&rt.state));
+        assert!(rt.find("sidebar-restore").is_some());
+        for (button, mode) in [
+            ("sidebar-minimize", Mode::Icon),
+            ("widget-face", Mode::Island),
+            ("widget-face", Mode::Full),
+        ] {
+            let key = rt.shared_window_keys()[0].to_owned();
+            rt.with_window(&key, |w| press(w, button)).unwrap();
+            rt.frame(0.0);
+            assert_eq!(rt.shared_window_keys().len(), 1);
+            assert_eq!(rt.state.island_dock.windows[BOT].mode, mode);
+            assert_eq!(shown_ids(&rt.state), [BOT]);
+            assert!(rt.find("bot-panel-header").is_none());
+            assert!(rt.find("tab-bots").is_some());
+            let key = rt.shared_window_keys()[0].to_owned();
+            rt.with_window(&key, |w| {
+                w.frame(0.0);
+                assert_eq!(w.find("bot-bot1").is_some(), mode == Mode::Full);
+                if mode == Mode::Island {
+                    assert!(w.find("bots-working").is_some());
+                }
+            })
+            .unwrap();
+            if mode == Mode::Island {
+                rt.update(|s, _| {
+                    s.bots[0] =
+                        json!({"id":"bot1","name":"Project","unread":true,"pending_actions":2});
+                });
+                rt.with_window(&key, |w| {
+                    w.frame(0.0);
+                    assert!(w.find("bots-working").is_none());
+                    assert!(w.elements().iter().any(|e| e.text.as_deref() == Some("2")));
+                })
+                .unwrap();
+            }
+            let saved = serde_json::to_value(&rt.state.island_dock.windows).unwrap();
+            assert!(!saved.to_string().contains("Project"));
+            let mut next = runtime();
+            next.update(|s, tx| {
+                s.bots_loaded = true;
+                s.island_dock.restore_windows(&saved);
+                assert!(poll_windows(s, tx));
+            });
+            next.frame(0.0);
+            assert_eq!(next.shared_window_keys().len(), 1);
+            assert_eq!(next.state.island_dock.windows[BOT].mode, mode);
+            let restored = next.shared_window_keys()[0].to_owned();
+            assert!(next.request_close_window(&restored));
+            next.frame(0.0);
+            assert!(next.find("bot-panel-header").is_some());
+        }
     }
 
     #[test]
@@ -889,7 +1180,7 @@ mod tests {
         assert_eq!(saved["item"]["frame"]["position"], json!([-590, 180]));
         assert!(!saved.to_string().contains(&key));
         saved["obsolete"] = saved["item"].clone();
-        saved[BOT] = json!({});
+        saved[BOT] = json!({"mode":"icon"});
         let mut next = runtime();
         next.update(|s, tx| {
             s.island_dock.restore_windows(&saved);
@@ -902,8 +1193,11 @@ mod tests {
             assert!(!poll_windows(s, tx));
         });
         next.frame(0.0);
-        assert_eq!(next.shared_window_keys().len(), 1);
-        assert_eq!(next.state.island_dock.windows.len(), 1);
+        assert_eq!(next.shared_window_keys().len(), 2);
+        assert_eq!(next.state.island_dock.windows.len(), 2);
+        assert!(!next.state.island_dock.windows.contains_key("obsolete"));
+        assert!(detached(&next.state, BOT));
+        assert_eq!(next.state.island_dock.windows[BOT].mode, Mode::Icon);
         assert!(detached(&next.state, "item"));
         assert_ne!(next.shared_window_keys()[0], key);
         super::super::reset(&mut next.state);

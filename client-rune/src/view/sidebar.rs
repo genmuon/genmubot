@@ -1,4 +1,5 @@
 //! Floating Bot panel and the independent owner bar.
+use super::island_dock::BOT;
 use super::*;
 use crate::model::BotStatus;
 use std::rc::Rc;
@@ -396,6 +397,7 @@ fn approval_outside_chat(s: &State, action: &Value) -> bool {
 }
 
 pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
+    let desktop = island_dock::detached(s, BOT);
     let (mut bots, mut pinned, mut asleep, mut hidden) = (vec![], vec![], vec![], vec![]);
     for (i, bot) in s.bots.iter().enumerate() {
         if bot["hidden"] == true {
@@ -644,13 +646,18 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
                 &icons::SEARCH,
                 32.0,
                 k,
-                State::open_search,
+                |s| {
+                    island_dock::show_workbench(s, BOT);
+                    s.open_search();
+                },
             )
             .size(32.0, 32.0),
         );
     s.motion.mark_mounted_anchor("new-bot");
     let head = head.child(
         icon_button("new-bot", tr("新建"), &icons::PLUS, 32.0, k, |s| {
+            island_dock::show_workbench(s, BOT);
+            s.menu_at = None;
             open_panel(s, "bot-add", None)
         })
         .size(32.0, 32.0)
@@ -658,6 +665,8 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
     );
     let head = if narrow {
         head
+    } else if desktop {
+        head.child(island_dock::shrink_key(k, "sidebar-minimize").size(32.0, 32.0))
     } else {
         head.child(
             icon_button(
@@ -666,22 +675,17 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
                 &icons::MINIMIZE2,
                 32.0,
                 k,
-                |s| super::island_dock::minimize(s, super::island_dock::BOT),
+                |s| island_dock::minimize(s, BOT),
             )
             .size(32.0, 32.0)
             .label(tr("最小化 Bot 面板")),
         )
     };
-    let mut bot_panel =
-        col()
-            .key("bot-panel")
-            .grow(1.0)
-            .min_h(0.0)
-            .child(super::island_dock::drag_header(
-                s,
-                head,
-                super::island_dock::BOT,
-            ));
+    let mut bot_panel = col()
+        .key("bot-panel")
+        .grow(1.0)
+        .min_h(0.0)
+        .child(island_dock::drag_header(s, head, BOT));
     if narrow
         && s.selected.is_none()
         && let Some(error) = &s.error
@@ -694,7 +698,7 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
         );
     }
     let bot_panel = bot_panel.children(guest_banner(s, k)).child(contacts);
-    let bot_panel = if narrow {
+    let bot_panel = if narrow || desktop {
         bot_panel
     } else {
         crate::theme::surface(bot_panel, s, k, 1)
@@ -703,7 +707,7 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
         .key("sidebar")
         .h_full()
         .min_h(0.0)
-        .min_w(if narrow { 0.0 } else { 230.0 })
+        .min_w(if narrow || desktop { 0.0 } else { 230.0 })
         .child(bot_panel);
     if empty {
         // The empty state with its one action.
@@ -711,7 +715,10 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
             col().w_full().padding(8.0).child(
                 empty_state(s, k, &panels::icons::BOT, &tr("还没有 Bot"), true).child(
                     crate::theme::Button::new(tr("创建新 Bot"))
-                        .on_press(open_new_bot)
+                        .on_press(|s: &mut State| {
+                            island_dock::show_workbench(s, BOT);
+                            open_new_bot(s);
+                        })
                         .build(k)
                         .key("sidebar-empty-new")
                         .mt(4.0),
@@ -771,6 +778,7 @@ fn guest_banner(s: &State, k: &Kit) -> Option<El> {
                     "回到自己的工作台",
                     s.busy,
                     |s| {
+                        island_dock::show_workbench(s, BOT);
                         let hooks = std::sync::Arc::clone(&s.hooks);
                         hooks.navigation().open_handed_workbench(s, None);
                     },
@@ -850,13 +858,10 @@ fn contact_row(s: &State, k: &Kit, narrow: bool, width: f32, contact: &Contact) 
             k,
             "沉睡",
             (super::quota::can_choose(s)).then(|| {
-                super::panels::small_action(
-                    k,
-                    "quota-choose",
-                    "选择保留",
-                    s.busy,
-                    super::quota::open_keep,
-                )
+                super::panels::small_action(k, "quota-choose", "选择保留", s.busy, |s| {
+                    island_dock::show_workbench(s, BOT);
+                    super::quota::open_keep(s);
+                })
             }),
         )
         .h(24.0)
@@ -1141,6 +1146,7 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize]) -> El {
                         .max_lines(1),
                 )
                 .on_press(move |s: &mut State| {
+                    reveal_chat(s);
                     // A click in the chat already open should scroll to the actual question
                     // or approval, even when the reader is looking at older messages.
                     if s.selected.as_deref() == Some(home.as_str())
@@ -1350,16 +1356,10 @@ fn pinned_grid(s: &State, k: &Kit, width: f32, pinned: &[usize]) -> Option<El> {
                                 .max_lines(1)
                                 .max_w(74.0),
                         )
-                        .children(unread_dot(bot, k)),
+                        .children(unread_dot(bot["unread"] == true, k)),
                 )
-                .on_press(move |s: &mut State| {
-                    s.panel = None;
-                    select_status_bot(s, &id);
-                })
-                .on_secondary_press(move |s: &mut State, p, _| {
-                    super::bot_menu::open(s, &menu_id);
-                    s.menu_at = Some([p.x, p.y]);
-                });
+                .on_press(move |s: &mut State| open_row(s, &id))
+                .on_secondary_press(move |s: &mut State, p, _| row_menu(s, &menu_id, p));
             // A chosen tile stands on `theme::chosen` like a chosen list row, which also marks
             // it in solid mode, where the accent ink is the text ink.
             grid = grid.child(if chosen {
@@ -1577,6 +1577,30 @@ pub(super) fn bot_status(bot: &Value) -> Option<BotStatus> {
     }
 }
 
+/// Returning from a desktop list must work even when the same chat is already selected.
+pub(super) fn reveal_chat(s: &mut State) {
+    if island_dock::detached(s, BOT) {
+        island_dock::show_workbench(s, BOT);
+        if s.stage.open.is_some() {
+            super::stage::close(s);
+        }
+    }
+    s.panel = None;
+}
+
+fn open_row(s: &mut State, id: &str) {
+    reveal_chat(s);
+    select_status_bot(s, id);
+}
+
+fn row_menu(s: &mut State, id: &str, at: rune::PointerPress) {
+    super::bot_menu::open(s, id);
+    if s.panel.as_deref() == Some("bot-menu") && s.bot_menu.bot.as_deref() == Some(id) {
+        island_dock::show_workbench(s, BOT);
+        s.menu_at = (!island_dock::detached(s, BOT)).then_some([at.x, at.y]);
+    }
+}
+
 /// Follow only thread IDs visible to the reader. An absent destination keeps the last open tab.
 pub(crate) fn select_status_bot(s: &mut State, id: &str) {
     let Some(bot) = s.bots.iter().find(|bot| bot["id"] == id) else {
@@ -1678,15 +1702,9 @@ fn bot_row(s: &State, bot: &Value, k: &Kit, draggable: bool) -> El {
                         .max_lines(1),
                 ),
         )
-        .on_press(move |s: &mut State| {
-            s.panel = None;
-            select_status_bot(s, &id);
-        })
-        .on_secondary_press(move |s: &mut State, p, _| {
-            super::bot_menu::open(s, &menu_id);
-            s.menu_at = Some([p.x, p.y]);
-        })
-        .children(unread_dot(bot, k))
+        .on_press(move |s: &mut State| open_row(s, &id))
+        .on_secondary_press(move |s: &mut State, p, _| row_menu(s, &menu_id, p))
+        .children(unread_dot(bot["unread"] == true, k))
         .children(pending_badge(bot, k));
     // A phone's finger scrolls the list; it moves a Bot from the Bot's menu.
     if draggable && !bot["team"].is_object() {
@@ -1725,11 +1743,11 @@ fn sleeping_row(s: &State, bot: &Value, k: &Kit) -> El {
                         .max_lines(1),
                 ),
         )
-        .on_press(super::quota::open_upgrade)
-        .on_secondary_press(move |s: &mut State, p, _| {
-            super::bot_menu::open(s, &id);
-            s.menu_at = Some([p.x, p.y]);
+        .on_press(|s: &mut State| {
+            island_dock::show_workbench(s, BOT);
+            super::quota::open_upgrade(s);
         })
+        .on_secondary_press(move |s: &mut State, p, _| row_menu(s, &id, p))
 }
 
 fn hidden_group_row(s: &State, count: usize, k: &Kit) -> El {
@@ -1816,6 +1834,7 @@ fn hidden_row(s: &State, bot: &Value, k: &Kit) -> El {
                     if open_id.is_empty() {
                         return;
                     }
+                    reveal_chat(s);
                     if super::quota::sleeping(s, &open_id) {
                         super::quota::open_upgrade(s);
                     } else {
@@ -1826,15 +1845,15 @@ fn hidden_row(s: &State, bot: &Value, k: &Kit) -> El {
         .child(restore_btn)
 }
 
-pub(super) fn unread_dot(bot: &Value, k: &Kit) -> Option<El> {
-    (bot["unread"] == true).then(|| super::badge::dot(tr("未读"), k))
+fn unread_dot(unread: bool, k: &Kit) -> Option<El> {
+    unread.then(|| super::badge::dot(tr("未读"), k))
 }
 
 fn pending_count(bot: &Value) -> u64 {
     bot["pending_actions"].as_u64().unwrap_or(0)
 }
 
-pub(super) fn pending_badge(bot: &Value, k: &Kit) -> Option<El> {
+fn pending_badge(bot: &Value, k: &Kit) -> Option<El> {
     approval_badge(pending_count(bot), k)
 }
 
@@ -1846,20 +1865,59 @@ pub(super) fn approval_badge(count: u64, k: &Kit) -> Option<El> {
     })
 }
 
-/// Whether any awake Bot has news, and how many approvals wait: what the Bot list's own
-/// bookmark and tab carry while the list is out of sight. Sleeping Bots cannot be opened, so
-/// they add nothing.
-pub(super) fn news(s: &State) -> Value {
-    let awake = || {
-        s.bots.iter().filter(|b| {
-            b["id"]
+/// The same live Bot rows feed the tab, bookmark and detached window.
+#[derive(Default)]
+struct News {
+    unread: bool,
+    pending: u64,
+    working: bool,
+}
+
+fn news(s: &State) -> News {
+    let mut news = News::default();
+    for bot in &s.bots {
+        if bot["sleeping"] == true
+            || bot["id"]
                 .as_str()
-                .is_none_or(|id| !super::quota::sleeping(s, id))
-        })
-    };
-    serde_json::json!({
-        "unread": awake().any(|b| b["unread"] == true),
-        "pending_actions": awake().filter_map(|b| b["pending_actions"].as_u64()).sum::<u64>(),
+                .is_some_and(|id| super::quota::sleeping(s, id))
+        {
+            continue;
+        }
+        news.unread |= bot["unread"] == true;
+        news.pending += pending_count(bot);
+        news.working |= busy(bot);
+    }
+    news
+}
+
+pub(super) fn news_dot(s: &State, k: &Kit) -> Option<El> {
+    let news = news(s);
+    if news.pending > 0 {
+        let label = genmubot_client_core::i18n::t("{0} 项等你处理", &[&news.pending.to_string()]);
+        Some(super::badge::dot(label, k))
+    } else {
+        unread_dot(news.unread, k)
+    }
+}
+
+pub(super) fn news_marks(s: &State, k: &Kit, island: bool) -> Option<El> {
+    let news = news(s);
+    let working = island && news.working;
+    (working || news.unread || news.pending > 0).then(|| {
+        row()
+            .center_y()
+            .min_w(0.0)
+            .gap(6.0)
+            .children(working.then(|| {
+                text(tr("工作中"))
+                    .key("bots-working")
+                    .font(font(k, 12.0, 500.0))
+                    .color(k.c.text_muted)
+                    .min_w(0.0)
+                    .truncate()
+            }))
+            .children(unread_dot(news.unread, k))
+            .children(approval_badge(news.pending, k))
     })
 }
 
@@ -1871,7 +1929,7 @@ const TAB: f32 = 48.0;
 /// the owner's own pages, each one tap from anywhere.
 pub(super) fn tab_bar(s: &State, k: &Kit) -> El {
     let company = super::stage::shows(s, super::stage::COMPANY);
-    let bots = !company && super::island_dock::is_shown(s, super::island_dock::BOT);
+    let bots = !company && island_dock::on_bots_tab(s);
     let news = news(s);
     let mut bar = row()
         .key("tab-bar")
@@ -1888,7 +1946,7 @@ pub(super) fn tab_bar(s: &State, k: &Kit) -> El {
             &panels::icons::BOT,
             bots,
             // Approvals outrank plain news: one mark, the more urgent one.
-            pending_badge(&news, k).or_else(|| unread_dot(&news, k)),
+            approval_badge(news.pending, k).or_else(|| unread_dot(news.unread, k)),
             |s| {
                 super::stage::close(s);
                 super::island_dock::show_bots(s)

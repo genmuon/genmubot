@@ -159,29 +159,28 @@ fn bookmark<'a>(s: &State, item: &'a Value) -> Option<Bookmark<'a>> {
     })
 }
 
-fn space_bookmark() -> Bookmark<'static> {
-    Bookmark {
-        id: SPACE,
-        name: tr("资料空间"),
-        emoji: "▤",
+fn pane_bookmark<'a>(s: &'a State, id: &str) -> Option<Bookmark<'a>> {
+    let (id, name, emoji) = match id {
+        BOT => (BOT, "Bot".into(), "☉"),
+        SPACE => (SPACE, tr("资料空间"), "▤"),
+        _ => return bookmark(s, island(s, id)?),
+    };
+    Some(Bookmark {
+        id,
+        name,
+        emoji,
         mail: false,
         brand: None,
         team: None,
         pinned: false,
-    }
+    })
 }
 
 fn items(s: &State) -> Vec<Bookmark<'_>> {
-    let mut rows = vec![Bookmark {
-        id: BOT,
-        name: "Bot".into(),
-        emoji: "☉",
-        mail: false,
-        brand: None,
-        team: None,
-        pinned: false,
-    }];
-    rows.push(space_bookmark());
+    let mut rows: Vec<_> = [BOT, SPACE]
+        .into_iter()
+        .filter_map(|id| pane_bookmark(s, id))
+        .collect();
     rows.extend(s.islands.iter().filter_map(|item| bookmark(s, item)));
     rows.sort_by_key(|item| {
         (
@@ -235,7 +234,7 @@ fn columns(s: &State) -> Vec<Vec<&str>> {
         |id| s.island_dock.window(id).is_none() && visible_pane(s, id),
         |id| s.island_dock.visits.get(id).copied().unwrap_or_default(),
     );
-    if columns.is_empty() && (space.narrow || !s.ready) {
+    if columns.is_empty() && (space.narrow || !s.ready) && !detached(s, BOT) {
         columns.push(vec![BOT]);
     }
     columns
@@ -243,6 +242,16 @@ fn columns(s: &State) -> Vec<Vec<&str>> {
 
 pub fn narrow(s: &State) -> bool {
     s.island_dock.space.get().narrow
+}
+
+/// In a narrow workbench the Bot tab can point to a separate desktop window.
+/// A widget in the foreground still belongs to the Widgets tab.
+pub(super) fn on_bots_tab(s: &State) -> bool {
+    columns(s)
+        .into_iter()
+        .flatten()
+        .next()
+        .is_none_or(|id| id == BOT)
 }
 
 /// The window's width as last measured.
@@ -362,7 +371,14 @@ fn widget_pane(s: &State, k: &Kit, id: &str) -> El {
 pub(super) fn panels(s: &State, k: &Kit, narrow: bool, width: f32) -> Option<El> {
     let columns = columns(s);
     if columns.is_empty() {
-        return None;
+        return (narrow && s.selected.is_none() && detached(s, BOT)).then(|| {
+            col().h_full().center().child(button(
+                "sidebar-restore",
+                tr("打开 Bot 列表"),
+                k,
+                show_bots,
+            ))
+        });
     }
     let space = s.island_dock.space.get();
     // A tablet or an unfolded phone wide enough for the dock moves and sizes panes as a computer does.
@@ -650,7 +666,7 @@ pub(super) fn show_bots(s: &mut State) {
 
 /// The phone's widget tab: the owner's first widget, or the market while there is none.
 pub(super) fn show_widgets(s: &mut State) {
-    if !is_shown(s, BOT) {
+    if !on_bots_tab(s) {
         return;
     }
     let widgets = items(s)
@@ -1187,15 +1203,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                 }
             });
         key = crate::theme::focus_ring(k, key, crate::theme::radius::MD);
-        if id == BOT {
-            // The minimized Bot list still says when a Bot has news or waits on you.
-            let all = super::sidebar::news(s);
-            key = key
-                .children(super::sidebar::unread_dot(&all, k))
-                .children(super::sidebar::pending_badge(&all, k));
-        } else {
-            key = key.children(shelf_badge(s, &id, k));
-        }
+        key = key.children(shelf_badge(s, &id, k, false));
         if !matches!(id.as_str(), BOT | SPACE) {
             let context = id.clone();
             key = key
@@ -1413,9 +1421,12 @@ fn calendar_upcoming(s: &State, kind: &str, now: chrono::DateTime<chrono::Utc>) 
 }
 
 /// Subtle micro-badges on minimized first-party widget bookmarks.
-fn shelf_badge(s: &State, id: &str, k: &Kit) -> Option<El> {
+fn shelf_badge(s: &State, id: &str, k: &Kit, island_mode: bool) -> Option<El> {
     if super::quota::frozen(s, id) {
         return None;
+    }
+    if id == BOT {
+        return super::sidebar::news_marks(s, k, island_mode);
     }
     let kind = island(s, id).and_then(|item| item["kind"].as_str())?;
     match kind {

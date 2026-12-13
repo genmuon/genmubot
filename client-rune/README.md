@@ -77,7 +77,8 @@ Their dialog backdrops dim without blurring. In Flow, settings and dialogs remai
 Each surface ID must be listed in `theme::material`. The active look determines whether that
 surface may sample its backdrop.
 
-The Bot list selects a Bot. Its conversations live in the right panel, under the Bot's
+The Bot list selects a Bot, whether docked or in its own desktop window. Both placements use
+the same sidebar and workbench state. Its conversations live in the right panel, under the Bot's
 name in Overview. A narrow window opens the same list directly from the right panel key.
 The conversation field and other selects share the same 32pt trigger and menu rows.
 

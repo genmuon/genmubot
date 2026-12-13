@@ -613,8 +613,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         (10.0 + narrow_title_inset).max(chrome_clearance),
         narrow,
     );
-    let bot_panel_visible = island_dock::is_shown(s, island_dock::BOT);
-    if !bot_panel_visible {
+    let on_bots_tab = narrow && s.selected.is_none() && island_dock::on_bots_tab(s);
+    if !island_dock::is_shown(s, island_dock::BOT) {
         motion::clear_pins(s);
     }
     let dock_box = island_dock::geometry(s);
@@ -655,7 +655,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     {
         let (top, bottom) = if narrow {
             // Off the Bot list, the widget bookmarks run along the top.
-            let top = if bot_panel_visible {
+            let top = if on_bots_tab {
                 narrow_title_inset
             } else {
                 narrow_shelf_top + 36.0
@@ -801,7 +801,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     window = window.children(widget::overlays(s, &k));
     let preview_width = (width - 16.0 / zoom).clamp(0.0, 220.0);
     window = window.children(widget::carried(s, &k, preview_width).into_iter().flatten());
-    window = window.children(mail::drag_chip(s, &k, preview_width).into_iter().flatten());
+    if s.bot_carried.is_none() || !island_dock::detached(s, island_dock::BOT) {
+        window = window.children(mail::drag_chip(s, &k, preview_width).into_iter().flatten());
+    }
     if !narrow {
         window = window.child(
             owner_bar(s, &k)
@@ -814,7 +816,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .pin(Some(10.0), None, Some(10.0), Some(8.0))
                 .w(width - 20.0),
         );
-        if s.panel.is_none() && !bot_panel_visible && !stage_alone {
+        if s.panel.is_none() && !on_bots_tab && !stage_alone {
             window = window.child(
                 island_dock::shelf(s, &k, true, 36.0)
                     .absolute(12.0, narrow_shelf_top)
@@ -2210,6 +2212,8 @@ fn menu_layer(
         .or(vault_menu)
         .or(team_card_menu)
         .or(s.panel.as_deref())?;
+    let desktop_bots =
+        matches!(panel, "bot-add" | "bot-menu") && island_dock::detached(s, island_dock::BOT);
     let thread_drawer = panel == conversation::THREAD_MENU && (narrow || !s.chat_side);
     let thread_select = panel == conversation::THREAD_MENU && !thread_drawer;
     let (list, anchor, label) = match panel {
@@ -2329,8 +2333,18 @@ fn menu_layer(
         ),
         _ => return None,
     };
+    // Window-local row and header positions have no meaning in the workbench.
+    let anchor = if desktop_bots { None } else { anchor };
     // The control that opened it, which takes focus back when it closes.
     let trigger = match panel {
+        _ if desktop_bots => Some(
+            if narrow {
+                "tab-bots"
+            } else {
+                "sidebar-restore"
+            }
+            .to_owned(),
+        ),
         "bot-add" => Some("new-bot".to_owned()),
         sidebar::OWNER_MENU => Some("settings-entry".to_owned()),
         "composer-tools" => Some("composer-plus".to_owned()),

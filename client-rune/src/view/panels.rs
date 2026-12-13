@@ -107,7 +107,11 @@ pub(super) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
     } else {
         usage::peek(s, k)
             .into_iter()
-            .chain(super::bot_pulls::peek(s, k, view))
+            .chain(
+                (!super::island_dock::detached(s, super::island_dock::BOT))
+                    .then(|| super::bot_pulls::peek(s, k))
+                    .flatten(),
+            )
             .chain(s.hooks.navigation().company_peek_overlay(s, k, view))
             .collect()
     }

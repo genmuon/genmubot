@@ -234,14 +234,25 @@ pub(crate) struct Characters {
 }
 
 impl Characters {
-    pub(crate) fn observe(&self, reduced: bool, enabled: bool, viewport: [f32; 2]) {
-        let reduced_changed = self.reduced.replace(reduced) != reduced;
-        self.enabled.set(enabled);
-        self.viewport.set(viewport);
+    /// A detached list can rebuild many times without the workbench drawing a frame.
+    /// Start occurrence numbers afresh, but keep tracks mounted in either window.
+    pub(crate) fn begin_view(&self) {
         let mut scene = self.scene.borrow_mut();
         scene.generation = scene.generation.wrapping_add(1);
         scene.counts.clear();
+        let generation = scene.generation;
+        scene.tracks.retain(|_, track| {
+            Rc::strong_count(track) > 1 || track.visible.get() || track.seen.get() + 1 >= generation
+        });
+    }
+
+    pub(crate) fn observe(&self, reduced: bool, enabled: bool, viewport: [f32; 2]) {
+        self.begin_view();
+        let reduced_changed = self.reduced.replace(reduced) != reduced;
+        self.enabled.set(enabled);
+        self.viewport.set(viewport);
         if reduced_changed {
+            let mut scene = self.scene.borrow_mut();
             scene.next = None;
             for track in scene.tracks.values() {
                 let done = track
@@ -263,10 +274,6 @@ impl Characters {
                 );
             }
         }
-        let generation = scene.generation;
-        scene.tracks.retain(|_, track| {
-            Rc::strong_count(track) > 1 || track.visible.get() || track.seen.get() + 1 >= generation
-        });
     }
 
     pub(super) fn track(
