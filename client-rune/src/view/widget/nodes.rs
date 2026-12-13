@@ -91,16 +91,23 @@ fn child_path(parent: &str, index: usize, child: &Value) -> String {
 }
 
 fn children(cx: &Cx, node: &Value, path: &str) -> Vec<El> {
-    // Keep explicit rows, columns and non-form content under the widget's control.
+    // A field beside its action counts as one row. Never put rules inside the columns.
     let vertical = matches!(node["t"].as_str(), Some("card" | "stack"));
+    let control = |part: &Value| {
+        matches!(
+            part["t"].as_str(),
+            Some("input" | "select" | "toggle" | "check" | "slider")
+        )
+    };
     let mut previous_field = false;
     let mut items = Vec::new();
     for (i, child) in node["c"].as_array().into_iter().flatten().enumerate() {
         let field = vertical
-            && matches!(
-                child["t"].as_str(),
-                Some("input" | "select" | "toggle" | "check" | "slider")
-            );
+            && (control(child)
+                || (matches!(child["t"].as_str(), Some("columns" | "spread"))
+                    && child["c"]
+                        .as_array()
+                        .is_some_and(|cells| cells.iter().any(control))));
         if field && previous_field {
             // Centre the rule in the existing gap without moving either control.
             items.push(
@@ -2275,6 +2282,10 @@ mod tests {
                     {"t":"text","p":{"value":"Settings"}},
                     {"t":"check","p":{"label":"One"}},
                     {"t":"check","p":{"label":"Two"}},
+                    {"t":"columns","c":[
+                        {"t":"input","p":{"label":"Name"}},
+                        {"t":"button","p":{"label":"Add"}}
+                    ]},
                     {"t":"button","p":{"label":"Save"}}
                 ]});
                 col()
@@ -2292,7 +2303,10 @@ mod tests {
             .into_iter()
             .filter(|e| e.rect[3] == 1.0 && e.rect[2] > 200.0 && e.fill.a > 0.0)
             .collect();
-        assert_eq!(lines.len(), 1);
+        assert_eq!(lines.len(), 2);
+        let [_, input_y, _, _] = rt.presented("widget-input-r.3.0").unwrap().0;
+        let [_, button_y, _, _] = rt.presented("widget-button-r.3.1").unwrap().0;
+        assert!(lines[1].rect[1] > next && lines[1].rect[1] < input_y.min(button_y));
         assert!((next - y - height - GAP).abs() < 0.1);
         assert!((lines[0].rect[1] + 0.5 - (next - GAP / 2.0)).abs() < 0.1);
     }
