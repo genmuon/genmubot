@@ -1011,7 +1011,7 @@ pub fn parse_retry_after(headers: &HeaderMap, body: Option<&Value>) -> Option<Du
 }
 
 fn retry_delay(wait: Duration, retry_after: Option<Duration>) -> Duration {
-    retry_after.map_or(wait, |after| after.max(wait))
+    retry_after.map_or(wait, |after| after.min(RETRY_MAX).max(wait))
 }
 
 /// One part of a long reply. A part the chat is too busy to take goes again by itself: failing
@@ -1246,7 +1246,7 @@ pub fn backoff(wait: Duration, began: Instant) -> Duration {
     if began.elapsed() >= HELD {
         FIRST_WAIT
     } else {
-        (wait * 2).min(LONGEST_WAIT)
+        wait.clamp(FIRST_WAIT / 2, LONGEST_WAIT / 2) * 2
     }
 }
 /// Message ids there grow with time; a longer one is later.

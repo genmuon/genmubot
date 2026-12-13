@@ -884,6 +884,23 @@ fn pending_uses_configured_app_language_and_covers_all_supported_languages() {
 }
 
 #[test]
+fn reconnect_backoff_bounds_extreme_inputs_before_doubling() {
+    for wait in [
+        Duration::ZERO,
+        Duration::from_nanos(1),
+        FIRST_WAIT,
+        LONGEST_WAIT / 2,
+        LONGEST_WAIT,
+        Duration::MAX,
+    ] {
+        let next = backoff(wait, Instant::now());
+        assert_eq!(next, wait.saturating_mul(2).clamp(FIRST_WAIT, LONGEST_WAIT));
+    }
+    assert_eq!(backoff(Duration::MAX, Instant::now() - HELD), FIRST_WAIT);
+    assert_eq!(retry_delay(BUSY, Some(Duration::MAX)), RETRY_MAX);
+}
+
+#[test]
 fn parse_retry_after_reads_headers_telegram_and_discord_json_and_clamps() {
     let mut headers = HeaderMap::new();
     assert_eq!(parse_retry_after(&headers, None), None);
