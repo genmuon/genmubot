@@ -1,4 +1,29 @@
 use super::*;
+#[test]
+fn labelled_verification_codes_do_not_hide_pr_numbers_or_links() {
+    let references = "PR #123456 https://example.test/repo/pull/123456 issue 4567 status code 400";
+    for label in [
+        "OTP=",
+        "verification code is ",
+        "Login code: ",
+        "验证码是",
+        "驗證碼：",
+        "認証コードは",
+        "인증번호 ",
+    ] {
+        for code in ["123456", "4567", "123 456", "123-456", "00123456"] {
+            let text = format!("{label}{code}。{references}");
+            let safe = redact_text(&text, &[]);
+            assert_eq!(safe, format!("{label}[redacted]。{references}"));
+            assert_eq!(redact_text(&safe, &[]), safe);
+        }
+    }
+    let request = json!({"otp":"123456","verification_code":4567,"body":{"oneTimeCode":"123456","text":references}});
+    assert_eq!(
+        redacted_approval_display(&request),
+        json!({"body":{"text":references}})
+    );
+}
 
 fn event(id: i64, task: &str, kind: &str, data: Value) -> Value {
     json!({"id":id,"task_id":task,"kind":"task_event","event":{"kind":kind,"data":data}})

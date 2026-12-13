@@ -215,7 +215,10 @@ impl Jobs {
                     "takes_code": takes_code(provider) && job.stage == "signing_in" && !job.confirming,
                     "confirming": job.confirming,
                     "sign_in_failed": job.sign_in_failed,
-                    "output": plain(&job.raw),
+                    "output": match &job.code {
+                        Some(code) => plain(&job.raw).replace(code, "[redacted]"),
+                        None => plain(&job.raw),
+                    },
                     "error": job.error,
                 })
             })
@@ -568,7 +571,7 @@ fn settle(a: &App, provider: &str, job: &str, outcome: Result<(), String>) {
             }
             Err(error) => {
                 j.sign_in_failed = j.stage == "signing_in";
-                if provider == "codex" && j.sign_in_failed {
+                if j.sign_in_failed {
                     j.raw = plain(&j.raw)
                         .lines()
                         .filter(|line| {
@@ -581,7 +584,10 @@ fn settle(a: &App, provider: &str, job: &str, outcome: Result<(), String>) {
                         .into_bytes();
                 }
                 j.stage = "failed";
-                j.error = Some(error);
+                j.error = Some(match &code {
+                    Some(code) => error.replace(code, "[redacted]"),
+                    None => error,
+                });
             }
         }
     });
@@ -2205,6 +2211,31 @@ mod tests {
         };
         assert!(!browser.absorb("codex", &device.raw));
         assert_eq!(browser.code, None);
+    }
+    #[test]
+    fn login_codes_stay_in_the_prompt_and_out_of_diagnostics() {
+        let app = crate::solo_app();
+        for provider in ["codex", "claude", "antigravity"] {
+            let job = app.cli.begin(provider, "signing_in").unwrap();
+            app.cli.with(provider, &job, |j| {
+                j.absorb(provider, b"123456\nPR #123457 is unrelated\n");
+            });
+            let snapshot = || {
+                app.cli
+                    .snapshot()
+                    .into_iter()
+                    .find(|s| s["provider"] == provider)
+                    .unwrap()
+            };
+            assert_eq!(snapshot()["code"], "123456");
+            assert!(!snapshot()["output"].as_str().unwrap().contains("123456"));
+            settle(&app, provider, &job, Err("invalid code 123456".into()));
+            assert!(!snapshot().to_string().contains("123456"));
+            assert!(snapshot()["output"]
+                .as_str()
+                .unwrap()
+                .contains("PR #123457"));
+        }
     }
     #[test]
     fn a_failed_codex_sign_in_keeps_only_diagnostic_output() {

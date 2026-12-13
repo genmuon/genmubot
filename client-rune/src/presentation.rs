@@ -40,7 +40,7 @@ fn string<'a>(value: &'a Value, key: &str) -> &'a str {
     value[key].as_str().unwrap_or("")
 }
 
-fn sensitive(key: &str) -> bool {
+fn sensitive(key: &str, include_codes: bool) -> bool {
     let mut buf = [0u8; 20];
     let mut len = 0usize;
     for b in key.bytes() {
@@ -53,6 +53,22 @@ fn sensitive(key: &str) -> bool {
     }
     if len <= 18 {
         let norm = &buf[..len];
+        // Drop these fields locally. A six-digit code is not a global ban on
+        // the same number in a pull request, link or unrelated amount.
+        if include_codes
+            && matches!(
+                norm,
+                b"otp"
+                    | b"totp"
+                    | b"verificationcode"
+                    | b"onetimecode"
+                    | b"onetimepassword"
+                    | b"logincode"
+                    | b"devicecode"
+            )
+        {
+            return true;
+        }
         return matches!(
             norm,
             b"secret"
@@ -146,7 +162,7 @@ fn gather_secrets(parent: &Value, secrets: &mut Vec<String>, forms: [Option<&Val
                         .into_iter()
                         .flatten()
                         .any(|form| form_has_field(form, parent));
-                if sensitive(key)
+                if sensitive(key, false)
                     && !(key == "secret" && fields.contains_key("question"))
                     && !form_key
                     && let Some(text) = value.as_str().filter(|text| text.len() >= 4)
@@ -212,6 +228,16 @@ pub(crate) fn redact_text(text: &str, secrets: &[String]) -> String {
     // while refusing these explicit credential-bearing forms even without a separate field.
     if text.len() < 6 {
         return text;
+    }
+    if text.as_bytes().iter().any(u8::is_ascii_digit) {
+        static CODE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(
+                r#"(?i)(\b(?:verification[ _-]?code|login[ _-]?code|one[ _-]?time[ _-]?(?:code|password)|[t]?otp)\b|验证码|驗證碼|認証コード|確認コード|인증번호)([ \t]*(?:is\b|为|為|是|は)?[ \t]*[:：=]?[ \t]*["']?)(?:[0-9]{3}[ -][0-9]{3}|[0-9]{4,8})(?-u:\b)"#
+            ).unwrap()
+        });
+        if let std::borrow::Cow::Owned(clean) = CODE.replace_all(&text, "$1$2[redacted]") {
+            text = clean;
+        }
     }
     let has_space = text.as_bytes().contains(&b' ');
     let has_eq = text.as_bytes().contains(&b'=');
@@ -286,7 +312,7 @@ fn safe_value(value: &Value, secrets: &[String], depth: usize) -> Value {
         Value::Object(fields) => Value::Object(
             fields
                 .iter()
-                .filter(|(key, _)| !sensitive(key))
+                .filter(|(key, _)| !sensitive(key, true))
                 .map(|(key, value)| (key.clone(), safe_value(value, secrets, depth + 1)))
                 .collect(),
         ),
