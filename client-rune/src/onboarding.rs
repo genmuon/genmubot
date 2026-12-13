@@ -2381,7 +2381,11 @@ fn language_card(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             "onboarding-language-continue",
             &tr("继续"),
             false,
-            |s| s.onboarding.language_chosen(),
+            move |s| {
+                // Accepting the displayed system language never fires a menu selection.
+                s.language = now.into();
+                s.onboarding.language_chosen();
+            },
         ))
 }
 
@@ -6693,6 +6697,21 @@ mod tests {
 
     mod localization_tests {
         use super::*;
+
+        #[test]
+        #[ignore = "switches the whole process's language; run alone: cargo test --lib localization_tests -- --ignored --test-threads=1"]
+        fn first_run_keeps_the_displayed_language_without_opening_the_menu() {
+            genmubot_client_core::i18n::set_language("en");
+            let mut onboarding = Onboarding {
+                language_first: true,
+                ..Onboarding::desktop()
+            };
+            onboarding.session(Some(3), Ok(json!({"local_only":true})), true);
+            let mut rt = team_runtime(onboarding);
+            press(&mut rt, "onboarding-language-continue");
+            genmubot_client_core::i18n::set_language("zh");
+            assert_eq!(rt.state.language, "en");
+        }
 
         #[test]
         #[ignore = "switches the whole process's language; run alone: cargo test --lib localization_tests -- --ignored --test-threads=1"]

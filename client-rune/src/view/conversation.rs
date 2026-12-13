@@ -2781,19 +2781,6 @@ pub(super) fn chat(
             )
             .child(text(name).font(font(k, 20.0, 600.0)).color(k.c.text_base));
         if s.ready && !is_cat && !is_sleeping && !archived(s) {
-            if !is_room && bot_needs_model(s, bot_id, bot) {
-                empty = empty.child(setup_models_banner(
-                    k,
-                    "chat-empty-setup-models",
-                    "chat-empty-open-providers",
-                ));
-            }
-            const BOT_STARTERS: [&str; 4] = [
-                "梳理今天的待办和日程",
-                "帮我分析资料空间里的文件",
-                "帮我做一个实用小挂件",
-                "总结最近的工作进展",
-            ];
             const ROOM_STARTERS: [&str; 3] = [
                 "大家先各自说说看法",
                 "分工梳理这件事的方案",
@@ -2806,10 +2793,12 @@ pub(super) fn chat(
             };
             let chips = row()
                 .key("chat-empty-starters")
+                .center_y()
                 .max_w(520.0)
                 .gap(8.0)
                 .justify_center()
                 .flex_wrap()
+                .children(model_setup_link(s, k, bot))
                 .children(prompts.iter().enumerate().map(|(index, prompt)| {
                     let label = tr(prompt);
                     let fill_text = label.clone();
@@ -3829,14 +3818,6 @@ fn composer(s: &State, k: &Kit, narrow: bool, width: f32, height: f32, sidebar_w
         zone = zone.child(menu);
     } else if let Some(starters) = cat_starters(s, k, bot).or_else(|| main_bot_starters(s, k, bot))
     {
-        if !s.messages.is_empty()
-            && bot.is_some_and(|b| b["special"] != "cat" && !b["members"].is_array())
-            && bot_needs_model(s, s.selected.as_deref().unwrap_or(""), bot)
-        {
-            zone = zone.child(
-                setup_models_banner(k, "composer-setup-models", "composer-open-providers").mb(8.0),
-            );
-        }
         zone = zone.child(starters);
     }
     zone = zone.child(
@@ -4023,57 +4004,38 @@ fn cat_starters(s: &State, k: &Kit, bot: Option<&Value>) -> Option<El> {
     Some(strip)
 }
 
-fn bot_needs_model(s: &State, bot_id: &str, bot: Option<&Value>) -> bool {
-    s.team().is_none()
-        && bot.is_some_and(|b| {
-            let has_vendor = b["vendor"].as_str().is_some_and(|v| !v.is_empty());
-            if has_vendor {
-                return false;
-            }
-            let catalog = s.catalogue(Some(bot_id));
-            let Some(providers) = catalog["providers"].as_array() else {
-                return false;
-            };
-            if providers.is_empty() {
-                return false;
-            }
-            let current = b["provider"].as_str().unwrap_or("");
-            providers
-                .iter()
-                .find(|p| p["id"].as_str() == Some(current))
-                .is_some_and(|p| p["installed"] != true || p["signed_in"] != true)
-        })
-}
+const BOT_STARTERS: [&str; 4] = [
+    "梳理今天的待办和日程",
+    "帮我分析资料空间里的文件",
+    "帮我做一个实用小挂件",
+    "总结最近的工作进展",
+];
 
-fn setup_models_banner(k: &Kit, key: &str, button_key: &str) -> El {
-    row()
-        .key(key)
-        .max_w(460.0)
-        .px(12.0)
-        .py(8.0)
-        .gap(10.0)
-        .center_y()
-        .flex_wrap()
-        .radius(crate::theme::radius::MD)
-        .fill(crate::theme::well_fill(k))
-        .border(1.0, k.c.border_muted)
-        .child(
-            text(tr("还没有配置可用的 AI 模型，配置后即可开始对话。"))
-                .font(font(k, 13.0, 400.0))
-                .color(k.c.text_weak)
-                .grow(1.0)
-                .min_w(0.0),
+fn model_setup_link(s: &State, k: &Kit, bot: Option<&Value>) -> Option<El> {
+    let bot = bot?;
+    if s.team().is_some()
+        || bot["members"].is_array()
+        || bot["vendor"].as_str().is_some_and(|v| !v.is_empty())
+    {
+        return None;
+    }
+    let id = bot["provider"].as_str()?;
+    let providers = s.catalogue(Some(bot["id"].as_str()?))["providers"].as_array()?;
+    let provider = providers.iter().find(|p| p["id"] == id)?;
+    if provider["installed"] == true && provider["signed_in"] == true {
+        return None;
+    }
+    Some(
+        text_link(
+            k,
+            "starter-open-providers",
+            &tr("配置模型供应商"),
+            |s| {
+                super::notice::open_bot_providers(s, None);
+            },
         )
-        .child(
-            crate::theme::Button::new(tr("配置模型供应商"))
-                .variant(rune_kit::ButtonVariant::Submit)
-                .control_size(rune_kit::ControlSize::Small)
-                .on_press(|s: &mut State| {
-                    super::notice::open_bot_providers(s, None);
-                })
-                .build(k)
-                .key(button_key),
-        )
+        .help(tr("还没有配置可用的 AI 模型，配置后即可开始对话。")),
+    )
 }
 
 fn main_bot_starters(s: &State, k: &Kit, bot: Option<&Value>) -> Option<El> {
@@ -4090,20 +4052,16 @@ fn main_bot_starters(s: &State, k: &Kit, bot: Option<&Value>) -> Option<El> {
     {
         return None;
     }
-    const PROMPTS: [&str; 4] = [
-        "梳理今天的待办和日程",
-        "帮我分析资料空间里的文件",
-        "帮我做一个实用小挂件",
-        "总结最近的工作进展",
-    ];
     let mut strip = row()
         .key("main-bot-starters")
+        .center_y()
         .w_full()
         .flex_wrap()
-        .gap(6.0)
+        .gap(8.0)
         .px(4.0)
-        .pb(8.0);
-    for (i, prompt) in PROMPTS.into_iter().enumerate() {
+        .pb(8.0)
+        .children(model_setup_link(s, k, bot));
+    for (i, prompt) in BOT_STARTERS.into_iter().enumerate() {
         let label = tr(prompt);
         let fill_text = label.clone();
         strip = strip.child(
@@ -5269,6 +5227,15 @@ mod tests {
             rt
         };
 
+        let mut fresh = unconfigured_main_bot();
+        fresh.messages.clear();
+        let mut rt = render(fresh);
+        let (x, y) = rt.find("starter-open-providers").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.edits["providers-open"].text, "codex");
+
         // 1:1 Bot shows 4 starter chips + shortcut hint, clicking stages into composer.
         let mut bot_rt = render(State {
             ready: true,
@@ -5354,11 +5321,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn main_bot_greeting_shows_starters_and_model_cta_until_first_user_message() {
-        use rune::{Env, Runtime};
-
-        let s = State {
+    fn unconfigured_main_bot() -> State {
+        State {
             ready: true,
             bots: vec![
                 json!({"id": "main", "name": "Genmubot", "main": true, "provider": "codex"}),
@@ -5367,9 +5331,56 @@ mod tests {
             boot: json!({"providers": [{"id": "codex", "installed": false, "signed_in": false}]}),
             messages: vec![json!({"id": 1, "role": "assistant", "text": "你好！我是你的主 Bot"})],
             ..State::default()
-        };
+        }
+    }
+
+    #[test]
+    #[ignore = "switches the whole process's language; run alone: cargo test --lib localization_tests -- --ignored --test-threads=1"]
+    fn localization_tests_model_link_fits_beside_or_above_the_starters() {
+        use genmubot_client_core::i18n::{LANGUAGES, set_language};
+        for (language, _) in LANGUAGES {
+            set_language(language);
+            for width in [320.0, 960.0] {
+                let mut rt = rune::Runtime::new(
+                    unconfigured_main_bot(),
+                    |s, _| {
+                        col().child(
+                            main_bot_starters(s, &crate::theme::kit(true), s.bots.first()).unwrap(),
+                        )
+                    },
+                    (width, 280.0),
+                    rune::Env::new(false, 1.0),
+                );
+                rt.frame(0.0);
+                let nodes = rt.elements();
+                let rect = |key: &str| {
+                    nodes
+                        .iter()
+                        .find(|e| e.key.as_deref() == Some(key))
+                        .unwrap()
+                        .rect
+                };
+                let [x, y, w, h] = rect("starter-open-providers");
+                let [sx, sy, _, sh] = rect("main-bot-starter-0");
+                assert!(
+                    x >= 0.0 && x + w <= width && h == 24.0 && w > 20.0,
+                    "{language}: {x} {w} {h}"
+                );
+                assert!(
+                    sy >= y + h || sx >= x + w + 7.5 && (y + h / 2.0 - sy - sh / 2.0).abs() < 0.5,
+                    "{language}: {x} {y} {w} {h} vs {sx} {sy} {sh}"
+                );
+            }
+        }
+        set_language("zh");
+    }
+
+    #[test]
+    fn main_bot_greeting_shows_starters_and_model_cta_until_first_user_message() {
+        use rune::{Env, Runtime};
+
         let mut rt = Runtime::new(
-            s,
+            unconfigured_main_bot(),
             |s, _| {
                 let k = crate::theme::kit(false);
                 composer(s, &k, false, 960.0, 720.0, 260.0)
@@ -5379,7 +5390,7 @@ mod tests {
         );
         rt.frame(0.0);
 
-        assert!(rt.find("composer-setup-models").is_some());
+        assert!(rt.find("starter-open-providers").is_some());
         assert!(rt.find("main-bot-starters").is_some());
         let (x, y) = rt.find("main-bot-starter-0").unwrap();
         rt.pointer_down(x, y);
@@ -5393,7 +5404,7 @@ mod tests {
         });
         rt.frame(0.0);
         assert!(rt.find("main-bot-starters").is_none());
-        assert!(rt.find("composer-setup-models").is_none());
+        assert!(rt.find("starter-open-providers").is_none());
     }
 
     #[test]
