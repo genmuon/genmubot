@@ -176,8 +176,20 @@ pub(super) fn bind(s: &State, element: El, id: &str, shelf: bool) -> El {
                 return;
             };
             let moved = drag.dx.hypot(drag.dy) >= SLOP && !drag.cancelled();
+            // A maximized window may fill the display. Accept the last few
+            // points at the edge too, without previewing a conflicting dock drop.
+            let [x, y] = drag.window_point();
+            let space = s.island_dock.space.get();
+            let detach = moved
+                && (x < SLOP
+                    || y < SLOP
+                    || x >= space.width * zoom - SLOP
+                    || y >= space.height * zoom - SLOP)
+                && carry.session == s.backend_session
+                && windows::allowed(s, &id);
             let offset = ((drag.y - drag.start_y) / STEP).round() as isize;
-            let sorting = shelf && offset != 0 && (-12.0..=drag.w + 12.0).contains(&drag.x);
+            let sorting =
+                !detach && shelf && offset != 0 && (-12.0..=drag.w + 12.0).contains(&drag.x);
             carry.moved = moved;
             carry.shift = [drag.dx / zoom, drag.dy / zoom];
             carry.sort = (moved && sorting)
@@ -187,7 +199,7 @@ pub(super) fn bind(s: &State, element: El, id: &str, shelf: bool) -> El {
                     let [x, y, w, h] = s.island_dock.drag_rects.get(&to)?.map(|v| v / zoom);
                     Some([x, if after { y + h + 2.0 } else { y - 4.0 }, w, 2.0])
                 });
-            carry.over = if moved && !sorting {
+            carry.over = if moved && !sorting && !detach {
                 let point = [
                     (carry.start[0] + drag.dx) / zoom,
                     (carry.start[1] + drag.dy) / zoom,
@@ -207,13 +219,7 @@ pub(super) fn bind(s: &State, element: El, id: &str, shelf: bool) -> El {
             if moved {
                 s.island_dock.dropped = Some(id.clone());
             }
-            let [x, y] = drag.window_point();
-            let space = s.island_dock.space.get();
-            if moved
-                && carry.session == s.backend_session
-                && windows::allowed(s, &id)
-                && !contains([0.0, 0.0, space.width * zoom, space.height * zoom], [x, y])
-            {
+            if detach {
                 windows::tear_off(s, &id, drag.screen_point(), tx);
             } else if moved && sorting {
                 move_bookmark(s, &id, offset);

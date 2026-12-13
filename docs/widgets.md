@@ -4,7 +4,7 @@ A widget is a JS program written by a Bot. The program can only build its interf
 
 ## Desktop widgets
 
-On a desktop, drag a widget by its header or bookmark and release outside the main window. Drag the widget header back onto Genmubot to dock it again. Double-click the header to switch in either direction. Use the system title bar to move a window over Genmubot without docking it. On Wayland the compositor controls placement, so use a double-click or the window close button to dock it.
+On a desktop, drag a widget by its header or bookmark and release outside the main window or at its very edge. Drag the widget header back onto Genmubot to dock it again. Double-click the header to switch in either direction. Use the system title bar to move a window over Genmubot without docking it. On Wayland the compositor controls placement, so use a double-click or the window close button to dock it.
 
 Closing the main window keeps desktop widgets running. Closing an individual widget window returns it to the workbench. Quit Genmubot to stop all widgets. On Linux, where there is no tray, close the workbench after docking the last widget to quit.
 

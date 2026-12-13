@@ -398,9 +398,18 @@ mod tests {
 
     #[test]
     fn dragging_a_header_or_bookmark_out_and_docking_again_keeps_one_vm() {
-        for (source, zoom) in [
-            ("island-pane-item/content-dialog/content-header", 100.0),
-            ("island-bookmark-item", 130.0),
+        for (source, zoom, drop_x) in [
+            (
+                "island-pane-item/content-dialog/content-header",
+                100.0,
+                1220.0,
+            ),
+            ("island-bookmark-item", 130.0, 1220.0),
+            (
+                "island-pane-item/content-dialog/content-header",
+                100.0,
+                1178.0,
+            ),
         ] {
             let mut rt = runtime();
             rt.state.ui_size = zoom;
@@ -416,9 +425,9 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing {source}"));
             let (x, y) = (left + 20.0_f32.min(w / 2.0), top + h / 2.0);
             rt.pointer_down(x, y);
-            rt.pointer_move(1220.0, y);
+            rt.pointer_move(drop_x, y);
             rt.frame(0.0);
-            rt.pointer_up(1220.0, y);
+            rt.pointer_up(drop_x, y);
             rt.frame(0.0);
             assert_eq!(rt.shared_window_keys().len(), 1, "{source}");
             assert!(rt.find("widget-item").is_none());
