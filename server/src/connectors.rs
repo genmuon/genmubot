@@ -20,6 +20,7 @@ pub use oauth::TEAM_BOTS_STATE;
 use oauth::{github_scope_error, Flow, GITHUB_TEAM_APP_FIELD};
 pub use oauth::{s256, MCP_CALLBACK};
 use requests::preview;
+pub(crate) use requests::GitHubDirectory;
 pub use requests::GitHubGrant;
 pub use requests::{capped, Request};
 
@@ -452,6 +453,8 @@ pub struct Hub {
     /// A late result must only end the desktop wait that started that exact attempt.
     failed: Mutex<HashMap<String, (&'static str, Instant)>>,
     tools: Mutex<HashMap<&'static str, (ToolCatalog, Instant)>>,
+    /// Concurrent widget reads may share one lookup. The hub never keeps a completed grant.
+    github_listing: Mutex<std::sync::Weak<requests::GitHubListing>>,
     /// The servers this owner added, from this hub's vault only.
     added: std::sync::RwLock<HashMap<&'static str, &'static Connector>>,
     /// One install of the 1Password CLI at a time.
@@ -492,6 +495,7 @@ impl Hub {
             flows: Default::default(),
             failed: Default::default(),
             tools: Default::default(),
+            github_listing: Default::default(),
             added: std::sync::RwLock::new(added),
             op_install: Default::default(),
             #[cfg(any(test, feature = "test-support"))]

@@ -741,6 +741,44 @@ fn the_github_widget_keeps_its_repository_choices_in_a_menu_off_the_page() {
 }
 
 #[test]
+fn github_widget_can_pick_and_filter_the_last_of_a_thousand_repositories() {
+    let mut s = state();
+    s.ready = true;
+    s.developer = true;
+    s.boot = json!({"connectors":[{"id":"github","status":"connected"}]});
+    s.islands = vec![json!({"id":"gh","kind":"github","name":"GitHub"})];
+    let mut rt = runtime(s, (1180.0, 800.0));
+    rt.clicks(&["island-bookmark-gh", "island-repositories-gh"]);
+    assert_eq!(rt.panel(), Some(super::connector_widget::MENU));
+    let path = "/project-updates/repositories";
+    assert_eq!(reads(&rt).iter().filter(|p| *p == path).count(), 1);
+    let names = (0..1000)
+        .rev()
+        .map(|i| json!({"name": format!("org/app-{i:04}")}))
+        .collect();
+    rt.upd(|s| super::connector_widget::answer(s, path.into(), Ok(Value::Array(names))));
+    settle_rt(&mut rt);
+    let first = "repository-org/app-0000";
+    let last = "repository-org/app-0999";
+    assert!(rt.has(first), "first row not mounted");
+    assert!(rt.no(last), "all repositories built on open");
+    let [x, y, _, _] = rect(&rt, first);
+    rt.wheel(x + 30.0, y + 10.0, -40000.0);
+    settle_rt(&mut rt);
+    assert!(rt.no(first), "first row still mounted after scrolling");
+    assert!(rt.has(last), "last repository is unreachable");
+    rt.tap_key(last);
+    assert_eq!(rt.state.repositories.chosen, ["org/app-0999"]);
+    rt.upd(|s| s.connector_widgets.repo_query = TextEdit::new("APP-0000"));
+    assert!(rt.has(first) && rt.no(last));
+    rt.tap_key(first);
+    assert_eq!(
+        rt.state.repositories.chosen,
+        ["org/app-0999", "org/app-0000"]
+    );
+}
+
+#[test]
 fn the_github_menu_slider_sets_how_many_prs_each_repository_reads() {
     let mut s = state();
     s.developer = true;
@@ -1626,6 +1664,12 @@ fn the_github_widget_carries_project_updates_and_keeps_four_authorized_repositor
     assert!(rt.shows("合成更新"));
     // A failed read stays as a notice until the owner refreshes; then it is read again.
     rt.clear();
+    rt.tap_key("island-refresh-gh");
+    assert_eq!(reads(&rt), ["/project-updates/repositories", path]);
+    assert!(
+        rt.shows("合成更新"),
+        "keep the current rows while refreshing"
+    );
     rt.tap_key("island-refresh-gh");
     assert_eq!(reads(&rt), ["/project-updates/repositories", path]);
     rt.upd(|s| {

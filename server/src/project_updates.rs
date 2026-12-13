@@ -467,29 +467,26 @@ async fn faces(pull: &Value) -> Value {
     Value::Object(found.into_iter().flatten().collect())
 }
 
-fn tracked_by_in_db(
+fn tracked_by(
     a: &App,
-    c: &rusqlite::Connection,
     headers: &HeaderMap,
     repo: &str,
-    number: u64,
-) -> Vec<Value> {
-    crate::bot_pulls::tracked_for_pull(c, repo, number)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|row| {
-            crate::bot_pulls::thread_visible_for_pulls(a, headers, &row.bot_id, &row.thread_id)
-        })
-        .map(|row| {
-            json!({
+    numbers: &[u64],
+) -> BTreeMap<u64, Vec<Value>> {
+    let rows = crate::bot_pulls::tracked_for_pulls(&a.read_db(), repo, numbers).unwrap_or_default();
+    let mut by_number = BTreeMap::<u64, Vec<Value>>::new();
+    for row in rows {
+        if crate::bot_pulls::thread_visible_for_pulls(a, headers, &row.bot_id, &row.thread_id) {
+            by_number.entry(row.number).or_default().push(json!({
                 "bot_id": row.bot_id,
                 "bot_name": row.bot_name,
                 "thread_id": row.thread_id,
                 "following": row.following,
                 "working": row.working,
-            })
-        })
-        .collect()
+            }));
+        }
+    }
+    by_number
 }
 
 fn require_team_admin(a: &App, headers: &HeaderMap) -> Result<(), ApiError> {
@@ -515,7 +512,11 @@ async fn authorize_single_pull(
     number: u32,
 ) -> Result<(String, String, String), ApiError> {
     let selected = validate_single_pull(repo, number)?;
-    let (repos, _) = authorized_repositories(a, &a.connectors).await?;
+    let (repos, _) = a
+        .connectors
+        .github_project_repositories(a)
+        .await
+        .map_err(|_| directory_error())?;
     let authorized = repos
         .into_iter()
         .find(|repo| repo.eq_ignore_ascii_case(selected))
@@ -879,10 +880,12 @@ pub async fn pull(State(a): State<App>, headers: HeaderMap, Query(one): Query<On
     let repository = &reply["data"]["data"]["repository"];
     let pull = &repository["pullRequest"];
     let mut card = detail(&repo, pull, repository["isPrivate"].as_bool()).ok_or_else(unreadable)?;
-    card["tracked_by"] = {
-        let c = a.read_db();
-        json!(tracked_by_in_db(&a, &c, &headers, &repo, one.number as u64))
-    };
+    let number = u64::from(one.number);
+    card["tracked_by"] = Value::Array(
+        tracked_by(&a, &headers, &repo, &[number])
+            .remove(&number)
+            .unwrap_or_default(),
+    );
     card["avatars"] = faces(pull).await;
     Ok(Json(card))
 }
@@ -1200,20 +1203,22 @@ pub async fn pull_merge(
 async fn project(
     a: &crate::App,
     headers: &HeaderMap,
-    hub: &connectors::Hub,
+    directory: &connectors::GitHubDirectory,
     repo: &str,
     count: usize,
 ) -> Value {
     let (owner, name) = repo.split_once('/').expect("validated repository name");
     let url = format!("https://github.com/{repo}/pulls");
-    let reply = hub
-        .github_repo_graphql(
+    let reply = a
+        .connectors
+        .github_graphql(
             a,
             &[repo],
             json!({
                 "query": PULLS,
                 "variables": {"owner": owner, "name": name, "count": count},
             }),
+            Some(directory),
         )
         .await;
     if let Ok(reply) = reply {
@@ -1224,13 +1229,15 @@ async fn project(
                 let mut updates: Vec<_> =
                     pulls.iter().filter_map(|pull| update(repo, pull)).collect();
                 if !updates.is_empty() {
-                    let c = a.read_db();
+                    let numbers: Vec<_> = updates
+                        .iter()
+                        .filter_map(|row| row["number"].as_u64())
+                        .collect();
+                    let mut tracked = tracked_by(a, headers, repo, &numbers);
                     for row in &mut updates {
-                        if let Some(number) = row["number"].as_u64() {
-                            let tracked = tracked_by_in_db(a, &c, headers, repo, number);
-                            if !tracked.is_empty() {
-                                row["tracked_by"] = json!(tracked);
-                            }
+                        if let Some(bots) = row["number"].as_u64().and_then(|n| tracked.remove(&n))
+                        {
+                            row["tracked_by"] = Value::Array(bots);
                         }
                     }
                 }
@@ -1238,36 +1245,38 @@ async fn project(
                 let partial = data["errors"]
                     .as_array()
                     .is_some_and(|errors| !errors.is_empty());
-                return json!({
-                    "repo": repo, "url": url, "updates": updates, "more": more,
+                let mut project = json!({
+                    "repo": repo, "url": url, "more": more,
                     "private": repository["isPrivate"].as_bool(),
                     "status": if partial { "partial" } else { "ok" },
                 });
+                project["updates"] = Value::Array(updates);
+                return project;
             }
         }
     }
     json!({"repo": repo, "url": url, "updates": [], "more": false, "status": "unavailable"})
 }
 
-async fn authorized_repositories(
-    a: &crate::App,
-    hub: &connectors::Hub,
-) -> Result<(Vec<String>, bool), crate::ApiError> {
-    hub.github_project_repositories(a)
-        .await
-        .map_err(|_| bad("无法读取已授权仓库，请检查 GitHub 连接。"))
+fn directory_error() -> ApiError {
+    bad("无法读取已授权仓库，请检查 GitHub 连接。")
 }
 
 pub async fn repositories(State(a): State<App>) -> ApiResult {
-    let (repos, incomplete) = authorized_repositories(&a, &a.connectors).await?;
-    if incomplete && repos.is_empty() {
-        return Err(bad("无法读取已授权仓库，请检查 GitHub 连接。"));
+    let directory = a
+        .connectors
+        .github_widget_directory(&a)
+        .await
+        .map_err(|_| directory_error())?;
+    if directory.incomplete && directory.names.is_empty() {
+        return Err(directory_error());
     }
-    let choices: Vec<_> = repos
-        .into_iter()
+    let choices = directory
+        .names
+        .iter()
         .map(|name| json!({"name": name}))
         .collect();
-    Ok(Json(json!(choices)))
+    Ok(Json(Value::Array(choices)))
 }
 
 pub async fn get(
@@ -1280,8 +1289,12 @@ pub async fn get(
     if !(1..=MAX_UPDATES).contains(&count) {
         return Err(bad("每个仓库的 PR 数只能是 1 至 100。"));
     }
-    let (repos, incomplete) = authorized_repositories(&a, &a.connectors).await?;
-    let missing = if incomplete {
+    let directory = a
+        .connectors
+        .github_widget_directory(&a)
+        .await
+        .map_err(|_| directory_error())?;
+    let missing = if directory.incomplete {
         "unavailable"
     } else {
         "unauthorized"
@@ -1289,13 +1302,14 @@ pub async fn get(
     let a = &a;
     let headers = &headers;
     let projects = futures_util::future::join_all(selected.into_iter().map(|selected| {
-        let hub = &a.connectors;
-        let repo = repos
+        let directory = &directory;
+        let repo = directory
+            .names
             .iter()
             .find(|repo| repo.eq_ignore_ascii_case(selected));
         async move {
             match repo {
-                Some(repo) => project(a, headers, hub, repo, count).await,
+                Some(repo) => project(a, headers, directory, repo, count).await,
                 None => json!({
                     "repo": selected, "updates": [], "more": false, "status": missing,
                 }),
@@ -1303,12 +1317,172 @@ pub async fn get(
         }
     }))
     .await;
-    Ok(Json(json!({"projects": projects})))
+    let mut feed = json!({});
+    feed["projects"] = Value::Array(projects);
+    Ok(Json(feed))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn github_widget_picker_and_feed_share_one_live_directory_per_refresh() {
+        use crate::hooks::*;
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        struct Shared;
+        impl PolicyHooks for Shared {
+            fn shared(&self, _: &App) -> bool {
+                true
+            }
+        }
+        impl ServerHooks for Shared {
+            fn policy(&self) -> &dyn PolicyHooks {
+                self
+            }
+            fn lifecycle(&self) -> &dyn LifecycleHooks {
+                &NoopServerHooks
+            }
+            fn enrichment(&self) -> &dyn EnrichmentHooks {
+                &NoopServerHooks
+            }
+            fn execution(&self) -> &dyn ExecutionHooks {
+                &NoopServerHooks
+            }
+            fn vault(&self) -> &dyn VaultHooks {
+                &NoopServerHooks
+            }
+            fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
+                self
+            }
+            fn fork_fresh(&self) -> Arc<dyn ServerHooks> {
+                Arc::new(Shared)
+            }
+        }
+
+        for team in [false, true] {
+            let mut a = crate::solo_app();
+            {
+                let c = a.db();
+                crate::init_db(&c).unwrap();
+                crate::bot_pulls::init(&c).unwrap();
+                c.execute("INSERT INTO bots(id,name,provider,project) VALUES('b','Example','claude','/tmp')", []).unwrap();
+                crate::bot_pulls::record(&c, "b", "ORG/App1", 42, "", None, None).unwrap();
+                crate::bot_pulls::record(&c, "b", "org/app1", 43, "u-private", None, None).unwrap();
+            }
+            if team {
+                a.hooks = Arc::new(Shared);
+            }
+            a.connectors
+                .store
+                .update("github", |entry| {
+                    entry.fields.insert("access_token".into(), "fixture".into());
+                    entry.fields.insert("expires_at".into(), "0".into());
+                    if team {
+                        entry.fields.insert("github_team_app".into(), "1".into());
+                        entry
+                            .fields
+                            .insert("github_installation_id".into(), "7".into());
+                    }
+                })
+                .unwrap();
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let upstream = axum::Router::new().fallback({
+                let calls = calls.clone();
+                move |req: axum::extract::Request| {
+                    let calls = calls.clone();
+                    async move {
+                        let path = req.uri().path();
+                        let mut paths = calls.lock().unwrap();
+                        let repeated = paths.iter().any(|p| p == path);
+                        paths.push(path.to_owned());
+                        let data = match path {
+                            "/user/installations" => json!({"total_count":1,"installations":[{"id":7}]}),
+                            "/user/installations/7/repositories" if repeated => json!({"total_count":0,"repositories":[]}),
+                            "/user/installations/7/repositories" => json!({
+                                "total_count":8,
+                                "repositories":(1..=8).map(|n| json!({"full_name":format!("org/app{n}")})).collect::<Vec<_>>()
+                            }),
+                            "/graphql" => json!({"data":{"repository":{"isPrivate":true,"pullRequests":{
+                                "nodes":(1..=100).map(|n| json!({"number":n,"title":"Test","state":"OPEN","updatedAt":"2026-01-01T00:00:00Z"})).collect::<Vec<_>>()
+                            }}}}),
+                            _ => panic!("unexpected route {path}"),
+                        };
+                        if path.ends_with("/repositories") && !repeated {
+                            assert_eq!(req.headers()[header::ACCEPT_ENCODING], "gzip");
+                            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                            gz.write_all(data.to_string().as_bytes()).unwrap();
+                            return ([(header::CONTENT_ENCODING, "gzip")], gz.finish().unwrap()).into_response();
+                        }
+                        Json(data).into_response()
+                    }
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            *a.connectors.test_base.lock().unwrap() =
+                Some(format!("http://{}", listener.local_addr().unwrap()));
+            let server =
+                tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+            let selected = (1..=8)
+                .map(|n| format!("org/app{n}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let (picker, feed) = tokio::join!(
+                repositories(State(a.clone())),
+                get(
+                    State(a.clone()),
+                    HeaderMap::new(),
+                    Query(Selection {
+                        repos: selected,
+                        count: None
+                    })
+                ),
+            );
+            assert_eq!(picker.unwrap().0.as_array().unwrap().len(), 8);
+            let Json(feed) = feed.unwrap();
+            let projects = feed["projects"].as_array().unwrap();
+            assert_eq!(projects.len(), 8);
+            assert!(projects
+                .iter()
+                .all(|p| p["updates"].as_array().unwrap().len() == 100));
+            assert_eq!(projects[0]["updates"][41]["tracked_by"][0]["bot_id"], "b");
+            assert_eq!(projects[0]["updates"][42]["tracked_by"].is_null(), team);
+            assert!(projects[1]["updates"][41]["tracked_by"].is_null());
+            let paths = calls.lock().unwrap().clone();
+            let directories = paths
+                .iter()
+                .filter(|p| p.ends_with("/repositories"))
+                .count();
+            let installs = paths.iter().filter(|p| *p == "/user/installations").count();
+            assert_eq!(paths.iter().filter(|p| *p == "/graphql").count(), 8);
+            assert_eq!(directories, 1);
+            assert_eq!(installs, usize::from(!team));
+            // A revocation on GitHub takes effect on the next read without changing tokens.
+            let Json(revoked) = get(
+                State(a),
+                HeaderMap::new(),
+                Query(Selection {
+                    repos: "org/app1".into(),
+                    count: None,
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(revoked["projects"][0]["status"], "unauthorized");
+            assert_eq!(
+                calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|p| *p == "/graphql")
+                    .count(),
+                8
+            );
+            server.abort();
+        }
+    }
 
     #[test]
     fn bounded_selection_cannot_address_any_other_github_path() {

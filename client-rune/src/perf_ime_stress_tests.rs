@@ -537,6 +537,20 @@ fn desktop_frame_budget() {
             let files = (0..500).map(|i| json!({"path":format!("mine/doc-{i}.pdf"),"name":format!("doc-{i}.pdf"),"kind":"pdf","size":12345,"modified":1789000000})).collect();
             space::scenes::folder(s, "mine", serde_json::Value::Array(files));
         }),
+        ("repositories-1000", |s| {
+            fixtures::github_repositories(s);
+            let repos = s
+                .panel_cache
+                .get_mut("/project-updates/repositories")
+                .unwrap()
+                .as_array_mut()
+                .unwrap();
+            repos.extend(
+                (repos.len()..1000)
+                    .rev()
+                    .map(|i| json!({"name":format!("org/app-{i:04}")})),
+            );
+        }),
         ("pulls-200", |s| {
             fixtures::github_widget(s);
             let feed = s

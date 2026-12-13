@@ -9,13 +9,13 @@ use crate::model::State;
 use crate::theme::font;
 
 const PAD: f32 = 4.0;
-const ROW: f32 = 28.0;
+pub(super) const ROW: f32 = 28.0;
 /// Menu.css [data-sheet]: a phone's action sheet, its rows a thumb tall.
 const SHEET_ROW: f32 = 48.0;
 const DETAIL_ROW: f32 = 56.0;
 /// Menu.tsx LINGER: how long the pointer may rest on another row before a submenu closes.
 const LINGER: std::time::Duration = std::time::Duration::from_millis(200);
-const GAP: f32 = 1.0;
+pub(super) const GAP: f32 = 1.0;
 const SEP: f32 = 7.0;
 const MIN_WIDTH: f32 = 132.0;
 const EDGE: f32 = 8.0;
@@ -352,11 +352,7 @@ impl<S: 'static> Menu<S> {
                     );
                     let line = line.min_h(height);
                     if disabled {
-                        // Menu.css: no hover and no press on a disabled row.
-                        line.disabled(true)
-                            .hover(Color::TRANSPARENT)
-                            .press(Color::TRANSPARENT)
-                            .opacity(0.45)
+                        disabled_line(line)
                     } else {
                         let line = match (opens, &linger) {
                             (Some(open), _) => line.on_hover_change(move |s: &mut S, inside, _| {
@@ -389,6 +385,13 @@ impl<S: 'static> Menu<S> {
         }
         list
     }
+}
+
+pub(super) fn disabled_line(line: El) -> El {
+    line.disabled(true)
+        .hover(Color::TRANSPARENT)
+        .press(Color::TRANSPARENT)
+        .opacity(0.45)
 }
 
 fn item_height(row: f32, detail: &Option<String>) -> f32 {
