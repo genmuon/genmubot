@@ -6230,31 +6230,8 @@ mod etag_tests {
 
     #[cfg(unix)]
     fn ready_test_api(port: u16) -> (tempfile::TempDir, Arc<Server>, u32, Api) {
-        use std::os::unix::fs::PermissionsExt;
-
         let home = tempfile::tempdir().unwrap();
-        let script = home.path().join("ready-etag-fixture");
-        std::fs::write(
-            &script,
-            "#!/bin/sh\nprintf 'GENMUBOT_DESKTOP_READY\\n'\ncat >/dev/null\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let server = Arc::new(Server::start(
-            script,
-            port,
-            home.path().to_owned(),
-            home.path().join("backend.log"),
-            "etag fixture failed".into(),
-        ));
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let session = loop {
-            if let BackendState::Ready(session) = server.state() {
-                break session;
-            }
-            assert!(Instant::now() < deadline, "etag fixture did not start");
-            std::thread::sleep(Duration::from_millis(5));
-        };
+        let (server, session) = crate::controller::tests::ready_backend(port, home.path());
         let api = Api::new(port, server.clone(), Some(session));
         (home, server, session, api)
     }

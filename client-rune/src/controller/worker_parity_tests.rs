@@ -28,31 +28,7 @@ impl Owner {
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
         let home = tempfile::tempdir().unwrap();
-        let script = home.path().join("owned-ready-fixture");
-        fs::write(
-            &script,
-            "#!/bin/sh\nprintf 'GENMUBOT_DESKTOP_READY\\n'\ncat >/dev/null\n",
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
-        let server = Arc::new(Server::start(
-            script,
-            port,
-            home.path().to_owned(),
-            home.path().join("backend.log"),
-            "Parity fixture failed".into(),
-        ));
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let session = loop {
-            if let BackendState::Ready(session) = server.state() {
-                break session;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "owned fixture did not become ready"
-            );
-            thread::sleep(Duration::from_millis(5));
-        };
+        let (server, session) = crate::controller::tests::ready_backend(port, home.path());
         let mut api = Api::new(port, server.clone(), Some(session));
         api.csrf = "fixture-csrf-token".into();
         Self {
