@@ -181,10 +181,6 @@ struct PrCards {
 }
 
 impl WidgetState {
-    pub(crate) fn release_cards(&mut self) {
-        self.pr_cards = Default::default();
-    }
-
     pub(crate) fn has_active_preedit(&self) -> bool {
         self.repo_query.preedit().is_some()
             || self.query.iter().any(|edit| edit.preedit().is_some())
@@ -532,12 +528,25 @@ fn shown_kinds(s: &State, main_visible: bool) -> Vec<&'static str> {
     kinds
 }
 
+/// Closing the workbench leaves the detached windows drawing from the same cache.
+#[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
+pub(crate) fn trim_for_background(s: &mut State) {
+    let keep: Vec<_> = shown_kinds(s, false)
+        .into_iter()
+        .flat_map(|kind| paths(s, kind))
+        .collect();
+    s.panel_cache.trim_for_background(&keep);
+    for cards in &mut s.connector_widgets.pr_cards {
+        cards.get_mut().take_if(|c| !keep.contains(&c.path));
+    }
+}
+
 /// Sends every read a widget on screen still lacks.
 pub(crate) fn read(s: &mut State) {
     if !s.ready {
         return;
     }
-    let kinds = shown_kinds(s, true);
+    let kinds = shown_kinds(s, crate::desktop::shown());
     // The open PR card's reads are among them: after the backend comes back they are asked again.
     let card = pull::reading(s);
     let wanted: Vec<String> = kinds
@@ -774,15 +783,14 @@ pub(crate) fn saved_team_settings(s: &mut State, reply: Result<Value, String>) {
 }
 
 /// Reads shown connector widgets again over what they show, without a loading state in between.
-/// Nothing is read while the window is hidden. Returns how soon it wants to run again.
+/// Each pane follows its own window's visibility. Returns how soon it wants to run again.
 pub(crate) fn poll(s: &mut State, now: Instant, visible: bool) -> Option<Duration> {
     let shown = shown_kinds(s, visible);
     if !visible && shown.is_empty() {
         s.connector_widgets.in_view = Default::default();
         return None;
     }
-    // Polling runs on the foreground frame path. Resolve the dock once across all six feeds.
-
+    // Resolve the dock once across all six feeds.
     let mut next = KINDS
         .into_iter()
         .filter_map(|(kind, ..)| poll_one(s, kind, now, shown.contains(&kind), visible))
@@ -972,6 +980,20 @@ fn with_children(mut node: Value, children: Vec<Value>) -> Value {
 /// A row of an app's widget was pressed: a PR, Notion page, or Calendar event opens in its card
 /// here. False for any other row, which then opens its address.
 pub(crate) fn open(s: &mut State, id: &str, row: &Value) -> bool {
+    let handled = open_row(s, id, row);
+    // Detail cards live on the workbench. A rejected stale PR press can also be handled.
+    if handled
+        && matches!(
+            s.panel.as_deref(),
+            Some(pull::CARD | notion::CARD | calendar::CARD)
+        )
+    {
+        super::island_dock::show_workbench(s, id);
+    }
+    handled
+}
+
+fn open_row(s: &mut State, id: &str, row: &Value) -> bool {
     if pull::open(s, id, &row["pull"]) {
         return true;
     }
@@ -1175,11 +1197,23 @@ fn menu_kind(s: &State) -> &'static str {
     }
 }
 
+fn show_workbench(s: &State, kind: &str) {
+    if let Some(id) = s
+        .islands
+        .iter()
+        .find(|item| item["kind"] == kind)
+        .and_then(|item| item["id"].as_str())
+    {
+        super::island_dock::show_workbench(s, id);
+    }
+}
+
 /// The GitHub widget's key: the island it belongs to, where the repository menu hangs.
 pub(super) fn menu_anchor(s: &State) -> Option<String> {
     let kind = menu_kind(s);
     let widget = s.islands.iter().find(|item| item["kind"] == kind)?;
-    Some(format!("island-repositories-{}", widget["id"].as_str()?))
+    let id = widget["id"].as_str()?;
+    (!super::island_dock::detached(s, id)).then(|| format!("island-repositories-{id}"))
 }
 
 /// The header key that opens the repository choices.
@@ -1205,6 +1239,7 @@ fn open_menu(s: &mut State, kind: &str) {
     if team(kind) && !s.hooks.session().is_team_admin(s) {
         return;
     }
+    show_workbench(s, kind);
     s.menu_at = None;
     s.repositories.pr_preview = None;
     s.connector_widgets.repo_query = rune::TextEdit::new("");
@@ -1635,6 +1670,7 @@ fn dev_overview_strip(s: &State, k: &Kit, id: &str, kind: &'static str) -> Optio
         return Some(strip);
     }
 
+    let detached = !s.fixture && super::island_dock::detached(s, id);
     let pr_chip = |bot_id: &str, repo: &str, number: u64, url: String, again: bool| {
         let caption = format!("#{number}");
         let chip = row()
@@ -1664,6 +1700,8 @@ fn dev_overview_strip(s: &State, k: &Kit, id: &str, kind: &'static str) -> Optio
                     !s.connector_widgets.no_card[slot(kind)] && pull::open_link_with(s, &url, kind);
                 if !open_in_card {
                     s.dispatch(Action::OpenUrl(url.clone()));
+                } else if detached {
+                    crate::desktop::return_to_window();
                 }
             });
         // The first PR again under the last, so the turn comes round without a jump.
@@ -1724,6 +1762,9 @@ fn dev_overview_strip(s: &State, k: &Kit, id: &str, kind: &'static str) -> Optio
             );
         bot_btn = bot_btn.on_press(move |s: &mut State| {
             s.select_bot_and_thread(&jump_id, jump_thread.as_deref());
+            if detached {
+                crate::desktop::return_to_window();
+            }
         });
 
         let mut line = row().w_full().min_w(0.0).gap(4.0).center_y().child(bot_btn);
@@ -2372,7 +2413,10 @@ fn calendar(s: &State, k: &Kit, id: &str, kind: &'static str) -> El {
             28.0,
             k,
             !s.ready,
-            move |s: &mut State| calendar::create(s, kind),
+            move |s: &mut State| {
+                show_workbench(s, kind);
+                calendar::create(s, kind)
+            },
         ));
 
     let mut page = col()
@@ -2554,7 +2598,10 @@ fn notion(s: &State, k: &Kit, id: &str, kind: &'static str) -> El {
         28.0,
         k,
         !s.ready,
-        move |s: &mut State| notion::create(s, kind),
+        move |s: &mut State| {
+            show_workbench(s, kind);
+            notion::create(s, kind)
+        },
     ));
     let page = col()
         .gap(10.0)
@@ -2612,7 +2659,7 @@ mod tests {
         assert_eq!(show(&s, 0, "page2"), "Second");
         s.panel_cache["page2"]["projects"][0]["updates"][0]["subject"] = json!("Revised");
         assert_eq!(show(&s, 0, "page2"), "Revised");
-        s.connector_widgets.release_cards();
+        trim_for_background(&mut s);
         assert!(
             s.connector_widgets
                 .pr_cards
@@ -3223,10 +3270,10 @@ mod tests {
         assert!(rt.find("connector-synced-calendar").is_none());
     }
 
-    #[test]
-    fn collapsed_connectors_pause_and_shared_feeds_poll_once_per_scope() {
+    fn shared_calendars() -> State {
         let mut s = State {
             ready: true,
+            fixture: true,
             islands: vec![
                 json!({"id":"first","kind":"calendar"}),
                 json!({"id":"second","kind":"calendar"}),
@@ -3236,6 +3283,12 @@ mod tests {
         };
         s.island_dock.layout.columns =
             vec![vec!["first".into(), "second".into()], vec!["team".into()]];
+        s
+    }
+
+    #[test]
+    fn collapsed_connectors_pause_and_shared_feeds_poll_once_per_scope() {
+        let mut s = shared_calendars();
         assert_eq!(shown_kinds(&s, true), vec!["calendar", "team-calendar"]);
         let start = Instant::now();
         s.connector_widgets.read_at[APP_CALENDAR] = [Some(start); 2];
@@ -3255,6 +3308,47 @@ mod tests {
         );
         assert!(poll(&mut s, now, false).is_none());
         assert_eq!(s.connector_widgets.in_view[APP_CALENDAR], [false, false]);
+    }
+
+    #[test]
+    fn detached_connectors_share_a_feed_while_docked_feeds_sleep() {
+        let size = (1180.0, 800.0);
+        let mut rt = rune::App::new(rune::AppSpec::new(
+            "Workbench",
+            size,
+            shared_calendars,
+            crate::view::view,
+        ))
+        .headless_runtime(size, rune::Env::new(false, 1.0));
+        rt.frame(0.0);
+        rt.update(|s, tx| {
+            super::island_dock::fixture_detach(s, "first", tx);
+            super::island_dock::fixture_detach(s, "second", tx);
+        });
+        rt.frame(0.0);
+        let s = &mut rt.state;
+        assert_eq!(shown_kinds(s, false), ["calendar"]);
+        let team = at("team-calendar", CALENDAR);
+        s.panel_cache.insert(CALENDAR.into(), json!({"events":[]}));
+        s.panel_cache.insert(team.clone(), json!({"events":[]}));
+        trim_for_background(s);
+        assert!(s.panel_cache.contains_key(CALENDAR));
+        assert!(!s.panel_cache.contains_key(&team));
+        let start = Instant::now();
+        s.connector_widgets.read_at[APP_CALENDAR] = [Some(start); 2];
+        s.connector_widgets.reading.clear();
+        s.actions.clear();
+        let now = start + CALENDAR_EVERY;
+        assert_eq!(poll(s, now, false), Some(Duration::ZERO));
+        assert_eq!(poll(s, now, false), Some(CALENDAR_EVERY));
+        assert_eq!(s.actions.len(), 1);
+        assert_eq!(
+            s.connector_widgets.reading,
+            HashSet::from([CALENDAR.to_owned()])
+        );
+        assert_eq!(poll(s, now, true), Some(Duration::ZERO));
+        assert_eq!(s.actions.len(), 2);
+        assert!(s.connector_widgets.reading.contains(&team));
     }
 
     #[test]

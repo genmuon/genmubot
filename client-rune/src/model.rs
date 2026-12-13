@@ -203,12 +203,11 @@ impl PanelCache {
         self.bytes_dirty = false;
     }
 
-    /// Drops large reconstructible panel payloads when the window closes to tray/Dock while
-    /// keeping tiny background-essential keys (tray/edge usage and session identity chrome).
+    /// Keep tray and identity data plus the feeds still displayed in desktop widgets.
     #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
-    pub(crate) fn trim_for_background(&mut self) {
+    pub(crate) fn trim_for_background(&mut self, keep: &[String]) {
         self.entries
-            .retain(|key, _| is_background_essential_panel_key(key));
+            .retain(|key, _| is_background_essential_panel_key(key) || keep.contains(key));
         self.entries.shrink_to_fit();
         self.bytes_dirty = true;
         self.sync_bytes();
@@ -4103,7 +4102,7 @@ mod panel_cache_tests {
         cache.insert("/storage".into(), json!({"blob": "x".repeat(4096)}));
         cache.insert("/bots/b1/bookmarks".into(), json!({"items": [1, 2]}));
 
-        cache.trim_for_background();
+        cache.trim_for_background(&[]);
 
         assert!(cache.contains_key(USAGE_LIMITS));
         assert!(cache.contains_key(&format!("{USAGE_LIMITS}?computer=c1")));

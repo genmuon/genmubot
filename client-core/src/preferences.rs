@@ -16,6 +16,7 @@ const NAVIGATION_KEYS: &[&str] = &[
     "threadOf",
     "foldedGroups",
     "dockLayouts",
+    "desktopWidgets",
     "usageNarrow",
     "selectionBar",
     "drafts",
@@ -336,7 +337,7 @@ mod tests {
         profile
             .save_navigation(
                 &a,
-                &serde_json::json!({"drafts":{"bot":"private-a"},"selected":"bot","selectionBar":["copy","bot:b"],"dockLayouts":{"writing":{"columns":[["bots"]]}}}),
+                &serde_json::json!({"drafts":{"bot":"private-a"},"selected":"bot","selectionBar":["copy","bot:b"],"desktopWidgets":{"timer":{"frame":null}},"dockLayouts":{"writing":{"columns":[["bots"]]}}}),
             )
             .unwrap();
         let loaded = Preferences::load(Some(home.path())).unwrap();
@@ -349,6 +350,10 @@ mod tests {
             loaded.navigation(&a)["dockLayouts"]["writing"]["columns"][0][0],
             "bots"
         );
+        assert!(loaded.navigation(&a)["desktopWidgets"]["timer"].is_object());
+        assert!(crate::workbench_preferences(&loaded.navigation(&a))
+            .get("desktopWidgets")
+            .is_none());
         assert_eq!(loaded.navigation(&b), serde_json::json!({}));
         assert_eq!(loaded.navigation(&other_host), serde_json::json!({}));
         let mut profile = loaded;
@@ -587,7 +592,7 @@ mod tests {
             .is_err());
         profile.save_navigation(&scope, &navigation).unwrap();
         assert!(profile.navigation(&scope).get("composerHeight").is_none());
-        assert_eq!(NAVIGATION_KEYS.len(), 11);
+        assert_eq!(NAVIGATION_KEYS.len(), 12);
     }
 
     #[test]

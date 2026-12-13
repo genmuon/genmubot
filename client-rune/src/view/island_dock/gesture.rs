@@ -207,7 +207,15 @@ pub(super) fn bind(s: &State, element: El, id: &str, shelf: bool) -> El {
             if moved {
                 s.island_dock.dropped = Some(id.clone());
             }
-            if moved && sorting {
+            let [x, y] = drag.window_point();
+            let space = s.island_dock.space.get();
+            if moved
+                && carry.session == s.backend_session
+                && windows::allowed(s, &id)
+                && !contains([0.0, 0.0, space.width * zoom, space.height * zoom], [x, y])
+            {
+                windows::tear_off(s, &id, drag.screen_point(), tx);
+            } else if moved && sorting {
                 move_bookmark(s, &id, offset);
             } else if let Some(destination) = carry.over {
                 match destination {

@@ -693,15 +693,20 @@ fn shown(s: &State) -> Vec<String> {
         .collect()
 }
 
-/// Starts, stops and advances the shown widgets: code, due sources and timers. Returns how
-/// soon it wants to run again. `visible` is false while the window is hidden.
-pub(crate) fn poll(s: &mut State, now: Instant, visible: bool) -> Option<Duration> {
+/// Returns the next wake and whether a widget changed without waiting for a reply.
+pub(crate) fn poll(s: &mut State, now: Instant, main_visible: bool) -> (Option<Duration>, bool) {
     let shown = shown(s);
     let gone: Vec<_> = s
         .widgets
         .live
         .iter()
-        .filter(|(id, live)| !shown.contains(id) && !live.can_pause(s, id))
+        .filter(|(id, live)| {
+            if shown.contains(id) {
+                island(s, id).is_none_or(|item| item["version"] != live.run.version)
+            } else {
+                !live.can_pause(s, id)
+            }
+        })
         .map(|(id, _)| id.clone())
         .collect();
     for id in gone {
@@ -710,27 +715,33 @@ pub(crate) fn poll(s: &mut State, now: Instant, visible: bool) -> Option<Duratio
         s.widgets.clear_hover(&id);
     }
     let mut wake: Option<Instant> = None;
+    let mut changed = false;
     let mut soon = |at: Instant| wake = Some(wake.map_or(at, |w| w.min(at)));
     for id in shown {
+        if !super::island_dock::foreground(s, &id, main_visible) {
+            // Keep the VM, but skip missed ticks and defer new code reads until visible.
+            if let Some(live) = s.widgets.live.get_mut(&id) {
+                for (_, every, at) in &mut live.timers {
+                    if *at <= now {
+                        *at = now + *every;
+                    }
+                }
+            }
+            continue;
+        }
         let Some(item) = island(s, &id).cloned() else {
             continue;
         };
-        let version = item["version"].as_str().unwrap_or_default().to_owned();
-        if s.widgets
-            .live
-            .get(&id)
-            .is_none_or(|live| live.run.version != version)
-        {
+        if !s.widgets.live.contains_key(&id) {
             let serial = RUNS.with(|runs| runs.replace(runs.get() + 1) + 1);
             let run = Run {
                 session: s.widgets.session,
                 serial,
-                version,
+                version: item["version"].as_str().unwrap_or_default().to_owned(),
             };
             s.widgets.clear_hover(&id);
             s.widgets.live.insert(id.clone(), Live::new(run, &item));
         }
-        let visible = super::island_dock::foreground(s, &id, visible);
         let live = s.widgets.live.get_mut(&id).expect("shown run");
         if live.widget.is_none()
             && !live.loading
@@ -747,20 +758,12 @@ pub(crate) fn poll(s: &mut State, now: Instant, visible: bool) -> Option<Duratio
         if live.widget.is_none() {
             continue;
         }
-        if !visible {
-            // A hidden window gets no ticks, and none are made up when it shows again.
-            for (_, every, at) in &mut live.timers {
-                if *at <= now {
-                    *at = now + *every;
-                }
-            }
-            continue;
-        }
         let item_bot_id = item["bot_id"].as_str().map(str::to_owned);
         if live.bot_id != item_bot_id {
             live.bot_id = item_bot_id;
             live.set(json!({ "bot_id": live.bot_id }));
             live.render();
+            changed = true;
         }
         if let Some(server_dv) = item.get("data_version").and_then(Value::as_str) {
             if server_dv == live.data_version {
@@ -828,6 +831,7 @@ pub(crate) fn poll(s: &mut State, now: Instant, visible: bool) -> Option<Duratio
                 .and_then(|live| live.widget.as_ref())
                 .map(|w| w.tick(timer));
             apply(s, &id, effects, now, false);
+            changed = true;
         }
         if let Some(live) = s.widgets.live.get(&id) {
             for (_, _, at) in &live.timers {
@@ -837,7 +841,8 @@ pub(crate) fn poll(s: &mut State, now: Instant, visible: bool) -> Option<Duratio
     }
     let wanted: Vec<_> = s.widgets.wanted.borrow_mut().drain().collect();
     for (id, run, url) in wanted {
-        if current(s, &id, &run)
+        if super::island_dock::foreground(s, &id, main_visible)
+            && current(s, &id, &run)
             && let Some(live) = s.widgets.live.get_mut(&id)
             && live.allows_url(&url)
             && live.record_fetch(url.clone())
@@ -849,7 +854,7 @@ pub(crate) fn poll(s: &mut State, now: Instant, visible: bool) -> Option<Duratio
             });
         }
     }
-    wake.map(|at| at.saturating_duration_since(now))
+    (wake.map(|at| at.saturating_duration_since(now)), changed)
 }
 
 fn approved(item: &Value) -> bool {
@@ -1303,14 +1308,11 @@ pub fn pump(s: &mut State, tx: &mut rune::Tx) -> bool {
     // A phone draws only while it is in front.
     let visible = cfg!(any(target_os = "ios", target_os = "android")) || crate::desktop::visible();
     let now = Instant::now();
-    let wake = match (
-        poll(s, now, visible),
-        super::connector_widget::poll(s, now, visible),
-    ) {
+    let (wake, mut changed) = poll(s, now, visible);
+    let wake = match (wake, super::connector_widget::poll(s, now, visible)) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
-    let mut changed = false;
     DONE.with(|(send, receive)| {
         for job in std::mem::take(&mut s.widgets.jobs) {
             if !matches!(job, Job::Keep { .. }) && !current(s, job.island(), job.run_scope()) {
@@ -1330,12 +1332,16 @@ pub fn pump(s: &mut State, tx: &mut rune::Tx) -> bool {
             });
         }
         let answers: Vec<_> = receive.borrow().try_iter().collect();
-        changed = !answers.is_empty();
+        changed |= !answers.is_empty();
         for (job, result) in answers {
             finish(s, job, result);
         }
     });
-    let busy = s.widgets.live.values().any(Live::busy)
+    let busy = s
+        .widgets
+        .live
+        .iter()
+        .any(|(id, live)| live.busy() && super::island_dock::foreground(s, id, visible))
         || !s.widgets.saves.is_empty()
         || !s.widgets.jobs.is_empty();
     let wake = match (wake, busy) {

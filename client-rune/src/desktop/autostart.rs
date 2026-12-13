@@ -1,12 +1,13 @@
 //! Per-profile, current-user login startup. Construction and inspection never register a job.
 //!
-//! `explicit_user_set_enabled` is deliberately the only system write entry point. Call it only
-//! in response to the user's settings action, never while loading persisted preferences.
+//! Only an explicit user choice can create a registration. An existing registration may
+//! follow an upgraded executable after checking that it still belongs to this profile.
 //! macOS uses a LaunchAgent for the next login (it does not bootstrap or launch it immediately).
-//! Windows uses HKCU Run only. No shell, AppleScript, administrator hive, or process launch is used.
+//! Linux uses a per-user XDG desktop entry. Windows uses HKCU Run only.
+//! No shell, AppleScript, administrator hive, or process launch is used.
 
 use std::path::Path;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::path::PathBuf;
 
 pub const HOME_ARG: &str = "--rune-home";
@@ -18,8 +19,8 @@ const MAX_REGISTRATION_BYTES: usize = 64 * 1024;
 /// Disabled by default in fixtures and unsupported platforms. It owns no external resources.
 pub struct Autostart {
     registration: Option<Registration>,
-    #[cfg(target_os = "macos")]
-    user_home: Option<PathBuf>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    config_dir: Option<PathBuf>,
 }
 
 struct Registration {
@@ -34,26 +35,25 @@ impl Autostart {
     pub fn disabled() -> Self {
         Self {
             registration: None,
-            #[cfg(target_os = "macos")]
-            user_home: None,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            config_dir: None,
         }
     }
 
     /// Capture the explicitly selected profile and port, without registering or launching anything.
     pub fn with_port(profile: &Path, executable: &Path, port: u16) -> Result<Self, String> {
-        // Linux has no tray to start into, so no login item either: Settings shows no switch.
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         {
             let _ = (profile, executable, port);
             Ok(Self::disabled())
         }
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         {
             let registration = Registration::from_paths(profile, executable, port)?;
             Ok(Self {
                 registration: Some(registration),
-                #[cfg(target_os = "macos")]
-                user_home: Some(mac::user_home()?),
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                config_dir: Some(files::config_dir()?),
             })
         }
     }
@@ -69,15 +69,15 @@ impl Autostart {
         let Some(registration) = &self.registration else {
             return Ok(false);
         };
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
-            mac::is_enabled(self.user_home.as_deref().unwrap(), registration)
+            files::is_enabled(self.config_dir.as_deref().unwrap(), registration)
         }
         #[cfg(target_os = "windows")]
         {
             windows::is_enabled(registration)
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         {
             let _ = registration;
             Ok(false)
@@ -95,15 +95,15 @@ impl Autostart {
                 Ok(())
             };
         };
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
-            mac::set_enabled(self.user_home.as_deref().unwrap(), registration, enabled)
+            files::set_enabled(self.config_dir.as_deref().unwrap(), registration, enabled)
         }
         #[cfg(target_os = "windows")]
         {
             windows::set_enabled(registration, enabled)
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         {
             let _ = (registration, enabled);
             Err("当前系统尚不支持开机启动。".into())
@@ -287,28 +287,52 @@ fn parse_windows_command(command: &str) -> Option<Vec<String>> {
     }
 }
 
-#[cfg(target_os = "macos")]
-mod mac {
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+mod linux;
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod files {
+    #[cfg(target_os = "linux")]
+    use super::linux::{entry_bytes, owns_entry};
     use super::*;
     use std::{
         fs::{self, File, OpenOptions},
         io::{Read, Write},
-        os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+        os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
         sync::atomic::{AtomicU64, Ordering},
     };
 
     static TEMP_ID: AtomicU64 = AtomicU64::new(0);
+    #[cfg(target_os = "macos")]
     const PROFILE_KEY: &str = "GenmubotRuneProfile";
+    #[cfg(target_os = "macos")]
     const VERSION_KEY: &str = "GenmubotRuneAutostartVersion";
 
-    pub(super) fn user_home() -> Result<PathBuf, String> {
+    #[cfg(target_os = "macos")]
+    const LOGIN_DIR: &str = "LaunchAgents";
+    #[cfg(target_os = "linux")]
+    const LOGIN_DIR: &str = "autostart";
+
+    pub(super) fn config_dir() -> Result<PathBuf, String> {
+        #[cfg(target_os = "linux")]
+        if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+        {
+            // Drop trailing slashes before checking the directory itself for symlinks.
+            return Ok(dir.components().collect());
+        }
         let path = std::env::var_os("HOME")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
             .ok_or("无法确认当前用户的登录目录。")?;
         let home = path.canonicalize().map_err(|e| e.to_string())?;
         check_directory(&home)?;
-        Ok(home)
+        Ok(home.join(if cfg!(target_os = "macos") {
+            "Library"
+        } else {
+            ".config"
+        }))
     }
 
     fn check_directory(path: &Path) -> Result<(), String> {
@@ -324,35 +348,37 @@ mod mac {
         Ok(())
     }
 
-    fn agent_directory(home: &Path, create: bool) -> Result<Option<PathBuf>, String> {
-        check_directory(home)?;
-        let mut directory = home.to_path_buf();
-        for component in ["Library", "LaunchAgents"] {
-            directory.push(component);
-            match fs::symlink_metadata(&directory) {
-                Ok(_) => check_directory(&directory)?,
+    fn agent_directory(config: &Path, create: bool) -> Result<Option<PathBuf>, String> {
+        #[cfg(target_os = "macos")]
+        check_directory(config.parent().unwrap())?;
+        let directory = config.join(LOGIN_DIR);
+        for path in [config, &directory] {
+            match fs::symlink_metadata(path) {
+                Ok(_) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     if !create {
                         return Ok(None);
                     }
-                    match fs::create_dir(&directory) {
-                        Ok(()) => {
-                            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
-                                .map_err(|e| e.to_string())?
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                        Err(error) => return Err(error.to_string()),
-                    }
-                    check_directory(&directory)?;
+                    fs::DirBuilder::new()
+                        .recursive(true)
+                        .mode(0o700)
+                        .create(path)
+                        .map_err(|e| e.to_string())?;
                 }
                 Err(error) => return Err(error.to_string()),
             }
+            check_directory(path)?;
         }
         Ok(Some(directory))
     }
 
     fn agent_path(directory: &Path, registration: &Registration) -> PathBuf {
-        directory.join(format!("{}.plist", registration.identity))
+        let extension = if cfg!(target_os = "macos") {
+            "plist"
+        } else {
+            "desktop"
+        };
+        directory.join(format!("{}.{extension}", registration.identity))
     }
 
     fn read_owned(path: &Path, registration: &Registration) -> Result<Option<Vec<u8>>, String> {
@@ -380,7 +406,7 @@ mod mac {
             .take(MAX_REGISTRATION_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(|e| e.to_string())?;
-        if bytes.len() > MAX_REGISTRATION_BYTES || !owns_plist(&bytes, registration) {
+        if bytes.len() > MAX_REGISTRATION_BYTES || !owns_entry(&bytes, registration) {
             return Err(genmubot_client_core::i18n::t(
                 "已有的登录项不属于这份 Genmubot 资料，未做修改。",
                 &[],
@@ -389,7 +415,8 @@ mod mac {
         Ok(Some(bytes))
     }
 
-    fn owns_plist(bytes: &[u8], registration: &Registration) -> bool {
+    #[cfg(target_os = "macos")]
+    fn owns_entry(bytes: &[u8], registration: &Registration) -> bool {
         let Ok(value) = plist::Value::from_reader_xml(bytes) else {
             return false;
         };
@@ -418,7 +445,8 @@ mod mac {
             && args.is_some_and(|args| registration.owns_arguments(&args))
     }
 
-    fn plist_bytes(registration: &Registration) -> Result<Vec<u8>, String> {
+    #[cfg(target_os = "macos")]
+    fn entry_bytes(registration: &Registration) -> Result<Vec<u8>, String> {
         let mut dict = plist::Dictionary::new();
         dict.insert("Label".into(), registration.identity.clone().into());
         dict.insert(PROFILE_KEY.into(), registration.profile.clone().into());
@@ -441,19 +469,19 @@ mod mac {
         Ok(bytes)
     }
 
-    pub(super) fn is_enabled(home: &Path, registration: &Registration) -> Result<bool, String> {
-        let Some(directory) = agent_directory(home, false)? else {
+    pub(super) fn is_enabled(config: &Path, registration: &Registration) -> Result<bool, String> {
+        let Some(directory) = agent_directory(config, false)? else {
             return Ok(false);
         };
         Ok(read_owned(&agent_path(&directory, registration), registration)?.is_some())
     }
 
     pub(super) fn set_enabled(
-        home: &Path,
+        config: &Path,
         registration: &Registration,
         enabled: bool,
     ) -> Result<(), String> {
-        let Some(directory) = agent_directory(home, enabled)? else {
+        let Some(directory) = agent_directory(config, enabled)? else {
             return Ok(());
         };
         let path = agent_path(&directory, registration);
@@ -467,7 +495,7 @@ mod mac {
             }
             return Ok(());
         }
-        let bytes = plist_bytes(registration)?;
+        let bytes = entry_bytes(registration)?;
         if existing.as_deref() == Some(bytes.as_slice()) {
             return Ok(());
         }
@@ -512,81 +540,68 @@ mod mac {
     mod tests {
         use super::*;
 
-        struct TempHome(PathBuf);
-
-        impl TempHome {
-            fn new() -> Self {
-                // This is not the real HOME or a launchd-watched directory. These fixtures
-                // exercise the file adapter without creating an OS login registration.
-                let path = std::env::temp_dir().join(format!(
-                    "genmubot-autostart-{}-{}",
-                    std::process::id(),
-                    TEMP_ID.fetch_add(1, Ordering::Relaxed)
-                ));
-                fs::create_dir(&path).unwrap();
-                fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-                Self(path.canonicalize().unwrap())
-            }
-        }
-
-        impl Drop for TempHome {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-
         #[test]
         fn temporary_file_adapter_registers_upgrades_and_removes_only_owned_profile() {
-            let home = TempHome::new();
+            let home = tempfile::tempdir().unwrap();
+            let config = home.path().join("config");
             let original = Registration::from_validated(
                 "/tmp/isolated & 资料".into(),
                 "/tmp/old-app".into(),
                 52801,
             );
-            assert!(!is_enabled(&home.0, &original).unwrap());
-            assert!(!home.0.join("Library").exists());
-            set_enabled(&home.0, &original, true).unwrap();
-            assert!(is_enabled(&home.0, &original).unwrap());
+            assert!(!is_enabled(&config, &original).unwrap());
+            assert!(!config.exists());
+            set_enabled(&config, &original, true).unwrap();
+            assert!(is_enabled(&config, &original).unwrap());
             let upgraded = Registration::from_validated(
                 original.profile.clone(),
                 "/tmp/new-app".into(),
                 52802,
             );
-            set_enabled(&home.0, &upgraded, true).unwrap();
-            let path = agent_path(&home.0.join("Library/LaunchAgents"), &upgraded);
-            assert_eq!(fs::read(&path).unwrap(), plist_bytes(&upgraded).unwrap());
-            let unrelated = path.parent().unwrap().join("unrelated.plist");
+            set_enabled(&config, &upgraded, true).unwrap();
+            let path = agent_path(&config.join(LOGIN_DIR), &upgraded);
+            assert_eq!(fs::read(&path).unwrap(), entry_bytes(&upgraded).unwrap());
+            #[cfg(target_os = "linux")]
+            assert_eq!(
+                path,
+                config
+                    .join("autostart")
+                    .join(format!("{}.desktop", upgraded.identity))
+            );
+            let unrelated = path.with_file_name("unrelated");
             fs::write(&unrelated, b"other application").unwrap();
-            set_enabled(&home.0, &upgraded, false).unwrap();
+            set_enabled(&config, &upgraded, false).unwrap();
             assert!(!path.exists());
             assert_eq!(fs::read(unrelated).unwrap(), b"other application");
-            set_enabled(&home.0, &upgraded, false).unwrap();
+            set_enabled(&config, &upgraded, false).unwrap();
         }
 
         #[test]
         fn temporary_file_adapter_refuses_directory_symlink_file_hardlink_and_foreign_data() {
             use std::os::unix::fs::symlink;
-            let home = TempHome::new();
-            let outside = TempHome::new();
+            let home = tempfile::tempdir().unwrap();
+            let config = home.path().join("config");
+            let outside = tempfile::tempdir().unwrap();
             let registration =
                 Registration::from_validated("/tmp/isolated".into(), "/tmp/Genmubot".into(), 52801);
-            symlink(&outside.0, home.0.join("Library")).unwrap();
-            assert!(set_enabled(&home.0, &registration, true).is_err());
-            assert!(!outside.0.join("LaunchAgents").exists());
-            fs::remove_file(home.0.join("Library")).unwrap();
-            set_enabled(&home.0, &registration, true).unwrap();
-            let path = agent_path(&home.0.join("Library/LaunchAgents"), &registration);
-            let link = outside.0.join("shared.plist");
+            symlink(outside.path(), &config).unwrap();
+            assert!(set_enabled(&config, &registration, true).is_err());
+            assert!(!outside.path().join(LOGIN_DIR).exists());
+            fs::remove_file(&config).unwrap();
+            set_enabled(&config, &registration, true).unwrap();
+            let path = agent_path(&config.join(LOGIN_DIR), &registration);
+            let link = outside.path().join("shared");
             fs::hard_link(&path, &link).unwrap();
-            assert!(set_enabled(&home.0, &registration, false).is_err());
+            assert!(set_enabled(&config, &registration, false).is_err());
             assert!(path.exists());
             fs::remove_file(link).unwrap();
             fs::write(&path, b"unrelated registration").unwrap();
-            assert!(set_enabled(&home.0, &registration, false).is_err());
-            assert!(set_enabled(&home.0, &registration, true).is_err());
+            assert!(set_enabled(&config, &registration, false).is_err());
+            assert!(set_enabled(&config, &registration, true).is_err());
             assert_eq!(fs::read(path).unwrap(), b"unrelated registration");
         }
 
+        #[cfg(target_os = "macos")]
         #[test]
         fn plist_escapes_paths_and_accepts_our_upgraded_executable() {
             let original = Registration::from_validated(
@@ -594,27 +609,28 @@ mod mac {
                 "/Applications/Genmu & <old>/Genmubot".into(),
                 52801,
             );
-            let bytes = plist_bytes(&original).unwrap();
+            let bytes = entry_bytes(&original).unwrap();
             let text = std::str::from_utf8(&bytes).unwrap();
             assert!(text.contains("&amp;"));
             assert!(text.contains("&lt;"));
-            assert!(owns_plist(&bytes, &original));
+            assert!(owns_entry(&bytes, &original));
             let upgraded = Registration::from_validated(
                 original.profile.clone(),
                 "/Applications/Genmubot.app/Contents/MacOS/Genmubot".into(),
                 52802,
             );
-            assert!(owns_plist(&bytes, &upgraded));
+            assert!(owns_entry(&bytes, &upgraded));
             let other =
                 Registration::from_validated("/tmp/other".into(), upgraded.executable, 52802);
-            assert!(!owns_plist(&bytes, &other));
+            assert!(!owns_entry(&bytes, &other));
         }
 
+        #[cfg(target_os = "macos")]
         #[test]
         fn plist_rejects_extra_launch_keys_and_command_arguments() {
             let registration =
                 Registration::from_validated("/tmp/isolated".into(), "/tmp/Genmubot".into(), 52801);
-            let bytes = plist_bytes(&registration).unwrap();
+            let bytes = entry_bytes(&registration).unwrap();
             let mut value = plist::Value::from_reader_xml(bytes.as_slice()).unwrap();
             value
                 .as_dictionary_mut()
@@ -622,7 +638,7 @@ mod mac {
                 .insert("Program".into(), "/bin/sh".into());
             let mut altered = vec![];
             value.to_writer_xml(&mut altered).unwrap();
-            assert!(!owns_plist(&altered, &registration));
+            assert!(!owns_entry(&altered, &registration));
             value.as_dictionary_mut().unwrap().remove("Program");
             value
                 .as_dictionary_mut()
@@ -634,8 +650,8 @@ mod mac {
                 .push("--unexpected-command".into());
             altered.clear();
             value.to_writer_xml(&mut altered).unwrap();
-            assert!(!owns_plist(&altered, &registration));
-            assert!(!owns_plist(b"not a plist", &registration));
+            assert!(!owns_entry(&altered, &registration));
+            assert!(!owns_entry(b"not a plist", &registration));
         }
     }
 }

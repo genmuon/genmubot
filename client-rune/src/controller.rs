@@ -991,7 +991,7 @@ fn saved(state: &State) -> Value {
             && v.chars().count() <= 24_000
             && !crate::composition::protected_chat_text(v)
     });
-    json!({"selected":state.selected,"selectionCleared":state.selection_explicitly_cleared,"threadOf":state.thread_of,"drafts":drafts,"composerHeight":state.composer_height,"pending":state.pending,"islandOrder":state.island_dock.order,"foldedGroups":state.folded_groups,"dockColumns":state.island_dock.layout.columns,"dockLayouts":state.island_dock.layouts,"dockPanel":state.island_dock.panel,"dockSecondWidth":state.island_dock.layout.second,"dockHeights":state.island_dock.layout.heights,"projectUpdateRepos":state.repositories.chosen,"projectUpdateCount":state.repositories.pr_count,"theme":if state.dark {"dark"}else{"light"},"language":state.language,"developerMode":if state.developer {"on"}else{"off"},"glassMode":state.glass_mode,"glassColors":state.glass_colors,"glassSolid":state.glass_solid,"glassClay":state.glass_clay,"glassTint":state.glass_tint,"fontSize":state.font_size,"uiSize":state.ui_size,"avatarsOwner":state.avatars_owner,"ownerBar":state.owner_bar,"usageEdgeHidden":state.usage_edge_hidden,"selectionBar":state.selection_bar,"usageNarrow":!state.usage.wide,"avatarsBot":state.avatars_bot,"notify":if state.notify {"on"}else{"off"},"notificationPreview":state.notification_preview,"send":state.send_key,"themeMode":state.theme_mode,"downloadFolder":state.download_folder})
+    json!({"selected":state.selected,"selectionCleared":state.selection_explicitly_cleared,"threadOf":state.thread_of,"drafts":drafts,"composerHeight":state.composer_height,"pending":state.pending,"islandOrder":state.island_dock.order,"foldedGroups":state.folded_groups,"dockColumns":state.island_dock.layout.columns,"dockLayouts":state.island_dock.layouts,"desktopWidgets":state.island_dock.windows,"dockPanel":state.island_dock.panel,"dockSecondWidth":state.island_dock.layout.second,"dockHeights":state.island_dock.layout.heights,"projectUpdateRepos":state.repositories.chosen,"projectUpdateCount":state.repositories.pr_count,"theme":if state.dark {"dark"}else{"light"},"language":state.language,"developerMode":if state.developer {"on"}else{"off"},"glassMode":state.glass_mode,"glassColors":state.glass_colors,"glassSolid":state.glass_solid,"glassClay":state.glass_clay,"glassTint":state.glass_tint,"fontSize":state.font_size,"uiSize":state.ui_size,"avatarsOwner":state.avatars_owner,"ownerBar":state.owner_bar,"usageEdgeHidden":state.usage_edge_hidden,"selectionBar":state.selection_bar,"usageNarrow":!state.usage.wide,"avatarsBot":state.avatars_bot,"notify":if state.notify {"on"}else{"off"},"notificationPreview":state.notification_preview,"send":state.send_key,"themeMode":state.theme_mode,"downloadFolder":state.download_folder})
 }
 
 /// The look this device last drew, for screens shown before the primary answers (the startup
@@ -1514,7 +1514,11 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             } else {
                 // A reconnect may read an older on-disk snapshot than the current
                 // editor. Keep the live drafts, including the selected composer.
-                value["drafts"] = saved(state)["drafts"].clone();
+                let current = saved(state);
+                value["drafts"] = current["drafts"].clone();
+                if bridge.preferences_loaded {
+                    value["desktopWidgets"] = current["desktopWidgets"].clone();
+                }
             }
             bridge.workbench = Some(workbench);
             bridge.preferences_loaded = true;
@@ -2511,6 +2515,7 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
     }
     if bridge.preferences_loaded {
+        changed |= crate::view::island_dock::poll_windows(state, tx);
         let (non_draft_fp, composer_fp) = preferences_fingerprint(state);
         let revision = state.mail.draft_revision();
         let non_draft_changed = bridge
@@ -5548,6 +5553,7 @@ fn apply_preferences(state: &mut State, session: u32, value: Value) -> bool {
     }
     apply_shared_preferences(state, &shared);
     state.island_dock.restore_layouts(&value["dockLayouts"]);
+    state.island_dock.restore_windows(&value["desktopWidgets"]);
     state.drafts = value["drafts"]
         .as_object()
         .map(|m| {

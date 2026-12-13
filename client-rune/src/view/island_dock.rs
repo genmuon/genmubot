@@ -12,6 +12,12 @@ mod layout;
 mod prompts;
 mod resize;
 mod windows;
+pub(crate) use windows::poll_windows;
+
+#[cfg(test)]
+pub(crate) fn fixture_detach(s: &mut State, id: &str, tx: &mut rune::Tx) {
+    windows::open(s, id, tx);
+}
 use super::space::BOOKMARK as SPACE;
 pub(crate) use layout::Layout;
 pub(super) use layout::{BOT, PANEL_FLOOR, PANEL_GAP};
@@ -53,7 +59,9 @@ pub(crate) struct DockState {
     pub(crate) layouts_revision: u64,
     collapsed: bool,
     visits: HashMap<String, u32>,
-    windows: HashMap<String, rune::WindowHandle>,
+    pub(crate) windows: BTreeMap<String, windows::WidgetWindow>,
+    restore_pending: bool,
+    placement_due: Option<std::time::Instant>,
     pub panel: PanelBox,
     pub feedback: HashMap<String, Feedback>,
     space: Cell<Space>,
@@ -214,7 +222,7 @@ fn columns(s: &State) -> Vec<Vec<&str>> {
     }
     let mut columns = s.island_dock.layout.shown(
         space,
-        |id| !s.island_dock.windows.contains_key(id) && visible_pane(s, id),
+        |id| s.island_dock.window(id).is_none() && visible_pane(s, id),
         |id| s.island_dock.visits.get(id).copied().unwrap_or_default(),
     );
     if columns.is_empty() && (space.narrow || !s.ready) {
@@ -420,16 +428,21 @@ pub(super) fn show_space(s: &mut State) {
 }
 
 pub(super) fn detached(s: &State, id: &str) -> bool {
-    s.island_dock.windows.contains_key(id) && windows::allowed(s, id)
+    s.island_dock.window(id).is_some() && windows::allowed(s, id)
+}
+
+/// Menus and detail dialogs belong to the workbench, even when their button
+/// is in a separate window.
+pub(super) fn show_workbench(s: &State, id: &str) {
+    if !s.fixture && detached(s, id) {
+        crate::desktop::return_to_window();
+    }
 }
 
 pub(super) fn foreground(s: &State, id: &str, main_visible: bool) -> bool {
-    s.island_dock
-        .windows
-        .get(id)
-        .map_or(main_visible, |window| {
-            !window.is_closed() && window.is_minimized() != Some(true)
-        })
+    s.island_dock.window(id).map_or(main_visible, |window| {
+        !window.is_closed() && window.is_minimized() != Some(true)
+    })
 }
 
 pub(crate) fn is_shown(s: &State, id: &str) -> bool {
@@ -450,9 +463,7 @@ pub(super) fn open_new_widget(s: &mut State) {
 }
 
 pub(super) fn minimize(s: &mut State, id: &str) {
-    if let Some(window) = s.island_dock.windows.remove(id) {
-        window.close();
-    }
+    s.island_dock.remove_window(id);
     if s.mail.current.as_deref() == Some(id) {
         s.mail.cancel_assistant();
     }
@@ -475,7 +486,7 @@ pub(crate) fn covers_content(s: &State) -> bool {
 
 pub(super) fn drag_header(s: &State, header: El, id: &str) -> El {
     if detached(s, id) {
-        return header;
+        return windows::drag_header(header, id);
     }
     let header = if !narrow(s) && windows::allowed(s, id) {
         let target = id.to_owned();
@@ -511,7 +522,7 @@ pub(super) fn shown_ids(s: &State) -> Vec<String> {
             s.island_dock
                 .windows
                 .keys()
-                .filter(|id| windows::allowed(s, id))
+                .filter(|id| detached(s, id))
                 .cloned(),
         )
         .collect()
@@ -644,8 +655,7 @@ pub(crate) fn show(s: &mut State, id: &str) {
     close_popup(s);
     if let Some(window) = s
         .island_dock
-        .windows
-        .get(id)
+        .window(id)
         .filter(|w| !w.is_closed() && windows::allowed(s, id))
     {
         window.focus();
@@ -707,7 +717,10 @@ pub(crate) fn sync(s: &mut State) {
     }
     super::connector_widget::read(s);
     if s.ready && s.mail.session.is_some() && s.panel.as_deref() != Some("mail") {
-        let shown = shown_ids(s);
+        let mut shown = shown_ids(s);
+        if !crate::desktop::shown() {
+            shown.retain(|id| foreground(s, id, false));
+        }
         for id in &shown {
             if s.mail.current.as_ref() != Some(id) && s.mail.boxes.contains_key(id) {
                 s.mail.refresh_changed(id);
@@ -801,6 +814,7 @@ fn open_menu(s: &mut State, id: &str, at: Option<rune::PointerPress>) {
 
 /// The open widget header's `⋯` overflow menu: exposes Pin, Rename, Change Icon, Ask, Clear, Delete.
 pub(super) fn open_header_menu(s: &mut State, id: &str) {
+    show_workbench(s, id);
     if s.panel.as_deref() == Some(MENU)
         && matches!(
             &s.island_dock.popup,
@@ -828,7 +842,11 @@ pub(super) fn open_header_menu(s: &mut State, id: &str) {
         });
         s.panel = Some(MENU.into());
         let anchor = format!("island-more-{id}");
-        s.menu_at = s.motion.anchor(&anchor).map(|[x, y, w, h]| [x + w, y + h]);
+        s.menu_at = if detached(s, id) {
+            None
+        } else {
+            s.motion.anchor(&anchor).map(|[x, y, w, h]| [x + w, y + h])
+        };
     }
 }
 
@@ -988,6 +1006,7 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
 /// The open widget's own Delete: the same confirmation as its
 /// bookmark menu.
 pub(super) fn open_delete(s: &mut State, id: &str) {
+    show_workbench(s, id);
     manage(s, id);
     edit(s, id, Menu::Delete);
 }
@@ -1502,6 +1521,7 @@ fn begin_edit(s: &mut State, id: &str) {
 }
 
 pub(super) fn open_ask(s: &mut State, id: &str) {
+    show_workbench(s, id);
     if super::quota::frozen(s, id) {
         return super::quota::open_upgrade(s);
     }
