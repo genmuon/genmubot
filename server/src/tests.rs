@@ -455,6 +455,11 @@ fn completion_and_its_event_are_atomic_and_never_overwrite_stop() {
         Some(("completed", None))
     );
     assert_eq!(task(&c, "t").unwrap()["status"], "completed");
+    // A worker may retry its terminal receipt after losing the acknowledgement.
+    for receipt in [Ok(()), Err("late error".to_owned())] {
+        assert_eq!(finish_task(&a, &c, "t", receipt).unwrap(), None);
+        assert_eq!(task(&c, "t").unwrap()["status"], "completed");
+    }
     c.execute("UPDATE tasks SET status='stopped' WHERE id='t'", [])
         .unwrap();
     assert_eq!(finish_task(&a, &c, "t", Ok(())).unwrap(), None);
