@@ -137,6 +137,14 @@ fn queue_reflows_in_place_only_after_a_confirmed_change_in_this_chat() {
                 y + h
             };
             let base = bottom(&rt);
+            let check_rule = |rt: &rune::Runtime<State>, task: &str| {
+                let [x, y, w, h] = rt.presented(&format!("queued-{task}")).unwrap().0;
+                let rule = rt.presented(&format!("queue-rule-{task}")).unwrap().0;
+                assert_eq!(rule, [x, y + h - 1.0, w, 1.0]);
+            };
+            for task in ["one", "two", "three"] {
+                check_rule(&rt, task);
+            }
             let top = rt.presented("queued-one").unwrap().0[1];
             let last = rt.presented("queued-three").unwrap().0;
             rt.update(|s, tx| {
@@ -159,6 +167,9 @@ fn queue_reflows_in_place_only_after_a_confirmed_change_in_this_chat() {
             rt.settle_all();
             rt.frame(0.0);
             let end = rt.presented("queued-one").unwrap().0[1];
+            check_rule(&rt, "one");
+            check_rule(&rt, "three");
+            assert!(rt.presented("queue-rule-two").is_none());
             assert!(end > top);
             if reduced {
                 assert_eq!(during, end);
@@ -192,6 +203,7 @@ fn queue_reflows_in_place_only_after_a_confirmed_change_in_this_chat() {
             rt.settle_all();
             rt.frame(0.0);
             assert_eq!(rt.presented("queued-one").unwrap().0[1], top);
+            check_rule(&rt, "four");
             rt.update(|s, tx| {
                 tx.instant();
                 assert!(apply_chat(s, 0, "alpha".into(), None, snapshot(&[]), tx));
@@ -201,6 +213,7 @@ fn queue_reflows_in_place_only_after_a_confirmed_change_in_this_chat() {
             rt.settle_all();
             rt.frame(0.0);
             assert_eq!(rt.state.composer.text, "Draft");
+            assert!(rt.presented("queue-rule-four").is_none());
             // A short draft returns to its one-line layout when the last row
             // leaves, keeping the bottom edge against the same margin.
             assert!(rt.presented("composer-input").unwrap().0[3] < input[3]);

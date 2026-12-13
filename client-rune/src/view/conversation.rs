@@ -418,8 +418,9 @@ fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
     let disabled = !s.ready || s.busy || s.chat_loading;
     let look = super::icon_key::Look::default().disabled(disabled);
     let size = if narrow { 36.0 } else { 26.0 };
-    let list_height = (size + 4.0) * messages.len().min(3) as f32 - 4.0;
-    let mut list = col().w_full().gap(4.0);
+    let row_height = if narrow { 40.0 } else { 32.0 };
+    let list_height = row_height * messages.len().min(3) as f32;
+    let mut list = col().w_full();
     for message in messages {
         let task = &message.task;
         let expected = &message.text;
@@ -481,6 +482,7 @@ fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
         list = list.child(
             row()
                 .key(format!("queued-{task}"))
+                .h(row_height)
                 .transition(rune::Transition::asymmetric(
                     rune::Transition::offset(0.0, 6.0).combined(rune::Transition::opacity()),
                     rune::Transition::offset(8.0, 0.0),
@@ -501,7 +503,14 @@ fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
                 )
                 .children(promote)
                 .child(edit)
-                .child(cancel),
+                .child(cancel)
+                // The last rule separates the queue from the draft. Each rule moves with its row.
+                .child(
+                    crate::theme::hairline(k)
+                        .key(format!("queue-rule-{task}"))
+                        .pin(Some(0.0), None, Some(0.0), Some(0.0))
+                        .a11y_hidden(),
+                ),
         );
     }
     // A message sent while the Bot waits on an approval card queues instead of cutting it short.
