@@ -741,6 +741,28 @@ fn the_github_widget_keeps_its_repository_choices_in_a_menu_off_the_page() {
 }
 
 #[test]
+fn github_widget_picker_fits_five_repositories_without_widening_on_selection() {
+    let mut rt = open_rt((1180.0, 800.0), fixtures::github_repositories);
+    settle_rt(&mut rt);
+    let [_, _, w, h] = rect(&rt, "menu-list");
+    assert!(w <= 212.0 && h <= 200.0, "picker size {w} × {h}");
+    let item = "repository-genmuon/rune-themes";
+    let label = rect(&rt, item);
+    assert_eq!(label[3], 24.0);
+    rt.tap_key(item);
+    settle_rt(&mut rt);
+    assert!(
+        rt.state
+            .repositories
+            .chosen
+            .iter()
+            .any(|repo| repo == "genmuon/rune-themes")
+    );
+    assert_eq!(rect(&rt, "menu-list")[2], w);
+    assert_eq!(rect(&rt, "repository-pr-count")[2], w - 24.0);
+}
+
+#[test]
 fn github_widget_can_pick_and_filter_the_last_of_a_thousand_repositories() {
     let mut s = state();
     s.ready = true;
@@ -776,6 +798,18 @@ fn github_widget_can_pick_and_filter_the_last_of_a_thousand_repositories() {
         rt.state.repositories.chosen,
         ["org/app-0999", "org/app-0000"]
     );
+    // Switching between a long list and filtered results keeps the sheet's touch target.
+    rt.set_viewport((390.0, 750.0), 1.0);
+    settle_rt(&mut rt);
+    let short_height = rect(&rt, first)[3];
+    assert!(short_height >= 44.0);
+    rt.upd(|s| s.connector_widgets.repo_query = TextEdit::new(""));
+    settle_rt(&mut rt);
+    let [x, y, _, height] = rect(&rt, first);
+    assert_eq!(height, short_height);
+    rt.wheel(x + 30.0, y + 10.0, -60000.0);
+    settle_rt(&mut rt);
+    assert!(rt.has(last));
 }
 
 #[test]

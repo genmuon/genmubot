@@ -1310,10 +1310,24 @@ pub(super) fn menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
         return None;
     }
     let names = repositories(s, kind);
+    // Keep the picker steady while filtering or selecting. Reserve room for the checkmark
+    // and measure one candidate, even for a directory with thousands of entries.
+    let narrow = super::island_dock::narrow(s);
+    let width = if narrow {
+        (super::island_dock::window_width(s) - 16.0).max(156.0)
+    } else {
+        let longest = names.iter().max_by_key(|name| name.len());
+        let label = longest.map_or(0.0, |name| {
+            rune::text::measure(name, &[], font(k, 13.0, 500.0), None).0
+        });
+        (label + 48.0).ceil().clamp(208.0, 320.0)
+    };
+    let row_width = width - 8.0;
+    let inner = row_width - 16.0;
+    let mut list = super::menu::Menu::new(width).compact().sheet(narrow);
     if names.is_empty() {
         let repos_path = at(kind, REPOS);
         let face = font(k, 12.0, 400.0);
-        let mut list = super::menu::Menu::new(320.0);
         if let Some(error) = s
             .panel_cache
             .get(&repos_path)
@@ -1329,7 +1343,7 @@ pub(super) fn menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
             })
         {
             let msg = t_server(error);
-            let (_, h) = rune::text::measure(&msg, &[], face, Some(296.0));
+            let (_, h) = rune::text::measure(&msg, &[], face, Some(inner));
             list = list.raw(
                 col()
                     .key("github-repos-failed")
@@ -1350,7 +1364,7 @@ pub(super) fn menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
                         !s.ready,
                         move |s| open_menu(s, kind),
                     ))),
-                312.0,
+                row_width,
                 h + 44.0,
             );
         } else if s.panel_cache.contains_key(&repos_path) {
@@ -1359,7 +1373,7 @@ pub(super) fn menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
             } else {
                 tr("无法读取仓库。")
             };
-            let (_, h) = rune::text::measure(&msg, &[], face, Some(296.0));
+            let (_, h) = rune::text::measure(&msg, &[], face, Some(inner));
             list = list.raw(
                 row()
                     .key("github-repos-empty")
@@ -1368,7 +1382,7 @@ pub(super) fn menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
                     .py(6.0)
                     .center_y()
                     .child(text(msg).font(face).color(k.c.text_muted).wrap_anywhere()),
-                312.0,
+                row_width,
                 h + 12.0,
             );
         } else {
@@ -1382,7 +1396,7 @@ pub(super) fn menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
                     .center_y()
                     .child(super::parts::spinner(k, 14.0))
                     .child(text(tr("正在读取")).font(face).color(k.c.text_muted)),
-                312.0,
+                row_width,
                 32.0,
             );
         }
@@ -1394,7 +1408,6 @@ pub(super) fn menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
         &[&picked.len().to_string(), &LIMIT.to_string()],
     );
     let face = font(k, 12.0, 500.0);
-    let (width, _) = rune::text::measure(&count, &[], face, None);
     let shown = s
         .repositories
         .pr_preview
@@ -1417,7 +1430,7 @@ pub(super) fn menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
         min: 1.0,
         max: f32::from(PULLS),
         step: 1.0,
-        width: 296.0,
+        width: inner,
         value_text: shown.to_string(),
         ticks: Some(10.0),
         disabled: !s.ready || s.busy || (team(kind) && !team_settings_ready(s)),
@@ -1436,32 +1449,32 @@ pub(super) fn menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
             }
         },
     );
-    let mut list = super::menu::Menu::new(320.0)
+    list = list
         .raw(
             col()
                 .key("github-repos-settings")
                 .w_full()
                 .px(8.0)
-                .pt(4.0)
-                .gap(4.0)
                 .child(super::panels::heading(
                     k,
                     "每个仓库的 PR",
                     Some(shown.to_string()),
                 ))
                 .child(slider),
-            312.0,
-            60.0,
+            row_width,
+            48.0,
         )
-        .sep()
         .raw(
             row()
                 .key("github-repos-count")
+                .w_full()
                 .px(8.0)
                 .center_y()
-                .child(text(count).font(face).color(k.c.text_muted).max_lines(1)),
-            width + 16.0,
-            24.0,
+                .gap(8.0)
+                .child(text(count).font(face).color(k.c.text_muted).max_lines(1))
+                .child(el().grow(1.0).h(1.0).fill(crate::theme::separator(k))),
+            row_width,
+            20.0,
         );
     if names.len() > 6 {
         list = list.raw(
@@ -1488,7 +1501,7 @@ pub(super) fn menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
                     .key("github-repo-menu-search")
                     .w_full(),
                 ),
-            312.0,
+            row_width,
             36.0,
         );
     }
@@ -1513,17 +1526,17 @@ pub(super) fn menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
         (checked, pending || (!checked && picked.len() >= LIMIT))
     };
     if names.len() > 32 {
-        use super::menu::{GAP, ROW};
+        let (row_height, gap) = list.row_metrics();
         let kit = k.clone();
         let keys = names.clone();
-        let height = (ROW + GAP) * names.len() as f32 - GAP;
+        let height = (row_height + gap) * names.len() as f32 - gap;
         let rows = super::virtual_column()
             .key("github-repository-list")
             .w_full()
-            .gap(GAP)
+            .gap(gap)
             .virtual_rows(
                 names.len(),
-                ROW,
+                row_height,
                 move |_: &State, i| format!("repository-{}", keys[i]).into(),
                 move |_: &State, i| {
                     let name = &names[i];
@@ -1537,7 +1550,8 @@ pub(super) fn menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
                         false,
                         Some(checked),
                         false,
-                    );
+                    )
+                    .min_h(row_height);
                     if disabled {
                         super::menu::disabled_line(line)
                     } else {
@@ -1547,7 +1561,7 @@ pub(super) fn menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
                 },
             )
             .virtual_rows_version((kind, s.panel_cache.revision(&at(kind, REPOS)), &query));
-        list = list.raw(rows, 312.0, height);
+        list = list.raw(rows, row_width, height);
     } else if names.is_empty() {
         list = list.raw(
             row()
@@ -1555,8 +1569,8 @@ pub(super) fn menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
                 .px(8.0)
                 .center_y()
                 .child(text(tr("没有找到")).font(face).color(k.c.text_muted)),
-            312.0,
-            28.0,
+            row_width,
+            24.0,
         );
     } else {
         for name in names.iter() {

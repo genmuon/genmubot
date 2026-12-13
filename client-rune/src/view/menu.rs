@@ -9,13 +9,13 @@ use crate::model::State;
 use crate::theme::font;
 
 const PAD: f32 = 4.0;
-pub(super) const ROW: f32 = 28.0;
+const ROW: f32 = 28.0;
 /// Menu.css [data-sheet]: a phone's action sheet, its rows a thumb tall.
 const SHEET_ROW: f32 = 48.0;
 const DETAIL_ROW: f32 = 56.0;
 /// Menu.tsx LINGER: how long the pointer may rest on another row before a submenu closes.
 const LINGER: std::time::Duration = std::time::Duration::from_millis(200);
-pub(super) const GAP: f32 = 1.0;
+const GAP: f32 = 1.0;
 const SEP: f32 = 7.0;
 const MIN_WIDTH: f32 = 132.0;
 const EDGE: f32 = 8.0;
@@ -81,6 +81,17 @@ impl<S: 'static> Menu<S> {
             self.row = SHEET_ROW;
         }
         self
+    }
+
+    pub(super) fn compact(mut self) -> Self {
+        self.row = 24.0;
+        self.gap = 0.0;
+        self
+    }
+
+    /// A virtual set of choices uses the same height and gap as individual items.
+    pub(super) fn row_metrics(&self) -> (f32, f32) {
+        (self.row, self.gap)
     }
 
     /// The last item is a SubMenu's row: the pointer arriving on it opens the submenu with
