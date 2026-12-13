@@ -2707,8 +2707,6 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                 client,
                 action,
                 self.selected.as_deref(),
-                self.thread.as_deref(),
-                self.selected_is_room,
                 &self.chat,
                 &mut self.create_attempt,
             )
@@ -5014,27 +5012,14 @@ pub(super) fn mutate_for_test(
     api: &Api,
     action: Action,
     bot: Option<&str>,
-    thread: Option<&str>,
 ) -> Result<Value, String> {
-    let mut create_attempt = None;
-    mutate(
-        api,
-        action,
-        bot,
-        thread,
-        false,
-        &Chat::default(),
-        &mut create_attempt,
-    )
+    mutate(api, action, bot, &Chat::default(), &mut None)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn mutate(
     api: &Api,
     action: Action,
     bot: Option<&str>,
-    thread: Option<&str>,
-    room: bool,
     chat: &Chat,
     create_attempt: &mut Option<(String, String)>,
 ) -> Result<Value, String> {
@@ -5044,10 +5029,14 @@ fn mutate(
             task,
             expected,
             content,
-        } => api.patch(
-            &queued_path(&scope.conversation, &task),
-            json!({"expected":expected,"content":content}),
-        ),
+            resume,
+        } => {
+            let mut body = json!({"expected":expected,"content":content});
+            if resume {
+                body["resume"] = true.into();
+            }
+            api.patch(&queued_path(&scope.conversation, &task), body)
+        }
         Action::CancelQueued {
             scope,
             task,
@@ -5056,17 +5045,7 @@ fn mutate(
             &queued_path(&scope.conversation, &task),
             Some(json!({"expected":expected})),
         ),
-        Action::Stop => {
-            let task = bot
-                .and_then(|bot| chat.replying_task(bot, thread, room))
-                .and_then(|task| task["id"].as_str())
-                .ok_or("当前没有正在运行的任务。")?;
-            api.post(
-                &of_bot(format!("/tasks/{}/stop", encode(task)), bot),
-                json!({}),
-            )
-        }
-        Action::StopBackground(task) => api.post(
+        Action::Stop(task) => api.post(
             &of_bot(format!("/tasks/{}/stop", encode(&task)), bot),
             json!({}),
         ),

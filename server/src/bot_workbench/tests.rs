@@ -765,6 +765,131 @@ async fn chat_secrets_previous_attachment_cannot_be_sent_into_a_new_task() {
 }
 
 #[tokio::test]
+async fn a_late_stop_cannot_cancel_the_next_worker_or_hold_its_queue() {
+    let (a, _d) = fixture();
+    let previous = hold_busy(&a);
+    let first = previous.subscribe();
+    let stop_first = || crate::stop(State(a.clone()), Path("busy".into()), HeaderMap::new());
+    let _ = stop_first().await.unwrap();
+    assert!(*first.borrow());
+    a.stops.lock().unwrap().remove("busy");
+    let (next, watch) = watch::channel(false);
+    a.db().execute("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('new','b','next','queued','new')",[]).unwrap();
+    a.stops.lock().unwrap().insert("new".into(), next);
+    assert!(!crate::launch(a.clone(), "new".into()));
+    a.db()
+        .execute("UPDATE tasks SET status='running' WHERE id='new'", [])
+        .unwrap();
+    let mut deferred = request("after");
+    deferred.queue = true;
+    let _ = send(State(a.clone()), Path("b".into()), Json(deferred))
+        .await
+        .unwrap();
+    let _ = stop_first().await.unwrap();
+    assert!(!*watch.borrow());
+    assert_eq!(super::task(&a.db(), "new").unwrap()["status"], "running");
+    let queued = messages::queued_in(&a.db(), "b", "", None).unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_ne!(queued[0]["held"], true);
+    let _ = crate::stop(State(a.clone()), Path("new".into()), HeaderMap::new())
+        .await
+        .unwrap();
+    assert!(*watch.borrow());
+}
+
+#[tokio::test]
+async fn stop_holds_only_pending_corrections_in_this_chat_until_explicit_resume() {
+    let (a, _d) = fixture();
+    let busy = hold_busy(&a);
+    let stopped = busy.subscribe();
+    let post = |id: &str| {
+        let mut msg = request(id);
+        msg.queue = true;
+        send(State(a.clone()), Path("b".into()), Json(msg))
+    };
+    let mut tasks = Vec::new();
+    for name in ["first", "second", "third", "other", "another-tab"] {
+        let sent = post(name).await.unwrap();
+        tasks.push(sent["task"]["id"].as_str().unwrap().to_owned());
+    }
+    {
+        let c = a.db();
+        c.execute(
+            "UPDATE bot_messages SET author='peer' WHERE task_id=?1",
+            [&tasks[3]],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO thread_tasks(task_id,thread_id) VALUES(?1,'another')",
+            [&tasks[4]],
+        )
+        .unwrap();
+    }
+    let stop_busy = || crate::stop(State(a.clone()), Path("busy".into()), HeaderMap::new());
+    let _ = stop_busy().await.unwrap();
+    assert!(*stopped.borrow());
+    {
+        let c = a.db();
+        let queue = messages::queued_in(&c, "b", "", None).unwrap();
+        assert_eq!(queue.len(), 3);
+        for (entry, task) in queue.iter().zip(&tasks) {
+            assert_eq!(entry["task"], *task);
+            assert_eq!(entry["held"], true);
+        }
+        // Other tabs and authors can run independently on worker cleanup.
+        for task in &tasks[3..] {
+            let held: bool = c
+                .query_row(
+                    "SELECT continuation_reason='held' FROM bot_messages WHERE task_id=?1",
+                    [task],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(!held);
+        }
+        init_db(&c).unwrap();
+    }
+    a.stops.lock().unwrap().remove("busy");
+    resume_waiting(&a).unwrap();
+    crate::wait_workers(&a).await;
+    for task in &tasks[..3] {
+        assert!(!crate::launch(a.clone(), task.clone()));
+    }
+    assert!(execution::next_run(&a, &a.db(), "b").unwrap().is_none());
+    let edit = |expected: &str, content: &str, resume: bool| {
+        edit_queued(
+            State(a.clone()),
+            Path(("b".into(), tasks[0].clone())),
+            Query(serde_json::from_value(json!({})).unwrap()),
+            HeaderMap::new(),
+            Ok(Json(
+                serde_json::from_value(
+                    json!({"expected":expected,"content":content,"resume":resume}),
+                )
+                .unwrap(),
+            )),
+        )
+    };
+    let _ = edit("message first", "updated", false).await.unwrap();
+    assert!(execution::next_run(&a, &a.db(), "b").unwrap().is_none());
+    assert_eq!(
+        edit("message first", "message first", true)
+            .await
+            .unwrap_err()
+            .0,
+        StatusCode::CONFLICT
+    );
+    let _ = edit("updated", "updated", true).await.unwrap();
+    crate::wait_workers(&a).await;
+    assert_ne!(super::task(&a.db(), &tasks[0]).unwrap()["status"], "queued");
+    let before = messages::queued_in(&a.db(), "b", "", None).unwrap();
+    assert_eq!(before.len(), 2);
+    assert!(before.iter().all(|row| row["held"] == true));
+    let _ = stop_busy().await.unwrap();
+    assert_eq!(messages::queued_in(&a.db(), "b", "", None).unwrap(), before);
+}
+
+#[tokio::test]
 async fn deferred_text_can_be_changed_or_withdrawn_until_the_worker_claims_it() {
     let (a, _d) = fixture();
     let busy = hold_busy(&a);

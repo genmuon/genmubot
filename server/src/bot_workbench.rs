@@ -17,7 +17,9 @@ pub use execution::ephemeral_cli;
 pub use execution::personal_chat;
 pub use execution::plan_start;
 pub use execution::plan_without_cli_session;
+pub(crate) use execution::ready_bot;
 pub use execution::{clip, drain, handoff, last_reply, resume_waiting};
+pub(crate) use messages::hold_after_stop;
 pub use messages::{
     cancel_queued, edit_queued, enqueue, enqueue_approval_result, enqueue_greeting, enqueue_in,
     freeze_queued_prompt, go_first, insert_from, insert_from_as, insert_from_room, remark,

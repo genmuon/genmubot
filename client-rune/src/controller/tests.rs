@@ -3199,7 +3199,6 @@ fn thread_fork_switches_to_new_thread_and_posts_to_fork_endpoint() {
                 up_to_task_id: "task-99".into(),
             },
             Some("alpha"),
-            Some("t-origin"),
         );
         owned.quit();
         let reply = result.expect("fork POST succeeds");
@@ -3312,7 +3311,6 @@ fn in_place_thread_compact_stays_on_same_thread_clears_dev_context_and_posts_com
                 source_thread: Some("t-origin".into()),
             },
             Some("alpha"),
-            Some("t-origin"),
         );
         owned.quit();
         let reply = result.expect("compact POST succeeds");

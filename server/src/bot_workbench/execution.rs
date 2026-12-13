@@ -332,6 +332,19 @@ pub fn personal_chat(c: &Connection, task: &str) -> rusqlite::Result<Option<Stri
         .optional()
 }
 
+const READY: &str = "t.status='queued' AND NOT EXISTS (
+    SELECT 1 FROM bot_messages m WHERE m.task_id=t.id AND m.continuation_reason='held')";
+
+/// Check again under the registration and claim locks. A stop may have landed
+/// after the scheduler picked this task, or while its worker waited for a project.
+pub(crate) fn ready_bot(c: &Connection, task: &str) -> rusqlite::Result<Option<String>> {
+    c.prepare_cached(&format!(
+        "SELECT t.bot_id FROM tasks t WHERE t.id=?1 AND {READY}"
+    ))?
+    .query_row([task], |r| r.get(0))
+    .optional()
+}
+
 /// One run per tab, several tabs at once. A run is held from its claim through its cleanup.
 fn next_parallel(
     c: &Connection,
@@ -364,7 +377,7 @@ fn next_parallel(
     // A registered but still queued task already occupies its own tab.
     let mut queued = c.prepare_cached(&format!(
         "SELECT t.id, CASE WHEN ?2 THEN ({lane}) END FROM tasks t INDEXED BY tasks_queued
-         WHERE t.bot_id=?1 AND t.status='queued' AND NOT {} ORDER BY t.created_at,t.rowid",
+         WHERE t.bot_id=?1 AND {READY} AND NOT {} ORDER BY t.created_at,t.rowid",
         fleet::background::sql("t.id")
     ))?;
     let mut candidates = queued.query(params![bot, !occupied.is_empty()])?;

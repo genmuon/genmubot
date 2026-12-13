@@ -38,6 +38,14 @@ fn composer_send_enabled(s: &State) -> bool {
             || !s.selected_repositories().is_empty())
 }
 
+fn stop_reply(s: &mut State) {
+    if s.ready && s.running && s.may_stop() {
+        if let Some((task, _, _)) = s.thinking.first() {
+            s.dispatch(Action::Stop(task.clone()));
+        }
+    }
+}
+
 pub(super) fn send_menu(s: &State) -> menu::Menu {
     use crate::model::SendOrigin;
     let send = s.running && composer_send_enabled(s) && s.composer.preedit().is_none();
@@ -59,9 +67,7 @@ pub(super) fn send_menu(s: &State) -> menu::Menu {
         .sep()
         .item("composer-stop", tr("停止当前任务"), |s| {
             super::panels::close(s);
-            if s.ready && s.running && s.may_stop() {
-                s.dispatch(Action::Stop);
-            }
+            stop_reply(s);
         })
         .icon(&icons::SQUARE)
         .danger()
@@ -106,7 +112,7 @@ fn background_runs(s: &State, k: &Kit) -> Option<El> {
                         .variant(rune_kit::ButtonVariant::Ghost)
                         .control_size(rune_kit::ControlSize::Small)
                         .disabled(disabled)
-                        .on_press(move |s| s.dispatch(Action::StopBackground(task.clone())))
+                        .on_press(move |s| s.dispatch(Action::Stop(task.clone())))
                         .build(k)
                         .key(format!("background-stop-{}", run.task_id)),
                 ),
@@ -255,6 +261,7 @@ fn save_queue_editor(s: &mut State) -> bool {
         task: edit.task.clone(),
         expected: edit.expected.clone(),
         content: edit.text.text.clone(),
+        resume: false,
     });
     true
 }
@@ -424,18 +431,49 @@ fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
         let task = &message.task;
         let expected = &message.text;
         let label = queued_row_label(s, message);
-        let promote = can_promote_queued(s, message).then(|| {
+        let label = if message.held {
+            format!("{} · {label}", tr("已暂停"))
+        } else {
+            label
+        };
+        let promote = if message.held {
             let task = task.clone();
             let expected = expected.clone();
-            link_capsule(
-                k,
-                &format!("queue-promote-{task}"),
-                &tr("立即补充"),
-                k.c.text_accent,
-                None,
+            Some(
+                link_capsule(
+                    k,
+                    &format!("queue-resume-{task}"),
+                    &tr("继续"),
+                    k.c.text_accent,
+                    None,
+                )
+                .disabled(disabled)
+                .on_press(move |s: &mut State| {
+                    if let Some(scope) = s.composition_scope() {
+                        s.dispatch(Action::EditQueued {
+                            scope,
+                            task: task.clone(),
+                            expected: expected.clone(),
+                            content: expected.clone(),
+                            resume: true,
+                        });
+                    }
+                }),
             )
-            .on_press(move |s: &mut State| promote_queued_message(s, &task, &expected))
-        });
+        } else {
+            can_promote_queued(s, message).then(|| {
+                let task = task.clone();
+                let expected = expected.clone();
+                link_capsule(
+                    k,
+                    &format!("queue-promote-{task}"),
+                    &tr("立即补充"),
+                    k.c.text_accent,
+                    None,
+                )
+                .on_press(move |s: &mut State| promote_queued_message(s, &task, &expected))
+            })
+        };
         let edit = super::icon_key::icon_key(
             format!("queue-edit-{task}"),
             tr("编辑排队消息"),
@@ -507,7 +545,7 @@ fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
         .pt(10.0)
         .gap(4.0)
         .child(
-            text(if card_waiting {
+            text(if card_waiting && messages.iter().any(|m| !m.held) {
                 tr("Bot 在等你批准，这些消息排在后面")
             } else {
                 tr("已排队")
@@ -3706,7 +3744,7 @@ fn composer(s: &State, k: &Kit, narrow: bool, width: f32, height: f32, sidebar_w
         .disabled(!allowed)
         .on_press(move |s: &mut State| {
             if stopping {
-                s.dispatch(Action::Stop);
+                stop_reply(s);
             } else {
                 s.queue_send();
             }
@@ -4208,7 +4246,7 @@ pub(super) fn working(s: &State, k: &Kit, task: &str) -> Option<El> {
     let task = task.to_owned();
     let stop = (s.ready && s.may_stop()).then(|| {
         link_capsule(k, "message-quiet-stop", &tr("停止"), k.c.text_accent, None)
-            .on_press(move |s: &mut State| s.dispatch(Action::StopBackground(task.clone())))
+            .on_press(move |s: &mut State| s.dispatch(Action::Stop(task.clone())))
     });
     Some(
         col().gap(4.0).min_w(0.0).child(line).child(
@@ -6064,16 +6102,19 @@ mod tests {
                     task: "q-text".into(),
                     text: "稍后执行这条".into(),
                     has_attachments: false,
+                    held: false,
                 },
                 QueuedMessage {
                     task: "q-files".into(),
                     text: String::new(),
                     has_attachments: true,
+                    held: false,
                 },
                 QueuedMessage {
                     task: "q-count".into(),
                     text: String::new(),
                     has_attachments: true,
+                    held: false,
                 },
             ]),
             ..State::default()

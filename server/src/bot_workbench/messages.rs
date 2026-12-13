@@ -1072,6 +1072,29 @@ async fn send_as(
     message_result(&c, &message_id)
 }
 
+/// Only a user stop pauses deferred messages. Steering, cancelling a queued
+/// message and a late stop of a finished task must leave other work alone.
+pub(crate) fn hold_after_stop(c: &Connection, bot: &str, task: &str) -> rusqlite::Result<()> {
+    if rooms::is_room(c, bot)? {
+        return Ok(());
+    }
+    c.execute(
+        &format!(
+            "UPDATE bot_messages SET continuation_reason='held' WHERE task_id IN (
+              SELECT q.id FROM tasks t JOIN bot_messages current ON current.task_id=t.id
+              JOIN tasks q ON q.bot_id=t.bot_id AND q.status='queued'
+              JOIN bot_messages m ON m.task_id=q.id AND m.author IS current.author
+              WHERE t.id=?1 AND t.status='running' AND current.origin='user'
+              AND m.continuation='queued' AND json_type(m.payload,'$.queued_prompt')='object'
+              AND {}={})",
+            threads::of("t.id"),
+            threads::of("q.id")
+        ),
+        [task],
+    )?;
+    Ok(())
+}
+
 pub(super) fn queued_in(
     c: &Connection,
     bot: &str,
@@ -1080,7 +1103,7 @@ pub(super) fn queued_in(
 ) -> rusqlite::Result<Vec<Value>> {
     // Prefer the few active rows over scanning this Bot's entire history in date order.
     c.prepare_cached(&format!(
-        "SELECT t.id,t.prompt,coalesce(json_array_length(m.payload,'$.attachments'),0)>0
+        "SELECT t.id,t.prompt,coalesce(json_array_length(m.payload,'$.attachments'),0)>0,m.continuation_reason='held'
          FROM tasks t INDEXED BY tasks_bot_status CROSS JOIN bot_messages m ON m.task_id=t.id
          WHERE t.bot_id=?1 AND {}=?2 AND m.author IS ?3 AND t.status='queued'
          AND m.continuation='queued' AND json_type(m.payload,'$.queued_prompt')='object'
@@ -1088,7 +1111,11 @@ pub(super) fn queued_in(
         threads::of("t.id"),
     ))?
     .query_map(params![bot, thread, author], |row| {
-        Ok(json!({"task":row.get::<_,String>(0)?,"text":row.get::<_,String>(1)?,"has_attachments":row.get::<_,bool>(2)?}))
+        let mut item = json!({"task":row.get::<_,String>(0)?,"text":row.get::<_,String>(1)?,"has_attachments":row.get::<_,bool>(2)?});
+        if row.get::<_,bool>(3)? {
+            item["held"] = true.into();
+        }
+        Ok(item)
     })?
     .collect()
 }
@@ -1104,6 +1131,8 @@ pub struct QueueScope {
 pub struct QueueEdit {
     expected: String,
     content: String,
+    #[serde(default)]
+    resume: bool,
 }
 
 #[derive(Deserialize)]
@@ -1173,7 +1202,15 @@ pub async fn edit_queued(
         return Err(bad("消息太长，请缩短，或把文字放进附件"));
     }
     let current = payload["content"].as_str().unwrap_or_default();
-    if edit.content != current {
+    if edit.resume {
+        if edit.expected != current || edit.content != current {
+            return Err(conflict("排队消息已在别处修改，请重新打开。"));
+        }
+        tx.execute(
+            "UPDATE bot_messages SET continuation_reason='' WHERE task_id=?1 AND continuation_reason='held'",
+            [&task],
+        )?;
+    } else if edit.content != current {
         if edit.expected != current {
             return Err(conflict("排队消息已在别处修改，请重新打开。"));
         }
@@ -1194,8 +1231,12 @@ pub async fn edit_queued(
         )?;
     }
     tx.commit()?;
+    drop(c);
     crate::sync_hub::bump_chat_for_thread(&a, &bot, &scope.thread);
     a.sync.bump_bots();
+    if edit.resume {
+        drain(&a, &bot);
+    }
     Ok(Json(json!({"task":task})))
 }
 

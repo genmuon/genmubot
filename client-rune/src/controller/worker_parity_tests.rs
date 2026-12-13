@@ -357,13 +357,8 @@ fn setup_reply(path: &str, primary: &str, team: Option<(&str, bool)>) -> Option<
     })
 }
 
-fn mutate_bot(
-    api: &Api,
-    action: Action,
-    bot: Option<&str>,
-    tab: Option<&str>,
-) -> Result<Value, String> {
-    mutate(api, action, bot, tab, false, &Chat::default(), &mut None)
+fn mutate_bot(api: &Api, action: Action, bot: Option<&str>) -> Result<Value, String> {
+    mutate(api, action, bot, &Chat::default(), &mut None)
 }
 
 struct TestWorker {
@@ -506,7 +501,7 @@ fn shared_widget_settings_patch_only_the_changed_field_on_the_team_route() {
             change: TeamChange::Patch(body),
             reply: TeamReply::Page(path),
         };
-        assert_eq!(mutate_bot(&owner.api, action, None, None).unwrap(), saved);
+        assert_eq!(mutate_bot(&owner.api, action, None).unwrap(), saved);
     }
     let requests = fixture.join().unwrap();
     assert!(
@@ -528,14 +523,8 @@ fn team_connector_widget_creation_does_not_retry_on_the_personal_route() {
             (200, json!({"id":"personal-widget"})),
         ],
     );
-    let create = |kind: &str| {
-        mutate_bot(
-            &owner.api,
-            Action::CreateConnectorIsland(kind.into()),
-            None,
-            None,
-        )
-    };
+    let create =
+        |kind: &str| mutate_bot(&owner.api, Action::CreateConnectorIsland(kind.into()), None);
     assert!(create("team-notion").is_err());
     assert_eq!(create("notion").unwrap()["id"], "personal-widget");
     let requests = fixture.join().unwrap();
@@ -1993,7 +1982,6 @@ fn model_switch_gates_send_on_the_real_http_path(
     state.attachment_ready.insert(draft_key);
     state.composer = rune::TextEdit::new("message after model");
     let api = owner.api.clone();
-    let worker_tab = state.thread.clone();
     let worker = thread::spawn(move || {
         let mut completed = 0;
         while completed < operations {
@@ -2010,7 +1998,7 @@ fn model_switch_gates_send_on_the_real_http_path(
                             | Action::ChooseTabModel { .. }
                             | Action::ChooseCompanyModel { .. }
                     ));
-                    let reply = mutate_bot(&api, action, Some("alpha"), worker_tab.as_deref());
+                    let reply = mutate_bot(&api, action, Some("alpha"));
                     if company && let Ok(model) = &reply {
                         events
                             .send(Event::CompanyModelSaved {

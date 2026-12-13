@@ -925,6 +925,7 @@ pub(crate) fn chat_gallery_page(s: &mut State, page: Option<&str>) {
                 )
                 .into(),
                 has_attachments: false,
+                held: false,
             }]);
             s.thinking = vec![("t3".into(), "fixture-main".into(), "search:1".into())];
             s.composer = TextEdit::new(t(

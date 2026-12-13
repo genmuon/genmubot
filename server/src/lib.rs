@@ -839,6 +839,7 @@ pub async fn stop(State(a): State<App>, Path(id): Path<String>, headers: HeaderM
         } else {
             String::new()
         };
+        bot_workbench::hold_after_stop(&tx, &bot, &id)?;
         let mut bots = halt(&a, &tx, &id)?;
         bots.extend(rooms::hush(&a, &tx, &id)?);
         let stopped = task(&tx, &id)?;
@@ -900,13 +901,17 @@ pub fn launch(a: App, id: String) -> bool {
         if a.shutting_down.load(Ordering::SeqCst) {
             return false;
         }
-        let Ok(t) = task(&c, &id) else { return false };
-        if t["status"] != "queued" {
+        let Ok(Some(bot)) = bot_workbench::ready_bot(&c, &id) else {
             return false;
-        }
-        a.stops.lock().unwrap().insert(id.clone(), stop_tx);
+        };
+        let mut stops = a.stops.lock().unwrap();
+        let std::collections::hash_map::Entry::Vacant(slot) = stops.entry(id.clone()) else {
+            return false;
+        };
+        slot.insert(stop_tx);
+        drop(stops);
         a.live_previews.register(&id);
-        t["bot_id"].as_str().unwrap().to_owned()
+        bot
     };
     let tracking = a.clone();
     let handle = tokio::spawn(async move {
@@ -2325,7 +2330,7 @@ fn claim_and_plan_turn(
     }
     // A removed room member can be stopped by brief while its turn is still queued.
     let room = rooms::brief(a, &c, id).ok().flatten();
-    if task(&c, id).ok().is_none_or(|t| t["status"] != "queued") {
+    if bot_workbench::ready_bot(&c, id).ok().flatten().as_deref() != Some(bot) {
         return None;
     }
     // Take the starting ceiling. Connector revocations can narrow it during the run.

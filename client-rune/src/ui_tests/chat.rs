@@ -41,6 +41,7 @@ fn a_running_task_turns_the_send_key_into_stop_until_something_is_typed() {
     };
     let mut s = state();
     s.running = true;
+    s.thinking = vec![("visible".into(), "b".into(), String::new())];
     s.composer = TextEdit::new("下一条");
     let mut rt = runtime(s, (1180.0, 800.0));
     assert!(rt.no("stop"));
@@ -52,7 +53,7 @@ fn a_running_task_turns_the_send_key_into_stop_until_something_is_typed() {
     });
     assert!(rt.no("send"));
     press_edge(&mut rt, "stop");
-    assert!(matches!(rt.state.actions.as_slice(), [Action::Stop]));
+    assert!(matches!(rt.state.actions.as_slice(), [Action::Stop(task)] if task == "visible"));
     rt.upd(|s| s.composer = TextEdit::new("  再说一句"));
     assert!(rt.no("stop") && rt.has("send"));
 
@@ -65,15 +66,38 @@ fn a_running_task_turns_the_send_key_into_stop_until_something_is_typed() {
 }
 
 #[test]
+fn a_held_message_can_resume_with_attachments_without_sending_the_draft() {
+    let mut s = state();
+    s.composer = TextEdit::new("keep draft");
+    s.queued_messages = Some(vec![crate::model::QueuedMessage {
+        task: "held".into(),
+        text: String::new(),
+        has_attachments: true,
+        held: true,
+    }]);
+    let mut rt = runtime(s, (780.0, 760.0));
+    settle_rt(&mut rt);
+    assert!(rt.has("queue-edit-held") && rt.has("queue-cancel-held"));
+    assert!(rt.no("queue-promote-held"));
+    rt.tap_key("queue-resume-held");
+    assert!(
+        matches!(rt.state.actions.pop(),Some(Action::EditQueued{task,resume:true,expected,content,..}) if task=="held" && expected.is_empty() && content.is_empty())
+    );
+    assert_eq!(rt.state.composer.text, "keep draft");
+}
+
+#[test]
 fn composer_send_options_preserve_the_draft_and_allow_pending_message_changes() {
     let mut s = state();
     s.running = true;
     s.supplement_task = Some("running".into());
+    s.thinking = vec![("running".into(), "b".into(), String::new())];
     s.composer = TextEdit::new("保留这段草稿");
     s.queued_messages = Some(vec![crate::model::QueuedMessage {
         task: "pending".into(),
         text: "原来的正文".into(),
         has_attachments: false,
+        held: false,
     }]);
     let mut rt = runtime(s, (1180.0, 800.0));
     let open = |rt: &mut Runtime<State>| {
@@ -84,7 +108,7 @@ fn composer_send_options_preserve_the_draft_and_allow_pending_message_changes() 
     };
     open(&mut rt);
     rt.tap_key("composer-stop");
-    assert!(matches!(rt.state.actions.pop(), Some(Action::Stop)));
+    assert!(matches!(rt.state.actions.pop(), Some(Action::Stop(task)) if task == "running"));
     assert_eq!(rt.state.composer.text, "保留这段草稿");
 
     open(&mut rt);
@@ -144,6 +168,7 @@ fn a_group_offers_queue_and_supplement_while_its_members_speak() {
         task: "pending".into(),
         text: "等大家说完再问".into(),
         has_attachments: false,
+        held: false,
     }]);
     let mut rt = runtime(s, (1180.0, 800.0));
     let open = |rt: &mut Runtime<State>| {
@@ -197,7 +222,7 @@ fn a_background_run_shows_a_card_with_its_own_stop_beside_a_free_composer() {
     rt.tap_key("background-stop-bg-1");
     assert!(matches!(
         rt.state.actions.as_slice(),
-        [Action::StopBackground(task)] if task == "bg-1"
+        [Action::Stop(task)] if task == "bg-1"
     ));
     assert_eq!(rt.state.composer.text, "先聊别的");
     rt.upd(|s| s.background.clear());
