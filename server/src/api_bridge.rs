@@ -31,7 +31,6 @@ const MAX_ITERATIONS: usize = 40;
 const MAX_SAVED_TURNS: usize = 80;
 const MAX_FILE_READ_BYTES: usize = 64 * 1024;
 const MAX_EDIT_FILE_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_SESSION_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_LINE_SCAN_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CMD_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_CMD_STREAM_HALF_BYTES: usize = 128 * 1024;
@@ -1473,9 +1472,9 @@ impl SseDecoder {
     ) -> Result<(Vec<SseEvent>, bool), CallError> {
         let chunk = tokio::time::timeout(STREAM_CHUNK_TIMEOUT, response.chunk())
             .await
-            .map_err(|_| CallError::Other("API Error: stream timed out".to_owned()))?
+            .map_err(|_| CallError::Interrupted("API Error: stream timed out".to_owned()))?
             .map_err(|e| {
-                CallError::Other(format!("API Error: stream {}", classify_reqwest_error(&e)))
+                CallError::Interrupted(format!("API Error: stream {}", classify_reqwest_error(&e)))
             })?;
         Ok(match chunk {
             Some(bytes) => (self.push_chunk(&bytes)?, false),
@@ -2545,6 +2544,7 @@ fn choose_anthropic_400_fallback(
 }
 
 enum CallError {
+    Interrupted(String),
     ContextLength(String),
     Other(String),
 }
@@ -2552,7 +2552,7 @@ enum CallError {
 impl CallError {
     fn into_message(self) -> String {
         match self {
-            Self::ContextLength(msg) | Self::Other(msg) => msg,
+            Self::ContextLength(msg) | Self::Interrupted(msg) | Self::Other(msg) => msg,
         }
     }
 }
@@ -2659,6 +2659,7 @@ async fn call_anthropic<W: AsyncWrite + Unpin>(
     let mut blocks: BTreeMap<usize, AnthropicBlockAcc> = BTreeMap::new();
     let mut usage = UsageTotals::default();
     let mut stop_reason: Option<String> = None;
+    let mut done_marker = false;
     let mut saw_any_event = false;
 
     loop {
@@ -2666,14 +2667,22 @@ async fn call_anthropic<W: AsyncWrite + Unpin>(
 
         for ev in events {
             let trimmed = ev.data.trim();
-            if trimmed.is_empty() || trimmed == "[DONE]" {
+            if trimmed == "[DONE]" {
+                done_marker = true;
+                break;
+            }
+            if trimmed.is_empty() {
                 continue;
             }
             let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
                 continue;
             };
             saw_any_event = true;
-            let kind = v["type"].as_str().unwrap_or(ev.event.as_str());
+            let kind = if !v["error"].is_null() {
+                "error"
+            } else {
+                v["type"].as_str().unwrap_or(ev.event.as_str())
+            };
             match kind {
                 "message_start" => {
                     let u = &v["message"]["usage"];
@@ -2867,6 +2876,7 @@ async fn call_anthropic<W: AsyncWrite + Unpin>(
                         usage.cache_creation_input_tokens = n;
                     }
                 }
+                "message_stop" => done_marker = true,
                 "error" => {
                     let detail = extract_error_message(trimmed, api_key);
                     return Err(CallError::Other(format!("API Error: stream {detail}")));
@@ -2875,7 +2885,7 @@ async fn call_anthropic<W: AsyncWrite + Unpin>(
             }
         }
 
-        if done_stream {
+        if done_stream || done_marker {
             break;
         }
     }
@@ -2885,9 +2895,14 @@ async fn call_anthropic<W: AsyncWrite + Unpin>(
             "API Error: upstream returned an empty or non-SSE stream".into(),
         ));
     }
+    if !done_marker && stop_reason.is_none() {
+        return Err(CallError::Interrupted(
+            "API Error: incomplete model stream".into(),
+        ));
+    }
     if let Some(reason) = stop_reason
         .as_deref()
-        .filter(|r| matches!(*r, "refusal" | "content_filter"))
+        .filter(|r| crate::bridge_extras::provider_aborted(r))
     {
         return Err(CallError::Other(format!(
             "API Error: response stopped by upstream ({reason})"
@@ -3126,9 +3141,14 @@ async fn call_openai<W: AsyncWrite + Unpin>(
             "API Error: upstream returned an empty or non-SSE stream".into(),
         ));
     }
+    if !done_marker && finish_reason.is_none() {
+        return Err(CallError::Interrupted(
+            "API Error: incomplete model stream".into(),
+        ));
+    }
     if let Some(reason) = finish_reason
         .as_deref()
-        .filter(|r| matches!(*r, "content_filter" | "refusal"))
+        .filter(|r| crate::bridge_extras::provider_aborted(r))
     {
         let detail = if refusal_buf.is_empty() {
             String::new()
@@ -3226,64 +3246,22 @@ fn assistant_event_blocks(blocks: &[ContentBlock]) -> Vec<Value> {
         .collect()
 }
 
-fn load_session(sessions_dir: Option<&Path>, session_id: &str) -> Vec<Turn> {
-    let Some(dir) = sessions_dir else {
-        return Vec::new();
-    };
-    if !valid_session_id(session_id) {
-        return Vec::new();
+fn load_session(dir: Option<&Path>, id: &str) -> Result<Vec<Turn>, String> {
+    use crate::bridge_extras::NO_HISTORY;
+    let saved: SessionFile = crate::bridge_extras::read_session(dir.ok_or(NO_HISTORY)?, id)?;
+    if saved.version != 1
+        || saved.turns.is_empty()
+        || saved.turns.iter().any(|t| t.steps.is_empty())
+    {
+        return Err(NO_HISTORY.into());
     }
-    let path = dir.join(format!("{session_id}.json"));
-    let Ok(bytes) =
-        crate::bridge_extras::read_file_bounded(&path, MAX_SESSION_FILE_BYTES, "16 MiB session")
-    else {
-        return Vec::new();
-    };
-    serde_json::from_slice::<SessionFile>(&bytes)
-        .map(|s| s.turns)
-        .unwrap_or_default()
+    Ok(saved.turns)
 }
 
-fn save_session(
-    sessions_dir: Option<&Path>,
-    session_id: &str,
-    turns: &[Turn],
-) -> Result<(), String> {
-    let Some(dir) = sessions_dir else {
-        return Ok(());
-    };
-    if !valid_session_id(session_id) {
-        return Err("Invalid session ID".into());
-    }
-    crate::service::private_dir(std::fs::DirBuilder::new().recursive(true))
-        .create(dir)
-        .map_err(|e| format!("Cannot create api-bridge sessions dir: {e}"))?;
-    let trimmed = if turns.len() > MAX_SAVED_TURNS {
-        &turns[turns.len() - MAX_SAVED_TURNS..]
-    } else {
-        turns
-    };
-    let payload = serde_json::to_vec(&SessionFile {
-        version: 1,
-        turns: trimmed.to_vec(),
-    })
-    .map_err(|e| format!("Cannot serialize session: {e}"))?;
-
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)
-        .map_err(|e| format!("Cannot create session temp file: {e}"))?;
-    std::io::Write::write_all(&mut tmp, &payload)
-        .map_err(|e| format!("Cannot write session file: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tmp.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("Cannot set session file permissions: {e}"))?;
-    }
-    let target = dir.join(format!("{session_id}.json"));
-    tmp.persist(&target)
-        .map_err(|e| format!("Cannot persist session file: {e}"))?;
-    Ok(())
+fn save_session(dir: Option<&Path>, id: &str, mut turns: Vec<Turn>) -> Result<(), String> {
+    let Some(dir) = dir else { return Ok(()) };
+    turns.drain(..turns.len().saturating_sub(MAX_SAVED_TURNS));
+    crate::bridge_extras::persist_session(dir, id, &SessionFile { version: 1, turns })
 }
 
 async fn run_spawn_subagent(
@@ -3411,7 +3389,7 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
             .clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let mut turns = if persist_session && config.resume.is_some() {
-            load_session(config.sessions_dir.as_deref(), &session_id)
+            load_session(config.sessions_dir.as_deref(), &session_id)?
         } else {
             Vec::new()
         };
@@ -3489,7 +3467,13 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
                 context_budget,
             );
             let mut emergency_compacted = false;
+            let mut retried_stream = false;
             let step_result = loop {
+                // A replay can have a different prefix. Publish only its authoritative blocks,
+                // never a second series of deltas for the same step.
+                let mut sink = tokio::io::sink();
+                let mut stream: &mut (dyn AsyncWrite + Unpin + Send) =
+                    if retried_stream { &mut sink } else { &mut *out };
                 let res = match config.protocol {
                     Protocol::Anthropic => {
                         call_anthropic(
@@ -3501,7 +3485,7 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
                             &active_attachments,
                             &anthropic_tools,
                             &mut anthropic_compat,
-                            out,
+                            &mut stream,
                         )
                         .await
                     }
@@ -3515,7 +3499,7 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
                             &active_attachments,
                             &openai_tools,
                             &mut openai_compat,
-                            out,
+                            &mut stream,
                         )
                         .await
                     }
@@ -3528,6 +3512,10 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
                             continue;
                         }
                         break Err(err);
+                    }
+                    Err(CallError::Interrupted(_)) if !retried_stream => {
+                        retried_stream = true;
+                        continue;
                     }
                     Err(err) => break Err(err.into_message()),
                 }
@@ -3605,13 +3593,7 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
                             "is_error": true,
                             "session_id": session_id,
                             "result": msg,
-                            "usage": {
-                                "input_tokens": total_usage.input_tokens,
-                                "output_tokens": total_usage.output_tokens,
-                                "cache_read_input_tokens": total_usage.cache_read_input_tokens,
-                                "cache_creation_input_tokens": total_usage.cache_creation_input_tokens,
-                                "api_bridge": true,
-                            }
+                            "usage": total_usage.to_json()
                         }),
                     )
                     .await;
@@ -3735,7 +3717,7 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
             if iteration + 1 == max_iterations {
                 let msg = format!("Reached maximum tool loop limit ({max_iterations} iterations)");
                 if persist_session {
-                    let _ = save_session(config.sessions_dir.as_deref(), &session_id, &turns);
+                    let _ = save_session(config.sessions_dir.as_deref(), &session_id, turns);
                 }
                 let _ = emit_json(
                     out,
@@ -3745,13 +3727,7 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
                         "is_error": true,
                         "session_id": session_id,
                         "result": msg,
-                        "usage": {
-                            "input_tokens": total_usage.input_tokens,
-                            "output_tokens": total_usage.output_tokens,
-                            "cache_read_input_tokens": total_usage.cache_read_input_tokens,
-                            "cache_creation_input_tokens": total_usage.cache_creation_input_tokens,
-                            "api_bridge": true,
-                        }
+                        "usage": total_usage.to_json()
                     }),
                 )
                 .await;
@@ -3759,8 +3735,13 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
             }
         }
 
+        // A completed write must not be repeated because the optional resume file failed.
+        let mut session_id = session_id;
         if persist_session {
-            let _ = save_session(config.sessions_dir.as_deref(), &session_id, &turns);
+            if let Err(error) = save_session(config.sessions_dir.as_deref(), &session_id, turns) {
+                eprintln!("{error}");
+                session_id.clear();
+            }
         }
         emit_json(
             out,
@@ -3770,13 +3751,7 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
                 "is_error": false,
                 "session_id": session_id,
                 "result": final_text,
-                "usage": {
-                    "input_tokens": total_usage.input_tokens,
-                    "output_tokens": total_usage.output_tokens,
-                    "cache_read_input_tokens": total_usage.cache_read_input_tokens,
-                    "cache_creation_input_tokens": total_usage.cache_creation_input_tokens,
-                    "api_bridge": true,
-                }
+                "usage": total_usage.to_json()
             }),
         )
         .await?;

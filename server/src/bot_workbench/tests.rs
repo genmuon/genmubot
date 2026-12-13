@@ -1564,6 +1564,40 @@ async fn a_resume_that_died_starts_over_from_the_history() {
     assert!(run.handoff.unwrap().contains("question one"));
 }
 #[test]
+fn a_failed_checkpoint_overrides_init_and_cannot_skip_a_saved_turn() {
+    for (status, failed, id) in [("completed", false, ""), ("failed", true, "earlier")] {
+        let (a, _d) = fixture();
+        let task = {
+            let mut c = a.db.lock().unwrap();
+            let old = saved_task(&a, &mut c, "old", "old text", "completed");
+            event(
+                &c,
+                &old,
+                "output",
+                json!({"type":"thread.started","thread_id":"earlier"}),
+            )
+            .unwrap();
+            let recent = saved_task(&a, &mut c, "recent", "recent text", status);
+            c.execute(
+                "UPDATE bot_messages SET continuation='native' WHERE task_id=?1",
+                [&recent],
+            )
+            .unwrap();
+            for e in [
+                json!({"type":"system","subtype":"init","session_id":"earlier"}),
+                json!({"type":"result","is_error":failed,"session_id":id}),
+            ] {
+                event(&c, &recent, "output", e).unwrap();
+            }
+            saved_task(&a, &mut c, "next", "follow up", "queued")
+        };
+        let next = plan(&a, &task);
+        assert!(next.resume_id.is_none());
+        assert!(next.handoff.unwrap().contains("old text"));
+    }
+}
+
+#[test]
 fn a_completed_run_keeps_its_reply_and_drops_its_deltas() {
     let (a, _d) = fixture();
     let c = a.db.lock().unwrap();

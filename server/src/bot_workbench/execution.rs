@@ -166,7 +166,7 @@ fn plan(
     // A withdrawn turn still has its unclaimed prompt. A deleted turn that ran is in its session.
     let mut q = c.prepare_cached(&format!(
         "SELECT t.id, e.id IS NOT NULL AS ephemeral, m.continuation IS 'native' AS native,
-                m.origin IS 'compact' AND t.status='completed' AS compacted, t.status='failed' AS failed,
+                m.origin IS 'compact' AND t.status='completed' AS compacted, t.status IN ('failed','completed') AS needs_checkpoint,
                 {} OR CASE WHEN m.continuation='handoff' THEN
                     EXISTS(SELECT 1 FROM json_each(m.payload,'$.handed_off') j WHERE {})
                 ELSE 0 END AS deleted
@@ -259,8 +259,8 @@ fn plan(
             {
                 break;
             }
-        } else if native && row.get::<_, bool>("failed")? {
-            // A failed resume without a session ID must not retry the same session forever.
+        } else if native && row.get::<_, bool>("needs_checkpoint")? {
+            // Never resume an earlier checkpoint across a missing turn.
             break;
         }
     }

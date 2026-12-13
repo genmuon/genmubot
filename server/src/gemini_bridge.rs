@@ -1507,6 +1507,7 @@ struct SseAssembler {
     finish_reason: Option<String>,
     msg_id: String,
     started_message: bool,
+    done_marker: bool,
     open_block: Option<(i64, &'static str)>,
     next_block_index: i64,
 }
@@ -1630,7 +1631,11 @@ impl SseAssembler {
             return;
         };
         let payload = payload.trim();
-        if payload.is_empty() || payload == "[DONE]" {
+        if payload == "[DONE]" {
+            self.done_marker = true;
+            return;
+        }
+        if payload.is_empty() {
             return;
         }
         let Ok(chunk) = serde_json::from_str::<Value>(payload) else {
@@ -1782,12 +1787,19 @@ fn extract_api_error_message(body: &str, secrets: &[String]) -> String {
     scrub_error(&raw, secrets)
 }
 
-fn load_session(dir: &Path, session_id: &str) -> Vec<Value> {
-    let path = dir.join(format!("{session_id}.json"));
-    let Ok(bytes) = std::fs::read(&path) else {
-        return Vec::new();
-    };
-    serde_json::from_slice::<Vec<Value>>(&bytes).unwrap_or_default()
+fn load_session(dir: &Path, id: &str) -> Result<Vec<Value>, String> {
+    let contents: Vec<Value> = crate::bridge_extras::read_session(dir, id)?;
+    if contents.is_empty()
+        || contents.iter().any(|turn| {
+            !matches!(turn["role"].as_str(), Some("user" | "model"))
+                || !turn["parts"]
+                    .as_array()
+                    .is_some_and(|parts| !parts.is_empty())
+        })
+    {
+        return Err(crate::bridge_extras::NO_HISTORY.into());
+    }
+    Ok(contents)
 }
 
 fn trim_history(contents: &mut Vec<Value>) {
@@ -2197,28 +2209,13 @@ async fn execute_builtin_tool_scrubbed(
 }
 
 fn save_session(dir: &Path, session_id: &str, contents: &[Value]) -> Result<(), String> {
-    crate::service::private_dir(std::fs::DirBuilder::new().recursive(true))
-        .create(dir)
-        .map_err(|_| "Cannot create Gemini sessions directory")?;
     let mut trimmed = contents.to_vec();
     trim_history(&mut trimmed);
-    strip_inline_data_for_persistence(&mut trimmed);
-    let bytes = serde_json::to_vec(&trimmed).map_err(|_| "Cannot encode Gemini session")?;
-    let mut tmp =
-        tempfile::NamedTempFile::new_in(dir).map_err(|_| "Cannot create Gemini session file")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tmp.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|_| "Cannot set Gemini session permissions")?;
+    if trimmed.is_empty() {
+        return Err(crate::bridge_extras::NO_HISTORY.into());
     }
-    tmp.write_all(&bytes)
-        .map_err(|_| "Cannot write Gemini session file")?;
-    let target = dir.join(format!("{session_id}.json"));
-    tmp.persist(&target)
-        .map_err(|_| "Cannot persist Gemini session file")?;
-    Ok(())
+    strip_inline_data_for_persistence(&mut trimmed);
+    crate::bridge_extras::persist_session(dir, session_id, &trimmed)
 }
 
 fn build_request_body(
@@ -2397,7 +2394,7 @@ fn run_bridge_inner<'a>(
             .clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let mut contents = if persist_session && cli.resume.is_some() {
-            load_session(&cli.sessions_dir, &session_id)
+            load_session(&cli.sessions_dir, &session_id)?
         } else {
             Vec::new()
         };
@@ -2486,7 +2483,9 @@ fn run_bridge_inner<'a>(
         for iteration in 1..=max_iterations {
             compact_gemini_contents_for_budget(&mut contents, context_budget);
             let mut emergency_compacted = false;
-            let mut resp = loop {
+            let msg_id = format!("gemini-{iteration}");
+            let mut retried = false;
+            let assembler = loop {
                 let (endpoint, auth_res) = {
                     let mut guard = auth.lock().await;
                     let ep = guard.stream_endpoint(&cli.model)?;
@@ -2513,7 +2512,7 @@ fn run_bridge_inner<'a>(
 
                 let body =
                     build_request_body(&contents, &declarations, &cli.model, cli.effort.as_deref());
-                let resp = match client
+                let mut resp = match client
                     .post(&endpoint)
                     .header(hdr_name, hdr_val)
                     .header(reqwest::header::ACCEPT, "text/event-stream")
@@ -2569,46 +2568,62 @@ fn run_bridge_inner<'a>(
                     }));
                     return Err(err_text);
                 }
-                break resp;
+                let mut assembler = SseAssembler::new(msg_id.clone());
+                let mut events = Vec::new();
+                let mut interrupted = false;
+                loop {
+                    events.clear();
+                    let chunk = resp.chunk().await;
+                    let eof = match chunk {
+                        Ok(Some(bytes)) => {
+                            if let Err(error) = assembler.feed_bytes(&bytes, &mut events) {
+                                assembler.stream_error = Some(format!("API Error: 502 {error}"));
+                            }
+                            false
+                        }
+                        Ok(None) => {
+                            assembler.finish_stream(&mut events);
+                            true
+                        }
+                        Err(_) => {
+                            interrupted = true;
+                            break;
+                        }
+                    };
+                    if !retried {
+                        for event in &events {
+                            emit(event).map_err(|e| e.to_string())?;
+                        }
+                    }
+                    if eof || assembler.done_marker || assembler.stream_error.is_some() {
+                        break;
+                    }
+                }
+                if let Some(reason) = assembler
+                    .finish_reason
+                    .as_deref()
+                    .filter(|r| crate::bridge_extras::provider_aborted(r))
+                {
+                    assembler.stream_error = Some(format!(
+                        "Gemini response stopped by upstream (finishReason: {reason})"
+                    ));
+                }
+                // Some compatible endpoints send only final usage instead of a stop marker.
+                if assembler.stream_error.is_none()
+                    && assembler.block_reason.is_none()
+                    && (interrupted
+                        || (!assembler.done_marker
+                            && assembler.finish_reason.is_none()
+                            && assembler.last_usage.is_none()))
+                {
+                    if !retried {
+                        retried = true;
+                        continue;
+                    }
+                    assembler.stream_error = Some("API Error: incomplete model stream".into());
+                }
+                break assembler;
             };
-
-            let msg_id = format!("gemini-{iteration}");
-            let mut assembler = SseAssembler::new(msg_id.clone());
-            let mut stream_events = Vec::new();
-            while let Some(chunk) = resp.chunk().await.map_err(|e| {
-                let msg = format!("API Error: 502 {}", classify_reqwest_error(&e));
-                let _ = emit(&json!({
-                    "type": "result",
-                    "subtype": "error_during_execution",
-                    "is_error": true,
-                    "session_id": session_id,
-                    "result": msg,
-                    "usage": usage.to_json(),
-                }));
-                msg
-            })? {
-                stream_events.clear();
-                if let Err(err) = assembler.feed_bytes(&chunk, &mut stream_events) {
-                    let err_text = format!("API Error: 502 {err}");
-                    let _ = emit(&json!({
-                        "type": "result",
-                        "subtype": "error_during_execution",
-                        "is_error": true,
-                        "session_id": session_id,
-                        "result": err_text,
-                        "usage": usage.to_json(),
-                    }));
-                    return Err(err_text);
-                }
-                for ev in &stream_events {
-                    emit(ev).map_err(|e| e.to_string())?;
-                }
-            }
-            stream_events.clear();
-            assembler.finish_stream(&mut stream_events);
-            for ev in &stream_events {
-                emit(ev).map_err(|e| e.to_string())?;
-            }
 
             if let Some(meta) = &assembler.last_usage {
                 usage.add_metadata(meta);
@@ -2706,8 +2721,12 @@ fn run_bridge_inner<'a>(
                         return Err(err_text);
                     }
                 }
+                let mut session_id = session_id;
                 if persist_session {
-                    let _ = save_session(&cli.sessions_dir, &session_id, &contents);
+                    if let Err(error) = save_session(&cli.sessions_dir, &session_id, &contents) {
+                        eprintln!("{error}");
+                        session_id.clear();
+                    }
                 }
                 let secrets = auth.lock().await.secrets_to_scrub();
                 let scrubbed_final = scrub_multiline(&final_text, &secrets);
@@ -2866,9 +2885,6 @@ fn run_bridge_inner<'a>(
             }
         }
 
-        if persist_session {
-            let _ = save_session(&cli.sessions_dir, &session_id, &contents);
-        }
         let secrets = auth.lock().await.secrets_to_scrub();
         let scrubbed_final = scrub_multiline(&final_text, &secrets);
         emit(&json!({
@@ -3256,6 +3272,23 @@ dK0Hj/rEB9f6KPUBp4Kys8U=
             global_auth.stream_endpoint("gemini-3-pro").unwrap(),
             "https://aiplatform.googleapis.com/v1/projects/genmu-test-proj/locations/global/publishers/google/models/gemini-3-pro:streamGenerateContent?alt=sse"
         );
+    }
+
+    #[test]
+    fn gemini_resume_requires_a_real_history_and_preserves_the_last_good_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load_session(dir.path(), "old").is_err());
+        for body in ["", "x", "[]", "[{}]", r#"[{"role":"model","parts":[]}]"#] {
+            std::fs::write(dir.path().join("old.json"), body).unwrap();
+            assert!(load_session(dir.path(), "old").is_err(), "{body}");
+        }
+        let good = vec![json!({"role":"user","parts":[{"text":"keep"}]})];
+        save_session(dir.path(), "old", &good).unwrap();
+        let big = vec![json!({"role":"user","parts":[{"text":"x".repeat(16*1024*1024)}]})];
+        assert!(save_session(dir.path(), "old", &big)
+            .unwrap_err()
+            .contains("bytes"));
+        assert_eq!(load_session(dir.path(), "old").unwrap(), good);
     }
 
     #[tokio::test]

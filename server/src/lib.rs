@@ -865,6 +865,10 @@ fn native_session(c: &Connection, id: &str) -> rusqlite::Result<Option<String>> 
     let mut query = c.prepare("SELECT data FROM events WHERE task_id=?1 AND kind='output' AND json_extract(data,'$.type') IN ('thread.started','system','result') ORDER BY id DESC")?;
     for data in query.query_map([id], |r| r.get::<_, String>(0))? {
         if let Ok(v) = serde_json::from_str::<Value>(&data?) {
+            // A terminal rejection or an explicitly unavailable checkpoint supersedes init.
+            if v["type"] == "result" && (v["is_error"] == true || v["session_id"] == "") {
+                return Ok(None);
+            }
             let candidate = if provider == "codex" && v["type"] == "thread.started" {
                 v.get("thread_id")
             } else if (v["type"] == "system" || v["type"] == "result")

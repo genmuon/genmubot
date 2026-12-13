@@ -696,6 +696,125 @@ async fn builtin_workspace_tools_respect_access_and_scrub_secrets() {
     assert!(!cmd_out.contains("sk-secret-env"));
 }
 
+#[tokio::test]
+async fn invalid_or_missing_resume_never_starts_an_empty_conversation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("prior.json");
+    for state in [
+        None,
+        Some(""),
+        Some("!"),
+        Some(r#"{"version":1,"turns":[]}"#),
+        Some(r#"{"version":2,"turns":[{"user":"old","steps":[]}]}"#),
+    ] {
+        if let Some(contents) = state {
+            std::fs::write(&path, contents).unwrap();
+        }
+        let config = Config {
+            protocol: Protocol::OpenAi,
+            base_url: "http://127.0.0.1:1/v1".into(),
+            model: "fixture".into(),
+            access: Access::ReadOnly,
+            offline_commands: true,
+            no_builtin_tools: true,
+            effort: None,
+            resume: Some("prior".into()),
+            lease: None,
+            sessions_dir: Some(dir.path().to_owned()),
+            key_file: None,
+            blocked_loopback_ports: Vec::new(),
+        };
+        let mut out = Vec::new();
+        let err = execute_run(
+            &config,
+            dir.path(),
+            "new",
+            "",
+            None,
+            crate::http_client::no_proxy_no_redirect(),
+            &mut out,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("session history"), "{state:?}: {err}");
+        assert!(out.is_empty());
+        assert_eq!(std::fs::read_to_string(&path).ok().as_deref(), state);
+    }
+}
+
+#[tokio::test]
+async fn replay_of_an_interrupted_step_keeps_results_and_never_replays_tools() {
+    for protocol in [Protocol::OpenAi, Protocol::Anthropic] {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let received = requests.clone();
+        let app = Router::new().fallback(post(move |Json(body): Json<Value>| {
+            let mut seen = received.lock().unwrap();
+            seen.push(body);
+            let n = seen.len();
+            async move {
+                let sse = match (protocol, n) {
+                    (Protocol::OpenAi, 1) => "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"one\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"note\\\"}\"}}]}}]}\n\ndata: [DONE]\n\n",
+                    (Protocol::OpenAi, 2) => "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+                    (Protocol::OpenAi, _) => "data: {\"choices\":[{\"delta\":{\"content\":\"full\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    (Protocol::Anthropic, 1) => "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"one\",\"name\":\"read_file\",\"input\":{\"path\":\"note\"}}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+                    (Protocol::Anthropic, 2) => "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n",
+                    (Protocol::Anthropic, _) => "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"full\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+                };
+                ([("content-type", "text/event-stream")], sse)
+            }
+        }));
+        let (base_url, server) = spawn_mock_server(app).await;
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join("note");
+        std::fs::write(&note, "found").unwrap();
+        let config = Config {
+            protocol,
+            base_url,
+            model: "fixture".into(),
+            access: Access::ReadOnly,
+            offline_commands: true,
+            no_builtin_tools: false,
+            effort: None,
+            resume: None,
+            lease: None,
+            // Simulate an unavailable checkpoint directory after successful inference.
+            sessions_dir: Some(note),
+            key_file: None,
+            blocked_loopback_ports: Vec::new(),
+        };
+        let mut out = Vec::new();
+        execute_run(
+            &config,
+            dir.path(),
+            "summarize",
+            "fixture",
+            None,
+            crate::http_client::no_proxy_no_redirect(),
+            &mut out,
+        )
+        .await
+        .unwrap();
+        server.abort();
+        let calls = requests.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[1], calls[2]);
+        assert!(calls[1].to_string().contains("found"));
+        let records: Vec<Value> = std::str::from_utf8(&out)
+            .unwrap()
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        assert_eq!(records.iter().filter(|e| e["type"] == "user").count(), 1);
+        let result = records.last().unwrap();
+        assert_eq!(result["result"], "full");
+        assert_eq!(result["session_id"], "");
+        assert_eq!(result["is_error"], false);
+        assert!(!records
+            .iter()
+            .any(|e| e["type"] == "stream_event" && e.to_string().contains("full")));
+    }
+}
+
 #[test]
 fn session_persistence_trims_cleanly_to_max_saved_turns() {
     let dir = tempfile::tempdir().unwrap();
@@ -711,8 +830,8 @@ fn session_persistence_trims_cleanly_to_max_saved_turns() {
             }],
         })
         .collect();
-    save_session(Some(dir.path()), "sess-trim", &turns).unwrap();
-    let loaded = load_session(Some(dir.path()), "sess-trim");
+    save_session(Some(dir.path()), "sess-trim", turns).unwrap();
+    let loaded = load_session(Some(dir.path()), "sess-trim").unwrap();
     assert_eq!(loaded.len(), MAX_SAVED_TURNS);
     assert_eq!(loaded.first().unwrap().user, "turn-20");
     assert_eq!(loaded.last().unwrap().user, "turn-99");
@@ -1174,6 +1293,15 @@ async fn non_sse_json_refusal_and_empty_eof_emit_error_instead_of_success() {
                             ),
                         )
                             .into_response(),
+                        3 | 4 | 5 => (
+                            StatusCode::OK,
+                            [("content-type", "text/event-stream")],
+                            Body::from(match m {
+                                3 => "data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n",
+                                4 => "data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\ndata: {\"error\":{\"message\":\"upstream abort\"}}\n\n",
+                                _ => "data: {\"choices\":[{\"delta\":{\"content\":\"half\"},\"finish_reason\":\"cancelled\"}]}\n\ndata: [DONE]\n\n",
+                            }),
+                        ).into_response(),
                         // 2: premature empty EOF
                         _ => (
                             StatusCode::OK,
@@ -1208,6 +1336,9 @@ async fn non_sse_json_refusal_and_empty_eof_emit_error_instead_of_success() {
         (0, "insufficient_quota"),
         (1, "content_filter"),
         (2, "empty"),
+        (3, "incomplete"),
+        (4, "upstream abort"),
+        (5, "cancelled"),
     ] {
         *mode.lock().unwrap() = case;
         let mut out = Vec::new();

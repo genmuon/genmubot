@@ -1833,6 +1833,72 @@ pub fn read_file_bounded(path: &Path, max_bytes: u64, label: &str) -> Result<Vec
     Ok(buf)
 }
 
+pub(crate) fn provider_aborted(reason: &str) -> bool {
+    matches!(
+        reason.to_ascii_lowercase().as_str(),
+        "abort"
+            | "aborted"
+            | "cancel"
+            | "cancelled"
+            | "canceled"
+            | "error"
+            | "failed"
+            | "refusal"
+            | "content_filter"
+            | "safety"
+            | "blocked"
+            | "recitation"
+    )
+}
+
+const MAX_SESSION_FILE_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const NO_HISTORY: &str = "Cannot resume: session history is missing or invalid";
+
+pub(crate) fn read_session<T: serde::de::DeserializeOwned>(
+    dir: &Path,
+    id: &str,
+) -> Result<T, String> {
+    if !crate::runner::valid_session_id(id) {
+        return Err(NO_HISTORY.into());
+    }
+    let path = dir.join(format!("{id}.json"));
+    let bytes = read_file_bounded(&path, MAX_SESSION_FILE_BYTES, "16 MiB session")
+        .map_err(|error| format!("{NO_HISTORY} ({error})"))?;
+    serde_json::from_slice(&bytes).map_err(|_| NO_HISTORY.into())
+}
+
+pub(crate) fn persist_session(
+    dir: &Path,
+    id: &str,
+    history: &impl serde::Serialize,
+) -> Result<(), String> {
+    if !crate::runner::valid_session_id(id) {
+        return Err("Invalid session ID".into());
+    }
+    let bytes = serde_json::to_vec(history).map_err(|_| "Cannot encode session history")?;
+    if bytes.len() as u64 > MAX_SESSION_FILE_BYTES {
+        return Err(format!(
+            "Session history exceeds 16 MiB by {} bytes",
+            bytes.len() as u64 - MAX_SESSION_FILE_BYTES
+        ));
+    }
+    crate::service::private_dir(std::fs::DirBuilder::new().recursive(true))
+        .create(dir)
+        .map_err(|_| "Cannot create sessions directory")?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|_| "Cannot create session file")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|_| "Cannot set session permissions")?;
+    }
+    std::io::Write::write_all(&mut tmp, &bytes).map_err(|_| "Cannot write session file")?;
+    tmp.persist(dir.join(format!("{id}.json")))
+        .map_err(|_| "Cannot persist session file")?;
+    Ok(())
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExtractedDocument {
     pub text: String,
