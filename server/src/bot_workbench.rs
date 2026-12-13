@@ -727,7 +727,11 @@ async fn chat_for(
                 .find(|a| a["id"] == event["data"]["action_id"])
             {
                 Some(action) if action.get("approval_notice").is_some() => {
+                    let waiting = event["data"]["waits_for_approval"] == true;
                     event["data"] = json!({"action_id":action["id"],"status":action["status"]});
+                    if waiting {
+                        event["data"]["waits_for_approval"] = json!(true);
+                    }
                 }
                 Some(_) => {}
                 None => *event = Value::Null,

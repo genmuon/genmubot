@@ -3075,6 +3075,7 @@
     "等你选择": "Choose an option",
     "等待创建": "Waiting to create",
     "等待复制": "Waiting to copy",
+    "等待审批 {0}": "Approval wait {0}",
     "等待授权": "Waiting for authorization",
     "等待授权…": "Waiting for authorization…",
     "等待用户处理": "Waiting for you",

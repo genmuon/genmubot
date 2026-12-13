@@ -1661,6 +1661,46 @@ fn a_run_still_going_counts_its_changes_until_the_recorded_ones_replace_them() {
 }
 
 #[test]
+fn approval_time_is_a_union_of_blocking_intervals_only() {
+    let stamped = |sec, kind, id, blocking| {
+        let mut entry = event(
+            sec,
+            "t",
+            kind,
+            json!({"action_id":id, "waits_for_approval":blocking}),
+        );
+        entry["event"]["created_at"] = json!(format!("2026-11-28T10:00:{sec:02}Z"));
+        entry
+    };
+    let run = |entries: &[Value]| work_activity(&entries.iter().collect::<Vec<_>>(), None, &[]);
+    for terminal in ["completed", "stopped", "interrupted", "failed"] {
+        let mut events = vec![
+            stamped(0, "running", "", false),
+            stamped(1, "connector_action", "a", true),
+            stamped(2, "connector_action", "notice", false),
+            stamped(3, "connector_action", "b", true),
+            stamped(4, "connector_action_started", "a", false),
+            stamped(5, "connector_action_finished", "a", false),
+        ];
+        let live = run(&events);
+        assert_eq!(
+            live["waiting_since_ms"],
+            live["started_ms"].as_i64().unwrap() + 1000
+        );
+        events.extend([
+            stamped(6, "connector_action_finished", "b", false),
+            stamped(8, "connector_action", "c", true),
+            stamped(11, terminal, "", false),
+            stamped(12, "connector_action_finished", "c", false),
+        ]);
+        let finished = run(&events);
+        assert_eq!(finished["elapsed_secs"], 3);
+        assert_eq!(finished["waited_ms"], 8000);
+        assert!(finished["waiting_since_ms"].is_null());
+    }
+}
+
+#[test]
 fn task_activity_uses_recorded_runtime_and_named_delegation_results() {
     let stamped = |id, kind, at: &str, data| {
         let mut entry = event(id, "t", kind, data);

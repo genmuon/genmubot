@@ -929,6 +929,9 @@ fn changed_files(files: &Value, secrets: &[String]) -> Value {
 fn work_activity(records: &[&Value], task: Option<&Value>, secrets: &[String]) -> Value {
     let mut started = None;
     let mut ended = None;
+    let mut pending = HashSet::new();
+    let mut waiting_since = None;
+    let mut waited_ms = 0_i64;
     let mut terminal = false;
     let mut execution = None;
     let mut latest_report = None;
@@ -938,6 +941,28 @@ fn work_activity(records: &[&Value], task: Option<&Value>, secrets: &[String]) -
         let data = &event["data"];
         match event["kind"].as_str() {
             Some("running") if started.is_none() => started = web_rules::event_time(entry),
+            Some("connector_action") if !terminal && data["waits_for_approval"] == true => {
+                if let (Some(id), Some(start), Some(at)) = (
+                    data["action_id"].as_str(),
+                    started,
+                    web_rules::event_time(entry),
+                ) && pending.insert(id)
+                    && pending.len() == 1
+                {
+                    waiting_since = Some(at.max(start));
+                }
+            }
+            Some("connector_action_started" | "connector_action_finished") if !terminal => {
+                if data["action_id"]
+                    .as_str()
+                    .is_some_and(|id| pending.remove(id))
+                    && pending.is_empty()
+                    && let (Some(from), Some(to)) =
+                        (waiting_since.take(), web_rules::event_time(entry))
+                {
+                    waited_ms += (to - from).num_milliseconds().max(0);
+                }
+            }
             Some("execution")
                 if matches!(
                     data["node"]["kind"].as_str(),
@@ -959,6 +984,9 @@ fn work_activity(records: &[&Value], task: Option<&Value>, secrets: &[String]) -
             Some("completed" | "failed" | "stopped" | "interrupted") => {
                 terminal = true;
                 ended = web_rules::event_time(entry).or(ended);
+                if let (Some(from), Some(to)) = (waiting_since.take(), ended) {
+                    waited_ms += (to - from).num_milliseconds().max(0);
+                }
             }
             Some("delegated") => {
                 if let (Some(id), Some(name)) = (data["task_id"].as_str(), data["name"].as_str())
@@ -994,7 +1022,11 @@ fn work_activity(records: &[&Value], task: Option<&Value>, secrets: &[String]) -
             return None;
         }
         let end = latest_report.map_or(end, |report| end.max(report));
-        (end >= start).then(|| (end - start).num_seconds() as u64)
+        (end >= start).then(|| {
+            let total = (end - start).num_milliseconds();
+            waited_ms = waited_ms.min(total);
+            ((total - waited_ms) / 1000) as u64
+        })
     });
     if started.is_none() && bots.is_empty() && execution.is_none() {
         return Value::Null;
@@ -1007,6 +1039,12 @@ fn work_activity(records: &[&Value], task: Option<&Value>, secrets: &[String]) -
             json!({"name":redact_text(name, secrets), "status":status})
         ).collect::<Vec<_>>()
     });
+    if waited_ms > 0 {
+        activity["waited_ms"] = json!(waited_ms);
+    }
+    if let Some(waiting) = waiting_since {
+        activity["waiting_since_ms"] = json!(waiting.timestamp_millis());
+    }
     if let Some(execution) = execution {
         activity["execution"] = execution;
     }

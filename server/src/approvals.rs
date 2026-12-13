@@ -796,7 +796,13 @@ CREATE TABLE IF NOT EXISTS bot_approval_modes(bot_id TEXT PRIMARY KEY REFERENCES
 }
 // Keep the same action visible in each source conversation, including after it is decided.
 fn action_event(c: &Connection, task: &str, kind: &str, data: Value) -> rusqlite::Result<()> {
-    event(c, task, kind, data.clone())?;
+    // Only the caller of the synchronous permission prompt stops working.
+    // Its parents receive a notification and may still be running.
+    let mut local = data.clone();
+    if kind == "connector_action" && data["connector"] == permission::CONNECTOR {
+        local["waits_for_approval"] = json!(true);
+    }
+    event(c, task, kind, local)?;
     let mut shown = std::collections::HashSet::new();
     let current: String =
         c.query_row("SELECT bot_id FROM tasks WHERE id=?1", [task], |r| r.get(0))?;

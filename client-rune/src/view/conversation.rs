@@ -4200,11 +4200,7 @@ pub(super) fn working(s: &State, k: &Kit, task: &str) -> Option<El> {
         })
     });
     let elapsed = (!queued && !writing(s, task))
-        .then(|| {
-            let started = thinking_started_ms(s, task)?;
-            let since = s.task_clock_ms.checked_sub(started)?;
-            (since >= 0).then_some((since / 1000) as u64)
-        })
+        .then(|| thinking_elapsed(s, task))
         .flatten()
         .map(|secs| {
             text(genmubot_client_core::i18n::t(
@@ -4316,20 +4312,30 @@ fn thinking_rows(s: &State, k: &Kit, _bot: Option<&Value>) -> El {
     rows
 }
 
-fn thinking_started_ms(s: &State, task: &str) -> Option<i64> {
-    s.messages
-        .iter()
-        .filter(|m| m["task_id"] == task)
-        .filter_map(|m| {
-            m["activity"]["started_ms"].as_i64().or_else(|| {
-                m["created_at"]
-                    .as_str()
-                    .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
-                    .map(|dt| dt.timestamp_millis())
-            })
-        })
-        .min()
-        .or_else(|| s.task_heard.get(task).copied())
+fn active_seconds(activity: &Value, now: i64) -> Option<u64> {
+    let end = activity["waiting_since_ms"].as_i64().unwrap_or(now);
+    let elapsed = end.checked_sub(activity["started_ms"].as_i64()?)?;
+    let wait = activity["waited_ms"].as_i64().unwrap_or_default().max(0);
+    (elapsed >= 0).then(|| (elapsed.saturating_sub(wait).max(0) / 1000) as u64)
+}
+
+fn thinking_elapsed(s: &State, task: &str) -> Option<u64> {
+    let mut first = None;
+    for m in s.messages.iter().filter(|m| m["task_id"] == task) {
+        if m["activity"]["started_ms"].is_number() {
+            return active_seconds(&m["activity"], s.task_clock_ms);
+        }
+        if let Some(at) = m["created_at"]
+            .as_str()
+            .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+            .map(|dt| dt.timestamp_millis())
+        {
+            first = Some(first.map_or(at, |time: i64| time.min(at)));
+        }
+    }
+    let start = first.or_else(|| s.task_heard.get(task).copied())?;
+    let since = s.task_clock_ms.checked_sub(start)?;
+    (since >= 0).then_some((since / 1000) as u64)
 }
 
 pub(super) fn poll_task_time(s: &mut State, tx: &mut rune::Tx) -> bool {
@@ -4485,10 +4491,10 @@ pub(super) fn task_summary_indexed(
         .unwrap_or_default();
     let activity = &m["activity"];
     let running = live && activity["finished"] != true;
-    let start = activity["started_ms"].as_i64();
     let elapsed = activity["elapsed_secs"].as_u64().or_else(|| {
-        let since_start = s.task_clock_ms.checked_sub(start?)?;
-        (running && since_start >= 0).then_some((since_start / 1000) as u64)
+        running
+            .then(|| active_seconds(activity, s.task_clock_ms))
+            .flatten()
     });
     let waiting = activity["bots"]
         .as_array()
@@ -4531,9 +4537,9 @@ pub(super) fn task_summary_indexed(
     let default_open = running && s.developer;
     let open = expandable && default_open != s.edits.contains_key(&flag);
     let mut fields = Vec::new();
-    if waiting {
+    if waiting || activity["waiting_since_ms"].is_number() {
         fields.push(tr("等待用户处理"));
-    } else if running && (start.is_some() || !steps.is_empty()) {
+    } else if running && (activity["started_ms"].is_number() || !steps.is_empty()) {
         fields.push(tr("正在处理"));
         if !open && let Some(activity) = super::run_steps::live_activity(steps) {
             fields.push(activity);
@@ -4541,6 +4547,9 @@ pub(super) fn task_summary_indexed(
     }
     if let Some(elapsed) = elapsed {
         fields.push(t("用时 {0}", &[&duration(elapsed)]));
+        if !running && let Some(ms) = activity["waited_ms"].as_u64().filter(|n| *n >= 1000) {
+            fields.push(t("等待审批 {0}", &[&duration(ms / 1000)]));
+        }
     }
     if !steps.is_empty() {
         let completed = !live && !waiting && m["failed"] != true && m["end_note"].is_null();
@@ -6361,6 +6370,18 @@ mod tests {
         rt.key(KeyEvent::from(Key::Up));
         rt.frame(0.0);
         assert!(!rt.state.editing_current_turn());
+    }
+
+    #[test]
+    fn active_clock_freezes_and_resumes_without_charging_for_approval() {
+        let mut run = json!({"started_ms":1000,"waiting_since_ms":2000});
+        for now in [2000, 10000, 90000] {
+            assert_eq!(active_seconds(&run, now), Some(1));
+        }
+        run["waiting_since_ms"] = Value::Null;
+        run["waited_ms"] = json!(88000);
+        assert_eq!(active_seconds(&run, 91000), Some(2));
+        assert_eq!(active_seconds(&Value::Null, 91000), None);
     }
 
     #[test]

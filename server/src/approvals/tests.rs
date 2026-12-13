@@ -1545,6 +1545,16 @@ mod engine_permission {
             "Bash(unsandboxed:cargo build)"
         );
         assert!(card["expires_at"].as_i64().unwrap() <= now() + 60);
+        let waiting: bool = a
+            .db()
+            .query_row(
+                "SELECT json_extract(data,'$.waits_for_approval') FROM events
+             WHERE kind='connector_action' AND json_extract(data,'$.action_id')=?1",
+                [card["id"].as_str().unwrap()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(waiting);
         decide(&a, &card, false, false).await;
         let answer = run.await.unwrap();
         assert_eq!(answer["behavior"], "allow");
