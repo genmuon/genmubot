@@ -1080,15 +1080,26 @@ fn launch_package(
         .map(drop)
 }
 
-/// Where a packaged build keeps the channel configuration: next to the Windows executable, or
-/// in the Mac bundle's Resources. None for a development build run outside a package.
+/// The Personal Edition also ships as a Mac bundle or Windows executable. Its session
+/// policy opts out of the signed update channel, including checks on focus and timers.
 pub fn config_location() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
+    let hooks = crate::hooks::default_hooks();
+    channel_path(
+        &std::env::current_exe().ok()?,
+        hooks.session().startup_updates_enabled(),
+    )
+}
+
+fn channel_path(exe: &Path, enabled: bool) -> Option<PathBuf> {
+    if !enabled {
+        return None;
+    }
+    // An enabled channel must still report a missing or unreadable configuration.
     if cfg!(all(windows, target_arch = "x86_64")) {
         return Some(exe.with_file_name(CONFIG_NAME));
     }
     #[cfg(target_os = "macos")]
-    if let Some(bundle) = mac::bundle_of(&exe) {
+    if let Some(bundle) = mac::bundle_of(exe) {
         return Some(bundle.join("Contents/Resources").join(CONFIG_NAME));
     }
     None
@@ -1893,6 +1904,30 @@ mod tests {
         // Nothing here and nothing offered: the usual case stays quiet.
         updater.settle(updater.fetch_backend(&client, &config));
         assert_eq!(calls.load(Ordering::SeqCst), woken + 1);
+    }
+
+    #[test]
+    fn packaged_personal_builds_have_no_update_channel() {
+        let exe = Path::new("Genmubot Personal.app/Contents/MacOS/GenmubotRune");
+        assert_eq!(channel_path(exe, false), None);
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            channel_path(exe, true),
+            Some(PathBuf::from("Genmubot Personal.app/Contents/Resources").join(CONFIG_NAME))
+        );
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            let exe = Path::new("Genmubot Personal/GenmubotRune.exe");
+            assert_eq!(channel_path(exe, false), None);
+            assert_eq!(
+                channel_path(exe, true),
+                Some(exe.with_file_name(CONFIG_NAME))
+            );
+        }
+        let profile = tempfile::tempdir().unwrap();
+        let updater = Updater::open(profile.path(), 4438, "1.0.0", || {});
+        updater.check();
+        assert_eq!(updater.phase(), Phase::Disabled);
     }
 
     #[test]
