@@ -1569,7 +1569,7 @@ async fn non_sse_json_refusal_and_empty_eof_emit_error_instead_of_success() {
                             ),
                         )
                             .into_response(),
-                        3 | 4 | 5 => (
+                        3..=5 => (
                             StatusCode::OK,
                             [("content-type", "text/event-stream")],
                             Body::from(match m {
