@@ -47,7 +47,6 @@ const MAX_HTTP_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_TOKEN_BODY_BYTES: usize = 64 * 1024;
 const MAX_READ_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_EDIT_FILE_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_CMD_STREAM_HALF_BYTES: usize = 128 * 1024;
 const MAX_LIST_ENTRIES: usize = 500;
 const MAX_GREP_MATCHES: usize = 200;
 const MAX_GREP_FILE_BYTES: u64 = 1024 * 1024;
@@ -55,7 +54,6 @@ const MAX_GREP_DEPTH: usize = 16;
 const MAX_GREP_FILES: usize = 5_000;
 const MAX_GREP_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_GREP_DURATION: Duration = Duration::from_secs(10);
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(300);
 const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(60);
 
@@ -992,14 +990,8 @@ fn builtin_tool_declarations_with_options(
         if !offline_commands {
             decls.push(json!({
                 "name": "run_command",
-                "description": "Run a shell command in the workspace directory (60s timeout, 64 KiB output cap).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "command": { "type": "string", "description": "Shell command to execute" }
-                    },
-                    "required": ["command"]
-                }
+                "description": crate::bridge_extras::SHELL_DESCRIPTION,
+                "parameters": crate::bridge_extras::shell_parameters()
             }));
         }
     }
@@ -1430,7 +1422,15 @@ async fn tool_run_command(
     access: Access,
     offline_commands: bool,
 ) -> Result<Value, String> {
-    tool_run_command_scrubbed(root, args, access, offline_commands, &[]).await
+    tool_run_command_scrubbed(
+        root,
+        args,
+        access,
+        offline_commands,
+        &[],
+        &Default::default(),
+    )
+    .await
 }
 
 async fn tool_run_command_scrubbed(
@@ -1439,6 +1439,7 @@ async fn tool_run_command_scrubbed(
     access: Access,
     offline_commands: bool,
     secrets: &[String],
+    local: &crate::bridge_extras::WorkspaceTools,
 ) -> Result<Value, String> {
     if access == Access::ReadOnly {
         return Err("run_command is not allowed in read_only access mode".into());
@@ -1446,23 +1447,23 @@ async fn tool_run_command_scrubbed(
     if offline_commands {
         return Err("run_command is disabled in offline mode".into());
     }
-    let cmd_str = args["command"]
-        .as_str()
-        .filter(|s| !s.trim().is_empty())
-        .ok_or("Missing required argument: command")?;
-    let output = crate::bridge_extras::run_shell_command(
-        cmd_str,
-        root,
-        COMMAND_TIMEOUT,
-        MAX_CMD_STREAM_HALF_BYTES,
-    )
-    .await?;
+    use crate::bridge_extras::CommandReply;
+    let output = match local
+        .command(args, root, |dir| {
+            resolve_tool_path(root, dir, access, false)
+        })
+        .await?
+    {
+        CommandReply::Finished(output) => output,
+        CommandReply::State(info) => return Ok(info),
+    };
     let stdout_raw = scrub_multiline(&String::from_utf8_lossy(&output.stdout), secrets);
     let stderr_raw = scrub_multiline(&String::from_utf8_lossy(&output.stderr), secrets);
     let stdout = crate::bridge_extras::compact_tool_output(&stdout_raw, MAX_TOOL_OUTPUT_BYTES);
     let stderr = crate::bridge_extras::compact_tool_output(&stderr_raw, MAX_TOOL_OUTPUT_BYTES / 2);
     Ok(json!({
         "exit_code": output.exit_code,
+        "truncated": output.truncated || stdout_raw.len()>MAX_TOOL_OUTPUT_BYTES || stderr_raw.len()>MAX_TOOL_OUTPUT_BYTES/2,
         "stdout": stdout,
         "stderr": stderr,
     }))
@@ -2192,14 +2193,14 @@ async fn execute_builtin_tool_scrubbed(
     access: Access,
     offline_commands: bool,
     secrets: &[String],
-    files: &crate::bridge_extras::FileVersions,
+    local: &crate::bridge_extras::WorkspaceTools,
 ) -> Result<Value, String> {
     let allow_web = access != Access::ReadOnly && !offline_commands;
     match name {
         "read_file" | "list_files" | "grep_search" => {
             let root = workspace_root.to_path_buf();
             let args = args.clone();
-            let files = files.clone();
+            let files = local.files.clone();
             let name_owned = name.to_owned();
             tokio::task::spawn_blocking(move || match name_owned.as_str() {
                 "read_file" => read_versioned(&root, &args, access, &files),
@@ -2231,10 +2232,18 @@ async fn execute_builtin_tool_scrubbed(
                     .map(|content| json!({"content": content}))
             }
         }
-        "write_file" => tool_write_file(workspace_root, args, access, files),
-        "edit_file" => tool_edit_file(workspace_root, args, access, files),
+        "write_file" => tool_write_file(workspace_root, args, access, &local.files),
+        "edit_file" => tool_edit_file(workspace_root, args, access, &local.files),
         "run_command" => {
-            tool_run_command_scrubbed(workspace_root, args, access, offline_commands, secrets).await
+            tool_run_command_scrubbed(
+                workspace_root,
+                args,
+                access,
+                offline_commands,
+                secrets,
+                local,
+            )
+            .await
         }
         other => Err(format!("Unknown tool: {other}")),
     }
@@ -2450,7 +2459,7 @@ fn run_bridge_inner<'a>(
             .filter_map(|d| d["name"].as_str().map(str::to_owned))
             .collect();
         let mut mcp_client: Option<crate::tool_proxy::ProxyConfig> = None;
-        let files = crate::bridge_extras::FileVersions::default();
+        let local = crate::bridge_extras::WorkspaceTools::default();
         let mut mcp_tools: HashSet<String> = HashSet::new();
 
         // Subagents strictly never receive MCP tools or tool leases.
@@ -2797,7 +2806,7 @@ fn run_bridge_inner<'a>(
                             cli.access,
                             cli.offline_commands,
                             &[],
-                            &files,
+                            &local,
                         )
                     }))
                     .await
@@ -2879,7 +2888,7 @@ fn run_bridge_inner<'a>(
                         cli.access,
                         cli.offline_commands,
                         &secrets,
-                        &files,
+                        &local,
                     )
                     .await
                 };
@@ -3759,6 +3768,47 @@ dK0Hj/rEB9f6KPUBp4Kys8U=
         assert!(assembler.feed_bytes(&oversized, &mut events).is_err());
     }
 
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn gemini_commands_report_the_directory_truncation_and_missing_exit_status() {
+        let root = tempfile::tempdir().unwrap();
+        let sub = root.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("input.txt"), "same root").unwrap();
+        for (command, exit, cut) in [
+            ("cat input.txt", Some(0), false),
+            ("exit 1", Some(1), false),
+            ("kill -TERM $$", None, false),
+            ("head -c 300000 /dev/zero; printf tail", Some(0), true),
+        ] {
+            let result = tool_run_command(
+                root.path(),
+                &json!({"command":command,"workdir":"sub"}),
+                Access::Workspace,
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(result["exit_code"], json!(exit));
+            assert_eq!(result["truncated"], cut);
+            if cut {
+                assert!(result["stdout"].as_str().unwrap().ends_with("tail"));
+            }
+            if command.starts_with("cat") {
+                assert_eq!(result["stdout"], "same root");
+            }
+        }
+        for workdir in [json!("missing"), json!(42), json!("sub/input.txt")] {
+            assert!(tool_run_command(
+                root.path(),
+                &json!({"command":"true","workdir":workdir}),
+                Access::Workspace,
+                false
+            )
+            .await
+            .is_err());
+        }
+    }
     #[tokio::test]
     async fn offline_commands_disables_run_command_and_safety_block_returns_error() {
         let decls_online = builtin_tool_declarations(Access::Workspace, false);

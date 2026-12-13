@@ -1696,6 +1696,42 @@ async fn wait_pid_gone(pid: i32) -> bool {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn command_timeout_and_turn_cleanup_stop_all_local_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = run_shell_command("sleep 30", dir.path(), Duration::from_millis(20), 100).await;
+    assert!(run.unwrap_err().contains("timed out"));
+    let tools = WorkspaceTools::default();
+    let args = json!({"command":"echo $$ > running; sleep 30","yield_ms":1});
+    let CommandReply::State(running) = tools
+        .command(&args, dir.path(), |_| unreachable!())
+        .await
+        .unwrap()
+    else {
+        panic!("did not yield")
+    };
+    let wait = json!({"job_id": running["job_id"]});
+    assert!(WorkspaceTools::default()
+        .command(&wait, dir.path(), |_| unreachable!())
+        .await
+        .is_err());
+    let pid = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if let Some(pid) = std::fs::read_to_string(dir.path().join("running"))
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+            {
+                return pid;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(tools);
+    assert!(wait_pid_gone(pid).await);
+}
+#[cfg(unix)]
+#[tokio::test]
 async fn run_shell_command_terminates_detached_grandchild_with_redirected_stdio() {
     let dir = tempfile::tempdir().unwrap();
     let pid_file = dir.path().join("bg.pid");
@@ -1706,7 +1742,7 @@ async fn run_shell_command_terminates_detached_grandchild_with_redirected_stdio(
     let out = run_shell_command(&cmd, dir.path(), Duration::from_secs(10), 64 * 1024)
         .await
         .unwrap();
-    assert_eq!(out.exit_code, 0);
+    assert_eq!(out.exit_code, Some(0));
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "done");
 
     let pid: i32 = std::fs::read_to_string(&pid_file)
@@ -1756,7 +1792,7 @@ async fn run_shell_command_preserves_output_when_grandchild_holds_pipe_open() {
     );
 
     let out1 = res1.unwrap();
-    assert_eq!(out1.exit_code, 0);
+    assert_eq!(out1.exit_code, Some(0));
     assert!(
         String::from_utf8_lossy(&out1.stdout).contains("hello-before-bg"),
         "stdout lost on drain timeout: {:?}",
@@ -1769,7 +1805,7 @@ async fn run_shell_command_preserves_output_when_grandchild_holds_pipe_open() {
     );
 
     let out2 = res2.unwrap();
-    assert_eq!(out2.exit_code, 0);
+    assert_eq!(out2.exit_code, Some(0));
     assert!(
         String::from_utf8_lossy(&out2.stdout).contains("fast-stdout"),
         "already-closed stdout lost when stderr timed out: {:?}",

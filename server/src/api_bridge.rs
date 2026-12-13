@@ -33,11 +33,9 @@ const MAX_FILE_READ_BYTES: usize = 64 * 1024;
 const MAX_EDIT_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_LINE_SCAN_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CMD_OUTPUT_BYTES: usize = 64 * 1024;
-const MAX_CMD_STREAM_HALF_BYTES: usize = 128 * 1024;
 const MAX_MCP_RESULT_BYTES: usize = 128 * 1024;
 const MAX_HTTP_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_ERROR_MSG_BYTES: usize = 4096;
-const CMD_TIMEOUT: Duration = Duration::from_secs(60);
 const STREAM_CHUNK_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_LIST_ENTRIES: usize = 200;
 const MAX_GREP_MATCHES: usize = 100;
@@ -540,7 +538,7 @@ struct ToolContext {
     proxy: Option<ProxyConfig>,
     tools: Vec<ToolDef>,
     mcp_names: HashSet<String>,
-    files: crate::bridge_extras::FileVersions,
+    local: crate::bridge_extras::WorkspaceTools,
 }
 
 impl Drop for ToolContext {
@@ -653,7 +651,7 @@ impl ToolContext {
             proxy,
             tools,
             mcp_names,
-            files: Default::default(),
+            local: Default::default(),
         }
     }
 
@@ -726,7 +724,7 @@ impl ToolContext {
                 let workspace = self.workspace.clone();
                 let access = self.access;
                 let input = input.clone();
-                let files = self.files.clone();
+                let files = self.local.files.clone();
                 let name_owned = name.to_owned();
                 tokio::task::spawn_blocking(move || match name_owned.as_str() {
                     "read_file" => tool_read_file_sync(&workspace, access, &input, &files),
@@ -810,7 +808,7 @@ impl ToolContext {
 
     #[cfg(test)]
     fn tool_read_file(&self, input: &Value) -> Result<String, String> {
-        tool_read_file_sync(&self.workspace, self.access, input, &self.files)
+        tool_read_file_sync(&self.workspace, self.access, input, &self.local.files)
     }
 
     fn tool_write_file(&self, input: &Value) -> Result<String, String> {
@@ -827,7 +825,9 @@ impl ToolContext {
         }
         // Re-verify confinement after directory creation to prevent symlink races.
         let verified = resolve_tool_path(&self.workspace, path_str, self.access)?;
-        self.files.write(&verified, content.as_bytes(), None)?;
+        self.local
+            .files
+            .write(&verified, content.as_bytes(), None)?;
         Ok(format!("Wrote {} bytes to {path_str}", content.len()))
     }
 
@@ -844,7 +844,7 @@ impl ToolContext {
             .ok_or("Missing required string parameter 'new_string'")?;
         let replace_all = input["replace_all"].as_bool().unwrap_or(false);
         let path = resolve_tool_path(&self.workspace, path_str, self.access)?;
-        let replacements = self.files.edit(
+        let replacements = self.local.files.edit(
             &path,
             old_string,
             new_string,
@@ -857,28 +857,17 @@ impl ToolContext {
     }
 
     async fn tool_run_command(&self, input: &Value) -> Result<String, String> {
-        let cmd_str = input["command"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .ok_or("Missing required non-empty string parameter 'command'")?;
-        let workdir = match input["workdir"].as_str().filter(|s| !s.is_empty()) {
-            Some(dir) => resolve_tool_path(&self.workspace, dir, self.access)?,
-            None => self
-                .workspace
-                .canonicalize()
-                .map_err(|_| "Workspace directory is unavailable")?,
+        use crate::bridge_extras::CommandReply;
+        let output = match self
+            .local
+            .command(input, &self.workspace, |dir| {
+                resolve_tool_path(&self.workspace, dir, self.access)
+            })
+            .await?
+        {
+            CommandReply::Finished(output) => output,
+            CommandReply::State(info) => return Ok(info.to_string()),
         };
-        if !workdir.is_dir() {
-            return Err("workdir is not a directory".into());
-        }
-
-        let output = crate::bridge_extras::run_shell_command(
-            cmd_str,
-            &workdir,
-            CMD_TIMEOUT,
-            MAX_CMD_STREAM_HALF_BYTES,
-        )
-        .await?;
         let mut combined = String::new();
         if !output.stdout.is_empty() {
             combined.push_str(&String::from_utf8_lossy(&output.stdout));
@@ -892,15 +881,14 @@ impl ToolContext {
         }
         let scrubbed = self.scrub(&combined);
         let mut text = crate::bridge_extras::compact_tool_output(&scrubbed, MAX_CMD_OUTPUT_BYTES);
-        if text.is_empty() {
-            text = format!("(exited with status {})", output.exit_code);
-        } else if output.exit_code != 0 {
-            text.push_str(&format!("\n[exit code: {}]", output.exit_code));
+        if output.truncated || scrubbed.len() > MAX_CMD_OUTPUT_BYTES {
+            text.push_str("\n[output truncated]");
         }
-        if output.exit_code == 0 {
-            Ok(text)
-        } else {
-            Err(text)
+        match output.exit_code {
+            None => Err(format!("{text}\n[command ended without an exit code]")),
+            Some(0) if text.is_empty() => Ok("(exited with status 0)".to_owned()),
+            Some(0) => Ok(text),
+            Some(code) => Err(format!("{text}\n[exit code: {code}]")),
         }
     }
 }
@@ -1039,16 +1027,8 @@ fn builtin_tool_defs_with_options(
             defs.push(ToolDef {
                 name: "run_command".into(),
                 mcp_name: None,
-                description:
-                    "Run a shell command in the workspace (60s timeout, 64 KiB output cap).".into(),
-                parameters: json!({
-                    "type": "object",
-                    "properties": {
-                        "command": { "type": "string", "description": "Shell command to execute" },
-                        "workdir": { "type": "string", "description": "Optional working directory relative to workspace" }
-                    },
-                    "required": ["command"]
-                }),
+                description: crate::bridge_extras::SHELL_DESCRIPTION.into(),
+                parameters: crate::bridge_extras::shell_parameters(),
             });
         }
     }

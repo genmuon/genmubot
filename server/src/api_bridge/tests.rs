@@ -201,6 +201,56 @@ async fn workspace_reads_edits_and_commands_share_one_root_and_detect_intervenin
     assert!(!path.exists());
 }
 #[tokio::test]
+#[cfg(unix)]
+async fn a_short_wait_returns_the_same_command_once_and_stop_does_not_restart_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = ToolContext::init(
+        dir.path().to_owned(),
+        Access::Workspace,
+        false,
+        false,
+        String::new(),
+        None,
+        None,
+    )
+    .await;
+    let start = json!({"command":"printf x >> count; sleep 0.15; printf final","yield_ms":1});
+    let info: Value = serde_json::from_str(&ctx.tool_run_command(&start).await.unwrap()).unwrap();
+    assert_eq!(info["status"], "running");
+    let wait = json!({"job_id":info["job_id"]});
+    let mixed = json!({"job_id":info["job_id"],"command":"printf y >> count"});
+    assert!(ctx.tool_run_command(&mixed).await.is_err());
+    assert_eq!(ctx.tool_run_command(&wait).await.unwrap(), "final");
+    assert!(ctx.tool_run_command(&wait).await.is_err());
+    assert_eq!(std::fs::read(dir.path().join("count")).unwrap(), b"x");
+    let mut active = Vec::new();
+    for _ in 0..crate::fleet::background::LIMIT {
+        let info: Value = serde_json::from_str(
+            &ctx.tool_run_command(&json!({"command":"sleep 30","yield_ms":1}))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        active.push(info["job_id"].clone());
+    }
+    assert!(ctx.tool_run_command(&start).await.is_err());
+    for id in active {
+        let cancel = json!({"job_id":id,"cancel":true});
+        assert!(ctx
+            .tool_run_command(&cancel)
+            .await
+            .unwrap()
+            .contains("cancelled"));
+        assert!(ctx.tool_run_command(&cancel).await.is_err());
+    }
+    assert_eq!(
+        ctx.tool_run_command(&json!({"command":"printf done"}))
+            .await
+            .unwrap(),
+        "done"
+    );
+}
+#[tokio::test]
 async fn ordered_calls_keep_ids_and_errors_across_reads_writes_and_resume() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = requests.clone();

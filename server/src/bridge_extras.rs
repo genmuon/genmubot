@@ -5165,8 +5165,133 @@ impl FileVersions {
     }
 }
 
+pub(crate) const SHELL_DESCRIPTION: &str =
+    "Run a workspace command (60s hard timeout). Set yield_ms to get a job_id if still running. Pass only job_id to wait for that result, or job_id with cancel=true to stop it. Do not start the command again. Jobs end with this turn.";
+
+pub(crate) fn shell_parameters() -> Value {
+    json!({"type":"object","properties":{
+        "command":{"type":"string","description":"Shell command, for a new job only"},
+        "workdir":{"type":"string","description":"Optional directory relative to the workspace"},
+        "yield_ms":{"type":"integer","minimum":1,"maximum":60000},
+        "job_id":{"type":"string"},
+        "cancel":{"type":"boolean"}
+    }})
+}
+
+pub(crate) enum CommandReply {
+    State(Value),
+    Finished(ShellCommandOutput),
+}
+
+type CommandJob = tokio::task::JoinHandle<Result<ShellCommandOutput, String>>;
+
+#[derive(Default)]
+pub(crate) struct WorkspaceTools {
+    pub files: FileVersions,
+    jobs: tokio::sync::Mutex<HashMap<uuid::Uuid, CommandJob>>,
+}
+
+impl Drop for WorkspaceTools {
+    fn drop(&mut self) {
+        for (_, job) in self.jobs.get_mut().drain() {
+            job.abort();
+        }
+    }
+}
+
+impl WorkspaceTools {
+    // Commands are ordered barriers in the model's tool list. Only an explicit short wait
+    // leaves a handle in this turn. A timeout or a cancelled job is never resubmitted.
+    pub(crate) async fn command(
+        &self,
+        args: &Value,
+        root: &Path,
+        resolve: impl FnOnce(&str) -> Result<PathBuf, String>,
+    ) -> Result<CommandReply, String> {
+        let mut jobs = self.jobs.lock().await;
+        let cancel = match args.get("cancel") {
+            None => false,
+            Some(v) => v.as_bool().ok_or("cancel must be a boolean")?,
+        };
+        if let Some(value) = args.get("job_id") {
+            if ["command", "workdir", "yield_ms"]
+                .iter()
+                .any(|k| args.get(*k).is_some())
+            {
+                return Err("Pass only job_id and optionally cancel when joining a command".into());
+            }
+            let id = value
+                .as_str()
+                .and_then(|s| uuid::Uuid::parse_str(s).ok())
+                .ok_or("Invalid command job_id")?;
+            let job = jobs
+                .get_mut(&id)
+                .ok_or("Unknown or already collected command in this turn")?;
+            if cancel {
+                job.abort();
+            }
+            let result = job.await;
+            jobs.remove(&id);
+            return match result {
+                Err(err) if cancel && err.is_cancelled() => Ok(CommandReply::State(
+                    json!({"status":"cancelled","job_id":id}),
+                )),
+                Err(_) => {
+                    Err("Command result unavailable. Check the outcome before retrying.".into())
+                }
+                Ok(result) => result.map(CommandReply::Finished),
+            };
+        }
+        if cancel {
+            return Err("A command job_id is required to cancel".into());
+        }
+        if jobs.len() >= crate::fleet::background::LIMIT as usize {
+            return Err("Collect or cancel an outstanding command before starting another".into());
+        }
+        let wait = positive_argument(args, "yield_ms", 60_000)?;
+        let cmd = args["command"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("Missing required non-empty string parameter 'command'")?
+            .to_owned();
+        let dir = match args.get("workdir") {
+            Some(v) => resolve(
+                v.as_str()
+                    .filter(|d| !d.trim().is_empty())
+                    .ok_or("Invalid command workdir")?,
+            )?,
+            None => root
+                .canonicalize()
+                .map_err(|_| "Workspace directory is unavailable")?,
+        };
+        if !dir.is_dir() {
+            return Err("workdir is not a directory".into());
+        }
+        let run =
+            async move { run_shell_command(&cmd, &dir, Duration::from_secs(60), 128 * 1024).await };
+        let Some(wait) = wait else {
+            return run.await.map(CommandReply::Finished);
+        };
+        let id = uuid::Uuid::new_v4();
+        let job = jobs.entry(id).or_insert_with(|| tokio::spawn(run));
+        match tokio::time::timeout(Duration::from_millis(wait as u64), job).await {
+            Err(_) => Ok(CommandReply::State(
+                json!({"status":"running","job_id":id,"next":"Wait using only job_id. Do not repeat the command."}),
+            )),
+            Ok(result) => {
+                jobs.remove(&id);
+                result
+                    .map_err(|_| "Command result unavailable. Check the outcome before retrying.")?
+                    .map(CommandReply::Finished)
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct ShellCommandOutput {
-    pub exit_code: i32,
+    pub exit_code: Option<i32>,
+    pub truncated: bool,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
 }
@@ -5213,10 +5338,9 @@ pub async fn run_shell_command(
             Some(stream) => {
                 read_stream_head_tail(stream, max_stream_half_bytes, max_stream_half_bytes)
                     .await
-                    .map(|(b, _)| b)
-                    .unwrap_or_default()
+                    .unwrap_or_else(|_| (Vec::new(), true))
             }
-            None => Vec::new(),
+            None => (Vec::new(), true),
         }
     });
     let mut err_task = tokio::spawn(async move {
@@ -5224,10 +5348,9 @@ pub async fn run_shell_command(
             Some(stream) => {
                 read_stream_head_tail(stream, max_stream_half_bytes, max_stream_half_bytes)
                     .await
-                    .map(|(b, _)| b)
-                    .unwrap_or_default()
+                    .unwrap_or_else(|_| (Vec::new(), true))
             }
-            None => Vec::new(),
+            None => (Vec::new(), true),
         }
     });
     let status = match tokio::time::timeout(timeout, child.wait()).await {
@@ -5254,14 +5377,14 @@ pub async fn run_shell_command(
             ));
         }
     };
-    let mut stdout_bytes: Option<Vec<u8>> = None;
-    let mut stderr_bytes: Option<Vec<u8>> = None;
+    let mut stdout_bytes = None;
+    let mut stderr_bytes = None;
     let drain_ok = tokio::time::timeout(Duration::from_secs(2), async {
         let out_fut = async {
-            stdout_bytes = Some((&mut out_task).await.unwrap_or_default());
+            stdout_bytes = Some((&mut out_task).await.unwrap_or_else(|_| (Vec::new(), true)));
         };
         let err_fut = async {
-            stderr_bytes = Some((&mut err_task).await.unwrap_or_default());
+            stderr_bytes = Some((&mut err_task).await.unwrap_or_else(|_| (Vec::new(), true)));
         };
         tokio::join!(out_fut, err_fut);
     })
@@ -5276,12 +5399,14 @@ pub async fn run_shell_command(
         let _ = tokio::time::timeout(Duration::from_millis(250), async {
             let out_fut = async {
                 if stdout_bytes.is_none() {
-                    stdout_bytes = Some((&mut out_task).await.unwrap_or_default());
+                    stdout_bytes =
+                        Some((&mut out_task).await.unwrap_or_else(|_| (Vec::new(), true)));
                 }
             };
             let err_fut = async {
                 if stderr_bytes.is_none() {
-                    stderr_bytes = Some((&mut err_task).await.unwrap_or_default());
+                    stderr_bytes =
+                        Some((&mut err_task).await.unwrap_or_else(|_| (Vec::new(), true)));
                 }
             };
             tokio::join!(out_fut, err_fut);
@@ -5294,10 +5419,13 @@ pub async fn run_shell_command(
             err_task.abort();
         }
     }
+    let (stdout, out_cut) = stdout_bytes.unwrap_or_else(|| (Vec::new(), true));
+    let (stderr, err_cut) = stderr_bytes.unwrap_or_else(|| (Vec::new(), true));
     Ok(ShellCommandOutput {
-        exit_code: status.code().unwrap_or(-1),
-        stdout: stdout_bytes.unwrap_or_default(),
-        stderr: stderr_bytes.unwrap_or_default(),
+        exit_code: status.code(),
+        truncated: out_cut || err_cut,
+        stdout,
+        stderr,
     })
 }
 
