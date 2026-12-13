@@ -105,6 +105,21 @@ fn side_top(dock_top: f32, caption: f32, zoom: f32) -> f32 {
     dock_top.max((caption + 2.0) / zoom)
 }
 
+/// Keep the sheet's close button below the unscaled Windows caption. A full-height
+/// sheet gives up space at the top, while a smaller dialog keeps its height.
+fn sheet_below_caption(
+    [left, top, w, h]: [f32; 4],
+    bottom: f32,
+    caption: f32,
+    zoom: f32,
+) -> [f32; 4] {
+    if caption == 0.0 {
+        return [left, top, w, h];
+    }
+    let top = side_top(top, caption, zoom);
+    [left, top, w, h.min((bottom - top).max(0.0))]
+}
+
 /// Floats a drag preview beside the pointer, using Rune's measured bounds to stay in view.
 fn drag_preview(s: &State, k: &Kit, key: &str, [x, y]: [f32; 2], face: El) -> [El; 2] {
     let anchor = format!("{key}-pointer");
@@ -607,6 +622,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
     let chrome_clearance = if titlebar_inset > 0.0 {
         (TRAFFIC_LIGHT_BOTTOM + 8.0) / zoom
+    } else if narrow && caption_height > 0.0 {
+        // A narrow window centres the chat header under the Windows account switcher.
+        side_top(0.0, caption_height, zoom)
     } else if titlebar_switcher.is_some() {
         34.0 / zoom
     } else {
@@ -991,10 +1009,18 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         let card = (!narrow)
             .then(|| card_window::frame(s, panel, [width, height], zoom))
             .flatten();
-        let (w, h, left, top) = match card {
-            Some([left, top, w, h]) => (w, h, left, top),
-            None => (w, h, left, top),
-        };
+        let bounds = sheet_below_caption(
+            card.unwrap_or([left, top, w, h]),
+            if card.is_some() {
+                height - card_window::MARGIN
+            } else {
+                height
+            },
+            caption_height,
+            zoom,
+        );
+        let [left, top, w, h] = bounds;
+        let card = card.map(|_| bounds);
         let pinned = matches!(panel, "content" | mail::CARD | space::CARD);
         let movable = !menu && !narrow && card.is_none();
         let centred = [left, top];

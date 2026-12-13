@@ -332,6 +332,26 @@ fn the_side_panel_starts_under_a_windows_window_s_own_buttons() {
 }
 
 #[test]
+fn sheets_clear_windows_caption_buttons_even_at_the_minimum_window_size() {
+    for zoom in [0.8, 1.0, 1.3] {
+        let height = 500.0 / zoom;
+        let sheet = [0.0, 8.0, 380.0 / zoom, height - 8.0];
+        assert_eq!(sheet_below_caption(sheet, height, 0.0, zoom), sheet);
+        let [_, top, _, h] = sheet_below_caption(sheet, height, 34.0, zoom);
+        assert!((top * zoom - 36.0).abs() < 0.01);
+        assert!(((top + h) * zoom - 500.0).abs() < 0.01);
+    }
+    // A resizable card keeps its bottom margin in a short, wide window.
+    let card = [16.0, 16.0, 728.0, 468.0];
+    assert_eq!(
+        sheet_below_caption(card, 484.0, 34.0, 1.0),
+        [16.0, 36.0, 728.0, 448.0],
+    );
+    let centred = [210.0, 120.0, 760.0, 560.0];
+    assert_eq!(sheet_below_caption(centred, 784.0, 34.0, 1.0), centred);
+}
+
+#[test]
 fn the_model_menu_stays_put_while_the_thinking_level_changes() {
     let mut s = state();
     s.bots[0]["provider"] = json!("codex");
