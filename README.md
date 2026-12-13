@@ -6,7 +6,7 @@
 
 **Open-source multi-engine AI agent workbench — native Rust & [Rune](https://github.com/anomalyco/rune), local-first, always at hand.**
 
-[Website](https://genmubot.com) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Architecture](docs/open-core-architecture.md) · [Widget Examples](examples/widgets/README.md) · [Connectors](docs/connectors.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+[Website](https://genmubot.com) · [Download](https://github.com/genmuon/genmubot/releases/latest) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Architecture](docs/open-core-architecture.md) · [Widget Examples](examples/widgets/README.md) · [Connectors](docs/connectors.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
 [![Built with Rune](https://img.shields.io/badge/UI-Rune%20(Rust)-orange.svg)](https://github.com/anomalyco/rune)
@@ -21,6 +21,24 @@
 <br />
 
 Genmubot gives your existing AI subscriptions and API keys (**Claude Code**, **Codex**, **Grok Build**, **Antigravity**, **OpenCode**, and **OpenAI / Anthropic / Gemini API keys**) a fast native desktop home built in Rust (server + native macOS / Windows / Linux client on [Rune](https://github.com/anomalyco/rune)). Give long-lived bots persistent memory, skills, routines, sandboxed native widgets, real-time co-edited docs/tables, and explicit human-in-the-loop approvals — with zero Electron bloat and no account required when self-hosted.
+
+## Download the Personal Edition
+
+Choose your package under **Assets** in [GitHub Releases](https://github.com/genmuon/genmubot/releases/latest). Older releases may only have source code. The app starts its own local server. **No GenmuID or Rust toolchain is required.** Model providers still require their own authorization, such as an existing CLI login or API key.
+
+| Platform | File | Open |
+| --- | --- | --- |
+| macOS 14+ · Apple silicon | `Genmubot-Personal-macos-arm64.dmg` | Drag **Genmubot Personal** to Applications and open it. |
+| macOS 14+ · Intel | `Genmubot-Personal-macos-x64.dmg` | Drag **Genmubot Personal** to Applications and open it. |
+| Windows x64 | `Genmubot-Personal-windows-x64.exe` | Install for your Windows account and open **Genmubot Personal** from Start. Requires the Edge WebView2 Runtime. |
+| Linux x64 · Ubuntu 22.04 or compatible | `Genmubot-Personal-linux-x64.deb` | Open in your package manager, install, then launch **Genmubot Personal**. |
+| Linux ARM64 · Ubuntu 22.04 or compatible | `Genmubot-Personal-linux-arm64.deb` | Open in your package manager, install, then launch **Genmubot Personal**. |
+
+For a portable copy, extract the entire `Genmubot-Personal-windows-x64.zip` and open `GenmubotRune.exe`. On Linux, extract `Genmubot-Personal-linux-x64.tar.gz` or `Genmubot-Personal-linux-arm64.tar.gz` and run `./GenmubotRune` in the extracted folder. Keep the adjacent `bin` folder in place.
+
+Compare the file's SHA-256 with `SHA256SUMS` from the same release. The macOS app has an ad hoc signature and no Apple notarization. Windows and Linux packages are unsigned. Your OS may warn or block startup.
+
+Quit other editions first. The default profile (`~/.genmubot-rune`) and port (4438) are shared. To keep data separate, pass `--rune-home` with an absolute path and `--rune-port` with an unused port.
 
 ## See It in Action
 
@@ -64,14 +82,14 @@ Genmubot gives your existing AI subscriptions and API keys (**Claude Code**, **C
 
 Genmubot follows an Open-Core model:
 
-- **Personal Edition (this repository, GNU AGPL-3.0)** — Complete local self-hosted workbench with **no local Bot, group, or widget quantity limits** and **no account required** when built from source.
+- **Personal Edition (this repository, GNU AGPL-3.0)** — Complete local self-hosted workbench with **no local Bot, group, or widget quantity limits** and **no GenmuID required** for GitHub downloads or source builds.
 - **Official Desktop Packages, Cloud Relay/Hosting & Enterprise Team Edition** — Signed macOS/Windows/Linux installers via GenmuID, optional Supporter plan, multi-device Cloud Relay & managed cloud hosting, and the proprietary Team/Enterprise Edition (multi-user RBAC, company shared spaces, approval workflows, Feishu channel, and ERP modules) are maintained separately to sustainably fund open-source development.
 
 See [docs/open-core-architecture.md](docs/open-core-architecture.md) for the exact module boundary.
 
 ## Privacy & Network Requests
 
-- **Telemetry**: Builds from this source do **not** send crash reports or usage statistics unless you opt in from *Settings → General*. The official signed installers turn both on by default, except in the EU/EEA, the UK, Switzerland, and when the system reports no region, where they ask first; either way they can be turned off in *Settings → General*. Usage statistics are anonymous daily counts (pages, action kinds, engine and model names, look settings), never chats, file names, links or accounts. Problem reports drafted by the Cat assistant (`report_problem`) only send after you explicitly click Send on the approval card.
+- **Telemetry**: GitHub downloads and source builds do **not** send crash reports or usage statistics unless you opt in from *Settings → General*. The official signed installers turn both on by default, except in the EU/EEA, the UK, Switzerland, and when the system reports no region, where they ask first; either way they can be turned off in *Settings → General*. Usage statistics are anonymous daily counts (pages, action kinds, engine and model names, look settings), never chats, file names, links or accounts. Problem reports drafted by the Cat assistant (`report_problem`) only send after you explicitly click Send on the approval card.
 - **Automatic metadata requests (convenience lookups)**:
   - `https://genmubot.com/cdn-cgi/trace` — queried once on first launch, before any display currency is saved, to infer a default display currency (`USD` / `JPY` / `CNY`) from the country code. Nothing else is sent; it is not repeated once a currency is saved.
   - `https://api.frankfurter.dev` — refreshed at most once every 24h for public currency exchange rates.

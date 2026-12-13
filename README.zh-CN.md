@@ -6,7 +6,7 @@
 
 **开源多引擎原生 AI Bot 工作台 — Rust + [Rune](https://github.com/anomalyco/rune) 打造，本地优先，常驻桌面待命**
 
-[官网](https://genmubot.com) · [English](README.md) · [日本語](README.ja.md) · [开源架构](docs/open-core-architecture.md) · [挂件开发](docs/widgets.md) · [连接器](docs/connectors.md) · [参与贡献](CONTRIBUTING.md) · [安全策略](SECURITY.md)
+[官网](https://genmubot.com) · [下载](https://github.com/genmuon/genmubot/releases/latest) · [English](README.md) · [日本語](README.ja.md) · [开源架构](docs/open-core-architecture.md) · [挂件开发](docs/widgets.md) · [连接器](docs/connectors.md) · [参与贡献](CONTRIBUTING.md) · [安全策略](SECURITY.md)
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
 [![Built with Rune](https://img.shields.io/badge/UI-Rune%20(Rust)-orange.svg)](https://github.com/anomalyco/rune)
@@ -20,7 +20,25 @@
 
 <br />
 
-Genmubot 把你已有的 AI 订阅或 API Key（**Claude Code**、**Codex**、**Grok Build**、**Antigravity**、**OpenCode**，以及直连 OpenAI / Anthropic / Gemini 的 API Key）装进一个基于 Rust 的高速原生工作台（服务端 + 基于 [Rune](https://github.com/anomalyco/rune) 的 macOS / Windows / Linux 原生桌面端）。无需 Electron 内存膨胀，源码自托管无需登录账号，让长期运行的 Bot 拥有持久记忆、技能、定时任务、原生沙箱挂件、人机协同文档/表格与显式人工审批。
+Genmubot 把你已有的 AI 订阅或 API Key（**Claude Code**、**Codex**、**Grok Build**、**Antigravity**、**OpenCode**，以及直连 OpenAI / Anthropic / Gemini 的 API Key）装进一个基于 Rust 的高速原生工作台（服务端 + 基于 [Rune](https://github.com/anomalyco/rune) 的 macOS / Windows / Linux 原生桌面端）。无需 Electron 内存膨胀，开源个人版无需登录 GenmuID，让长期运行的 Bot 拥有持久记忆、技能、定时任务、原生沙箱挂件、人机协同文档/表格与显式人工审批。
+
+## 下载开源个人版
+
+在 [GitHub Releases](https://github.com/genmuon/genmubot/releases/latest) 的 **Assets** 中选择对应的文件。部分旧版本只有源码。打开客户端就会自动启动本地服务，**无需 GenmuID，也不用安装 Rust**。使用模型仍需供应商授权，可以沿用本机 CLI 的登录状态或填写 API Key。
+
+| 系统 | 文件 | 启动方式 |
+| --- | --- | --- |
+| macOS 14 及以上 · Apple 芯片 | `Genmubot-Personal-macos-arm64.dmg` | 将 **Genmubot Personal** 拖入「应用程序」后打开。 |
+| macOS 14 及以上 · Intel | `Genmubot-Personal-macos-x64.dmg` | 将 **Genmubot Personal** 拖入「应用程序」后打开。 |
+| Windows x64 | `Genmubot-Personal-windows-x64.exe` | 为当前用户安装，从开始菜单打开 **Genmubot Personal**。需要 Edge WebView2 运行时。 |
+| Linux x64 · Ubuntu 22.04 或兼容系统 | `Genmubot-Personal-linux-x64.deb` | 用系统软件安装器打开并安装，然后启动 **Genmubot Personal**。 |
+| Linux ARM64 · Ubuntu 22.04 或兼容系统 | `Genmubot-Personal-linux-arm64.deb` | 用系统软件安装器打开并安装，然后启动 **Genmubot Personal**。 |
+
+如需免安装，Windows 可完整解压 `Genmubot-Personal-windows-x64.zip` 后打开 `GenmubotRune.exe`。Linux 可按架构解压 `Genmubot-Personal-linux-x64.tar.gz` 或 `Genmubot-Personal-linux-arm64.tar.gz`，进入解压目录运行 `./GenmubotRune`。请保留同目录下的 `bin` 文件夹。
+
+请用同一版本的 `SHA256SUMS` 核对下载文件的 SHA-256。macOS 应用仅有临时签名，未经 Apple 公证。Windows 和 Linux 安装包未签名。系统可能弹出警告或阻止启动。
+
+请先退出其他版本。各版本默认共用 `~/.genmubot-rune` 和端口 4438。需要隔离数据时，用 `--rune-home` 指定独立目录的绝对路径，用 `--rune-port` 指定空闲端口。
 
 ## 产品一览
 
@@ -62,14 +80,14 @@ Genmubot 把你已有的 AI 订阅或 API Key（**Claude Code**、**Codex**、**
 
 ## 开源与商业版本（Open-Core）
 
-- **个人开源版（本仓库，GNU AGPL-3.0）**：完整本地自托管工作台，**无本地 Bot / 群聊 / 挂件数量限制**，源码自行编译**无需登录账号**。
+- **个人开源版（本仓库，GNU AGPL-3.0）**：完整本地自托管工作台，**无本地 Bot / 群聊 / 挂件数量限制**，GitHub 下载版和源码编译版均**无需登录 GenmuID**。
 - **官方安装包、云中继/云托管与商业团队版**：官网提供签名安装包（登录 GenmuID 使用，含自愿支持者计划）、多端跨公网云中继与托管服务器，以及闭源商业团队版（多部门 RBAC 权限、公司公共空间、审批流、飞书频道、ERP 模块），用于持续反哺开源研发。
 
 详见 [docs/open-core-architecture.md](docs/open-core-architecture.md)。
 
 ## 隐私默认与联网说明
 
-- **上报设置**：从源码自行编译的版本默认**关闭**崩溃上报与匿名用量统计，需要时可在「设置 → 通用」开启。官方签名安装包默认开启这两项，但在欧盟/欧洲经济区、英国、瑞士以及系统未提供地区时会先询问；无论哪种都能在「设置 → 通用」关闭。用量统计只是每天的匿名计数（页面、操作类别、引擎和模型名、外观设置），不含聊天内容、文件名、链接或账号。小猫起草的报错卡片（`report_problem`）仅在你亲手点击「发送」后才会发出。
+- **上报设置**：GitHub 下载版和源码编译版默认**关闭**崩溃上报与匿名用量统计，需要时可在「设置 → 通用」开启。官方签名安装包默认开启这两项，但在欧盟/欧洲经济区、英国、瑞士以及系统未提供地区时会先询问；无论哪种都能在「设置 → 通用」关闭。用量统计只是每天的匿名计数（页面、操作类别、引擎和模型名、外观设置），不含聊天内容、文件名、链接或账号。小猫起草的报错卡片（`report_problem`）仅在你亲手点击「发送」后才会发出。
 - **自动元数据请求（便利功能）**：
   - `https://genmubot.com/cdn-cgi/trace` — 首次启动、尚未设置显示币种时查询一次地区码，用来推断默认币种（USD / JPY / CNY）；不发送其他内容，设置币种后不再查询。
   - `https://api.frankfurter.dev` — 每 24 小时最多拉取一次公开汇率，用于费用换算。

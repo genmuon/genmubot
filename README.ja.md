@@ -6,7 +6,7 @@
 
 **オープンソースのマルチエンジン AI Bot ワークベンチ — Rust & [Rune](https://github.com/anomalyco/rune) 製ネイティブ、ローカルファースト、いつでも手元に**
 
-[公式サイト](https://genmubot.com) · [English](README.md) · [简体中文](README.zh-CN.md) · [アーキテクチャ](docs/open-core-architecture.md) · [ウィジェット](docs/widgets.md) · [コネクタ](docs/connectors.md) · [コントリビュート](CONTRIBUTING.md) · [セキュリティ](SECURITY.md)
+[公式サイト](https://genmubot.com) · [ダウンロード](https://github.com/genmuon/genmubot/releases/latest) · [English](README.md) · [简体中文](README.zh-CN.md) · [アーキテクチャ](docs/open-core-architecture.md) · [ウィジェット](docs/widgets.md) · [コネクタ](docs/connectors.md) · [コントリビュート](CONTRIBUTING.md) · [セキュリティ](SECURITY.md)
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
 [![Built with Rune](https://img.shields.io/badge/UI-Rune%20(Rust)-orange.svg)](https://github.com/anomalyco/rune)
@@ -20,7 +20,25 @@
 
 <br />
 
-Genmubot は、すでにお持ちの AI サブスクリプションと API キー（**Claude Code**、**Codex**、**Grok Build**、**Antigravity**、**OpenCode**、および **OpenAI / Anthropic / Gemini の API キー**）を、Rust 製のネイティブデスクトップ環境にまとめます（サーバーと、[Rune](https://github.com/anomalyco/rune) で作った macOS / Windows / Linux 向けネイティブクライアント）。長く動かす Bot に、永続メモリー、スキル、定期タスク、サンドボックス化されたネイティブウィジェット、人と Bot が同時に編集できるドキュメントと表、人による明示的な承認を持たせられます。Electron は使わず、ソースからビルドして自分で動かす場合はアカウントも不要です。
+Genmubot は、すでにお持ちの AI サブスクリプションと API キー（**Claude Code**、**Codex**、**Grok Build**、**Antigravity**、**OpenCode**、および **OpenAI / Anthropic / Gemini の API キー**）を、Rust 製のネイティブデスクトップ環境にまとめます（サーバーと、[Rune](https://github.com/anomalyco/rune) で作った macOS / Windows / Linux 向けネイティブクライアント）。長く動かす Bot に、永続メモリー、スキル、定期タスク、サンドボックス化されたネイティブウィジェット、人と Bot が同時に編集できるドキュメントと表、人による明示的な承認を持たせられます。Electron は使わず、個人版は GenmuID なしで使えます。
+
+## 個人版をダウンロード
+
+[GitHub Releases](https://github.com/genmuon/genmubot/releases/latest) の **Assets** からお使いの環境に合うファイルを選んでください。古いリリースにはソースコードしかない場合があります。アプリを開くとローカルサーバーも起動します。**GenmuID も Rust のインストールも不要です。** モデルの利用には各プロバイダーの認証が必要です。ログイン済みの CLI や API キーを使えます。
+
+| 環境 | ファイル | 起動方法 |
+| --- | --- | --- |
+| macOS 14 以降 · Apple シリコン | `Genmubot-Personal-macos-arm64.dmg` | **Genmubot Personal** を「アプリケーション」にドラッグして開きます。 |
+| macOS 14 以降 · Intel | `Genmubot-Personal-macos-x64.dmg` | **Genmubot Personal** を「アプリケーション」にドラッグして開きます。 |
+| Windows x64 | `Genmubot-Personal-windows-x64.exe` | 現在のユーザー用にインストールし、スタートメニューから **Genmubot Personal** を開きます。Edge WebView2 ランタイムが必要です。 |
+| Linux x64 · Ubuntu 22.04 または互換環境 | `Genmubot-Personal-linux-x64.deb` | パッケージマネージャーでインストールし、**Genmubot Personal** を起動します。 |
+| Linux ARM64 · Ubuntu 22.04 または互換環境 | `Genmubot-Personal-linux-arm64.deb` | パッケージマネージャーでインストールし、**Genmubot Personal** を起動します。 |
+
+インストールせずに使う場合、Windows では `Genmubot-Personal-windows-x64.zip` をすべて展開して `GenmubotRune.exe` を開きます。Linux では `Genmubot-Personal-linux-x64.tar.gz` または `Genmubot-Personal-linux-arm64.tar.gz` を展開し、そのフォルダーで `./GenmubotRune` を実行します。同じ場所にある `bin` フォルダーも必要です。
+
+ダウンロードしたファイルの SHA-256 を同じリリースの `SHA256SUMS` と照合してください。macOS 版はアドホック署名のみで Apple の公証を受けていません。Windows 版と Linux 版は未署名です。OS が警告を表示したり、起動をブロックしたりすることがあります。
+
+ほかのエディションは先に終了してください。既定では `~/.genmubot-rune` とポート 4438 を共有します。データを分けるには、`--rune-home` に別のフォルダーの絶対パス、`--rune-port` に未使用のポートを指定します。
 
 ## 画面で見る
 
@@ -64,14 +82,14 @@ Genmubot は、すでにお持ちの AI サブスクリプションと API キ�
 
 Genmubot はオープンコアモデルを採用しています。
 
-- **個人版（このリポジトリ、GNU AGPL-3.0）** — 自分のマシンで動かす完全なワークベンチです。ローカルの **Bot、グループ、ウィジェットの数に制限はなく**、ソースからビルドする場合は**アカウントも不要**です。
+- **個人版（このリポジトリ、GNU AGPL-3.0）** — 自分のマシンで動かす完全なワークベンチです。ローカルの **Bot、グループ、ウィジェットの数に制限はなく**、GitHub 配布版でもソースからビルドした場合でも **GenmuID は不要**です。
 - **公式デスクトップパッケージ、クラウドリレー／ホスティング、企業向けチーム版** — GenmuID にログインして使う署名済みの macOS / Windows / Linux インストーラー、任意のサポータープラン、複数デバイス向けのクラウドリレーとマネージドクラウドホスティング、プロプライエタリのチーム／エンタープライズ版（複数ユーザーの RBAC、会社の共有スペース、承認ワークフロー、Feishu チャンネル、ERP モジュール）は、オープンソース開発を継続的に支えるために別途メンテナンスしています。
 
 モジュールの正確な境界は [docs/open-core-architecture.md](docs/open-core-architecture.md) を参照してください。
 
 ## プライバシーとネットワーク通信
 
-- **テレメトリ**：ソースからビルドした版は、オプトインしない限りクラッシュレポートも利用統計も送信**しません**（「設定 → 一般」でオンにできます）。公式の署名付きインストーラーはどちらも既定でオンですが、EU/EEA、英国、スイス、およびシステムが地域を示さない場合は先に確認します。いずれも「設定 → 一般」でオフにできます。利用統計は日ごとの匿名カウント（ページ、操作の種類、エンジン名・モデル名、外観設定）のみで、チャット、ファイル名、リンク、アカウントは含みません。ネコのアシスタントが下書きする問題レポート（`report_problem`）は、承認カードであなたが「送信」を押したときだけ送られます。
+- **テレメトリ**：GitHub 配布版もソースからビルドした版も、オプトインしない限りクラッシュレポートも利用統計も送信**しません**（「設定 → 一般」でオンにできます）。公式の署名付きインストーラーはどちらも既定でオンですが、EU/EEA、英国、スイス、およびシステムが地域を示さない場合は先に確認します。いずれも「設定 → 一般」でオフにできます。利用統計は日ごとの匿名カウント（ページ、操作の種類、エンジン名・モデル名、外観設定）のみで、チャット、ファイル名、リンク、アカウントは含みません。ネコのアシスタントが下書きする問題レポート（`report_problem`）は、承認カードであなたが「送信」を押したときだけ送られます。
 - **自動で取得するメタデータ（利便性のため）**：
   - `https://genmubot.com/cdn-cgi/trace` — 初回起動時、表示通貨が未設定のときに 1 回だけ国コードを参照し、既定の表示通貨（USD / JPY / CNY）を推定します。ほかには何も送らず、通貨を設定した後は参照しません。
   - `https://api.frankfurter.dev` — 公開為替レートを最大 24 時間に 1 回取得します。

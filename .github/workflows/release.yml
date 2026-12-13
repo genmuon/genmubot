@@ -2,29 +2,198 @@ name: Release
 
 on:
   push:
-    tags:
-      - 'v*'
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/release.yml'
+      - 'scripts/package-personal.py'
+      - 'scripts/package-personal.iss'
+      - 'helper/macos/**'
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  package:
+    name: Package ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-arm64
+            os: macos-26
+          - platform: macos-x64
+            os: macos-26-intel
+          - platform: windows-x64
+            os: windows-latest
+          - platform: linux-x64
+            os: ubuntu-22.04
+          - platform: linux-arm64
+            os: ubuntu-22.04-arm
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=lld
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=lld
+      MACOSX_DEPLOYMENT_TARGET: '14.0'
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Check version and release tag
+        shell: bash
+        run: |
+          python scripts/bump.py --check
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            version=$(python -c 'import tomllib; print(tomllib.load(open("server/Cargo.toml", "rb"))["package"]["version"])')
+            [[ "$GITHUB_REF_NAME" == "v$version" ]] || { echo "Expected tag v$version"; exit 1; }
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.platform }}
+      - name: Install Linux desktop build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            lld libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev \
+            libdbus-1-dev libfontconfig1-dev pkg-config desktop-file-utils
+      - name: Locate the Windows resource and installer compilers
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $rc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\rc.exe" |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $rc) { throw "rc.exe not found in the Windows SDK" }
+          Add-Content $env:GITHUB_PATH $rc.DirectoryName
+          if (-not (Get-Command ISCC.exe -ErrorAction SilentlyContinue)) {
+            $inno = "${env:ProgramFiles(x86)}\Inno Setup 6"
+            if (-not (Test-Path "$inno\ISCC.exe")) { throw "Inno Setup 6 not found" }
+            Add-Content $env:GITHUB_PATH $inno
+          }
+      - name: Check the bundled Mac helper before building Rust
+        if: runner.os == 'macOS'
+        run: swift build -c release --package-path helper/macos --scratch-path "$CARGO_TARGET_DIR/swift"
+      - name: Build the Personal Edition
+        shell: bash
+        run: |
+          cargo build --locked --release --manifest-path server/Cargo.toml --bin genmubot
+          cargo build --locked --release --manifest-path client-rune/Cargo.toml --bin GenmubotRune
+          python scripts/package-personal.py "${{ matrix.platform }}"
+      - name: Verify the Debian desktop entry and bundled binaries
+        if: runner.os == 'Linux'
+        run: |
+          deb=dist/personal/Genmubot-Personal-${{ matrix.platform }}.deb
+          test "$(dpkg-deb -f "$deb" Architecture)" = "$(dpkg --print-architecture)"
+          test "$(dpkg-deb -f "$deb" Package)" = genmubot-personal
+          root="$RUNNER_TEMP/personal-deb"
+          dpkg-deb -x "$deb" "$root"
+          desktop-file-validate "$root/usr/share/applications/genmubot-personal.desktop"
+          test -s "$root/usr/share/icons/hicolor/512x512/apps/genmubot-personal.png"
+          for file in GenmubotRune bin/genmubot; do
+            test -x "$root/opt/genmubot-personal/$file"
+            cmp "$root/opt/genmubot-personal/$file" "$CARGO_TARGET_DIR/release/${file##*/}"
+          done
+      - name: Test the per-user installer and uninstaller
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $folder = "$env:LOCALAPPDATA\Programs\Genmubot Personal"
+          $flags = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-'
+          $installer = 'dist\personal\Genmubot-Personal-windows-x64.exe'
+          if ((Start-Process $installer -ArgumentList $flags -Wait -PassThru).ExitCode) { throw 'Install failed' }
+          foreach ($file in 'GenmubotRune.exe', 'bin\genmubot.exe') {
+            $source = Join-Path "$env:CARGO_TARGET_DIR\release" (Split-Path $file -Leaf)
+            if ((Get-FileHash "$folder\$file").Hash -ne (Get-FileHash $source).Hash) {
+              throw "Unexpected installed file: $file"
+            }
+          }
+          if ((Start-Process "$folder\unins000.exe" -ArgumentList $flags -Wait -PassThru).ExitCode) { throw 'Uninstall failed' }
+          if ((Test-Path "$folder\GenmubotRune.exe") -or (Test-Path "$folder\bin\genmubot.exe")) { throw 'Incomplete uninstall' }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: personal-${{ matrix.platform }}
+          path: dist/personal/*
+          if-no-files-found: error
+          compression-level: 0
+
+  checksums:
+    name: Verify the complete set of downloads
+    runs-on: ubuntu-latest
+    needs: package
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: personal-*
+          merge-multiple: true
+      - name: Check all platforms and write SHA256SUMS
+        run: |
+          files=(Genmubot-Personal-{macos-arm64.dmg,macos-x64.dmg,windows-x64.{zip,exe},linux-{x64,arm64}.{tar.gz,deb}})
+          for file in "${files[@]}"; do test -s "$file"; done
+          unzip -q Genmubot-Personal-windows-x64.zip -d windows
+          test -s "windows/Genmubot Personal/GenmubotRune.exe"
+          test -s "windows/Genmubot Personal/bin/genmubot.exe"
+          for arch in x64 arm64; do
+            mkdir "$arch"
+            tar -xzf "Genmubot-Personal-linux-$arch.tar.gz" -C "$arch"
+            test -x "$arch/Genmubot Personal/GenmubotRune"
+            test -x "$arch/Genmubot Personal/bin/genmubot"
+          done
+          sha256sum "${files[@]}" > SHA256SUMS
+          sha256sum -c --strict SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: personal-checksums
+          path: SHA256SUMS
+          if-no-files-found: error
+
   release:
     name: Publish GitHub Release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    needs: checksums
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
-      - name: Create GitHub Release
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: personal-*
+          merge-multiple: true
+      - name: Publish all verified packages together
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          NOTES=$(printf 'Official signed macOS / Windows / Linux installers and optional Cloud Hosting are available at https://genmubot.com.\n\nTo build from source, see [README.md](https://github.com/genmuon/genmubot/blob/%s/README.md).' "${TAG}")
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            echo "Release ${TAG} already exists"
-          else
-            gh release create "${TAG}" \
-              --title "Genmubot ${TAG}" \
-              --generate-notes \
-              --notes "${NOTES}"
-          fi
+          files=(Genmubot-Personal-*)
+          test "${#files[@]}" -eq 8
+          sha256sum -c --strict SHA256SUMS
+          tag="$GITHUB_REF_NAME"
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          base="$url/releases/download/$tag"
+          cat > notes.md <<EOF
+          ## Genmubot Personal Edition
+
+          - macOS 14+: [Apple silicon]($base/Genmubot-Personal-macos-arm64.dmg) · [Intel]($base/Genmubot-Personal-macos-x64.dmg)
+          - Windows x64: [Per-user installer]($base/Genmubot-Personal-windows-x64.exe) · [ZIP]($base/Genmubot-Personal-windows-x64.zip)
+          - Linux x64: [DEB]($base/Genmubot-Personal-linux-x64.deb) · [tar.gz]($base/Genmubot-Personal-linux-x64.tar.gz)
+          - Linux ARM64: [DEB]($base/Genmubot-Personal-linux-arm64.deb) · [tar.gz]($base/Genmubot-Personal-linux-arm64.tar.gz)
+          - [SHA256SUMS for all eight downloads]($base/SHA256SUMS)
+
+          Open the app to start the bundled local server. No GenmuID is required. Model providers still require their own authorization.
+
+          The macOS apps are ad hoc signed and unnotarized. The Windows installer, Windows binaries and Linux packages are unsigned. See the [installation and source guide]($url/blob/$tag/README.md) or use the [signed website packages](https://genmubot.com).
+          EOF
+          # With assets, gh stages a draft and publishes only after every upload succeeds.
+          gh release create "$tag" --verify-tag --title "Genmubot $tag" \
+            --generate-notes --notes-file notes.md SHA256SUMS "${files[@]}"
