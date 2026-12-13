@@ -1716,6 +1716,61 @@ fn same_scope_reconnect_refreshes_two_loaded_mailboxes_in_the_new_session() {
 }
 
 #[test]
+fn immediate_quit_flushes_the_last_sidebar_change_to_the_same_workbench() {
+    let owner = Owner::new();
+    let session = owner.api.session().unwrap();
+    let api = owner.api.clone();
+    let backend = owner.server.clone();
+    let prefs = Preferences::load(Some(owner._home.path())).unwrap();
+    let server = scripted(
+        &owner,
+        vec![(200, json!({"preferences":{"dockColumns":[]}}))],
+    );
+    let mut bridge = super::super::spawn(
+        None,
+        move |receive, _, control, emit| {
+            let (mut worker, _) = super::etag_tests::test_worker();
+            control.install(backend.clone()).unwrap();
+            worker.backend = backend;
+            worker.control = control;
+            worker.api = Some(api);
+            worker.prefs = prefs;
+            worker.receive = receive;
+            worker.workbench = Some(WorkbenchConnection {
+                scope: pref_scope("account", "primary"),
+                connection: "fixture".into(),
+            });
+            worker.shared_snapshot = Some(json!({"dockColumns":[["bots"]]}));
+            emit(Event::Connected(session));
+            // Hold the last edit in the queue until the UI requests Quit.
+            wait_until(3, "waiting for Quit", || worker.control.is_quitting());
+            worker.shutdown();
+        },
+        || {},
+    )
+    .unwrap();
+    bridge.events.recv_timeout(Duration::from_secs(3)).unwrap();
+    bridge.preferences_loaded = true;
+    bridge
+        .commands
+        .send(Command::Preferences {
+            session,
+            value: json!({"dockColumns":[],"drafts":{"alpha":"unsent"}}),
+        })
+        .unwrap();
+    drop(bridge);
+    let calls = server.join().unwrap();
+    assert_eq!(calls[0].method, "PATCH");
+    assert_eq!(calls[0].path, "/api/desktop/preferences");
+    assert_eq!(calls[0].body, json!({"dockColumns":[]}));
+    let saved = Preferences::load(Some(owner._home.path())).unwrap();
+    assert_eq!(
+        saved.navigation(&pref_scope("account", "primary"))["drafts"]["alpha"],
+        "unsent"
+    );
+}
+
+#[test]
 fn quit_saves_drafts_locally_once_the_backend_is_stopping() {
     let owner = Owner::new();
     let scope = pref_scope("account-a", "primary");

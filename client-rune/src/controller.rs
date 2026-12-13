@@ -171,7 +171,11 @@ impl Bridge {
 
 impl Drop for Bridge {
     fn drop(&mut self) {
+        self.control.request_quit();
         let _ = self.commands.send(Command::Quit);
+        if self.preferences_loaded && self.worker.as_ref().is_some_and(|w| !w.is_finished()) {
+            self.control.wait_for_flush();
+        }
         self.control.stop();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
