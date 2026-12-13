@@ -11,6 +11,9 @@ Run any test by name with `cargo test <name>`.
 
 | Source | Invariant | How it holds | Test |
 |---|---|---|---|
+| Touch drag | A carry uses the pointer in the safe workbench at the current zoom. Scrolling, cancelling and changing accounts do not attach anything. | Counterexample | `the_phone_target_uses_the_safe_origin_once_before_page_zoom`, `a_scroll_a_cancel_and_an_outside_release_never_open_chat` |
+| Chat queue | Confirmed insertions and withdrawals keep the draft anchored and reduced motion skips interpolation. | Exhaustive for the tested sequences and layouts | `queue_reflows_in_place_only_after_a_confirmed_change_in_this_chat` |
+| Usage | Expanding at the bottom reveals the first rows, including at narrow widths. A missing count is never included as zero in the total. | Counterexample | `opening_today_at_the_bottom_reveals_the_rows_without_another_swipe`, `today_moves_each_face_to_its_own_row_and_keeps_incomplete_totals_open` |
 | Chat tabs | A short tab after a long history and a tab larger than a page agree with the single-title lookup, even with hidden, forgotten and timestamp-tied messages. | Counterexample | `late_tab_titles_match_the_first_visible_turn_on_both_sides_of_the_page_boundary` |
 | Shared Bot selection | Concurrent connector catalogue reads coalesce only for the same Bot and session. Failures release the pending read without blocking chat dispatch. | Counterexample | `connector_reads_coalesce_only_within_a_bot_and_session_until_reply` |
 | GitHub widgets | Calendar and other unrelated writes preserve both PR views. Each feed tracks its own updates and a due refresh respects the current grants and saved order. | Counterexample and exhaustive grant subsets | `pr_rows_ignore_other_panels_but_follow_each_feed_write`, `github_poll_uses_current_grants_in_saved_order_when_due` |

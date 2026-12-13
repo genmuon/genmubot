@@ -22,7 +22,6 @@ use std::{
 
 const MAX_SPACE_PICTURES: usize = 16;
 const MAX_SPACE_LISTINGS: usize = 64;
-const MAX_SPACE_ROWS: usize = 512;
 
 pub(crate) const BOOKMARK: &str = "space";
 pub(crate) const MENU: &str = "space-menu";
@@ -214,7 +213,7 @@ type Listing = Result<(Vec<Value>, bool), String>;
 
 #[derive(Default)]
 pub struct SpaceState {
-    session: Option<u32>,
+    pub(super) session: Option<u32>,
     generation: u64,
     /// The folders walked into from the top, each with the name it is shown by.
     trail: Vec<(String, String)>,
@@ -266,8 +265,6 @@ pub struct SpaceState {
     owners: Vec<String>,
     /// A cited item (`go_to`) waiting for its folder to be read.
     going: Option<String>,
-    /// Where each file's row was drawn, for a drag from it.
-    rows: HashMap<String, [f32; 4]>,
     /// The file being dragged toward the chat: the pointer in window points, its name, its mark.
     pub carried: Option<(([f32; 2], String), marks::Mark)>,
     /// The Excel and CSV files open, by path ([`sheet::PREVIEW`] for a chat attachment), and
@@ -388,7 +385,6 @@ impl SpaceState {
         self.versions = None;
         self.version = None;
         self.going = None;
-        self.rows.clear();
         // What was typed and not saved outlives a dropped connection to the same backend; it
         // goes out again once the file is read back. Another backend's files are other files.
         if session.is_none() || session == self.sheets_for {
@@ -1374,7 +1370,6 @@ fn read(s: &mut State, tx: &mut Tx) -> bool {
         }
         if !shown(s) && !card_open(s) {
             s.space.clear_pictures();
-            s.space.rows.clear();
         }
         return changed;
     }
@@ -1382,7 +1377,6 @@ fn read(s: &mut State, tx: &mut Tx) -> bool {
     let mut wanted = Vec::new();
     if !s.space.listings.contains_key(&folder) || s.space.seen.as_ref() != Some(&folder) {
         if s.space.seen.as_ref() != Some(&folder) {
-            s.space.rows.clear();
             s.space.exit_selection();
         }
         s.space.seen = Some(folder.clone());
@@ -1640,13 +1634,11 @@ pub(crate) fn go_to(s: &mut State, path: &str) {
         // Top-level roots ("mine" / "company" / "files") are always folders.
         s.space.trail = trail_of(s, &path);
         s.space.remove_listing(&path);
-        s.space.rows.clear();
         return;
     }
     // What it is, the folder it is in says once read again (`arrive`).
     s.space.trail = trail_of(s, &folder);
     s.space.remove_listing(&folder);
-    s.space.rows.clear();
     s.space.going = Some(path);
 }
 
@@ -1840,7 +1832,6 @@ fn back(s: &mut State) {
     }
     let Some(item) = s.space.shown.take() else {
         s.space.trail.pop();
-        s.space.rows.clear();
         if s.space.trail.is_empty() {
             s.space.clear_pictures();
         }
@@ -2983,7 +2974,7 @@ fn item_row(s: &State, k: &Kit, item: &Value, writable: bool) -> El {
         .focusable(true),
     )
     .on_press(move |s: &mut State| press(s, &target));
-    if !phone && item["fixed"] != true {
+    if item["fixed"] != true {
         line = carry(line, item, s.space.session);
     }
     if actions_or_save {
@@ -2996,59 +2987,60 @@ fn item_row(s: &State, k: &Kit, item: &Value, writable: bool) -> El {
 /// A row can add a file to the current mailbox draft or to chat. Only chat accepts folders.
 fn carry(line: El, item: &Value, session: Option<u32>) -> El {
     let path = item["path"].as_str().unwrap_or_default().to_owned();
-    let drawn = path.clone();
     let name = item["name"].as_str().unwrap_or_default().to_owned();
     let (shown, icon) = (title(item), mark(item));
     let folder = item["kind"] == "folder";
     let size = item["size"].as_u64();
-    line.on_drawn_layout_tx(move |s: &mut State, rect, tx| {
-        if s.space.rows.len() >= MAX_SPACE_ROWS && !s.space.rows.contains_key(&drawn) {
-            s.space.rows.clear();
-        }
-        s.space.rows.insert(drawn.clone(), rect);
-        tx.live_only();
-    })
-    .on_drag(move |s: &mut State, d: &mut rune::Drag, tx: &mut Tx| {
-        let zoom = crate::theme::zoom(s);
-        let at = s
-            .space
-            .rows
-            .get(&path)
-            .map(|r| [r[0] / zoom + d.x, r[1] / zoom + d.y]);
-        match d.phase {
-            rune::Phase::Down => {}
-            rune::Phase::Move => {
-                if d.dx.hypot(d.dy) >= 6.0 || s.space.carried.is_some() {
-                    s.space.carried = at.map(|at| ((at, shown.clone()), icon));
-                    tx.instant();
-                } else {
-                    tx.live_only();
+    line.touch_drag_axis(true)
+        .on_drag(move |s: &mut State, d: &mut rune::Drag, tx: &mut Tx| {
+            let at = super::chat_drop::pointer(s, d);
+            match d.phase {
+                rune::Phase::Down => {}
+                rune::Phase::Move => {
+                    if d.dx.hypot(d.dy) >= 6.0 || s.space.carried.is_some() {
+                        if session == s.space.session && !super::island_dock::detached(s, BOOKMARK)
+                        {
+                            super::chat_drop::track(s, at, d, |_| {
+                                Some(super::chat_drop::Item::File {
+                                    path: path.clone(),
+                                    name: if folder { shown.clone() } else { name.clone() },
+                                    folder,
+                                })
+                            });
+                        }
+                        s.space.carried = Some(((at, shown.clone()), icon));
+                        tx.instant();
+                    } else {
+                        tx.live_only();
+                    }
+                }
+                rune::Phase::Up => {
+                    let carried = s.space.carried.take().is_some();
+                    if !carried {
+                        return;
+                    }
+                    let cancelled = d.cancelled()
+                        || super::island_dock::detached(s, BOOKMARK)
+                        || session != s.space.session;
+                    if super::chat_drop::finish(s, (!cancelled).then_some(at), tx) || cancelled {
+                        return;
+                    }
+                    if !folder
+                        && can_talk_about(&path)
+                        && session == s.space.session
+                        && session == s.backend_session
+                        && let Some(size) = size
+                        && let Some(id) = super::island_dock::mail_at(s, at).map(str::to_owned)
+                    {
+                        // The file landed in mail. Do not animate it back to its source.
+                        tx.instant();
+                        super::mail::drop_into_draft(s, &id, |mail| {
+                            mail.attach_space_file(path.clone(), name.clone(), size)
+                        });
+                    }
                 }
             }
-            rune::Phase::Up => {
-                let carried = s.space.carried.take().is_some();
-                if !carried || d.cancelled() || super::island_dock::detached(s, BOOKMARK) {
-                    return;
-                }
-                let Some(at) = at else {
-                    return;
-                };
-                if super::island_dock::over_chat(s, at) {
-                    to_chat(s, &path, if folder { &shown } else { &name }, folder);
-                } else if !folder
-                    && can_talk_about(&path)
-                    && session == s.space.session
-                    && session == s.backend_session
-                    && let Some(size) = size
-                    && let Some(id) = super::island_dock::mail_at(s, at).map(str::to_owned)
-                {
-                    super::mail::drop_into_draft(s, &id, |mail| {
-                        mail.attach_space_file(path.clone(), name.clone(), size)
-                    });
-                }
-            }
-        }
-    })
+        })
 }
 
 /// A file in the space added to the chat's draft as `name`; a folder as `name`.zip.

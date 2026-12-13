@@ -2890,9 +2890,6 @@ fn mail_row(s: &View<'_>, k: &Kit, item: &Summary) -> El {
     let id = item.id.clone();
     let island = s.mail.current.clone().unwrap();
     let folder = b.folder.clone();
-    let key = format!("{island}\0{folder}\0{id}");
-    let store_key = key.clone();
-    let drag_key = key.clone();
     let open_id = id.clone();
     let menu_target = super::context_menu::Target::Mail {
         island: island.clone(),
@@ -2945,10 +2942,6 @@ fn mail_row(s: &View<'_>, k: &Kit, item: &Summary) -> El {
     .focus_halo(k, crate::theme::radius::MD)
     .press_scale(0.985);
     let line = line
-        .on_drawn_layout_tx(s.layout(move |s: &mut State, rect, tx| {
-            s.mail.row_rects.insert(store_key.clone(), rect);
-            tx.live_only();
-        }))
         .on_press(s.action(move |s: &mut State| {
             if let Some(b) = s.mail.mailbox_mut().filter(|b| b.selecting) {
                 if !b.selected.remove(&open_id) {
@@ -2971,48 +2964,51 @@ fn mail_row(s: &View<'_>, k: &Kit, item: &Summary) -> El {
     if b.selecting {
         return line;
     }
-    let line = line.on_drag(s.drag(move |s: &mut State, drag, tx| {
-        // Where the pointer is, in window points: the chip rides there, and the drop lands there.
-        let at = |s: &State| {
-            let rect = s.mail.row_rects.get(&drag_key).copied()?;
-            let zoom = crate::theme::zoom(s);
-            Some([rect[0] / zoom + drag.x, rect[1] / zoom + drag.y])
-        };
-        match drag.phase {
-            Phase::Down => {
-                drag.data = 0.0;
-            }
-            Phase::Move => {
-                if drag.dx.hypot(drag.dy) > 6.0 {
-                    if drag.data < 1.0 {
-                        drag.data = 1.0;
-                        s.mail.dragging = Some(reference.clone());
+    let line = line
+        .touch_drag_axis(true)
+        .on_drag(s.drag(move |s: &mut State, drag, tx| {
+            let point = super::chat_drop::pointer(s, drag);
+            match drag.phase {
+                Phase::Down => {
+                    drag.data = 0.0;
+                }
+                Phase::Move => {
+                    if drag.data >= 1.0 || drag.dx.hypot(drag.dy) > 6.0 {
+                        if drag.data < 1.0 {
+                            drag.data = 1.0;
+                            s.mail.dragging = Some(reference.clone());
+                        }
+                        if !tx
+                            .window_key()
+                            .is_some_and(|key| key.starts_with("widget-"))
+                        {
+                            super::chat_drop::track(s, point, drag, |s| {
+                                Some(super::chat_drop::Item::Letter(
+                                    reference.clone(),
+                                    s.mail.scope()?,
+                                ))
+                            });
+                        }
+                        s.mail.drag_chip = Some((point, chip_subject.clone()));
+                        tx.instant();
+                    } else {
+                        tx.live_only();
                     }
-                    // The chat shows its drop veil, and a letter chip follows the pointer.
-                    s.mail.drag_chip = at(s).map(|point| (point, chip_subject.clone()));
-                    tx.instant();
-                } else {
-                    tx.live_only();
+                }
+                Phase::Up => {
+                    s.mail.dragging = None;
+                    s.mail.drag_chip = None;
+                    if drag.data < 1.0 {
+                        return;
+                    }
+                    let cancelled = drag.cancelled()
+                        || tx
+                            .window_key()
+                            .is_some_and(|key| key.starts_with("widget-"));
+                    super::chat_drop::finish(s, (!cancelled).then_some(point), tx);
                 }
             }
-            Phase::Up => {
-                s.mail.dragging = None;
-                s.mail.drag_chip = None;
-                if drag.cancelled() || drag.data < 1.0 {
-                    return;
-                }
-                // The whole chat beside the dock takes the letter, as it takes a widget card.
-                if !tx
-                    .window_key()
-                    .is_some_and(|key| key.starts_with("widget-"))
-                    && let Some(point) = at(s)
-                    && super::island_dock::over_chat(s, point)
-                {
-                    to_chat(s, reference.clone());
-                }
-            }
-        }
-    }));
+        }));
     if b.pop() {
         return line;
     }
@@ -3055,6 +3051,7 @@ pub(crate) fn drag_chip(s: &State, k: &Kit, width: f32) -> Option<[El; 2]> {
             Some(((*at, name.clone()), plain(&super::icons::USER)))
         })?;
     Some(super::drag_preview(
+        s,
         k,
         "mail-drag-chip",
         point,
@@ -4025,7 +4022,7 @@ fn reconcile_transfer(s: &View<'_>, k: &Kit, blocked: bool) -> El {
         )
 }
 
-fn to_chat(s: &mut State, reference: MailRef) {
+pub(super) fn to_chat(s: &mut State, reference: MailRef) {
     let Some(target) = chat_target(s) else {
         s.mail.error = Some(tr("请先选择聊天。"));
         return;

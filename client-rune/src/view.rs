@@ -18,6 +18,7 @@ mod card_window;
 mod cat_actions;
 pub(crate) mod changes;
 pub(crate) use changes::{github_ci_read, github_preview_answered};
+pub(crate) mod chat_drop;
 mod chat_side;
 pub mod checkbox;
 pub mod choice_group;
@@ -105,18 +106,26 @@ fn side_top(dock_top: f32, caption: f32, zoom: f32) -> f32 {
 }
 
 /// Floats a drag preview beside the pointer, using Rune's measured bounds to stay in view.
-fn drag_preview(k: &Kit, key: &str, [x, y]: [f32; 2], face: El) -> [El; 2] {
+fn drag_preview(s: &State, k: &Kit, key: &str, [x, y]: [f32; 2], face: El) -> [El; 2] {
     let anchor = format!("{key}-pointer");
+    let touch = island_dock::narrow(s) && s.chat_carry.is_some();
+    let (side, align, offset) = if touch {
+        (rune::Side::Top, rune::Align::Center, 0.0)
+    } else {
+        (rune::Side::Bottom, rune::Align::Start, 10.0)
+    };
     [
         el().key(anchor.clone())
             .size(0.0, 0.0)
-            .absolute(x + 10.0, y)
+            .absolute(x + offset, y)
             .a11y_hidden(),
-        crate::theme::raise(k, face.key(key).shadow(8.0, 20.0, Color::BLACK.alpha(0.18)))
-            .anchored(anchor, rune::Side::Bottom, rune::Align::Start, 12.0)
-            .raise()
-            .a11y_hidden()
-            .transition(rune::Transition::scale(0.8)),
+        chat_drop::preview(
+            s,
+            crate::theme::raise(k, face.key(key).shadow(8.0, 20.0, Color::BLACK.alpha(0.18)))
+                .anchored(anchor, side, align, 12.0)
+                .raise()
+                .a11y_hidden(),
+        ),
     ]
 }
 
@@ -798,6 +807,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         window = window.children(stage::card(s, &k, [width, height], zoom));
     }
     window = window.children(widget::overlays(s, &k));
+    let drop_target = chat_drop::phone_target(s, &k);
+    let showing_target = drop_target.is_some();
+    window = window.children(drop_target);
     let preview_width = (width - 16.0 / zoom).clamp(0.0, 220.0);
     window = window.children(widget::carried(s, &k, preview_width).into_iter().flatten());
     window = window.children(mail::drag_chip(s, &k, preview_width).into_iter().flatten());
@@ -808,11 +820,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .w(island_dock::OWNER_WIDTH),
         );
     } else if s.selected.is_none() {
-        window = window.child(
-            tab_bar(s, &k)
-                .pin(Some(10.0), None, Some(10.0), Some(8.0))
-                .w(width - 20.0),
-        );
+        if !showing_target {
+            window = window.child(
+                tab_bar(s, &k)
+                    .pin(Some(10.0), None, Some(10.0), Some(8.0))
+                    .w(width - 20.0),
+            );
+        }
         if s.panel.is_none() && !bot_panel_visible && !stage_alone {
             window = window.child(
                 island_dock::shelf(s, &k, true, 36.0)

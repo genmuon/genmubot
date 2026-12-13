@@ -174,7 +174,7 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
             k,
         )),
         "icon" => row().child(icon(k, node)),
-        "stat" => stat(cx, node, path),
+        "stat" => stat(cx, node),
         "stack" => col().w_full().gap(GAP).children(children(cx, node, path)),
         // A button or an icon keeps its own width; the other parts share what is left. A drawing or a
         // picture sits in a column of its own, so it keeps its shape beside a taller part.
@@ -381,37 +381,34 @@ fn card(cx: &Cx, node: &Value, path: &str) -> El {
             .focus_halo(k, crate::theme::radius::MD)
             .hover(crate::theme::hover_fill(k));
     }
-    carry(cx, body, path, node, press)
+    carry(cx, body, node, press)
 }
 
 /// A row or a pressable stat in a card is carried into the chat on its own, under its card's
 /// title: one PR, one page, one event, not the whole card. Its own press still fires on a click;
 /// a part with none (`inert`) passes the click on to the card's press, as before it took the
 /// pointer.
-fn carry_card(cx: &Cx, e: El, path: &str, node: &Value, inert: bool) -> El {
+fn carry_card(cx: &Cx, e: El, node: &Value, inert: bool) -> El {
     match cx.card {
         Some(card) => {
             let source = str_of(card, "title").or_else(|| str_of(card, "source"));
             let one = json!({"t": "card", "p": {"source": source}, "c": [node]});
             let press = handler(card, "press").filter(|_| inert);
-            carry(cx, e, path, &one, press)
+            carry(cx, e, &one, press)
         }
         None => e,
     }
 }
 
-/// The part at `path` carries `card` into the chat; a press without moving is `press`.
-fn carry(cx: &Cx, body: El, path: &str, card: &Value, press: Option<u64>) -> El {
+/// The part carries `card` into the chat; a press without moving is `press`.
+fn carry(cx: &Cx, body: El, card: &Value, press: Option<u64>) -> El {
     let s = cx.s;
     if cx.id.is_empty() || island(s, cx.id).is_some_and(crate::view::connector_widget::read_only) {
         return body;
     }
-    let card_key = format!("{}\n{path}", cx.id);
-    let measured = card_key.clone();
     let id = cx.id.to_owned();
     let run = run_scope(cx.s, cx.id);
     let quote = markdown(card);
-    let zoom = crate::theme::zoom(s);
     let name = island(s, &id)
         .and_then(|item| item["name"].as_str())
         .unwrap_or("")
@@ -429,47 +426,41 @@ fn carry(cx: &Cx, body: El, path: &str, card: &Value, press: Option<u64>) -> El 
         // A card that names nothing of its own rides under its widget's name.
         face[1] = name.clone();
     }
-    body.on_drawn_layout_tx(move |s: &mut State, rect, tx| {
-        // Where the drop lands is worked out from this rect; no view reads it.
-        s.widgets.cards.insert(measured.clone(), rect);
-        tx.live_only();
-    })
-    .on_drag(move |s: &mut State, d, tx| {
-        // The pointer in window points: the small copy rides there, and the drop lands there.
-        let at = s
-            .widgets
-            .cards
-            .get(&card_key)
-            .map(|rect| [rect[0] / zoom + d.x, rect[1] / zoom + d.y]);
-        match d.phase {
-            Phase::Down => {}
-            Phase::Move => {
-                if d.dx.hypot(d.dy) >= 6.0 || s.card_carried.is_some() {
-                    s.card_carried = at.map(|at| (at, face.clone()));
-                    tx.instant();
-                }
-            }
-            Phase::Up => {
-                let carried = s.card_carried.take().is_some();
-                if d.cancelled() {
-                    return;
-                }
-                if !carried {
-                    if let Some(h) = press {
-                        super::fire(s, run.as_ref(), &id, h, Value::Null);
+    body.touch_drag_axis(true)
+        .on_drag(move |s: &mut State, d, tx| {
+            let at = chat_drop::pointer(s, d);
+            match d.phase {
+                Phase::Down => {}
+                Phase::Move => {
+                    if d.dx.hypot(d.dy) >= 6.0 || s.card_carried.is_some() {
+                        if !island_dock::detached(s, &id) {
+                            chat_drop::track(s, at, d, |_| {
+                                Some(chat_drop::Item::Card {
+                                    island: id.clone(),
+                                    name: name.clone(),
+                                    quote: quote.clone(),
+                                })
+                            });
+                        }
+                        s.card_carried = Some((at, face.clone()));
+                        tx.instant();
                     }
-                    return;
                 }
-                if !super::super::island_dock::detached(s, &id)
-                    && at.is_some_and(|point| super::super::island_dock::over_chat(s, point))
-                    && island(s, &id)
-                        .is_some_and(|item| !crate::view::connector_widget::read_only(item))
-                {
-                    super::stage_quote(s, &name, &quote);
+                Phase::Up => {
+                    let carried = s.card_carried.take().is_some();
+                    if !carried {
+                        if !d.cancelled()
+                            && let Some(h) = press
+                        {
+                            super::fire(s, run.as_ref(), &id, h, Value::Null);
+                        }
+                        return;
+                    }
+                    let cancelled = d.cancelled() || island_dock::detached(s, &id);
+                    chat_drop::finish(s, (!cancelled).then_some(at), tx);
                 }
             }
-        }
-    })
+        })
 }
 
 /// A small copy of the carried card under the pointer, so it is plain what is being dragged.
@@ -488,6 +479,7 @@ pub(in crate::view) fn carried(s: &State, k: &Kit, width: f32) -> Option<[El; 2]
         })
     };
     Some(super::super::drag_preview(
+        s,
         k,
         "widget-card-carried",
         *point,
@@ -811,7 +803,7 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
         }
         _ => e,
     };
-    carry_card(cx, e, path, node, inert)
+    carry_card(cx, e, node, inert)
 }
 
 fn pairs(k: &Kit, node: &Value) -> El {
@@ -923,7 +915,7 @@ fn steps(k: &Kit, node: &Value) -> El {
 }
 
 /// A stat: a label in caption ink, the figure 20/600; selected stands on the accent.
-fn stat(cx: &Cx, node: &Value, path: &str) -> El {
+fn stat(cx: &Cx, node: &Value) -> El {
     let k = cx.k;
     let selected = props(node)["selected"] == true;
     let fill = if selected {
@@ -958,7 +950,6 @@ fn stat(cx: &Cx, node: &Value, path: &str) -> El {
             cx,
             super::super::list_row::states(k, e.role("button").focusable(true), false)
                 .on_press(fire_on(cx, h, Value::Null)),
-            path,
             node,
             false,
         ),

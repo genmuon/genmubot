@@ -481,6 +481,14 @@ fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
         list = list.child(
             row()
                 .key(format!("queued-{task}"))
+                .transition(rune::Transition::asymmetric(
+                    rune::Transition::offset(0.0, 6.0).combined(rune::Transition::opacity()),
+                    rune::Transition::offset(8.0, 0.0),
+                ))
+                .transition_motion(
+                    rune::Curve::tween(0.14, rune::Easing::EASE_OUT),
+                    rune::Curve::tween(0.10, rune::Easing::EASE_OUT),
+                )
                 .gap(6.0)
                 .center_y()
                 .child(
@@ -503,6 +511,11 @@ fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
         .any(|m| m["role"] == "approval" && m["action"]["status"] == "pending");
     let mut queue = col()
         .key("composer-queue-list")
+        .transition(rune::Transition::reveal(rune::Edge::Bottom))
+        .transition_motion(
+            rune::Curve::tween(0.20, rune::Easing::EASE_OUT),
+            rune::Curve::tween(0.14, rune::Easing::EASE_OUT),
+        )
         .px(12.0)
         .pt(10.0)
         .gap(4.0)
@@ -2999,11 +3012,7 @@ pub(super) fn chat(
         surface = surface.child(col().w_full().items_center().pb(8.0).child(notice));
     }
     surface = surface.child(composer);
-    if s.files_over
-        || s.card_carried.is_some()
-        || s.mail.dragging.is_some()
-        || s.space.carried.is_some()
-    {
+    if s.files_over || super::chat_drop::over(s) {
         // The drop veil while files, a widget card or a letter are carried.
         surface = surface.child(
             col()
@@ -3011,9 +3020,9 @@ pub(super) fn chat(
                 .pin(Some(10.0), Some(10.0), Some(10.0), Some(10.0))
                 .center()
                 .radius(crate::theme::radius::LG)
-                .border(2.0, k.c.text_accent)
-                .border_dash(6.0, 4.0)
-                .fill(k.c.text_accent.alpha(0.1))
+                .border(1.0, k.c.text_accent.alpha(0.55))
+                .fill(k.c.text_accent.alpha(0.04))
+                .transition(rune::Transition::opacity())
                 .child(
                     row()
                         .px(14.0)
@@ -3820,109 +3829,110 @@ fn composer(s: &State, k: &Kit, narrow: bool, width: f32, height: f32, sidebar_w
     {
         zone = zone.child(starters);
     }
-    zone = zone.child(
-        crate::theme::surface(
-            col()
-                .key("composer")
-                .w_full()
-                .min_w(0.0)
-                .children(background_runs(s, k))
-                .children(queued_messages(s, k, narrow))
-                .children(plan_active.then(|| {
-                    row()
-                        .key("composer-plan-banner")
-                        .role("status")
-                        .w_full()
-                        .pl(16.0)
-                        .pr(10.0)
-                        .pt(8.0)
-                        .gap(8.0)
-                        .center_y()
-                        .child(
-                            rune::icon(&icons::MAP, 14.0)
-                                .color(k.c.text_accent)
-                                .a11y_hidden(),
-                        )
-                        .child(
-                            text(tr(if s.developer {
-                                "方案模式：只读分析，不修改文件"
-                            } else {
-                                "先出方案：只讨论和规划，暂不执行修改"
-                            }))
-                            .font(font(k, 12.0, 500.0))
+    let mut form = crate::theme::surface(
+        col()
+            .key("composer")
+            .w_full()
+            .min_w(0.0)
+            .children(background_runs(s, k))
+            .children(queued_messages(s, k, narrow))
+            .children(plan_active.then(|| {
+                row()
+                    .key("composer-plan-banner")
+                    .role("status")
+                    .w_full()
+                    .pl(16.0)
+                    .pr(10.0)
+                    .pt(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        rune::icon(&icons::MAP, 14.0)
                             .color(k.c.text_accent)
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .truncate(),
+                            .a11y_hidden(),
+                    )
+                    .child(
+                        text(tr(if s.developer {
+                            "方案模式：只读分析，不修改文件"
+                        } else {
+                            "先出方案：只讨论和规划，暂不执行修改"
+                        }))
+                        .font(font(k, 12.0, 500.0))
+                        .color(k.c.text_accent)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                    )
+                    .child(
+                        link_capsule(
+                            k,
+                            "composer-plan-exit",
+                            &tr(if s.developer {
+                                "切回执行"
+                            } else {
+                                "开始执行"
+                            }),
+                            k.c.text_muted,
+                            None,
                         )
-                        .child(
-                            link_capsule(
-                                k,
-                                "composer-plan-exit",
-                                &tr(if s.developer {
-                                    "切回执行"
-                                } else {
-                                    "开始执行"
-                                }),
-                                k.c.text_muted,
-                                None,
-                            )
-                            .on_press(|s: &mut State| s.set_plan_mode(false)),
-                        )
-                }))
-                .children(editing_this.then(|| {
-                    row()
-                        .key("composer-editing-turn")
-                        .w_full()
-                        .pl(16.0)
-                        .pr(10.0)
-                        .pt(8.0)
-                        .gap(8.0)
-                        .center_y()
-                        .child(
-                            text(tr("编辑"))
-                                .font(font(k, 12.0, 500.0))
-                                .color(k.c.text_muted)
-                                .grow(1.0),
-                        )
-                        .child(
-                            link_capsule(k, "cancel-edit-turn", &tr("取消"), k.c.text_muted, None)
-                                .on_press(|s: &mut State| s.cancel_edit_turn()),
-                        )
-                }))
-                // What is being answered rides in the box with the answer.
-                .children(references.reply.map(|reply| {
-                    super::timeline::message_quote(&reply, name, true, k)
-                        .pl(16.0)
-                        .pr(8.0)
-                        .pt(8.0)
-                }))
-                .child(mentions::chips(s, k))
-                .child(super::composer_attachments::chips(s, k))
-                .child(controls)
-                .children((!compact).then(|| resize_grip(s, k, lowest, highest))),
-            s,
-            k,
-            4,
-        )
-        .radius(if compact {
-            crate::theme::radius::PILL
-        } else {
-            crate::theme::radius::XL
-        })
-        // The message-options menu hangs from the whole form.
-        .on_drawn_layout_tx(move |s: &mut State, rect, tx| {
-            s.motion.record_anchor("composer", rect);
-            if let (true, Some(room)) = (compact, &mut s.composer_room[shape]) {
-                room[1] = rect[2];
-            }
-            // A new width may let the words back onto one line, so the view runs again.
-            if s.composer_width == rect[2] {
-                tx.live_only();
-            }
-            s.composer_width = rect[2];
-        }),
-    );
+                        .on_press(|s: &mut State| s.set_plan_mode(false)),
+                    )
+            }))
+            .children(editing_this.then(|| {
+                row()
+                    .key("composer-editing-turn")
+                    .w_full()
+                    .pl(16.0)
+                    .pr(10.0)
+                    .pt(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(tr("编辑"))
+                            .font(font(k, 12.0, 500.0))
+                            .color(k.c.text_muted)
+                            .grow(1.0),
+                    )
+                    .child(
+                        link_capsule(k, "cancel-edit-turn", &tr("取消"), k.c.text_muted, None)
+                            .on_press(|s: &mut State| s.cancel_edit_turn()),
+                    )
+            }))
+            // What is being answered rides in the box with the answer.
+            .children(references.reply.map(|reply| {
+                super::timeline::message_quote(&reply, name, true, k)
+                    .pl(16.0)
+                    .pr(8.0)
+                    .pt(8.0)
+            }))
+            .child(mentions::chips(s, k))
+            .child(super::composer_attachments::chips(s, k))
+            .child(controls)
+            .children((!compact).then(|| resize_grip(s, k, lowest, highest))),
+        s,
+        k,
+        4,
+    )
+    .radius(if compact {
+        crate::theme::radius::PILL
+    } else {
+        crate::theme::radius::XL
+    });
+    if s.files_over || super::chat_drop::over(s) {
+        form = form.border(1.5, k.c.text_accent);
+    }
+    // The message-options menu hangs from the whole form.
+    zone = zone.child(form.on_drawn_layout_tx(move |s: &mut State, rect, tx| {
+        s.motion.record_anchor("composer", rect);
+        if let (true, Some(room)) = (compact, &mut s.composer_room[shape]) {
+            room[1] = rect[2];
+        }
+        // A new width may let the words back onto one line, so the view runs again.
+        if s.composer_width == rect[2] {
+            tx.live_only();
+        }
+        s.composer_width = rect[2];
+    }));
     zone
 }
 

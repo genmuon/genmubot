@@ -231,6 +231,7 @@ pub fn progress(k: &Kit, value: f32, tone: Color, label: String) -> El {
         .box_shadow(crate::theme::well_shade(k))
         .child(
             el().w_frac(value)
+                .frame_motion(rune::Curve::tween(0.22, rune::Easing::EASE_OUT))
                 .h_full()
                 .radius(crate::theme::radius::PILL)
                 .fill(tone)

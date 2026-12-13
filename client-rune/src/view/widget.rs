@@ -139,7 +139,7 @@ pub(crate) struct Widgets {
     saves: HashMap<String, Save>,
     /// Image addresses a render wanted; `poll` turns them into jobs.
     wanted: RefCell<HashSet<(String, Run, String)>>,
-    /// Where each card was drawn, for a drop into the chat.
+    /// Draw canvas bounds used to scale labels with the chart.
     pub(crate) cards: HashMap<String, [f32; 4]>,
     /// Hovered bar or data point per chart (`"{island}\n{key}"` -> index).
     pub(super) chart_hover: HashMap<String, usize>,
@@ -572,7 +572,7 @@ pub(super) fn open_url(s: &mut State, id: &str, address: String) {
     }
 }
 
-fn island<'a>(s: &'a State, id: &str) -> Option<&'a Value> {
+pub(super) fn island<'a>(s: &'a State, id: &str) -> Option<&'a Value> {
     s.islands.iter().find(|item| item["id"] == id)
 }
 

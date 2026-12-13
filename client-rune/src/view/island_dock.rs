@@ -547,6 +547,25 @@ pub fn over_chat(s: &State, point: [f32; 2]) -> bool {
     gesture::contains(chat_rect(s), point) && !super::stage::covers(s, point)
 }
 
+/// The compact workbench has room for either a pane or chat, never both.
+pub(super) fn phone_drop_rect(s: &State) -> [f32; 4] {
+    let space = s.island_dock.space.get();
+    [
+        10.0,
+        space.height - 64.0,
+        (space.width - 20.0).max(0.0),
+        56.0,
+    ]
+}
+
+pub(super) fn over_drop_target(s: &State, point: [f32; 2]) -> bool {
+    if narrow(s) {
+        gesture::contains(phone_drop_rect(s), point)
+    } else {
+        over_chat(s, point)
+    }
+}
+
 /// A file can land only on an actual, unobscured mailbox in this workbench.
 pub(super) fn mail_at(s: &State, point: [f32; 2]) -> Option<&str> {
     if s.panel.is_some() || narrow(s) || covers_content(s) || super::stage::covers(s, point) {
@@ -3341,14 +3360,7 @@ mod tests {
             rt.settle_all();
             rt.frame(0.0);
             // The top card, in window points like the pointer.
-            let rect = rt
-                .state
-                .widgets
-                .cards
-                .values()
-                .min_by(|a, b| a[1].total_cmp(&b[1]))
-                .copied()
-                .expect("a card was drawn");
+            let (rect, _) = rt.presented("widget-card-r.0").expect("a card was drawn");
             // The card's own face, a PR row in it (which opens on a click and is quoted on its
             // own), and a pressable stat.
             let face = (rect[0] + 20.0, rect[1] + 12.0);
