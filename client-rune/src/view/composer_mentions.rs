@@ -636,9 +636,14 @@ pub(super) fn chips(s: &State, k: &Kit) -> El {
         ));
     }
     for widget in mentions.widgets.into_iter().flatten() {
+        let title = s
+            .islands
+            .iter()
+            .find(|item| item["id"] == widget.id && item["name"] == widget.name)
+            .and_then(super::connector_widget::name);
         line = line.child(chip(
             format!("mention-clear-widget-{}", widget.id),
-            &widget.name,
+            title.as_deref().unwrap_or(&widget.name),
             k,
             move |s| {
                 if let Some(mut refs) = s.selected_references().mentions {

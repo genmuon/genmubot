@@ -315,10 +315,12 @@ pub(super) fn team_mark(item: &Value, k: &Kit) -> Option<El> {
     })
 }
 
-/// The name an app's widget goes by: the catalog's, in the owner's language.
-pub(super) fn name(item: &Value) -> Option<String> {
+/// Mail starts with the server's default label and may later carry an address or a custom name.
+pub(crate) fn name(item: &Value) -> Option<String> {
     let name = item["name"].as_str()?;
-    Some(if kind(item).is_some() {
+    Some(if item["kind"] == "mail" && name == "邮箱" {
+        tr("邮箱")
+    } else if kind(item).is_some() {
         t_server(name)
     } else {
         name.to_owned()

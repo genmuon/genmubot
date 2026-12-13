@@ -155,10 +155,10 @@ fn settings_body(s: &View<'_>, k: &Kit) -> El {
             continue;
         };
         has_accounts = true;
+        let title = super::connector_widget::name(island).unwrap_or_else(|| tr("邮箱"));
+        let name = title.as_str();
         if super::quota::frozen(s, id) {
             // A frozen mailbox cannot be signed in or edited; its one row leads to the upgrade.
-            let fallback = tr("邮箱");
-            let name = island["name"].as_str().unwrap_or(&fallback);
             body = body.child(
                 group(k).child(
                     row()
@@ -183,8 +183,6 @@ fn settings_body(s: &View<'_>, k: &Kit) -> El {
         }
         let status = s.mail.boxes.get(id).and_then(|b| b.status.as_ref());
         let address = status.and_then(|status| status.address.as_deref());
-        let fallback = tr("邮箱");
-        let name = island["name"].as_str().unwrap_or(&fallback);
         let expanded = s.mail.current.as_deref() == Some(id);
         let key = format!("mail-settings-account-{id}");
         let id = id.to_owned();
@@ -606,8 +604,8 @@ fn island_name(s: &State, id: &str) -> String {
     s.islands
         .iter()
         .find(|island| island["id"] == id)
-        .and_then(|island| island["name"].as_str())
-        .map_or_else(|| tr("邮箱"), str::to_owned)
+        .and_then(super::connector_widget::name)
+        .unwrap_or_else(|| tr("邮箱"))
 }
 
 /// IconButton sm: a 28pt key, dimmed and inert while `disabled`.
@@ -3557,7 +3555,7 @@ fn settings(s: &View<'_>, k: &Kit) -> El {
         .islands
         .iter()
         .find(|island| island["id"] == id)
-        .and_then(|island| island["name"].as_str())
+        .and_then(super::connector_widget::name)
     {
         body = body.child(super::field::field(
             k,

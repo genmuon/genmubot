@@ -429,15 +429,16 @@ pub fn choices(
                 else {
                     continue;
                 };
+                let title = crate::view::connector_widget::name(island).unwrap_or_default();
                 if crate::view::connector_widget::read_only(island)
-                    || !matches(query, &[name, &t("挂件"), "widgets"])
+                    || !matches(query, &[&title, name, &t("挂件"), "widgets"])
                     || widgets.iter().any(|widget| widget.id == id)
                 {
                     continue;
                 }
                 rows.push(Choice {
                     id: format!("widget:{id}"),
-                    title: name.into(),
+                    title,
                     source: t("挂件"),
                     kind: ChoiceKind::Widget(WidgetMention {
                         id: id.into(),
