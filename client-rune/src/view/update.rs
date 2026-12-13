@@ -250,7 +250,7 @@ pub(super) fn startup(s: &State, k: &Kit, width: f32, height: f32, reduced: bool
         .h_full()
         .fill(k.c.page)
         .child(crate::theme::aurora(s, k, width, height))
-        .child(crate::liquid::page_probe().key("page"))
+        .child(crate::theme::page_probe(s).key("page"))
         .child(col().w_full().h_full().center().padding(16.0).child(stage))
 }
 
@@ -770,18 +770,19 @@ pub(super) fn news_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
     );
     let (left, top) = ((view[0] - w) * 0.5, (view[1] - h) * 0.5);
 
-    let shade = el()
-        .key("release-notes-shade")
-        .absolute(0.0, 0.0)
-        .size(view[0], view[1])
-        .fill(crate::theme::scrim(s, k))
-        .backdrop_blur(4.0)
-        .a11y_hidden()
-        .transition(super::motion::overlay_transition(
-            rune::Transition::opacity(),
-            false,
-            reduced,
-        ));
+    let shade = crate::theme::shade(
+        el().key("release-notes-shade")
+            .absolute(0.0, 0.0)
+            .size(view[0], view[1]),
+        s,
+        k,
+    )
+    .a11y_hidden()
+    .transition(super::motion::overlay_transition(
+        rune::Transition::opacity(),
+        false,
+        reduced,
+    ));
     let sheet = crate::theme::surface(super::clip_inside(card, [radius; 4]), s, k, 13)
         .corners([radius; 4])
         .key("release-notes")
@@ -802,7 +803,7 @@ pub(super) fn news_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
             s.release_notes = None;
         });
 
-    vec![shade, crate::liquid::page_probe(), sheet]
+    vec![shade, crate::theme::page_probe(s), sheet]
 }
 
 fn tasks_running(s: &State) -> bool {

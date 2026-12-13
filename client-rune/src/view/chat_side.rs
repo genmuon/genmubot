@@ -100,6 +100,13 @@ pub(super) fn toggle(s: &mut State) {
     }
 }
 
+/// Keep a docked panel visible, but get a floating panel out of the way of the result.
+pub(super) fn close_overlay(s: &mut State) {
+    if s.chat_side && is_overlay_sheet(s) {
+        close(s);
+    }
+}
+
 fn is_overlay_sheet(s: &State) -> bool {
     if super::island_dock::narrow(s) {
         return true;
@@ -347,9 +354,7 @@ fn named(k: &Kit, key: String, name: String, press: impl Fn(&mut State) + 'stati
 
 pub(super) fn jump_to_waiting(s: &mut State, bot: &str, entry_id: i64) {
     super::stage::close(s);
-    if is_overlay_sheet(s) {
-        close(s);
-    }
+    close_overlay(s);
     s.follow_search_hit(&crate::model::SearchHit {
         entry_id,
         bot_id: bot.to_owned(),
@@ -482,9 +487,7 @@ fn bookmarks_section(s: &State, k: &Kit) -> Option<El> {
                 )
                 .on_press(move |s: &mut State| {
                     super::stage::close(s);
-                    if is_overlay_sheet(s) {
-                        close(s);
-                    }
+                    close_overlay(s);
                     s.follow_search_hit(&crate::model::SearchHit {
                         entry_id,
                         bot_id: hit_bot.clone(),
@@ -537,6 +540,11 @@ fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
         });
     // A group's settings are its own card, and whoever only chats with a team Bot has none.
     let settings = bot.filter(|bot| super::bot_details::has_side_settings(bot));
+    if settings.is_none()
+        && let Some(picker) = bot.and_then(|b| super::conversation::thread_picker(s, k, b))
+    {
+        body = body.child(picker.mb(8.0));
+    }
     if let Some(bot) = settings {
         // A page gone into is all the panel holds, until its way back in the title bar.
         if let Some((tab, page)) = super::bot_details::side_page(s, k, bot) {
@@ -1389,6 +1397,48 @@ fn grips(s: &State, k: &Kit, room: f32, zoom: f32) -> [El; 3] {
             })
     };
     [grip([-1, 0]), grip([0, 1]), grip([-1, 1])]
+}
+
+/// A narrow window or a member without Bot settings opens just the conversations
+/// at the right edge. The choices and their actions are the desktop selector's menu.
+pub(super) const THREAD_HEADER: f32 = 44.0;
+
+pub(super) fn thread_drawer(s: &State, k: &Kit, list: El) -> El {
+    let bot = s
+        .bots
+        .iter()
+        .find(|b| b["id"].as_str() == s.selected.as_deref());
+    let name = bot.and_then(|b| b["name"].as_str()).unwrap_or("Bot");
+    let header = row()
+        .h(THREAD_HEADER)
+        .pl(12.0)
+        .pr(6.0)
+        .gap(8.0)
+        .center_y()
+        .children(bot.map(|b| crate::art::avatar(s, b, 24.0, k.dark)))
+        .child(
+            text(name.to_owned())
+                .key("chat-side-title")
+                .role("heading")
+                .font(font(k, 14.0, 600.0))
+                .color(k.c.text_base)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(round_icon_button(
+            "chat-side-close",
+            tr("收起这段对话"),
+            &icons::X,
+            32.0,
+            k,
+            super::panels::close,
+        ));
+    col()
+        .key("chat-side")
+        .min_h(0.0)
+        .child(header)
+        .child(list.h(0.0).grow(1.0).min_h(0.0))
 }
 
 /// `room` is how tall the window leaves the panel.

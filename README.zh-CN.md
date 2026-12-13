@@ -14,7 +14,7 @@
 
 <br />
 
-<img src="docs/assets/readme/hero-zh.webp" alt="Genmubot 工作台、Bot 侧栏中的对话切换和 GitHub PR 挂件" width="100%" />
+<img src="docs/assets/readme/hero-zh.webp" alt="Genmubot 工作台左侧的 Bot 列表和 GitHub PR 挂件、中间的聊天记录，以及右侧当前 Bot 名称下方的对话选择框" width="100%" />
 
 </div>
 

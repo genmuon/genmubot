@@ -2973,7 +2973,7 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
             state.retry_sources.clear();
             state.threads.clear();
             state.main_pending_approvals = 0;
-            state.thread_rename = None;
+            state.thread_tools = None;
             state.private_thread = None;
             true
         }
@@ -3686,7 +3686,7 @@ fn apply_session_reset(state: &mut State) -> bool {
         state.threads.clear();
     }
     state.main_pending_approvals = 0;
-    state.thread_rename = None;
+    state.thread_tools = None;
     state.private_thread = None;
     if state.closing_thread.take().is_some()
         && state.panel.as_deref() == Some(crate::view::CLOSE_THREAD_PANEL)
@@ -5425,11 +5425,11 @@ fn apply_thread_meta_saved(
         }
         sort_threads(&mut state.threads);
         if state
-            .thread_rename
+            .thread_tools
             .as_ref()
-            .is_some_and(|(id, _)| id == &thread)
+            .is_some_and(|tools| tools.id == thread)
         {
-            state.thread_rename = None;
+            state.thread_tools = None;
         }
         state.chat_ui_fingerprint = None;
     }
@@ -5516,11 +5516,11 @@ fn apply_thread_closed(
     if state.selected.as_deref() == Some(target.bot.as_str()) {
         state.threads.retain(|tab| tab["id"] != target.thread);
         if state
-            .thread_rename
+            .thread_tools
             .as_ref()
-            .is_some_and(|(id, _)| id == &target.thread)
+            .is_some_and(|tools| tools.id == target.thread)
         {
-            state.thread_rename = None;
+            state.thread_tools = None;
         }
         if state.thread.as_deref() == Some(target.thread.as_str()) {
             state.select_thread(None);

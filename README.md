@@ -14,7 +14,7 @@
 
 <br />
 
-<img src="docs/assets/readme/hero-en.webp" alt="Genmubot workbench with the chat switcher in the Bot sidebar and a GitHub pull request widget" width="100%" />
+<img src="docs/assets/readme/hero-en.webp" alt="Genmubot with the Bot list and GitHub pull requests on the left, chat in the middle, and the selected Bot’s conversation picker on the right" width="100%" />
 
 </div>
 

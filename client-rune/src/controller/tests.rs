@@ -4022,7 +4022,10 @@ fn bookmarks_cache_recovers_from_error_invalidates_on_delete_and_unpin_resorts_b
         .insert(path.clone(), json!({"bookmarks": [{"entry_id": 11}]}));
     state.thread = Some("t2".into());
     state.composer = TextEdit::new("保留草稿");
-    state.thread_rename = Some(("t1".into(), TextEdit::new("重命名")));
+    state.thread_tools = Some(crate::model::ThreadTools {
+        id: "t1".into(),
+        rename: Some(TextEdit::new("重命名")),
+    });
     assert!(apply_ev(
         &mut state,
         Event::ThreadClosed {
@@ -4033,7 +4036,7 @@ fn bookmarks_cache_recovers_from_error_invalidates_on_delete_and_unpin_resorts_b
     assert!(!state.panel_cache.contains_key(&path));
     assert_eq!(state.thread.as_deref(), Some("t2"));
     assert_eq!(state.composer.text, "保留草稿");
-    assert!(state.thread_rename.is_none());
+    assert!(state.thread_tools.is_none());
     let remaining_ids: Vec<&str> = state
         .threads
         .iter()

@@ -1260,11 +1260,9 @@ fn the_side_panel_and_more_keys_share_the_window_toolbar() {
             && inner[1] + inner[3] <= outer[1] + outer[3]
     };
     let tools = rect(&rt, "chat-tools");
-    let picker = rect(&rt, conversation::THREAD_MENU);
-    assert!(inside(rect(&rt, "bot-panel-header"), picker));
+    assert!(rt.no(conversation::THREAD_MENU));
     for key in ["chat-side-toggle", conversation::MORE_MENU] {
         assert!(inside(tools, rect(&rt, key)), "{key} in the toolbar");
-        assert!(!inside(picker, rect(&rt, key)), "{key} outside the picker");
     }
     assert!(
         (tools[0] + tools[2] - (1180.0 - 10.0)).abs() <= 1.0,
@@ -1278,6 +1276,9 @@ fn the_side_panel_and_more_keys_share_the_window_toolbar() {
     let side = rect(&rt, "chat-side");
     let tools = rect(&rt, "chat-tools");
     assert!(side[1] >= tools[1] + tools[3], "{side:?} under {tools:?}");
+    let picker = rect(&rt, conversation::THREAD_MENU);
+    let name = rect(&rt, "bot-name-edit");
+    assert!(inside(side, picker) && picker[1] >= name[1] + name[3]);
     rt.tap_key(conversation::MORE_MENU);
     assert_eq!(rt.panel(), Some(conversation::MORE_MENU));
 }
@@ -1366,7 +1367,7 @@ fn everyone_sees_the_context_ring_and_only_developers_the_repository() {
         e.path.contains("chat-side-context/")
             && (e.role == "progressbar" || e.text.as_deref() == Some(""))
     }));
-    // A chat-only Bot outside developer mode has no side panel; the ring falls back to its menu.
+    // Members can switch conversations without opening Bot settings. The ring keeps its menu.
     let mut chat_only = open_rt((1440.0, 900.0), |s| {
         fixtures::chat_dev_corner(s);
         s.developer = false;
@@ -1376,7 +1377,11 @@ fn everyone_sees_the_context_ring_and_only_developers_the_repository() {
         }
     });
     assert!(chat_only.state.chat_only());
-    assert!(chat_only.has(conversation::CONTEXT_MENU) && chat_only.no("chat-side-toggle"));
+    assert!(chat_only.has(conversation::CONTEXT_MENU) && chat_only.has("chat-side-toggle"));
+    chat_only.tap_key("chat-side-toggle");
+    assert!(chat_only.has("thread-main") && chat_only.no("bot-side-home"));
+    assert!(!chat_only.state.chat_side);
+    chat_only.tap_key("chat-side-close");
     chat_only.tap_key(conversation::CONTEXT_MENU);
     assert!(!chat_only.state.chat_side);
     assert_eq!(chat_only.panel(), Some(conversation::CONTEXT_MENU));
@@ -1415,33 +1420,131 @@ fn the_corner_sits_under_windows_caption_keys_and_by_a_mac_s_traffic_lights() {
 }
 
 #[test]
-fn thread_selection_moves_with_the_bot_list_and_keeps_one_accessible_trigger() {
-    let check = |rt: &Runtime<State>, host: &str| {
+fn thread_selection_only_belongs_to_the_current_bots_right_panel() {
+    let check = |rt: &Runtime<State>| {
         let elements = rt.elements();
         let mut pickers = elements
             .iter()
             .filter(|e| e.key.as_deref() == Some(conversation::THREAD_MENU));
         let picker = pickers.next().unwrap();
-        assert!(picker.path.contains(host), "{}", picker.path);
+        assert!(
+            picker.path.contains("chat-side/") && picker.path.contains("bot-side-home"),
+            "{}",
+            picker.path
+        );
+        assert_eq!(picker.role, "combobox");
         assert!(pickers.next().is_none());
         assert!(rt.no("chat-title"));
     };
-    let mut rt = runtime(state(), (1180.0, 800.0));
-    check(&rt, "bot-panel-header");
+    let mut s = state();
+    s.threads = vec![json!({"id":"saved","title":"本周计划"})];
+    let mut rt = runtime(s, (1180.0, 800.0));
+    assert!(rt.no(conversation::THREAD_MENU));
     assert_eq!(rect(&rt, "chat-header")[3], 8.0);
     rt.tap_key("sidebar-minimize");
-    check(&rt, "chat-navigation");
+    assert!(rt.no(conversation::THREAD_MENU));
+    rt.tap_key("chat-side-toggle");
+    check(&rt);
     rt.tap_key(conversation::THREAD_MENU);
     assert!(rt.has("thread-main"));
-    rt.tap_key("thread-main");
+    rt.tap_key("thread-saved");
+    assert_eq!(rt.state.thread.as_deref(), Some("saved"));
     rt.tap_key("sidebar-restore");
-    check(&rt, "bot-panel-header");
-    let mut narrow = runtime(state(), (320.0, 680.0));
-    check(&narrow, "chat-navigation");
-    assert!(narrow.has("back-bots") && narrow.has(conversation::MORE_MENU));
-    assert!(rect(&narrow, "chat-header")[3] <= 48.0);
-    narrow.tap_key("back-bots");
-    assert!(narrow.has("bot-panel-header") && narrow.no(conversation::THREAD_MENU));
+    check(&rt);
+    rt.tap_key("bot-beta");
+    check(&rt);
+    rt.tap_key(conversation::THREAD_MENU);
+    assert!(rt.has("thread-main") && rt.no("thread-saved"));
+    rt.tap_key("thread-main");
+    rt.tap_key("chat-side-close");
+    assert!(rt.no(conversation::THREAD_MENU));
+}
+
+#[test]
+fn the_thread_menu_follows_its_moving_field_and_a_bot_change_closes_it() {
+    let mut rt = open_rt((1180.0, 800.0), |s| {
+        s.threads = vec![json!({"id":"saved","title":"本周计划","pending_approvals":2})];
+    });
+    // Do not settle the sidebar before clicking. An anchor cached only when its spring
+    // comes to rest used to leave the menu in the middle of the window for the first click.
+    for (key, frames) in [("chat-side-toggle", 16), (conversation::THREAD_MENU, 8)] {
+        let (x, y) = rt.find(key).unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for _ in 0..frames {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+    let field = rect(&rt, conversation::THREAD_MENU);
+    let menu = rect(&rt, "workbench-menu");
+    assert!(
+        (menu[0] - field[0]).abs() < 2.0 && menu[1] >= field[1] + field[3],
+        "{menu:?} {field:?}"
+    );
+    assert!(rt.has("thread-pending-badge"));
+    rt.tap_key("thread-actions-saved");
+    assert!(rt.has("thread-pin-saved"));
+    rt.upd(|s| s.select_bot("beta".into()));
+    settle_rt(&mut rt);
+    assert!(rt.state.thread_tools.is_none() && rt.state.panel.is_none());
+    rt.hidden(&["workbench-menu", "thread-pin-saved", "thread-pending-badge"]);
+    rt.tap_key(conversation::THREAD_MENU);
+    assert!(rt.has("thread-main") && rt.no("thread-saved"));
+}
+
+#[test]
+fn selecting_a_conversation_uncovers_the_chat_only_when_the_panel_overlaps_it() {
+    for (width, docked) in [(860.0, false), (1260.0, true)] {
+        let mut rt = open_rt((width, 720.0), |s| {
+            s.threads = vec![json!({"id":"saved","title":"本周计划"})];
+        });
+        rt.clicks(&[
+            "chat-side-toggle",
+            conversation::THREAD_MENU,
+            "thread-saved",
+        ]);
+        assert_eq!(rt.state.thread.as_deref(), Some("saved"));
+        assert_eq!(rt.has("chat-side"), docked, "{width}");
+    }
+}
+
+#[test]
+fn narrow_chat_and_members_open_only_their_conversations_on_the_right() {
+    for width in [320.0, 1180.0] {
+        let mut s = state();
+        if width > 320.0 {
+            s.bots[0]["team"] = json!({"role":"member"});
+            s.private_thread = Some("u-test-alpha".into());
+        }
+        s.threads = vec![json!({"id":"saved","title":"本周计划"})];
+        let mut rt = runtime(s, (width, 680.0));
+        assert!(rt.no(conversation::THREAD_MENU));
+        if width == 320.0 {
+            assert!(rt.has("back-bots") && rt.has(conversation::MORE_MENU));
+            assert!(rect(&rt, "chat-header")[3] <= 48.0);
+        }
+        rt.tap_key("chat-side-toggle");
+        rt.shown(&[
+            "chat-side",
+            "chat-side-title",
+            "thread-main",
+            "thread-saved",
+        ]);
+        rt.hidden(&["bot-side-home", "bot-name-edit", "bot-tab-access"]);
+        let side = rect(&rt, "chat-side");
+        assert!((side[0] + side[2] - width + 8.0).abs() < 0.5, "{side:?}");
+        let key = rect(&rt, "chat-side-toggle");
+        assert!(side[1] >= key[1] + key[3]);
+        if width > 320.0 {
+            assert!(rt.has("thread-private") && rt.no("thread-actions-saved"));
+        }
+        rt.tap_key("chat-side-close");
+        assert!(rt.no("chat-side") && rt.state.bot_details.bot.is_none());
+        if width == 320.0 {
+            rt.tap_key("back-bots");
+            assert!(rt.has("bot-panel-header") && rt.no(conversation::THREAD_MENU));
+        }
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]

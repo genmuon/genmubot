@@ -1,5 +1,6 @@
 //! Native conversation title, bookmarks and composer.
 use super::*;
+use crate::model::ThreadTools;
 
 #[path = "composer_mentions.rs"]
 pub(super) mod mentions;
@@ -8,10 +9,10 @@ pub(crate) const CLOSE_THREAD_PANEL: &str = "close-thread";
 pub(super) const CLOSE_THREAD_TITLE: &str = "关掉这个对话？";
 const CLOSE_THREAD_DETAILS: &str = "这段对话会从聊天里消失，Bot 的记忆还在。";
 pub(super) const SEND_MENU: &str = "composer-send-options";
-pub(super) const THREAD_MENU: &str = "chat-thread-picker";
-pub(super) const MORE_MENU: &str = "chat-more";
+pub(crate) const THREAD_MENU: &str = "chat-thread-picker";
+pub(crate) const MORE_MENU: &str = "chat-more";
 /// The context ring in the toolbar, and the menu it opens.
-pub(super) const CONTEXT_MENU: &str = "dev-capsule-context";
+pub(crate) const CONTEXT_MENU: &str = "dev-capsule-context";
 pub(super) const ROOM_MODE_PILL: &str = "room-mode-pill";
 pub(crate) const ROOM_MODE_MENU: &str = "room-mode-menu";
 pub(super) const ROOM_SUMMARIZE_BTN: &str = "room-summarize-btn";
@@ -295,11 +296,11 @@ pub(super) fn cycle_thread(s: &mut State, delta: isize) -> bool {
     }
     let current = choices
         .iter()
-        .position(|(target, _)| *target == s.thread)
+        .position(|(target, _)| *target == s.thread.as_deref())
         .unwrap_or(0);
     let next = (current as isize + delta).rem_euclid(choices.len() as isize) as usize;
-    if choices[next].0 != s.thread {
-        s.select_thread(choices[next].0.clone());
+    if choices[next].0 != s.thread.as_deref() {
+        s.select_thread(choices[next].0.map(str::to_owned));
     }
     true
 }
@@ -726,20 +727,16 @@ pub(super) fn archived(s: &State) -> bool {
     })
 }
 
-fn conversation_choices(s: &State, bot: &str) -> Vec<(Option<String>, String)> {
+/// Keep the saved row next to its target. The heading only formats the active title, and
+/// the menu can read badges and pins without searching the full list again for every row.
+fn conversation_choices<'a>(s: &'a State, bot: &str) -> Vec<(Option<&'a str>, Option<&'a Value>)> {
     let shared = crate::composition::SHARED_CHAT_THREAD;
     let private_default =
         s.chat_only() && (s.private_thread.is_some() || s.thread.as_deref() == Some(shared));
-    let mut choices = vec![(private_default.then(|| shared.to_owned()), tr("主对话"))];
+    let mut choices = Vec::with_capacity(s.threads.len() + 2);
+    choices.push((private_default.then_some(shared), None));
     if private_default {
-        choices.push((
-            None,
-            tr(if s.private_thread.is_some() {
-                "私密对话"
-            } else {
-                "返回"
-            }),
-        ));
+        choices.push((None, None));
     }
     for thread in &s.threads {
         let Some(id) = thread["id"].as_str() else {
@@ -751,40 +748,54 @@ fn conversation_choices(s: &State, bot: &str) -> Vec<(Option<String>, String)> {
         {
             continue;
         }
-        let title = thread["title"]
-            .as_str()
-            .filter(|v| !v.is_empty())
-            .map_or_else(
-                || {
-                    tr(if thread["archived"] == true {
-                        "主对话"
-                    } else {
-                        "新对话"
-                    })
-                },
-                str::to_owned,
-            );
-        let title = if thread["archived"] == true {
-            format!("{} · {title}", tr("归档"))
-        } else {
-            title
-        };
-        let title = match thread["owner"].as_str().filter(|v| !v.is_empty()) {
-            Some(owner) => format!("{owner} · {title}"),
-            None => title,
-        };
-        choices.push((Some(id.to_owned()), title));
+        choices.push((Some(id), Some(thread)));
     }
     for id in s.pending.get(bot).into_iter().flatten().chain(&s.thread) {
         if id != shared
             && !choices
                 .iter()
-                .any(|(target, _)| target.as_ref() == Some(id))
+                .any(|(target, _)| *target == Some(id.as_str()))
         {
-            choices.push((Some(id.clone()), tr("新对话")));
+            choices.push((Some(id.as_str()), None));
         }
     }
     choices
+}
+
+fn choice_title(s: &State, index: usize, target: Option<&str>, saved: Option<&Value>) -> String {
+    let Some(thread) = saved else {
+        return tr(if index == 0 {
+            "主对话"
+        } else if target.is_some() {
+            "新对话"
+        } else if s.private_thread.is_some() {
+            "私密对话"
+        } else {
+            "返回"
+        });
+    };
+    let title = thread["title"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .map_or_else(
+            || {
+                tr(if thread["archived"] == true {
+                    "主对话"
+                } else {
+                    "新对话"
+                })
+            },
+            str::to_owned,
+        );
+    let title = if thread["archived"] == true {
+        format!("{} · {title}", tr("归档"))
+    } else {
+        title
+    };
+    match thread["owner"].as_str().filter(|v| !v.is_empty()) {
+        Some(owner) => format!("{owner} · {title}"),
+        None => title,
+    }
 }
 
 fn main_pending_approvals(s: &State, bot: Option<&Value>) -> u64 {
@@ -794,17 +805,25 @@ fn main_pending_approvals(s: &State, bot: Option<&Value>) -> u64 {
     s.main_pending_approvals.max(from_bot)
 }
 
-pub(crate) fn choice_pending_approvals(
+fn choice_pending_approvals(
     s: &State,
     bot: Option<&Value>,
     index: usize,
     target: Option<&str>,
+    saved: Option<&Value>,
 ) -> u64 {
     if index == 0 {
         return main_pending_approvals(s, bot);
     }
-    let id = target.or(s.private_thread.as_deref());
-    if let Some(count) = id
+    if let Some(thread) = saved {
+        return thread["pending_approvals"].as_u64().unwrap_or(0);
+    }
+    if target.is_some() {
+        return 0;
+    }
+    if let Some(count) = s
+        .private_thread
+        .as_deref()
         .and_then(|id| s.threads.iter().find(|t| t["id"] == id))
         .and_then(|t| t["pending_approvals"].as_u64())
     {
@@ -812,7 +831,7 @@ pub(crate) fn choice_pending_approvals(
     }
     // When a member views their unnamed default private thread (`target == None`), the server
     // omits `own` from `threads` (`central::conversations`); fall back to pending cards shown.
-    if target.is_none() && s.thread.is_none() && s.private_thread.is_some() {
+    if s.thread.is_none() && s.private_thread.is_some() {
         return s
             .messages
             .iter()
@@ -827,7 +846,11 @@ fn save_thread_rename(s: &mut State, bot: &str, thread: &str) {
     if !s.ready || s.busy {
         return;
     }
-    let Some((id, edit)) = s.thread_rename.take() else {
+    let Some(ThreadTools {
+        id,
+        rename: Some(edit),
+    }) = s.thread_tools.take()
+    else {
         return;
     };
     if id != thread {
@@ -847,7 +870,15 @@ fn save_thread_rename(s: &mut State, bot: &str, thread: &str) {
     });
 }
 
-pub(super) fn thread_menu(s: &State, k: &Kit) -> Option<menu::Menu> {
+fn choose_thread(s: &mut State, target: &Option<String>) {
+    super::panels::close(s);
+    super::chat_side::close_overlay(s);
+    if s.thread != *target {
+        s.select_thread(target.clone());
+    }
+}
+
+pub(super) fn thread_menu(s: &State, k: &Kit, narrow: bool) -> Option<menu::Menu> {
     let bot_id = s.selected.as_deref()?;
     let bot = s.bots.iter().find(|item| item["id"] == bot_id);
     let choices = conversation_choices(s, bot_id);
@@ -856,24 +887,107 @@ pub(super) fn thread_menu(s: &State, k: &Kit) -> Option<menu::Menu> {
         return None;
     }
     let team = bot.is_some_and(|item| item["team"].is_object());
+    let row_height = if narrow { menu::SHEET_ROW } else { menu::ROW };
+    let key_size = if narrow { 36.0 } else { 24.0 };
     let mut list = menu::Menu::new(340.0);
-    for (index, (target, title)) in choices.into_iter().enumerate() {
+    for (index, (target, saved_thread)) in choices.into_iter().enumerate() {
+        let title = choice_title(s, index, target, saved_thread);
+        let pending = choice_pending_approvals(s, bot, index, target, saved_thread);
+        let target = target.map(str::to_owned);
         let active = s.thread == target;
         let key = match (index, target.as_deref()) {
             (0, _) => "thread-main".into(),
             (_, None) => "thread-private".into(),
             (_, Some(id)) => format!("thread-{id}"),
         };
-        let saved_thread = target
-            .as_deref()
-            .filter(|_| index != 0)
-            .and_then(|id| s.threads.iter().find(|t| t["id"] == id));
         let pinned = saved_thread.is_some_and(|t| t["pinned"] == true);
-        let pending = choice_pending_approvals(s, bot, index, target.as_deref());
-
-        if let (Some(tid), Some((renaming_id, edit))) = (target.as_deref(), &s.thread_rename)
-            && index != 0
-            && renaming_id == tid
+        let private_member_tab = team && target.as_deref().is_some_and(|id| id.starts_with("u-"));
+        let editable = !s.chat_only()
+            && !private_member_tab
+            && saved_thread.is_some_and(|t| t["archived"] != true);
+        let close = target
+            .as_deref()
+            .filter(|tid| !active && saved_thread.is_some() && closable(s, bot, tid))
+            .and_then(|tid| {
+                let mut scope = s.composition_scope()?;
+                scope.conversation.thread = tid.to_owned();
+                Some(scope)
+            });
+        let tools = s
+            .thread_tools
+            .as_ref()
+            .filter(|tools| index != 0 && target.as_ref() == Some(&tools.id));
+        if let Some(ThreadTools {
+            id: tid,
+            rename: None,
+        }) = tools
+            && (editable || close.is_some())
+        {
+            let mut actions = menu::Menu::new(340.0)
+                .item("thread-actions-back", title, |s| s.thread_tools = None)
+                .icon(&icons::ARROW_LEFT)
+                .sep();
+            if editable {
+                let bot = bot_id.to_owned();
+                let pin_id = tid.clone();
+                let raw_title = saved_thread
+                    .and_then(|t| t["title"].as_str())
+                    .unwrap_or("")
+                    .to_owned();
+                let disabled = !s.ready || s.busy;
+                actions = actions
+                    .item(
+                        format!("thread-pin-{tid}"),
+                        tr(if pinned {
+                            "取消置顶"
+                        } else {
+                            "置顶对话"
+                        }),
+                        move |s| {
+                            s.thread_tools = None;
+                            s.dispatch(Action::UpdateThreadMeta {
+                                bot: bot.clone(),
+                                thread: pin_id.clone(),
+                                title: None,
+                                pinned: Some(!pinned),
+                            });
+                        },
+                    )
+                    .icon(&icons::PIN)
+                    .disabled(disabled)
+                    .item(
+                        format!("thread-rename-{tid}"),
+                        tr("重命名对话"),
+                        move |s| {
+                            if let Some(tools) = &mut s.thread_tools {
+                                let mut edit = rune::TextEdit::new(&raw_title);
+                                edit.focused = true;
+                                tools.rename = Some(edit);
+                            }
+                        },
+                    )
+                    .icon(&super::panels::icons::PENCIL)
+                    .disabled(disabled);
+            }
+            if let Some(scope) = close {
+                actions = actions
+                    .sep()
+                    .item(
+                        format!("thread-close-{tid}"),
+                        tr("关掉这个对话"),
+                        move |s| request_thread_close(s, scope.clone()),
+                    )
+                    .icon(&icons::X)
+                    .danger()
+                    .disabled(thread_close_disabled(s));
+            }
+            return Some(actions);
+        }
+        if editable
+            && let Some(ThreadTools {
+                id: tid,
+                rename: Some(edit),
+            }) = tools
         {
             let disabled = !s.ready || s.busy;
             let bot_enter = bot_id.to_owned();
@@ -889,7 +1003,11 @@ pub(super) fn thread_menu(s: &State, k: &Kit) -> Option<menu::Menu> {
                     .height(28.0)
                     .disabled(disabled)
                     .on_edit(|s: &mut State| {
-                        if let Some((_, edit)) = s.thread_rename.as_mut() {
+                        if let Some(edit) = s
+                            .thread_tools
+                            .as_mut()
+                            .and_then(|tools| tools.rename.as_mut())
+                        {
                             edit
                         } else {
                             // A trailing focus/blur/input event after dismissal must not panic.
@@ -901,13 +1019,14 @@ pub(super) fn thread_menu(s: &State, k: &Kit) -> Option<menu::Menu> {
                     })
                     .on_key(|s: &mut State, event, _| {
                         if event.key == rune::Key::Escape {
-                            if s.thread_rename
+                            if s.thread_tools
                                 .as_ref()
-                                .is_some_and(|(_, edit)| edit.preedit().is_some())
+                                .and_then(|tools| tools.rename.as_ref())
+                                .is_some_and(|edit| edit.preedit().is_some())
                             {
                                 return true;
                             }
-                            s.thread_rename = None;
+                            s.thread_tools = None;
                             true
                         } else {
                             false
@@ -926,7 +1045,7 @@ pub(super) fn thread_menu(s: &State, k: &Kit) -> Option<menu::Menu> {
                 "thread-rename-save",
                 tr("保存"),
                 &icons::CHECK,
-                24.0,
+                key_size,
                 k,
                 disabled,
                 move |s| save_thread_rename(s, &bot_save, &tid_save),
@@ -935,9 +1054,9 @@ pub(super) fn thread_menu(s: &State, k: &Kit) -> Option<menu::Menu> {
                 "thread-rename-cancel",
                 tr("取消"),
                 &icons::X,
-                24.0,
+                key_size,
                 k,
-                |s| s.thread_rename = None,
+                |s| s.thread_tools = None,
             );
             list = list.raw(
                 row()
@@ -950,37 +1069,14 @@ pub(super) fn thread_menu(s: &State, k: &Kit) -> Option<menu::Menu> {
                     .child(save_btn)
                     .child(cancel_btn),
                 320.0,
-                32.0,
+                row_height.max(32.0),
             );
             continue;
         }
 
-        let private_member_tab = team && target.as_deref().is_some_and(|id| id.starts_with("u-"));
-        let can_edit_meta = index != 0
-            && saved_thread.is_some()
-            && !s.chat_only()
-            && !private_member_tab
-            && saved_thread.is_some_and(|t| t["archived"] != true);
-        let show_actions = can_edit_meta && s.ready && !s.busy;
-        let close = target
-            .as_deref()
-            .filter(|tid| !active && saved_thread.is_some() && closable(s, bot, tid))
-            .and_then(|tid| {
-                let mut scope = s.composition_scope()?;
-                scope.conversation.thread = tid.to_owned();
-                Some(icon_button_off(
-                    format!("thread-close-{tid}"),
-                    tr("关掉这个对话"),
-                    &icons::X,
-                    24.0,
-                    k,
-                    thread_close_disabled(s),
-                    move |s| request_thread_close(s, scope.clone()),
-                ))
-            });
-
-        if show_actions || close.is_some() || pending > 0 || pinned {
-            let lead = if pinned && !show_actions {
+        let has_actions = editable || close.is_some();
+        if has_actions || pending > 0 || pinned {
+            let lead = if pinned {
                 let pin_key = target.as_deref().map_or_else(
                     || "thread-pinned".into(),
                     |id| format!("thread-pinned-{id}"),
@@ -1027,81 +1123,51 @@ pub(super) fn thread_menu(s: &State, k: &Kit) -> Option<menu::Menu> {
                 width += 24.0;
             }
             let target_select = target.clone();
-            let line = super::menu::line(k, key, title, lead, trailing, false, Some(active), false)
-                .grow(1.0)
-                .w(0.0)
-                .min_w(0.0)
-                .on_press(move |s: &mut State| {
-                    super::panels::close(s);
-                    if !active {
-                        s.select_thread(target_select.clone());
-                    }
-                });
+            let line = super::menu::line(
+                k,
+                key,
+                title.clone(),
+                lead,
+                trailing,
+                false,
+                Some(active),
+                false,
+            )
+            .min_h(row_height)
+            .grow(1.0)
+            .w(0.0)
+            .min_w(0.0)
+            .on_press(move |s: &mut State| {
+                choose_thread(s, &target_select);
+            });
             let mut entry = row().w_full().gap(2.0).center_y().child(line);
             if let Some(tid) = target.as_deref() {
                 entry = entry.key(format!("thread-row-{tid}"));
             }
-            if show_actions && let Some(tid) = target.as_deref() {
-                let raw_title = saved_thread
-                    .and_then(|t| t["title"].as_str())
-                    .unwrap_or("")
-                    .to_owned();
-                let bot_pin = bot_id.to_owned();
-                let tid_pin = tid.to_owned();
-                let pin_btn = super::icon_key::icon_key(
-                    format!("thread-pin-{tid}"),
-                    tr(if pinned {
-                        "取消置顶"
-                    } else {
-                        "置顶对话"
-                    }),
-                    &icons::PIN,
-                    24.0,
-                    k,
-                    if pinned {
-                        super::icon_key::Look::secondary()
-                    } else {
-                        super::icon_key::Look::default()
-                    },
-                    move |s| {
-                        if s.ready && !s.busy {
-                            s.dispatch(Action::UpdateThreadMeta {
-                                bot: bot_pin.clone(),
-                                thread: tid_pin.clone(),
-                                title: None,
-                                pinned: Some(!pinned),
-                            });
-                        }
-                    },
+            if has_actions && let Some(tid) = target {
+                width += key_size + 2.0;
+                entry = entry.child(
+                    icon_button(
+                        format!("thread-actions-{tid}"),
+                        tr("更多操作"),
+                        &icons::DOTS,
+                        key_size,
+                        k,
+                        move |s| {
+                            s.thread_tools = Some(ThreadTools {
+                                id: tid.clone(),
+                                rename: None,
+                            })
+                        },
+                    )
+                    .label(format!("{} · {title}", tr("更多操作"))),
                 );
-                let tid_rename = tid.to_owned();
-                let rename_btn = icon_button(
-                    format!("thread-rename-{tid}"),
-                    tr("重命名对话"),
-                    &super::panels::icons::PENCIL,
-                    24.0,
-                    k,
-                    move |s| {
-                        let mut edit = rune::TextEdit::new(&raw_title);
-                        edit.focused = true;
-                        s.thread_rename = Some((tid_rename.clone(), edit));
-                    },
-                );
-                width += 54.0;
-                entry = entry.child(pin_btn).child(rename_btn);
             }
-            if let Some(button) = close {
-                width += 26.0;
-                entry = entry.child(button);
-            }
-            list = list.raw(entry, width, 28.0);
+            list = list.raw(entry, width, row_height);
         } else {
             list = list
                 .item(key, title, move |s: &mut State| {
-                    super::panels::close(s);
-                    if !active {
-                        s.select_thread(target.clone());
-                    }
+                    choose_thread(s, &target);
                 })
                 .checked(active);
             if index != 0 && team {
@@ -1114,6 +1180,7 @@ pub(super) fn thread_menu(s: &State, k: &Kit) -> Option<menu::Menu> {
             .sep()
             .item("thread-menu-new", tr("新对话"), |s: &mut State| {
                 super::panels::close(s);
+                super::chat_side::close_overlay(s);
                 s.dispatch(Action::NewThread);
             })
             .icon(&icons::PLUS)
@@ -2341,12 +2408,19 @@ fn heading(
         );
     }
     let choices = conversation_choices(s, bot_id);
-    let title = choices
-        .iter()
-        .find(|(thread, _)| *thread == s.thread)
-        .map_or_else(|| tr("主对话"), |(_, title)| title.clone());
-    let catalog = s.catalogue(Some(bot_id));
-    let provider = bot.and_then(|b| {
+    let picker = choices.len() > 1 || can_start_thread(s, bot_id, bot);
+    let mut title = None;
+    let mut pending = 0_u64;
+    for (index, (target, saved)) in choices.into_iter().enumerate() {
+        if target == s.thread.as_deref() {
+            title.get_or_insert_with(|| choice_title(s, index, target, saved));
+        } else {
+            pending =
+                pending.saturating_add(choice_pending_approvals(s, bot, index, target, saved));
+        }
+    }
+    let provider = bot.filter(|_| s.developer).and_then(|b| {
+        let catalog = s.catalogue(Some(bot_id));
         let vendor = b["vendor"].as_str().and_then(|vendor| {
             catalog["vendors"]
                 .as_array()?
@@ -2366,94 +2440,57 @@ fn heading(
             })
         })
     });
-    let subtitle = if s.developer {
-        match provider.filter(|provider| !provider.is_empty()) {
-            Some(provider) => format!("{name} · {provider}"),
-            None => name.to_owned(),
-        }
-    } else {
-        name.to_owned()
+    let subtitle = match provider.filter(|provider| !provider.is_empty()) {
+        Some(provider) => format!("{name} · {provider}"),
+        None => name.to_owned(),
     };
-    let picker = choices.len() > 1 || can_start_thread(s, bot_id, bot);
-    let mut pending = 0_u64;
-    for (index, (target, _)) in choices.into_iter().enumerate() {
-        if target != s.thread {
-            pending =
-                pending.saturating_add(choice_pending_approvals(s, bot, index, target.as_deref()));
-        }
-    }
+    let title = title.unwrap_or_else(|| tr("主对话"));
     (title, subtitle, picker, pending)
 }
 
-/// Exactly one host renders the picker. With the Bot list open it replaces the generic heading.
-/// Otherwise it travels with the existing conversation controls.
-pub(super) fn thread_picker(s: &State, k: &Kit, id: &str) -> El {
-    let bot = s.bots.iter().find(|b| b["id"] == id);
-    let name = bot.and_then(|b| b["name"].as_str()).unwrap_or("Bot");
-    let (title, subtitle, picker, pending) = heading(s, id, bot, name);
-    let mut caption = col()
-        .key(THREAD_MENU)
-        .min_w(0.0)
-        .shrink()
-        .px(4.0)
-        .radius(crate::theme::radius::SM)
+/// The selector belongs to the selected Bot's overview, immediately below its identity.
+pub(super) fn thread_picker(s: &State, k: &Kit, bot: &Value) -> Option<El> {
+    let id = bot["id"]
+        .as_str()
+        .filter(|id| Some(*id) == s.selected.as_deref())?;
+    let name = bot["name"].as_str().unwrap_or("Bot");
+    let (title, subtitle, picker, pending) = heading(s, id, Some(bot), name);
+    if !picker {
+        return None;
+    }
+    let context = format!("{title} · {subtitle}");
+    let value = row()
+        .gap(6.0)
+        .center_y()
         .child(
-            row()
-                .center_y()
-                .gap(4.0)
-                .min_w(0.0)
-                .child(
-                    text(&title)
-                        .key("chat-heading")
-                        .font(font(k, 14.0, 600.0).lh(line(k, 17.0)))
-                        .color(k.c.text_base)
-                        .role("heading")
-                        .shrink()
-                        .min_w(0.0)
-                        .truncate(),
-                )
-                .children(
-                    super::sidebar::approval_badge(pending, k)
-                        .map(|badge| badge.key("thread-pending-badge")),
-                )
-                .children(picker.then(|| {
-                    rune::icon(&icons::CHEVRON_DOWN, 14.0)
-                        .color(k.c.text_weak)
-                        .group_color(icons::action_hover_ink(k, k.c.text_weak))
-                        .a11y_hidden()
-                })),
-        )
-        .child(
-            text(&subtitle)
-                .key("chat-context")
-                .font(font(k, 12.0, 400.0).lh(line(k, 15.0)))
-                .color(k.c.text_weak)
+            text(title)
+                .key("chat-heading")
+                .font(font(k, 13.0, 400.0))
+                .color(k.c.text_base)
+                .grow(1.0)
                 .min_w(0.0)
                 .truncate(),
         )
-        .help(format!("{title} · {subtitle}"));
-    if picker {
-        s.motion.mark_mounted_anchor(THREAD_MENU);
-        caption = caption
-            .role("button")
-            .label(format!("{title} · {subtitle}"))
-            .description(tr("切换对话"))
-            .expanded(s.panel.as_deref() == Some(THREAD_MENU))
-            .focusable(true)
-            .focus_halo(k, crate::theme::radius::SM)
-            .hover_group()
-            .hover(crate::theme::hover_fill(k))
-            .press(k.c.pressed)
-            .on_drawn_layout_tx(|s: &mut State, rect, tx| {
-                s.motion.record_anchor(THREAD_MENU, rect);
-                tx.live_only();
-            })
-            .on_press(|s: &mut State| open_panel(s, THREAD_MENU, None));
-    }
-    caption
+        .children(
+            super::sidebar::approval_badge(pending, k)
+                .map(|badge| badge.key("thread-pending-badge")),
+        );
+    let field = row()
+        .key(THREAD_MENU)
+        .w_full()
+        .min_w(0.0)
+        .help(context.clone());
+    Some(super::select_trigger(
+        k,
+        field.label(tr("切换对话")).a11y_value(context),
+        value,
+        s.panel.as_deref() == Some(THREAD_MENU),
+        false,
+        |s| open_panel(s, THREAD_MENU, None),
+    ))
 }
 
-/// A phone keeps back, thread selection and more in the same row. A wide chat only
+/// The phone title is informational. Only the right panel opens the list. A wide chat only
 /// reserves content height for the browser when there is one.
 fn navigation_header(
     s: &State,
@@ -2473,23 +2510,7 @@ fn navigation_header(
         // Keep a readable title beside Back. A wider phone or narrow desktop
         // can still fit the room's speaking mode instead of its icon.
         let spare = (settings_width / crate::theme::zoom(s) - 200.0).max(0.0);
-        let controls = row()
-            .key("chat-navigation")
-            .w_full()
-            .min_h(36.0)
-            .gap(4.0)
-            .center_y()
-            .child(round_icon_button(
-                "back-bots",
-                tr("返回 Bot 列表"),
-                &icons::ARROW_LEFT,
-                36.0,
-                k,
-                State::deselect_bot,
-            ))
-            .child(thread_picker(s, k, bot_id).grow(1.0))
-            .children(chat_tools(s, k, bot_id, bot, true, settings_width, spare));
-        header = header.child(controls);
+        header = header.children(chat_tools(s, k, bot_id, bot, true, settings_width, spare));
     }
     header
         .children(virtual_browser_pill(s, k, bot_id, narrow))
@@ -2514,19 +2535,47 @@ fn chat_tools(
     let key_size = if narrow { 32.0 } else { 28.0 };
     let mut keys = Vec::new();
     let team_developer = s.developer && bot.is_some_and(|bot| bot["team"].is_object());
-    if !room && (!s.chat_only() || team_developer) && !narrow {
-        keys.push(round_icon_button(
-            "chat-side-toggle",
-            tr(if s.chat_side {
-                "收起这段对话"
-            } else {
-                "这段对话"
-            }),
-            &icons::PANEL_RIGHT,
-            key_size,
-            k,
-            super::chat_side::toggle,
-        ));
+    let name = bot.and_then(|b| b["name"].as_str()).unwrap_or("Bot");
+    let (title, context, can_switch, pending) = heading(s, bot_id, bot, name);
+    let list_only = narrow || (s.chat_only() && !team_developer && !s.chat_side);
+    if !room && (can_switch || !list_only) {
+        let open = if list_only {
+            s.panel.as_deref() == Some(THREAD_MENU)
+        } else {
+            s.chat_side
+        };
+        if list_only {
+            s.motion.mark_mounted_anchor("chat-side-toggle");
+        }
+        if !open && let Some(badge) = super::sidebar::approval_badge(pending, k) {
+            keys.push(badge.key("thread-pending-badge"));
+        }
+        let label = tr(if list_only {
+            "切换对话"
+        } else if open {
+            "收起这段对话"
+        } else {
+            "这段对话"
+        });
+        keys.push(
+            round_icon_button(
+                "chat-side-toggle",
+                label.clone(),
+                &icons::PANEL_RIGHT,
+                key_size,
+                k,
+                move |s| {
+                    if list_only {
+                        open_panel(s, THREAD_MENU, None);
+                    } else {
+                        super::chat_side::toggle(s);
+                    }
+                },
+            )
+            .expanded(open)
+            .a11y_value(format!("{context} · {title}"))
+            .help(format!("{label} · {context} · {title}")),
+        );
     }
     if more_menu_flags(s, bot_id, bot, narrow).any() {
         s.motion.mark_mounted_anchor(MORE_MENU);
@@ -2555,37 +2604,49 @@ fn chat_tools(
             spare >= PILLS_ROOM,
         )
     };
-    toolbar(pills, keys, k)
-}
-
-/// Share the same toolbar when the Bot panel is minimized or displaced by a widget.
-pub(super) fn corner_tools(
-    s: &State,
-    k: &Kit,
-    settings_width: f32,
-    room: f32,
-    bots_visible: bool,
-) -> Option<El> {
-    let id = s.selected.as_deref()?;
-    let bot = s.bots.iter().find(|b| b["id"] == id);
-    let title_width = if bots_visible {
-        0.0
-    } else {
-        (room * 0.4).min(240.0)
-    };
-    let tools = chat_tools(s, k, id, bot, false, settings_width, room - title_width);
-    if bots_visible {
+    let tools = toolbar(pills, keys, k);
+    if !narrow {
         return tools;
     }
-    Some(
-        row()
-            .key("chat-navigation")
-            .center_y()
-            .gap(6.0)
-            .justify_between()
-            .child(thread_picker(s, k, id).max_w(title_width))
-            .children(tools),
-    )
+    let caption = if title == name {
+        title.clone()
+    } else {
+        format!("{name} · {title}")
+    };
+    let controls = row()
+        .key("chat-navigation")
+        .w_full()
+        .min_h(36.0)
+        .gap(4.0)
+        .center_y()
+        .child(round_icon_button(
+            "back-bots",
+            tr("返回 Bot 列表"),
+            &icons::ARROW_LEFT,
+            36.0,
+            k,
+            State::deselect_bot,
+        ))
+        .child(
+            text(caption)
+                .key("chat-heading")
+                .role("heading")
+                .help(format!("{title} · {context}"))
+                .font(font(k, 14.0, 600.0))
+                .color(k.c.text_base)
+                .min_w(0.0)
+                .grow(1.0)
+                .truncate(),
+        )
+        .children(tools);
+    Some(controls)
+}
+
+/// The right-hand toolbar is independent of the Bot list and its placement.
+pub(super) fn corner_tools(s: &State, k: &Kit, settings_width: f32, room: f32) -> Option<El> {
+    let id = s.selected.as_deref()?;
+    let bot = s.bots.iter().find(|b| b["id"] == id);
+    chat_tools(s, k, id, bot, false, settings_width, room)
 }
 
 /// About the widest the developer's chips get with their names at their 120-point caps, an
@@ -5362,6 +5423,18 @@ mod tests {
         assert!(rt.find("starter-open-providers").is_none());
     }
 
+    fn open_thread_tools(rt: &mut rune::Runtime<State>, id: &str) {
+        let (x, y) = rt
+            .find(&format!("thread-actions-{id}"))
+            .expect("thread actions");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(rt.find("thread-actions-back").is_some());
+    }
+
     #[test]
     fn thread_menu_renders_pending_approvals_pin_inline_rename_and_pin_toggle() {
         use rune::{Env, Key, KeyEvent, Mods, Runtime};
@@ -5389,11 +5462,11 @@ mod tests {
             s,
             |s, _| {
                 let k = crate::theme::kit(false);
-                let menu = thread_menu(s, &k).map(|m| m.build(&k));
+                let menu = thread_menu(s, &k, false).map(|m| m.build(&k));
                 col()
                     .w_full()
                     .gap(8.0)
-                    .child(thread_picker(s, &k, "b1"))
+                    .children(thread_picker(s, &k, &s.bots[0]))
                     .children(menu)
             },
             (480.0, 400.0),
@@ -5408,11 +5481,12 @@ mod tests {
         assert!(texts.iter().any(|t| t == "待批 1"));
         assert!(rt.find("thread-pending-main").is_some());
         assert!(rt.find("thread-pending-t1").is_some());
-        // When thread-pin-t1 action button is shown on the right, omit duplicate lead pin icon.
-        assert!(rt.find("thread-pin-t1").is_some());
-        assert!(rt.find("thread-pinned-t1").is_none());
+        // The list reserves room for names. Only the pin status and one actions key are shown.
+        assert!(rt.find("thread-actions-t1").is_some());
+        assert!(rt.find("thread-pin-t1").is_none());
+        assert!(rt.find("thread-rename-t1").is_none());
+        assert!(rt.find("thread-pinned-t1").is_some());
         assert!(rt.find("thread-pinned-t2").is_none());
-        // When actions are hidden (busy), the lead pin indicator still marks pinned t1.
         rt.update(|s, _| s.busy = true);
         rt.frame(0.0);
         assert!(rt.find("thread-pin-t1").is_none());
@@ -5421,6 +5495,7 @@ mod tests {
         rt.frame(0.0);
 
         // Pin toggle on t2 dispatches UpdateThreadMeta with pinned: Some(true).
+        open_thread_tools(&mut rt, "t2");
         let (px, py) = rt.find("thread-pin-t2").expect("pin button on t2");
         rt.pointer_down(px, py);
         rt.pointer_up(px, py);
@@ -5433,6 +5508,7 @@ mod tests {
 
         // Pin toggle on pinned t1 dispatches pinned: Some(false).
         rt.state.actions.clear();
+        open_thread_tools(&mut rt, "t1");
         let (ux, uy) = rt.find("thread-pin-t1").expect("unpin button on t1");
         rt.pointer_down(ux, uy);
         rt.pointer_up(ux, uy);
@@ -5445,6 +5521,7 @@ mod tests {
 
         // Rename button opens inline TextInput; Escape cancels it.
         rt.state.actions.clear();
+        open_thread_tools(&mut rt, "t2");
         let (rx, ry) = rt.find("thread-rename-t2").expect("rename button on t2");
         rt.pointer_down(rx, ry);
         rt.pointer_up(rx, ry);
@@ -5453,7 +5530,10 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("thread-rename-input").is_some());
         assert_eq!(
-            rt.state.thread_rename.as_ref().map(|(id, _)| id.as_str()),
+            rt.state
+                .thread_tools
+                .as_ref()
+                .map(|tools| tools.id.as_str()),
             Some("t2")
         );
         let (ix, iy) = rt
@@ -5472,13 +5552,18 @@ mod tests {
         rt.settle_all();
         rt.frame(0.0);
         assert!(
-            rt.state.thread_rename.is_none(),
+            rt.state.thread_tools.is_none(),
             "expected Escape to cancel rename; input_focused={:?}",
-            rt.state.thread_rename.as_ref().map(|(_, e)| e.focused),
+            rt.state
+                .thread_tools
+                .as_ref()
+                .and_then(|t| t.rename.as_ref())
+                .map(|e| e.focused),
         );
         assert!(rt.find("thread-rename-input").is_none());
 
         // Opening rename again, typing a new title, and pressing Enter dispatches UpdateThreadMeta.
+        open_thread_tools(&mut rt, "t2");
         let (rx, ry) = rt.find("thread-rename-t2").unwrap();
         rt.pointer_down(rx, ry);
         rt.pointer_up(rx, ry);
@@ -5494,7 +5579,11 @@ mod tests {
         rt.settle_all();
         rt.frame(0.0);
         rt.update(|s, _| {
-            if let Some((_, edit)) = &mut s.thread_rename {
+            if let Some(edit) = s
+                .thread_tools
+                .as_mut()
+                .and_then(|tools| tools.rename.as_mut())
+            {
                 edit.text = "  新名称  ".into();
             }
         });
@@ -5504,7 +5593,7 @@ mod tests {
             mods: Mods::default(),
         });
         rt.frame(0.0);
-        assert!(rt.state.thread_rename.is_none());
+        assert!(rt.state.thread_tools.is_none());
         assert!(rt.state.actions.iter().any(|a| matches!(
             unwrap_action(a),
             Action::UpdateThreadMeta {
@@ -5622,12 +5711,13 @@ mod tests {
                 let k = crate::theme::kit(false);
                 col()
                     .w_full()
-                    .children(thread_menu(s, &k).map(|m| m.build(&k)))
+                    .children(thread_menu(s, &k, false).map(|m| m.build(&k)))
             },
             (480.0, 320.0),
             Env::new(false, 1.0),
         );
         rt.frame(0.0);
+        open_thread_tools(&mut rt, "t2");
         let (rx, ry) = rt.find("thread-rename-t2").expect("rename button on t2");
         rt.pointer_down(rx, ry);
         rt.pointer_up(rx, ry);
@@ -5643,13 +5733,13 @@ mod tests {
         rt.settle_all();
         rt.frame(0.0);
 
-        // Dismiss thread_rename without rebuilding the tree yet, then deliver trailing IME & blur.
-        rt.state.thread_rename = None;
+        // Dismiss the editor without rebuilding the tree yet, then deliver trailing IME & blur.
+        rt.state.thread_tools = None;
         rt.ime(Ime::Commit("trailing".into()));
         rt.pointer_down(0.0, 0.0);
         rt.pointer_up(0.0, 0.0);
         rt.frame(0.0);
-        assert!(rt.state.thread_rename.is_none());
+        assert!(rt.state.thread_tools.is_none());
         assert!(rt.find("thread-rename-input").is_none());
     }
 
@@ -5675,7 +5765,7 @@ mod tests {
                 let k = crate::theme::kit(false);
                 col()
                     .w_full()
-                    .children(thread_menu(s, &k).map(|m| m.build(&k)))
+                    .children(thread_menu(s, &k, false).map(|m| m.build(&k)))
             },
             (480.0, 320.0),
             Env::new(false, 1.0),
@@ -5683,6 +5773,8 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("thread-pin-u-tanaka-tb1").is_none());
         assert!(rt.find("thread-rename-u-tanaka-tb1").is_none());
+        assert!(rt.find("thread-actions-u-tanaka-tb1").is_none());
+        open_thread_tools(&mut rt, "t-team");
         assert!(rt.find("thread-pin-t-team").is_some());
         assert!(rt.find("thread-rename-t-team").is_some());
 
@@ -5703,7 +5795,7 @@ mod tests {
             ..State::default()
         };
         assert_eq!(
-            choice_pending_approvals(&member_state, member_state.bots.first(), 1, None),
+            choice_pending_approvals(&member_state, member_state.bots.first(), 1, None, None),
             2
         );
     }

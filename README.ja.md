@@ -14,7 +14,7 @@
 
 <br />
 
-<img src="docs/assets/readme/hero-ja.webp" alt="Genmubot のワークベンチ、Bot サイドバーの会話切り替え、GitHub PR ウィジェット" width="100%" />
+<img src="docs/assets/readme/hero-ja.webp" alt="左に Bot 一覧と GitHub のプルリクエスト、中央にチャット、右に選択中の Bot の会話を切り替えるメニューを表示した Genmubot の画面" width="100%" />
 
 </div>
 

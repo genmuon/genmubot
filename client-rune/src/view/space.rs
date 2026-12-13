@@ -3522,10 +3522,7 @@ pub(super) fn layer(s: &State, k: &Kit, [width, height]: [f32; 2]) -> Option<El>
         el().absolute(0.0, 0.0)
             .size(width, height)
             .child(
-                el().absolute(0.0, 0.0)
-                    .size(width, height)
-                    .fill(crate::theme::scrim(s, k))
-                    .backdrop_blur(4.0)
+                crate::theme::shade(el().absolute(0.0, 0.0).size(width, height), s, k)
                     .a11y_hidden(),
             )
             .child(sheet),

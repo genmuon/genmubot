@@ -318,6 +318,33 @@ fn hiding_the_preferred_model_sends_a_complete_choice_payload_and_clears_prefere
 }
 
 #[test]
+fn a_settings_dropdown_and_its_dialog_keep_the_opaque_theme_when_switching_looks() {
+    use rune::render::{KIND_BACKDROP_BLUR, KIND_EFFECT};
+    let mut s = provider_state();
+    s.glass_colors = vec!["#ff0055".into()];
+    let mut rt = runtime(s, (1180.0, 800.0));
+    rt.clicks(&["provider-toggle-codex", "provider-preferred-codex-trigger"]);
+    for look in ["solid", "clay"] {
+        rt.upd(|s| s.glass_mode = look.into());
+        settle_rt(&mut rt);
+        let dropdown = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("provider-preferred-codex-content"))
+            .unwrap();
+        assert_eq!(dropdown.fill.a, 1.0, "{look}");
+        assert!(
+            !rt.instances
+                .iter()
+                .any(|i| matches!(i.params[1], KIND_EFFECT | KIND_BACKDROP_BLUR)),
+            "{look}"
+        );
+    }
+    rt.tap_key("option0");
+    assert!(rt.no("provider-preferred-codex-content"));
+}
+
+#[test]
 fn preferred_model_offers_only_models_and_shows_the_cli_default_while_none_is_saved() {
     let mut s = provider_state();
     s.put("/providers", json!({"providers":[{"id":"codex","name":"Codex","installed":true,"enabled":true,"signed_in":true,"preferred":null,"hidden":[],"added":[],"models":[
@@ -1016,8 +1043,12 @@ fn switcher_confirms_the_named_tab_without_leaving_the_open_draft() {
         json!({"id":"archive","archived":true}),
     ];
     let mut rt = runtime(s, (1120.0, 780.0));
+    rt.tap_key("chat-side-toggle");
+    rt.clear();
     rt.tap_key("chat-thread-picker");
     assert!(rt.no("thread-close-archive") && rt.no("thread-close-draft"));
+    assert!(rt.no("thread-close-saved"));
+    rt.tap_key("thread-actions-saved");
     rt.tap_key("thread-close-saved");
     assert_eq!(rt.state.thread.as_deref(), Some("draft"));
     assert!(rt.has("thread-close-confirm") && rt.state.actions.is_empty());
@@ -1031,6 +1062,8 @@ fn switcher_confirms_the_named_tab_without_leaving_the_open_draft() {
     assert_eq!(rt.state.thread.as_deref(), Some("draft"));
 
     rt.tap_key("chat-thread-picker");
+    assert!(rt.no("thread-close-saved"));
+    rt.tap_key("thread-actions-saved");
     rt.tap_key("thread-close-saved");
     rt.upd(|s| s.threads[0]["archived"] = true.into());
     rt.tap_key("thread-close-confirm");

@@ -4191,7 +4191,7 @@ mod localization_tests {
 
     #[test]
     #[ignore = "changes the process language; run localization_tests serially"]
-    fn thread_picker_stays_in_its_host_in_every_language() {
+    fn conversation_selection_stays_in_the_right_panel_in_every_language() {
         let _guard = LanguageGuard;
         for &(lang, _) in &genmubot_client_core::i18n::LANGUAGES {
             for (width, collapsed) in [
@@ -4226,8 +4226,18 @@ mod localization_tests {
                     rt.settle_all();
                     rt.frame(0.0);
                 }
-                let elements = rt.elements();
-                let bounds = |key: &str| {
+                let press = |rt: &mut Runtime<State>, key: &str| {
+                    let (x, y) = rt
+                        .find(key)
+                        .unwrap_or_else(|| panic!("missing {key} at {width} in {lang}"));
+                    rt.pointer_down(x, y);
+                    rt.pointer_up(x, y);
+                    rt.frame(0.0);
+                    rt.settle_all();
+                    rt.frame(0.0);
+                };
+                let bounds = |rt: &Runtime<State>, key: &str| {
+                    let elements = rt.elements();
                     let mut matches = elements.iter().filter(|el| el.key.as_deref() == Some(key));
                     let first = matches
                         .next()
@@ -4235,44 +4245,40 @@ mod localization_tests {
                     assert!(matches.next().is_none(), "duplicate {key}");
                     first.rect
                 };
-                let picker = bounds("chat-thread-picker");
-                let title = bounds("chat-heading");
-                let badge = bounds("thread-pending-badge");
-                let next = bounds(if width == 320.0 {
-                    "chat-more"
-                } else if collapsed {
-                    "chat-tools"
-                } else {
-                    "sidebar-search"
-                });
+                assert!(rt.find("chat-thread-picker").is_none());
+                let toggle = bounds(&rt, "chat-side-toggle");
+                let more = bounds(&rt, "chat-more");
+                let badge = bounds(&rt, "thread-pending-badge");
                 assert!(
-                    title[2] > 0.0
-                        && title[0] >= picker[0] - 0.5
-                        && title[0] + title[2] <= badge[0] + 0.5,
-                    "{lang} {width}: {picker:?} {title:?} {badge:?}"
+                    badge[0] + badge[2] <= toggle[0] + 0.5
+                        && toggle[0] + toggle[2] <= more[0] + 0.5
+                        && more[0] + more[2] <= width + 0.5,
+                    "{lang} {width}: {badge:?} {toggle:?} {more:?}"
                 );
+                press(&mut rt, "chat-side-toggle");
+                let side = bounds(&rt, "chat-side");
                 assert!(
-                    picker[0] + picker[2] <= next[0] + 0.5 && next[0] + next[2] <= width + 0.5,
-                    "{lang} {width}: {picker:?} {next:?}"
+                    side[0] + side[2] <= width + 0.5 && side[0] + side[2] >= width - 12.0,
+                    "{lang} {width}: {side:?}"
                 );
-                let more = bounds("chat-more");
-                assert!(
-                    more[0] + more[2] <= width + 0.5,
-                    "{lang} {width}: more {more:?}"
-                );
-                if collapsed {
-                    let side = bounds("chat-side-toggle");
+                if width > 320.0 {
+                    let picker = bounds(&rt, "chat-thread-picker");
+                    let title = bounds(&rt, "chat-heading");
+                    let badge = bounds(&rt, "thread-pending-badge");
+                    let name = bounds(&rt, "bot-name-edit");
                     assert!(
-                        side[0] >= next[0]
-                            && side[0] + side[2] <= more[0] + 0.5
-                            && more[0] + more[2] <= next[0] + next[2] + 0.5,
-                        "{lang} {width}: tools {next:?} side {side:?} more {more:?}"
+                        picker[0] >= side[0]
+                            && picker[0] + picker[2] <= side[0] + side[2] + 0.5
+                            && picker[1] >= name[1] + name[3]
+                            && title[2] > 0.0
+                            && title[0] >= picker[0] - 0.5
+                            && title[0] + title[2] <= badge[0] + 0.5,
+                        "{lang} {width}: {picker:?} {title:?} {badge:?} {name:?}"
                     );
+                    press(&mut rt, "chat-thread-picker");
+                } else {
+                    assert!(rt.find("chat-thread-picker").is_none());
                 }
-                let (x, y) = rt.find("chat-thread-picker").unwrap();
-                rt.pointer_down(x, y);
-                rt.pointer_up(x, y);
-                rt.frame(0.0);
                 assert!(rt.find("thread-main").is_some(), "{lang} {width}");
             }
         }

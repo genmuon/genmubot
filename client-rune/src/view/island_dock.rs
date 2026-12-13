@@ -2085,12 +2085,14 @@ fn confirm(s: &State, k: &Kit, width: f32, height: f32, id: &str, menu: Menu, ti
     el().absolute(0.0, 0.0)
         .size(width, height)
         .child(
-            el().key("island-confirm-shade")
-                .absolute(0.0, 0.0)
-                .size(width, height)
-                .fill(crate::theme::scrim(s, k))
-                .backdrop_blur(4.0)
-                .a11y_hidden(),
+            crate::theme::shade(
+                el().key("island-confirm-shade")
+                    .absolute(0.0, 0.0)
+                    .size(width, height),
+                s,
+                k,
+            )
+            .a11y_hidden(),
         )
         .child(sheet)
 }
@@ -2276,12 +2278,14 @@ pub(super) fn popup(s: &State, k: &Kit, width: f32, height: f32) -> Option<El> {
         el().absolute(0.0, 0.0)
             .size(width, height)
             .child(
-                el().key("island-popup-shade")
-                    .absolute(0.0, 0.0)
-                    .size(width, height)
-                    .fill(crate::theme::scrim(s, k))
-                    .backdrop_blur(4.0)
-                    .a11y_hidden(),
+                crate::theme::shade(
+                    el().key("island-popup-shade")
+                        .absolute(0.0, 0.0)
+                        .size(width, height),
+                    s,
+                    k,
+                )
+                .a11y_hidden(),
             )
             .child(sheet),
     )
@@ -2488,7 +2492,7 @@ mod tests {
             rt.frame(0.0);
             rt.settle_all();
             rt.frame(0.0);
-            for key in ["sidebar-search", "space-minimize", "chat-heading"] {
+            for key in ["sidebar-search", "space-minimize", "bot-panel-header"] {
                 let ([_, y, ..], _) = rt.presented(key).unwrap();
                 assert!(y >= top + height, "{key} at {ui_size}%: {y}");
             }
@@ -2524,16 +2528,13 @@ mod tests {
             rt.frame(0.0);
             let ([_, y, ..], _) = rt.presented(key).unwrap();
             assert!(y >= top + height, "{key} top: {y}");
-            let ([x, y, ..], _) = rt.presented("chat-heading").unwrap();
-            // The restored picker can share the Mac title bar to the right of the traffic lights.
-            assert!(y >= top + height || x > 100.0, "chat-heading at {x}, {y}");
-            let (x, y) = rt.find(key).unwrap();
-            rt.pointer_down(x, y);
-            rt.pointer_up(x, y);
-            rt.frame(0.0);
-            rt.settle_all();
-            rt.frame(0.0);
-            assert!(rt.find("sidebar-search").is_some());
+            let title = if width == 500.0 {
+                "chat-heading"
+            } else {
+                "chat-side-toggle"
+            };
+            let ([x, y, ..], _) = rt.presented(title).unwrap();
+            assert!(y >= top + height || x > 100.0, "{title} at {x}, {y}");
         }
     }
 

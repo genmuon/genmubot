@@ -919,7 +919,8 @@ pub(super) fn side_home(s: &State, k: &Kit, bot: &Value) -> El {
         .key("bot-side-home")
         .w_full()
         .gap(14.0)
-        .child(identity(s, k, bot));
+        .child(identity(s, k, bot))
+        .children(super::conversation::thread_picker(s, k, bot));
     if !special {
         home = home.child(pages(k, bot));
     }

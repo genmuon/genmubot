@@ -518,18 +518,19 @@ pub(super) fn link_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
     let w = 400.0_f32.min(view[0] - 32.0);
     let h = super::confirm_dialog::height(s, k, &title, &leads, w).min(view[1] - 32.0);
     let (left, top) = ((view[0] - w) * 0.5, (view[1] - h) * 0.5);
-    let shade = el()
-        .key("content-link-shade")
-        .absolute(0.0, 0.0)
-        .size(view[0], view[1])
-        .fill(crate::theme::scrim(s, k))
-        .backdrop_blur(4.0)
-        .a11y_hidden()
-        .transition(super::motion::overlay_transition(
-            rune::Transition::opacity(),
-            false,
-            reduced,
-        ));
+    let shade = crate::theme::shade(
+        el().key("content-link-shade")
+            .absolute(0.0, 0.0)
+            .size(view[0], view[1]),
+        s,
+        k,
+    )
+    .a11y_hidden()
+    .transition(super::motion::overlay_transition(
+        rune::Transition::opacity(),
+        false,
+        reduced,
+    ));
     let sheet = crate::theme::surface(super::clip_inside(dialog, [radius; 4]), s, k, 13)
         .corners([radius; 4])
         .key("content-link-confirmation")
@@ -548,7 +549,7 @@ pub(super) fn link_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
         .modal(true, move |s: &mut State| {
             take_link(s, dismiss.as_deref());
         });
-    vec![shade, crate::liquid::page_probe(), sheet]
+    vec![shade, crate::theme::page_probe(s), sheet]
 }
 
 /// True when any modal, overlay, or delete confirmation sits above the Mail WebView slot so

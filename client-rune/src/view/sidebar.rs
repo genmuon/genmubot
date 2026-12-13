@@ -630,12 +630,11 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
                 .min_w(0.0)
                 .center_y()
                 .gap(8.0)
-                .child(match s.selected.as_deref() {
-                    Some(id) if !narrow => super::conversation::thread_picker(s, k, id),
-                    _ => text("Bot")
+                .child(
+                    text("Bot")
                         .font(crate::theme::title_font(s, k))
                         .color(k.c.text_base),
-                })
+                )
                 .children(header_switcher),
         )
         .child(

@@ -1419,11 +1419,28 @@ pub fn glass_radius(s: &crate::model::State) -> f32 {
 /// Height of an island and diameter of its folded icon, in points.
 pub(crate) const ISLAND: f32 = 44.0;
 
-/// Whether the bar is the system's Liquid Glass, which bends and tints what is behind the
-/// window: on a Mac, unless the owner chose clay or a plain colour. Rune's own glass reads only
-/// what Rune drew, and other apps' windows aren't that, so Windows keeps the theme's surface.
-pub(crate) fn glassy(s: &crate::model::State) -> bool {
-    cfg!(target_os = "macos") && !matches!(s.glass_mode.as_str(), "clay" | "solid")
+/// Only Flow samples content behind the UI. The other looks use their own paper.
+pub(crate) fn uses_glass(s: &crate::model::State) -> bool {
+    s.glass_mode == "flow"
+}
+
+/// Avoid copying the page into a backdrop texture when no glass will sample it.
+pub(crate) fn page_probe(s: &crate::model::State) -> El {
+    if uses_glass(s) {
+        crate::liquid::page_probe()
+    } else {
+        el().absolute(0.0, 0.0).a11y_hidden()
+    }
+}
+
+/// Only macOS can sample other windows behind a detached surface.
+pub(crate) fn native_glass(s: &crate::model::State) -> bool {
+    cfg!(target_os = "macos") && uses_glass(s)
+}
+
+/// Keep text legible over busy content while retaining Flow's tint control.
+pub(crate) fn overlay_opacity(tint: f32) -> f32 {
+    0.86 + 0.10 * tint
 }
 
 /// The two compact desktop widget forms share the same surface.
@@ -1459,7 +1476,7 @@ pub(crate) fn island_surface(content: El, s: &crate::model::State, k: &Kit) -> E
         color: rune::Color::BLACK.alpha(if k.dark { 0.28 } else { 0.08 }),
         ..Default::default()
     };
-    if !glassy(s) {
+    if !native_glass(s) {
         return outer
             .fill(sheet(s, k))
             .border(0.5, k.c.border_base)
@@ -1468,7 +1485,7 @@ pub(crate) fn island_surface(content: El, s: &crate::model::State, k: &Kit) -> E
             .child(content);
     }
     let tint = (s.glass_tint / 100.0).clamp(0.0, 1.0);
-    let veil_alpha = 0.86 + 0.10 * tint;
+    let veil_alpha = overlay_opacity(tint);
     let face = sheet(s, k).alpha(veil_alpha);
     let veil = content
         .key(format!("{key}-veil"))
@@ -1482,9 +1499,22 @@ pub(crate) fn island_surface(content: El, s: &crate::model::State, k: &Kit) -> E
         .child(veil)
 }
 
-/// style.css --gm-glass-scrim behind a dialog, which follows the glass tint.
+/// The dimmer separates a dialog from its parent in every look. Only Flow blurs it.
+pub(crate) fn shade(e: El, s: &crate::model::State, k: &Kit) -> El {
+    let shade = e.fill(scrim(s, k));
+    if uses_glass(s) {
+        shade.backdrop_blur(4.0)
+    } else {
+        shade
+    }
+}
+
 pub fn scrim(s: &crate::model::State, k: &Kit) -> Color {
-    let tint = (s.glass_tint / 100.0).clamp(0.0, 1.0);
+    let tint = if uses_glass(s) {
+        (s.glass_tint / 100.0).clamp(0.0, 1.0)
+    } else {
+        0.3
+    };
     if k.dark {
         Color::BLACK.alpha(0.12 + 0.6 * tint)
     } else {
@@ -1509,7 +1539,7 @@ pub fn material(id: u32) -> Option<Material> {
     Some(match id {
         // The Bot list and the owner bar (sidebar.rs), the same glass as the widget panes.
         1 | 2 => Material::Frosted(Sheet, 14.0),
-        // The chat title (ChatTitle.tsx).
+        // The virtual browser indicator above the conversation.
         3 => Material::Frosted(Sheet, 10.0),
         // The composer.
         4 => Material::Frosted(Composer, 12.0),
@@ -1551,18 +1581,19 @@ pub fn material(id: u32) -> Option<Material> {
 /// The first id of the pills over messages (timeline.rs).
 pub const MESSAGE_TOOLS: u32 = 1_000_000;
 
-/// Glass that lets more through: menus and the pill over a message float over chat bubbles of
-/// their own colour, where the usual milk made them one with the bubble under them.
+/// The message action strip lets more of the underlying bubble through.
 pub fn clear(id: u32) -> bool {
-    matches!(id, 10 | 12) || id >= MESSAGE_TOOLS
+    id >= MESSAGE_TOOLS
 }
 
 /// The glass's own sheet made opaque: what the Bot list, the owner bar, widget panes and the
 /// widget tabs stand on. Flow colours tint it enough to read as the theme on any screen; 6%
 /// looked white on Windows.
 pub fn sheet(s: &crate::model::State, k: &Kit) -> Color {
-    if s.glass_mode == "solid" {
-        return solid_tone(k.c.page).sheet;
+    match s.glass_mode.as_str() {
+        "solid" => return solid_tone(k.c.page).sheet,
+        "clay" => return Color::WHITE,
+        _ => {}
     }
     let sheet = sheet_base(k.dark);
     match s.glass_colors.first().and_then(|v| parse(v)) {
@@ -1592,7 +1623,30 @@ fn solid_face(e: El, s: &crate::model::State, k: &Kit) -> El {
 }
 
 pub fn surface(e: El, s: &crate::model::State, k: &Kit, id: u32) -> El {
-    let face = face(e, s, k, id);
+    let kind = material(id);
+    debug_assert!(kind.is_some(), "surface {id} has no material");
+    let e = if id == 4 && s.composer.focused {
+        e.box_shadow(rune::Shadow {
+            spread: 1.0,
+            color: k.c.bg_accent.alpha(0.35),
+            ..Default::default()
+        })
+    } else {
+        e
+    };
+    let (face, needs_rim) = match (s.glass_mode.as_str(), kind) {
+        ("clay", _) => (
+            e.radius(corner(s, id))
+                .fill(Color::WHITE)
+                .shadow(10.0, 28.0, c("#45423f").alpha(0.07))
+                .shadow(2.0, 0.0, c("#45423f").alpha(0.06)),
+            true,
+        ),
+        (_, Some(Material::Frosted(weight, bezel))) if uses_glass(s) => {
+            (glass_face(e, s, k, id, weight, bezel), true)
+        }
+        _ => (solid_face(e, s, k), false),
+    };
     // A menu or hover card floats over panes of its own colour, a white widget under a white
     // menu: a hairline and a near shadow keep its edge.
     // Glass keeps its lens in its own border field and clay draws no border of its own, so they
@@ -1609,7 +1663,7 @@ pub fn surface(e: El, s: &crate::model::State, k: &Kit, id: u32) -> El {
             color: c("#0a081e").alpha(if k.dark { 0.45 } else { 0.16 }),
             ..Default::default()
         });
-        if s.glass_mode == "clay" || matches!(material(id), Some(Material::Frosted(..))) {
+        if needs_rim {
             face.child(
                 rune::el()
                     .absolute(0.0, 0.0)
@@ -1637,100 +1691,90 @@ pub fn corner(s: &crate::model::State, id: u32) -> f32 {
     }
 }
 
-fn face(e: El, s: &crate::model::State, k: &Kit, id: u32) -> El {
-    if s.glass_mode == "clay" {
-        e.radius(corner(s, id))
-            .fill(Color::WHITE)
-            .shadow(10.0, 28.0, c("#45423f").alpha(0.07))
-            .shadow(2.0, 0.0, c("#45423f").alpha(0.06))
-    } else {
-        let tint = (s.glass_tint / 100.0).clamp(0.0, 1.0);
-        let material = material(id);
-        debug_assert!(material.is_some(), "surface {id} has no material");
-        let Some(Material::Frosted(weight, bezel)) = material else {
-            return solid_face(e, s, k);
-        };
-        let mut glass = crate::liquid::slot(e.radius(crate::theme::radius::LG), id, weight, tint)
-            .effect_data([-1.0, bezel, 0.0, tint]);
-        // Glass.css: the floating keys, bookmarks, the composer and the chat title.
-        if matches!(id, 3 | 4 | 19 | 199..MESSAGE_TOOLS) {
-            glass = glass.on_hover_change(move |s: &mut crate::model::State, hovered, tx| {
-                s.motion.hover_glass(id, hovered, tx);
-            });
-        }
-        if id == 4 && s.composer.focused {
-            // Composer.css replaces the resting elevation while the textarea has focus.
-            for shadow in [
-                rune::Shadow {
-                    spread: 1.0,
-                    color: k.c.bg_accent.alpha(0.35),
-                    ..Default::default()
-                },
-                rune::Shadow {
-                    blur: 14.0,
-                    spread: 1.0,
-                    color: Color::WHITE.alpha(if k.dark { 0.03 } else { 0.30 }),
-                    inset: true,
-                    ..Default::default()
-                },
-                rune::Shadow {
-                    y: 18.0,
-                    blur: 44.0,
-                    spread: -18.0,
-                    color: c("#241e5a").alpha(0.30),
-                    ..Default::default()
-                },
-                rune::Shadow {
-                    y: 1.0,
-                    color: Color::WHITE.alpha(if k.dark { 0.05 } else { 0.0 }),
-                    inset: true,
-                    ..Default::default()
-                },
-            ] {
-                glass = glass.box_shadow(shadow);
-            }
-            return glass;
-        }
-        // Glass.css lists shadows topmost first. Rune paints them back to front.
-        let depth = if k.dark {
-            Color::BLACK.alpha(0.55)
-        } else {
-            c("#241e5a").alpha(0.16)
-        };
-        for (x, y, blur, spread, color, inset) in [
-            (
-                0.0,
-                0.0,
-                14.0,
-                1.0,
-                Color::WHITE.alpha(if k.dark { 0.03 } else { 0.30 }),
-                true,
-            ),
-            (0.0, 24.0, 56.0, -24.0, c("#0a081e").alpha(0.50), false),
-            (0.0, 1.0, 2.0, 0.0, c("#0a081e").alpha(0.22), false),
-            (0.0, 0.0, 22.0, -8.0, depth, true),
-            (-1.0, -1.0, 2.0, 0.0, Color::WHITE.alpha(0.025), true),
-            (1.0, 1.0, 2.0, 0.0, Color::WHITE.alpha(0.05), true),
-            (
-                0.0,
-                1.0,
-                0.0,
-                0.0,
-                Color::WHITE.alpha(if k.dark { 0.05 } else { 0.0 }),
-                true,
-            ),
-        ] {
-            glass = glass.box_shadow(rune::Shadow {
-                x,
-                y,
-                blur,
-                spread,
-                color,
-                inset,
-            });
-        }
-        glass
+fn glass_face(
+    e: El,
+    s: &crate::model::State,
+    k: &Kit,
+    id: u32,
+    weight: crate::liquid::Weight,
+    bezel: f32,
+) -> El {
+    let tint = (s.glass_tint / 100.0).clamp(0.0, 1.0);
+    let mut glass = crate::liquid::slot(e.radius(crate::theme::radius::LG), id, weight, tint)
+        .effect_data([-1.0, bezel, 0.0, tint]);
+    // Glass.css: the floating keys, bookmarks, and the composer.
+    if matches!(id, 3 | 4 | 19 | 199..MESSAGE_TOOLS) {
+        glass = glass.on_hover_change(move |s: &mut crate::model::State, hovered, tx| {
+            s.motion.hover_glass(id, hovered, tx);
+        });
     }
+    if id == 4 && s.composer.focused {
+        // Composer.css replaces the resting elevation while the textarea has focus.
+        for shadow in [
+            rune::Shadow {
+                blur: 14.0,
+                spread: 1.0,
+                color: Color::WHITE.alpha(if k.dark { 0.03 } else { 0.30 }),
+                inset: true,
+                ..Default::default()
+            },
+            rune::Shadow {
+                y: 18.0,
+                blur: 44.0,
+                spread: -18.0,
+                color: c("#241e5a").alpha(0.30),
+                ..Default::default()
+            },
+            rune::Shadow {
+                y: 1.0,
+                color: Color::WHITE.alpha(if k.dark { 0.05 } else { 0.0 }),
+                inset: true,
+                ..Default::default()
+            },
+        ] {
+            glass = glass.box_shadow(shadow);
+        }
+        return glass;
+    }
+    // Glass.css lists shadows topmost first. Rune paints them back to front.
+    let depth = if k.dark {
+        Color::BLACK.alpha(0.55)
+    } else {
+        c("#241e5a").alpha(0.16)
+    };
+    for (x, y, blur, spread, color, inset) in [
+        (
+            0.0,
+            0.0,
+            14.0,
+            1.0,
+            Color::WHITE.alpha(if k.dark { 0.03 } else { 0.30 }),
+            true,
+        ),
+        (0.0, 24.0, 56.0, -24.0, c("#0a081e").alpha(0.50), false),
+        (0.0, 1.0, 2.0, 0.0, c("#0a081e").alpha(0.22), false),
+        (0.0, 0.0, 22.0, -8.0, depth, true),
+        (-1.0, -1.0, 2.0, 0.0, Color::WHITE.alpha(0.025), true),
+        (1.0, 1.0, 2.0, 0.0, Color::WHITE.alpha(0.05), true),
+        (
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            Color::WHITE.alpha(if k.dark { 0.05 } else { 0.0 }),
+            true,
+        ),
+    ] {
+        glass = glass.box_shadow(rune::Shadow {
+            x,
+            y,
+            blur,
+            spread,
+            color,
+            inset,
+        });
+    }
+    glass
 }
 
 /// The colours of the page's moving light: the owner's first, their second (or the first
@@ -1848,7 +1892,7 @@ mod tests {
     /// included, where sheets keep their 16.
     #[test]
     fn menu_rows_run_concentric_with_the_menu_in_every_look() {
-        for mode in ["glass", "solid", "clay"] {
+        for mode in ["flow", "solid", "clay"] {
             let s = State {
                 glass_mode: mode.into(),
                 ..State::default()
@@ -2109,6 +2153,59 @@ mod tests {
         assert!(contrast(colors.text_accent, colors.bg_base) >= 4.5);
         assert!(contrast(colors.border_focus, colors.bg_base) >= 3.0);
         assert_eq!(colors.border_focus, colors.border_active);
+    }
+
+    #[test]
+    fn only_flow_uses_optical_surfaces_even_after_switching_looks() {
+        fn sample(s: &State, _: &mut Cx<State>) -> El {
+            let k = with_system(s, false);
+            let mut stack = col().w_full();
+            for id in [1, 4, 8, 9, 10, 11, 12, 17, 64, 200, MESSAGE_TOOLS] {
+                stack = stack
+                    .child(surface(el().size(160.0, 40.0), s, &k, id).key(format!("surface-{id}")));
+            }
+            stack
+        }
+        let mut rt = Runtime::new(
+            State::default(),
+            sample,
+            (300.0, 520.0),
+            Env::new(false, 1.0),
+        );
+        for mode in ["flow", "solid", "clay", "flow"] {
+            rt.update(|s, _| {
+                s.glass_mode = mode.into();
+                s.glass_solid = "#111111".into();
+                s.glass_colors = vec!["#ff0055".into()];
+                s.glass_tint = 0.0;
+            });
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let glass = rt
+                .instances
+                .iter()
+                .filter(|i| i.params[1] == rune::render::KIND_EFFECT)
+                .count();
+            if mode == "flow" {
+                assert_eq!(glass, 10);
+                continue;
+            }
+            assert_eq!(glass, 0, "{mode}");
+            let paper = if mode == "clay" {
+                Color::WHITE
+            } else {
+                sheet(&rt.state, &with_system(&rt.state, false))
+            };
+            let mut checked = 0;
+            for e in rt.elements() {
+                if e.key.as_deref().is_some_and(|k| k.starts_with("surface-")) {
+                    assert_eq!(e.fill, paper, "{mode} {:?}", e.key);
+                    checked += 1;
+                }
+            }
+            assert_eq!(checked, 11);
+        }
     }
 
     #[test]

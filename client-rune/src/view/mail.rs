@@ -3948,18 +3948,19 @@ pub(super) fn confirm_layer(state: &State, k: &Kit, view: [f32; 2], reduced: boo
     // ConfirmDialog is Dialog sm, as the window draws every dialog: a blurred scrim, then the
     // solid sheet risen into place. 13 is the sheet a dialog over another dialog uses.
     let (left, top) = ((view[0] - w) * 0.5, (view[1] - h) * 0.5);
-    let shade = el()
-        .key("mail-confirm-shade")
-        .absolute(0.0, 0.0)
-        .size(view[0], view[1])
-        .fill(crate::theme::scrim(&s, k))
-        .backdrop_blur(4.0)
-        .a11y_hidden()
-        .transition(super::motion::overlay_transition(
-            rune::Transition::opacity(),
-            false,
-            reduced,
-        ));
+    let shade = crate::theme::shade(
+        el().key("mail-confirm-shade")
+            .absolute(0.0, 0.0)
+            .size(view[0], view[1]),
+        &s,
+        k,
+    )
+    .a11y_hidden()
+    .transition(super::motion::overlay_transition(
+        rune::Transition::opacity(),
+        false,
+        reduced,
+    ));
     let sheet = crate::theme::surface(super::clip_inside(dialog, [radius; 4]), &s, k, 13)
         .corners([radius; 4])
         .key("mail-confirmation")
@@ -3976,7 +3977,7 @@ pub(super) fn confirm_layer(state: &State, k: &Kit, view: [f32; 2], reduced: boo
             [0.0, 0.0],
         ))
         .modal(true, move |s: &mut State| close(s));
-    vec![shade, crate::liquid::page_probe(), sheet]
+    vec![shade, crate::theme::page_probe(&s), sheet]
 }
 
 fn chat_target(s: &State) -> Option<ChatTarget> {

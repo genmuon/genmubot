@@ -1,9 +1,6 @@
-//! The usage bar on the screen's right edge: a slab of the system's glass (Liquid Glass on
-//! macOS, a plain surface on Windows) pressed against the bezel, its ends curving into it, each
-//! window of each CLI's limits a ring in its colour on it. A
-//! click, or the grip on its inner edge, grows it into the usage card, and a click anywhere
-//! else or the card's close key folds it back; a double-click
-//! opens Genmubot; a drag slides it up or down the edge, where it stays.
+//! The usage bar hugs the right screen edge and shows each CLI limit as a ring.
+//! Only Flow on macOS uses system glass. Drag to move it, click to expand the
+//! usage card, click outside to fold it back, or double-click to open Genmubot.
 use crate::model::State;
 use rune::{App, AppHandle, Cx, El, Shape, canvas, col, row, text};
 use serde_json::Value;
@@ -1090,14 +1087,6 @@ fn view(edge: &Edge, cx: &mut Cx<Edge>) -> El {
         ..
     } = edge.geo;
     let e = ease(edge.grow);
-    // The whole slab is glass, which `tick` cuts to the outline. Its right corners run off
-    // the overlay, so only the cut shows there.
-    #[cfg(target_os = "macos")]
-    let glass = row()
-        .size(w + CORNER, h)
-        .absolute(x, y)
-        .radius(CORNER)
-        .system_material(rune::SystemMaterial::Glass);
     // The rings fade as the slab grows and the card's words come in after, both held to the
     // bezel so the slab uncovers them.
     let bar = edge.rings.iter().fold(
@@ -1254,28 +1243,30 @@ fn view(edge: &Edge, cx: &mut Cx<Edge>) -> El {
             }
         })
         .on_press(|edge: &mut Edge| edge.set_open(true));
-    #[cfg(target_os = "macos")]
-    let root = rune::el().size(size.0, size.1).child(glass);
-    // Windows has no Liquid Glass, and its acrylic blurs the whole window, past the cut to the
-    // slab, as a dark frame: the slab is the theme's plain surface there.
-    #[cfg(not(target_os = "macos"))]
-    let root = rune::el().size(size.0, size.1).child(
-        canvas(Shape::new().fill_path(&path(&outline(w, h), w), k.c.bg_base))
-            .size(w, h)
-            .absolute(x, y),
-    );
-    // The glass wears the sheet's face, mostly at rest and wholly once grown: white in clay,
-    // the sheet's colour otherwise.
-    let face = if edge.view.glass_mode == "clay" {
-        rune::Color::WHITE
+    let native = crate::theme::native_glass(&edge.view);
+    let root = rune::el().size(size.0, size.1);
+    // The Mac mask cuts the material to the slab. Other looks paint just the outline.
+    let root = if native {
+        root.child(
+            row()
+                .size(w + CORNER, h)
+                .absolute(x, y)
+                .radius(CORNER)
+                .system_material(rune::SystemMaterial::Glass),
+        )
     } else {
-        crate::theme::sheet(&edge.view, &k)
+        root
     };
+    let face = crate::theme::sheet(&edge.view, &k);
     let root = root.child(
         canvas(Shape::new().fill_path(&path(&outline(w, h), w), face))
             .size(w, h)
             .absolute(x, y)
-            .opacity(REST_FACE + (1.0 - REST_FACE) * e),
+            .opacity(if native {
+                REST_FACE + (1.0 - REST_FACE) * e
+            } else {
+                1.0
+            }),
     );
     let hovered = rune::el()
         .size(size.0, size.1)
