@@ -164,7 +164,8 @@ pub fn definitions_with_provider(
             "additionalProperties":false,
             "properties":{
                 "connector":{"type":"string","description":"connector_list 里的 id"},
-                "tools":{"type":"array","items":{"type":"string"},"description":"只要这几个工具的完整定义"}
+                "tools":{"type":"array","items":{"type":"string"},"description":"只要这几个工具的完整定义"},
+                "cursor":{"type":"string","description":"Pass next_cursor with the same arguments to continue. Join definition_fragment strings before parsing oversized definitions."}
             }
         })),
         tool("connector_call", "调用官方 MCP 服务的工具。只读的工具立即返回结果。其他调用返回 pending_approval：用户批准后才执行，结果会作为新消息发给你，不要重复提交。只读权限只能调用只读的工具。", json!({

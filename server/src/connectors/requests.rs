@@ -435,21 +435,45 @@ impl Hub {
     ) -> Result<Vec<Value>, String> {
         let mut tools = Vec::new();
         let mut params = json!({});
+        let mut cursors = std::collections::HashSet::new();
         for page_index in 0..10 {
             let mut page = if bare {
                 self.mcp_with_token(c, "tools/list", params, "").await?
             } else {
                 self.mcp(a, c, "tools/list", params).await?
             };
-            if let Some(items) = page.get_mut("tools").and_then(Value::as_array_mut) {
-                tools.append(items);
+            let items = page
+                .get_mut("tools")
+                .and_then(Value::as_array_mut)
+                .ok_or_else(|| {
+                    format!("{}: missing tools array in page {}", c.name, page_index + 1)
+                })?;
+            if items.iter().any(|item| {
+                item["name"]
+                    .as_str()
+                    .is_none_or(|name| name.trim().is_empty())
+            }) {
+                return Err(format!(
+                    "{}: invalid tool name in page {}",
+                    c.name,
+                    page_index + 1
+                ));
             }
-            match page["nextCursor"].as_str() {
-                Some(_) if page_index == 9 => {
-                    return Err(format!("{} tool pagination exceeds 10 pages", c.name));
+            tools.append(items);
+            match &page["nextCursor"] {
+                Value::Null => break,
+                Value::String(cursor) if !cursor.is_empty() && cursors.insert(cursor.clone()) => {
+                    if page_index == 9 {
+                        return Err(format!("{} tool pagination exceeds 10 pages", c.name));
+                    }
+                    params = json!({"cursor":cursor});
                 }
-                Some(cursor) => params = json!({"cursor":cursor}),
-                None => break,
+                _ => {
+                    return Err(format!(
+                        "{}: invalid or repeated tool pagination cursor",
+                        c.name
+                    ))
+                }
             }
         }
         if matches!(c.id, "x_ads" | "meta_ads") {
@@ -501,34 +525,18 @@ impl Hub {
         id: &str,
         wanted: &Value,
     ) -> Result<Value, String> {
+        self.tools_for_bot_page(a, id, wanted, &Value::Null).await
+    }
+
+    pub(crate) async fn tools_for_bot_page(
+        &self,
+        a: &crate::App,
+        id: &str,
+        wanted: &Value,
+        cursor: &Value,
+    ) -> Result<Value, String> {
         let tools = self.tool_catalog(a, id).await?;
-        if let Some(wanted) = wanted.as_array() {
-            let picked: Vec<_> = tools
-                .iter()
-                .filter(|t| wanted.contains(&t["name"]))
-                .collect();
-            return Ok(json!({"tools": picked}));
-        }
-        // Bound sizing work even when the server advertises megabytes of schemas.
-        let mut remaining = vec![0u8; TOOLS_FOR_BOT - r#"{"tools":}"#.len()];
-        if serde_json::to_writer(remaining.as_mut_slice(), tools.as_ref()).is_ok() {
-            return Ok(json!({"tools": tools.as_ref()}));
-        }
-        let brief: Vec<_> = tools
-            .iter()
-            .map(|t| {
-                let line = t["description"].as_str().unwrap_or("").lines().next();
-                json!({
-                    "name": t["name"],
-                    "summary": line.unwrap_or("").chars().take(80).collect::<String>(),
-                    "read_only": t["annotations"]["readOnlyHint"] == true,
-                })
-            })
-            .collect();
-        Ok(json!({
-            "tools": brief,
-            "note": "工具太多，这里只有名字和简介。调用前把要用的工具名放进 connector_tools 的 tools 参数，取它们的完整参数（inputSchema）。"
-        }))
+        tool_page(&tools, wanted, cursor)
     }
     /// What a standing yes to one MCP tool is tied to: the tool exactly as its server describes
     /// it now. A server that later rewrites the tool no longer matches, and the owner is asked.
@@ -1230,6 +1238,92 @@ impl Hub {
         self.github_grant(token).ok_or("授权会话已经改变。")?;
         Ok((names, incomplete))
     }
+}
+
+/// Page each reply by encoded size. The continuation refers only to the
+/// current authorized catalogue; it never grants access to a tool.
+fn tool_page(tools: &[Value], wanted: &Value, cursor: &Value) -> Result<Value, String> {
+    let invalid = "Invalid connector_tools cursor; restart the listing";
+    let (start, byte) = match cursor {
+        Value::Null => (0, 0),
+        Value::String(s) => {
+            let (index, offset) = s.split_once(':').ok_or(invalid)?;
+            (
+                index.parse::<usize>().map_err(|_| invalid)?,
+                offset.parse::<usize>().map_err(|_| invalid)?,
+            )
+        }
+        _ => return Err(invalid.into()),
+    };
+    let names = match wanted {
+        Value::Null => None,
+        Value::Array(names) if names.iter().all(Value::is_string) => Some(names),
+        _ => return Err("Argument 'tools' must be a list of tool names".into()),
+    };
+    if names.is_none() && cursor.is_null() {
+        // Size the small common case without allocating the entire remote catalogue.
+        let mut room = vec![0u8; TOOLS_FOR_BOT - r#"{"tools":}"#.len()];
+        if serde_json::to_writer(room.as_mut_slice(), tools).is_ok() {
+            return Ok(json!({"tools":tools}));
+        }
+    }
+    let mut page = json!({"tools":[]});
+    if names.is_none() {
+        page["note"] = json!("Summaries only. Request full parameters by name in tools.");
+    }
+    // Reserve space for the next cursor, quoting and the JSON envelope.
+    let mut room = TOOLS_FOR_BOT - 256;
+    for (i, tool) in tools
+        .iter()
+        .filter(|t| names.is_none_or(|n| n.contains(&t["name"])))
+        .enumerate()
+        .skip(start)
+    {
+        let brief;
+        let entry = if names.is_some() {
+            tool
+        } else {
+            let line = tool["description"]
+                .as_str()
+                .unwrap_or("")
+                .lines()
+                .next()
+                .unwrap_or("");
+            brief = json!({"name":tool["name"],"summary":line.chars().take(80).collect::<String>(),
+                "read_only":tool["annotations"]["readOnlyHint"]==true});
+            &brief
+        };
+        let encoded = entry.to_string();
+        if i == start && (byte > 0 || encoded.len() + 1 > room) {
+            // Even a single schema may exceed the whole page. Keep JSON fragments
+            // UTF-8 aligned; JSON string escaping can at most double an encoded slice.
+            let rest = encoded
+                .get(byte..)
+                .filter(|s| !s.is_empty())
+                .ok_or(invalid)?;
+            let part = crate::bridge_extras::utf8_prefix(rest, room / 2);
+            page["definition_fragment"] = json!(part);
+            if part.len() < rest.len() {
+                page["next_cursor"] = json!(format!("{i}:{}", byte + part.len()));
+                return Ok(page);
+            }
+            room -= part.len() * 2;
+            continue;
+        }
+        if encoded.len() + 1 > room {
+            page["next_cursor"] = json!(format!("{i}:0"));
+            break;
+        }
+        room -= encoded.len() + 1;
+        page["tools"].as_array_mut().unwrap().push(entry.clone());
+    }
+    if !cursor.is_null()
+        && page["tools"].as_array().unwrap().is_empty()
+        && page["definition_fragment"].is_null()
+    {
+        return Err(invalid.into());
+    }
+    Ok(page)
 }
 
 fn github_full_name(name: &str) -> bool {
