@@ -1218,7 +1218,11 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                 tab
             };
             // A lifted bookmark keeps its place in the tree, so the drag holds, but is not cut.
-            if tucked { tuck(tab, !carried) } else { tab }
+            if tucked {
+                tuck(tab, !carried).key(format!("shelf-tab-{id}"))
+            } else {
+                tab
+            }
         };
         list = list.child(key);
     }
@@ -1248,6 +1252,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             crate::theme::surface(add, s, k, 199).radius(crate::theme::radius::MD),
             true,
         )
+        .key("shelf-add")
         .self_start()
     } else {
         crate::theme::surface(add.self_start(), s, k, 199).radius(crate::theme::radius::MD)
