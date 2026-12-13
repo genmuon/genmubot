@@ -964,7 +964,7 @@ fn builtin_tool_declarations_with_options(
         decls.extend([
             json!({
                 "name": "write_file",
-                "description": "Write or overwrite a file with the given text content, creating parent directories if needed.",
+                "description": "Create a file with text content and any missing parent directories. Use read_file first for existing files.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1115,7 +1115,16 @@ pub fn resolve_tool_path(
     Ok(final_path)
 }
 
+#[cfg(test)]
 fn tool_read_file(root: &Path, args: &Value, access: Access) -> Result<Value, String> {
+    read_versioned(root, args, access, &Default::default())
+}
+fn read_versioned(
+    root: &Path,
+    args: &Value,
+    access: Access,
+    files: &crate::bridge_extras::FileVersions,
+) -> Result<Value, String> {
     let raw_path = args["path"]
         .as_str()
         .ok_or("Missing required argument: path")?;
@@ -1136,10 +1145,12 @@ fn tool_read_file(root: &Path, args: &Value, access: Access) -> Result<Value, St
         )
         .transpose()?
         .unwrap_or_default();
+        files.observe(&path, &bytes, None);
         (doc.text, doc.truncated)
     } else {
         let bytes =
             crate::bridge_extras::read_file_bounded(&path, MAX_READ_FILE_BYTES, "4 MiB read")?;
+        files.observe(&path, &bytes, None);
         (String::from_utf8_lossy(&bytes).into_owned(), false)
     };
     let text = text_owned.as_str();
@@ -1349,7 +1360,12 @@ fn tool_grep_search(root: &Path, args: &Value, access: Access) -> Result<Value, 
     }))
 }
 
-fn tool_write_file(root: &Path, args: &Value, access: Access) -> Result<Value, String> {
+fn tool_write_file(
+    root: &Path,
+    args: &Value,
+    access: Access,
+    files: &crate::bridge_extras::FileVersions,
+) -> Result<Value, String> {
     if access == Access::ReadOnly {
         return Err("write_file is not allowed in read_only access mode".into());
     }
@@ -1366,15 +1382,19 @@ fn tool_write_file(root: &Path, args: &Value, access: Access) -> Result<Value, S
     }
     // Re-verify confinement after directory creation when below Full.
     let resolved = resolve_tool_path(root, raw_path, access, true)?;
-    std::fs::write(&resolved, content.as_bytes())
-        .map_err(|e| format!("Failed to write file: {e}"))?;
+    files.write(&resolved, content.as_bytes(), None)?;
     Ok(json!({
         "path": raw_path,
         "bytes_written": content.len(),
     }))
 }
 
-fn tool_edit_file(root: &Path, args: &Value, access: Access) -> Result<Value, String> {
+fn tool_edit_file(
+    root: &Path,
+    args: &Value,
+    access: Access,
+    files: &crate::bridge_extras::FileVersions,
+) -> Result<Value, String> {
     if access == Access::ReadOnly {
         return Err("edit_file is not allowed in read_only access mode".into());
     }
@@ -1390,7 +1410,7 @@ fn tool_edit_file(root: &Path, args: &Value, access: Access) -> Result<Value, St
         .ok_or("Missing required argument: new_string")?;
     let replace_all = args["replace_all"].as_bool().unwrap_or(false);
     let path = resolve_tool_path(root, raw_path, access, false)?;
-    let replacements = crate::bridge_extras::apply_file_edit(
+    let replacements = files.edit(
         &path,
         old_string,
         new_string,
@@ -2153,7 +2173,16 @@ async fn execute_builtin_tool(
     access: Access,
     offline_commands: bool,
 ) -> Result<Value, String> {
-    execute_builtin_tool_scrubbed(workspace_root, name, args, access, offline_commands, &[]).await
+    execute_builtin_tool_scrubbed(
+        workspace_root,
+        name,
+        args,
+        access,
+        offline_commands,
+        &[],
+        &Default::default(),
+    )
+    .await
 }
 
 async fn execute_builtin_tool_scrubbed(
@@ -2163,20 +2192,22 @@ async fn execute_builtin_tool_scrubbed(
     access: Access,
     offline_commands: bool,
     secrets: &[String],
+    files: &crate::bridge_extras::FileVersions,
 ) -> Result<Value, String> {
     let allow_web = access != Access::ReadOnly && !offline_commands;
     match name {
         "read_file" | "list_files" | "grep_search" => {
             let root = workspace_root.to_path_buf();
             let args = args.clone();
-            let read = match name {
-                "read_file" => tool_read_file,
-                "list_files" => tool_list_files,
-                _ => tool_grep_search,
-            };
-            tokio::task::spawn_blocking(move || read(&root, &args, access))
-                .await
-                .unwrap_or_else(|_| Err(format!("{name} task failed")))
+            let files = files.clone();
+            let name_owned = name.to_owned();
+            tokio::task::spawn_blocking(move || match name_owned.as_str() {
+                "read_file" => read_versioned(&root, &args, access, &files),
+                "list_files" => tool_list_files(&root, &args, access),
+                _ => tool_grep_search(&root, &args, access),
+            })
+            .await
+            .unwrap_or_else(|_| Err(format!("{name} task failed")))
         }
         "fetch_url" => {
             if offline_commands {
@@ -2200,8 +2231,8 @@ async fn execute_builtin_tool_scrubbed(
                     .map(|content| json!({"content": content}))
             }
         }
-        "write_file" => tool_write_file(workspace_root, args, access),
-        "edit_file" => tool_edit_file(workspace_root, args, access),
+        "write_file" => tool_write_file(workspace_root, args, access, files),
+        "edit_file" => tool_edit_file(workspace_root, args, access, files),
         "run_command" => {
             tool_run_command_scrubbed(workspace_root, args, access, offline_commands, secrets).await
         }
@@ -2419,6 +2450,7 @@ fn run_bridge_inner<'a>(
             .filter_map(|d| d["name"].as_str().map(str::to_owned))
             .collect();
         let mut mcp_client: Option<crate::tool_proxy::ProxyConfig> = None;
+        let files = crate::bridge_extras::FileVersions::default();
         let mut mcp_tools: HashSet<String> = HashSet::new();
 
         // Subagents strictly never receive MCP tools or tool leases.
@@ -2765,6 +2797,7 @@ fn run_bridge_inner<'a>(
                             cli.access,
                             cli.offline_commands,
                             &[],
+                            &files,
                         )
                     }))
                     .await
@@ -2846,6 +2879,7 @@ fn run_bridge_inner<'a>(
                         cli.access,
                         cli.offline_commands,
                         &secrets,
+                        &files,
                     )
                     .await
                 };
@@ -4957,6 +4991,20 @@ dK0Hj/rEB9f6KPUBp4Kys8U=
         assert_eq!(emitted2.last().unwrap()["result"], "Recovered after 400");
     }
 
+    #[test]
+    fn gemini_only_overwrites_a_version_read_by_this_job() {
+        let ws = tempfile::tempdir().unwrap();
+        let files = crate::bridge_extras::FileVersions::default();
+        let request = json!({"path":"notes.txt","content":"base"});
+        tool_write_file(ws.path(), &request, Access::Workspace, &files).unwrap();
+        let path = ws.path().join("notes.txt");
+        std::fs::write(&path, "peer").unwrap();
+        assert!(tool_write_file(ws.path(), &request, Access::Workspace, &files).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "peer");
+        read_versioned(ws.path(), &request, Access::Workspace, &files).unwrap();
+        tool_write_file(ws.path(), &request, Access::Workspace, &files).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "base");
+    }
     #[test]
     fn read_file_extracts_office_and_pdf_documents_with_line_slicing() {
         let ws = tempfile::tempdir().unwrap();

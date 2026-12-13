@@ -3,13 +3,17 @@
 
 use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::Read,
     net::{IpAddr, SocketAddr},
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
     process::Stdio,
-    sync::atomic::{compiler_fence, Ordering},
+    sync::{
+        atomic::{compiler_fence, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -5037,35 +5041,128 @@ pub fn scrub_secrets(text: &str, secrets: &[&str]) -> String {
     redact_bearer_and_oauth_tokens(&clean)
 }
 
-pub fn apply_file_edit(
-    path: &Path,
-    old_string: &str,
-    new_string: &str,
-    replace_all: bool,
-    max_bytes: u64,
-) -> Result<usize, String> {
-    if old_string.is_empty() {
-        return Err("old_string must not be empty".into());
+// One per bridge run. Retain only the fingerprint of what the model saw, never a file copy.
+#[derive(Clone, Default)]
+pub(crate) struct FileVersions(Arc<Mutex<HashMap<PathBuf, FileVersion>>>);
+
+#[derive(Clone, Copy)]
+struct FileVersion {
+    hash: [u8; 32],
+    sampled: u64,
+    // Reads of large files are capped. Also check the size and timestamp beyond that prefix.
+    remainder: Option<(u64, Option<std::time::SystemTime>)>,
+}
+
+impl FileVersions {
+    pub(crate) fn observe(&self, path: &Path, bytes: &[u8], partial: Option<&std::fs::Metadata>) {
+        let observed = FileVersion {
+            hash: Sha256::digest(bytes).into(),
+            sampled: bytes.len() as u64,
+            remainder: partial.map(|m| (m.len(), m.modified().ok())),
+        };
+        self.0.lock().unwrap().insert(path.to_owned(), observed);
     }
-    let bytes = read_file_bounded(path, max_bytes, "2 MiB edit")?;
-    let original = String::from_utf8(bytes).map_err(|_| "File is not valid UTF-8")?;
-    let count = original.matches(old_string).count();
-    if count == 0 {
-        return Err("old_string not found in file".into());
+
+    pub(crate) fn write(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        original: Option<&[u8]>,
+    ) -> Result<(), String> {
+        use std::io::{Seek, Write};
+        const STALE: &str = "File changed or is in use. Read it again before writing.";
+        let expected = self.0.lock().unwrap().get(path).copied();
+        let create = expected.is_none() && original.is_none();
+        let mut file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create_new(create)
+            .open(path)
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::AlreadyExists => {
+                    "File exists. Read it with read_file before replacing it.".to_string()
+                }
+                std::io::ErrorKind::NotFound => STALE.to_string(),
+                _ => format!("Failed to open file for writing: {e}"),
+            })?;
+        // Serialize cooperating bridge processes from the comparison through the write.
+        file.try_lock().map_err(|_| STALE.to_string())?;
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        if !meta.is_file() {
+            return Err("Not a regular file".into());
+        }
+        if let Some(seen) = expected {
+            if let Some((len, time)) = seen.remainder {
+                if meta.len() != len || time.is_none() || meta.modified().ok() != time {
+                    return Err(STALE.into());
+                }
+            } else if meta.len() != seen.sampled {
+                return Err(STALE.into());
+            }
+        }
+        // An edit has a full preimage, even when the original read was only a prefix.
+        if let Some(before) = original {
+            if meta.len() != before.len() as u64
+                || expected.is_some_and(|v| {
+                    before
+                        .get(..v.sampled as usize)
+                        .is_none_or(|part| Sha256::digest(part)[..] != v.hash)
+                })
+            {
+                return Err(STALE.into());
+            }
+        }
+        let check = original
+            .map(|b| (b.len() as u64, <[u8; 32]>::from(Sha256::digest(b))))
+            .or_else(|| expected.map(|v| (v.sampled, v.hash)));
+        if let Some((len, hash)) = check {
+            let mut digest = Sha256::new();
+            let count = std::io::copy(&mut Read::take(&mut file, len), &mut digest)
+                .map_err(|e| e.to_string())?;
+            if count != len || digest.finalize()[..] != hash {
+                return Err(STALE.into());
+            }
+            file.rewind().map_err(|e| e.to_string())?;
+        } else if meta.len() != 0 {
+            return Err(STALE.into());
+        }
+        file.write_all(bytes)
+            .and_then(|_| file.set_len(bytes.len() as u64))
+            .map_err(|e| format!("Failed to write file: {e}"))?;
+        self.observe(path, bytes, None);
+        Ok(())
     }
-    if count > 1 && !replace_all {
-        return Err(format!(
-            "old_string matched {count} times; provide more context or set replace_all=true"
-        ));
+
+    pub(crate) fn edit(
+        &self,
+        path: &Path,
+        old_string: &str,
+        new_string: &str,
+        replace_all: bool,
+        max_bytes: u64,
+    ) -> Result<usize, String> {
+        if old_string.is_empty() {
+            return Err("old_string must not be empty".into());
+        }
+        let bytes = read_file_bounded(path, max_bytes, "2 MiB edit")?;
+        let original = String::from_utf8(bytes).map_err(|_| "File is not valid UTF-8")?;
+        let count = original.matches(old_string).count();
+        if count == 0 {
+            return Err("old_string not found in file".into());
+        }
+        if count > 1 && !replace_all {
+            return Err(format!(
+                "old_string matched {count} times; provide more context or set replace_all=true"
+            ));
+        }
+        let updated = if replace_all {
+            original.replace(old_string, new_string)
+        } else {
+            original.replacen(old_string, new_string, 1)
+        };
+        self.write(path, updated.as_bytes(), Some(original.as_bytes()))?;
+        Ok(if replace_all { count } else { 1 })
     }
-    let updated = if replace_all {
-        original.replace(old_string, new_string)
-    } else {
-        original.replacen(old_string, new_string, 1)
-    };
-    std::fs::write(path, updated.as_bytes())
-        .map_err(|e| format!("Failed to write updated file: {e}"))?;
-    Ok(if replace_all { count } else { 1 })
 }
 
 pub struct ShellCommandOutput {

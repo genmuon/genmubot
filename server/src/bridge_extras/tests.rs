@@ -1587,13 +1587,44 @@ proptest! {
 }
 
 #[test]
+fn exactly_one_concurrent_writer_can_replace_a_read_version() {
+    for size in [0, 1, 1024, 65_537] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared.txt");
+        let data = vec![b'a'; size];
+        std::fs::write(&path, &data).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let ok = std::thread::scope(|scope| {
+            let jobs = [b"first".as_slice(), b"second".as_slice()].map(|next| {
+                let versions = FileVersions::default();
+                versions.observe(&path, &data, None);
+                let (path, gate) = (&path, &barrier);
+                scope.spawn(move || {
+                    gate.wait();
+                    versions.write(path, next, None).is_ok()
+                })
+            });
+            jobs.into_iter()
+                .map(|j| j.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(ok.iter().filter(|v| **v).count(), 1);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            if ok[0] { "first" } else { "second" }
+        );
+    }
+}
+#[test]
 fn apply_file_edit_rejects_empty_old_string() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("sample.txt");
     std::fs::write(&file, "hello world\n").unwrap();
 
     for replace_all in [false, true] {
-        let err = apply_file_edit(&file, "", "replacement", replace_all, 1024).unwrap_err();
+        let err = FileVersions::default()
+            .edit(&file, "", "replacement", replace_all, 1024)
+            .unwrap_err();
         assert!(
             err.contains("empty"),
             "expected empty old_string error, got: {err}"

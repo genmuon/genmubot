@@ -155,6 +155,52 @@ fn parallel_read_prefix_never_crosses_an_ordered_call() {
 }
 
 #[tokio::test]
+async fn workspace_reads_edits_and_commands_share_one_root_and_detect_intervening_writes() {
+    let ws = tempfile::tempdir().unwrap();
+    let here = ws.path().canonicalize().unwrap();
+    let path = here.join("sample.txt");
+    let rw = ToolContext::init(
+        here,
+        Access::Workspace,
+        false,
+        false,
+        String::new(),
+        None,
+        None,
+    )
+    .await;
+    let read = json!({"path":"sample.txt"});
+    let write = json!({"path":"sample.txt","content":"new"});
+    let edit = json!({"path":"sample.txt","old_string":"old","new_string":"new"});
+    std::fs::write(&path, "old-1").unwrap();
+    assert!(rw.execute("write_file", &write).await.1);
+    assert!(rw.execute("read_file", &read).await.0.contains("old-1"));
+    #[cfg(unix)]
+    assert!(
+        !rw.execute(
+            "run_command",
+            &json!({"command":"printf old-2 > sample.txt"})
+        )
+        .await
+        .1
+    );
+    #[cfg(not(unix))]
+    std::fs::write(&path, "old-2").unwrap();
+    for (name, args) in [("write_file", &write), ("edit_file", &edit)] {
+        let (reason, failed) = rw.execute(name, args).await;
+        assert!(failed && reason.contains("changed"), "{reason}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old-2");
+    }
+    assert!(rw.execute("read_file", &read).await.0.contains("old-2"));
+    assert!(!rw.execute("edit_file", &edit).await.1);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "new-2");
+    assert!(!rw.execute("write_file", &write).await.1);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+    std::fs::remove_file(&path).unwrap();
+    assert!(rw.execute("write_file", &write).await.1);
+    assert!(!path.exists());
+}
+#[tokio::test]
 async fn ordered_calls_keep_ids_and_errors_across_reads_writes_and_resume() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = requests.clone();

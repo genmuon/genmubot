@@ -540,6 +540,7 @@ struct ToolContext {
     proxy: Option<ProxyConfig>,
     tools: Vec<ToolDef>,
     mcp_names: HashSet<String>,
+    files: crate::bridge_extras::FileVersions,
 }
 
 impl Drop for ToolContext {
@@ -652,6 +653,7 @@ impl ToolContext {
             proxy,
             tools,
             mcp_names,
+            files: Default::default(),
         }
     }
 
@@ -724,14 +726,15 @@ impl ToolContext {
                 let workspace = self.workspace.clone();
                 let access = self.access;
                 let input = input.clone();
-                let read = match name {
-                    "read_file" => tool_read_file_sync,
-                    "list_files" => tool_list_files_sync,
-                    _ => tool_grep_search_sync,
-                };
-                tokio::task::spawn_blocking(move || read(&workspace, access, &input))
-                    .await
-                    .unwrap_or_else(|_| Err(format!("{name} task failed")))
+                let files = self.files.clone();
+                let name_owned = name.to_owned();
+                tokio::task::spawn_blocking(move || match name_owned.as_str() {
+                    "read_file" => tool_read_file_sync(&workspace, access, &input, &files),
+                    "list_files" => tool_list_files_sync(&workspace, access, &input),
+                    _ => tool_grep_search_sync(&workspace, access, &input),
+                })
+                .await
+                .unwrap_or_else(|_| Err(format!("{name} task failed")))
             }
             "fetch_url" => {
                 if self.offline_commands {
@@ -807,7 +810,7 @@ impl ToolContext {
 
     #[cfg(test)]
     fn tool_read_file(&self, input: &Value) -> Result<String, String> {
-        tool_read_file_sync(&self.workspace, self.access, input)
+        tool_read_file_sync(&self.workspace, self.access, input, &self.files)
     }
 
     fn tool_write_file(&self, input: &Value) -> Result<String, String> {
@@ -824,7 +827,7 @@ impl ToolContext {
         }
         // Re-verify confinement after directory creation to prevent symlink races.
         let verified = resolve_tool_path(&self.workspace, path_str, self.access)?;
-        std::fs::write(&verified, content).map_err(|e| format!("Failed to write file: {e}"))?;
+        self.files.write(&verified, content.as_bytes(), None)?;
         Ok(format!("Wrote {} bytes to {path_str}", content.len()))
     }
 
@@ -841,7 +844,7 @@ impl ToolContext {
             .ok_or("Missing required string parameter 'new_string'")?;
         let replace_all = input["replace_all"].as_bool().unwrap_or(false);
         let path = resolve_tool_path(&self.workspace, path_str, self.access)?;
-        let replacements = crate::bridge_extras::apply_file_edit(
+        let replacements = self.files.edit(
             &path,
             old_string,
             new_string,
@@ -1006,7 +1009,7 @@ fn builtin_tool_defs_with_options(
             ToolDef {
                 name: "write_file".into(),
                 mcp_name: None,
-                description: "Create or overwrite a file in the workspace.".into(),
+                description: "Create or overwrite a file in the workspace. Use read_file first for existing files.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -1086,7 +1089,12 @@ fn tool_list_files_sync(workspace: &Path, access: Access, input: &Value) -> Resu
     }
 }
 
-fn tool_read_file_sync(workspace: &Path, access: Access, input: &Value) -> Result<String, String> {
+fn tool_read_file_sync(
+    workspace: &Path,
+    access: Access,
+    input: &Value,
+    files: &crate::bridge_extras::FileVersions,
+) -> Result<String, String> {
     let path_str = input["path"]
         .as_str()
         .ok_or("Missing required string parameter 'path'")?;
@@ -1108,6 +1116,7 @@ fn tool_read_file_sync(workspace: &Path, access: Access, input: &Value) -> Resul
         let doc = crate::bridge_extras::extract_office_or_pdf_text(&path, &bytes, read_cap)
             .transpose()?
             .unwrap_or_default();
+        files.observe(&path, &bytes, None);
         (doc.text, doc.truncated)
     } else {
         let pre_meta =
@@ -1131,6 +1140,7 @@ fn tool_read_file_sync(workspace: &Path, access: Access, input: &Value) -> Resul
         if truncated {
             buf.truncate(read_cap);
         }
+        files.observe(&path, &buf, truncated.then_some(&meta));
         (String::from_utf8_lossy(&buf).into_owned(), truncated)
     };
     let text = text_owned.as_str();
