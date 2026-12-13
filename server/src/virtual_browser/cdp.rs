@@ -317,7 +317,9 @@ pub fn validate_navigation_url(url: &str) -> Result<(), CdpError> {
         is_blocked_hostname(unbracketed)
     };
     if private {
-        return reject("local and private network addresses are not allowed");
+        return Err(CdpError::InvalidInput(
+            "This isolated browser cannot reach local or private addresses. Use the project's existing hosted preview or view it on the computer running the project.".into(),
+        ));
     }
     Ok(())
 }
@@ -1741,6 +1743,16 @@ pub fn parse_key_spec(raw: &str) -> KeySpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_preview_points_to_the_originating_computer_or_hosted_preview() {
+        for host in ["localhost", "127.0.0.1", "[::1]"] {
+            let url = format!("http://{host}:3000/demo");
+            let reason = validate_navigation_url(&url).unwrap_err().to_string();
+            assert!(reason.contains("hosted preview"));
+            assert!(reason.contains("computer running the project"));
+        }
+    }
 
     #[test]
     fn navigation_refuses_local_and_private_hosts() {
