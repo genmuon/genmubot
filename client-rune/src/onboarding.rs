@@ -120,7 +120,7 @@ pub(crate) enum Call {
 #[derive(Clone)]
 pub(crate) enum Kind {
     Login,
-    Start,
+    Start { email: String },
     BrowserStart,
     BrowserStatus,
     BrowserCancel,
@@ -182,10 +182,11 @@ impl Call {
             ),
             // The sign-in page waits on the person, so this may take a while.
             Self::Login => (Kind::Login, api.post_slow("/genmu/login", json!({}), 600)),
-            Self::Start { email, locale } => (
-                Kind::Start,
-                api.post_slow("/genmu/start", json!({"email":email, "locale":locale}), 65),
-            ),
+            Self::Start { email, locale } => {
+                let result =
+                    api.post_slow("/genmu/start", json!({"email":email, "locale":locale}), 65);
+                (Kind::Start { email }, result)
+            }
             Self::Verify { code, accepted } => (
                 Kind::Verify,
                 api.post_slow(
@@ -401,7 +402,7 @@ enum BotStage {
     Details,
 }
 
-/// How long the greeting holds, in seconds, before it rises above the card.
+/// How long the greeting stays visible, in seconds, before the avatar picker opens.
 const HELLO: f64 = 1.4;
 /// How often the server page asks again while the account's primary is offline.
 const OFFLINE_POLL: Duration = Duration::from_secs(5);
@@ -414,7 +415,8 @@ pub struct Onboarding {
     queued: Option<Request>,
     busy: bool,
     error: Option<String>,
-    info: Option<String>,
+    /// The address that received this code. A browser sign-in may only return a masked address.
+    code_recipient: Option<String>,
     email: TextEdit,
     relogin_email: Option<String>,
     code: TextEdit,
@@ -670,10 +672,7 @@ impl Onboarding {
         o.own_models = (step != "models-choice").then_some(false);
         if step == "verify" {
             o.email = TextEdit::new("owner@example.test");
-            o.info = Some(genmubot_client_core::i18n::t(
-                "验证码已发到 {0}。",
-                &["owner@example.test"],
-            ));
+            o.code_recipient = Some(o.email.text.clone());
         }
         if step == "servers" {
             o.hosts = vec![
@@ -1087,7 +1086,7 @@ impl Onboarding {
         self.phase = Phase::Team;
         self.account = None;
         self.error = None;
-        self.info = None;
+        self.code_recipient = None;
         self.poll_at = None;
         self.team = TeamForm::new(link.or_else(|| self.link.take()));
     }
@@ -1403,7 +1402,7 @@ impl Onboarding {
         self.customize = true;
         self.vendor_open = false;
         self.clear_vendor_draft();
-        self.info = None;
+        self.code_recipient = None;
         self.error = None;
     }
 
@@ -1411,7 +1410,7 @@ impl Onboarding {
         self.phase = Phase::Bot;
         self.vendor_open = false;
         self.clear_vendor_draft();
-        self.info = None;
+        self.code_recipient = None;
         self.look = crate::view::bot_avatar::Look::from_bot(&self.main);
         self.bot_name = TextEdit::new(self.main["name"].as_str().unwrap_or("Genmubot"));
         self.allow_full = false;
@@ -1453,7 +1452,7 @@ impl Onboarding {
         self.consent_attempt = None;
         self.account = value["account"]["genmu_id"].as_str().map(str::to_owned);
         if self.account.is_some() {
-            self.info = None;
+            self.code_recipient = None;
             self.quiet = true;
             self.call(Call::Session);
         } else {
@@ -1486,7 +1485,7 @@ impl Onboarding {
                 if matches!(kind, Kind::Providers) {
                     self.setup_finished = false;
                 }
-                if matches!(kind, Kind::Start) {
+                if matches!(kind, Kind::Start { .. }) {
                     self.phase = Phase::Login;
                 }
                 if matches!(kind, Kind::Consent { expired: true }) {
@@ -1575,10 +1574,11 @@ impl Onboarding {
                     self.restart_email_attempt = false;
                     self.code = TextEdit::default();
                     self.retry_at = retry_at(&value);
-                    self.info = Some(genmubot_client_core::i18n::t(
-                        "这个邮箱已注册过，请输入发到 {0} 的验证码完成登录。",
-                        &[value["email"].as_str().unwrap_or_default()],
-                    ));
+                    self.code_recipient = value["email"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|email| !email.is_empty())
+                        .map(str::to_owned);
                     return;
                 }
                 self.phase = Phase::Login;
@@ -1594,15 +1594,14 @@ impl Onboarding {
                 self.poll_at = None;
                 self.phase = Phase::Login;
             }
-            Kind::Start => {
+            Kind::Start { email } => {
                 self.phase = Phase::Verify;
                 self.consent_attempt = None;
                 self.restart_email_attempt = false;
                 self.code = TextEdit::default();
-                self.info = Some(genmubot_client_core::i18n::t(
-                    "验证码已发到 {0}。",
-                    &[self.email.text.trim()],
-                ));
+                // The form may have been edited while delivery was in flight.
+                self.email = TextEdit::new(&email);
+                self.code_recipient = Some(email);
                 self.retry_at = retry_at(&value);
                 self.policies = value["policies"]
                     .as_array()
@@ -1616,13 +1615,12 @@ impl Onboarding {
                 if let Some(attempt) = value["consent_attempt"].as_str() {
                     self.phase = Phase::Consent;
                     self.consent_attempt = Some(attempt.to_owned());
-                    self.info = None;
+                    self.code_recipient = None;
                     return;
                 }
                 self.signed_in(&value);
             }
             Kind::Resend => {
-                self.info = Some(tr("已重新发送。"));
                 self.retry_at = retry_at(&value);
                 self.code = TextEdit::default();
             }
@@ -2130,6 +2128,10 @@ fn label(k: &Kit, value: &str) -> El {
         .wrap_anywhere()
 }
 
+const CARD_MARGIN: f32 = 16.0;
+const CARD_PADDING: f32 = 28.0;
+const INPUT_INSET: f32 = 12.0;
+
 /// The Genmu Account Centre field: a 48pt white well with a hairline edge that turns ink
 /// while focused (auth.css `.auth-web .auth-field input`).
 fn input(
@@ -2141,16 +2143,16 @@ fn input(
     // Enter does what the step's main button does, while that button can be pressed.
     submit: Option<fn(&mut State)>,
 ) -> El {
-    input_with_change(k, key, label, value, edit, None, submit)
+    input_with(k, key, label, value, edit, std::convert::identity, submit)
 }
 
-fn input_with_change(
+fn input_with(
     k: &Kit,
     key: &str,
     label: &str,
     value: &TextEdit,
     edit: fn(&mut Onboarding) -> &mut TextEdit,
-    on_change: Option<fn(&mut Onboarding)>,
+    configure: impl FnOnce(TextInput) -> TextInput,
     submit: Option<fn(&mut State)>,
 ) -> El {
     let edge = if value.focused {
@@ -2158,7 +2160,7 @@ fn input_with_change(
     } else {
         (1.0, k.c.text_base.alpha(0.16))
     };
-    let mut field = TextInput::new(value)
+    let field = TextInput::new(value)
         .label(label)
         .placeholder(label)
         .width(None)
@@ -2171,14 +2173,11 @@ fn input_with_change(
             }
         })
         .plain();
-    if let Some(change) = on_change {
-        field = field.on_change(move |s: &mut State, _| change(&mut s.onboarding));
-    }
     el().key(key)
         .w_full()
         .h(48.0)
         .radius(crate::theme::radius::MD)
-        .pl(12.0)
+        .pl(INPUT_INSET)
         .center_y()
         .fill(if k.dark {
             crate::theme::tint(k)
@@ -2186,7 +2185,16 @@ fn input_with_change(
             Color::WHITE
         })
         .border(edge.0, edge.1)
-        .child(field.build(k).w_full())
+        .child(configure(field).build(k).w_full())
+}
+
+/// Keep the address recognizable on narrow screens without changing the delivery target.
+fn code_hint(recipient: &str, style: rune::TextStyle, width: f32) -> String {
+    use genmubot_client_core::i18n::t;
+    let prefix = t("验证码已发送到 {0}", &[""]);
+    let remaining = width - rune::text::measure(&prefix, &[], style, None).0;
+    let fit = rune::text::fit_middle(recipient, style, remaining, &rune::MiddleTruncate::DEFAULT);
+    t("验证码已发送到 {0}", &[&fit.format(recipient, "…")])
 }
 
 fn styled_button(
@@ -2765,13 +2773,13 @@ fn vendor_quick_entry(k: &Kit, o: &Onboarding, busy: bool) -> Option<El> {
             );
         }
     } else {
-        drawer = drawer.child(input_with_change(
+        drawer = drawer.child(input_with(
             k,
             "onboarding-vendor-key",
             &tr("粘贴 API Key"),
             &o.vendor_key,
             |o| &mut o.vendor_key,
-            Some(|o| o.vendor_error = None),
+            |field| field.on_change(|s: &mut State, _| s.onboarding.vendor_error = None),
             when(ready, |s| s.onboarding.submit_vendor_key()),
         ));
     }
@@ -2899,7 +2907,7 @@ fn arrive(element: El, delay: f32) -> El {
         .enter_delay(delay)
 }
 
-/// The greeting behind the avatar dialog, then the Main Bot's name and role.
+/// The greeting behind the avatar dialog, then the Main Bot form.
 fn bot_view(s: &State, k: &Kit, frame: El, notes: Vec<El>) -> El {
     let o = &s.onboarding;
     let busy = o.busy;
@@ -2923,67 +2931,91 @@ fn bot_view(s: &State, k: &Kit, frame: El, notes: Vec<El>) -> El {
     }
     let mut avatar = o.look.preview("🤖");
     avatar["name"] = json!(o.bot_name.text);
-    let face = |side: f32, inner: f32, radius: f32| {
-        el().size(side, side)
-            .radius(radius)
-            .fill(crate::theme::tint(k))
-            .center()
-            .child(crate::art::picker_avatar(s, &avatar, inner, k.dark, false))
-            .matched("onboarding-face")
+    let avatar_button = el()
+        .size(48.0, 48.0)
+        .radius(crate::theme::radius::LG)
+        .fill(crate::theme::tint(k))
+        .center()
+        .child(crate::art::picker_avatar(s, &avatar, 42.0, k.dark, false))
+        .matched("onboarding-face")
+        .key("onboarding-avatar")
+        .role("button")
+        .label(tr("换个头像"))
+        .focusable(!busy)
+        .disabled(busy)
+        .focus_halo(k, crate::theme::radius::LG)
+        .on_press(|s: &mut State| s.onboarding.look.begin_edit());
+    let identity = row()
+        .w_full()
+        .padding(12.0)
+        .gap(10.0)
+        .center_y()
+        .child(if busy {
+            avatar_button
+        } else {
+            avatar_button.hover(crate::theme::hover_fill(k))
+        })
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(el().grow(1.0).min_w(0.0).child(input(
+                    k,
+                    "onboarding-bot-name",
+                    &tr("名字"),
+                    &o.bot_name,
+                    |o| &mut o.bot_name,
+                    save_bot,
+                )))
+                .child(crate::view::icon_button_off(
+                    "onboarding-random-name",
+                    tr("随机名字"),
+                    &crate::view::icons::REFRESH,
+                    28.0,
+                    k,
+                    busy,
+                    |s: &mut State| {
+                        if let Some(i) = random_index(NAMES.len()) {
+                            s.onboarding.bot_name = TextEdit::new(NAMES[i]);
+                        }
+                    },
+                )),
+        );
+    let developer = crate::theme::Toggle::new(s.developer)
+        .label(tr("开发者模式"))
+        .disabled(busy)
+        .on_toggle(|s: &mut State| s.developer = !s.developer)
+        .build(k)
+        .w_full()
+        .px(12.0)
+        .min_h(46.0)
+        .key("onboarding-developer");
+    let panel = crate::theme::card(k);
+    let panel = if crate::theme::is_solid(k) || crate::theme::is_clay(k) {
+        panel
+    } else {
+        panel
+            .fill(crate::theme::mix_srgb(
+                k.c.bg_base,
+                Color::WHITE,
+                if k.dark { 0.055 } else { 0.92 },
+            ))
+            .border(1.0, crate::theme::separator(k))
     };
-    let mut card = col().w_full().gap(16.0).key("onboarding-shot-details");
-    let change = tr("换个头像");
-    card = card.child(
-        row()
-            .w_full()
-            .gap(14.0)
-            .center_y()
-            .child({
-                let avatar_btn = face(72.0, 60.0, crate::theme::radius::XL)
-                    .key("onboarding-avatar")
-                    .role("button")
-                    .label(change)
-                    .focusable(!busy)
-                    .disabled(busy)
-                    .focus_halo(k, crate::theme::radius::XL)
-                    .on_press(|s: &mut State| s.onboarding.look.begin_edit());
-                if busy {
-                    avatar_btn
-                } else {
-                    avatar_btn.hover(crate::theme::hover_fill(k))
-                }
-            })
-            .child(arrive(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(8.0)
-                    .child(input(
-                        k,
-                        "onboarding-bot-name",
-                        &tr("名字"),
-                        &o.bot_name,
-                        |o| &mut o.bot_name,
-                        save_bot,
-                    ))
-                    .child(
-                        row().child(
-                            crate::theme::Button::new(tr("随机名字"))
-                                .variant(ButtonVariant::Neutral)
-                                .control_size(ControlSize::Small)
-                                .disabled(busy)
-                                .on_press(|s: &mut State| {
-                                    if let Some(i) = random_index(NAMES.len()) {
-                                        s.onboarding.bot_name = TextEdit::new(NAMES[i]);
-                                    }
-                                })
-                                .build(k)
-                                .key("onboarding-random-name"),
-                        ),
-                    ),
-                0.04,
-            )),
-    );
+    let form = panel
+        .role("group")
+        .label(tr("主 Bot"))
+        .key("onboarding-bot-form")
+        .child(identity)
+        .child(crate::theme::hairline(k))
+        .child(developer);
+    let mut card = col()
+        .w_full()
+        .gap(16.0)
+        .key("onboarding-shot-details")
+        .child(arrive(form, 0.04));
     if o.needs_file_consent() {
         let full_label = if o.local_only {
             "允许此 Bot 读写这台电脑上的文件"
@@ -3010,17 +3042,6 @@ fn bot_view(s: &State, k: &Kit, frame: El, notes: Vec<El>) -> El {
         }
     }
     card = card.child(arrive(
-        Checkbox::new(s.developer)
-            .label(tr("开启开发者模式"))
-            .description(tr(
-                "平时的界面简单清爽；代码和仓库工具收在开发者模式里，用得上再打开。",
-            ))
-            .on_toggle(|s: &mut State| s.developer = !s.developer)
-            .build(k)
-            .key("onboarding-developer"),
-        0.09,
-    ));
-    card = card.child(arrive(
         primary(
             k,
             "onboarding-open",
@@ -3033,29 +3054,10 @@ fn bot_view(s: &State, k: &Kit, frame: El, notes: Vec<El>) -> El {
     if o.needs_file_consent() && !o.customize {
         card = card.child(models_back(k, busy));
     }
-    let card = frame.child(card);
-    col()
-        .w_full()
-        .gap(20.0)
-        .child(
-            row().w_full().center().child(
-                text(hello)
-                    .font(crate::theme::font(k, 24.0, 800.0).lh(32.0))
-                    .color(k.c.text_base)
-                    .role("heading")
-                    .wrap_anywhere()
-                    .align(rune::Align::Center)
-                    .key("onboarding-hello-top")
-                    .matched("onboarding-hello"),
-            ),
-        )
-        .child(
-            card.children(notes)
-                .transition(
-                    rune::Transition::offset(0.0, 28.0).combined(rune::Transition::opacity()),
-                )
-                .enter_delay(0.1),
-        )
+    frame
+        .child(sub_heading(k, tr("主 Bot")).key("onboarding-hello-top"))
+        .child(card)
+        .children(notes)
 }
 
 fn models_back(k: &Kit, busy: bool) -> El {
@@ -3257,11 +3259,12 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
         Phase::Bot => tr("设置你的主 Bot"),
         Phase::Inactive => String::new(),
     };
+    let standard_width = (window_width * 0.34).clamp(400.0, 460.0);
     let base = || {
         col()
             .key("onboarding-card")
             .w_full()
-            .padding(28.0)
+            .padding(CARD_PADDING)
             .gap(12.0)
             .radius(crate::theme::radius::XL)
             .fill(k.c.bg_base)
@@ -3425,7 +3428,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
                     false,
                     |s| s.onboarding.call(Call::Login),
                 ));
-                card = card.child(button(
+                card = card.child(pill_button(
                     k,
                     "onboarding-team",
                     &tr("团队登录"),
@@ -3453,13 +3456,13 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
                     |s| s.onboarding.submit_email(),
                 ))
                 // A sub-account's company agreed to the terms; its page has no tick.
-                .child(actions([button(
+                .child(pill_button(
                     k,
                     "onboarding-team",
                     &tr("团队登录"),
                     busy,
                     |s| s.onboarding.open_team(None),
-                )]))
+                ))
                 .child(or_line(k))
                 .child(
                     row().w_full().gap(8.0).children(
@@ -3474,12 +3477,37 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
         Phase::Verify => {
             let valid = valid_code(o.code.text.trim());
             card = card
-                .child(input(
+                .child(input_with(
                     k,
                     "onboarding-code",
                     &tr("六位验证码"),
                     &o.code,
                     |o| &mut o.code,
+                    |field| {
+                        let Some(recipient) = &o.code_recipient else {
+                            return field;
+                        };
+                        let field = field.description(genmubot_client_core::i18n::t(
+                            "验证码已发送到 {0}",
+                            &[recipient],
+                        ));
+                        if !o.code.text.is_empty() {
+                            return field;
+                        }
+                        let card = standard_width.min(window_width - 2.0 * CARD_MARGIN);
+                        let padding = k
+                            .metrics
+                            .field
+                            .unwrap_or_else(|| rune_kit::FieldMetrics::kit(k))
+                            .padding_x;
+                        let room =
+                            card - 2.0 * CARD_PADDING - INPUT_INSET - padding.max(6.0) - padding;
+                        let hint =
+                            crate::theme::font(k, 13.0, 400.0).lh(crate::theme::line(k, 22.0));
+                        field
+                            .placeholder(code_hint(recipient, hint, room))
+                            .text_style(hint)
+                    },
                     when(!(busy || !valid), |s| s.onboarding.verify()),
                 ))
                 .child(primary(
@@ -3970,9 +3998,6 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
         }
     }
     let mut notes = Vec::new();
-    if let Some(info) = &o.info {
-        notes.push(label(k, info));
-    }
     if let Some(error) = o
         .error
         .as_ref()
@@ -4014,7 +4039,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
     let card_width = if look_phase {
         (window_width * 0.44).clamp(440.0, 540.0)
     } else {
-        (window_width * 0.34).clamp(400.0, 460.0)
+        standard_width
     };
     let card_stack = if look_phase {
         col()
@@ -4062,7 +4087,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
                     .w_full()
                     .min_h(window_height)
                     .center()
-                    .px(16.0)
+                    .px(CARD_MARGIN)
                     .py(32.0)
                     .child(card_stack),
             ),
@@ -4265,7 +4290,7 @@ fn change_email(k: &Kit, busy: bool) -> El {
         busy,
         |s| {
             s.onboarding.phase = Phase::Login;
-            s.onboarding.info = None;
+            s.onboarding.code_recipient = None;
             s.onboarding.error = None;
             s.onboarding.terms = false;
             s.onboarding.consent_attempt = None;
@@ -4874,8 +4899,12 @@ mod tests {
         press(&mut rt, "onboarding-resend");
         assert!(rt.state.onboarding.take_request().is_none());
         rt.update(|s, _| {
-            s.onboarding
-                .reply(Kind::Start, Err("Delivery unavailable".into()))
+            s.onboarding.reply(
+                Kind::Start {
+                    email: email.into(),
+                },
+                Err("Delivery unavailable".into()),
+            )
         });
         redraw(&mut rt);
         assert_eq!(rt.state.onboarding.email.text, email);
@@ -4889,7 +4918,14 @@ mod tests {
             rt.state.onboarding.take_request(),
             Some(Request::Call { session: 3, call: Call::Start { email: to, .. } }) if to == email
         ));
-        rt.update(|s, _| s.onboarding.reply(Kind::Start, Ok(json!({}))));
+        rt.update(|s, _| {
+            s.onboarding.reply(
+                Kind::Start {
+                    email: email.into(),
+                },
+                Ok(json!({})),
+            )
+        });
         redraw(&mut rt);
         assert!(rt.find("onboarding-code").is_some());
         assert!(rt.find("onboarding-email").is_none());
@@ -5421,6 +5457,64 @@ mod tests {
     }
 
     #[test]
+    fn team_and_email_buttons_match_and_the_bot_settings_share_one_form() {
+        for size in [(320.0, 480.0), (1280.0, 860.0)] {
+            let screen = |step| {
+                state_runtime(
+                    State {
+                        onboarding: Onboarding::fixture(step),
+                        ..State::default()
+                    },
+                    size,
+                )
+            };
+            let login = screen("login");
+            let [x, _, width, height] = login.presented("onboarding-auth").unwrap().0;
+            let [tx, _, tw, th] = login.presented("onboarding-team").unwrap().0;
+            assert_eq!([tx, tw, th], [x, width, height]);
+
+            let mut bot = screen("bot-details");
+            let form = bot.presented("onboarding-bot-form").unwrap().0;
+            let [x, y, w, h] = form;
+            for key in [
+                "onboarding-avatar",
+                "onboarding-bot-name",
+                "onboarding-random-name",
+                "onboarding-developer",
+            ] {
+                let [left, top, width, height] = bot.presented(key).unwrap().0;
+                assert!(
+                    left >= x && top >= y && left + width <= x + w && top + height <= y + h,
+                    "{key}"
+                );
+            }
+            assert!(bot.presented("onboarding-open").unwrap().0[1] >= y + h);
+            let before = bot.state.developer;
+            press(&mut bot, "onboarding-developer");
+            assert_ne!(bot.state.developer, before);
+            assert_eq!(bot.presented("onboarding-bot-form").unwrap().0, form);
+        }
+    }
+
+    #[test]
+    fn verification_hint_fits_long_addresses_and_is_not_a_separate_note() {
+        let k = crate::theme::kit(false);
+        let style = crate::theme::font(&k, 13.0, 400.0);
+        let recipient = "owner.with.a.long.name.for.verification@an.extremely.long.domain.test";
+        let hint = code_hint(recipient, style, 204.0);
+        assert!(hint.contains('…') && hint.contains(".test"), "{hint}");
+        assert!(rune::text::measure(&hint, &[], style, None).0 <= 204.0);
+        let mut rt = team_runtime(Onboarding::fixture("verify"));
+        assert!(rt.find("onboarding-code").is_some());
+        assert!(!shown(
+            &rt,
+            &genmubot_client_core::i18n::t("验证码已发送到 {0}", &["owner@example.test"])
+        ));
+        press(&mut rt, "onboarding-email-change");
+        assert!(rt.state.onboarding.code_recipient.is_none());
+    }
+
+    #[test]
     fn sign_in_asks_for_one_tick_and_keeps_the_saved_error_report_preference() {
         for enabled in [true, false] {
             for size in [(1280.0, 860.0), (380.0, 760.0)] {
@@ -5607,18 +5701,19 @@ mod tests {
                 ..
             })
         ));
+        state.email = TextEdit::new("edited@example.test");
         state.reply(
-            Kind::Start,
+            Kind::Start {
+                email: "owner@example.test".into(),
+            },
             Ok(json!({"policies":[{"title":"terms","body":"hidden"}]})),
         );
         assert!(state.phase == Phase::Verify && !state.terms);
         // The code card says where the code went, so a mistyped address shows.
-        assert!(
-            state
-                .info
-                .as_deref()
-                .is_some_and(|info| info.contains("owner@example.test"))
-        );
+        assert_eq!(state.code_recipient.as_deref(), Some("owner@example.test"));
+        assert_eq!(state.email.text, "owner@example.test");
+        state.reply(Kind::Resend, Ok(json!({})));
+        assert_eq!(state.code_recipient.as_deref(), Some("owner@example.test"));
         state.code = TextEdit::new("123456");
         state.verify();
         assert!(matches!(
@@ -5757,12 +5852,7 @@ mod tests {
             Ok(json!({"verify_email":true,"email":"o***@example.test"})),
         );
         assert!(state.phase == Phase::Verify && state.browser.is_none() && state.account.is_none());
-        assert!(
-            state
-                .info
-                .as_deref()
-                .is_some_and(|info| info.contains("o***@example.test"))
-        );
+        assert_eq!(state.code_recipient.as_deref(), Some("o***@example.test"));
         assert!(state.take_request().is_none(), "nothing more to poll");
         state.code = TextEdit::new("123456");
         state.verify();
