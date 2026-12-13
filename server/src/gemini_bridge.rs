@@ -1479,10 +1479,13 @@ struct UsageTotals {
 impl UsageTotals {
     fn add_metadata(&mut self, meta: &Value) {
         let prompt = meta["promptTokenCount"].as_i64().unwrap_or(0).max(0);
-        let cached = meta["cachedContentTokenCount"].as_i64().unwrap_or(0).max(0);
+        let cached = meta["cachedContentTokenCount"]
+            .as_i64()
+            .unwrap_or(0)
+            .clamp(0, prompt);
         let candidates = meta["candidatesTokenCount"].as_i64().unwrap_or(0).max(0);
         let thoughts = meta["thoughtsTokenCount"].as_i64().unwrap_or(0).max(0);
-        let uncached_input = prompt.saturating_sub(cached);
+        let uncached_input = prompt - cached;
         self.input_tokens = self.input_tokens.saturating_add(uncached_input);
         self.cache_read_input_tokens = self.cache_read_input_tokens.saturating_add(cached);
         self.output_tokens = self
@@ -3189,6 +3192,26 @@ dK0Hj/rEB9f6KPUBp4Kys8U=
             true
         )
         .is_err());
+    }
+
+    #[test]
+    fn cached_gemini_input_is_a_subset_of_each_prompt_even_after_prior_turns() {
+        for prompt in 0..=12 {
+            for cached in 0..=16 {
+                let mut totals = UsageTotals::default();
+                for (size, hits) in [(9, 3), (prompt, cached)] {
+                    totals.add_metadata(
+                        &json!({"promptTokenCount":size,"cachedContentTokenCount":hits}),
+                    );
+                }
+                assert_eq!(
+                    totals.input_tokens + totals.cache_read_input_tokens,
+                    9 + prompt
+                );
+                assert_eq!(totals.cache_read_input_tokens, 3 + cached.min(prompt));
+                assert!(totals.input_tokens >= 6);
+            }
+        }
     }
 
     #[test]
