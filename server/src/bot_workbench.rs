@@ -22,7 +22,7 @@ pub use execution::{clip, drain, handoff, last_reply, resume_waiting};
 pub(crate) use messages::hold_after_stop;
 pub use messages::{
     cancel_queued, edit_queued, enqueue, enqueue_approval_result, enqueue_greeting, enqueue_in,
-    freeze_queued_prompt, go_first, insert_from, insert_from_as, insert_from_room, remark,
+    freeze_queued_prompt, go_first, insert_from, insert_from_as, insert_from_room, receipt, remark,
     room_turn, room_turn_told, send, send_route, steer_as, supplement_target,
 };
 pub use messages::{enqueue_mail_watch, turn_compact_mode, turn_plan_mode, PLAN_MODE_PROMPT};

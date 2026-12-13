@@ -2483,6 +2483,7 @@
     "未找到可导入的 MCP 配置": "Geen importeerbare MCP-configuratie gevonden",
     "未收到 Bot 编号，请重新读取后再试。": "Er is geen Bot-ID ontvangen. Laad opnieuw en probeer het opnieuw.",
     "未收到小猫资料，请刷新后再试。": "Het profiel van Kitty is niet ontvangen. Vernieuw en probeer het opnieuw.",
+    "未收到有效回执，请先检查对话再重试。": "Geen geldige bevestiging ontvangen. Controleer het gesprek voordat je het opnieuw probeert.",
     "未来 7 天没有日程。": "Geen evenementen in de komende 7 dagen.",
     "未来 7 天的日程": "Evenementen in de komende 7 dagen",
     "未登录": "Niet ingelogd",

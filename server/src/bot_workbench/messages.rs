@@ -665,6 +665,37 @@ pub async fn send(
 ) -> ApiResult {
     send_as(a, bot_id, m, None, false, None, None).await
 }
+#[derive(Deserialize)]
+pub struct Receipt {
+    request_id: String,
+    #[serde(default)]
+    thread: String,
+}
+
+/// Read back a lost acknowledgement without posting the message a second time.
+/// An idempotency key belongs to one bot, author and conversation.
+pub async fn receipt(
+    State(a): State<App>,
+    Path(bot): Path<String>,
+    Query(q): Query<Receipt>,
+    headers: HeaderMap,
+) -> ApiResult {
+    let author = a.hooks.policy().author(&a, &headers).map(|(user, _)| user);
+    let c = a.read_db();
+    let task: Option<String> = c
+        .prepare_cached(&format!(
+            "SELECT m.task_id FROM bot_messages m WHERE m.bot_id=?1 AND m.request_id=?2
+         AND m.author IS ?3 AND m.origin='user' AND {}=?4",
+            threads::of("m.task_id")
+        ))?
+        .query_row(params![bot, q.request_id, author, q.thread], |r| r.get(0))
+        .optional()?;
+    if let Some(task) = task.as_deref() {
+        a.hooks.policy().central_same_bot(&c, &headers, task)?;
+    }
+    Ok(Json(json!({"request_id":q.request_id, "task_id":task})))
+}
+
 /// `POST /api/bots/{id}/messages`: for a team Bot, as the person the entry names.
 pub async fn send_route(
     State(a): State<App>,

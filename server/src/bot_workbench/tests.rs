@@ -619,6 +619,48 @@ fn hold_busy(a: &App) -> watch::Sender<bool> {
     tx
 }
 #[tokio::test]
+async fn lost_message_receipt_is_read_only_and_scoped_to_the_original_sender() {
+    let (a, _d) = fixture();
+    let _busy = hold_busy(&a);
+    let lookup = |bot: &str, key: &str, thread: &str| {
+        receipt(
+            State(a.clone()),
+            Path(bot.into()),
+            Query(serde_json::from_value(json!({"request_id":key,"thread":thread})).unwrap()),
+            HeaderMap::new(),
+        )
+    };
+    assert!(lookup("b", "lost", "").await.unwrap()["task_id"].is_null());
+    let send_once = || send(State(a.clone()), Path("b".into()), Json(request("lost")));
+    let original = send_once().await.unwrap();
+    let id = original["task"]["id"].as_str().unwrap();
+    for bot in ["b", "other"] {
+        for key in ["lost", "unknown"] {
+            for tab in ["", "other"] {
+                let result = lookup(bot, key, tab).await.unwrap();
+                let expected = (bot == "b" && key == "lost" && tab.is_empty()).then_some(id);
+                assert_eq!(result.0, json!({"request_id":key,"task_id":expected}));
+            }
+        }
+    }
+    assert_eq!(send_once().await.unwrap()["task"]["id"], id);
+    assert_eq!(
+        a.db()
+            .query_row("SELECT count(*) FROM tasks WHERE bot_id='b'", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    a.db()
+        .execute(
+            "UPDATE bot_messages SET author='elsewhere' WHERE task_id=?1",
+            [id],
+        )
+        .unwrap();
+    assert!(lookup("b", "lost", "").await.unwrap()["task_id"].is_null());
+}
+
+#[tokio::test]
 async fn messages_queue_while_busy_and_retries_stay_single() {
     let (a, _d) = fixture();
     let _busy = hold_busy(&a);

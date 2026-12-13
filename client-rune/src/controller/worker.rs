@@ -682,15 +682,69 @@ struct SendPoll {
     operation: u64,
     sent: Option<Event>,
     unsent: Option<Event>,
-    reply: mpsc::Receiver<Result<Option<String>, String>>,
+    reply: mpsc::Receiver<Result<String, String>>,
 }
 
-fn sent_task_id(value: &Value) -> Option<String> {
-    value["message"]["task_id"]
+/// One POST only. A read of the same author's receipt can resolve a lost
+/// response, but an empty success body must never clear the user's draft.
+fn send_message(api: &Api, request: HttpAction) -> Result<String, String> {
+    ensure_current(api, &request)?;
+    let body = request.body.ok_or("消息格式无效")?;
+    let key = body["request_id"]
         .as_str()
-        .or_else(|| value["task"]["id"].as_str())
         .filter(|id| !id.is_empty())
-        .map(str::to_owned)
+        .ok_or("消息格式无效")?
+        .to_owned();
+    let chat = &request.scope.conversation;
+    let error = match api.post_slow_coded(&request.path, body, 15) {
+        Ok(value) => {
+            let ids = [
+                &value["message"]["task_id"],
+                &value["task"]["id"],
+                &value["task_id"],
+            ];
+            let agrees = |fields: &[&Value], expected: &str| {
+                fields
+                    .iter()
+                    .all(|v| v.is_null() || v.as_str() == Some(expected))
+            };
+            if let Some(id) = ids.iter().find_map(|v| v.as_str())
+                && !id.trim().is_empty()
+                && agrees(&ids, id)
+                && agrees(
+                    &[&value["message"]["request_id"], &value["request_id"]],
+                    &key,
+                )
+                && agrees(
+                    &[&value["message"]["bot_id"], &value["task"]["bot_id"]],
+                    &chat.bot,
+                )
+            {
+                return Ok(id.to_owned());
+            }
+            genmubot_client_core::i18n::t("未收到有效回执，请先检查对话再重试。", &[])
+        }
+        Err(err) if (400..500).contains(&err.status) => return Err(err.said),
+        Err(err) => err.said,
+    };
+    if api.is_current()
+        && let Ok(receipt) = api.get_slow(
+            &format!(
+                "{}?request_id={}&thread={}",
+                request.path,
+                encode(&key),
+                encode(&chat.thread)
+            ),
+            3,
+        )
+        && receipt["request_id"] == key
+        && let Some(id) = receipt["task_id"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty())
+    {
+        return Ok(id.to_owned());
+    }
+    Err(error)
 }
 
 impl SendPoll {
@@ -706,7 +760,7 @@ impl SendPoll {
         let api = api.clone();
         let (send, reply) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = send.send(composition_request(&api, request).map(|v| sent_task_id(&v)));
+            let _ = send.send(send_message(&api, request));
             wake_worker(&wake);
         });
         Self {
@@ -718,7 +772,7 @@ impl SendPoll {
         }
     }
 
-    fn reply(&self) -> Option<Result<Option<String>, String>> {
+    fn reply(&self) -> Option<Result<String, String>> {
         match self.reply.try_recv() {
             Ok(reply) => Some(reply),
             Err(mpsc::TryRecvError::Empty) => None,
@@ -746,13 +800,13 @@ fn finish_send(
     operation: u64,
     sent: Option<Event>,
     unsent: Option<Event>,
-    reply: Result<Option<String>, String>,
+    reply: Result<String, String>,
 ) {
     match (&reply, sent, unsent) {
         (Ok(task_id), Some(Event::WidgetSent { scope, key, .. }), _) => emit(Event::WidgetSent {
             scope,
             key,
-            task_id: task_id.clone(),
+            task_id: Some(task_id.clone()),
         }),
         (Ok(_), Some(event), _) => emit(event),
         (Err(error), Some(Event::WidgetSent { scope, key, .. }), _) => emit(Event::WidgetFailed {
@@ -5710,10 +5764,14 @@ fn close_thread(
     Ok(())
 }
 
-fn composition_request(api: &Api, action: crate::composition::HttpAction) -> Result<Value, String> {
+fn ensure_current(api: &Api, action: &HttpAction) -> Result<(), String> {
     if api.session() != Some(action.scope.session) || !api.is_current() {
         return Err("后台已经重启，请检查后手动重试。".into());
     }
+    Ok(())
+}
+fn composition_request(api: &Api, action: HttpAction) -> Result<Value, String> {
+    ensure_current(api, &action)?;
     match action.method {
         crate::composition::Method::Get => api.get(&action.path),
         crate::composition::Method::Post => {

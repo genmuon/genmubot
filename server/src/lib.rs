@@ -4240,7 +4240,10 @@ pub fn business_router(a: &App, extra: Router<App>) -> Router<App> {
             post(checkpoints::reapply_route),
         )
         .route("/api/bots/{id}/turns/{task}/retry", post(rooms::retry))
-        .route("/api/bots/{id}/messages", post(bot_workbench::send_route))
+        .route(
+            "/api/bots/{id}/messages",
+            post(bot_workbench::send_route).get(bot_workbench::receipt),
+        )
         .route(
             "/api/bots/{id}/queued/{task}",
             axum::routing::patch(bot_workbench::edit_queued).delete(bot_workbench::cancel_queued),

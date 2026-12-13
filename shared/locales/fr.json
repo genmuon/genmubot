@@ -2483,6 +2483,7 @@
     "未找到可导入的 MCP 配置": "Aucune configuration MCP importable trouvée",
     "未收到 Bot 编号，请重新读取后再试。": "Aucun identifiant de Bot reçu. Rechargez et réessayez.",
     "未收到小猫资料，请刷新后再试。": "Le profil de Minou n’a pas été reçu. Actualisez et réessayez.",
+    "未收到有效回执，请先检查对话再重试。": "Aucune confirmation valide reçue. Vérifiez la conversation avant de réessayer.",
     "未来 7 天没有日程。": "Aucun événement dans les 7 prochains jours.",
     "未来 7 天的日程": "Événements des 7 prochains jours",
     "未登录": "Non connecté",

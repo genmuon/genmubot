@@ -348,8 +348,13 @@ fn a_dropped_mutation_response_is_not_replayed() {
         tx.send((captured, listener.accept().is_err())).unwrap();
     });
     let mut api = owner.api(port);
+    // A local refusal has no server-side effect. Losing a response after
+    // submission is uncertain and must have a different user-visible outcome.
+    api.csrf.clear();
+    let never_sent = api.post("/bots", json!({"name":"blocked"})).unwrap_err();
     api.csrf = "fixture-token".into();
-    assert!(api.post("/bots", json!({"name": "fixture"})).is_err());
+    let unconfirmed = api.post("/bots", json!({"name": "fixture"})).unwrap_err();
+    assert_ne!(never_sent, unconfirmed);
     let (captured, no_repeat) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
     assert!(captured.starts_with("POST /api/bots HTTP/1.1"));
     assert!(no_repeat);

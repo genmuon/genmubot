@@ -2483,6 +2483,7 @@
     "未找到可导入的 MCP 配置": "No se encontró ninguna configuración MCP importable",
     "未收到 Bot 编号，请重新读取后再试。": "No se recibió ningún ID de Bot. Vuelve a cargar e inténtalo de nuevo.",
     "未收到小猫资料，请刷新后再试。": "No se recibió el perfil de Gatito. Actualiza e inténtalo de nuevo.",
+    "未收到有效回执，请先检查对话再重试。": "No se recibió una confirmación válida. Revisa la conversación antes de volver a intentarlo.",
     "未来 7 天没有日程。": "No hay eventos en los próximos 7 días.",
     "未来 7 天的日程": "Eventos de los próximos 7 días",
     "未登录": "Sin iniciar sesión",

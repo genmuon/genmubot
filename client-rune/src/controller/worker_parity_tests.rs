@@ -621,6 +621,86 @@ fn consecutive_chat_snapshots_preserve_mail_approval_transitions() {
 }
 
 #[test]
+fn a_lost_or_malformed_send_receipt_gets_one_read_instead_of_another_write() {
+    let owner = Owner::new();
+    let send = || {
+        send_message(
+            &owner.api,
+            HttpAction {
+                method: Method::Post,
+                path: "/bots/alpha/messages".to_owned(),
+                scope: Scope::new(owner.api.session().unwrap(), "alpha", Some("notes")),
+                body: Some(
+                    json!({"request_id":"abc","content":"keep this draft","thread":"notes"}),
+                ),
+            },
+        )
+    };
+    let listener = owner.listener.try_clone().unwrap();
+    let lost = thread::spawn(move || {
+        let mut stream = accept(&listener);
+        let post = request(&mut stream);
+        assert_eq!(post.method, "POST");
+        assert_eq!(post.body["request_id"], "abc");
+        drop(stream);
+        let mut stream = accept(&listener);
+        let read = request(&mut stream);
+        assert_eq!(read.method, "GET");
+        assert_eq!(
+            read.path,
+            "/api/bots/alpha/messages?request_id=abc&thread=notes"
+        );
+        respond(
+            &mut stream,
+            200,
+            &json!({"request_id":"abc","task_id":"original"}),
+        );
+    });
+    assert_eq!(send().unwrap(), "original");
+    lost.join().unwrap();
+    for body in [
+        Value::Null,
+        json!({}),
+        json!({"task_id":"  "}),
+        json!({"message":{"request_id":"wrong","task_id":"new"}}),
+        json!({"task":{"id":"a"},"message":{"task_id":"b"}}),
+        json!({"task":{"id":"t","bot_id":"other"}}),
+    ] {
+        let replies = scripted(
+            &owner,
+            vec![
+                (200, body),
+                (200, json!({"request_id":"other","task_id":"t"})),
+            ],
+        );
+        assert!(send().is_err());
+        let requests = replies.join().unwrap();
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[1].method, "GET");
+    }
+    let replies = scripted(
+        &owner,
+        vec![
+            (409, json!({"error":"stale"})),
+            (
+                200,
+                json!({"message":{"request_id":"abc","task_id":"real"},"task":{"id":"real"}}),
+            ),
+        ],
+    );
+    assert_eq!(send().unwrap_err(), "stale");
+    assert_eq!(send().unwrap(), "real");
+    assert!(
+        replies
+            .join()
+            .unwrap()
+            .iter()
+            .all(|req| req.method == "POST")
+    );
+    assert_no_request(&owner);
+}
+
+#[test]
 fn chat_reads_and_message_sends_do_not_wait_for_each_other() {
     let (tw, listener) = TestWorker::launch();
     let (hold_groups, held_groups) = mpsc::channel();
@@ -747,7 +827,11 @@ fn chat_reads_and_message_sends_do_not_wait_for_each_other() {
             key: "beta".into(),
             sent: "Ready".into(),
             attachment_ids: Vec::new(),
-            body: snapshot.payload(),
+            body: snapshot
+                .request("fixture-send", &snapshot.scope)
+                .unwrap()
+                .body
+                .unwrap(),
             snapshot,
         })
         .unwrap();

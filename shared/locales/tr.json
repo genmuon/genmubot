@@ -2483,6 +2483,7 @@
     "未找到可导入的 MCP 配置": "İçe aktarılabilir MCP yapılandırması bulunamadı",
     "未收到 Bot 编号，请重新读取后再试。": "Bot kimliği alınmadı. Yeniden yükleyip tekrar deneyin.",
     "未收到小猫资料，请刷新后再试。": "Pisi'nin profili alınmadı. Yenileyip tekrar deneyin.",
+    "未收到有效回执，请先检查对话再重试。": "Geçerli bir onay alınamadı. Yeniden denemeden önce konuşmayı kontrol edin.",
     "未来 7 天没有日程。": "Önümüzdeki 7 günde etkinlik yok.",
     "未来 7 天的日程": "Önümüzdeki 7 gündeki etkinlikler",
     "未登录": "Oturum açık değil",
