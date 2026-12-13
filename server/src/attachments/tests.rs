@@ -515,8 +515,20 @@ fn reads_and_writes_in_a_bots_folder_never_follow_a_link() {
 
 #[tokio::test]
 async fn delivered_bytes_match_the_record_even_after_same_size_replacement() {
+    use sha2::Digest;
     let (a, d) = fixture();
     let file = put(&a, "a.txt", "hello", None).await.unwrap();
+    assert_eq!(
+        file["sha256"],
+        format!("{:x}", sha2::Sha256::digest(b"hello"))
+    );
+    for size in [0, 55, 56, 63, 64, 65, 1024 * 1024] {
+        let bytes = vec![0xa5; size];
+        assert_eq!(
+            content_sha256(&bytes),
+            format!("{:x}", sha2::Sha256::digest(&bytes))
+        );
+    }
     let id = file["id"].as_str().unwrap();
     let path = d.path().join(file["stored_path"].as_str().unwrap());
     for text in ["hello", "hello!", "HELLO", "", "hello"] {

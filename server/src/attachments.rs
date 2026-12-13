@@ -1,7 +1,6 @@
 //! Files handed to a bot, kept in its working directory so every engine can open them.
 use super::*;
 use rusqlite::OptionalExtension;
-use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::path::{Component, Path as FsPath, PathBuf};
 
@@ -280,6 +279,11 @@ pub async fn upload(
     save_draft(&a, bot, file, &bytes)
 }
 
+// Keep the stored digest format while using the same accelerated SHA-256 path for every handoff.
+fn content_sha256(bytes: &[u8]) -> String {
+    crate::checkpoints::hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
+}
+
 pub fn check_chat_file(name: &str, bytes: &[u8]) -> Result<(), ApiError> {
     if crate::chat_secrets::contains(name.as_bytes()) || crate::chat_secrets::contains(bytes) {
         return Err(bad(crate::chat_secrets::REJECTED));
@@ -307,7 +311,7 @@ fn save_draft(a: &App, bot: String, file: Upload, bytes: &[u8]) -> ApiResult {
         return Err(bad(crate::chat_secrets::REJECTED));
     }
     check_chat_file(&file.filename, bytes)?;
-    let hash = format!("{:x}", Sha256::digest(bytes));
+    let hash = content_sha256(bytes);
     let (project, generation) = {
         let c = a.db.lock().unwrap();
         let owner = bot_workbench::bot(a, &c, &bot)?;
@@ -590,7 +594,7 @@ async fn load(a: &App, bot: &str, id: &str, for_chat: bool) -> Result<(String, V
             check_chat_file(name, &bytes)?;
         }
         if file["size_bytes"].as_u64() != Some(bytes.len() as u64)
-            || file["sha256"] != format!("{:x}", Sha256::digest(&bytes))
+            || file["sha256"] != content_sha256(&bytes)
         {
             return Err(conflict("上传文件已变更，请重新提交。"));
         }
