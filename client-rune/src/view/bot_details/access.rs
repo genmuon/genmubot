@@ -11,14 +11,11 @@ const MAX_VISIBLE_DISABLED_CONNECTORS: usize = 6;
 pub(super) enum Page {
     #[default]
     Home,
-    Node,
-    Files,
     Sharing,
     Approvals,
     Quota,
     Connectors,
     Ssh,
-    Computer,
     Channels,
     Development,
     Grants,
@@ -29,14 +26,11 @@ impl Page {
     pub(super) fn title(self) -> &'static str {
         match self {
             Self::Home => "权限和连接",
-            Self::Node => "执行节点",
-            Self::Files => "文件权限",
             Self::Sharing => "共享给",
             Self::Approvals => "批准方式",
             Self::Quota => "运行与配额",
             Self::Connectors => "应用连接",
             Self::Ssh => "SSH / SFTP",
-            Self::Computer => "操作电脑",
             Self::Channels => "消息通道",
             Self::Development => "开发环境",
             Self::Grants => "已授权记录",
@@ -234,11 +228,14 @@ fn toggle(
 /// The open select's menu, mounted over the card.
 pub(super) fn layers(s: &State, k: &Kit, bot: &Value) -> Vec<El> {
     let mut layer = Vec::new();
+    if !s.edits.contains_key(crate::view::SELECT_OPEN) {
+        return layer;
+    }
     match s.bot_details.access_page {
-        Page::Files | Page::Sharing => {
+        Page::Sharing => {
             security_selects(s, k, bot, 0.0, Some(&mut layer));
         }
-        Page::Node | Page::Quota => {
+        Page::Home | Page::Quota => {
             runtime_selects(s, k, bot, 0.0, Some(&mut layer));
         }
         Page::Approvals => {
@@ -396,10 +393,17 @@ fn security_selects(
     let (selected, limit) = file_level(s, bot);
     let offered = limit.map_or(TIERS.len(), |cap| cap + 1);
     let mut rows = Vec::new();
-    if s.bot_details.access_page == Page::Files {
+    if s.bot_details.access_page == Page::Home {
+        if offered == 1 {
+            return vec![
+                line("文件权限", k)
+                    .child(muted(tr("权限上限"), k).min_w(0.0).wrap_anywhere())
+                    .child(muted(tr(LEVELS[selected]), k).color(k.c.warning.fg)),
+            ];
+        }
         let target = id.clone();
         rows.push(select_row(
-            "文件",
+            "文件权限",
             k,
             select_w,
             super::super::select_sm(
@@ -411,7 +415,7 @@ fn security_selects(
                 selected,
                 disabled,
                 move |s, index| {
-                    if locked(s) {
+                    if locked(s) || index == selected {
                         return;
                     }
                     let access = TIERS[index];
@@ -494,7 +498,8 @@ fn runtime_selects(
     let disabled = locked(s);
     let room = bot.get("members").is_some();
     let mut rows = Vec::new();
-    if s.bot_details.access_page == Page::Node {
+    let overview = s.bot_details.access_page == Page::Home;
+    if overview {
         if may_return(s, bot) {
             let stop_pending = bot["node_stop_pending"] == true;
             let caption = if stop_pending {
@@ -503,7 +508,7 @@ fn runtime_selects(
                 "远程执行已暂停"
             };
             rows.push(
-                line("运行在", k).child(
+                line("执行节点", k).child(
                     muted(tr(caption), k)
                         .key("bot-computer-paused")
                         .min_w(0.0)
@@ -541,23 +546,24 @@ fn runtime_selects(
                 )));
             }
         } else if moves(s, bot) {
-            rows.push(select_row(
-                "运行在",
-                k,
-                select_w,
-                runs_on(
-                    s,
-                    k,
-                    bot,
-                    disabled || bot["folder_move"]["status"] == "copying",
-                    layer.as_deref_mut(),
-                ),
-            ));
+            rows.push(node_row(s, k, bot, select_w, layer.as_deref_mut()));
             rows.extend(folder_move(s, k, bot, disabled));
         }
-    } else if !room {
+        rows.extend(security_selects(s, k, bot, select_w, layer.as_deref_mut()));
+    }
+    if !room {
+        let catalogue = s.catalogue(Some(&id));
+        let on_primary = bot["computer"].is_null();
+        let company_models = catalogue["company"] == true;
+        let allows_backup = s.moves_bots()
+            && (!bot["team"].is_object() || !on_primary)
+            && !(company_models && on_primary);
         if !bot["team"].is_object() {
             let set = bot["daily_tokens"].as_u64().filter(|&v| v > 0);
+            if overview && allows_backup {
+                rows.push(item(k, Page::Quota, format_daily_cap(set), false));
+                return rows;
+            }
             let caps = daily_cap_options(set);
             let names = caps.iter().map(|cap| format_daily_cap(*cap)).collect();
             let target = id.clone();
@@ -575,6 +581,9 @@ fn runtime_selects(
                     disabled,
                     move |s, index| {
                         let tokens = caps[index];
+                        if tokens == set {
+                            return;
+                        }
                         queue(
                             s,
                             BotAction::SetDailyTokens {
@@ -587,12 +596,6 @@ fn runtime_selects(
                 ),
             ));
         }
-        let catalogue = s.catalogue(Some(&id));
-        let on_primary = bot["computer"].is_null();
-        let company_models = catalogue["company"] == true;
-        let allows_backup = s.moves_bots()
-            && (!bot["team"].is_object() || !on_primary)
-            && !(company_models && on_primary);
         let allows_vendor_backup = allows_backup && on_primary && !company_models;
         let current_vendor = bot["vendor"].as_str().filter(|v| !v.is_empty());
         let current_provider = bot["provider"].as_str().unwrap_or("");
@@ -694,7 +697,7 @@ fn runtime_selects(
                         .map(|(token, _)| Some(token.clone())),
                 )
                 .collect();
-            let names = picks
+            let names: Vec<_> = picks
                 .iter()
                 .map(|pick| match pick {
                     None => tr("不换"),
@@ -712,6 +715,10 @@ fn runtime_selects(
                 .iter()
                 .position(|pick| pick.as_deref() == current_token.map(String::as_str))
                 .unwrap_or(0);
+            if overview && slots > 1 {
+                rows.push(item(k, Page::Quota, names[current].clone(), false));
+                return rows;
+            }
             let (title, label) = if slot == 0 {
                 ("额度用完时", "额度用完时换成")
             } else {
@@ -732,6 +739,9 @@ fn runtime_selects(
                     current,
                     disabled,
                     move |s, index| {
+                        if index == current {
+                            return;
+                        }
                         let mut next = before.clone();
                         if let Some(pick) = &picks[index] {
                             next.push(pick.clone());
@@ -749,7 +759,7 @@ fn runtime_selects(
                 ),
             ));
         }
-        if slots > 0 {
+        if !overview && slots > 0 {
             // Describe what happens now: with no backup picked, nothing switches yet.
             let hint = if backups.is_empty() {
                 tr("选好备用引擎后，额度用完或服务临时异常时会自动切换。")
@@ -884,17 +894,20 @@ fn node_choices(s: &State, bot: &Value) -> (Vec<Option<String>>, Vec<String>, us
     (ids, names, chosen)
 }
 
-fn runs_on(s: &State, k: &Kit, bot: &Value, disabled: bool, layer: Option<&mut Vec<El>>) -> El {
+fn node_row(s: &State, k: &Kit, bot: &Value, width: f32, layer: Option<&mut Vec<El>>) -> El {
     let (ids, names, chosen) = node_choices(s, bot);
+    if names.len() == 1 {
+        return line("执行节点", k).child(muted(tr("主服务器"), k).min_w(0.0).wrap_anywhere());
+    }
     let shown = names.clone();
-    super::super::select_sm(
+    let field = super::super::select_sm(
         s,
         k,
         "bot-computer",
         &tr("在哪台电脑上运行"),
         names,
         chosen,
-        disabled,
+        locked(s) || bot["folder_move"]["status"] == "copying",
         move |s, index| {
             if index != chosen && !locked(s) {
                 s.bot_details.confirm = Some(Confirmation::MoveComputer(
@@ -905,7 +918,8 @@ fn runs_on(s: &State, k: &Kit, bot: &Value, disabled: bool, layer: Option<&mut V
             }
         },
         layer,
-    )
+    );
+    select_row("执行节点", k, width, field)
 }
 
 pub(in crate::view) fn request_development_readiness(s: &mut State, path: &str) {
@@ -1274,43 +1288,6 @@ fn ssh_target_row(
                     .wrap_anywhere()
             })),
     )
-}
-
-fn computer_card(s: &State, k: &Kit, bot: &Value) -> El {
-    let id = bot["id"].as_str().unwrap_or("").to_owned();
-    let disabled = locked(s);
-    let mut items = vec![];
-    let target = id.clone();
-    let computer_use = bot["computer_use"] == true;
-    if crate::capabilities::node_computer_use(s) {
-        items.push(line("操作电脑", k).child(toggle(
-            k,
-            "bot-computer-use",
-            tr("让它操作电脑上的应用"),
-            computer_use,
-            disabled,
-            move |s| {
-                queue(
-                    s,
-                    BotAction::SetComputerUse {
-                        bot: target.clone(),
-                        enabled: !computer_use,
-                    },
-                )
-            },
-        )));
-    }
-
-    let section = rows(k, items);
-    if computer_use {
-        col()
-            .w_full()
-            .gap(12.0)
-            .child(section)
-            .child(computers(s, k, &id))
-    } else {
-        section
-    }
 }
 
 fn ssh_card(s: &State, k: &Kit, bot: &Value, path: String) -> El {
@@ -1745,33 +1722,7 @@ fn overview(s: &State, k: &Kit, bot: &Value) -> El {
     let id = bot["id"].as_str().unwrap_or("").to_owned();
     let room = bot.get("members").is_some();
     let disabled = locked(s);
-    let mut items = Vec::new();
-    if may_return(s, bot) || moves(s, bot) {
-        let (name, warning) = if may_return(s, bot) {
-            (
-                tr(if bot["node_stop_pending"] == true {
-                    "停止待确认"
-                } else {
-                    "远程执行已暂停"
-                }),
-                true,
-            )
-        } else {
-            match bot["folder_move"]["status"].as_str() {
-                Some("failed") => (tr("复制失败"), true),
-                Some("copying") => (tr("正在处理"), false),
-                Some("pending") => (tr("等待复制"), false),
-                _ => {
-                    let (_, mut names, index) = node_choices(s, bot);
-                    (names.swap_remove(index), false)
-                }
-            }
-        };
-        items.push(item(k, Page::Node, name, warning));
-    }
-    let (level, limit) = file_level(s, bot);
-    let capped = limit.is_some_and(|i| i + 1 < TIERS.len() && level == i);
-    items.push(item(k, Page::Files, tr(LEVELS[level]), capped));
+    let mut items = runtime_selects(s, k, bot, select_width(k), None);
     if bot["team"]["role"] == "admin" {
         let scope = bot["team"]["department"].as_str().unwrap_or(panels::NOBODY);
         let name = panels::team_scope_choices(s)
@@ -1794,14 +1745,6 @@ fn overview(s: &State, k: &Kit, bot: &Value) -> El {
             .filter(|first| modes.all(|mode| mode == *first))
             .map_or("按操作", |mode| APPROVALS[mode].1);
         items.push(item(k, Page::Approvals, tr(summary), false));
-    }
-    if !room && (!bot["team"].is_object() || (s.moves_bots() && !bot["computer"].is_null())) {
-        let summary = if bot["team"].is_object() {
-            tr("额度用完时")
-        } else {
-            format_daily_cap(bot["daily_tokens"].as_u64().filter(|&n| n > 0))
-        };
-        items.push(item(k, Page::Quota, summary, false));
     }
     let mut page = col().w_full().min_w(0.0).gap(12.0).child(rows(k, items));
     let mut items = Vec::new();
@@ -1856,18 +1799,6 @@ fn overview(s: &State, k: &Kit, bot: &Value) -> El {
         };
         items.push(item(k, Page::Ssh, caption, warn));
     }
-    if crate::capabilities::node_computer_use(s) {
-        items.push(item(
-            k,
-            Page::Computer,
-            tr(if bot["computer_use"] == true {
-                "已允许"
-            } else {
-                "已关闭"
-            }),
-            false,
-        ));
-    }
     if super::channels::supported(bot) {
         let (caption, warn) = super::channels::summary(s, bot);
         items.push(item(k, Page::Channels, caption, warn));
@@ -1892,7 +1823,31 @@ fn overview(s: &State, k: &Kit, bot: &Value) -> El {
             },
         )));
     }
+    let computer_use = bot["computer_use"] == true;
+    let show_computer = crate::capabilities::node_computer_use(s);
+    if show_computer {
+        let target = id.clone();
+        items.push(line("操作电脑", k).child(toggle(
+            k,
+            "bot-computer-use",
+            tr("让它操作电脑上的应用"),
+            computer_use,
+            disabled,
+            move |s| {
+                queue(
+                    s,
+                    BotAction::SetComputerUse {
+                        bot: target.clone(),
+                        enabled: !computer_use,
+                    },
+                )
+            },
+        )));
+    }
     page = page.child(rows(k, items));
+    if show_computer && computer_use {
+        page = page.child(computers(s, k, &id));
+    }
     let mut extra = Vec::new();
     if s.developer
         && let Some(path) = crate::model::development_readiness_for(bot)
@@ -1943,8 +1898,8 @@ pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
     let page = s.bot_details.access_page;
     let content = match page {
         Page::Home => overview(s, k, bot),
-        Page::Files | Page::Sharing => rows(k, security_selects(s, k, bot, select_width(k), None)),
-        Page::Node | Page::Quota => rows(k, runtime_selects(s, k, bot, select_width(k), None)),
+        Page::Sharing => rows(k, security_selects(s, k, bot, select_width(k), None)),
+        Page::Quota => rows(k, runtime_selects(s, k, bot, select_width(k), None)),
         Page::Approvals => rows(k, approval_rows(s, k, bot, select_width(k), None)),
         Page::Connectors => connectors(s, k, bot, connector_selection(s, bot)),
         Page::Ssh if crate::capabilities::ssh_deployment(s) => {
@@ -1952,7 +1907,6 @@ pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
                 .map(|path| ssh_card(s, k, bot, path))
                 .unwrap_or_else(|| muted(tr("未配置"), k))
         }
-        Page::Computer if crate::capabilities::node_computer_use(s) => computer_card(s, k, bot),
         Page::Channels if super::channels::supported(bot) => super::channels::section(s, k, bot),
         Page::Development => {
             development_readiness(s, k, bot).unwrap_or_else(|| muted(tr("尚未验证"), k))

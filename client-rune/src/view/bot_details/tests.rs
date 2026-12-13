@@ -96,7 +96,6 @@ fn bot_connections_explain_when_the_project_cannot_show_a_secret_card() {
 fn a_team_workbench_has_no_computer_use() {
     let mut s = state();
     s.bot_details.tab = Some(Tab::Access);
-    s.bot_details.access_page = access::Page::Computer;
     s.bots[0]["computer_use"] = json!(true);
     let mut rt = Runtime::new(s, view, (820.0, 720.0), Env::new(false, 1.0));
     rt.frame(0.0);
@@ -297,11 +296,15 @@ fn rename_is_bound_to_details_target_not_selected_conversation() {
 fn a_company_that_caps_bots_at_read_only_offers_nothing_higher() {
     let mut s = state();
     s.bot_details.tab = Some(Tab::Access);
-    s.bot_details.access_page = access::Page::Files;
     s.boot["team"] = json!({"company":"gen12345678","user":"tanaka","access":"read_only"});
     let mut rt = Runtime::new(s, view, (820.0, 2200.0), Env::new(false, 1.0));
-    tap(&mut rt, "bot-access-trigger");
-    assert!(rt.find("option0").is_some() && rt.find("option1").is_none());
+    rt.frame(0.0);
+    assert!(rt.find("bot-access-trigger").is_none());
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some(tr("只读").as_str()))
+    );
     let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
     assert!(!texts.contains(&tr("工作区")), "{texts:?}");
 }
@@ -309,7 +312,6 @@ fn a_company_that_caps_bots_at_read_only_offers_nothing_higher() {
 fn full_access_only_dispatches_from_confirmation_with_explicit_bot_intent() {
     let mut s = state();
     s.bot_details.tab = Some(Tab::Access);
-    s.bot_details.access_page = access::Page::Files;
     let mut rt = Runtime::new(s, view, (820.0, 2200.0), Env::new(false, 1.0));
     tap(&mut rt, "bot-access-trigger");
     tap(&mut rt, "option2");
@@ -343,7 +345,6 @@ fn access_selects_stay_aligned_after_choosing_a_long_computer_name() {
     for (size, narrow) in [((1180.0, 800.0), false), ((320.0, 760.0), true)] {
         let mut s = state();
         s.bot_details.tab = Some(Tab::Access);
-        s.bot_details.access_page = access::Page::Node;
         s.bots[0]["backups"] = json!(["claude", "cursor"]);
         s.panel_cache.insert(
             "/computers".into(),
@@ -373,8 +374,7 @@ fn access_selects_stay_aligned_after_choosing_a_long_computer_name() {
             .map(|key| {
                 rt.update(|s, _| {
                     s.bot_details.access_page = match key {
-                        "bot-access-trigger" => access::Page::Files,
-                        "bot-computer-trigger" => access::Page::Node,
+                        "bot-access-trigger" | "bot-computer-trigger" => access::Page::Home,
                         _ => access::Page::Quota,
                     }
                 });
@@ -424,7 +424,6 @@ fn access_selects_stay_aligned_after_choosing_a_long_computer_name() {
 fn a_bot_moves_to_another_desktop_only_after_saying_its_folder_stays() {
     let mut s = state();
     s.bot_details.tab = Some(Tab::Access);
-    s.bot_details.access_page = access::Page::Node;
     s.panel_cache.insert(
         "/computers".into(),
         json!({"computers":[{"id":"mac","name":"这台 Mac"},{"id":"mac-0123456789ab","name":"Studio","online":true}]}),
@@ -459,7 +458,6 @@ fn a_bot_moves_to_another_desktop_only_after_saying_its_folder_stays() {
 fn a_failed_folder_copy_keeps_the_active_node_and_can_retry_its_target() {
     let mut s = state();
     s.bot_details.tab = Some(Tab::Access);
-    s.bot_details.access_page = access::Page::Node;
     s.bots[0]["folder_move"] = json!({
         "status":"failed", "source":null, "target":"mac-studio", "error":"原节点暂时离线"
     });
@@ -492,7 +490,6 @@ fn a_failed_folder_copy_keeps_the_active_node_and_can_retry_its_target() {
 fn in_a_team_only_admins_move_bots_and_a_team_bot_runs_on_an_admins_computer() {
     let mut s = state();
     s.bot_details.tab = Some(Tab::Access);
-    s.bot_details.access_page = access::Page::Node;
     s.boot["team"] = json!({"company": "gen12345678", "user": "tanaka", "admin": false});
     let mut rt = Runtime::new(s, view, (820.0, 2400.0), Env::new(false, 1.0));
     rt.frame(0.0);
@@ -520,11 +517,33 @@ fn in_a_team_only_admins_move_bots_and_a_team_bot_runs_on_an_admins_computer() {
     )));
     // There, its models are that computer's.
     rt.update(|s, _| {
+        s.actions.clear();
+        s.bot_details.confirm = None;
         s.bots[0]["computer"] = json!("mac-0123456789ab");
-        s.bot_details.access_page = access::Page::Quota;
     });
     rt.frame(0.0);
+    assert!(rt.find("bot-open-quota").is_none());
+    tap(&mut rt, "bot-backup-0-trigger");
+    tap(&mut rt, "option0");
+    assert!(rt.state.actions.is_empty());
+    tap(&mut rt, "bot-backup-0-trigger");
+    tap(&mut rt, "option1");
+    assert!(rt.state.actions.iter().filter_map(operation).any(|action|
+        matches!(action, BotAction::SetBackups { bot, backups } if bot == "bot" && backups.len() == 1)));
+    rt.update(|s, _| {
+        s.actions.clear();
+        s.bots[0]["backups"] = json!(["claude"]);
+    });
+    rt.frame(0.0);
+    assert!(rt.find("bot-backup-0-trigger").is_none());
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|el| el.text.as_ref().is_some_and(|t| t.contains("Claude Code")))
+    );
+    tap(&mut rt, "bot-open-quota");
     assert!(rt.find("bot-backup-0-trigger").is_some());
+    assert!(rt.find("bot-backup-1-trigger").is_some());
     assert_eq!(
         rt.state.providers_path(Some("bot")),
         "/providers?bot=bot&computer=mac-0123456789ab"
@@ -534,7 +553,6 @@ fn in_a_team_only_admins_move_bots_and_a_team_bot_runs_on_an_admins_computer() {
 fn execution_node_permission_applies_only_to_a_members_own_personal_bot() {
     let mut s = state();
     s.bot_details.tab = Some(Tab::Access);
-    s.bot_details.access_page = access::Page::Node;
     s.boot["team"] =
         json!({"company":"gen12345678","user":"tanaka","admin":false,"move_personal_bots":true});
     s.bots[0]["computer"] = json!("mac-studio");
@@ -574,7 +592,6 @@ fn execution_node_permission_applies_only_to_a_members_own_personal_bot() {
 fn revoked_personal_bot_can_only_return_its_folder() {
     let mut s = state();
     s.bot_details.tab = Some(Tab::Access);
-    s.bot_details.access_page = access::Page::Node;
     s.boot["team"] =
         json!({"company":"gen12345678","user":"tanaka","admin":false,"move_personal_bots":false});
     s.bots[0]["computer"] = json!("mac-studio");
@@ -805,7 +822,6 @@ fn oversized_github_catalog_can_be_narrowed_to_a_small_selection() {
 fn the_approval_mode_is_no_longer_in_bot_settings() {
     let mut s = state();
     s.bot_details.tab = Some(Tab::Access);
-    s.bot_details.access_page = access::Page::Files;
     s.bots[0]["approval"] = json!("auto");
     let mut rt = Runtime::new(s, view, (820.0, 2400.0), Env::new(false, 1.0));
     rt.frame(0.0);
@@ -911,7 +927,6 @@ fn shared_bot_access_only_lists_its_own_workbench_connectors() {
     workbench_reply.as_object_mut().unwrap().remove("team");
     for (option, expected) in [("option2", Access::Full), ("option0", Access::ReadOnly)] {
         tap(&mut rt, "bot-details-back");
-        tap(&mut rt, "bot-open-files");
         tap(&mut rt, "bot-access-trigger");
         tap(&mut rt, option);
         if expected == Access::Full {
@@ -938,7 +953,6 @@ fn shared_bot_access_only_lists_its_own_workbench_connectors() {
             );
         });
         rt.frame(0.0);
-        tap(&mut rt, "bot-details-back");
         tap(&mut rt, "bot-open-connectors");
         assert!(rt.find("bot-connector-github").is_none());
         assert!(rt.find("bot-open-connections").is_none());
@@ -1204,7 +1218,6 @@ fn a_standing_tool_yes_is_listed_by_app_and_revoked_one_at_a_time() {
 fn computer_permission_and_handover_requests_require_explicit_buttons() {
     let mut s = state();
     s.bot_details.tab = Some(Tab::Access);
-    s.bot_details.access_page = access::Page::Computer;
     s.bots[0]["computer_use"] = json!(true);
     s.panel_cache.insert("/computers".into(),json!({"computers":[{"id":"mac","name":"This Mac","os":"macos","installed":true,"online":true,"control":"bot","permissions":{"accessibility":false,"screen_recording":false}},{"id":"mac-2","name":"iMac","os":"macos","installed":true,"online":true,"control":"bot","owner_only":false,"permissions":{"accessibility":true,"screen_recording":false}},{"id":"mac-3","name":"STUDY-PC","os":"windows","installed":true,"online":true,"screen":true,"control":"bot","owner_only":false},{"id":"mac-4","name":"nas","os":"linux","installed":true,"online":true,"terminal":true,"control":"bot","owner_only":true}]}));
     let mut rt = Runtime::new(s, view, (820.0, 2400.0), Env::new(false, 1.0));
@@ -1877,7 +1890,6 @@ fn bot_backups_gate_vendors_on_work_computer_and_disable_on_company_policy() {
     // 2. Personal bot on primary under company policy disables backups altogether.
     let mut s = state();
     s.bot_details.tab = Some(Tab::Access);
-    s.bot_details.access_page = access::Page::Quota;
     s.bots[0]["provider"] = json!("codex");
     s.bots[0]["backups"] = json!([]);
     s.panel_cache.insert(
@@ -1894,6 +1906,14 @@ fn bot_backups_gate_vendors_on_work_computer_and_disable_on_company_policy() {
     rt.frame(0.0);
     assert!(rt.find("bot-backup-0-trigger").is_none());
     assert!(rt.find("bot-backup-hint").is_none());
+    assert!(rt.find("bot-open-quota").is_none());
+    tap(&mut rt, "bot-cap-trigger");
+    tap(&mut rt, "option0");
+    assert!(rt.state.actions.is_empty());
+    tap(&mut rt, "bot-cap-trigger");
+    tap(&mut rt, "option1");
+    assert!(rt.state.actions.iter().filter_map(operation).any(|action|
+        matches!(action, BotAction::SetDailyTokens { bot, tokens: Some(_) } if bot == "bot")));
 }
 
 #[test]
@@ -2027,7 +2047,6 @@ fn access_overview_uses_effective_limits_and_only_visible_approval_modes() {
     assert!(rt.find("team-approval-files-trigger").is_some());
     assert!(rt.find("team-approval-ssh-trigger").is_some());
     tap(&mut rt, "bot-details-back");
-    tap(&mut rt, "bot-open-files");
     assert!(labels(&rt).contains(&tr("权限上限")));
     assert!(rt.find("team-approval-files-trigger").is_none());
 }
@@ -2060,6 +2079,29 @@ fn narrow_access_returns_to_the_same_row_and_only_retries_a_failed_read() {
 }
 
 #[test]
+fn team_access_reads_nodes_once_on_entry_and_refreshes_after_the_interval() {
+    let mut s = state();
+    s.fixture = false;
+    s.boot["team"] = json!({"admin":true,"user":"owner"});
+    s.bots[0]["team"] = json!({"role":"admin"});
+    let path = crate::model::computers_for(&s.bots[0]);
+    let reads = |s: &State| {
+        s.actions
+            .iter()
+            .filter(|a| matches!(a, Action::ReadPanel(p) if p == &path))
+            .count()
+    };
+    select_tab(&mut s, Tab::Access);
+    assert_eq!(reads(&s), 1);
+    poll(&mut s, &mut Tx::default());
+    assert_eq!(reads(&s), 1);
+    s.actions.clear();
+    s.bot_details.next_poll = Some(Instant::now());
+    poll(&mut s, &mut Tx::default());
+    assert_eq!(reads(&s), 1);
+}
+
+#[test]
 fn access_overview_does_not_poll_hidden_controls() {
     let mut s = state();
     s.fixture = false;
@@ -2069,7 +2111,22 @@ fn access_overview_does_not_poll_hidden_controls() {
     rt.update(|s, tx| {
         poll(s, tx);
     });
+    let actions = rt
+        .state
+        .actions
+        .iter()
+        .filter_map(operation)
+        .collect::<Vec<_>>();
+    assert!(matches!(actions.as_slice(), [BotAction::ReadComputers { bot }] if bot == "bot"));
+    rt.state.actions.clear();
+    rt.update(|s, tx| {
+        s.boot["team"] = json!({"user":"member","admin":false});
+        s.bot_details.reading.clear();
+        s.bot_details.next_poll = None;
+        poll(s, tx);
+    });
     assert!(rt.state.actions.is_empty());
+    rt.state.boot["team"] = Value::Null;
     tap(&mut rt, "bot-open-channels");
     rt.update(|s, tx| {
         poll(s, tx);
@@ -2107,10 +2164,10 @@ fn access_overview_opens_one_section_and_resets_on_bot_switch() {
     let mut rt = Runtime::new(s, view, (820.0, 2400.0), Env::new(false, 1.0));
     rt.frame(0.0);
 
-    assert!(rt.find("bot-open-files").is_some());
+    assert!(rt.find("bot-access-trigger").is_some());
     assert!(rt.find("bot-open-connectors").is_some());
     assert!(rt.find("bot-open-channels").is_some());
-    assert!(rt.find("bot-access-trigger").is_none());
+    assert!(rt.find("bot-open-files").is_none());
     assert!(rt.find("bot-connectors-card").is_none());
     assert!(rt.find("bot-grants-card").is_none());
     assert!(rt.find("bot-channels-card").is_none());
@@ -2124,6 +2181,7 @@ fn access_overview_opens_one_section_and_resets_on_bot_switch() {
     tap(&mut rt, "bot-open-grants");
     assert!(!rt.state.edits.contains_key(crate::view::SELECT_OPEN));
     assert!(rt.find("bot-grants-card").is_some());
+    assert!(rt.find("bot-access-trigger").is_none());
     assert!(rt.find("bot-connectors-card").is_none());
     tap(&mut rt, "bot-details-back");
     tap(&mut rt, "bot-open-connectors");
@@ -2142,7 +2200,7 @@ fn access_overview_opens_one_section_and_resets_on_bot_switch() {
     });
     rt.frame(0.0);
     assert_eq!(rt.state.bot_details.access_page, access::Page::Home);
-    assert!(rt.find("bot-open-files").is_some());
+    assert!(rt.find("bot-access-trigger").is_some());
     assert!(rt.find("bot-open-connectors").is_some());
     assert!(rt.find("bot-channels-card").is_none());
 
@@ -2262,34 +2320,64 @@ fn unified_channels_card_sorts_active_first_and_opens_one_idle_form_at_a_time() 
 }
 
 #[test]
-fn runtime_settings_open_individually_and_rooms_skip_node_and_quota() {
+fn access_overview_only_opens_menus_with_alternatives() {
+    for remote in [false, true] {
+        for (cap, levels) in [("read_only", 1), ("workspace", 2), ("full", 3)] {
+            let mut s = state();
+            s.bot_details.tab = Some(Tab::Access);
+            s.bots[0]["file_access_limit"] = json!(cap);
+            let mut computers = vec![json!({"id":"main"})];
+            if remote {
+                computers.push(json!({"id":"studio","name":"Studio","online":true}));
+            }
+            s.panel_cache
+                .insert("/computers".into(), json!({"computers":computers}));
+            let mut rt = Runtime::new(s, view, (320.0, 760.0), Env::new(false, 1.0));
+            rt.frame(0.0);
+            assert!(rt.find("bot-open-files").is_none());
+            assert!(rt.find("bot-open-node").is_none());
+            assert_eq!(rt.find("bot-computer-trigger").is_some(), remote);
+            assert_eq!(rt.find("bot-access-trigger").is_some(), levels > 1);
+            assert!(rt.find("bot-widgets").is_some());
+            if levels > 1 {
+                tap(&mut rt, "bot-access-trigger");
+                assert_eq!(rt.state.bot_details.access_page, access::Page::Home);
+                assert!(rt.find("option1").is_some());
+                assert_eq!(rt.find("option2").is_some(), levels == 3);
+                tap(&mut rt, "option0");
+                assert!(rt.state.actions.iter().filter_map(operation).any(|a| matches!(
+                    a, BotAction::SetAccess { bot, access: Access::ReadOnly, .. } if bot == "bot"
+                )));
+            }
+        }
+    }
+}
+
+#[test]
+fn access_overview_keeps_grouped_quota_and_skips_runtime_settings_for_rooms() {
     let mut s = state();
     s.bot_details.tab = Some(Tab::Access);
     s.bots[0]["backups"] = json!(["claude"]);
     let mut rt = Runtime::new(s, view, (820.0, 2400.0), Env::new(false, 1.0));
     rt.frame(0.0);
-
-    assert!(rt.find("bot-widgets").is_some());
-    for (open, control) in [
-        ("bot-open-files", "bot-access-trigger"),
-        ("bot-open-node", "bot-computer-trigger"),
-        ("bot-open-quota", "bot-cap-trigger"),
-        ("bot-open-computer", "bot-computer-use"),
-    ] {
-        tap(&mut rt, open);
-        assert!(rt.find(control).is_some(), "{control}");
-        assert!(rt.find("bot-widgets").is_none());
-        assert_eq!(
-            rt.find("bot-backup-0-trigger").is_some(),
-            open == "bot-open-quota"
-        );
-        tap(&mut rt, "bot-details-back");
-    }
+    tap(&mut rt, "bot-computer-use");
+    assert!(rt.state.actions.iter().filter_map(operation).any(
+        |action| matches!(action, BotAction::SetComputerUse { bot, enabled: true } if bot == "bot")
+    ));
+    rt.state.actions.clear();
+    assert!(rt.find("bot-backup-0-trigger").is_none());
+    tap(&mut rt, "bot-open-quota");
+    assert!(rt.find("bot-cap-trigger").is_some());
+    assert!(rt.find("bot-backup-0-trigger").is_some());
+    assert!(rt.find("bot-widgets").is_none());
+    tap(&mut rt, "bot-details-back");
     rt.update(|s, _| s.bots[0]["members"] = json!(["other"]));
     rt.frame(0.0);
-    assert!(rt.find("bot-open-files").is_some());
-    assert!(rt.find("bot-open-node").is_none());
+    assert!(rt.find("bot-access-trigger").is_some());
+    assert!(rt.find("bot-computer-trigger").is_none());
     assert!(rt.find("bot-open-quota").is_none());
+    assert!(rt.find("bot-cap-trigger").is_none());
+    assert!(rt.find("bot-widgets").is_none());
 }
 
 #[test]
