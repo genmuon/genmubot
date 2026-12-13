@@ -625,8 +625,10 @@ pub(crate) fn clear_gmail_preview_cache() {
 }
 
 #[cfg(test)]
-static GMAIL_PREVIEW_PARSES: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    // Only count parses initiated by this test, even during parallel UI runs.
+    static GMAIL_PREVIEW_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 fn gmail_preview_digest(raw: &str, secrets: &[String]) -> [u8; 32] {
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
@@ -660,7 +662,7 @@ fn gmail_preview_cached(action: &Value, request: &Value, secrets: &[String]) -> 
         return hit;
     }
     #[cfg(test)]
-    GMAIL_PREVIEW_PARSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    GMAIL_PREVIEW_PARSES.set(GMAIL_PREVIEW_PARSES.get() + 1);
     let preview = URL_SAFE_NO_PAD
         .decode(raw)
         .or_else(|_| URL_SAFE.decode(raw))
@@ -1810,16 +1812,16 @@ mod cache_tests {
             "action": action.clone()
         })];
 
-        let before = GMAIL_PREVIEW_PARSES.load(std::sync::atomic::Ordering::Relaxed);
+        let before = GMAIL_PREVIEW_PARSES.get();
         let first = dialogue(&entries);
-        let after_first = GMAIL_PREVIEW_PARSES.load(std::sync::atomic::Ordering::Relaxed);
+        let after_first = GMAIL_PREVIEW_PARSES.get();
         assert_eq!(after_first - before, 1, "initial render parses once");
 
         for _ in 0..4 {
             let repeated = dialogue(&entries);
             assert_eq!(repeated, first);
         }
-        let after_repeats = GMAIL_PREVIEW_PARSES.load(std::sync::atomic::Ordering::Relaxed);
+        let after_repeats = GMAIL_PREVIEW_PARSES.get();
         assert_eq!(
             after_repeats, after_first,
             "repeated renders must reuse cached gmail_preview without reparsing"
@@ -1835,7 +1837,7 @@ mod cache_tests {
             }),
         );
         let redacted = dialogue(&with_secret);
-        let after_secret = GMAIL_PREVIEW_PARSES.load(std::sync::atomic::Ordering::Relaxed);
+        let after_secret = GMAIL_PREVIEW_PARSES.get();
         assert_eq!(
             after_secret - after_repeats,
             1,
@@ -1852,7 +1854,7 @@ mod cache_tests {
 
         clear_gmail_preview_cache();
         let _ = dialogue(&with_secret);
-        let after_clear = GMAIL_PREVIEW_PARSES.load(std::sync::atomic::Ordering::Relaxed);
+        let after_clear = GMAIL_PREVIEW_PARSES.get();
         assert_eq!(
             after_clear - after_secret,
             1,
