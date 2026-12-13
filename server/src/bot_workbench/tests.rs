@@ -2315,6 +2315,53 @@ fn tab_list_and_single_title_agree_on_visibility_and_chronology() {
 }
 
 #[test]
+fn late_tab_titles_match_the_first_visible_turn_on_both_sides_of_the_page_boundary() {
+    let (a, _d) = fixture();
+    let c = a.db();
+    // Older unthreaded history, then one short and one long tab. The first
+    // visible message has an earlier timestamp but a higher rowid than "later".
+    c.execute_batch(&format!(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < {page})
+         INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key,created_at)
+           SELECT i,'b','old','completed',i,'0' FROM n;
+         INSERT INTO bot_threads(id,bot_id) VALUES('short','b'),('long','b');
+         INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key,created_at)
+           VALUES('hidden','b','hidden','completed','h','1'),
+                 ('later','b','later','completed','l','3'),
+                 ('first','b','first','completed','f','2'),
+                 ('tie','b','tie','completed','t','2');
+         INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason)
+           VALUES('h','b','h','hidden','{{\"hidden\":true}}','','');
+         INSERT INTO thread_tasks VALUES('hidden','short'),('later','short'),('first','short'),('tie','short');
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i <= {page})
+         INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key,created_at)
+           SELECT 'long'||i,'b','long','completed','long'||i,'4' FROM n;
+         INSERT INTO thread_tasks SELECT id,'long' FROM tasks WHERE id LIKE 'long%';",
+        page = PAGE
+    )).unwrap();
+    for (skip, expected) in [
+        ("", "first"),
+        ("first", "tie"),
+        ("tie", "later"),
+        ("later", ""),
+    ] {
+        if !skip.is_empty() {
+            c.execute("INSERT INTO forgotten_turns VALUES(?1,'b')", [skip])
+                .unwrap();
+        }
+        let tabs = threads::list(&a, &c, "b").unwrap();
+        assert_eq!(tabs.len(), 2);
+        for (id, title) in [("short", expected), ("long", "long")] {
+            assert_eq!(
+                tabs.iter().find(|tab| tab["id"] == id).unwrap()["title"],
+                title
+            );
+            assert_eq!(threads::effective_title(&c, "b", id).unwrap().0, title);
+        }
+    }
+}
+
+#[test]
 fn named_tabs_skip_prompt_reads_and_blank_titles_use_the_visible_prompt() {
     let (a, _d) = fixture();
     let mut c = a.db();

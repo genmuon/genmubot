@@ -11,6 +11,11 @@ Run any test by name with `cargo test <name>`.
 
 | Source | Invariant | How it holds | Test |
 |---|---|---|---|
+| Chat tabs | A short tab after a long history and a tab larger than a page agree with the single-title lookup, even with hidden, forgotten and timestamp-tied messages. | Counterexample | `late_tab_titles_match_the_first_visible_turn_on_both_sides_of_the_page_boundary` |
+| Shared Bot selection | Concurrent connector catalogue reads coalesce only for the same Bot and session. Failures release the pending read without blocking chat dispatch. | Counterexample | `connector_reads_coalesce_only_within_a_bot_and_session_until_reply` |
+| GitHub widgets | Calendar and other unrelated writes preserve both PR views. Each feed tracks its own updates and a due refresh respects the current grants and saved order. | Counterexample and exhaustive grant subsets | `pr_rows_ignore_other_panels_but_follow_each_feed_write`, `github_poll_uses_current_grants_in_saved_order_when_due` |
+| Room mentions | A long candidate list mounts a window of rows and retains membership, ordering, keyboard wrap and selection at both ends. | Counterexample | `long_room_mentions_keep_order_mount_visible_rows_and_wrap` |
+| Sync shutdown | Waiters for shutdown ignore ordinary data updates and observe shutdown regardless of subscription order. | Both orders | `shutdown_waiters_ignore_updates_and_observe_close_before_or_after_waiting` |
 | Database format 14 | A new database and a format 13 database upgraded after backup can both query the queued and forgotten turns by Bot using their indexes. Older databases can still upgrade before workbench tables exist. | Counterexample | `format_14_indexes_queued_and_forgotten_turns_on_creation_and_upgrade`, `format_14_allows_older_databases_missing_workbench_tables` |
 | Desktop rendering | A retained sheet background matches a full redraw, reflects new pixels at unchanged image coordinates and is released when the sheet closes | Exact instance comparison and renderer resource generations | `stationary_sheet_keeps_pixels_but_tracks_live_images_and_foreground` |
 | Desktop lists | In a large roster the last team Bot and subsequent personal Bots stay reachable after folding, unfolding and scrolling | Counterexample | `team_roster_scrolls_inside_the_card_and_keeps_the_following_personal_rows` |

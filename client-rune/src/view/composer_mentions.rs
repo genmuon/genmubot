@@ -4,6 +4,7 @@ use crate::composition::{
 };
 use rune::{Key, KeyEvent, Tx};
 use std::collections::HashSet;
+use std::rc::Rc;
 
 fn selection(s: &State) -> Selection {
     Selection {
@@ -107,13 +108,6 @@ fn choices(s: &State, called: &Trigger) -> Vec<Choice> {
     if let Some(folder) = space_folder(s) {
         return space_choices(s, &called.query, folder);
     }
-    let people = bot["members"].as_array().map(|ids| {
-        s.bots
-            .iter()
-            .filter(|bot| ids.contains(&bot["id"]))
-            .cloned()
-            .collect::<Vec<_>>()
-    });
     let bot_id = &called.scope.conversation.bot;
     let providers = s.catalogue(Some(bot_id));
     let providers =
@@ -129,7 +123,7 @@ fn choices(s: &State, called: &Trigger) -> Vec<Choice> {
         &MentionContext {
             scope: &called.scope,
             bot,
-            people: people.as_deref(),
+            people: bot["members"].is_array().then_some(s.bots.as_slice()),
             providers: values(&providers["providers"]),
             vendors: values(&providers["vendors"]),
             company_models: providers["company"] == true,
@@ -481,39 +475,54 @@ pub(super) fn menu(s: &State, k: &Kit) -> Option<El> {
                 super::empty_note(k, "没有找到")
             }
         });
-    let rows = choices
-        .into_iter()
-        .enumerate()
-        .map(|(index, choice)| {
-            let called = called.clone();
-            let (title, source) = (choice.title.clone(), choice.source.clone());
-            popup_option(
-                k,
-                format!("mention-option-{}", choice.id),
-                &title,
-                index == active,
-                0.0,
-                move |s| choose(s, &called, &choice),
-            )
-            .child(
-                text(title)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .max_lines(1)
-                    .font(font(k, 13.0, 500.0))
-                    .color(k.c.text_base),
-            )
-            .child(
-                text(source)
-                    .max_lines(1)
-                    .min_w(0.0)
-                    .shrink()
-                    .truncate()
-                    .font(font(k, 12.0, 400.0))
-                    .color(k.c.text_muted),
-            )
-        })
-        .collect();
+    let option_key = |choice: &Choice| format!("mention-option-{}", choice.id);
+    let kit = k.clone();
+    let option = move |index, choice: Choice| {
+        let k = &kit;
+        let called = called.clone();
+        let (title, source) = (choice.title.clone(), choice.source.clone());
+        popup_option(
+            k,
+            option_key(&choice),
+            &title,
+            index == active,
+            0.0,
+            move |s| choose(s, &called, &choice),
+        )
+        .child(
+            text(title)
+                .grow(1.0)
+                .min_w(0.0)
+                .max_lines(1)
+                .font(font(k, 13.0, 500.0))
+                .color(k.c.text_base),
+        )
+        .child(
+            text(source)
+                .max_lines(1)
+                .min_w(0.0)
+                .shrink()
+                .truncate()
+                .font(font(k, 12.0, 400.0))
+                .color(k.c.text_muted),
+        )
+    };
+    let rows = if choices.len() as f32 * (ROW + GAP) > MAX_HEIGHT {
+        let choices = Rc::new(choices);
+        let keys = Rc::clone(&choices);
+        vec![super::virtual_column().w_full().gap(GAP).virtual_rows(
+            choices.len(),
+            ROW,
+            move |_, i| Cow::Owned(option_key(&keys[i])),
+            move |_: &State, i| option(i, choices[i].clone()),
+        )]
+    } else {
+        choices
+            .into_iter()
+            .enumerate()
+            .map(|(i, choice)| option(i, choice))
+            .collect()
+    };
     Some(popup_menu(
         s,
         k,
@@ -1462,5 +1471,66 @@ mod tests {
             !handled_empty.get(),
             "Tab must not be swallowed when @ mention list is empty"
         );
+    }
+
+    #[test]
+    fn long_room_mentions_keep_order_mount_visible_rows_and_wrap() {
+        let mut s = test_state();
+        let mut ids: Vec<_> = (0..500).map(|i| format!("b{i}")).collect();
+        s.bots.extend(
+            ids.iter()
+                .enumerate()
+                .map(|(i, id)| json!({"id": id, "name": format!("Member {i}")})),
+        );
+        ids.reverse();
+        ids.push("b0".into());
+        s.bots
+            .push(json!({"id":"outside", "name":"Member outside"}));
+        s.bots.push(json!({"id":"room", "members": ids}));
+        s.selected = Some("room".into());
+        s.composer = rune::TextEdit::new("@member");
+        s.composer.set_caret(7);
+        s.composer.focused = true;
+
+        let rows = choices(&s, &current(&s).unwrap());
+        assert_eq!(rows.len(), 500);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row.id, format!("bot:b{i}"));
+        }
+        let mut rt = rune::Runtime::new(
+            s,
+            |s, _| menu(s, &crate::theme::kit(false)).unwrap_or_else(rune::el),
+            (640., 480.),
+            rune::Env::default(),
+        );
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        let mounted = rt
+            .elements()
+            .iter()
+            .filter_map(|e| e.key.as_deref())
+            .filter(|k| k.starts_with("mention-option-bot:"))
+            .count();
+        eprintln!("Mounted {mounted}/500 room mention options");
+        assert!((1..50).contains(&mounted));
+        assert!(rt.find("mention-option-bot:b0").is_some());
+        let press = |rt: &mut rune::Runtime<State>, nav| {
+            let event = KeyEvent {
+                key: nav,
+                mods: rune::Mods::default(),
+            };
+            rt.update(|s, tx| assert!(key(s, &event, tx)));
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+        };
+        for (nav, id) in [(Key::Up, 499), (Key::Down, 0), (Key::Up, 499)] {
+            press(&mut rt, nav);
+            assert_eq!(rt.state.mention_picker.active, id);
+            assert!(rt.find(&format!("mention-option-bot:b{id}")).is_some());
+        }
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.composer.text, "@Member 499 ");
     }
 }

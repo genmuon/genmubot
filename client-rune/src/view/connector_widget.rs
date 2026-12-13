@@ -372,8 +372,7 @@ pub(super) fn add(s: &mut State, kind: &str) {
 }
 
 /// The authorized choices in the order they were saved.
-fn chosen(s: &State, kind: &str) -> Vec<String> {
-    let names = repositories(s, kind);
+fn chosen(s: &State, kind: &str, names: &[&str]) -> Vec<String> {
     if team(kind) {
         return s
             .panel_cache
@@ -393,15 +392,21 @@ fn chosen(s: &State, kind: &str) -> Vec<String> {
         .collect()
 }
 
-fn repositories<'a>(s: &'a State, kind: &str) -> Vec<&'a str> {
-    let mut names: Vec<&str> = s
-        .panel_cache
-        .get(&at(kind, REPOS))
-        .and_then(Value::as_array)
+fn repository_names(list: &Value) -> impl Iterator<Item = &str> {
+    list.as_array()
         .into_iter()
         .flatten()
         .filter_map(|row| row["name"].as_str())
         .filter(|name| super::repositories::valid_repo(name))
+}
+
+// Only the picker and Bot settings need a sorted list.
+fn repositories<'a>(s: &'a State, kind: &str) -> Vec<&'a str> {
+    let mut names: Vec<_> = s
+        .panel_cache
+        .get(&at(kind, REPOS))
+        .into_iter()
+        .flat_map(repository_names)
         .collect();
     names.sort_unstable();
     names.dedup();
@@ -445,19 +450,22 @@ pub(super) fn updates_path(s: &State, kind: &str) -> Option<String> {
     }
     // Before the repository list is back the PRs are asked for the last choice at once, not
     // after it: the server checks the grant either way.
-    let repos = if s.panel_cache.contains_key(&at(kind, REPOS)) {
-        chosen(s, kind)
+    if let Some(list) = s.panel_cache.get(REPOS) {
+        let picked = chosen(s, kind, &repository_names(list).collect::<Vec<_>>());
+        personal_updates_path(s, &picked)
     } else {
-        s.repositories.chosen.clone()
-    };
+        personal_updates_path(s, &s.repositories.chosen)
+    }
+}
+
+fn personal_updates_path(s: &State, repos: &[String]) -> Option<String> {
     (!repos.is_empty()).then(|| {
         let query: String =
             url::form_urlencoded::byte_serialize(repos.join(",").as_bytes()).collect();
-        let path = match s.repositories.pr_count {
+        match s.repositories.pr_count {
             Some(count) => format!("/project-updates?repos={query}&count={count}"),
             None => format!("/project-updates?repos={query}"),
-        };
-        at(kind, &path)
+        }
     })
 }
 
@@ -820,23 +828,23 @@ fn poll_one(
     if !shown {
         return None;
     }
-    let (path, every, rollover_today) = match app_i {
-        APP_GITHUB => (updates_path(s, kind)?, EVERY, None),
+    let last_read = s.connector_widgets.read_at[app_i][slot]?;
+    let (every, rollover_today) = match app_i {
+        APP_GITHUB => (EVERY, None),
         APP_CALENDAR => {
             let today = chrono::Local::now().date_naive();
             let rollover = s.connector_widgets.calendar_date[slot]
                 .is_some_and(|prev| prev != today)
                 .then_some(today);
-            (calendar_path(s, kind), CALENDAR_EVERY, rollover)
+            (CALENDAR_EVERY, rollover)
         }
         _ => {
             if s.connector_widgets.searched[slot].is_some() {
                 return None;
             }
-            (notion_path(s, kind), NOTION_EVERY, None)
+            (NOTION_EVERY, None)
         }
     };
-    let last_read = s.connector_widgets.read_at[app_i][slot]?;
     let due = if rollover_today.is_some() {
         now
     } else {
@@ -845,6 +853,11 @@ fn poll_one(
     if due > now {
         return Some(due - now);
     }
+    let path = match app_i {
+        APP_GITHUB => updates_path(s, kind)?,
+        APP_CALENDAR => calendar_path(s, kind),
+        _ => notion_path(s, kind),
+    };
     if s.ready && s.connector_widgets.reading.insert(path.clone()) {
         s.connector_widgets.read_at[app_i][slot] = Some(now);
         if let Some(today) = rollover_today {
@@ -1117,10 +1130,13 @@ pub(super) fn cards(s: &State, kind: &str) -> Vec<Value> {
             .get(TEAM_FEED)
             .map(|value| project_cards(&team_projects(value), value, filter, query))
             .unwrap_or_default(),
-        "github" => updates_path(s, kind)
-            .and_then(|path| s.panel_cache.get(&path))
-            .map(|value| project_cards(&chosen(s, kind), value, filter, query))
-            .unwrap_or_default(),
+        "github" => {
+            let picked = chosen(s, kind, &repositories(s, kind));
+            personal_updates_path(s, &picked)
+                .and_then(|path| s.panel_cache.get(&path))
+                .map(|value| project_cards(&picked, value, filter, query))
+                .unwrap_or_default()
+        }
         "calendar" => s
             .panel_cache
             .get(&calendar_path(s, kind))
@@ -1176,7 +1192,11 @@ pub(super) fn repositories_key(s: &State, k: &Kit, id: &str, kind: &'static str)
         &icons::LIST_CHECKS,
         super::widget::header_key_size(s),
         k,
-        !s.ready || (!team(kind) && repositories(s, kind).is_empty()),
+        !s.ready
+            || (!team(kind)
+                && s.panel_cache
+                    .get(REPOS)
+                    .is_none_or(|list| repository_names(list).next().is_none())),
         move |s: &mut State| open_menu(s, kind),
     )
 }
@@ -1288,7 +1308,7 @@ pub(super) fn menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
         }
         return Some(list);
     }
-    let picked = chosen(s, kind);
+    let picked = chosen(s, kind, &names);
     let count = genmubot_client_core::i18n::t(
         "仓库 {0}/{1}",
         &[&picked.len().to_string(), &LIMIT.to_string()],
@@ -1797,7 +1817,7 @@ fn project_stack<'a>(
     value: &Value,
 ) -> std::cell::Ref<'a, Value> {
     let cache = &s.connector_widgets.pr_cards[idx];
-    let revision = s.panel_cache.revision();
+    let revision = s.panel_cache.revision(path);
     let filter = s.connector_widgets.pr_filter[idx];
     let query = s.connector_widgets.pr_query[idx].text.trim();
     let language = genmubot_client_core::i18n::current();
@@ -1810,7 +1830,11 @@ fn project_stack<'a>(
             && c.language == language
             && c.date == date
     }) {
-        let cards = project_cards(picked, value, filter, query);
+        let cards = if path == TEAM_FEED {
+            project_cards(&team_projects(value), value, filter, query)
+        } else {
+            project_cards(picked, value, filter, query)
+        };
         cache.replace(Some(PrCards {
             revision,
             path: path.to_owned(),
@@ -1829,29 +1853,29 @@ fn github(s: &State, k: &Kit, id: &str, kind: &'static str) -> El {
         .gap(10.0)
         .children(stale_banner(s, k, kind))
         .children(dev_overview_strip(s, k, id, kind));
-    if !team(kind) {
-        let list = match reply(s, k, &at(kind, REPOS), kind) {
+    let (path, picked) = if team(kind) {
+        (TEAM_FEED.to_owned(), Vec::new())
+    } else {
+        let list = match reply(s, k, REPOS, kind) {
             Ok(list) => list,
             Err(status) => return page.child(*status),
         };
         if !list.is_array() {
             return page.child(notice::danger(k, tr("无法读取仓库。")));
         }
-        if repositories(s, kind).is_empty() {
+        let names = repository_names(list).collect::<Vec<_>>();
+        if names.is_empty() {
             return page.child(parts(s, k, id, Vec::new(), "还没有已授权的 GitHub 仓库。"));
         }
-    }
-    let Some(path) = updates_path(s, kind) else {
-        return page.child(choose_repos(s, k, kind));
+        let picked = chosen(s, kind, &names);
+        let Some(path) = personal_updates_path(s, &picked) else {
+            return page.child(choose_repos(s, k, kind));
+        };
+        (path, picked)
     };
     let value = match reply(s, k, &path, kind) {
         Ok(value) => value,
         Err(status) => return page.child(*status),
-    };
-    let picked = if team(kind) {
-        team_projects(value)
-    } else {
-        chosen(s, kind)
     };
     let expected = picked.len();
     let stack = project_stack(s, slot(kind), &path, &picked, value);
@@ -1885,7 +1909,7 @@ fn github(s: &State, k: &Kit, id: &str, kind: &'static str) -> El {
 }
 
 fn toggle(s: &mut State, kind: &str, repo: &str) {
-    let mut picked = chosen(s, kind);
+    let mut picked = chosen(s, kind, &repositories(s, kind));
     if let Some(at) = picked.iter().position(|name| name == repo) {
         picked.remove(at);
     } else if picked.len() < LIMIT {
@@ -2595,6 +2619,76 @@ mod tests {
                 .iter()
                 .all(|slot| slot.borrow().is_none())
         );
+    }
+
+    #[test]
+    fn pr_rows_ignore_other_panels_but_follow_each_feed_write() {
+        let mut s = State::default();
+        let picked = ["org/app".to_owned()];
+        let feed = |subject: &str| {
+            json!({"projects":[{"repo":"org/app","status":"ok",
+            "updates":[{"number":7,"subject":subject}]}]})
+        };
+        for (idx, path) in ["personal", TEAM_FEED].into_iter().enumerate() {
+            let render = |s: &State, expected: &str| {
+                let stack = project_stack(s, idx, path, &picked, &s.panel_cache[path]);
+                assert_eq!(stack["c"][0]["c"][0]["c"][0]["p"]["title"], expected);
+                s.connector_widgets.pr_cards[idx]
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .revision
+            };
+            s.panel_cache.insert(path.into(), feed("Initial"));
+            let first = render(&s, "Initial");
+            s.panel_cache.insert(CALENDAR.into(), json!({}));
+            s.panel_cache[CALENDAR]["events"] = json!([]);
+            s.panel_cache.retain(|key, _| key != CALENDAR);
+            assert_eq!(render(&s, "Initial"), first);
+            s.panel_cache.insert(path.into(), feed("Updated"));
+            assert_ne!(render(&s, "Updated"), first);
+            *s.panel_cache.entry(path.into()).or_default() = feed("Edited");
+            render(&s, "Edited");
+            s.panel_cache.remove(path);
+            s.panel_cache.insert(path.into(), feed("Reopened"));
+            render(&s, "Reopened");
+            for (_, value) in &mut s.panel_cache {
+                *value = feed("Bulk edit");
+            }
+            render(&s, "Bulk edit");
+        }
+    }
+
+    #[test]
+    fn github_poll_uses_current_grants_in_saved_order_when_due() {
+        for (grants, expected) in [
+            (json!([]), None),
+            (json!([{"name":"x/a"}]), Some("x%2Fa")),
+            (json!([{"name":"x/b"}]), Some("x%2Fb")),
+            (
+                json!([{"name":"x/a"},{"name":"x/b"},{"name":"x/b"}]),
+                Some("x%2Fb%2Cx%2Fa"),
+            ),
+        ] {
+            let mut s = State {
+                ready: true,
+                ..State::default()
+            };
+            s.repositories.chosen = vec!["x/b".into(), "x/a".into()];
+            s.repositories.pr_count = Some(20);
+            let now = Instant::now();
+            s.connector_widgets.read_at[APP_GITHUB][0] = Some(now);
+            s.connector_widgets.in_view[APP_GITHUB][0] = true;
+            assert_eq!(poll_one(&mut s, "github", now, true, true), Some(EVERY));
+            assert!(s.actions.is_empty());
+            s.panel_cache.insert(REPOS.into(), grants);
+            let paths: HashSet<_> = expected
+                .into_iter()
+                .map(|repos| format!("/project-updates?repos={repos}&count=20"))
+                .collect();
+            poll_one(&mut s, "github", now + EVERY, true, true);
+            assert_eq!(s.connector_widgets.reading, paths);
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@ use crate::{
 };
 use genmubot_client_core::Api;
 use std::{
-    collections::{HashMap, hash_map::DefaultHasher},
+    collections::{HashMap, HashSet, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     sync::{Arc, mpsc},
 };
@@ -17,6 +17,7 @@ pub(super) struct Uploads {
     // Jobs hold a clone from submission until their last write and receipt finish.
     writes: Arc<()>,
     replies: mpsc::Receiver<Event>,
+    catalogues: HashSet<(u32, String)>,
     results: mpsc::Sender<Event>,
 }
 
@@ -35,6 +36,7 @@ impl Uploads {
             jobs,
             writes: Arc::new(()),
             replies,
+            catalogues: HashSet::new(),
             results,
         }
     }
@@ -168,8 +170,13 @@ impl Uploads {
         });
     }
 
-    pub(super) fn drain(&self, mut emit: impl FnMut(Event)) {
+    pub(super) fn drain(&mut self, mut emit: impl FnMut(Event)) {
         for reply in self.replies.try_iter() {
+            if let Event::PanelFor { session, path, .. } = &reply
+                && crate::model::team_connectors_read(path)
+            {
+                self.catalogues.remove(&(*session, path.clone()));
+            }
             emit(reply);
         }
     }
@@ -267,10 +274,21 @@ impl Uploads {
         });
     }
 
-    pub(super) fn read_panel(&self, session: u32, path: String, api: Result<Api, String>) {
+    pub(super) fn read_panel(&mut self, session: u32, path: String, api: Result<Api, String>) {
+        // Selecting a shared Bot and opening Access can request the same catalogue.
+        let catalogue = crate::model::team_connectors_read(&path);
+        if catalogue && !self.catalogues.insert((session, path.clone())) {
+            return;
+        }
         let output = self.results.clone();
         std::thread::spawn(move || {
-            let value = api.and_then(|client| client.get_slow(&path, 30));
+            let value = api.and_then(|client| {
+                if catalogue {
+                    client.get(&path)
+                } else {
+                    client.get_slow(&path, 30)
+                }
+            });
             let _ = output.send(Event::PanelFor {
                 session,
                 path,

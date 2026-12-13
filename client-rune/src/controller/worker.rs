@@ -5760,9 +5760,10 @@ fn retry_request(
 
 /// Panel reads that run off the main worker loop via `Uploads::read_panel`.
 fn async_panel_read(path: &str) -> bool {
-    crate::hooks::default_hooks()
-        .runtime()
-        .is_async_panel_read(path)
+    crate::model::team_connectors_read(path)
+        || crate::hooks::default_hooks()
+            .runtime()
+            .is_async_panel_read(path)
         || crate::view::bot_details::preview::reads(path)
         || matches!(
             path,
@@ -5842,7 +5843,6 @@ fn plain_read(path: &str) -> bool {
         || path.starts_with("/providers?computer=")
         // The computers a team Bot can run on, for an admin.
         || path.starts_with("/computers?bot=")
-        || path.starts_with("/connectors?bot=")
         // Another desktop's limits, on the screen edge's bar.
         || path.starts_with("/usage/limits?computer=")
         // An approval card's letters and folders: plain reads.
@@ -6153,6 +6153,42 @@ mod etag_tests {
 
         // Restore default language so parallel/subsequent tests aren't affected.
         genmubot_client_core::i18n::set_language("zh-CN");
+    }
+
+    #[test]
+    fn connector_reads_coalesce_only_within_a_bot_and_session_until_reply() {
+        let (mut worker, events) = test_worker();
+        // No API: even an immediate failure must come back on the async lane.
+        let reads = [(1, "a"), (1, "b"), (1, "a"), (2, "a")];
+        for _ in 0..2 {
+            for (session, bot) in reads {
+                worker.handle_read_panel(session, format!("/connectors?bot={bot}"));
+            }
+            assert!(events.try_recv().is_err());
+            let mut seen = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while seen.len() < 3 && Instant::now() < deadline {
+                worker.drain_uploads();
+                for reply in events.try_iter() {
+                    let Event::PanelFor {
+                        session,
+                        path,
+                        value: Err(_),
+                    } = reply
+                    else {
+                        panic!("expected a session-scoped catalogue error");
+                    };
+                    seen.push((session, path));
+                }
+                std::thread::yield_now();
+            }
+            seen.sort();
+            assert_eq!(
+                seen,
+                [(1, "a"), (1, "b"), (2, "a")]
+                    .map(|(session, bot)| (session, format!("/connectors?bot={bot}")))
+            );
+        }
     }
 
     #[cfg(unix)]

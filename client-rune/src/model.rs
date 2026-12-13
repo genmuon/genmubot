@@ -59,12 +59,13 @@ fn estimated_json_bytes(value: &Value) -> usize {
     }
 }
 
+// Payload, size, last access and last write. Reading a panel only affects eviction.
+type CachedPanel = (Value, usize, Cell<u64>, u64);
+
 #[derive(Default)]
 pub struct PanelCache {
-    entries: HashMap<String, (Value, usize, Cell<u64>)>,
+    entries: HashMap<String, CachedPanel>,
     tick: Cell<u64>,
-    // Unlike LRU reads, writes invalidate derived widget rows.
-    revision: u64,
     total_bytes: usize,
     bytes_dirty: bool,
 }
@@ -94,8 +95,8 @@ impl PanelCache {
         next
     }
 
-    pub(crate) fn revision(&self) -> u64 {
-        self.revision
+    pub(crate) fn revision(&self, key: &str) -> u64 {
+        self.entries[key].3
     }
 
     fn sync_bytes(&mut self) {
@@ -103,7 +104,7 @@ impl PanelCache {
             return;
         }
         let mut total = 0usize;
-        for (key, (value, bytes, _)) in &mut self.entries {
+        for (key, (value, bytes, _, _)) in &mut self.entries {
             let current = key.len().saturating_add(estimated_json_bytes(value));
             *bytes = current;
             total = total.saturating_add(current);
@@ -121,18 +122,18 @@ impl PanelCache {
                 .entries
                 .iter()
                 .filter(|(k, _)| k.as_str() != protect && !is_hot_panel_key(k))
-                .min_by_key(|(_, (_, _, last_used))| last_used.get())
+                .min_by_key(|(_, (_, _, last_used, _))| last_used.get())
                 .or_else(|| {
                     self.entries
                         .iter()
                         .filter(|(k, _)| k.as_str() != protect)
-                        .min_by_key(|(_, (_, _, last_used))| last_used.get())
+                        .min_by_key(|(_, (_, _, last_used, _))| last_used.get())
                 })
                 .map(|(k, _)| k.clone());
             let Some(victim) = victim else {
                 break;
             };
-            if let Some((_, removed_bytes, _)) = self.entries.remove(&victim) {
+            if let Some((_, removed_bytes, _, _)) = self.entries.remove(&victim) {
                 self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
             }
         }
@@ -142,16 +143,15 @@ impl PanelCache {
         self.sync_bytes();
         let bytes = key.len().saturating_add(estimated_json_bytes(&value));
         let tick = self.next_tick();
-        self.revision = tick;
         let old = self
             .entries
-            .insert(key.clone(), (value, bytes, Cell::new(tick)));
-        if let Some((_, old_bytes, _)) = &old {
+            .insert(key.clone(), (value, bytes, Cell::new(tick), tick));
+        if let Some((_, old_bytes, _, _)) = &old {
             self.total_bytes = self.total_bytes.saturating_sub(*old_bytes);
         }
         self.total_bytes = self.total_bytes.saturating_add(bytes);
         self.evict(&key);
-        old.map(|(value, _, _)| value)
+        old.map(|(value, _, _, _)| value)
     }
 
     pub fn get<Q>(&self, key: &Q) -> Option<&Value>
@@ -159,7 +159,7 @@ impl PanelCache {
         String: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let (value, _, last_used) = self.entries.get(key)?;
+        let (value, _, last_used, _) = self.entries.get(key)?;
         last_used.set(self.next_tick());
         Some(value)
     }
@@ -170,9 +170,9 @@ impl PanelCache {
         Q: Hash + Eq + ?Sized,
     {
         let tick = self.next_tick();
-        let (value, _, last_used) = self.entries.get_mut(key)?;
+        let (value, _, last_used, revision) = self.entries.get_mut(key)?;
         last_used.set(tick);
-        self.revision = tick;
+        *revision = tick;
         self.bytes_dirty = true;
         Some(value)
     }
@@ -190,8 +190,7 @@ impl PanelCache {
         String: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let (value, removed_bytes, _) = self.entries.remove(key)?;
-        self.revision = self.next_tick();
+        let (value, removed_bytes, _, _) = self.entries.remove(key)?;
         if !self.bytes_dirty {
             self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
         }
@@ -199,7 +198,6 @@ impl PanelCache {
     }
 
     pub fn clear(&mut self) {
-        self.revision = self.next_tick();
         self.entries.clear();
         self.total_bytes = 0;
         self.bytes_dirty = false;
@@ -209,7 +207,6 @@ impl PanelCache {
     /// keeping tiny background-essential keys (tray/edge usage and session identity chrome).
     #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
     pub(crate) fn trim_for_background(&mut self) {
-        self.revision = self.next_tick();
         self.entries
             .retain(|key, _| is_background_essential_panel_key(key));
         self.entries.shrink_to_fit();
@@ -228,12 +225,16 @@ impl PanelCache {
 
     pub fn retain<F>(&mut self, mut f: F)
     where
-        F: FnMut(&String, &mut Value) -> bool,
+        F: FnMut(&String, &Value) -> bool,
     {
-        self.revision = self.next_tick();
-        self.entries.retain(|k, (v, _, _)| f(k, v));
-        self.bytes_dirty = true;
         self.sync_bytes();
+        self.entries.retain(|k, (v, bytes, _, _)| {
+            let keep = f(k, v);
+            if !keep {
+                self.total_bytes = self.total_bytes.saturating_sub(*bytes);
+            }
+            keep
+        });
     }
 
     pub fn entry(&mut self, key: String) -> PanelCacheEntry<'_> {
@@ -257,9 +258,7 @@ where
     type Output = Value;
 
     fn index(&self, key: &Q) -> &Self::Output {
-        let (value, _, last_used) = &self.entries[key];
-        last_used.set(self.next_tick());
-        value
+        self.get(key).expect("no entry found for key")
     }
 }
 
@@ -276,26 +275,30 @@ where
 impl<'a> IntoIterator for &'a PanelCache {
     type Item = (&'a String, &'a Value);
     type IntoIter = std::iter::Map<
-        std::collections::hash_map::Iter<'a, String, (Value, usize, Cell<u64>)>,
-        fn((&'a String, &'a (Value, usize, Cell<u64>))) -> (&'a String, &'a Value),
+        std::collections::hash_map::Iter<'a, String, CachedPanel>,
+        fn((&'a String, &'a CachedPanel)) -> (&'a String, &'a Value),
     >;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.entries.iter().map(|(k, (v, _, _))| (k, v))
+        self.entries.iter().map(|(k, (v, _, _, _))| (k, v))
     }
 }
 
 impl<'a> IntoIterator for &'a mut PanelCache {
     type Item = (&'a String, &'a mut Value);
     type IntoIter = std::iter::Map<
-        std::collections::hash_map::IterMut<'a, String, (Value, usize, Cell<u64>)>,
-        fn((&'a String, &'a mut (Value, usize, Cell<u64>))) -> (&'a String, &'a mut Value),
+        std::collections::hash_map::IterMut<'a, String, CachedPanel>,
+        fn((&'a String, &'a mut CachedPanel)) -> (&'a String, &'a mut Value),
     >;
 
     fn into_iter(self) -> Self::IntoIter {
         self.bytes_dirty = true;
-        self.revision = self.next_tick();
-        self.entries.iter_mut().map(|(k, (v, _, _))| (k, v))
+        // A bulk mutable borrow exposes every payload to edits.
+        let revision = self.next_tick();
+        for entry in self.entries.values_mut() {
+            entry.3 = revision;
+        }
+        self.entries.iter_mut().map(|(k, (v, _, _, _))| (k, v))
     }
 }
 
@@ -3739,6 +3742,10 @@ pub fn computers_for(bot: &Value) -> String {
     }
 }
 
+pub(crate) fn team_connectors_read(path: &str) -> bool {
+    path.starts_with("/connectors?bot=")
+}
+
 /// The connector catalogue for a shared Bot comes from its own workbench.
 pub(crate) fn team_connectors_for(bot: &Value) -> Option<String> {
     let id = bot["id"].as_str().filter(|_| bot["team"].is_object())?;
@@ -3976,7 +3983,7 @@ mod panel_cache_tests {
                             let exact: usize = cache
                                 .entries
                                 .iter()
-                                .map(|(k, (v, _, _))| k.len() + estimated_json_bytes(v))
+                                .map(|(k, (v, _, _, _))| k.len() + estimated_json_bytes(v))
                                 .sum();
                             prop_assert_eq!(cache.total_bytes, exact);
                             prop_assert!(cache.contains_key(&key));
