@@ -13,6 +13,7 @@ mod prompts;
 mod resize;
 mod windows;
 pub(crate) use windows::poll_windows;
+pub(super) use windows::shrink_key;
 
 #[cfg(test)]
 pub(crate) fn fixture_detach(s: &mut State, id: &str, tx: &mut rune::Tx) {
@@ -61,6 +62,8 @@ pub(crate) struct DockState {
     visits: HashMap<String, u32>,
     pub(crate) windows: BTreeMap<String, windows::WidgetWindow>,
     restore_pending: bool,
+    /// The native window to expand on the next UI update when navigation has no Tx.
+    expand_pending: Option<String>,
     placement_due: Option<std::time::Instant>,
     pub panel: PanelBox,
     pub feedback: HashMap<String, Feedback>,
@@ -129,6 +132,45 @@ fn market(s: &State) -> bool {
     s.team().is_none()
 }
 
+fn bookmark<'a>(s: &State, item: &'a Value) -> Option<Bookmark<'a>> {
+    let id = item["id"].as_str()?;
+    if id.is_empty() || matches!(id, BOT | SPACE) || !super::connector_widget::visible(s, item) {
+        return None;
+    }
+    let name = super::connector_widget::name(item)
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| dockable(item).then(|| tr("挂件")))?;
+    let mail = item["kind"] == "mail";
+    Some(Bookmark {
+        id,
+        // Signing in names a mailbox after its address; the bookmark says what it is instead.
+        name: if mail && name.contains('@') {
+            tr("邮件")
+        } else {
+            name
+        },
+        // Empty: drawn as the kind's line icon, not a text glyph the system
+        // turns into a colour emoji.
+        emoji: item["emoji"].as_str().unwrap_or(""),
+        mail,
+        brand: super::connector_widget::kind(item).map(super::connector_widget::app),
+        team: Some(item),
+        pinned: item["pinned"] == true,
+    })
+}
+
+fn space_bookmark() -> Bookmark<'static> {
+    Bookmark {
+        id: SPACE,
+        name: tr("资料空间"),
+        emoji: "▤",
+        mail: false,
+        brand: None,
+        team: None,
+        pinned: false,
+    }
+}
+
 fn items(s: &State) -> Vec<Bookmark<'_>> {
     let mut rows = vec![Bookmark {
         id: BOT,
@@ -139,40 +181,8 @@ fn items(s: &State) -> Vec<Bookmark<'_>> {
         team: None,
         pinned: false,
     }];
-    rows.push(Bookmark {
-        id: SPACE,
-        name: tr("资料空间"),
-        emoji: "▤",
-        mail: false,
-        brand: None,
-        team: None,
-        pinned: false,
-    });
-    rows.extend(s.islands.iter().filter_map(|item| {
-        let id = item["id"].as_str()?;
-        if id.is_empty() || matches!(id, BOT | SPACE) || !super::connector_widget::visible(s, item)
-        {
-            return None;
-        }
-        let name = super::connector_widget::name(item)?;
-        let mail = item["kind"] == "mail";
-        Some(Bookmark {
-            id,
-            // Signing in names a mailbox after its address; the bookmark says what it is instead.
-            name: if mail && name.contains('@') {
-                tr("邮件")
-            } else {
-                name
-            },
-            // Empty: drawn as the kind's line icon, not a text glyph the system
-            // turns into a colour emoji.
-            emoji: item["emoji"].as_str().unwrap_or(""),
-            mail,
-            brand: super::connector_widget::kind(item).map(super::connector_widget::app),
-            team: Some(item),
-            pinned: item["pinned"] == true,
-        })
-    }));
+    rows.push(space_bookmark());
+    rows.extend(s.islands.iter().filter_map(|item| bookmark(s, item)));
     rows.sort_by_key(|item| {
         (
             !item.pinned,
@@ -400,9 +410,11 @@ pub(crate) fn requests(s: &State) -> Vec<(String, Request)> {
     if !s.ready {
         return Vec::new();
     }
-    columns(s)
+    s.mail
+        .card
+        .as_deref()
+        .filter(|id| is_shown(s, id))
         .into_iter()
-        .flatten()
         .filter_map(|id| {
             let item = island(s, id).filter(|_| !super::quota::frozen(s, id))?;
             (item["kind"] == "mail")
@@ -437,6 +449,14 @@ pub(super) fn show_workbench(s: &State, id: &str) {
     if !s.fixture && detached(s, id) {
         crate::desktop::return_to_window();
     }
+}
+
+pub(super) fn showing_body(s: &State, id: &str, main_visible: bool) -> bool {
+    !s.island_dock
+        .windows
+        .get(id)
+        .is_some_and(windows::WidgetWindow::compact)
+        && foreground(s, id, main_visible)
 }
 
 pub(super) fn foreground(s: &State, id: &str, main_visible: bool) -> bool {
@@ -658,7 +678,11 @@ pub(crate) fn show(s: &mut State, id: &str) {
         .window(id)
         .filter(|w| !w.is_closed() && windows::allowed(s, id))
     {
-        window.focus();
+        if s.island_dock.windows[id].compact() {
+            s.island_dock.expand_pending = Some(window.key().to_owned());
+        } else {
+            window.focus();
+        }
         return;
     }
     s.island_dock.collapsed = false;
@@ -1046,6 +1070,36 @@ fn move_bookmark(s: &mut State, id: &str, offset: isize) {
     s.island_dock.order = order;
 }
 
+fn bookmark_mark(s: &State, k: &Kit, item: &Bookmark<'_>, size: f32) -> El {
+    match item.id {
+        SPACE => rune::icon(&super::panels::icons::FOLDER, size)
+            .color(k.c.text_base)
+            .group_color(k.c.text_accent),
+        BOT => rune::icon(&super::panels::icons::BOT, size)
+            .color(k.c.text_base)
+            .group_color(k.c.text_accent),
+        _ if super::quota::frozen(s, item.id) => {
+            rune::icon(&icons::SNOWFLAKE, size).color(k.c.text_muted)
+        }
+        _ if item.emoji.is_empty() && item.brand.is_some() => {
+            super::panels::connections::brand_mark_sized(item.brand.unwrap_or_default(), size, k)
+        }
+        _ if item.emoji.is_empty() => rune::icon(
+            if item.mail {
+                &super::panels::icons::MAIL
+            } else {
+                &icons::LAYOUT_DASHBOARD
+            },
+            size,
+        )
+        .color(k.c.text_base)
+        .group_color(k.c.text_accent),
+        _ => text(item.emoji)
+            .font(font(k, size, 400.0))
+            .color(k.c.text_muted),
+    }
+}
+
 pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
     let mut list = if narrow { row() } else { col().items_stretch() }.gap(6.0);
     // Beside an open panel the bookmarks tuck under its edge; with none, they float whole.
@@ -1083,42 +1137,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         } else {
             format!("island-bookmark-{id}")
         };
-        // A bookmark's drawing takes the accent under the pointer.
-        let mark = match item.id {
-            SPACE => rune::icon(
-                &super::panels::icons::FOLDER,
-                if narrow { 16.0 } else { 15.0 },
-            )
-            .color(k.c.text_base)
-            .group_color(k.c.text_accent),
-            BOT => rune::icon(&super::panels::icons::BOT, if narrow { 16.0 } else { 15.0 })
-                .color(k.c.text_base)
-                .group_color(k.c.text_accent),
-            _ if super::quota::frozen(s, item.id) => {
-                rune::icon(&icons::SNOWFLAKE, if narrow { 16.0 } else { 15.0 })
-                    .color(k.c.text_muted)
-            }
-            _ if item.emoji.is_empty() && item.brand.is_some() => {
-                super::panels::connections::brand_mark_sized(
-                    item.brand.unwrap_or_default(),
-                    if narrow { 16.0 } else { 15.0 },
-                    k,
-                )
-            }
-            _ if item.emoji.is_empty() => rune::icon(
-                if item.mail {
-                    &super::panels::icons::MAIL
-                } else {
-                    &icons::LAYOUT_DASHBOARD
-                },
-                if narrow { 16.0 } else { 15.0 },
-            )
-            .color(k.c.text_base)
-            .group_color(k.c.text_accent),
-            _ => text(item.emoji)
-                .font(font(k, 15.0, 400.0))
-                .color(k.c.text_muted),
-        };
+        let mark = bookmark_mark(s, k, &item, if narrow { 16.0 } else { 15.0 });
         let spoken = match item.id {
             BOT => tr("打开 Bot 列表"),
             SPACE => tr("打开资料空间"),
@@ -1162,9 +1181,9 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                 item.team
                     .and_then(|island| super::connector_widget::team_mark(island, k)),
             )
-            .on_press(move |s: &mut State| {
-                if !gesture::ends_drag(s, &open) {
-                    show(s, &open)
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                if !gesture::ends_drag(s, &open, tx) {
+                    show(s, &open);
                 }
             });
         key = crate::theme::focus_ring(k, key, crate::theme::radius::MD);

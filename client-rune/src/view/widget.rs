@@ -718,7 +718,7 @@ pub(crate) fn poll(s: &mut State, now: Instant, main_visible: bool) -> (Option<D
     let mut changed = false;
     let mut soon = |at: Instant| wake = Some(wake.map_or(at, |w| w.min(at)));
     for id in shown {
-        if !super::island_dock::foreground(s, &id, main_visible) {
+        if !super::island_dock::showing_body(s, &id, main_visible) {
             // Keep the VM, but skip missed ticks and defer new code reads until visible.
             if let Some(live) = s.widgets.live.get_mut(&id) {
                 for (_, every, at) in &mut live.timers {
@@ -841,7 +841,7 @@ pub(crate) fn poll(s: &mut State, now: Instant, main_visible: bool) -> (Option<D
     }
     let wanted: Vec<_> = s.widgets.wanted.borrow_mut().drain().collect();
     for (id, run, url) in wanted {
-        if super::island_dock::foreground(s, &id, main_visible)
+        if super::island_dock::showing_body(s, &id, main_visible)
             && current(s, &id, &run)
             && let Some(live) = s.widgets.live.get_mut(&id)
             && live.allows_url(&url)
@@ -1341,7 +1341,7 @@ pub fn pump(s: &mut State, tx: &mut rune::Tx) -> bool {
         .widgets
         .live
         .iter()
-        .any(|(id, live)| live.busy() && super::island_dock::foreground(s, id, visible))
+        .any(|(id, live)| live.busy() && super::island_dock::showing_body(s, id, visible))
         || !s.widgets.saves.is_empty()
         || !s.widgets.jobs.is_empty();
     let wake = match (wake, busy) {

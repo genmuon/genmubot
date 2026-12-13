@@ -1416,6 +1416,83 @@ pub fn glass_radius(s: &crate::model::State) -> f32 {
     }
 }
 
+/// Height of an island and diameter of its folded icon, in points.
+pub(crate) const ISLAND: f32 = 44.0;
+
+/// Whether the bar is the system's Liquid Glass, which bends and tints what is behind the
+/// window: on a Mac, unless the owner chose clay or a plain colour. Rune's own glass reads only
+/// what Rune drew, and other apps' windows aren't that, so Windows keeps the theme's surface.
+pub(crate) fn glassy(s: &crate::model::State) -> bool {
+    cfg!(target_os = "macos") && !matches!(s.glass_mode.as_str(), "clay" | "solid")
+}
+
+/// One surface for desktop widgets, the conversation island and its switcher.
+///
+/// Rune skips `.fill(...)` on elements carrying `.system_material(...)` whenever native materials
+/// are active (macOS), so in `flow` mode the system Liquid Glass sits on the outer shell while
+/// the inner container paints the theme's `sheet` tint (86%–96%, following `glass_tint` and
+/// `glass_colors`) and hairline border. In `solid` and `clay` modes — and on platforms without
+/// native glass — the shell paints directly with the theme's opaque face instead of an
+/// uncomposited `liquid::slot`.
+pub(crate) fn island_surface(
+    key: &'static str,
+    content: El,
+    s: &crate::model::State,
+    k: &Kit,
+    radius: f32,
+    motion: Option<rune::Spring>,
+) -> El {
+    let mut outer = rune::col().key(key).radius(radius);
+    if let Some(spring) = motion {
+        outer = outer.motion(spring);
+    }
+    if s.glass_mode == "clay" {
+        let clay_shadow = parse("#45423f").expect("clay shadow");
+        return outer
+            .fill(rune::Color::WHITE)
+            .border(0.5, k.c.layer_03)
+            .shadow(10.0, 28.0, clay_shadow.alpha(0.07))
+            .shadow(2.0, 0.0, clay_shadow.alpha(0.06))
+            .child(content);
+    }
+    let shadow_far = rune::Shadow {
+        y: 6.0,
+        blur: 18.0,
+        color: rune::Color::BLACK.alpha(if k.dark { 0.45 } else { 0.16 }),
+        ..Default::default()
+    };
+    let shadow_near = rune::Shadow {
+        y: 1.0,
+        blur: 2.0,
+        color: rune::Color::BLACK.alpha(if k.dark { 0.28 } else { 0.08 }),
+        ..Default::default()
+    };
+    if !glassy(s) {
+        return outer
+            .fill(sheet(s, k))
+            .border(0.5, k.c.border_base)
+            .box_shadow(shadow_far)
+            .box_shadow(shadow_near)
+            .child(content);
+    }
+    let tint = (s.glass_tint / 100.0).clamp(0.0, 1.0);
+    let veil_alpha = 0.86 + 0.10 * tint;
+    let face = sheet(s, k).alpha(veil_alpha);
+    let mut veil = content
+        .key(format!("{key}-veil"))
+        .radius(radius)
+        .fill(face)
+        .border(0.5, k.c.border_base);
+    if let Some(spring) = motion {
+        veil = veil.motion(spring);
+    }
+    outer
+        .system_material(rune::SystemMaterial::Glass)
+        .box_shadow(shadow_far)
+        .box_shadow(shadow_near)
+        .child(veil)
+}
+
 /// style.css --gm-glass-scrim behind a dialog, which follows the glass tint.
 pub fn scrim(s: &crate::model::State, k: &Kit) -> Color {
     let tint = (s.glass_tint / 100.0).clamp(0.0, 1.0);

@@ -11,6 +11,8 @@ Run any test by name with `cargo test <name>`.
 
 | Source | Invariant | How it holds | Test |
 |---|---|---|---|
+| Desktop widgets | Switching between icon, island and full window preserves a single widget run and its full frame. Closing either compact form returns the widget to its workbench. | Transitions, save and restore, both close paths | `desktop_forms_share_one_run_and_restore_the_expanded_frame`, `a_compact_widget_docks_on_close_and_never_restores_a_stale_window` |
+| Desktop sheets | Detached Mail and Files open workbench sheets without window-local anchors. HTML follows the open mail card. | Counterexamples | `detached_mail_opens_workbench_cards_without_reusing_local_anchors`, `detached_mail_html_follows_the_open_card`, `detached_space_menus_ignore_window_local_coordinates` |
 | Chat tabs | A short tab after a long history and a tab larger than a page agree with the single-title lookup, even with hidden, forgotten and timestamp-tied messages. | Counterexample | `late_tab_titles_match_the_first_visible_turn_on_both_sides_of_the_page_boundary` |
 | Shared Bot selection | Concurrent connector catalogue reads coalesce only for the same Bot and session. Failures release the pending read without blocking chat dispatch. | Counterexample | `connector_reads_coalesce_only_within_a_bot_and_session_until_reply` |
 | GitHub widgets | Calendar and other unrelated writes preserve both PR views. Each feed tracks its own updates and a due refresh respects the current grants and saved order. | Counterexample and exhaustive grant subsets | `pr_rows_ignore_other_panels_but_follow_each_feed_write`, `github_poll_uses_current_grants_in_saved_order_when_due` |

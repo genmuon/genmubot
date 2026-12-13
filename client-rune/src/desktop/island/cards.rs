@@ -692,7 +692,7 @@ pub(super) fn draw_card(
         ),
     };
 
-    super::surface_shell(
+    crate::theme::island_surface(
         "screen-island-card",
         col()
             .w(width)

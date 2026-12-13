@@ -1461,12 +1461,12 @@ fn the_general_page_has_the_side_usage_bar_and_the_island_switch() {
     );
     assert_eq!(
         label(&rt, "general-screen-island").as_deref(),
-        Some("灵动岛")
+        Some("对话灵动岛")
     );
     assert!(!rt.shows("屏幕边显示用量"));
     // Each switch says what it puts on screen.
     assert!(rt.has_text("在屏幕边缘显示一条可随时查看额度的浮条"));
-    assert!(rt.has_text("在屏幕顶部显示当前对话状态与快捷切换条"));
+    assert!(rt.has_text("在屏幕顶部查看任务和审批通知，切换对话。此设置不影响其他挂件。"));
     assert!(
         rt.has_text("显示代码改动、终端、GitHub PR 面板、SSH 部署与自定义 MCP；不影响权限和审批。")
     );

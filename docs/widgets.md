@@ -6,9 +6,13 @@ A widget is a JS program written by a Bot. The program can only build its interf
 
 On a desktop, drag a widget by its header or bookmark and release outside the main window or at its very edge. Drag the widget header back onto Genmubot to dock it again. Double-click the header to switch in either direction. Use the system title bar to move a window over Genmubot without docking it. On Wayland the compositor controls placement, so use a double-click or the window close button to dock it.
 
+Select **Minimize** in the widget header to leave a round icon on the desktop. Click the icon to see the widget name and its status in an island. Mail shows the unread count, GitHub shows pending reviews and the calendar signals upcoming events. Click the name or the workbench bookmark to restore the full window at its previous size. The island's minimize button returns to the icon. Drag either compact form to move it or drop it back onto the workbench.
+
+All three forms follow normal window stacking. Opening a workbench sheet such as a mail draft brings the workbench forward. The separate **Dynamic Island for chats** stays above ordinary windows on macOS and Windows for switching chats, notifications and approvals. Its setting leaves desktop widgets unchanged.
+
 Closing the main window keeps desktop widgets running. Closing an individual widget window returns it to the workbench. Quit Genmubot to stop all widgets. On Linux, where there is no tray, close the workbench after docking the last widget to quit.
 
-Windows are restored for the same local profile and workbench on the next launch. Turn on **Settings → General → Open at login** to restore them when you sign in to your computer. Each widget keeps its existing data, permissions and script instance when it moves.
+The next launch restores each widget’s last form and placement for the same local profile and workbench. Turn on **Settings → General → Open at login** to restore them when you sign in to your computer. Each widget keeps its existing data, permissions and script instance when it moves.
 
 ## Data directory and matching releases
 

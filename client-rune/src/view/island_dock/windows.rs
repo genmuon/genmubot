@@ -1,5 +1,6 @@
 //! A pane in its own native window keeps the same workbench, widget VM and connector cache.
 use super::*;
+use crate::theme::{ISLAND, island_surface};
 use rune::{SharedWindowSpec, Tx, WindowPlacement};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,7 +22,72 @@ pub(super) fn allowed(s: &State, id: &str) -> bool {
 pub(crate) struct WidgetWindow {
     #[serde(skip)]
     handle: Option<rune::WindowHandle>,
+    #[serde(default)]
+    mode: Mode,
     frame: Option<Frame>,
+    compact: Option<Frame>,
+}
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Mode {
+    #[default]
+    Full,
+    Icon,
+    Island,
+}
+
+impl Mode {
+    fn size(self) -> (f32, f32) {
+        match self {
+            Self::Full => (420.0, 640.0),
+            Self::Icon => (ISLAND, ISLAND),
+            Self::Island => (224.0, ISLAND),
+        }
+    }
+}
+
+impl WidgetWindow {
+    pub(super) fn compact(&self) -> bool {
+        self.mode != Mode::Full
+    }
+
+    fn placement(&self) -> Option<WindowPlacement> {
+        if !self.compact() {
+            return self.frame?.placement();
+        }
+        // Keep the right edge by the minimize button, even when the island changes width.
+        let f = self.compact.or(self.frame)?;
+        let mut p = f.validated()?;
+        let (w, h) = self.mode.size();
+        let size = (
+            (w as f64 * f.scale).round() as u32,
+            (h as f64 * f.scale).round() as u32,
+        );
+        p.position.0 += f.size.0 as i32 - size.0 as i32;
+        p.content_size = size;
+        // Fit a new icon or a widening island. A saved icon may live on a different
+        // display from the full window, so don't pull it back to the latter's screen.
+        if (self.compact.is_none() || self.mode == Mode::Island)
+            && let Some(display) = self.handle.as_ref().and_then(|w| w.display())
+        {
+            let (origin, area) = display.work_area();
+            p.position = fit(p.position, size, origin, area);
+        }
+        Some(p)
+    }
+}
+
+fn fit(
+    (x, y): (i32, i32),
+    (w, h): (u32, u32),
+    (left, top): (i32, i32),
+    (width, height): (u32, u32),
+) -> (i32, i32) {
+    (
+        x.clamp(left, left.saturating_add_unsigned(width.saturating_sub(w))),
+        y.clamp(top, top.saturating_add_unsigned(height.saturating_sub(h))),
+    )
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -32,7 +98,7 @@ struct Frame {
 }
 
 impl Frame {
-    fn placement(self) -> Option<WindowPlacement> {
+    fn validated(self) -> Option<WindowPlacement> {
         let p = WindowPlacement {
             position: self.position,
             content_size: self.size,
@@ -41,11 +107,18 @@ impl Frame {
         };
         let (w, h) = p.logical_content_size();
         ((0.25..=8.0).contains(&self.scale)
-            && (280.0..=16384.0).contains(&w)
-            && (240.0..=16384.0).contains(&h)
+            && (1.0..=16384.0).contains(&w)
+            && (1.0..=16384.0).contains(&h)
             && self.position.0.unsigned_abs() < 1_000_000
             && self.position.1.unsigned_abs() < 1_000_000)
             .then_some(p)
+    }
+
+    fn placement(self) -> Option<WindowPlacement> {
+        self.validated().filter(|p| {
+            let (w, h) = p.logical_content_size();
+            w >= 280.0 && h >= 240.0
+        })
     }
 }
 
@@ -99,6 +172,7 @@ impl DockState {
 
     pub(super) fn close_windows(&mut self) {
         self.restore_pending = false;
+        self.expand_pending = None;
         self.placement_due = None;
         for (_, entry) in std::mem::take(&mut self.windows) {
             if let Some(window) = entry.handle {
@@ -143,6 +217,12 @@ pub(crate) fn poll_windows(s: &mut State, tx: &mut Tx) -> bool {
             s.island_dock.layouts_revision = s.island_dock.layouts_revision.wrapping_add(1);
         }
     }
+    if let Some(key) = s.island_dock.expand_pending.take()
+        && let Some(id) = current(s, Some(&key)).cloned()
+    {
+        change_mode(s, &id, Mode::Full, tx);
+        return true;
+    }
     if !s.island_dock.restore_pending || !s.ready || !s.bots_loaded || s.snapshot_preview {
         return false;
     }
@@ -163,11 +243,18 @@ pub(super) fn open(s: &mut State, id: &str, tx: &mut Tx) {
 }
 
 pub(super) fn tear_off(s: &mut State, id: &str, pointer: Option<(i32, i32)>, tx: &mut Tx) {
-    if !allowed(s, id) || narrow(s) {
+    if !allowed(s, id) {
         return;
     }
     if let Some(window) = s.island_dock.window(id).filter(|w| !w.is_closed()) {
-        tx.focus_window(window.key());
+        if s.island_dock.windows[id].compact() {
+            change_mode(s, id, Mode::Full, tx);
+        } else {
+            tx.focus_window(window.key());
+        }
+        return;
+    }
+    if narrow(s) {
         return;
     }
     spawn(s, id, pointer, tx);
@@ -187,8 +274,21 @@ fn spawn(s: &mut State, id: &str, pointer: Option<(i32, i32)>, tx: &mut Tx) {
     // Never reuse an old window key, even if the next workbench has a pane with the same ID.
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let key = format!("widget-{}", NEXT.fetch_add(1, Ordering::Relaxed));
-    let mut spec = SharedWindowSpec::new(key, title, (420.0, 640.0), view)
-        .min_size((280.0, 240.0))
+    let entry = s.island_dock.windows.entry(id.to_owned()).or_default();
+    let size = entry.mode.size();
+    let mut options = rune::WindowOptions::default();
+    if entry.compact() {
+        // Only the small surface is a window. Do not leave an invisible full-size hit area.
+        options = options
+            .borderless(true)
+            .transparent(true)
+            .resizable(false)
+            .min_size(size)
+            .max_size(size);
+    } else {
+        options = options.min_size((280.0, 240.0));
+    }
+    let mut spec = SharedWindowSpec::new(key, title, size, view)
         .on_placement(placed)
         .on_close(|s: &mut State, tx| {
             if !rune::quitting()
@@ -197,10 +297,12 @@ fn spawn(s: &mut State, id: &str, pointer: Option<(i32, i32)>, tx: &mut Tx) {
                 dock(s, &id);
             }
         });
+    if entry.compact() {
+        spec = spec.macos_window(rune::MacWindowOptions::default().accepts_first_mouse(true));
+    }
     if s.island_dock.restore_pending {
         spec = spec.open_inactive();
     }
-    let entry = s.island_dock.windows.entry(id.to_owned()).or_default();
     if let Some((x, y)) = pointer {
         let scale = crate::desktop::main_placement().map_or(1.0, |p| p.scale);
         #[cfg(target_os = "macos")]
@@ -209,15 +311,52 @@ fn spawn(s: &mut State, id: &str, pointer: Option<(i32, i32)>, tx: &mut Tx) {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            spec = spec.options(rune::WindowOptions::default().position((
+            options = options.position((
                 x.saturating_sub((160.0 * scale) as i32),
                 y.saturating_sub((40.0 * scale) as i32),
-            )));
+            ));
         }
-    } else if let Some(p) = entry.frame.and_then(Frame::placement) {
+    } else if let Some(p) = entry.placement() {
         spec = spec.window_placement(p);
     }
-    entry.handle = Some(tx.open_shared_window(spec));
+    let next = tx.open_shared_window(spec.options(options));
+    if let Some(previous) = entry.handle.replace(next) {
+        // The retired window's close callback cannot dock its replacement.
+        previous.close();
+    }
+}
+
+fn change_mode(s: &mut State, id: &str, mode: Mode, tx: &mut Tx) {
+    if !allowed(s, id) {
+        return;
+    }
+    let Some(entry) = s.island_dock.windows.get_mut(id) else {
+        return;
+    };
+    if entry.mode == mode {
+        return;
+    }
+    // Install the new content and native bounds together. Resizing a transparent shared
+    // surface in place can leave the old viewport drawn and hit-tested until the next focus.
+    entry.mode = mode;
+    spawn(s, id, None, tx);
+    s.island_dock.layouts_revision = s.island_dock.layouts_revision.wrapping_add(1);
+}
+
+pub(in crate::view) fn shrink_key(k: &Kit, key: impl Into<String>) -> El {
+    super::super::icon_key::round_icon_key_tx(
+        key,
+        tr("最小化"),
+        &icons::MINIMIZE2,
+        28.0,
+        k,
+        Default::default(),
+        |s, tx| {
+            if let Some(id) = current(s, tx.window_key()).cloned() {
+                change_mode(s, &id, Mode::Icon, tx);
+            }
+        },
+    )
 }
 
 fn current<'a>(s: &'a State, key: Option<&str>) -> Option<&'a String> {
@@ -239,11 +378,22 @@ fn placed(s: &mut State, p: WindowPlacement, tx: &mut Tx) -> bool {
                 .is_some_and(|h| Some(h.key()) == tx.window_key())
         })
     {
-        entry.frame = Some(Frame {
+        let frame = Frame {
             position: p.position,
             size: p.content_size,
             scale: p.scale,
-        });
+        };
+        if entry.compact() {
+            if frame.validated().is_none() {
+                return false;
+            }
+            entry.compact = Some(frame);
+        } else {
+            if frame.placement().is_none() {
+                return false;
+            }
+            entry.frame = Some(frame);
+        }
         // Keep motion off the preference writer. Explicit quit still saves the latest frame.
         let delay = Duration::from_millis(350);
         s.island_dock.placement_due = Some(Instant::now() + delay);
@@ -293,18 +443,29 @@ fn move_window(w: &rune::WindowHandle, x: f32, y: f32) {
 /// Keep native title-bar movement available for arranging overlapping windows.
 /// Dragging the widget's own header back onto the workbench docks it.
 pub(super) fn drag_header(header: El, id: &str) -> El {
-    let id = id.to_owned();
-    header
-        .cursor(rune::Cursor::Grab)
-        .on_double_press(|s: &mut State, tx: &mut Tx| {
+    movable(
+        header.on_double_press(|s: &mut State, tx: &mut Tx| {
             if let Some(id) = current(s, tx.window_key()).cloned() {
                 dock(s, &id);
             }
-        })
+        }),
+        id,
+    )
+}
+
+fn movable(header: El, id: &str) -> El {
+    let id = id.to_owned();
+    header
+        .cursor(rune::Cursor::Grab)
         .on_drag(move |s: &mut State, drag, tx| {
+            if drag.phase == Phase::Down {
+                s.island_dock.dropped = None;
+            }
             let Some(w) = s
                 .island_dock
-                .window(&id)
+                .windows
+                .get(&id)
+                .and_then(|entry| entry.handle.as_ref())
                 .filter(|w| Some(w.key()) == tx.window_key())
             else {
                 return;
@@ -341,7 +502,10 @@ pub(super) fn drag_header(header: El, id: &str) -> El {
             if drag.data == 1.0 && dx.hypot(dy) < 6.0 {
                 return;
             }
-            drag.data = 2.0;
+            if drag.data != 2.0 {
+                s.island_dock.dropped = Some(id.clone());
+                drag.data = 2.0;
+            }
             if drag.phase == Phase::Up
                 && crate::desktop::main_placement().is_some_and(|p| inside(p, (x, y)))
             {
@@ -358,13 +522,112 @@ fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
         return el();
     };
     let k = crate::theme::with_system(s, cx.system_dark());
+    let entry = &s.island_dock.windows[id];
+    if entry.compact() {
+        return compact_view(s, &k, id, entry.mode);
+    }
     col()
         .key("widget-window")
         .w_full()
         .h_full()
         .fill(k.c.page)
-        .child(widget_pane(s, &k, id))
+        // Keep the system buttons and drag strip separate from every widget's own header.
+        .children(
+            (cfg!(target_os = "macos") && cx.titlebar_inset() > 0.0).then(|| {
+                row()
+                    .key("widget-titlebar")
+                    .w_full()
+                    .h(super::super::TRAFFIC_LIGHT_BOTTOM + 8.0)
+                    .window_drag()
+            }),
+        )
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(widget_pane(s, &k, id)),
+        )
         .children(super::super::widget::overlays_for(s, &k, Some(id)))
+}
+
+fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
+    let Some(item) = (if id == SPACE {
+        Some(space_bookmark())
+    } else {
+        island(s, id).and_then(|item| bookmark(s, item))
+    }) else {
+        return el();
+    };
+    let folded = mode == Mode::Icon;
+    let label = genmubot_client_core::i18n::t(
+        if folded {
+            "以灵动岛显示 {0}"
+        } else {
+            "打开挂件 {0}"
+        },
+        &[&item.name],
+    );
+    let face = row()
+        .key("widget-face")
+        .role("button")
+        .label(label.clone())
+        .help(label)
+        .focusable(true)
+        .hover_group()
+        .hover(crate::theme::hover_fill(k))
+        .press(k.c.pressed)
+        .radius(ISLAND / 2.0)
+        .center_y()
+        .h(ISLAND)
+        .grow(1.0)
+        .min_w(0.0)
+        .child(
+            el().size(ISLAND, ISLAND)
+                .center()
+                .child(bookmark_mark(s, k, &item, 22.0)),
+        )
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            if let Some(id) = current(s, tx.window_key()).cloned()
+                && !gesture::ends_drag(s, &id, tx)
+            {
+                change_mode(s, &id, if folded { Mode::Island } else { Mode::Full }, tx);
+            }
+        });
+    let face = crate::theme::focus_ring(k, face, ISLAND / 2.0);
+    let mut line = row().center_y().size(mode.size().0, ISLAND);
+    if folded {
+        line = line.child(movable(face, id));
+    } else {
+        let face = face
+            .child(
+                text(item.name)
+                    .font(font(k, 14.0, 600.0))
+                    .color(k.c.text_base)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            )
+            .children(
+                item.team
+                    .and_then(|item| super::super::connector_widget::team_mark(item, k)),
+            )
+            .children(shelf_badge(s, id, k))
+            .pr(6.0);
+        line = line
+            .child(movable(face, id))
+            .child(shrink_key(k, "widget-shrink"))
+            .pr(8.0);
+    }
+    // The native window casts the outer shadow. Do not cut a second shadow into a square.
+    col().clip_rounded(ISLAND / 2.0).child(island_surface(
+        "widget-compact",
+        line,
+        s,
+        k,
+        ISLAND / 2.0,
+        None,
+    ))
 }
 
 #[cfg(test)]
@@ -442,6 +705,164 @@ mod tests {
             assert!(rt.state.island_dock.windows.is_empty());
             assert!(rt.find("widget-item").is_some());
             assert_eq!(crate::view::widget::run_scope(&rt.state, "item"), Some(run));
+        }
+    }
+
+    fn press(rt: &mut rune::Runtime<State>, button: &str) {
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let (x, y) = rt
+            .find(button)
+            .unwrap_or_else(|| panic!("missing {button}"));
+        let (width, height) = rt.viewport();
+        assert!(x >= 0.0 && x < width && y >= 0.0 && y < height, "{button}");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+    }
+
+    #[test]
+    fn a_compact_window_fits_the_work_area_at_both_edges() {
+        let fit_island = |x, y| fit((x, y), (448, 88), (-3000, 80), (3000, 1800));
+        assert_eq!(fit_island(-3310, 100), (-3000, 100));
+        assert_eq!(fit_island(-440, 1800), (-448, 1792));
+        assert_eq!(fit_island(-640, 10), (-640, 80));
+        assert_eq!(fit_island(-600, 560), (-600, 560));
+    }
+
+    #[test]
+    fn desktop_forms_share_one_run_and_restore_the_expanded_frame() {
+        let mut rt = runtime();
+        let run = crate::view::widget::run_scope(&rt.state, "item").unwrap();
+        rt.update(|s, tx| open(s, "item", tx));
+        let full = WindowPlacement {
+            position: (-1200, 100),
+            content_size: (1000, 960),
+            scale: 2.0,
+            ..Default::default()
+        };
+        let key = rt.shared_window_keys()[0].to_owned();
+        rt.with_window(&key, |w| {
+            w.update(|s, tx| {
+                placed(s, full, tx);
+            })
+        })
+        .unwrap();
+        for (button, mode) in [
+            ("island-minimize-item", Mode::Icon),
+            ("widget-face", Mode::Island),
+            ("widget-shrink", Mode::Icon),
+            ("widget-face", Mode::Island),
+            ("widget-face", Mode::Full),
+            ("island-minimize-item", Mode::Icon),
+            ("island-bookmark-item", Mode::Full),
+        ] {
+            if button == "island-bookmark-item" {
+                press(&mut rt, button);
+                rt.update(|s, tx| assert!(poll_windows(s, tx)));
+            } else {
+                let key = rt.shared_window_keys()[0].to_owned();
+                rt.with_window(&key, |w| press(w, button)).unwrap();
+            }
+            rt.frame(0.0);
+            assert_eq!(rt.shared_window_keys().len(), 1, "{button}");
+            assert!(rt.find("widget-item").is_none());
+            assert_eq!(
+                crate::view::widget::run_scope(&rt.state, "item").as_ref(),
+                Some(&run)
+            );
+            assert_eq!(
+                super::super::showing_body(&rt.state, "item", false),
+                mode == Mode::Full
+            );
+            let key = rt.shared_window_keys()[0].to_owned();
+            assert_eq!(rt.state.island_dock.windows["item"].mode, mode, "{button}");
+            rt.with_window(&key, |w| {
+                w.frame(0.0);
+                assert_eq!(w.find("widget-item").is_some(), mode == Mode::Full);
+                assert_eq!(w.find("widget-face").is_some(), mode != Mode::Full);
+                if mode != Mode::Full {
+                    let p = w.state.island_dock.windows["item"].placement().unwrap();
+                    assert_eq!(w.viewport(), mode.size());
+                    assert_eq!(p.logical_content_size(), mode.size());
+                    w.update(|s, tx| {
+                        placed(s, p, tx);
+                    });
+                }
+            })
+            .unwrap();
+            let saved = serde_json::to_value(&rt.state.island_dock.windows).unwrap();
+            assert_eq!(saved["item"]["frame"]["size"], json!([1000, 960]));
+            let mut next = runtime();
+            next.update(|s, tx| {
+                s.bots_loaded = true;
+                s.island_dock.restore_windows(&saved);
+                assert!(poll_windows(s, tx));
+            });
+            next.frame(0.0);
+            assert_eq!(next.shared_window_keys().len(), 1);
+            let entry = &next.state.island_dock.windows["item"];
+            assert_eq!(entry.mode, mode);
+            let p = entry.placement().unwrap();
+            assert_eq!(p.position.0 + p.content_size.0 as i32, -200);
+            if mode == Mode::Full {
+                assert_eq!(p.content_size, full.content_size);
+            }
+        }
+    }
+
+    #[test]
+    fn a_drag_never_swallows_an_assistive_press_and_search_restores_the_right_widget() {
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.islands[0]["name"] = Value::Null;
+            open(s, "item", tx);
+            open(s, SPACE, tx);
+        });
+        rt.frame(0.0);
+        let window_key = |s: &State, id| s.island_dock.window(id).unwrap().key().to_owned();
+        let key = window_key(&rt.state, "item");
+        let space = window_key(&rt.state, SPACE);
+        rt.with_window(&key, |w| press(w, "island-minimize-item"))
+            .unwrap();
+        rt.frame(0.0);
+        rt.state.island_dock.dropped = Some("item".into());
+        let key = window_key(&rt.state, "item");
+        rt.with_window(&key, |w| {
+            w.frame(0.0);
+            assert!(w.accessibility_action("widget-face", rune::accesskit::Action::Click, None));
+            w.frame(0.0);
+        })
+        .unwrap();
+        rt.frame(0.0);
+        assert_eq!(rt.state.island_dock.windows["item"].mode, Mode::Island);
+        rt.update(|s, tx| {
+            show(s, "item");
+            assert!(poll_windows(s, tx));
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.island_dock.windows["item"].mode, Mode::Full);
+        assert_eq!(rt.shared_window_keys().len(), 2);
+        assert_eq!(rt.state.island_dock.window(SPACE).unwrap().key(), space);
+    }
+
+    #[test]
+    fn a_compact_widget_docks_on_close_and_never_restores_a_stale_window() {
+        for mode in [Mode::Icon, Mode::Island] {
+            let mut rt = runtime();
+            rt.update(|s, tx| open(s, "item", tx));
+            let key = rt.shared_window_keys()[0].to_owned();
+            rt.with_window(&key, |w| w.update(|s, tx| change_mode(s, "item", mode, tx)))
+                .unwrap();
+            rt.frame(0.0);
+            let new_key = rt.shared_window_keys()[0].to_owned();
+            assert_ne!(key, new_key);
+            assert!(rt.request_close_window(&new_key));
+            rt.frame(0.0);
+            assert!(rt.shared_window_keys().is_empty());
+            assert!(rt.state.island_dock.windows.is_empty());
+            assert!(rt.find("widget-item").is_some());
         }
     }
 

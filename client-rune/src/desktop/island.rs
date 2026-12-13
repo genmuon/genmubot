@@ -11,7 +11,7 @@
 use super::edge::{Look, PressWatch, remember};
 use super::notifications::{Notice, Observer, Preferences, Target};
 use crate::model::{Action, State};
-use crate::theme::{FocusHalo, font, tr};
+use crate::theme::{FocusHalo, ISLAND, font, island_surface, tr};
 use crate::view::icons;
 use rune::{App, AppHandle, Cx, El, OverlayHandle, col, row, text};
 use serde_json::Value;
@@ -36,9 +36,6 @@ const WIN_W: f32 = WIDTH + 2.0 * PAD;
 const EDGE_GAP: f32 = 6.0;
 /// Usable horizontal track inside the full-width overlay window (`WIN_W - 2 * EDGE_GAP`).
 const TRACK: f32 = WIN_W - 2.0 * EDGE_GAP;
-/// The island's own height, the news line it unfolds, a conversation in the switcher's list and
-/// the gap above that list.
-const ISLAND: f32 = 44.0;
 const NEWS: f32 = 36.0;
 const ROW: f32 = 32.0;
 const LIST_FOOTER: f32 = 34.0;
@@ -1210,73 +1207,6 @@ fn tick(island: &mut Island, now: f64, tx: &mut rune::Tx) -> bool {
     changed
 }
 
-/// Theme-matched backdrop for the screen island and its switcher list.
-///
-/// Rune skips `.fill(...)` on elements carrying `.system_material(...)` whenever native materials
-/// are active (macOS), so in `flow` mode the system Liquid Glass sits on the outer shell while
-/// the inner container paints the theme's `sheet` tint (86%–96%, following `glass_tint` and
-/// `glass_colors`) and hairline border. In `solid` and `clay` modes — and on platforms without
-/// native glass — the shell paints directly with the theme's opaque face instead of an
-/// uncomposited `liquid::slot`.
-fn surface_shell(
-    key: &'static str,
-    content: El,
-    s: &State,
-    k: &rune_kit::Kit,
-    radius: f32,
-    motion: Option<rune::Spring>,
-) -> El {
-    let mut outer = col().key(key).radius(radius);
-    if let Some(spring) = motion {
-        outer = outer.motion(spring);
-    }
-    if s.glass_mode == "clay" {
-        let clay_shadow = crate::theme::parse("#45423f").expect("clay shadow");
-        return outer
-            .fill(rune::Color::WHITE)
-            .border(0.5, k.c.layer_03)
-            .shadow(10.0, 28.0, clay_shadow.alpha(0.07))
-            .shadow(2.0, 0.0, clay_shadow.alpha(0.06))
-            .child(content);
-    }
-    let shadow_far = rune::Shadow {
-        y: 6.0,
-        blur: 18.0,
-        color: rune::Color::BLACK.alpha(if k.dark { 0.45 } else { 0.16 }),
-        ..Default::default()
-    };
-    let shadow_near = rune::Shadow {
-        y: 1.0,
-        blur: 2.0,
-        color: rune::Color::BLACK.alpha(if k.dark { 0.28 } else { 0.08 }),
-        ..Default::default()
-    };
-    if s.glass_mode == "solid" || !super::anywhere::glassy(s) {
-        return outer
-            .fill(crate::theme::sheet(s, k))
-            .border(0.5, k.c.border_base)
-            .box_shadow(shadow_far)
-            .box_shadow(shadow_near)
-            .child(content);
-    }
-    let tint = (s.glass_tint / 100.0).clamp(0.0, 1.0);
-    let veil_alpha = 0.86 + 0.10 * tint;
-    let face = crate::theme::sheet(s, k).alpha(veil_alpha);
-    let mut veil = content
-        .key(format!("{key}-veil"))
-        .radius(radius)
-        .fill(face)
-        .border(0.5, k.c.border_base);
-    if let Some(spring) = motion {
-        veil = veil.motion(spring);
-    }
-    outer
-        .system_material(rune::SystemMaterial::Glass)
-        .box_shadow(shadow_far)
-        .box_shadow(shadow_near)
-        .child(veil)
-}
-
 /// The island's end: the service gone or what waits for you, the latter in the warning's own
 /// colours, or a Bot at work as the chat shows one: its dots and what it says it is doing.
 fn status_key(k: &rune_kit::Kit, status: &Status, has_cards: bool, calm: bool) -> El {
@@ -1717,7 +1647,7 @@ fn draw<S: 'static>(view: &State, k: &rune_kit::Kit, shown: &Shown, pose: Pose) 
     };
     // One shape for both: its size springs between the bubble's and the island's, and what
     // it holds is cut to it meanwhile.
-    let pill = surface_shell(
+    let pill = island_surface(
         "screen-island",
         col()
             .clip_rounded(ISLAND / 2.0)
@@ -1766,7 +1696,7 @@ fn draw<S: 'static>(view: &State, k: &rune_kit::Kit, shown: &Shown, pose: Pose) 
     let list = open.then(|| {
         let rows = (0..rows(shown)).map(|i| list_row(k, shown, i, over == Some(i), asking));
         let footer = list_footer(k, shown.can_new_thread);
-        surface_shell(
+        island_surface(
             "screen-island-list",
             col()
                 .role("menu")
@@ -2244,7 +2174,7 @@ mod tests {
         rt.frame(0.0);
         rt.frame(0.1);
         let part = wide(&rt);
-        if super::super::anywhere::glassy(&s) {
+        if crate::theme::glassy(&s) {
             let veil = rt
                 .presented("screen-island-veil")
                 .expect("flow island veil must animate with outer shell")
@@ -2756,7 +2686,7 @@ mod tests {
             rt.frame(0.0);
 
             let elements = rt.elements();
-            if mode == "flow" && super::super::anywhere::glassy(&s) {
+            if mode == "flow" && crate::theme::glassy(&s) {
                 let shell = elements
                     .iter()
                     .find(|e| e.key.as_deref() == Some("screen-island"))

@@ -94,6 +94,38 @@ fn only_detached_widgets_tick_and_read_when_the_workbench_is_hidden() {
     assert_eq!(poll(s, now, false), (next, false));
     assert!(s.widgets.jobs.is_empty());
 
+    // Folded desktop forms keep this run, but neither catch up missed ticks nor
+    // fetch new widget data until the owner opens the body again.
+    let desk_run = run_scope(s, "desk").unwrap();
+    s.islands[1]["data_version"] = "next".into();
+    let mut now = now;
+    for (button, expanded) in [
+        ("island-minimize-desk", false),
+        ("widget-face", false),
+        ("widget-face", true),
+    ] {
+        let key = rt.shared_window_keys()[0].to_owned();
+        rt.with_window(&key, |w| {
+            w.frame(0.0);
+            assert!(w.accessibility_action(button, rune::accesskit::Action::Click, None));
+            w.frame(0.0);
+        })
+        .unwrap();
+        rt.frame(0.0);
+        now += Duration::from_secs(60);
+        let s = &mut rt.state;
+        assert_eq!(run_scope(s, "desk").as_ref(), Some(&desk_run));
+        if expanded {
+            assert_eq!(poll(s, now, false), (next, true));
+            assert_eq!(s.widgets.live["desk"].tree["p"]["value"], "2");
+            assert!(matches!(take_job(s), Job::Data { island, .. } if island == "desk"));
+        } else {
+            assert_eq!(poll(s, now, false), (None, false));
+            assert_eq!(s.widgets.live["desk"].tree["p"]["value"], "1");
+            assert!(s.widgets.jobs.is_empty());
+        }
+    }
+    let s = &mut rt.state;
     s.islands[0]["version"] = "v2".into();
     assert_eq!(poll(s, now, false), (next, false));
     assert!(run_scope(s, "w").is_none());
