@@ -530,6 +530,7 @@ const LIFETIME_SECONDS: i64 = 24 * 3600;
 const RESULT_LIMIT: usize = 64 * 1024;
 const MAIL_DELIVERY: &str = "_mail_delivery";
 const ATTACHED_FILES: &str = "_attached_files";
+const ACCOUNT: &str = "connector_account";
 pub const QUESTION: &str = "question";
 pub const REQUEST_PREFIX: &str = "action:";
 
@@ -1197,6 +1198,7 @@ fn row_raw(a: &App, r: &rusqlite::Row) -> rusqlite::Result<Value> {
     let attached = request
         .as_object_mut()
         .and_then(|request| request.remove(ATTACHED_FILES));
+    let account = request.as_object_mut().and_then(|r| r.remove(ACCOUNT));
     if mail_delivery(
         &connector,
         request["method"].as_str().unwrap_or_default(),
@@ -1236,6 +1238,9 @@ fn row_raw(a: &App, r: &rusqlite::Row) -> rusqlite::Result<Value> {
     }
     if let Some(attached) = attached {
         action[ATTACHED_FILES] = attached;
+    }
+    if let Some(account) = account {
+        action[ACCOUNT] = account;
     }
     if a.tool_provider.connector_id() == Some(connector.as_str()) {
         if let Some(fields) = request["path"]
@@ -1355,15 +1360,22 @@ fn ownership(a: &crate::App, c: &Connection, action: &mut Value) -> rusqlite::Re
     Ok(())
 }
 /// The request as the table keeps it, and the hash a decision has to name.
-fn stored_with_files(request: &ConnectorRequest, attached: Option<&Value>) -> (String, String) {
+fn stored_with_files(
+    request: &ConnectorRequest,
+    attached: Option<&Value>,
+    account: Option<&str>,
+) -> (String, String) {
     let mail_current = mail_delivery(&request.connector, &request.method, &request.path)
         && request
             .body
             .as_ref()
             .is_some_and(|body| ["forward", "files"].iter().any(|key| !body[*key].is_null()));
     let has_attached = attached.is_some_and(|v| v.as_object().is_some_and(|m| !m.is_empty()));
-    let text = if mail_current || has_attached {
+    let text = if mail_current || has_attached || account.is_some() {
         let mut stored = serde_json::to_value(request).expect("Request serializes");
+        if let Some(account) = account {
+            stored[ACCOUNT] = json!(account);
+        }
         if mail_current {
             stored[MAIL_DELIVERY] = json!(true);
         }
@@ -1416,7 +1428,8 @@ fn create_record(
         }
         Value::Object(map)
     });
-    let (text, hash) = stored_with_files(request, attached.as_ref());
+    let account = a.connectors.approval_account(&request.connector);
+    let (text, hash) = stored_with_files(request, attached.as_ref(), account.as_deref());
     let id = Uuid::new_v4().to_string();
     c.execute(
         "INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,expires_at) VALUES(?1,?2,?3,?4,?5,?6,'pending',?7)",

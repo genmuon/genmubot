@@ -3502,13 +3502,46 @@ pub async fn settle_turn(
 /// A standing yes was given with one account signed in. A new key or a new sign-in may be another
 /// account's, so each of them starts from asking again, as a disconnect does.
 pub fn forget_grants(a: &App, connector: &str) -> rusqlite::Result<()> {
-    a.db.lock()
-        .unwrap()
-        .execute(
-            "DELETE FROM connector_grants WHERE connector=?1",
-            [connector],
-        )
-        .map(drop)
+    // Replacing one shared login changes the identity behind all of its services.
+    let services = json!(a.connectors.login_services(connector)).to_string();
+    let c = a.db();
+    let tx = c.unchecked_transaction()?;
+    tx.execute(
+        "DELETE FROM connector_grants WHERE connector IN (SELECT value FROM json_each(?1))",
+        [&services],
+    )?;
+    let pending = {
+        let mut q = tx.prepare(
+            "SELECT id,task_id,bot_id FROM connector_actions
+             WHERE status='pending' AND connector IN (SELECT value FROM json_each(?1))",
+        )?;
+        let rows = q.query_map([&services], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (id, task, _) in &pending {
+        approvals::cancel_action(&tx, task, id)?;
+    }
+    tx.commit()?;
+    drop(c);
+    if !pending.is_empty() {
+        a.sync.bump_waiting();
+        a.sync.bump_bots();
+        for bot in pending
+            .into_iter()
+            .map(|(_, _, bot)| bot)
+            .collect::<std::collections::HashSet<_>>()
+        {
+            a.sync.bump_chat(&bot);
+            bot_workbench::drain(a, &bot);
+        }
+    }
+    Ok(())
 }
 /// Saving proves nothing, so anything complete enough to try is tried straight away.
 async fn save_connector(

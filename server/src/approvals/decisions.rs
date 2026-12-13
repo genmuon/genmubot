@@ -393,7 +393,8 @@ fn record(
         }
         // The same turn may repeat a tool call if its answer was lost. Keep the original
         // decision and result for those exact operation details, including a refusal.
-        let (_, hash) = stored_with_files(request, None);
+        let account = a.connectors.approval_account(&request.connector);
+        let (_, hash) = stored_with_files(request, None, account.as_deref());
         let existing: Option<(String, String, Option<String>)> = tx
             .query_row(
                 "SELECT id,status,result FROM connector_actions
@@ -706,7 +707,7 @@ fn revise(
     if request.connector == mail::CONNECTOR {
         mail::gate(a, &tx, &a.connectors.store, &bot, &request).map_err(bad)?;
     }
-    let (text, hash) = stored_with_files(&request, attached.as_ref());
+    let (text, hash) = stored_with_files(&request, attached.as_ref(), action[ACCOUNT].as_str());
     tx.execute(
         "UPDATE connector_actions SET request=?2,payload_hash=?3 WHERE id=?1",
         params![id, text, hash],
@@ -1089,6 +1090,10 @@ async fn execute_action(
     let deployment = request.connector == bot_tools::deployment::CONNECTOR;
     let invitation = request.connector == rooms::INVITATION;
     let may_run = || {
+        if action[ACCOUNT].as_str() != a.connectors.approval_account(&request.connector).as_deref()
+        {
+            return Err("The connected account changed. Request a new approval.".into());
+        }
         bot_tools::team_custom_context(&a, task, &request.connector)?;
         let access = crate::actor_file_access(&a, &bot, task).map_err(|error| error.1)?;
         if access == runner::Access::ReadOnly

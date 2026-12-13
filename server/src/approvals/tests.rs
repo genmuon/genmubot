@@ -486,6 +486,74 @@ async fn rejection_is_final_noted_in_chat_and_starts_nothing() {
     assert_eq!(pending_count(&c, "b").unwrap(), 0);
 }
 #[tokio::test]
+async fn a_card_pins_the_verified_account_and_replacing_a_login_retires_only_its_cards() {
+    let a = fixture();
+    let signed_in = |owner: &str| {
+        a.connectors
+            .store
+            .update("gmail", |entry| {
+                entry.verified_at = Some("2026-01-01T00:00:00Z".into());
+                entry.account = Some(owner.to_owned());
+            })
+            .unwrap()
+    };
+    signed_in("first@example.invalid");
+    let first = make(&a);
+    assert_eq!(first[ACCOUNT], "first@example.invalid");
+    assert_eq!(first["request"], serde_json::to_value(request()).unwrap());
+    signed_in("next@example.invalid");
+    let next = make(&a);
+    assert_ne!(first["payload_hash"], next["payload_hash"]);
+    let id = first["id"].as_str().unwrap();
+    let decision = |card: &Value| {
+        Json(Decision {
+            payload_hash: card["payload_hash"].as_str().unwrap().to_owned(),
+            always: false,
+            thread: false,
+            allow_ssh_command: false,
+        })
+    };
+    let old = get(&a, &a.db(), id).unwrap();
+    assert_eq!(old[ACCOUNT], first[ACCOUNT]);
+    assert!(matches!(
+        approve(State(a.clone()), Path(id.to_owned()), decision(&next)).await,
+        Err(ApiError(StatusCode::CONFLICT, _))
+    ));
+    let refused = approve(State(a.clone()), Path(id.to_owned()), decision(&first))
+        .await
+        .unwrap();
+    assert_eq!(refused["status"], "failed");
+    assert!(refused["result"].to_string().contains("account changed"));
+    let card = |service: &str| {
+        create(
+            &a,
+            &a.db(),
+            "b",
+            "t",
+            &ConnectorRequest {
+                connector: service.into(),
+                ..request()
+            },
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let calendar = card("calendar");
+    let unrelated = card("github");
+    crate::forget_grants(&a, "gmail").unwrap();
+    let c = a.db();
+    for (id, status) in [
+        (id, "failed"),
+        (next["id"].as_str().unwrap(), "cancelled"),
+        (calendar.as_str(), "cancelled"),
+        (unrelated.as_str(), "pending"),
+    ] {
+        assert_eq!(get(&a, &c, id).unwrap()["status"], status);
+    }
+}
+#[tokio::test]
 async fn approval_runs_the_stored_request_once_and_reports_back() {
     let a = fixture();
     let action = make(&a);

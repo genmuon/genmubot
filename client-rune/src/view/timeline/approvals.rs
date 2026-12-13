@@ -734,6 +734,11 @@ pub(super) fn details(s: &State, action: &Value, k: &Kit) -> Parts {
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| connector(s, id));
     let mut rows = DetailRows::new(k);
+    rows.opt_dot(
+        "approval-account",
+        "账号",
+        value(action, "connector_account"),
+    );
     if id == COMPANY_SPACE {
         let change = &request["body"];
         let operation = match path {
@@ -2779,6 +2784,7 @@ mod tests {
     #[test]
     fn a_gmail_send_keeps_the_actual_account_place_and_query() {
         let mut rt = runtime(json!({"id":"a","connector":"gmail","status":"pending",
+            "connector_account":"owner@example.invalid",
             "payload_hash":"original-hash",
             "gmail_preview":decoded("To: to@example.invalid\r\nSubject: 周五聚餐\r\n\r\n七点见\r\n"),
             "request":{"method":"POST","path":"/users/sender@example.invalid/messages/send",
@@ -2787,6 +2793,7 @@ mod tests {
         let card = words(&rt, "action-a");
         for said in [
             "发邮件",
+            "账号 · owner@example.invalid",
             "周五聚餐",
             "七点见",
             "位置",

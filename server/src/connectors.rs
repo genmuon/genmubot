@@ -548,6 +548,29 @@ impl Hub {
     pub fn display_name(&self, id: &str) -> Option<&'static str> {
         self.connector(id).ok().map(|connector| connector.name)
     }
+    /// Only use a service's verified display identity. Tool and vault counts are not identities.
+    pub(crate) fn approval_account(&self, id: &str) -> Option<String> {
+        let service = self.connector(id).ok()?;
+        if matches!(service.auth, Auth::Mcp | Auth::OnePassword) {
+            return None;
+        }
+        self.store.with_entry(id, |entry| {
+            let name = entry.filter(|e| verified(e))?.account.as_deref()?.trim();
+            (!name.is_empty() && name != service.name && !name.chars().any(char::is_control))
+                .then(|| name.to_owned())
+        })
+    }
+
+    pub(crate) fn login_services(&self, id: &str) -> Vec<String> {
+        let Ok(service) = self.connector(id) else {
+            return vec![id.to_owned()];
+        };
+        self.all()
+            .into_iter()
+            .filter(|member| member.vault == service.vault)
+            .map(|member| member.id.to_owned())
+            .collect()
+    }
     fn register(&self, id: &str, name: &str, url: Option<&str>) -> &'static Connector {
         let c = register(id, name, url);
         self.added.write().unwrap().insert(c.id, c);

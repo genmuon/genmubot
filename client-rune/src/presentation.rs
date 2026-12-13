@@ -701,6 +701,7 @@ fn safe_action(action: &Value, secrets: &[String]) -> Value {
             "initiator",
             "admin_only",
             "connector_name",
+            "connector_account",
             "standing",
             "can_decide",
             "can_keep_grant",
