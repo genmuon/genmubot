@@ -194,27 +194,7 @@ pub fn workbench(poll: fn(&mut State, f64, &mut Tx) -> bool) -> AppSpec<State> {
             ("composer-mentions", fixtures::composer_mentions),
             ("selection-window", fixtures::selection_window),
             ("selection-bar", fixtures::selection_bar),
-            ("chat-island-out", fixtures::chat_island_out),
             ("chat-dev-corner", fixtures::chat_dev_corner),
-            ("screen-island", |s| fixtures::screen_island(s, "news")),
-            ("screen-island-idle", |s| fixtures::screen_island(s, "idle")),
-            ("screen-island-open", |s| fixtures::screen_island(s, "open")),
-            ("screen-island-working", |s| {
-                fixtures::screen_island(s, "working")
-            }),
-            ("screen-island-waiting", |s| {
-                fixtures::screen_island(s, "waiting")
-            }),
-            ("screen-island-question", |s| {
-                fixtures::screen_island(s, "question")
-            }),
-            ("screen-island-approval", |s| {
-                fixtures::screen_island(s, "approval")
-            }),
-            ("screen-island-list", |s| fixtures::screen_island(s, "list")),
-            ("screen-island-delete", |s| {
-                fixtures::screen_island(s, "delete")
-            }),
             ("connections", fixtures::connections),
             ("connections-team", fixtures::connections_team),
             ("skills", |s| fixtures::skills(s, "")),

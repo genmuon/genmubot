@@ -2488,7 +2488,7 @@ mod tests {
             rt.frame(0.0);
             rt.settle_all();
             rt.frame(0.0);
-            for key in ["sidebar-search", "space-minimize", "chat-title"] {
+            for key in ["sidebar-search", "space-minimize", "chat-heading"] {
                 let ([_, y, ..], _) = rt.presented(key).unwrap();
                 assert!(y >= top + height, "{key} at {ui_size}%: {y}");
             }
@@ -2524,8 +2524,9 @@ mod tests {
             rt.frame(0.0);
             let ([_, y, ..], _) = rt.presented(key).unwrap();
             assert!(y >= top + height, "{key} top: {y}");
-            let ([_, y, ..], _) = rt.presented("chat-title").unwrap();
-            assert!(y >= top + height, "chat-title top: {y}");
+            let ([x, y, ..], _) = rt.presented("chat-heading").unwrap();
+            // The restored picker can share the Mac title bar to the right of the traffic lights.
+            assert!(y >= top + height || x > 100.0, "chat-heading at {x}, {y}");
             let (x, y) = rt.find(key).unwrap();
             rt.pointer_down(x, y);
             rt.pointer_up(x, y);

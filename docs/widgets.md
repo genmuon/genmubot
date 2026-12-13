@@ -8,7 +8,7 @@ On a desktop, drag a widget by its header or bookmark and release outside the ma
 
 Select **Minimize** in the widget header to leave a round icon on the desktop. Click the icon to see the widget name and its status in an island. Mail shows the unread count, GitHub shows pending reviews and the calendar signals upcoming events. Click the name or the workbench bookmark to restore the full window at its previous size. The island's minimize button returns to the icon. Drag either compact form to move it or drop it back onto the workbench.
 
-All three forms follow normal window stacking. Opening a workbench sheet such as a mail draft brings the workbench forward. The separate **Dynamic Island for chats** stays above ordinary windows on macOS and Windows for switching chats, notifications and approvals. Its setting leaves desktop widgets unchanged.
+All three forms follow normal window stacking. Opening a workbench sheet such as a mail draft brings the workbench forward. Use the Bot sidebar to switch chats and find pending questions or approvals. When the sidebar is hidden, the chat switcher moves to the toolbar. Background alerts use system notifications.
 
 Closing the main window keeps desktop widgets running. Closing an individual widget window returns it to the workbench. Quit Genmubot to stop all widgets. On Linux, where there is no tray, close the workbench after docking the last widget to quit.
 

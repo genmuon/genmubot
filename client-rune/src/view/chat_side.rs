@@ -3,8 +3,7 @@
 //! settings (view/bot_details.rs), each opening in the panel, its Space holding the chat's
 //! files; then what waits on the owner, and the task list the Bot is on (else the last it
 //! finished). A chat without those settings lists its files here instead. Opened from the
-//! chat's title bar, the Bot's name there and its face by a message; not on a phone, whose
-//! settings are a sheet.
+//! toolbar or a Bot avatar in a message. Phones use a settings sheet.
 use super::*;
 use crate::presentation::Step;
 use std::collections::HashSet;
@@ -245,31 +244,18 @@ pub(super) fn documents(s: &State) -> Vec<String> {
 
 /// What waits on the owner, newest first: the question the Bot asked, or what it asked to do.
 fn waiting_entries(s: &State) -> Vec<(Option<i64>, String)> {
-    use super::timeline::approvals::{connector, doing};
     s.messages
         .iter()
         .rev()
         .filter(|m| matches!(m["role"].as_str(), Some("approval" | "question")))
-        .filter(|m| m["action"]["status"] == "pending")
+        .filter(|m| {
+            m["action"]["status"] == "pending" && super::sidebar::needs_decision(&m["action"])
+        })
         .map(|m| {
-            let entry_id = crate::model::message_entry_id(m);
-            let request = &m["action"]["request"];
-            let label = if m["role"] == "question" {
-                request["body"]["questions"][0]["question"]
-                    .as_str()
-                    .filter(|q| !q.trim().is_empty())
-                    .map_or_else(|| tr("向你提问"), str::to_owned)
-            } else {
-                format!(
-                    "{} · {}",
-                    connector(s, m["action"]["connector"].as_str().unwrap_or("")),
-                    doing(
-                        request["method"].as_str().unwrap_or(""),
-                        request["path"].as_str().unwrap_or("")
-                    )
-                )
-            };
-            (entry_id, label)
+            (
+                crate::model::message_entry_id(m),
+                super::sidebar::tray_action_summary(s, &m["action"]),
+            )
         })
         .collect()
 }
@@ -359,11 +345,24 @@ fn named(k: &Kit, key: String, name: String, press: impl Fn(&mut State) + 'stati
     super::list_row::states(k, e, false)
 }
 
+pub(super) fn jump_to_waiting(s: &mut State, bot: &str, entry_id: i64) {
+    super::stage::close(s);
+    if is_overlay_sheet(s) {
+        close(s);
+    }
+    s.follow_search_hit(&crate::model::SearchHit {
+        entry_id,
+        bot_id: bot.to_owned(),
+        text: String::new(),
+        from: "bot".into(),
+        thread: s.thread.clone(),
+    });
+}
+
 fn ask(s: &State, k: &Kit, i: usize, entry_id: Option<i64>, what: String) -> El {
     let key = format!("chat-side-waiting-{i}");
     if let (Some(entry_id), Some(bot_id)) = (entry_id, s.selected.as_deref()) {
         let hit_bot = bot_id.to_owned();
-        let hit_text = what.clone();
         return super::list_row::states(
             k,
             row()
@@ -383,19 +382,7 @@ fn ask(s: &State, k: &Kit, i: usize, entry_id: Option<i64>, what: String) -> El 
                         .min_w(0.0)
                         .grow(1.0),
                 )
-                .on_press(move |s: &mut State| {
-                    super::stage::close(s);
-                    if is_overlay_sheet(s) {
-                        close(s);
-                    }
-                    s.follow_search_hit(&crate::model::SearchHit {
-                        entry_id,
-                        bot_id: hit_bot.clone(),
-                        text: hit_text.clone(),
-                        from: "bot".into(),
-                        thread: s.thread.clone(),
-                    });
-                }),
+                .on_press(move |s: &mut State| jump_to_waiting(s, &hit_bot, entry_id)),
             false,
         );
     }
@@ -1596,6 +1583,16 @@ mod tests {
         assert!(asked[0].contains(" · "));
         s.messages.push(json!({"role":"question","action":{"status":"pending","connector":"question","request":{"body":{"questions":[{"question":"用哪个邮箱发？"}]}}}}));
         assert_eq!(waiting(&s)[0], "用哪个邮箱发？");
+        s.messages.push(
+            json!({"role":"question","action":{"status":"pending","connector":"question",
+            "request":{"body":{"questions":[{"secret":true,"question":"private prompt"}]}}}}),
+        );
+        s.messages
+            .push(json!({"role":"approval","action":{"status":"pending","can_decide":false}}));
+        s.messages
+            .push(json!({"role":"approval","action":{"status":"pending","expires_at":1}}));
+        assert_eq!(waiting(&s).len(), 3);
+        assert_eq!(waiting(&s)[0], tr("安全输入"));
         // A list being worked on comes before the one finished.
         s.thinking = vec![("t2".into(), String::new(), String::new())];
         s.plans.insert(

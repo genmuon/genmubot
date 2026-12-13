@@ -5674,8 +5674,7 @@ fn close_thread(
     chat: &Chat,
     mut removed: impl FnMut(String, Result<Value, String>),
 ) -> Result<(), String> {
-    // A confirmed close names its own conversation (the screen-top island's list closes ones
-    // that are not open); an unconfirmed one is only ever the tab still open.
+    // A confirmed close names its own conversation. An unsaved draft must still be open.
     if bot != Some(target.bot.as_str())
         || target.thread.is_empty()
         || (!confirmed && thread != Some(target.thread.as_str()))

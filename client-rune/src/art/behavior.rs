@@ -190,11 +190,6 @@ impl Track {
         }
         self.sleeping.replace(p.zzz) != p.zzz
     }
-
-    #[cfg(test)]
-    pub(crate) fn is_visible(&self) -> bool {
-        self.visible.get()
-    }
 }
 
 #[derive(Default)]
@@ -363,8 +358,8 @@ impl Characters {
         scene.next = None;
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows", test))]
-    pub(crate) fn poke_control(&self, control: &str) {
+    #[cfg(test)]
+    fn poke_control(&self, control: &str) {
         let mut scene = self.scene.borrow_mut();
         let now = scene.clock;
         let suffix = format!(":{control}");
@@ -400,38 +395,15 @@ impl Characters {
         self.scene.borrow().arrival.clone()
     }
 
-    #[cfg(test)]
-    pub(crate) fn track_for_test(&self, control: &str) -> Option<Rc<Track>> {
-        let suffix = format!(":{control}");
-        self.scene
-            .borrow()
-            .tracks
-            .iter()
-            .find(|(key, _)| {
-                key.rsplit_once(':')
-                    .is_some_and(|(identity, _)| identity.ends_with(&suffix))
-            })
-            .map(|(_, track)| track.clone())
-    }
-
     pub(super) fn poll(&self, wall: f64, visible: bool, tx: &mut Tx) -> bool {
-        self.poll_in::<State>(wall, visible, tx)
-    }
-
-    pub(super) fn poll_in<S: 'static>(&self, wall: f64, visible: bool, tx: &mut Tx) -> bool {
-        let (changed, wake) = self.poll_in_with_wake::<S>(wall, visible, tx);
+        let (changed, wake) = self.poll_with_wake(wall, visible, tx);
         if let Some(delay) = wake {
             tx.wake_after(delay);
         }
         changed
     }
 
-    fn poll_in_with_wake<S: 'static>(
-        &self,
-        wall: f64,
-        visible: bool,
-        tx: &mut Tx,
-    ) -> (bool, Option<Duration>) {
+    fn poll_with_wake(&self, wall: f64, visible: bool, tx: &mut Tx) -> (bool, Option<Duration>) {
         if !wall.is_finite() {
             return (false, None);
         }
@@ -491,7 +463,7 @@ impl Characters {
             // It needs no extra observer or maintained copy of the layout tree.
             let measured = track.clone();
             if look {
-                tx.element_at_in_with::<S>(
+                tx.element_at_in_with::<State>(
                     track.key.clone(),
                     bounds[0] + bounds[2] / 2.0,
                     bounds[1] + bounds[3] / 2.0,
@@ -940,10 +912,10 @@ mod tests {
         assert!(shown.visible.get());
 
         // Visible poll schedules a wakeup in the future.
-        let (_, wake1) =
-            rt.state
-                .characters
-                .poll_in_with_wake::<State>(1.0, true, &mut Tx::default());
+        let (_, wake1) = rt
+            .state
+            .characters
+            .poll_with_wake(1.0, true, &mut Tx::default());
         let wake1 = wake1.expect("visible animation must schedule a wakeup");
         assert!(wake1 > Duration::from_millis(5), "{wake1:?}");
 
@@ -951,7 +923,7 @@ mod tests {
         let (changed, early_wake) =
             rt.state
                 .characters
-                .poll_in_with_wake::<State>(1.005, true, &mut Tx::default());
+                .poll_with_wake(1.005, true, &mut Tx::default());
         assert!(!changed);
         let early_wake = early_wake.expect("early wakeup must re-arm wake_after");
         assert!(
@@ -965,7 +937,7 @@ mod tests {
         let (changed, hidden_wake) =
             rt.state
                 .characters
-                .poll_in_with_wake::<State>(1.05, false, &mut Tx::default());
+                .poll_with_wake(1.05, false, &mut Tx::default());
         assert!(!changed);
         assert!(hidden_wake.is_none());
         assert!(shown.control_hover.get().is_none());
@@ -974,10 +946,10 @@ mod tests {
 
         // Reduced motion stops scheduling wakeups when visible with no arrival.
         rt.state.characters.observe(true, true, [400.0, 240.0]);
-        let (_, reduced_wake) =
-            rt.state
-                .characters
-                .poll_in_with_wake::<State>(1.10, true, &mut Tx::default());
+        let (_, reduced_wake) = rt
+            .state
+            .characters
+            .poll_with_wake(1.10, true, &mut Tx::default());
         assert!(reduced_wake.is_none());
     }
 
@@ -991,10 +963,10 @@ mod tests {
         assert!(shown.visible.get());
 
         rt.state.characters.hover_control("ui", true);
-        let (_, hover_wake) =
-            rt.state
-                .characters
-                .poll_in_with_wake::<State>(1.0, true, &mut Tx::default());
+        let (_, hover_wake) = rt
+            .state
+            .characters
+            .poll_with_wake(1.0, true, &mut Tx::default());
         assert!(shown.hover.get().is_some());
         assert!(
             hover_wake.is_some_and(|d| d <= Duration::from_millis(25)),
@@ -1006,7 +978,7 @@ mod tests {
         assert!(shown.control_hover.get().is_none());
         rt.state
             .characters
-            .poll_in_with_wake::<State>(1.2, true, &mut Tx::default());
+            .poll_with_wake(1.2, true, &mut Tx::default());
         assert!(shown.hover.get().is_none());
     }
 

@@ -242,7 +242,11 @@ fn build_sections_and_counts(s: &State) -> (Vec<Section>, ScopeCounts) {
         chat_count += bots.len();
         if !bots.is_empty() {
             sections.push(Section {
-                title: "Bot".to_owned(),
+                title: if s.search.bot_status == Some(BotStatus::Working) {
+                    genmubot_client_core::i18n::t("{0} 个 Bot 在工作", &[&bots.len().to_string()])
+                } else {
+                    "Bot".to_owned()
+                },
                 items: bots,
             });
         }
@@ -1263,6 +1267,12 @@ mod tests {
         tap(&mut rt, "search-status-working");
         assert!(rt.find("search-bot-hidden").is_some());
         assert!(rt.find("search-hit-42").is_none());
+        let count = genmubot_client_core::i18n::t("{0} 个 Bot 在工作", &["1"]);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some(&count))
+        );
         tap(&mut rt, "search-status-waiting");
         assert!(rt.find("search-bot-hidden").is_none());
         tap(&mut rt, "search-scope-all");

@@ -2020,13 +2020,7 @@ pub fn selection_bar(s: &mut State) {
     }
 }
 
-/// The chat with its big island at the screen's top: the window keeps the thin island alone.
-pub fn chat_island_out(s: &mut State) {
-    chat(s);
-    s.screen_island_out = true;
-}
-
-/// A developer's thin island in the window's corner: the repository, PR and context ring, then
+/// A developer's toolbar in the window's corner: the repository, PR and context ring, then
 /// the side-panel and ⋯ keys. GENMUBOT_SCENE_SIDE=1 opens the chat's side panel under it.
 pub fn chat_dev_corner(s: &mut State) {
     chat(s);
@@ -2041,7 +2035,7 @@ pub fn chat_dev_corner(s: &mut State) {
     let last_compacted_at = (chrono::Utc::now() - chrono::Duration::hours(3)).to_rfc3339();
     s.put(
         view::dev_context_path(&bot, s.thread.as_deref()),
-        json!({"repo":"genmuon/genmubot","branch":"claude/screen-island","worktree":true,
+        json!({"repo":"genmuon/genmubot","branch":"feature/sidebar","worktree":true,
         "pull":{"repo":"genmuon/genmubot","number":1396,"following":true},
         "node":{"name":crate::theme::tr("主服务器"),"online":!full},
         "context":{
@@ -2097,76 +2091,7 @@ pub fn chat_dev_corner(s: &mut State) {
         Ok("changes") => crate::model::ChatSideTab::Changes,
         _ => crate::model::ChatSideTab::Overview,
     };
-    // On a desktop the big island is at the screen's top by default.
-    s.screen_island_out = true;
 }
-
-/// The screen-top island itself, by `pose` (`desktop::island::scene` lists them).
-pub fn screen_island(s: &mut State, pose: &str) {
-    chat(s);
-    (s.screen_island, s.screen_island_out) = (true, true);
-    s.threads.extend([
-        json!({"id":"fixture-trip","title":loc(s, "周末出行", "Weekend trip", "週末のお出かけ")}),
-        json!({"id":"fixture-reading","title":loc(s, "读书笔记", "Reading notes", "読書メモ")}),
-    ]);
-    match pose {
-        // The open Bot at work in this conversation, and another beside it.
-        "working" => {
-            s.bots[0]["working"] = json!(true);
-            s.bots[1]["working"] = json!(true);
-            s.thinking = vec![("t1".into(), "fixture-main".into(), "search:1".into())];
-        }
-        "waiting" => s.bots[1]["pending_actions"] = json!(2),
-        "question" => {
-            s.bots[0]["pending_actions"] = json!(1);
-            s.messages.push(json!({
-                "id": "fixture-island-q",
-                "role": "question",
-                "action": {
-                    "id": "fixture-island-q",
-                    "bot_id": "fixture-main",
-                    "payload_hash": "shown",
-                    "status": "pending",
-                    "request": {
-                        "body": {
-                            "questions": [{
-                                "question": loc(s, "想看什么比赛？", "Which sport would you like to follow?", "どの試合を見たいですか？"),
-                                "options": [
-                                    loc(s, "足球", "Soccer", "サッカー"),
-                                    loc(s, "篮球", "Basketball", "バスケットボール"),
-                                    loc(s, "网球", "Tennis", "テニス"),
-                                ],
-                                "multiple": false
-                            }]
-                        }
-                    }
-                }
-            }));
-        }
-        "approval" => {
-            s.bots[0]["pending_actions"] = json!(1);
-            s.waiting.push(json!({
-                "id": "fixture-island-ap",
-                "bot_id": "fixture-main",
-                "home": "fixture-main",
-                "payload_hash": "shown",
-                "status": "pending",
-                "connector": "github",
-                "connector_name": "GitHub",
-                "request": {
-                    "method": "POST",
-                    "path": "/repos/genmuon/genmubot/pulls/128/comments",
-                    "body": {"body": "LGTM"}
-                }
-            }));
-        }
-        _ => {}
-    }
-    s.panel = Some(format!("{SCREEN_ISLAND}{pose}"));
-}
-
-/// What `screen_island` leaves in `State::panel` before its pose, for `window` to read back.
-pub(crate) const SCREEN_ISLAND: &str = "screen-island-";
 
 /// The composer's @ menu open on a Bot with models, a plugin and widgets.
 pub fn composer_mentions(s: &mut State) {
@@ -2948,7 +2873,7 @@ pub fn bot_list(s: &mut State) {
             "カエル：見出し案を 3 つ用意しました",
         )}),
     ];
-    // The phone decides this one on the list; the desktop shows only the row's count.
+    // On a phone the approval is inline. On the desktop it links to its conversation.
     s.waiting = crate::presentation::waiting(&json!([{
         "id":"fixture-waiting","payload_hash":"fixture-hash","bot_id":"fixture-coder","home":"fixture-coder",
         "task_id":"fixture-task","connector":"github","status":"pending","created_at":1_800_000_000_i64,
@@ -3886,22 +3811,6 @@ pub fn space_page_notes(s: &mut State) {
 #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
 pub fn window(s: &State, cx: &mut rune::Cx<State>) -> rune::El {
     use view::selection_bar;
-    // The screen-top island's window, at the top of a screen in the window's colour.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    if s.screen_island && s.screen_island_out {
-        let k = crate::theme::with_system(s, cx.system_dark());
-        let pose = s
-            .panel
-            .as_deref()
-            .and_then(|p| p.strip_prefix(SCREEN_ISLAND));
-        return rune::col()
-            .w_full()
-            .h_full()
-            .items_center()
-            .pt(16.0)
-            .fill(k.c.page)
-            .child(crate::desktop::island::scene(s, &k, pose.unwrap_or("news")));
-    }
     if let Some(aside) = &s.aside {
         let k = crate::theme::with_system(s, cx.system_dark());
         // Not asked yet: the bar itself, in a window the size of its own.
@@ -4280,6 +4189,95 @@ mod localization_tests {
         }
     }
 
+    #[test]
+    #[ignore = "changes the process language; run localization_tests serially"]
+    fn thread_picker_stays_in_its_host_in_every_language() {
+        let _guard = LanguageGuard;
+        for &(lang, _) in &genmubot_client_core::i18n::LANGUAGES {
+            for (width, collapsed) in [
+                (320.0, false),
+                (800.0, false),
+                (1060.0, true),
+                (1240.0, true),
+            ] {
+                let mut s = State {
+                    language: lang.into(),
+                    ..State::default()
+                };
+                chat(&mut s);
+                if width != 1240.0 {
+                    s.thread = Some("fixture-thread".into());
+                    s.threads[0]["title"] =
+                        "A long conversation name that must leave room for every button on the right"
+                            .into();
+                    s.main_pending_approvals = 12;
+                } else {
+                    s.threads[0]["pending_approvals"] = 12.into();
+                }
+                let mut rt = Runtime::new(s, window, (width, 760.0), Env::new(false, 1.0));
+                rt.frame(0.0);
+                rt.settle_all();
+                rt.frame(0.0);
+                if collapsed {
+                    let (x, y) = rt.find("sidebar-minimize").expect("Bot list");
+                    rt.pointer_down(x, y);
+                    rt.pointer_up(x, y);
+                    rt.frame(0.0);
+                    rt.settle_all();
+                    rt.frame(0.0);
+                }
+                let elements = rt.elements();
+                let bounds = |key: &str| {
+                    let mut matches = elements.iter().filter(|el| el.key.as_deref() == Some(key));
+                    let first = matches
+                        .next()
+                        .unwrap_or_else(|| panic!("missing {key} at {width} in {lang}"));
+                    assert!(matches.next().is_none(), "duplicate {key}");
+                    first.rect
+                };
+                let picker = bounds("chat-thread-picker");
+                let title = bounds("chat-heading");
+                let badge = bounds("thread-pending-badge");
+                let next = bounds(if width == 320.0 {
+                    "chat-more"
+                } else if collapsed {
+                    "chat-tools"
+                } else {
+                    "sidebar-search"
+                });
+                assert!(
+                    title[2] > 0.0
+                        && title[0] >= picker[0] - 0.5
+                        && title[0] + title[2] <= badge[0] + 0.5,
+                    "{lang} {width}: {picker:?} {title:?} {badge:?}"
+                );
+                assert!(
+                    picker[0] + picker[2] <= next[0] + 0.5 && next[0] + next[2] <= width + 0.5,
+                    "{lang} {width}: {picker:?} {next:?}"
+                );
+                let more = bounds("chat-more");
+                assert!(
+                    more[0] + more[2] <= width + 0.5,
+                    "{lang} {width}: more {more:?}"
+                );
+                if collapsed {
+                    let side = bounds("chat-side-toggle");
+                    assert!(
+                        side[0] >= next[0]
+                            && side[0] + side[2] <= more[0] + 0.5
+                            && more[0] + more[2] <= next[0] + next[2] + 0.5,
+                        "{lang} {width}: tools {next:?} side {side:?} more {more:?}"
+                    );
+                }
+                let (x, y) = rt.find("chat-thread-picker").unwrap();
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(0.0);
+                assert!(rt.find("thread-main").is_some(), "{lang} {width}");
+            }
+        }
+    }
+
     fn has_han(text: &str) -> bool {
         text.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
     }
@@ -4527,15 +4525,6 @@ mod localization_tests {
             ("selection-window", Box::new(selection_window)),
             ("selection-bar", Box::new(selection_bar)),
             ("chat-dev-corner", Box::new(chat_dev_corner)),
-            ("screen-island-news", Box::new(|s| screen_island(s, "news"))),
-            (
-                "screen-island-working",
-                Box::new(|s| screen_island(s, "working")),
-            ),
-            (
-                "screen-island-waiting",
-                Box::new(|s| screen_island(s, "waiting")),
-            ),
             ("connections", Box::new(connections)),
             ("connections-team", Box::new(connections_team)),
             ("apple-connector", Box::new(apple_connector)),

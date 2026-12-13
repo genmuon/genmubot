@@ -1250,11 +1250,8 @@ fn the_latest_turn_can_be_edited_or_its_reply_regenerated() {
     assert!(rt.no("message-edit-1"));
 }
 
-/// The side-panel and ⋯ keys move from the big island into the thin one, and the
-/// thin one moves to the window's top-right corner (under Windows' caption keys there; a scene
-/// draws no caption, as on a Mac or Linux). The chat and its side panel start under it.
 #[test]
-fn the_side_panel_and_more_keys_sit_in_the_thin_island_in_the_window_s_corner() {
+fn the_side_panel_and_more_keys_share_the_window_toolbar() {
     let mut rt = runtime(state(), (1180.0, 800.0));
     let inside = |outer: [f32; 4], inner: [f32; 4]| {
         inner[0] >= outer[0]
@@ -1262,25 +1259,25 @@ fn the_side_panel_and_more_keys_sit_in_the_thin_island_in_the_window_s_corner() 
             && inner[0] + inner[2] <= outer[0] + outer[2]
             && inner[1] + inner[3] <= outer[1] + outer[3]
     };
-    let thin = rect(&rt, "dev-context-capsule");
-    let big = rect(&rt, "chat-title");
+    let tools = rect(&rt, "chat-tools");
+    let picker = rect(&rt, conversation::THREAD_MENU);
+    assert!(inside(rect(&rt, "bot-panel-header"), picker));
     for key in ["chat-side-toggle", conversation::MORE_MENU] {
-        assert!(inside(thin, rect(&rt, key)), "{key} in the thin island");
-        assert!(!inside(big, rect(&rt, key)), "{key} not in the big one");
+        assert!(inside(tools, rect(&rt, key)), "{key} in the toolbar");
+        assert!(!inside(picker, rect(&rt, key)), "{key} outside the picker");
     }
-    // In the corner, clear of the big island, which keeps its place in the middle of the chat.
     assert!(
-        (thin[0] + thin[2] - (1180.0 - 10.0)).abs() <= 1.0,
-        "{thin:?}"
+        (tools[0] + tools[2] - (1180.0 - 10.0)).abs() <= 1.0,
+        "{tools:?}"
     );
-    assert!(thin[1] < 10.0, "{thin:?}");
-    assert!(thin[1] + thin[3] <= big[1], "{thin:?} above {big:?}");
+    assert!(tools[1] < 10.0, "{tools:?}");
+    assert!(tools[1] + tools[3] <= rect(&rt, "chat-scroll")[1]);
     // They still work from there, and the side panel opens under the corner.
     rt.tap_key("chat-side-toggle");
     assert!(rt.state.chat_side);
     let side = rect(&rt, "chat-side");
-    let thin = rect(&rt, "dev-context-capsule");
-    assert!(side[1] >= thin[1] + thin[3], "{side:?} under {thin:?}");
+    let tools = rect(&rt, "chat-tools");
+    assert!(side[1] >= tools[1] + tools[3], "{side:?} under {tools:?}");
     rt.tap_key(conversation::MORE_MENU);
     assert_eq!(rt.panel(), Some(conversation::MORE_MENU));
 }
@@ -1300,9 +1297,9 @@ fn the_corner_keeps_only_its_keys_when_the_pills_would_reach_the_bot_list() {
     // The small context ring stays.
     assert!(tight.no("dev-capsule-repo") && tight.has("chat-side-toggle"));
     assert!(tight.has(conversation::CONTEXT_MENU));
-    let thin = rect(&tight, "dev-context-capsule");
+    let tools = rect(&tight, "chat-tools");
     let list = rect(&tight, "sidebar");
-    assert!(thin[0] > list[0] + list[2], "{thin:?} right of {list:?}");
+    assert!(tools[0] > list[0] + list[2], "{tools:?} right of {list:?}");
 }
 
 #[test]
@@ -1389,20 +1386,20 @@ fn everyone_sees_the_context_ring_and_only_developers_the_repository() {
 /// With the side panel open, the corner island is as wide as the panel and
 /// their edges line up.
 #[test]
-fn the_corner_island_is_as_wide_as_the_open_side_panel() {
+fn the_toolbar_aligns_with_the_open_side_panel() {
     for width in [0.0, 520.0] {
         let rt = open_rt((1440.0, 900.0), |s| {
             fixtures::chat_dev_corner(s);
             s.chat_side = true;
             s.chat_side_width = width;
         });
-        let (thin, side) = (rect(&rt, "dev-context-capsule"), rect(&rt, "chat-side"));
-        assert!((thin[0] - side[0]).abs() < 1.0, "{thin:?} over {side:?}");
-        assert!((thin[2] - side[2]).abs() < 1.0, "{thin:?} over {side:?}");
+        let (tools, side) = (rect(&rt, "chat-tools"), rect(&rt, "chat-side"));
+        assert!((tools[0] - side[0]).abs() < 1.0, "{tools:?} over {side:?}");
+        assert!((tools[2] - side[2]).abs() < 1.0, "{tools:?} over {side:?}");
     }
 }
 
-/// On Windows the thin island sits under the caption keys, right-aligned as on
+/// On Windows the toolbar sits under the caption keys, right-aligned as on
 /// a Mac, where the side panel starts.
 #[test]
 fn the_corner_sits_under_windows_caption_keys_and_by_a_mac_s_traffic_lights() {
@@ -1417,34 +1414,41 @@ fn the_corner_sits_under_windows_caption_keys_and_by_a_mac_s_traffic_lights() {
     );
 }
 
-/// With the big island at the screen's top the window keeps only the thin one and its keys; a
-/// narrow window keeps the big one, as a phone does.
 #[test]
-fn the_big_island_leaves_the_window_for_the_screen_top() {
+fn thread_selection_moves_with_the_bot_list_and_keeps_one_accessible_trigger() {
+    let check = |rt: &Runtime<State>, host: &str| {
+        let elements = rt.elements();
+        let mut pickers = elements
+            .iter()
+            .filter(|e| e.key.as_deref() == Some(conversation::THREAD_MENU));
+        let picker = pickers.next().unwrap();
+        assert!(picker.path.contains(host), "{}", picker.path);
+        assert!(pickers.next().is_none());
+        assert!(rt.no("chat-title"));
+    };
     let mut rt = runtime(state(), (1180.0, 800.0));
-    assert!(rt.has("chat-title") && rt.has(conversation::THREAD_MENU));
-    rt.upd(|s| s.screen_island_out = true);
-    assert!(rt.no("chat-title") && rt.no(conversation::THREAD_MENU));
-    assert!(rt.has("dev-context-capsule") && rt.has("chat-side-toggle"));
-    rt.tap_key("chat-side-toggle");
-    assert!(rt.state.chat_side);
-    // The messages start just under the thin island now.
-    let room = rect(&rt, "chat-head-room")[3];
-    assert!(room < 50.0, "head room {room}");
-    let mut narrow = runtime(state(), (390.0, 800.0));
-    narrow.upd(|s| {
-        s.screen_island_out = true;
-    });
-    assert!(narrow.has("chat-title") && narrow.has("back-bots"));
-    assert!(narrow.has(conversation::MORE_MENU));
+    check(&rt, "bot-panel-header");
+    assert_eq!(rect(&rt, "chat-header")[3], 8.0);
+    rt.tap_key("sidebar-minimize");
+    check(&rt, "chat-navigation");
+    rt.tap_key(conversation::THREAD_MENU);
+    assert!(rt.has("thread-main"));
+    rt.tap_key("thread-main");
+    rt.tap_key("sidebar-restore");
+    check(&rt, "bot-panel-header");
+    let mut narrow = runtime(state(), (320.0, 680.0));
+    check(&narrow, "chat-navigation");
+    assert!(narrow.has("back-bots") && narrow.has(conversation::MORE_MENU));
+    assert!(rect(&narrow, "chat-header")[3] <= 48.0);
+    narrow.tap_key("back-bots");
+    assert!(narrow.has("bot-panel-header") && narrow.no(conversation::THREAD_MENU));
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 #[test]
-fn the_general_page_has_the_side_usage_bar_and_the_island_switch() {
+fn the_general_page_keeps_the_usage_bar_without_a_chat_overlay_setting() {
     let mut s = state();
     s.panel = Some("settings".into());
-    s.screen_island = true;
     let mut rt = runtime(s, (1180.0, 800.0));
     let (x, y) = rt.find("general-settings").expect("the settings page");
     rt.wheel(x, y, -2000.0);
@@ -1459,22 +1463,12 @@ fn the_general_page_has_the_side_usage_bar_and_the_island_switch() {
         label(&rt, "general-usage-edge").as_deref(),
         Some("侧边用量栏")
     );
-    assert_eq!(
-        label(&rt, "general-screen-island").as_deref(),
-        Some("对话灵动岛")
-    );
     assert!(!rt.shows("屏幕边显示用量"));
-    // Each switch says what it puts on screen.
+    assert!(rt.no("general-screen-island"));
     assert!(rt.has_text("在屏幕边缘显示一条可随时查看额度的浮条"));
-    assert!(rt.has_text("在屏幕顶部查看任务和审批通知，切换对话。此设置不影响其他挂件。"));
     assert!(
         rt.has_text("显示代码改动、终端、GitHub PR 面板、SSH 部署与自定义 MCP；不影响权限和审批。")
     );
-    assert!(rect(&rt, "general-screen-island")[1] > rect(&rt, "general-usage-edge")[1]);
-    rt.tap_key("general-screen-island");
-    assert!(!rt.state.screen_island);
-    rt.tap_key("general-screen-island");
-    assert!(rt.state.screen_island);
 }
 
 #[test]

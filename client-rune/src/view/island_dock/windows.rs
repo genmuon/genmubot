@@ -620,14 +620,9 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
             .pr(8.0);
     }
     // The native window casts the outer shadow. Do not cut a second shadow into a square.
-    col().clip_rounded(ISLAND / 2.0).child(island_surface(
-        "widget-compact",
-        line,
-        s,
-        k,
-        ISLAND / 2.0,
-        None,
-    ))
+    col()
+        .clip_rounded(ISLAND / 2.0)
+        .child(island_surface(line, s, k))
 }
 
 #[cfg(test)]

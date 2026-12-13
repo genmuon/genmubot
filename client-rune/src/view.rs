@@ -82,12 +82,12 @@ const TRAFFIC_LIGHT_CENTER: f32 = 18.0;
 pub(crate) const TRAFFIC_LIGHT_TOP: f32 = TRAFFIC_LIGHT_CENTER - rune::Chrome::TRAFFIC_LIGHT * 0.5;
 const TRAFFIC_LIGHT_BOTTOM: f32 = TRAFFIC_LIGHT_TOP + rune::Chrome::TRAFFIC_LIGHT;
 
-/// The thin island's height in the window's corner: its 24-point keys.
+/// The toolbar's height in the window's corner: its keys and vertical padding.
 const CORNER_HEIGHT: f32 = 32.0;
 /// Its margin from the window's right edge, the side panel's own.
 const CORNER_RIGHT: f32 = 10.0;
 
-/// The thin island's top in the window's top-right corner, in the canvas's points: level with a
+/// The toolbar's top in the window's top-right corner, in the canvas's points: level with a
 /// Mac's traffic lights, and under Windows' caption keys, where the side panel
 /// starts too.
 fn corner_top(caption: f32, zoom: f32) -> f32 {
@@ -693,7 +693,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         } else {
             0.0
         };
-        // The thin island in the window's top-right corner: the chat and its side panel start
+        // The toolbar in the window's top-right corner: the chat and its side panel start
         // under it.
         let mut clear = 0.0_f32;
         let (top, right) = (corner_top(caption_height, zoom), CORNER_RIGHT);
@@ -701,17 +701,20 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         // Beside the chat while that leaves the chat 420pt, over its right edge in less.
         let side_open = !narrow && s.chat_side && s.selected.is_some();
         let side_w = chat_side::width(s);
-        if !narrow && let Some(mut thin) = conversation::corner_island(s, &k, width * zoom, room) {
+        if !narrow
+            && let Some(mut tools) =
+                conversation::corner_tools(s, &k, width * zoom, room, bot_panel_visible)
+        {
             clear = top + CORNER_HEIGHT + 4.0;
             chat_top = chat_top.max(clear - 10.0);
-            // With the side panel open, the island is as wide as the panel under it.
+            // With the side panel open, the toolbar is as wide as the panel under it.
             if side_open {
-                thin = thin.min_w(side_w);
+                tools = tools.min_w(side_w);
             }
-            corner = Some(thin.pin(None, Some(top), Some(right), None));
+            corner = Some(tools.pin(None, Some(top), Some(right), None));
         }
         let side = side_open && width - sidebar_width - side_w - 30.0 >= 420.0;
-        // Under the thin island when it is in the corner; the panel's height is what is left.
+        // Under the toolbar when it is in the corner; the panel's height is what is left.
         let side_top = side_top(dock_box.top, caption_height, zoom).max(clear);
         let side_room = height - side_top - 10.0;
         let taken = sidebar_width + if side { side_w + 10.0 } else { 0.0 };
@@ -910,7 +913,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 s,
                 &k,
                 &tr(conversation::CLOSE_THREAD_TITLE),
-                &tr(conversation::CLOSE_THREAD_DETAILS),
+                &conversation::close_thread_details(s),
                 w,
             ) + if s.error.is_some() { 46.0 } else { 0.0 })
             .min(height - 16.0);

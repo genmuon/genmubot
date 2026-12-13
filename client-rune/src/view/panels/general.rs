@@ -301,19 +301,6 @@ pub(super) fn general(s: &State, k: &Kit) -> El {
             ),
             k,
         ));
-        computer.push(setting_row_hint(
-            "对话灵动岛",
-            "在屏幕顶部查看任务和审批通知，切换对话。此设置不影响其他挂件。",
-            switch(
-                k,
-                "general-screen-island",
-                "对话灵动岛",
-                s.screen_island,
-                false,
-                |s| s.screen_island = !s.screen_island,
-            ),
-            k,
-        ));
     }
     if s.autostart_available {
         let enabled = s.autostart;

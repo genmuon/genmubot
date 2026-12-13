@@ -1331,12 +1331,6 @@ fn drag_bounds(height: f32) -> Option<(f32, f32)> {
     Some((mac::pointer()?[1], mac::screen_height() - height))
 }
 
-/// The pointer from the main display's top-left (on Windows its work area's), in points.
-#[cfg(target_os = "macos")]
-pub(crate) fn pointer() -> Option<[f32; 2]> {
-    mac::pointer()
-}
-
 /// The main display in points (on Windows its work area): what a new window should fit in.
 pub(crate) fn screen() -> Option<(f32, f32)> {
     #[cfg(target_os = "macos")]
@@ -1397,7 +1391,7 @@ fn drag_bounds(height: f32) -> Option<(f32, f32)> {
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn pointer() -> Option<[f32; 2]> {
+fn pointer() -> Option<[f32; 2]> {
     use windows_sys::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
     let (work, scale) = windows_work_area()?;
     let mut at = POINT::default();

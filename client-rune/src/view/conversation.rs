@@ -6,11 +6,11 @@ pub(super) mod mentions;
 
 pub(crate) const CLOSE_THREAD_PANEL: &str = "close-thread";
 pub(super) const CLOSE_THREAD_TITLE: &str = "关掉这个对话？";
-pub(super) const CLOSE_THREAD_DETAILS: &str = "这段对话会从聊天里消失，Bot 的记忆还在。";
+const CLOSE_THREAD_DETAILS: &str = "这段对话会从聊天里消失，Bot 的记忆还在。";
 pub(super) const SEND_MENU: &str = "composer-send-options";
 pub(super) const THREAD_MENU: &str = "chat-thread-picker";
 pub(super) const MORE_MENU: &str = "chat-more";
-/// The context ring in the thin island, and the menu it opens.
+/// The context ring in the toolbar, and the menu it opens.
 pub(super) const CONTEXT_MENU: &str = "dev-capsule-context";
 pub(super) const ROOM_MODE_PILL: &str = "room-mode-pill";
 pub(crate) const ROOM_MODE_MENU: &str = "room-mode-menu";
@@ -622,14 +622,31 @@ fn thread_close_disabled(s: &State) -> bool {
     !s.ready || s.running || s.busy || s.attachment_busy()
 }
 
-fn request_thread_close(s: &mut State) {
-    let Some(scope) = s.composition_scope() else {
-        return;
-    };
+// Both menus use one confirmation. A saved tab can be closed in place, but only
+// while its original Bot, backend session and permission still match.
+fn can_close_target(s: &State, scope: &crate::composition::Scope) -> bool {
     let target = &scope.conversation;
-    if target.thread.is_empty() || thread_close_disabled(s) {
+    let Some(current) = s.composition_scope() else {
+        return false;
+    };
+    if scope.session != current.session
+        || target.bot != current.conversation.bot
+        || target.thread.is_empty()
+        || thread_close_disabled(s)
+        || (*scope != current && !s.threads.iter().any(|tab| tab["id"] == target.thread))
+    {
+        return false;
+    }
+    let bot = s.bots.iter().find(|bot| bot["id"] == target.bot);
+    bot.is_some_and(|bot| !bot["members"].is_array()) && closable(s, bot, &target.thread)
+}
+
+fn request_thread_close(s: &mut State, scope: crate::composition::Scope) {
+    if !can_close_target(s, &scope) {
         return;
     }
+    super::panels::close(s);
+    let target = &scope.conversation;
     let saved = s.threads.iter().any(|tab| tab["id"] == target.thread);
     let unsent = s
         .pending
@@ -646,14 +663,34 @@ fn request_thread_close(s: &mut State) {
     }
 }
 
+pub(super) fn close_thread_details(s: &State) -> String {
+    let details = tr(CLOSE_THREAD_DETAILS);
+    if let Some(scope) = &s.closing_thread
+        && s.selected.as_deref() == Some(&scope.conversation.bot)
+        && let Some(title) = s
+            .threads
+            .iter()
+            .find(|tab| tab["id"] == scope.conversation.thread)
+            .and_then(|tab| tab["title"].as_str())
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+    {
+        return format!("{}\n{details}", title.replace(['\r', '\n'], " "));
+    }
+    details
+}
+
 pub(super) fn close_thread_panel(s: &State, k: &Kit) -> El {
-    let available = s.closing_thread.is_some() && s.closing_thread == s.composition_scope();
+    let available = s
+        .closing_thread
+        .as_ref()
+        .is_some_and(|scope| can_close_target(s, scope));
     let mut body = col()
         .w_full()
         .gap(10.0)
         .child(super::confirm_dialog::consequence(
             k,
-            tr(CLOSE_THREAD_DETAILS),
+            close_thread_details(s),
         ));
     if let Some(error) = s.error.as_ref() {
         body = body.child(super::notice::danger(k, error));
@@ -664,14 +701,13 @@ pub(super) fn close_thread_panel(s: &State, k: &Kit) -> El {
         confirm: &tr("关掉这个对话"),
         danger: false,
         busy: s.busy,
-        blocked: !available || thread_close_disabled(s),
+        blocked: !available,
         cancel_key: "thread-close-cancel",
         confirm_key: "thread-close-confirm",
     }
     .build(s, k, super::panels::close, |s: &mut State| {
         if let Some(scope) = s.closing_thread.clone()
-            && Some(&scope) == s.composition_scope().as_ref()
-            && !thread_close_disabled(s)
+            && can_close_target(s, &scope)
         {
             s.error = None;
             s.dispatch(Action::CloseThread {
@@ -690,7 +726,7 @@ pub(super) fn archived(s: &State) -> bool {
     })
 }
 
-pub(crate) fn conversation_choices(s: &State, bot: &str) -> Vec<(Option<String>, String)> {
+fn conversation_choices(s: &State, bot: &str) -> Vec<(Option<String>, String)> {
     let shared = crate::composition::SHARED_CHAT_THREAD;
     let private_default =
         s.chat_only() && (s.private_thread.is_some() || s.thread.as_deref() == Some(shared));
@@ -785,21 +821,6 @@ pub(crate) fn choice_pending_approvals(
             .count() as u64;
     }
     0
-}
-
-fn other_threads_pending_approvals(s: &State, bot_id: &str, bot: Option<&Value>) -> u64 {
-    let choices = conversation_choices(s, bot_id);
-    if choices.len() < 2 {
-        return 0;
-    }
-    let mut total = 0u64;
-    for (index, (target, _)) in choices.into_iter().enumerate() {
-        if s.thread == target {
-            continue;
-        }
-        total = total.saturating_add(choice_pending_approvals(s, bot, index, target.as_deref()));
-    }
-    total
 }
 
 fn save_thread_rename(s: &mut State, bot: &str, thread: &str) {
@@ -941,10 +962,25 @@ pub(super) fn thread_menu(s: &State, k: &Kit) -> Option<menu::Menu> {
             && !private_member_tab
             && saved_thread.is_some_and(|t| t["archived"] != true);
         let show_actions = can_edit_meta && s.ready && !s.busy;
-        let show_pin_button = show_actions && target.is_some();
+        let close = target
+            .as_deref()
+            .filter(|tid| !active && saved_thread.is_some() && closable(s, bot, tid))
+            .and_then(|tid| {
+                let mut scope = s.composition_scope()?;
+                scope.conversation.thread = tid.to_owned();
+                Some(icon_button_off(
+                    format!("thread-close-{tid}"),
+                    tr("关掉这个对话"),
+                    &icons::X,
+                    24.0,
+                    k,
+                    thread_close_disabled(s),
+                    move |s| request_thread_close(s, scope.clone()),
+                ))
+            });
 
-        if show_actions || pending > 0 || pinned {
-            let lead = if pinned && !show_pin_button {
+        if show_actions || close.is_some() || pending > 0 || pinned {
+            let lead = if pinned && !show_actions {
                 let pin_key = target.as_deref().map_or_else(
                     || "thread-pinned".into(),
                     |id| format!("thread-pinned-{id}"),
@@ -1001,6 +1037,10 @@ pub(super) fn thread_menu(s: &State, k: &Kit) -> Option<menu::Menu> {
                         s.select_thread(target_select.clone());
                     }
                 });
+            let mut entry = row().w_full().gap(2.0).center_y().child(line);
+            if let Some(tid) = target.as_deref() {
+                entry = entry.key(format!("thread-row-{tid}"));
+            }
             if show_actions && let Some(tid) = target.as_deref() {
                 let raw_title = saved_thread
                     .and_then(|t| t["title"].as_str())
@@ -1048,21 +1088,13 @@ pub(super) fn thread_menu(s: &State, k: &Kit) -> Option<menu::Menu> {
                     },
                 );
                 width += 54.0;
-                list = list.raw(
-                    row()
-                        .key(format!("thread-row-{tid}"))
-                        .w_full()
-                        .gap(2.0)
-                        .center_y()
-                        .child(line)
-                        .child(pin_btn)
-                        .child(rename_btn),
-                    width,
-                    28.0,
-                );
-            } else {
-                list = list.raw(line, width, 28.0);
+                entry = entry.child(pin_btn).child(rename_btn);
             }
+            if let Some(button) = close {
+                width += 26.0;
+                entry = entry.child(button);
+            }
+            list = list.raw(entry, width, 28.0);
         } else {
             list = list
                 .item(key, title, move |s: &mut State| {
@@ -1116,30 +1148,6 @@ fn closable(s: &State, bot: Option<&Value>, thread: &str) -> bool {
     }
     let private_member_tab = thread.starts_with("u-") && bot.is_some_and(|b| b["team"].is_object());
     !s.chat_only() && !private_member_tab
-}
-
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-pub(crate) fn may_close(s: &State, thread: &str) -> bool {
-    let bot = s
-        .bots
-        .iter()
-        .find(|bot| bot["id"].as_str() == s.selected.as_deref());
-    !thread.is_empty()
-        && !thread_close_disabled(s)
-        && bot.is_some_and(|bot| !bot["members"].is_array())
-        && closable(s, bot, thread)
-}
-
-/// Closes `thread` of the open Bot without the window's dialog: the screen-top island asked in
-/// its own row.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-pub(crate) fn close_asked(s: &mut State, thread: &str) {
-    if let (Some(bot), true) = (s.selected.clone(), may_close(s, thread)) {
-        s.dispatch(Action::CloseThread {
-            target: crate::composition::Conversation::new(bot, Some(thread)),
-            confirmed: true,
-        });
-    }
 }
 
 fn can_start_private_thread(s: &State) -> bool {
@@ -1307,8 +1315,9 @@ pub(super) fn more_menu(s: &State, viewport_width: f32, narrow: bool) -> Option<
         let close_off = thread_close_disabled(s);
         list = list
             .item("thread-close", tr("关掉这个对话"), |s: &mut State| {
-                super::panels::close(s);
-                request_thread_close(s);
+                if let Some(scope) = s.composition_scope() {
+                    request_thread_close(s, scope);
+                }
             })
             .icon(&icons::X)
             .disabled(close_off);
@@ -1339,7 +1348,7 @@ pub(crate) fn dev_context_path(bot_id: &str, thread: Option<&str>) -> String {
     }
 }
 
-/// Whether the thin island reads this conversation's context: a wide window and a plain Bot.
+/// Whether the toolbar reads this conversation's context: a wide window and a plain Bot.
 /// Everyone gets the context ring; only developers get the repository and PR chips.
 fn context_eligible(bot: Option<&Value>, narrow: bool) -> bool {
     !narrow && bot.is_some_and(|b| !b["members"].is_array() && b["special"].is_null())
@@ -1635,7 +1644,7 @@ pub(super) fn sync_dev_context(s: &mut State) -> bool {
     true
 }
 
-/// One chip of the thin island: 28 points tall inside its 32-point glass, a button when it has a
+/// One chip of the toolbar: 28 points tall in its 32-point row, a button when it has a
 /// label.
 fn capsule_chip(k: &Kit, key: &'static str, label: Option<String>) -> El {
     let chip = row()
@@ -1688,7 +1697,7 @@ fn context_ring(share: f32, ink: rune::Color, k: &Kit) -> El {
         .child(rune::canvas(shape).absolute(0.0, 0.0).size(SIZE, SIZE))
 }
 
-/// The thin island's chips, few and icon-led. A developer's, while `chips` has room for them:
+/// The toolbar's chips, few and icon-led. A developer's, while `chips` has room for them:
 /// the repository (its branch, worktree and where it runs in its hover help), the PR and the run
 /// location only while it is offline. Everyone's: the context ring, once there is usage to show,
 /// which offers Compact context.
@@ -1986,7 +1995,7 @@ fn room_header_pills(
         return pills;
     }
     let compact = narrow || spare < 360.0;
-    let icon_only_mode = !narrow && spare < 220.0;
+    let icon_only_mode = spare < 220.0;
     let busy = s.busy;
     let current_mode = super::room::normalize_mode(bot["room_mode"].as_str());
     let mode_name = tr(super::room::mode_label(current_mode));
@@ -2025,7 +2034,7 @@ fn room_header_pills(
                 .font(font(k, 12.0, 500.0))
                 .color(k.c.text_base)
                 .max_lines(1)
-                // Narrow puts the pills on their own row under the title, with room to spare.
+                // When space is tight, leave room for the other controls.
                 .max_w(if compact && !narrow { 96.0 } else { 136.0 })
                 .truncate(),
         )
@@ -2201,16 +2210,14 @@ pub(super) fn room_summarize_menu(s: &State, k: &Kit) -> Option<menu::Menu> {
     Some(list)
 }
 
-/// The thin island: one 32-point glass capsule, the conversation's chips, then a hairline and
-/// its side-panel and ⋯ keys. Always there while it has something to hold; no setting turns it
-/// off.
-fn thin_island(pills: Vec<El>, keys: Vec<El>, s: &State, k: &Kit) -> Option<El> {
+/// Keep the actions in the window toolbar, without a separate glass surface.
+fn toolbar(pills: Vec<El>, keys: Vec<El>, k: &Kit) -> Option<El> {
     if pills.is_empty() && keys.is_empty() {
         return None;
     }
     let split = !pills.is_empty() && !keys.is_empty();
     let strip = row()
-        .key("dev-context-capsule")
+        .key("chat-tools")
         .min_w(0.0)
         .min_h(32.0)
         .px(2.0)
@@ -2227,7 +2234,7 @@ fn thin_island(pills: Vec<El>, keys: Vec<El>, s: &State, k: &Kit) -> Option<El> 
                 .a11y_hidden()
         }))
         .children(keys);
-    Some(crate::theme::surface(strip, s, k, 3).radius(crate::theme::radius::PILL))
+    Some(strip)
 }
 
 fn virtual_browser_pill(s: &State, k: &Kit, bot_id: &str, narrow: bool) -> Option<El> {
@@ -2315,14 +2322,13 @@ fn virtual_browser_pill(s: &State, k: &Kit, bot_id: &str, narrow: bool) -> Optio
     Some(crate::theme::surface(pill, s, k, 3).radius(crate::theme::radius::PILL))
 }
 
-/// The big island's words: the conversation's title, who it is with, and whether there are
-/// other conversations to switch to.
-pub(crate) fn heading(
+/// Resolve the active title and the other tabs' badge from the same set of visible threads.
+fn heading(
     s: &State,
     bot_id: &str,
     bot: Option<&Value>,
     name: &str,
-) -> (String, String, bool) {
+) -> (String, String, bool, u64) {
     if bot.is_some_and(|b| b["members"].is_array()) {
         let members = bot
             .and_then(|b| b["members"].as_array())
@@ -2331,6 +2337,7 @@ pub(crate) fn heading(
             name.to_owned(),
             genmubot_client_core::i18n::t("{0} 个 Bot", &[&members.to_string()]),
             false,
+            0,
         );
     }
     let choices = conversation_choices(s, bot_id);
@@ -2368,67 +2375,35 @@ pub(crate) fn heading(
         name.to_owned()
     };
     let picker = choices.len() > 1 || can_start_thread(s, bot_id, bot);
-    (title, subtitle, picker)
-}
-
-/// The big island's face: the Bot's avatar, the conversation's title with the switcher's chevron,
-/// and who it is with. Its host, the window or the screen's top, gives it its press.
-pub(crate) fn island_face<S: 'static>(
-    s: &State,
-    k: &Kit,
-    bot: Option<&Value>,
-    title: &str,
-    subtitle: &str,
-    picker: bool,
-    press_size: f32,
-) -> El {
-    row()
-        .key(THREAD_MENU)
-        .shrink()
-        .min_w(0.0)
-        .min_h(press_size)
-        .gap(8.0)
-        .px(5.0)
-        .center_y()
-        .radius(crate::theme::radius::PILL)
-        .children(bot.map(|b| title_avatar::<S>(s, b, k).a11y_hidden()))
-        .child(island_words(
-            k,
-            title,
-            subtitle,
-            picker,
-            island_pending(s, bot, picker),
-        ))
-}
-
-/// Approvals waiting in the Bot's other conversations, for the badge by the switcher.
-pub(crate) fn island_pending(s: &State, bot: Option<&Value>, picker: bool) -> u64 {
-    if !picker {
-        return 0;
+    let mut pending = 0_u64;
+    for (index, (target, _)) in choices.into_iter().enumerate() {
+        if target != s.thread {
+            pending =
+                pending.saturating_add(choice_pending_approvals(s, bot, index, target.as_deref()));
+        }
     }
-    bot.and_then(|b| b["id"].as_str())
-        .or(s.selected.as_deref())
-        .map_or(0, |id| other_threads_pending_approvals(s, id, bot))
+    (title, subtitle, picker, pending)
 }
 
-/// The face's words: the conversation's title with the switcher's chevron over who it is with.
-pub(crate) fn island_words(
-    k: &Kit,
-    title: &str,
-    subtitle: &str,
-    picker: bool,
-    other_pending: u64,
-) -> El {
-    col()
-        .shrink()
+/// Exactly one host renders the picker. With the Bot list open it replaces the generic heading.
+/// Otherwise it travels with the existing conversation controls.
+pub(super) fn thread_picker(s: &State, k: &Kit, id: &str) -> El {
+    let bot = s.bots.iter().find(|b| b["id"] == id);
+    let name = bot.and_then(|b| b["name"].as_str()).unwrap_or("Bot");
+    let (title, subtitle, picker, pending) = heading(s, id, bot, name);
+    let mut caption = col()
+        .key(THREAD_MENU)
         .min_w(0.0)
+        .shrink()
+        .px(4.0)
+        .radius(crate::theme::radius::SM)
         .child(
             row()
                 .center_y()
                 .gap(4.0)
                 .min_w(0.0)
                 .child(
-                    text(title)
+                    text(&title)
                         .key("chat-heading")
                         .font(font(k, 14.0, 600.0).lh(line(k, 17.0)))
                         .color(k.c.text_base)
@@ -2437,14 +2412,10 @@ pub(crate) fn island_words(
                         .min_w(0.0)
                         .truncate(),
                 )
-                .children((other_pending > 0).then(|| {
-                    super::badge::badge(
-                        genmubot_client_core::i18n::t("待批 {0}", &[&other_pending.to_string()]),
-                        super::badge::Tone::Warning,
-                        k,
-                    )
-                    .key("thread-pending-badge")
-                }))
+                .children(
+                    super::sidebar::approval_badge(pending, k)
+                        .map(|badge| badge.key("thread-pending-badge")),
+                )
                 .children(picker.then(|| {
                     rune::icon(&icons::CHEVRON_DOWN, 14.0)
                         .color(k.c.text_weak)
@@ -2453,124 +2424,84 @@ pub(crate) fn island_words(
                 })),
         )
         .child(
-            text(subtitle)
+            text(&subtitle)
                 .key("chat-context")
                 .font(font(k, 12.0, 400.0).lh(line(k, 15.0)))
                 .color(k.c.text_weak)
-                .shrink()
                 .min_w(0.0)
                 .truncate(),
         )
+        .help(format!("{title} · {subtitle}"));
+    if picker {
+        s.motion.mark_mounted_anchor(THREAD_MENU);
+        caption = caption
+            .role("button")
+            .label(format!("{title} · {subtitle}"))
+            .description(tr("切换对话"))
+            .expanded(s.panel.as_deref() == Some(THREAD_MENU))
+            .focusable(true)
+            .focus_halo(k, crate::theme::radius::SM)
+            .hover_group()
+            .hover(crate::theme::hover_fill(k))
+            .press(k.c.pressed)
+            .on_drawn_layout_tx(|s: &mut State, rect, tx| {
+                s.motion.record_anchor(THREAD_MENU, rect);
+                tx.live_only();
+            })
+            .on_press(|s: &mut State| open_panel(s, THREAD_MENU, None));
+    }
+    caption
 }
 
-/// Whether the big island is at the screen's top instead of in the window. A narrow window and a
-/// phone keep it, as does a computer with the switch off or no window to put it in.
-pub(crate) fn island_out(s: &State, narrow: bool) -> bool {
-    s.screen_island_out && !narrow
-}
-
-/// The chat's header: the big island (unless it is at the screen's top) and the thin island
-/// under it, and how much room the messages leave them.
+/// A phone keeps back, thread selection and more in the same row. A wide chat only
+/// reserves content height for the browser when there is one.
 fn navigation_header(
     s: &State,
     k: &Kit,
     bot_id: &str,
     bot: Option<&Value>,
-    name: &str,
     narrow: bool,
     settings_width: f32,
-) -> (El, f32) {
-    let press_size = if narrow { 36.0 } else { 32.0 };
-    let out = island_out(s, narrow);
-    let big = (!out).then(|| {
-        let (title, subtitle, picker) = heading(s, bot_id, bot, name);
-        s.motion.mark_mounted_anchor(THREAD_MENU);
-        let mut caption = island_face::<State>(s, k, bot, &title, &subtitle, picker, press_size);
-        if picker {
-            caption = caption
-                .role("button")
-                .label(title)
-                .description(tr("切换对话"))
-                .expanded(s.panel.as_deref() == Some(THREAD_MENU))
-                .focusable(true)
-                .focus_halo(k, crate::theme::radius::PILL)
-                .hover_group()
-                .hover(crate::theme::hover_fill(k))
-                .on_drawn_layout_tx(|s: &mut State, rect, tx| {
-                    s.motion.record_anchor(THREAD_MENU, rect);
-                    tx.live_only();
-                })
-                .on_press(|s: &mut State| open_panel(s, THREAD_MENU, None));
-        }
-        let bar = row()
-            .key("chat-title")
-            .max_w(440.0)
-            .min_w(0.0)
-            .min_h(44.0)
-            .gap(3.0)
-            .px(5.0)
-            .center_y()
-            .children(narrow.then(|| {
-                round_icon_button(
-                    "back-bots",
-                    tr("返回 Bot 列表"),
-                    &icons::ARROW_LEFT,
-                    press_size,
-                    k,
-                    State::deselect_bot,
-                )
-            }))
-            .child(caption);
-        crate::theme::surface(bar, s, k, 3).radius(crate::theme::radius::PILL)
-    });
-    // A wide window has the thin island in its top-right corner instead (`corner_island`).
-    let key_size: f32 = 32.0;
-    let thin = narrow
-        .then(|| thin_island_of(s, k, bot_id, bot, narrow, settings_width, f32::INFINITY))
-        .flatten();
-    let browser_pill = virtual_browser_pill(s, k, bot_id, narrow);
-    let head_room =
-        8.0 + if big.is_some() {
-            (line(k, 17.0) + line(k, 15.0)).max(44.0)
-        } else {
-            0.0
-        } + if thin.is_some() {
-            8.0 + key_size.max(24.0)
-        } else if browser_pill.is_some() {
-            8.0 + 24.0
-        } else {
-            0.0
-        };
-    let sub_pills = (thin.is_some() || browser_pill.is_some()).then(|| {
-        row()
-            .gap(6.0)
-            .center_y()
-            .flex_wrap()
-            .justify_center()
-            .children(thin)
-            .children(browser_pill)
-    });
-    let header = col()
+) -> El {
+    let mut header = col()
         .key("chat-header")
         .w_full()
-        .px(if narrow { 10.0 } else { 16.0 })
         .items_center()
         .gap(6.0)
-        .children(big)
-        .children(sub_pills)
+        .pb(8.0);
+    if narrow {
+        // Keep a readable title beside Back. A wider phone or narrow desktop
+        // can still fit the room's speaking mode instead of its icon.
+        let spare = (settings_width / crate::theme::zoom(s) - 200.0).max(0.0);
+        let controls = row()
+            .key("chat-navigation")
+            .w_full()
+            .min_h(36.0)
+            .gap(4.0)
+            .center_y()
+            .child(round_icon_button(
+                "back-bots",
+                tr("返回 Bot 列表"),
+                &icons::ARROW_LEFT,
+                36.0,
+                k,
+                State::deselect_bot,
+            ))
+            .child(thread_picker(s, k, bot_id).grow(1.0))
+            .children(chat_tools(s, k, bot_id, bot, true, settings_width, spare));
+        header = header.child(controls);
+    }
+    header
+        .children(virtual_browser_pill(s, k, bot_id, narrow))
         .on_drawn_layout_tx(|s: &mut State, _, tx| {
             let changed = sync_dev_context(s) | super::chat_side::sync_bookmarks(s);
             if !changed {
                 tx.live_only();
             }
-        });
-    (header, head_room)
+        })
 }
 
-/// The thin island: the conversation's status pills, then its side-panel and ⋯ keys, as small as
-/// its pills on a desktop. With under `PILLS_ROOM` points to spare it keeps only its context ring
-/// and keys, so its chips never run over the Bot list beside it.
-fn thin_island_of(
+fn chat_tools(
     s: &State,
     k: &Kit,
     bot_id: &str,
@@ -2624,16 +2555,37 @@ fn thin_island_of(
             spare >= PILLS_ROOM,
         )
     };
-    thin_island(pills, keys, s, k)
+    toolbar(pills, keys, k)
 }
 
-/// In a wide window the thin island sits in the window's top-right corner, under
-/// Windows' caption keys. None with no conversation open.
-/// `room` is the width it may take before it reaches the Bot list.
-pub(super) fn corner_island(s: &State, k: &Kit, settings_width: f32, room: f32) -> Option<El> {
+/// Share the same toolbar when the Bot panel is minimized or displaced by a widget.
+pub(super) fn corner_tools(
+    s: &State,
+    k: &Kit,
+    settings_width: f32,
+    room: f32,
+    bots_visible: bool,
+) -> Option<El> {
     let id = s.selected.as_deref()?;
     let bot = s.bots.iter().find(|b| b["id"] == id);
-    thin_island_of(s, k, id, bot, false, settings_width, room)
+    let title_width = if bots_visible {
+        0.0
+    } else {
+        (room * 0.4).min(240.0)
+    };
+    let tools = chat_tools(s, k, id, bot, false, settings_width, room - title_width);
+    if bots_visible {
+        return tools;
+    }
+    Some(
+        row()
+            .key("chat-navigation")
+            .center_y()
+            .gap(6.0)
+            .justify_between()
+            .child(thread_picker(s, k, id).max_w(title_width))
+            .children(tools),
+    )
 }
 
 /// About the widest the developer's chips get with their names at their 120-point caps, an
@@ -2697,7 +2649,7 @@ pub(super) fn chat(
     };
     let bot = s.bots.iter().find(|b| b["id"] == bot_id);
     let name = bot.and_then(|b| b["name"].as_str()).unwrap_or("Bot");
-    let (header, head_room) = navigation_header(s, k, bot_id, bot, name, narrow, settings_width);
+    let header = navigation_header(s, k, bot_id, bot, narrow, settings_width);
     let mut surface = col()
         .key("chat-surface")
         .h_full()
@@ -2883,12 +2835,23 @@ pub(super) fn chat(
                 .pt(6.0)
                 .pl(pad_left)
                 .pr(pad_right)
-                .pb(if s.thinking.is_empty() { 20.0 } else { 0.0 })
+                .pb(20.0)
+                // The virtual list must end the scroll viewport. Give live Bot status
+                // its own trailing row so new messages push it down as they grow.
                 .virtual_rows(
-                    s.messages.len(),
+                    s.messages.len() + usize::from(!s.thinking.is_empty()),
                     110.0 * (s.font_size / 14.0).clamp(0.85, 1.5),
-                    |s: &State, i| s.message_key_at(i),
+                    |s: &State, i| {
+                        if i == s.messages.len() {
+                            std::borrow::Cow::Borrowed("thinking")
+                        } else {
+                            s.message_key_at(i)
+                        }
+                    },
                     move |s: &State, i| {
+                        if i == s.messages.len() {
+                            return thinking_rows(s, &row_kit).w_full();
+                        }
                         let index = timeline_index
                             .get_or_init(|| super::timeline::TimelineIndex::cached(s));
                         super::timeline::message_row_indexed(
@@ -2904,21 +2867,11 @@ pub(super) fn chat(
                     s.selected.as_deref(),
                     s.thread.as_deref(),
                     s.message_keys_revision,
+                    s.thinking.is_empty(),
                     s.font_size.to_bits(),
                     s.ui_size.to_bits(),
                 )),
         );
-        if !s.thinking.is_empty() {
-            scroll = scroll.child(
-                thinking_rows(s, k, bot)
-                    .w_full()
-                    .max_w(790.0)
-                    .self_center()
-                    .pl(pad_left)
-                    .pr(pad_right)
-                    .pb(20.0),
-            );
-        }
     }
     let composer = composer(s, k, narrow, width, height, sidebar_width);
     // Each Bot gets its own scroll viewport; the composer stays mounted across switches.
@@ -2958,7 +2911,7 @@ pub(super) fn chat(
             .grow(1.0)
             .min_h(0.0)
             // Reserve the actual height of wrapped controls, including while reading older replies.
-            .child(col().key("chat-head-room").min_h(head_room).child(header))
+            .child(header)
             .child(page),
     );
     if let Some(trouble) = offline_trouble(s) {
@@ -4122,7 +4075,7 @@ fn worker<'a>(s: &'a State, task: &str) -> Option<(&'a Value, &'a str)> {
 }
 
 /// What a run says beside its dots: its place in the queue, else its Bot's playful line.
-pub(crate) fn working_line(who: &Value, task: &str, raw_step: &str) -> String {
+fn working_line(who: &Value, task: &str, raw_step: &str) -> String {
     // `queued:N` (controller/worker.rs): N runs wait ahead of this one for a sandbox.
     if let Some(ahead) = raw_step.strip_prefix("queued:") {
         genmubot_client_core::i18n::t("排队中（前面 {0} 个）", &[ahead])
@@ -4242,7 +4195,7 @@ fn writing(s: &State, task: &str) -> bool {
         .any(|m| m["role"] == "assistant" && m["streaming"] == true && m["task_id"] == task)
 }
 
-fn thinking_rows(s: &State, k: &Kit, _bot: Option<&Value>) -> El {
+fn thinking_rows(s: &State, k: &Kit) -> El {
     let mut rows = col().key("thinking").gap(16.0).min_w(0.0);
     for (task, ..) in &s.thinking {
         if writing(s, task) {
@@ -4618,20 +4571,6 @@ pub(super) fn task_summary_indexed(
     )
 }
 
-/// The chat title's avatar is a 28pt secondary keycap with a 24pt face; the default robot
-/// stands on the bar itself at 32, with no key under it.
-pub(crate) fn title_avatar<S: 'static>(s: &State, bot: &Value, k: &Kit) -> El {
-    let emoji = bot["avatar_emoji"].as_str().unwrap_or("🤖");
-    if bot["members"].is_array() || emoji.is_empty() || emoji == "🤖" {
-        return crate::art::avatar_in::<S>(s, bot, 32.0, k.dark);
-    }
-    crate::theme::raise_on(k, el(), crate::theme::face_fill(k))
-        .size(28.0, 28.0)
-        .radius(crate::theme::radius::MD)
-        .center()
-        .child(crate::art::avatar_in::<S>(s, bot, 24.0, k.dark))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4738,7 +4677,7 @@ mod tests {
                 let mut layout = col()
                     .w_full()
                     .h_full()
-                    .child(navigation_header(s, &k, "b1", bot, "Helper", false, 960.0).0);
+                    .child(navigation_header(s, &k, "b1", bot, false, 960.0));
                 if s.chat_side {
                     layout = layout.child(super::chat_side::panel(s, &k, 720.0));
                 }
@@ -4771,18 +4710,35 @@ mod tests {
     }
 
     #[test]
-    fn head_room_accounts_for_virtual_browser_pill_when_screen_island_is_out() {
+    fn a_wide_chat_reserves_no_title_row_and_fits_the_virtual_browser_control() {
         let bot = json!({"id": "b1", "name": "Helper"});
-        let mut s = State {
+        let s = State {
             ready: true,
             fixture: true,
-            screen_island_out: true,
-            bots: vec![bot.clone()],
+            bots: vec![bot],
             selected: Some("b1".into()),
             ..State::default()
         };
-        let k = crate::theme::kit(false);
-        let (_, without_pill) = navigation_header(&s, &k, "b1", Some(&bot), "Helper", false, 960.0);
+        let header_height = |s: State| {
+            let mut rt = rune::Runtime::new(
+                s,
+                |s, _| {
+                    col().w_full().h_full().child(navigation_header(
+                        s,
+                        &crate::theme::kit(false),
+                        "b1",
+                        s.bots.first(),
+                        false,
+                        960.0,
+                    ))
+                },
+                (960.0, 720.0),
+                rune::Env::new(false, 1.0),
+            );
+            rt.frame(0.0);
+            (rt.presented("chat-header").unwrap().0[3], rt.state)
+        };
+        let (without_pill, mut s) = header_height(s);
         assert_eq!(without_pill, 8.0);
 
         s.virtual_browser = Some(json!({
@@ -4792,9 +4748,8 @@ mod tests {
             "title": "Example",
             "held": false,
         }));
-        let (_, with_pill) = navigation_header(&s, &k, "b1", Some(&bot), "Helper", false, 960.0);
-        assert_eq!(with_pill, 40.0);
-        assert!(with_pill > without_pill + 24.0);
+        let (with_pill, _) = header_height(s);
+        assert_eq!(with_pill, without_pill + 24.0);
     }
 
     #[test]
@@ -4874,7 +4829,7 @@ mod tests {
                 let pills = dev_context_pills(s, &k, "b1", s.bots.first(), false, 1000.0, true);
                 let menu = context_menu(s, &k).map(|m| m.build(&k));
                 col()
-                    .children(thin_island(pills, Vec::new(), s, &k))
+                    .children(toolbar(pills, Vec::new(), &k))
                     .children(menu)
             },
             (720.0, 320.0),
@@ -5434,11 +5389,12 @@ mod tests {
             s,
             |s, _| {
                 let k = crate::theme::kit(false);
-                let (title, subtitle, picker) = heading(s, "b1", s.bots.first(), "助手");
-                let face =
-                    island_face::<State>(s, &k, s.bots.first(), &title, &subtitle, picker, 32.0);
                 let menu = thread_menu(s, &k).map(|m| m.build(&k));
-                col().w_full().gap(8.0).child(face).children(menu)
+                col()
+                    .w_full()
+                    .gap(8.0)
+                    .child(thread_picker(s, &k, "b1"))
+                    .children(menu)
             },
             (480.0, 400.0),
             Env::new(false, 1.0),
@@ -5775,13 +5731,13 @@ mod tests {
                 |s, _| {
                     let k = crate::theme::kit(false);
                     let bot = s.bots.first();
-                    navigation_header(s, &k, "b1", bot, "助手", true, 390.0).0
+                    navigation_header(s, &k, "b1", bot, true, 390.0)
                 }
             } else {
                 |s, _| {
                     let k = crate::theme::kit(false);
                     let bot = s.bots.first();
-                    navigation_header(s, &k, "b1", bot, "助手", false, 390.0).0
+                    navigation_header(s, &k, "b1", bot, false, 390.0)
                 }
             };
             let mut rt = Runtime::new(s, view, (390.0, 200.0), Env::new(false, 1.0));
@@ -6349,7 +6305,7 @@ mod tests {
             s,
             |s, _| {
                 let k = crate::theme::kit(false);
-                thinking_rows(s, &k, s.bots.first())
+                thinking_rows(s, &k)
             },
             (720.0, 240.0),
             Env::new(false, 1.0),

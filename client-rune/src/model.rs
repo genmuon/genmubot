@@ -1283,9 +1283,6 @@ pub struct State {
     /// joined by `#`) hidden from the desktop screen-edge usage bar. Empty means show all.
     pub usage_edge_hidden: Vec<String>,
     pub usage_edge_computer: Option<String>,
-    pub screen_island: bool,
-    /// That island is on screen now, so the chat header leaves it out.
-    pub screen_island_out: bool,
     pub selection_anywhere: bool,
     pub(crate) selection_rules: crate::view::selection_bar::Rules,
     pub selection_trusted: bool,
@@ -1314,10 +1311,8 @@ pub struct State {
     pub(crate) release_notes: Option<(String, Vec<Value>)>,
     pub boot: Value,
     pub bots: Vec<Value>,
-    /// Approvals still to decide, as the Bot list shows them: `presentation::waiting`.
+    /// The Bot list has one inbox. Questions link to their conversation and are never batch actions.
     pub waiting: Vec<Value>,
-    /// Pending `ask_user` questions across personal bots: `presentation::waiting_questions`.
-    pub waiting_questions: Vec<Value>,
     /// After a failed read of them: when to ask again, and how many reads failed in a row.
     pub waiting_retry: Option<(Instant, u32)>,
     /// Frozen batch confirmation snapshot for the desktop waiting tray: `(decision, items)`.
@@ -1632,8 +1627,6 @@ impl Default for State {
             usage_edge: false,
             usage_edge_hidden: Vec::new(),
             usage_edge_computer: None,
-            screen_island: false,
-            screen_island_out: false,
             selection_anywhere: false,
             selection_rules: Default::default(),
             selection_trusted: true,
@@ -1656,7 +1649,6 @@ impl Default for State {
             boot: Value::Null,
             bots: vec![],
             waiting: vec![],
-            waiting_questions: vec![],
             waiting_retry: None,
             waiting_batch_confirm: None,
             old_data_due: None,

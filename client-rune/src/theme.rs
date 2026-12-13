@@ -1426,7 +1426,7 @@ pub(crate) fn glassy(s: &crate::model::State) -> bool {
     cfg!(target_os = "macos") && !matches!(s.glass_mode.as_str(), "clay" | "solid")
 }
 
-/// One surface for desktop widgets, the conversation island and its switcher.
+/// The two compact desktop widget forms share the same surface.
 ///
 /// Rune skips `.fill(...)` on elements carrying `.system_material(...)` whenever native materials
 /// are active (macOS), so in `flow` mode the system Liquid Glass sits on the outer shell while
@@ -1434,18 +1434,10 @@ pub(crate) fn glassy(s: &crate::model::State) -> bool {
 /// `glass_colors`) and hairline border. In `solid` and `clay` modes — and on platforms without
 /// native glass — the shell paints directly with the theme's opaque face instead of an
 /// uncomposited `liquid::slot`.
-pub(crate) fn island_surface(
-    key: &'static str,
-    content: El,
-    s: &crate::model::State,
-    k: &Kit,
-    radius: f32,
-    motion: Option<rune::Spring>,
-) -> El {
-    let mut outer = rune::col().key(key).radius(radius);
-    if let Some(spring) = motion {
-        outer = outer.motion(spring);
-    }
+pub(crate) fn island_surface(content: El, s: &crate::model::State, k: &Kit) -> El {
+    let key = "widget-compact";
+    let radius = ISLAND / 2.0;
+    let outer = rune::col().key(key).radius(radius);
     if s.glass_mode == "clay" {
         let clay_shadow = parse("#45423f").expect("clay shadow");
         return outer
@@ -1478,14 +1470,11 @@ pub(crate) fn island_surface(
     let tint = (s.glass_tint / 100.0).clamp(0.0, 1.0);
     let veil_alpha = 0.86 + 0.10 * tint;
     let face = sheet(s, k).alpha(veil_alpha);
-    let mut veil = content
+    let veil = content
         .key(format!("{key}-veil"))
         .radius(radius)
         .fill(face)
         .border(0.5, k.c.border_base);
-    if let Some(spring) = motion {
-        veil = veil.motion(spring);
-    }
     outer
         .system_material(rune::SystemMaterial::Glass)
         .box_shadow(shadow_far)

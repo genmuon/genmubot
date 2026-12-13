@@ -14,7 +14,7 @@
 
 <br />
 
-<img src="docs/assets/readme/hero-en.webp" alt="Genmubot — GitHub PR ウィジェットとダイナミックアイランドを備えた Rust ネイティブのマルチエンジン AI ワークベンチ" width="100%" />
+<img src="docs/assets/readme/hero-ja.webp" alt="Genmubot のワークベンチ、Bot サイドバーの会話切り替え、GitHub PR ウィジェット" width="100%" />
 
 </div>
 
@@ -44,18 +44,13 @@ Genmubot は、すでにお持ちの AI サブスクリプションと API キ�
 
 <table>
   <tr>
-    <td width="50%" align="center">
-      <img src="docs/assets/readme/card-island-en.webp" alt="ダイナミックアイランド — アプリを離れずに選択肢を選び、操作を承認" width="100%" />
-    </td>
-    <td width="50%" align="center">
+    <td width="33%" align="center">
       <img src="docs/assets/readme/card-widgets-en.webp" alt="サンドボックス化された QuickJS ネイティブウィジェットと、内蔵の IMAP/POP3 メールクライアント" width="100%" />
     </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center">
+    <td width="33%" align="center">
       <img src="docs/assets/readme/card-space-en.webp" alt="人と Bot が CRDT で共同編集するドキュメントと表" width="100%" />
     </td>
-    <td width="50%" align="center">
+    <td width="33%" align="center">
       <img src="docs/assets/readme/card-connectors-en.webp" alt="コネクタ、MCP、他の AI からの移行" width="100%" />
     </td>
   </tr>
@@ -65,7 +60,7 @@ Genmubot は、すでにお持ちの AI サブスクリプションと API キ�
 
 - **Rust & [Rune](https://github.com/anomalyco/rune) ネイティブデスクトップ UI（`client-rune/`）** — [Rune](https://github.com/anomalyco/rune) で構築した GPU アクセラレーション対応の macOS / Windows / Linux ネイティブクライアント。Electron の肥大化がなく、リキッドガラス描画とスプリングアニメーションを低メモリで動かします。（macOS / Windows では HTML メールやドキュメントのプレビュー時のみ OS 標準の WebView をオンデマンドで使用します。Linux では外部アプリで開きます。）
 - **マルチエンジンの Bot ワークベンチ** — Codex、Claude Code、OpenCode、Antigravity、Grok Build、または内蔵の HTTP API 直結ブリッジ（OpenAI、Anthropic、Google Gemini）で、長く動く Bot を実行します。セッションの再開、実行中の軌道修正、Bot ごとの専用ワークスペース、永続する `MEMORY.md`、`skills/`、定期タスク、全体検索に対応しています。
-- **操作できるダイナミックアイランドと段階的な権限・承認** — ローカルファーストの個人用ワークベンチとして、Bot ごとにアクセス段階（`読み取り専用` / `ワークスペース` / `フルアクセス`）を設定できます（macOS / Linux で新規作成した自分の Bot は既定でフルアクセス、ストアから導入した Bot はコネクタなしのワークスペースで開始します）。Bot からの質問（`ask_user`）やコネクタ操作の承認は画面上部で行え、SSH デプロイ・メール送信・パソコン操作・破壊的な GitHub 書き込みはメインウィンドウで確認します。詳しくは [docs/security.md](docs/security.md) を参照してください。
+- **Bot の権限と承認** — ローカルファーストの個人用ワークベンチとして、Bot ごとにアクセス段階（`読み取り専用` / `ワークスペース` / `フルアクセス`）を設定できます（macOS / Linux で新規作成した自分の Bot は既定でフルアクセス、ストアから導入した Bot はコネクタなしのワークスペースで開始します）。Bot サイドバーの「あなた待ち」に質問と承認依頼がまとまります。質問を選ぶと、元の会話で回答できます。SSH によるデプロイ、メール送信、パソコンの操作、取り消しが難しい GitHub への書き込みはメインウィンドウで内容を確認します。詳しくは [docs/security.md](docs/security.md) を参照してください。
 - **他の AI からの移行** — ChatGPT、Claude、Gemini、DeepSeek、ローカルの CLI ツールから、「新しい Bot を作成 → 他の AI から移行」で移行できます。
   1. **記憶を貼る**（どの AI からでも文脈を要約させるエクスポート用プロンプトを、ワンクリックでコピー）
   2. **ファイルを読み込む**（ChatGPT と Claude の公式 `.zip` / `conversations.json` / `memories.json`、`CLAUDE.md`、`AGENTS.md`、`.cursorrules`、オープンな移行用 JSON）

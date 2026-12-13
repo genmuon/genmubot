@@ -2377,7 +2377,7 @@ fn close_named(owner: &Owner, confirmed: bool, chat: &Chat) -> Result<(), String
     })
 }
 
-/// The screen-top island's list closes conversations that are not the open one.
+/// Confirmations stay bound to the named conversation when the selected tab changes.
 #[test]
 fn a_confirmed_close_names_its_own_tab_whichever_is_open() {
     let owner = Owner::new();
