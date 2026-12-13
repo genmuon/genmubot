@@ -5054,6 +5054,20 @@ struct FileVersion {
 }
 
 impl FileVersions {
+    /// A fresh read can establish absence after a deletion. The next write
+    /// still uses create_new, so a concurrent replacement is never overwritten.
+    pub(crate) fn begin_read(&self, path: &Path) -> Result<(), String> {
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.is_file() => Ok(()),
+            Ok(_) => Err("Not a regular file".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.0.lock().unwrap().remove(path);
+                Err("File does not exist".into())
+            }
+            Err(error) => Err(format!("Failed to read file metadata: {error}")),
+        }
+    }
+
     pub(crate) fn observe(&self, path: &Path, bytes: &[u8], partial: Option<&std::fs::Metadata>) {
         let observed = FileVersion {
             hash: Sha256::digest(bytes).into(),

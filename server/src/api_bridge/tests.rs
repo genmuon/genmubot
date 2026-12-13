@@ -199,6 +199,15 @@ async fn workspace_reads_edits_and_commands_share_one_root_and_detect_intervenin
     std::fs::remove_file(&path).unwrap();
     assert!(rw.execute("write_file", &write).await.1);
     assert!(!path.exists());
+    // A new read proves absence. A file created in the meantime still wins.
+    assert!(rw.execute("read_file", &read).await.1);
+    std::fs::write(&path, "peer").unwrap();
+    assert!(rw.execute("write_file", &write).await.1);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "peer");
+    std::fs::remove_file(&path).unwrap();
+    assert!(rw.execute("read_file", &read).await.1);
+    assert!(!rw.execute("write_file", &write).await.1);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
 }
 #[tokio::test]
 #[cfg(unix)]

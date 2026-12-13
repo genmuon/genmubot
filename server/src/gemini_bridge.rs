@@ -1120,10 +1120,8 @@ fn read_versioned(
     let raw_path = args["path"]
         .as_str()
         .ok_or("Missing required argument: path")?;
-    let path = resolve_tool_path(root, raw_path, access, false)?;
-    if !path.is_file() {
-        return Err(format!("Not a regular file: {raw_path}"));
-    }
+    let path = resolve_tool_path(root, raw_path, access, true)?;
+    files.begin_read(&path)?;
     let (text_owned, file_truncated) = if crate::bridge_extras::is_office_or_pdf_path(&path) {
         let bytes = crate::bridge_extras::read_file_bounded(
             &path,
@@ -5081,6 +5079,11 @@ dK0Hj/rEB9f6KPUBp4Kys8U=
         assert!(tool_write_file(ws.path(), &request, Access::Workspace, &files).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "peer");
         read_versioned(ws.path(), &request, Access::Workspace, &files).unwrap();
+        tool_write_file(ws.path(), &request, Access::Workspace, &files).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "base");
+        std::fs::remove_file(&path).unwrap();
+        assert!(tool_write_file(ws.path(), &request, Access::Workspace, &files).is_err());
+        assert!(read_versioned(ws.path(), &request, Access::Workspace, &files).is_err());
         tool_write_file(ws.path(), &request, Access::Workspace, &files).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "base");
     }

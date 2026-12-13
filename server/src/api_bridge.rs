@@ -1087,6 +1087,7 @@ fn tool_read_file_sync(
         MAX_FILE_READ_BYTES
     };
 
+    files.begin_read(&path)?;
     let (text_owned, file_truncated) = if crate::bridge_extras::is_office_or_pdf_path(&path) {
         let bytes = crate::bridge_extras::read_file_bounded(
             &path,
@@ -1099,11 +1100,6 @@ fn tool_read_file_sync(
         files.observe(&path, &bytes, None);
         (doc.text, doc.truncated)
     } else {
-        let pre_meta =
-            std::fs::metadata(&path).map_err(|e| format!("Failed to read file metadata: {e}"))?;
-        if !pre_meta.is_file() {
-            return Err("Not a regular file".into());
-        }
         let mut file =
             std::fs::File::open(&path).map_err(|e| format!("Failed to open file: {e}"))?;
         let meta = file
