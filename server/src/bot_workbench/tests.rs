@@ -1732,7 +1732,7 @@ async fn a_resume_that_died_starts_over_from_the_history() {
 }
 #[test]
 fn a_failed_checkpoint_overrides_init_and_cannot_skip_a_saved_turn() {
-    for (status, failed, id) in [("completed", false, ""), ("failed", true, "earlier")] {
+    for (status, failed) in [("completed", false), ("failed", true)] {
         let (a, _d) = fixture();
         let task = {
             let mut c = a.db.lock().unwrap();
@@ -1752,7 +1752,7 @@ fn a_failed_checkpoint_overrides_init_and_cannot_skip_a_saved_turn() {
             .unwrap();
             for e in [
                 json!({"type":"system","subtype":"init","session_id":"earlier"}),
-                json!({"type":"result","is_error":failed,"session_id":id}),
+                json!({"type":"result","is_error":failed,"session_id":""}),
             ] {
                 event(&c, &recent, "output", e).unwrap();
             }

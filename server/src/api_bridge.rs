@@ -3374,7 +3374,7 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
     Box::pin(async move {
         validate_credential_policy(&config.base_url, api_key)?;
         validate_loopback_target(&config.base_url, &config.blocked_loopback_ports)?;
-        let session_id = config
+        let mut session_id = config
             .resume
             .clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -3521,7 +3521,7 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
                             "type": "result",
                             "subtype": "error_during_execution",
                             "is_error": true,
-                            "session_id": session_id,
+                            "session_id": "",
                             "result": scrubbed,
                             "usage": total_usage.to_json(),
                         }),
@@ -3581,7 +3581,7 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
                             "type": "result",
                             "subtype": "error_during_execution",
                             "is_error": true,
-                            "session_id": session_id,
+                            "session_id": "",
                             "result": msg,
                             "usage": total_usage.to_json()
                         }),
@@ -3727,7 +3727,12 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
             if iteration + 1 == max_iterations {
                 let msg = format!("Reached maximum tool loop limit ({max_iterations} iterations)");
                 if persist_session {
-                    let _ = save_session(config.sessions_dir.as_deref(), &session_id, turns);
+                    if let Err(error) =
+                        save_session(config.sessions_dir.as_deref(), &session_id, turns)
+                    {
+                        eprintln!("{error}");
+                        session_id.clear();
+                    }
                 }
                 let _ = emit_json(
                     out,
@@ -3746,7 +3751,6 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
         }
 
         // A completed write must not be repeated because the optional resume file failed.
-        let mut session_id = session_id;
         if persist_session {
             if let Err(error) = save_session(config.sessions_dir.as_deref(), &session_id, turns) {
                 eprintln!("{error}");

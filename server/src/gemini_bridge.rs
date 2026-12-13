@@ -2433,7 +2433,7 @@ fn run_bridge_inner<'a>(
             return Err("Invalid Gemini model ID".into());
         }
 
-        let session_id = cli
+        let mut session_id = cli
             .resume
             .clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -2548,7 +2548,7 @@ fn run_bridge_inner<'a>(
                             "type": "result",
                             "subtype": "error_during_execution",
                             "is_error": true,
-                            "session_id": session_id,
+                            "session_id": "",
                             "result": err_text,
                             "usage": usage.to_json(),
                         }));
@@ -2573,7 +2573,7 @@ fn run_bridge_inner<'a>(
                             "type": "result",
                             "subtype": "error_during_execution",
                             "is_error": true,
-                            "session_id": session_id,
+                            "session_id": "",
                             "result": err_text,
                             "usage": usage.to_json(),
                         }));
@@ -2608,7 +2608,7 @@ fn run_bridge_inner<'a>(
                         "type": "result",
                         "subtype": "error_during_execution",
                         "is_error": true,
-                        "session_id": session_id,
+                        "session_id": "",
                         "result": err_text,
                         "usage": usage.to_json(),
                     }));
@@ -2685,7 +2685,7 @@ fn run_bridge_inner<'a>(
                     "type": "result",
                     "subtype": "error_during_execution",
                     "is_error": true,
-                    "session_id": session_id,
+                    "session_id": "",
                     "result": err_text,
                     "usage": usage.to_json(),
                 }));
@@ -2760,14 +2760,13 @@ fn run_bridge_inner<'a>(
                             "type": "result",
                             "subtype": "error_during_execution",
                             "is_error": true,
-                            "session_id": session_id,
+                            "session_id": "",
                             "result": err_text,
                             "usage": usage.to_json(),
                         }));
                         return Err(err_text);
                     }
                 }
-                let mut session_id = session_id;
                 if persist_session {
                     if let Err(error) = save_session(&cli.sessions_dir, &session_id, &contents) {
                         eprintln!("{error}");
@@ -2958,7 +2957,12 @@ fn run_bridge_inner<'a>(
                 "parts": response_parts,
             }));
             if persist_session {
-                let _ = save_session(&cli.sessions_dir, &session_id, &contents);
+                if let Err(error) = save_session(&cli.sessions_dir, &session_id, &contents) {
+                    eprintln!("{error}");
+                    if iteration == max_iterations {
+                        session_id.clear();
+                    }
+                }
             }
         }
 
@@ -3649,6 +3653,7 @@ dK0Hj/rEB9f6KPUBp4Kys8U=
         let last = emitted.last().unwrap();
         assert_eq!(last["type"], "result");
         assert_eq!(last["is_error"], true);
+        assert_eq!(last["session_id"], "");
         assert!(!last.to_string().contains(secret));
     }
 
@@ -3902,6 +3907,7 @@ dK0Hj/rEB9f6KPUBp4Kys8U=
         assert_eq!(last["type"], "result");
         assert_eq!(last["subtype"], "error_during_execution");
         assert_eq!(last["is_error"], true);
+        assert_eq!(last["session_id"], "");
     }
 
     #[tokio::test]

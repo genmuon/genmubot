@@ -1634,6 +1634,7 @@ async fn non_sse_json_refusal_and_empty_eof_emit_error_instead_of_success() {
         assert_eq!(last["type"], "result");
         assert_eq!(last["subtype"], "error_during_execution");
         assert_eq!(last["is_error"], true);
+        assert_eq!(last["session_id"], "");
     }
 
     server_handle.abort();
