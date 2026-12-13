@@ -452,8 +452,9 @@ pub async fn execute_browser_tool(
             .await
             .map_err(|e| e.to_string())?;
         match reply {
+            SurfaceReplyPayload::Ack { .. } => Ok(()),
             SurfaceReplyPayload::Error { message } => Err(message),
-            _ => Ok(()),
+            _ => Err(SurfaceError::InputUnconfirmed.to_string()),
         }
     };
 

@@ -49,6 +49,7 @@ pub enum SurfaceError {
     BrowserNotFound,
     BrowserLaunch(String),
     Cdp(CdpError),
+    InputUnconfirmed,
     InvalidBotId(String),
     TakeoverActive,
     TakeoverRequired,
@@ -66,6 +67,9 @@ impl std::fmt::Display for SurfaceError {
             ),
             Self::BrowserLaunch(msg) => write!(f, "failed to launch headless browser: {msg}"),
             Self::Cdp(err) => write!(f, "{err}"),
+            Self::InputUnconfirmed => f.write_str(
+                "Browser input outcome unknown. Use browser_read or browser_screenshot to check the page before acting again. Do not resubmit unless you confirm it failed.",
+            ),
             Self::InvalidBotId(id) => write!(f, "invalid bot id for browser profile: {id}"),
             Self::TakeoverActive => {
                 write!(f, "human owner holds takeover control; bot action cancelled")
@@ -431,6 +435,7 @@ struct SurfaceEntry {
     bot_id: String,
     surface_id: String,
     session: CdpSession,
+    input_unconfirmed: AtomicBool,
     guard: Arc<TakeoverGuard>,
     page: Mutex<PageInfo>,
     last_owner_seen: Mutex<Instant>,
@@ -506,6 +511,39 @@ impl SurfaceEntry {
 
     fn update_page(&self, info: PageInfo) {
         *self.page.lock().unwrap_or_else(|e| e.into_inner()) = info;
+    }
+
+    /// The takeover guard serializes bot commands. Mark the input *before*
+    /// dispatch so cancellation between a page submission and its reply is
+    /// handled just like a timeout. Owner input and passive previews are separate.
+    async fn execute_bot(&self, command: SurfaceCmd) -> Result<SurfaceReplyPayload, SurfaceError> {
+        let input = matches!(command, SurfaceCmd::Input { .. });
+        if input && self.input_unconfirmed.swap(true, Ordering::Relaxed) {
+            return Err(SurfaceError::InputUnconfirmed);
+        }
+        let result = self.execute(command).await;
+        if input
+            && matches!(
+                result,
+                Err(SurfaceError::Cdp(
+                    CdpError::Timeout(_) | CdpError::Closed | CdpError::InvalidResponse(_)
+                ))
+            )
+        {
+            return Err(SurfaceError::InputUnconfirmed);
+        }
+        if input
+            || matches!(
+                result,
+                Ok(SurfaceReplyPayload::Screenshot {
+                    jpeg_base64: Some(_),
+                    ..
+                })
+            )
+        {
+            self.input_unconfirmed.store(false, Ordering::Relaxed);
+        }
+        result
     }
 
     /// Callers retain their distinct takeover rules. Only successful page operations
@@ -810,6 +848,7 @@ impl VirtualSurfaceInner {
             bot_id: bot_id.to_owned(),
             surface_id: surface_id.to_owned(),
             session,
+            input_unconfirmed: AtomicBool::new(false),
             guard: Arc::new(TakeoverGuard::new()),
             page: Mutex::new(PageInfo {
                 url: "about:blank".into(),
@@ -1207,7 +1246,7 @@ impl SurfaceProvider for VirtualSurfaceManager {
                 .inner
                 .ensure_surface_entry(&bot_id, &surface_id)
                 .await?;
-            entry.guard.run_bot_action(entry.execute(command)).await
+            entry.guard.run_bot_action(entry.execute_bot(command)).await
         })
     }
 
@@ -1297,6 +1336,7 @@ impl SurfaceProvider for VirtualSurfaceManager {
                 .guard
                 .run_bot_action(async {
                     let summary = entry.session.get_dom_summary().await?;
+                    entry.input_unconfirmed.store(false, Ordering::Relaxed);
                     entry.update_url_title(summary.url.clone(), summary.title.clone());
                     Ok(summary)
                 })
@@ -1594,6 +1634,7 @@ pub mod tests {
         disposed_contexts: Mutex<Vec<String>>,
         navigated: Mutex<Vec<(String, String)>>,
         inputs: Mutex<Vec<(String, String, Value)>>,
+        drop_release_reply: AtomicBool,
         screenshot_b64: Mutex<String>,
         screenshot_calls: AtomicUsize,
         cookies_by_context: Mutex<HashMap<String, Vec<Value>>>,
@@ -1687,6 +1728,13 @@ pub mod tests {
                                             &session_id,
                                         )
                                         .await;
+                                        if params["type"] == "mouseReleased"
+                                            && req_state
+                                                .drop_release_reply
+                                                .swap(false, Ordering::SeqCst)
+                                        {
+                                            return;
+                                        }
                                         let _ = req_sink
                                             .lock()
                                             .await
@@ -1898,6 +1946,60 @@ pub mod tests {
             }
         };
         json!({ "id": id, "result": result })
+    }
+
+    #[tokio::test]
+    async fn a_lost_click_ack_requires_a_fresh_bot_observation_before_more_input() {
+        let data = tempfile::tempdir().unwrap();
+        let (server, manager) = start_mock_manager(data.path()).await;
+        let bot = "checkout";
+        let surface = bridge::surface_id_for(bot);
+        let click = || {
+            bridge::execute_browser_tool(&manager, bot, "browser_click", json!({"x":0.5,"y":0.5}))
+        };
+        let shot = || SurfaceCmd::Screenshot { seen_mark: None };
+        manager
+            .execute_bot_command(bot, &surface, shot())
+            .await
+            .unwrap();
+        let submits = || {
+            server
+                .state
+                .inputs
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, _, params)| params["type"] == "mouseReleased")
+                .count()
+        };
+        for confirmed in 1..=2 {
+            server
+                .state
+                .drop_release_reply
+                .store(true, Ordering::SeqCst);
+            assert!(tokio::time::timeout(Duration::from_millis(700), click())
+                .await
+                .is_err());
+            assert_eq!(submits(), confirmed);
+            // A human's passive screen refresh must not acknowledge the bot's write.
+            manager
+                .execute_owner_command(bot, &surface, shot())
+                .await
+                .unwrap();
+            let error = click().await.unwrap_err();
+            assert!(error.contains("outcome unknown") && error.contains("browser_read"));
+            assert_eq!(submits(), confirmed);
+            if confirmed == 1 {
+                manager
+                    .execute_bot_command(bot, &surface, shot())
+                    .await
+                    .unwrap();
+            } else {
+                manager.get_dom_summary(bot, &surface).await.unwrap();
+            }
+        }
+        click().await.unwrap();
+        assert_eq!(submits(), 3);
     }
 
     #[tokio::test]
