@@ -9,6 +9,7 @@ on:
       - '.github/workflows/release.yml'
       - 'scripts/package-personal.py'
       - 'scripts/package-personal.iss'
+      - 'helper/macos/**'
   workflow_dispatch:
 
 permissions:
@@ -81,6 +82,9 @@ jobs:
             if (-not (Test-Path "$inno\ISCC.exe")) { throw "Inno Setup 6 not found" }
             Add-Content $env:GITHUB_PATH $inno
           }
+      - name: Check the bundled Mac helper before building Rust
+        if: runner.os == 'macOS'
+        run: swift build -c release --package-path helper/macos --scratch-path "$CARGO_TARGET_DIR/swift"
       - name: Build the Personal Edition
         shell: bash
         run: |

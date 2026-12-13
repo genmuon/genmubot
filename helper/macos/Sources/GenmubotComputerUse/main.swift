@@ -43,9 +43,9 @@ if (arguments.count == 7 || arguments.count == 11) && arguments[1] == "--socket"
     desktopToken = nil
     selectedBackend = nil
 }
-let serverPath = realpath(installDirectory + "/genmubot", nil).map {
-    defer { free($0) }
-    return String(cString: $0)
+let serverPath = realpath(installDirectory + "/genmubot", nil).map { path in
+    defer { free(path) }
+    return String(cString: path)
 }
 let serverIdentity: ServerIdentity? = serverPID.flatMap { pid in
     guard let token = serverToken,
