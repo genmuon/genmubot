@@ -639,9 +639,8 @@ impl Remote {
     }
 
     fn work_online(&self) -> bool {
-        // An older helper may announce itself before its first work poll arrives.
+        // Screen control and work polling are independent, including on wake.
         self.work_seen
-            .or(self.helper_seen)
             .is_some_and(|seen| seen.elapsed() < Duration::from_secs(ONLINE_SECONDS))
     }
     /// A Linux computer of the owner's gives them its shell; no bot's hands work there, only its
@@ -708,4 +707,20 @@ pub struct Hub {
     last_local_permissions: Mutex<Option<Value>>,
     /// When the local helper was last probed for permissions, to rate-limit passive reprobes.
     last_permission_probe: Mutex<Option<Instant>>,
+}
+
+#[test]
+fn work_readiness_tracks_the_executor_independently_of_screen_control() {
+    let mut remote = Remote::new(Some(vec![]));
+    let now = Instant::now();
+    let stale = now - Duration::from_secs(ONLINE_SECONDS + 1);
+    let states = [None, Some(stale), Some(now)];
+    for helper in states {
+        for worker in states {
+            remote.helper_seen = helper;
+            remote.work_seen = worker;
+            assert_eq!(remote.online(), helper == Some(now));
+            assert_eq!(remote.work_online(), worker == Some(now));
+        }
+    }
 }
