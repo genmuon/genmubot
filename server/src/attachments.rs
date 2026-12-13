@@ -558,15 +558,13 @@ pub async fn download(
 ) -> Result<Response, ApiError> {
     check_central_bot_allowed(&a, &headers, &bot)?;
     mine(&a, &a.db(), &headers, &id)?;
-    let (filename, bytes) = load(&a, &bot, &id).await?;
+    let (filename, bytes) = load(&a, &bot, &id, false).await?;
     Ok(file_response(bytes, &filename, query.inline))
 }
 pub async fn bytes(a: &App, bot: &str, id: &str) -> Result<Vec<u8>, ApiError> {
-    let (name, bytes) = load(a, bot, id).await?;
-    check_chat_file(&name, &bytes)?;
-    Ok(bytes)
+    Ok(load(a, bot, id, true).await?.1)
 }
-async fn load(a: &App, bot: &str, id: &str) -> Result<(String, Vec<u8>), ApiError> {
+async fn load(a: &App, bot: &str, id: &str, for_chat: bool) -> Result<(String, Vec<u8>), ApiError> {
     let (file, project, thread, content) = {
         let c = a.db.lock().unwrap();
         let file = get(&c, bot, id)?;
@@ -587,12 +585,16 @@ async fn load(a: &App, bot: &str, id: &str) -> Result<(String, Vec<u8>), ApiErro
     };
     // Hash the very buffer we hand off, outside the DB lock and the async worker.
     tokio::task::spawn_blocking(move || {
+        let name = file["filename"].as_str().unwrap();
+        if for_chat {
+            check_chat_file(name, &bytes)?;
+        }
         if file["size_bytes"].as_u64() != Some(bytes.len() as u64)
             || file["sha256"] != format!("{:x}", Sha256::digest(&bytes))
         {
             return Err(conflict("上传文件已变更，请重新提交。"));
         }
-        Ok((file["filename"].as_str().unwrap().to_owned(), bytes))
+        Ok((name.to_owned(), bytes))
     })
     .await
     .map_err(|_| missing())?
