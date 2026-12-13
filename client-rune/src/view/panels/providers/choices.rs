@@ -474,22 +474,28 @@ pub(super) fn choices(
                     })
                     .child(crate::view::virtual_column().w_full().virtual_rows(
                         shown.len().div_ceil(across),
-                        34.0,
+                        36.0,
                         move |_, i| Cow::Owned(format!("provider-model-{}", keys[i])),
                         move |s: &State, i| {
                             let models = &shown[i * across..];
-                            if across == 1 {
-                                return model_row(s, &kit, &record, vendor, &models[0]);
-                            }
-                            // The second column keeps its place under an odd count's last.
-                            row().w_full().gap(16.0).children((0..across).map(|at| {
-                                // Both start from nothing, so they share the row evenly.
-                                col().w(0.0).grow(1.0).min_w(0.0).children(
-                                    models
-                                        .get(at)
-                                        .map(|model| model_row(s, &kit, &record, vendor, model)),
-                                )
-                            }))
+                            let line = if across == 1 {
+                                model_row(s, &kit, &record, vendor, &models[0])
+                            } else {
+                                // The second column keeps its place under an odd count's last.
+                                row().w_full().gap(16.0).children((0..across).map(|at| {
+                                    // Both start from nothing, so they share the row evenly.
+                                    col().w(0.0).grow(1.0).min_w(0.0).children(
+                                        models.get(at).map(|model| {
+                                            model_row(s, &kit, &record, vendor, model)
+                                        }),
+                                    )
+                                }))
+                            };
+                            line.child(
+                                crate::theme::hairline(&kit)
+                                    .pin(Some(0.0), Some(0.0), Some(0.0), None)
+                                    .a11y_hidden(),
+                            )
                         },
                     )),
             ));

@@ -185,12 +185,9 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
     let editing = room.id.is_some();
     let full = room.members.len() >= MOST;
     let can_remove = room.members.len() > FEWEST;
-    let mut list = col()
-        .key("room-members")
-        .role("group")
-        .label(tr("群成员"))
-        .gap(2.0);
-    let mut free = col().gap(2.0);
+    let mut list = Vec::new();
+    let mut free = Vec::new();
+    let group = col().key("room-members").role("group").label(tr("群成员"));
     let mut available = false;
     for bot in &s.bots {
         let Some(id) = bot["id"].as_str() else {
@@ -255,26 +252,26 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
         if editing && !selected {
             available = true;
             if room.adding {
-                free = free.child(entry);
+                free.push(entry);
             }
         } else {
-            list = list.child(entry);
+            list.push(entry);
         }
     }
     if editing && available && !full {
-        list = list.child(
+        list.push(
             button_off("room-add", tr("添加成员"), k, s.busy, |s| {
                 s.room.adding = !s.room.adding
             })
             .self_start(),
         );
         if room.adding {
-            list = list.child(free);
+            list.extend(free);
         }
     }
     let missing_name = editing && room.name.text.trim().is_empty();
     let mut fields = col()
-        .gap(8.0)
+        .gap(4.0)
         .child(
             text(tr(if editing {
                 "群名称"
@@ -315,6 +312,7 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                 .color(crate::theme::danger(k))
                 .wrap_anywhere()
         }))
+        .child(crate::theme::hairline(k))
         .child(
             text(tr("发言模式"))
                 .font(font(k, 13.0, 500.0))
@@ -351,6 +349,7 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                 .color(k.c.text_muted)
                 .wrap_anywhere(),
         )
+        .child(crate::theme::hairline(k))
         .child(
             row()
                 .w_full()
@@ -390,13 +389,13 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                     .wrap_anywhere(),
                 ),
         )
-        .child(list);
+        .child(group.child(super::divided(k, list).gap(0.5)));
     if let Some(room_id) = room.id.clone()
         && s.bots
             .iter()
             .any(|b| b["id"].as_str() == Some(room_id.as_str()) && b["hidden"] == true)
     {
-        fields = fields.child(
+        fields = fields.child(crate::theme::hairline(k)).child(
             row()
                 .w_full()
                 .center_y()

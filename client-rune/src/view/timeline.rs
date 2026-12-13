@@ -2465,35 +2465,37 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                     let hash = payload_hash.clone();
                     let submit_questions = questions.clone();
                     let next = step_key.clone();
-                    field = field.child(
-                        crate::theme::well(
-                            k,
-                            TextInput::new(&s.edit(&text_key))
-                                .width(None)
-                                .label(format!("{prompt}：{}", tr("直接回答")))
-                                .placeholder(tr("直接回答"))
-                                .disabled(!s.ready || s.busy)
-                                .on_edit(move |s: &mut State| s.edit_mut(&bind))
-                                .on_change(move |s: &mut State, _| {
-                                    if !multiple {
-                                        s.edits.remove(&clear_choices);
-                                    }
-                                })
-                                .on_submit(move |s: &mut State, _| {
-                                    // Enter on an earlier question moves on; only the last sends.
-                                    if index + 1 < count {
-                                        *s.edit_mut(&next) =
-                                            rune::TextEdit::new((index + 1).to_string());
-                                    } else {
-                                        submit_answers(s, &submit_id, &hash, &submit_questions)
-                                    }
-                                })
-                                .plain()
-                                .build(k),
-                            s.edit(&text_key).focused,
-                        )
-                        .key(format!("question-answer-{id}-{index}")),
-                    );
+                    field = field
+                        .children(has_options.then(|| crate::theme::hairline(k)))
+                        .child(
+                            crate::theme::well(
+                                k,
+                                TextInput::new(&s.edit(&text_key))
+                                    .width(None)
+                                    .label(format!("{prompt}：{}", tr("直接回答")))
+                                    .placeholder(tr("直接回答"))
+                                    .disabled(!s.ready || s.busy)
+                                    .on_edit(move |s: &mut State| s.edit_mut(&bind))
+                                    .on_change(move |s: &mut State, _| {
+                                        if !multiple {
+                                            s.edits.remove(&clear_choices);
+                                        }
+                                    })
+                                    .on_submit(move |s: &mut State, _| {
+                                        // Enter on an earlier question moves on; only the last sends.
+                                        if index + 1 < count {
+                                            *s.edit_mut(&next) =
+                                                rune::TextEdit::new((index + 1).to_string());
+                                        } else {
+                                            submit_answers(s, &submit_id, &hash, &submit_questions)
+                                        }
+                                    })
+                                    .plain()
+                                    .build(k),
+                                s.edit(&text_key).focused,
+                            )
+                            .key(format!("question-answer-{id}-{index}")),
+                        );
                 }
                 body.push(field);
             }

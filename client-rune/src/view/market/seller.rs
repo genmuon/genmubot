@@ -911,8 +911,9 @@ fn publish_form(s: &State, form: &PublishDraft, k: &Kit) -> (El, Option<El>) {
     let off = !enabled(s) || pending(s);
     let body = col()
         .w_full()
-        .gap(12.0)
+        .gap(5.5)
         .child(heading(tr("上架一个 Bot"), k))
+        .child(crate::theme::hairline(k))
         .child(field(
             k,
             tr("选择 Bot"),
@@ -924,6 +925,7 @@ fn publish_form(s: &State, form: &PublishDraft, k: &Kit) -> (El, Option<El>) {
                 .flex_wrap()
                 .children(own_bots(s).map(|bot| bot_chip(s, bot, &form.package.bot, off, k))),
         ))
+        .child(crate::theme::hairline(k))
         .child(field(
             k,
             tr("一句话介绍"),
@@ -1309,7 +1311,7 @@ fn profile_form(s: &State, form: &ProfileDraft, k: &Kit) -> (El, Option<El>) {
     let name = str_at(user, "name");
     let mut body = col()
         .w_full()
-        .gap(12.0)
+        .gap(5.5)
         .child(heading(tr("作者资料"), k))
         .child(
             crate::theme::card(k).child(
@@ -1333,7 +1335,7 @@ fn profile_form(s: &State, form: &ProfileDraft, k: &Kit) -> (El, Option<El>) {
             ),
         );
     for (index, (_, label, _)) in SOCIALS.iter().enumerate() {
-        body = body.child(field(
+        body = body.child(crate::theme::hairline(k)).child(field(
             k,
             (*label).to_owned(),
             crate::theme::well(

@@ -659,9 +659,11 @@ fn picker(
             .key("bot-avatar-portrait-follow");
         return col()
             .w_full()
-            .gap(10.0)
+            .gap(4.5)
             .child(grid)
+            .child(crate::theme::hairline(k))
             .child(material_row(k, look, disabled, edit, use_robot))
+            .child(crate::theme::hairline(k))
             .child(row_with(k, "跟随当前 AI", follow));
     }
     // A hidden look the account keeps is a face like any other; only a rolled one sits on the dice.
@@ -695,11 +697,12 @@ fn picker(
             }));
         return col()
             .w_full()
-            .gap(10.0)
+            .gap(4.5)
             .child(memes)
+            .child(crate::theme::hairline(k))
             .child(material_row(k, look, disabled, edit, use_robot));
     }
-    let mut body = col().w_full().gap(10.0).child(
+    let mut body = col().w_full().gap(4.5).child(
         row()
             .w_full()
             .gap(FACE_GAP)
@@ -777,10 +780,15 @@ fn picker(
     );
     if robot || !look.valid() {
         if angle {
-            body = body.child(angle_row(k, look, disabled, edit));
+            body = body
+                .child(crate::theme::hairline(k))
+                .child(angle_row(k, look, disabled, edit));
         }
-        body = body.child(material_row(k, look, disabled, edit, use_robot));
         body = body
+            .child(crate::theme::hairline(k))
+            .child(material_row(k, look, disabled, edit, use_robot));
+        body = body
+            .child(crate::theme::hairline(k))
             .child(tint(
                 s,
                 k,
@@ -790,6 +798,7 @@ fn picker(
                 disabled,
                 move |s| &mut edit(s).body,
             ))
+            .child(crate::theme::hairline(k))
             .child(tint(
                 s,
                 k,

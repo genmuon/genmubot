@@ -339,22 +339,28 @@ pub(crate) fn ranges<H: Host>(h: &H, k: &Kit) -> Option<El> {
     if storage {
         return (!h.is_main()).then_some(line);
     }
-    let mut controls = row().gap(8.0).center_y().flex_wrap().child(
-        crate::view::tabs::choices_in(k, "usage-ranges", "时间范围")
-            .min_w(0.0)
-            .scroll_x()
-            .children(USAGE_RANGES.iter().map(|&(days, label, _)| {
-                crate::view::tabs::choice_in(
-                    k,
-                    &format!("usage-range-{days}"),
-                    &tr(label),
-                    s.usage.days == days,
-                    false,
-                    move |h: &mut H| h.on_main(move |s| s.read_usage_report(days)),
-                )
-                .checked(s.usage.days == days)
-            })),
-    );
+    let mut controls = row()
+        .min_w(0.0)
+        .shrink()
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            crate::view::tabs::choices_in(k, "usage-ranges", "时间范围")
+                .min_w(0.0)
+                .scroll_x()
+                .children(USAGE_RANGES.iter().map(|&(days, label, _)| {
+                    crate::view::tabs::choice_in(
+                        k,
+                        &format!("usage-range-{days}"),
+                        &tr(label),
+                        s.usage.days == days,
+                        false,
+                        move |h: &mut H| h.on_main(move |s| s.read_usage_report(days)),
+                    )
+                    .checked(s.usage.days == days)
+                })),
+        );
     if s.usage.report["priced"] == true {
         let priced = effective_priced(s.usage.unit, &s.usage.report);
         controls = controls.child(
@@ -495,7 +501,7 @@ pub(crate) fn panel<H: Host>(h: &H, k: &Kit, width: f32) -> El {
         body = body.child(records(h, k, width));
     }
     if s.team().is_none() && !report.is_null() && (h.is_main() || has_budget_limits(s)) {
-        body = body.child(budget_card(h, k));
+        body = body.child(budget_card(h, k, width));
     }
     if let Some(computers) = computers(s, k) {
         body = body.child(bubble(computers.padding(BUBBLE), k));
@@ -1311,7 +1317,7 @@ fn has_budget_limits(s: &State) -> bool {
     })
 }
 
-fn budget_card<H: Host>(h: &H, k: &Kit) -> El {
+fn budget_card<H: Host>(h: &H, k: &Kit, width: f32) -> El {
     let s = h.usage_state();
     let budget = budget_data(s);
     let currency = Currency::new(s);
@@ -1487,31 +1493,28 @@ fn budget_card<H: Host>(h: &H, k: &Kit) -> El {
 
     if editing {
         let code = currency.code();
-        let fields = row()
-            .w_full()
-            .gap(10.0)
-            .flex_wrap()
-            .child(budget_input::<H>(
+        let fields = [
+            budget_input::<H>(
                 s,
                 k,
                 BUDGET_DAILY_KEY,
                 format!("{} ({code})", tr("每日预算")),
                 t("每日上限（{0}）", &[code]),
-            ))
-            .child(budget_input::<H>(
+            ),
+            budget_input::<H>(
                 s,
                 k,
                 BUDGET_MONTHLY_KEY,
                 format!("{} ({code})", tr("每月预算")),
                 t("每月上限（{0}）", &[code]),
-            ))
-            .child(budget_input::<H>(
-                s,
-                k,
-                BUDGET_WARN_KEY,
-                tr("预警阈值 (%)"),
-                "80".into(),
-            ));
+            ),
+            budget_input::<H>(s, k, BUDGET_WARN_KEY, tr("预警阈值 (%)"), "80".into()),
+        ];
+        let fields = if width - 2.0 * BUBBLE < 3.0 * 120.0 + 2.0 * 10.0 {
+            crate::view::divided(k, fields.into_iter().collect()).gap(4.5)
+        } else {
+            row().w_full().gap(10.0).children(fields)
+        };
         let save_label = if s.usage.budget_busy {
             tr("保存中…")
         } else {
@@ -1580,7 +1583,7 @@ fn budget_card<H: Host>(h: &H, k: &Kit) -> El {
         let mut form = col()
             .key("usage-budget-form")
             .w_full()
-            .gap(10.0)
+            .gap(4.5)
             .child(fields);
         if let Some(error) = &s.usage.budget_error {
             form = form.child(
@@ -1600,7 +1603,9 @@ fn budget_card<H: Host>(h: &H, k: &Kit) -> El {
                     ),
             );
         }
-        form = form.child(row().gap(8.0).child(save_btn).child(cancel_btn));
+        form = form
+            .child(crate::theme::hairline(k))
+            .child(row().gap(8.0).child(save_btn).child(cancel_btn));
         card = card.child(form);
     }
 
@@ -3587,7 +3592,7 @@ mod tests {
         });
         let mut rt = Runtime::new(
             state,
-            |s, _| budget_card(s, &crate::theme::kit(false)),
+            |s, _| budget_card(s, &crate::theme::kit(false), 600.0),
             (600.0, 500.0),
             Env::new(false, 1.0),
         );
@@ -3745,7 +3750,7 @@ mod tests {
         });
         let mut rt = Runtime::new(
             cny_state,
-            |s, _| budget_card(s, &crate::theme::kit(false)),
+            |s, _| budget_card(s, &crate::theme::kit(false), 600.0),
             (600.0, 500.0),
             Env::new(false, 1.0),
         );
@@ -3825,7 +3830,7 @@ mod tests {
         });
         let mut jpy_rt = Runtime::new(
             jpy_state,
-            |s, _| budget_card(s, &crate::theme::kit(false)),
+            |s, _| budget_card(s, &crate::theme::kit(false), 600.0),
             (600.0, 500.0),
             Env::new(false, 1.0),
         );

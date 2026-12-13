@@ -529,16 +529,21 @@ fn skills(s: &State, k: &Kit, wide: bool) -> El {
                                 .color(k.c.text_muted),
                         ),
                 )
-                .children(mine.chunks(per).map(|chunk| {
-                    let mut line = row()
-                        .w_full()
-                        .gap(4.0)
-                        .children(chunk.iter().map(|skill| skill_row(s, skill, k)));
-                    if chunk.len() < per {
-                        line = line.child(el().grow(1.0).w(0.0).min_w(0.0).px(8.0));
-                    }
-                    line
-                })),
+                .child(super::super::panels::list(
+                    k,
+                    mine.chunks(per)
+                        .map(|chunk| {
+                            let mut line = row()
+                                .w_full()
+                                .gap(4.0)
+                                .children(chunk.iter().map(|skill| skill_row(s, skill, k)));
+                            if chunk.len() < per {
+                                line = line.child(el().grow(1.0).w(0.0).min_w(0.0).px(8.0));
+                            }
+                            line.px(8.0).py(2.5)
+                        })
+                        .collect(),
+                )),
         );
     }
     out
@@ -669,7 +674,7 @@ fn shared_skill_form(s: &State, k: &Kit) -> El {
         .key("shared-skill-form")
         .w_full()
         .padding(12.0)
-        .gap(8.0)
+        .gap(3.5)
         .child(super::super::panels::field_with(
             s,
             k,
@@ -678,7 +683,9 @@ fn shared_skill_form(s: &State, k: &Kit) -> El {
             "",
             |input| input.placeholder(tr("例如：weekly-report")).disabled(busy),
         ))
+        .child(crate::theme::hairline(k))
         .child(content_field)
+        .child(crate::theme::hairline(k))
         .child(
             row()
                 .w_full()
@@ -1125,7 +1132,7 @@ fn template_form(s: &State, k: &Kit) -> El {
         .key("team-template-form")
         .w_full()
         .padding(12.0)
-        .gap(8.0)
+        .gap(3.5)
         .child(
             row()
                 .w_full()
@@ -1154,6 +1161,7 @@ fn template_form(s: &State, k: &Kit) -> El {
                     .min_w(0.0),
                 ),
         )
+        .child(crate::theme::hairline(k))
         .child(super::super::panels::field_with(
             s,
             k,
@@ -1162,6 +1170,7 @@ fn template_form(s: &State, k: &Kit) -> El {
             "一句话说明这个 Bot 做什么",
             |input| input.disabled(busy),
         ))
+        .child(crate::theme::hairline(k))
         .child(super::super::panels::field_with(
             s,
             k,
@@ -1170,6 +1179,7 @@ fn template_form(s: &State, k: &Kit) -> El {
             "安装时会作为这个 Bot 的默认职责说明",
             |input| input.disabled(busy),
         ))
+        .child(crate::theme::hairline(k))
         .child(
             row()
                 .w_full()

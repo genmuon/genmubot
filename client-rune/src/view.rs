@@ -2133,7 +2133,7 @@ fn row_lines(
 }
 
 /// List divided: rows with a hairline between them, on no surface of their own.
-fn divided(k: &Kit, rows: Vec<El>) -> El {
+pub(crate) fn divided(k: &Kit, rows: Vec<El>) -> El {
     let mut list = col().w_full().role("list");
     for (index, line) in rows.into_iter().enumerate() {
         if index > 0 {

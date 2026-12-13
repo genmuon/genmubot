@@ -1826,7 +1826,7 @@ fn take_key(s: &mut State, key: &str, file: &std::path::Path) {
 }
 
 fn credential_form(s: &State, k: &Kit, item: &Value, phone: bool) -> El {
-    let mut form = col().w_full().gap(10.0);
+    let mut rows = Vec::new();
     let locked = s.connections.pending.is_some() || s.connections.authorization.is_some();
     for field in credential_fields(item) {
         let Some(key) = field["key"].as_str() else {
@@ -1898,7 +1898,7 @@ fn credential_form(s: &State, k: &Kit, item: &Value, phone: bool) -> El {
             let input = if public { input } else { input.secure() };
             crate::theme::well(k, input.build(k), value.focused)
         };
-        form = form.child(super::super::field::field(
+        rows.push(super::super::field::field(
             k,
             label,
             field["optional"] == true,
@@ -1911,7 +1911,7 @@ fn credential_form(s: &State, k: &Kit, item: &Value, phone: bool) -> El {
         "保存并验证"
     };
     let disabled = !available(s) || item["policy"] == "closed" || !typed(s);
-    form.child(
+    rows.push(
         crate::theme::Button::new(tr(label))
             .variant(ButtonVariant::Submit)
             .disabled(disabled)
@@ -1919,7 +1919,10 @@ fn credential_form(s: &State, k: &Kit, item: &Value, phone: bool) -> El {
             .build(k)
             .key("connection-form-save")
             .self_start(),
-    )
+    );
+    crate::theme::card(k)
+        .padding(10.0)
+        .child(crate::view::divided(k, rows).gap(4.5))
 }
 
 fn browser_link(k: &Kit, key: &str, label: String, url: Url) -> El {
@@ -2351,7 +2354,10 @@ fn add_form(s: &State, k: &Kit, width: f32) -> El {
     } else {
         s.connections.add_mode
     };
-    let mut form = col().w_full().gap(10.0).key("connection-add-form");
+    let mut form = crate::theme::card(k)
+        .padding(10.0)
+        .gap(4.5)
+        .key("connection-add-form");
     if !s.connections.team {
         const STRIP: &str = "connection-add-mode";
         let iconic = width < 260.0 + (s.font_size - 14.0).max(0.0) * 12.0;
@@ -2395,9 +2401,9 @@ fn add_form(s: &State, k: &Kit, width: f32) -> El {
             locked,
             |s| set_add_mode(s, AddMode::Json),
         ));
-        form = form.child(modes);
+        form = form.child(modes).child(crate::theme::hairline(k));
     }
-    let mut fields = col().w_full().gap(10.0).instant_changes();
+    let mut fields = Vec::new();
     match mode {
         AddMode::Https => {
             // The key is the one field that is hidden as it is typed, and the one that may stay empty.
@@ -2406,7 +2412,7 @@ fn add_form(s: &State, k: &Kit, width: f32) -> El {
                 ("url", "地址", "https://", false),
                 ("api_token", "API Key", "", true),
             ] {
-                fields = fields.child(add_text_field(
+                fields.push(add_text_field(
                     s,
                     k,
                     AddField {
@@ -2421,60 +2427,58 @@ fn add_form(s: &State, k: &Kit, width: f32) -> El {
             }
         }
         AddMode::Stdio => {
-            fields = fields
-                .child(add_text_field(
-                    s,
-                    k,
-                    AddField {
-                        key: "name",
-                        label: "名字",
-                        placeholder: tr("例如 Playwright"),
-                        optional: false,
-                        secure: false,
-                    },
-                    locked,
-                ))
-                .child(add_text_field(
-                    s,
-                    k,
-                    AddField {
-                        key: "command",
-                        label: "命令",
-                        placeholder: tr("例如 npx / uvx / node"),
-                        optional: false,
-                        secure: false,
-                    },
-                    locked,
-                ))
-                .child(add_text_field(
-                    s,
-                    k,
-                    AddField {
-                        key: "args",
-                        label: "启动参数",
-                        placeholder: tr("例如 -y @playwright/mcp@latest"),
-                        optional: true,
-                        secure: false,
-                    },
-                    locked,
-                ))
-                .child(add_textarea_field(
-                    s,
-                    k,
-                    AddField {
-                        key: "env",
-                        label: "环境变量",
-                        placeholder: tr("每行一项，格式 KEY=VALUE（仅本地保存，不上传云端）"),
-                        optional: true,
-                        secure: false,
-                    },
-                    3,
-                    locked,
-                ));
+            fields.push(add_text_field(
+                s,
+                k,
+                AddField {
+                    key: "name",
+                    label: "名字",
+                    placeholder: tr("例如 Playwright"),
+                    optional: false,
+                    secure: false,
+                },
+                locked,
+            ));
+            fields.push(add_text_field(
+                s,
+                k,
+                AddField {
+                    key: "command",
+                    label: "命令",
+                    placeholder: tr("例如 npx / uvx / node"),
+                    optional: false,
+                    secure: false,
+                },
+                locked,
+            ));
+            fields.push(add_text_field(
+                s,
+                k,
+                AddField {
+                    key: "args",
+                    label: "启动参数",
+                    placeholder: tr("例如 -y @playwright/mcp@latest"),
+                    optional: true,
+                    secure: false,
+                },
+                locked,
+            ));
+            fields.push(add_textarea_field(
+                s,
+                k,
+                AddField {
+                    key: "env",
+                    label: "环境变量",
+                    placeholder: tr("每行一项，格式 KEY=VALUE（仅本地保存，不上传云端）"),
+                    optional: true,
+                    secure: false,
+                },
+                3,
+                locked,
+            ));
         }
         AddMode::Json => {
-            fields = fields
-                .child(add_textarea_field(
+            fields.push(col().w_full().gap(6.0).child(add_textarea_field(
                     s,
                     k,
                     AddField {
@@ -2492,12 +2496,12 @@ fn add_form(s: &State, k: &Kit, width: f32) -> El {
                         .font(crate::theme::font(k, 12.0, 400.0).lh(crate::theme::line(k, 16.8)))
                         .color(k.c.text_muted)
                         .wrap_anywhere(),
-                );
+                ));
         }
     }
     if locked {
         let message = tr("正在处理");
-        fields = fields.child(
+        fields.push(
             row()
                 .min_h(32.0)
                 .gap(6.0)
@@ -2509,7 +2513,7 @@ fn add_form(s: &State, k: &Kit, width: f32) -> El {
         );
     }
     if let Some(error) = s.connections.error.as_deref() {
-        fields = fields.child(crate::view::notice::danger(k, error));
+        fields.push(crate::view::notice::danger(k, error));
     }
     let (submit_label, ready) = match mode {
         AddMode::Https => (
@@ -2522,16 +2526,18 @@ fn add_form(s: &State, k: &Kit, width: f32) -> El {
         ),
         AddMode::Json => ("导入", available(s) && !typed_in(s, "json").is_empty()),
     };
-    form.child(fields).child(
-        row().w_full().justify_end().child(
-            crate::theme::Button::new(tr(submit_label))
-                .variant(ButtonVariant::Submit)
-                .disabled(!ready)
-                .on_press(add)
-                .build(k)
-                .key("connection-add-submit"),
-        ),
-    )
+    form.child(crate::view::divided(k, fields).gap(4.5).instant_changes())
+        .child(crate::theme::hairline(k))
+        .child(
+            row().w_full().justify_end().child(
+                crate::theme::Button::new(tr(submit_label))
+                    .variant(ButtonVariant::Submit)
+                    .disabled(!ready)
+                    .on_press(add)
+                    .build(k)
+                    .key("connection-add-submit"),
+            ),
+        )
 }
 
 /// What the GitHub app can reach, under the button that chooses it.

@@ -104,7 +104,7 @@ impl ChoiceGroup {
             .role(if self.multiple { "group" } else { "radiogroup" })
             .label(self.label)
             .focus_group()
-            .gap(2.0)
+            .gap(if capsule { 2.0 } else { 0.5 })
             .padding(2.0)
             .radius(if capsule {
                 crate::theme::radius::XL
@@ -113,7 +113,10 @@ impl ChoiceGroup {
             })
             .fill(crate::theme::well_fill(k))
             .box_shadow(crate::theme::well_shade(k));
-        for choice in self.choices {
+        for (index, choice) in self.choices.into_iter().enumerate() {
+            if !capsule && index > 0 {
+                track = track.child(crate::theme::hairline(k).a11y_hidden());
+            }
             let selected = choice.selected;
             let disabled = self.disabled || choice.disabled;
             let label_text = text(choice.label.clone())
@@ -214,6 +217,38 @@ mod tests {
             .choice(Choice::new("group-a", "A", true, |_| {}))
             .choice(Choice::new("group-b", "B", false, |_| {}))
             .build(&crate::theme::kit(false))
+    }
+
+    #[test]
+    fn only_stacked_choices_get_a_line_between_options() {
+        let mut rt = Runtime::new(
+            State::default(),
+            |_, _| {
+                let choices = |key: &str| {
+                    ChoiceGroup::new(key, key)
+                        .choice(Choice::new(format!("{key}-a"), "A", true, |_| {}))
+                        .choice(Choice::new(format!("{key}-b"), "B", false, |_| {}))
+                };
+                let kit = crate::theme::kit(false);
+                col()
+                    .w_full()
+                    .child(choices("list").build(&kit))
+                    .child(choices("columns").columns().build(&kit))
+                    .child(choices("inline").fit_row().build(&kit))
+            },
+            (300.0, 320.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let lines: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.rect[3] == 1.0 && e.rect[2] > 100.0 && e.fill.a > 0.0)
+            .collect();
+        assert_eq!(lines.len(), 1);
+        let [_, y, _, h] = rt.presented("list-a").unwrap().0;
+        let [_, next, _, _] = rt.presented("list-b").unwrap().0;
+        assert!(lines[0].rect[1] >= y + h && lines[0].rect[1] < next);
     }
 
     #[test]

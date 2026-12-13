@@ -1166,7 +1166,7 @@ fn sign_in(s: &View<'_>, k: &Kit) -> El {
     let Some(p) = provider(&f.provider) else {
         return el();
     };
-    let mut body = col().w_full().gap(8.0).child(
+    let mut rows = vec![
         list_line_static(
             32.0,
             Some(logo(p.id, k)),
@@ -1184,14 +1184,14 @@ fn sign_in(s: &View<'_>, k: &Kit) -> El {
                 s.mail.login.clear_secret();
             },
         )),
-    );
+    ];
     if p.id == "gmail"
         && s.mail
             .mailbox()
             .and_then(|b| b.status.as_ref())
             .is_some_and(|st| st.google)
     {
-        return body.child(row().w_full().child(primary(
+        rows.push(row().w_full().child(primary(
             s,
             "mail-google",
             "用已连接的 Google 账号",
@@ -1200,6 +1200,7 @@ fn sign_in(s: &View<'_>, k: &Kit) -> El {
             k,
             |s| invoke(s, MailAction::Google),
         )));
+        return super::divided(k, rows).gap(3.5);
     }
     let input = |edit: &rune::TextEdit,
                  label: String,
@@ -1221,7 +1222,7 @@ fn sign_in(s: &View<'_>, k: &Kit) -> El {
         }
         crate::theme::well(k, field.build(k), edit.focused).key(key.to_owned())
     };
-    body = body.child(super::field::field(
+    rows.push(super::field::field(
         k,
         tr("邮箱地址"),
         false,
@@ -1235,7 +1236,7 @@ fn sign_in(s: &View<'_>, k: &Kit) -> El {
         ),
     ));
     if p.id == "outlook" {
-        return body.child(row().w_full().child(primary(
+        rows.push(row().w_full().child(primary(
             s,
             "mail-microsoft",
             "用 Microsoft 账号登录",
@@ -1247,6 +1248,7 @@ fn sign_in(s: &View<'_>, k: &Kit) -> El {
                 invoke(s, |scope| MailAction::Microsoft { scope, address });
             },
         )));
+        return super::divided(k, rows).gap(3.5);
     }
     let mut secret = col().w_full().gap(4.0).child(super::field::field(
         k,
@@ -1272,60 +1274,59 @@ fn sign_in(s: &View<'_>, k: &Kit) -> El {
             move |s| s.dispatch(Action::OpenUrl(help.clone())),
         )));
     }
-    body = body.child(secret);
+    rows.push(secret);
     let custom = p.incoming.is_empty();
     if custom {
-        body = body
-            .child(super::field::field(
-                k,
+        rows.push(super::field::field(
+            k,
+            tr("收信服务器"),
+            false,
+            input(
+                &f.incoming,
                 tr("收信服务器"),
+                Some(if p.id == "pop" {
+                    tr("例如 pop.example.com:995…")
+                } else {
+                    tr("例如 imap.example.com:993…")
+                }),
                 false,
-                input(
-                    &f.incoming,
-                    tr("收信服务器"),
-                    Some(if p.id == "pop" {
-                        tr("例如 pop.example.com:995…")
-                    } else {
-                        tr("例如 imap.example.com:993…")
-                    }),
-                    false,
-                    "mail-login-incoming",
-                    |s| &mut s.mail.login.incoming,
-                ),
-            ))
-            .child(super::field::field(
-                k,
+                "mail-login-incoming",
+                |s| &mut s.mail.login.incoming,
+            ),
+        ));
+        rows.push(super::field::field(
+            k,
+            tr("发信服务器"),
+            false,
+            input(
+                &f.outgoing,
                 tr("发信服务器"),
+                Some(tr("例如 smtp.example.com:465…")),
                 false,
-                input(
-                    &f.outgoing,
-                    tr("发信服务器"),
-                    Some(tr("例如 smtp.example.com:465…")),
-                    false,
-                    "mail-login-outgoing",
-                    |s| &mut s.mail.login.outgoing,
-                ),
-            ))
-            // Some servers sign in with a name other than the address.
-            .child(super::field::field(
-                k,
+                "mail-login-outgoing",
+                |s| &mut s.mail.login.outgoing,
+            ),
+        ));
+        // Some servers sign in with a name other than the address.
+        rows.push(super::field::field(
+            k,
+            tr("用户名"),
+            false,
+            input(
+                &f.user,
                 tr("用户名"),
+                Some(tr("留空使用邮箱地址")),
                 false,
-                input(
-                    &f.user,
-                    tr("用户名"),
-                    Some(tr("留空使用邮箱地址")),
-                    false,
-                    "mail-login-user",
-                    |s| &mut s.mail.login.user,
-                ),
-            ));
+                "mail-login-user",
+                |s| &mut s.mail.login.user,
+            ),
+        ));
     }
     let invalid = blocked
         || !f.address.text.contains('@')
         || f.password.text.is_empty()
         || (custom && (f.incoming.text.trim().is_empty() || f.outgoing.text.trim().is_empty()));
-    body.child(
+    rows.push(
         row().w_full().child(
             primary(
                 s,
@@ -1350,7 +1351,8 @@ fn sign_in(s: &View<'_>, k: &Kit) -> El {
             )
             .default_button(),
         ),
-    )
+    );
+    super::divided(k, rows).gap(3.5)
 }
 
 fn compose(s: &View<'_>, k: &Kit) -> El {
@@ -3547,14 +3549,14 @@ fn settings(s: &View<'_>, k: &Kit) -> El {
     let name_id = id.clone();
     let signature_id = id.clone();
     let blocked = s.mail.busy || !s.ready || s.mail.session.is_none();
-    let mut body = col().w_full().gap(8.0);
+    let mut rows = Vec::new();
     if let Some(name) = s
         .islands
         .iter()
         .find(|island| island["id"] == id)
         .and_then(super::connector_widget::name)
     {
-        body = body.child(super::field::field(
+        rows.push(super::field::field(
             k,
             tr("邮箱挂件名"),
             false,
@@ -3562,49 +3564,48 @@ fn settings(s: &View<'_>, k: &Kit) -> El {
         ));
     }
     // Each under its name: two empty boxes say nothing of what goes in them.
-    let mut body = body
-        .child(super::field::field(
+    rows.push(super::field::field(
+        k,
+        tr("发件人名称"),
+        false,
+        crate::theme::well(
             k,
-            tr("发件人名称"),
-            false,
-            crate::theme::well(
-                k,
-                TextInput::new(&b.name)
-                    .label(tr("发件人名称"))
-                    .width(None)
-                    .disabled(blocked)
-                    .on_edit(s.edit(move |s: &mut State| {
-                        &mut s.mail.boxes.entry(name_id.clone()).or_default().name
-                    }))
-                    .on_submit(s.tx(|s: &mut State, _| save_mail_settings(s)))
-                    .plain()
-                    .build(k),
-                b.name.focused,
-            )
-            .key("mail-sender-name"),
-        ))
-        .child(super::field::field(
-            k,
-            tr("签名"),
-            false,
-            crate::view::parts::Textarea::new(&b.signature)
-                .label(tr("签名"))
-                .rows(3)
+            TextInput::new(&b.name)
+                .label(tr("发件人名称"))
+                .width(None)
                 .disabled(blocked)
                 .on_edit(s.edit(move |s: &mut State| {
-                    &mut s
-                        .mail
-                        .boxes
-                        .entry(signature_id.clone())
-                        .or_default()
-                        .signature
+                    &mut s.mail.boxes.entry(name_id.clone()).or_default().name
                 }))
-                .build(k)
-                .key("mail-signature"),
-        ));
+                .on_submit(s.tx(|s: &mut State, _| save_mail_settings(s)))
+                .plain()
+                .build(k),
+            b.name.focused,
+        )
+        .key("mail-sender-name"),
+    ));
+    rows.push(super::field::field(
+        k,
+        tr("签名"),
+        false,
+        crate::view::parts::Textarea::new(&b.signature)
+            .label(tr("签名"))
+            .rows(3)
+            .disabled(blocked)
+            .on_edit(s.edit(move |s: &mut State| {
+                &mut s
+                    .mail
+                    .boxes
+                    .entry(signature_id.clone())
+                    .or_default()
+                    .signature
+            }))
+            .build(k)
+            .key("mail-signature"),
+    ));
     // Under the two fields it saves: the folder boxes and the switch below save themselves.
     let dirty = !mail_settings_changes(b).is_empty();
-    body = body.child(btn(
+    rows.push(btn(
         s,
         "mail-save-settings",
         "保存邮箱设置",
@@ -3646,7 +3647,14 @@ fn settings(s: &View<'_>, k: &Kit) -> El {
                     .key(key),
             );
         }
-        body = body.child(copy(tr("挂件里显示"), k)).child(roles).child(
+        rows.push(
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(copy(tr("挂件里显示"), k))
+                .child(roles),
+        );
+        rows.push(
             crate::theme::Toggle::new(b.unread_only)
                 .label(tr("只显示未读"))
                 .disabled(blocked)
@@ -3662,8 +3670,8 @@ fn settings(s: &View<'_>, k: &Kit) -> El {
                 .key("mail-unread-only"),
         );
     }
-    body = body.child(mailbox_grants(s, k, blocked));
-    body.child(
+    rows.push(mailbox_grants(s, k, blocked));
+    rows.push(
         row()
             .gap(6.0)
             .flex_wrap()
@@ -3680,7 +3688,8 @@ fn settings(s: &View<'_>, k: &Kit) -> El {
                     s.mail.confirmation = Some(Confirmation::Logout(scope));
                 }
             })),
-    )
+    );
+    super::divided(k, rows).gap(3.5)
 }
 
 fn mail_settings_changes(b: &Mailbox) -> serde_json::Map<String, serde_json::Value> {

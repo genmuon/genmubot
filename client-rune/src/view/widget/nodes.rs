@@ -91,13 +91,28 @@ fn child_path(parent: &str, index: usize, child: &Value) -> String {
 }
 
 fn children(cx: &Cx, node: &Value, path: &str) -> Vec<El> {
-    node["c"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .enumerate()
-        .map(|(i, child)| part(cx, child, &child_path(path, i, child)))
-        .collect()
+    // Keep explicit rows, columns and non-form content under the widget's control.
+    let vertical = matches!(node["t"].as_str(), Some("card" | "stack"));
+    let mut previous_field = false;
+    let mut items = Vec::new();
+    for (i, child) in node["c"].as_array().into_iter().flatten().enumerate() {
+        let field = vertical
+            && matches!(
+                child["t"].as_str(),
+                Some("input" | "select" | "toggle" | "check" | "slider")
+            );
+        if field && previous_field {
+            // Centre the rule in the existing gap without moving either control.
+            items.push(
+                crate::theme::hairline(cx.k)
+                    .my(-(GAP + 1.0) * 0.5)
+                    .a11y_hidden(),
+            );
+        }
+        items.push(part(cx, child, &child_path(path, i, child)));
+        previous_field = field;
+    }
+    items
 }
 
 fn fire_on(cx: &Cx, h: u64, value: Value) -> impl Fn(&mut State) + Clone + 'static {
@@ -2250,6 +2265,37 @@ fn md(node: &Value, out: &mut Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn form_rules_use_the_existing_gap_and_leave_widget_paths_intact() {
+        let mut rt = rune::Runtime::new(
+            State::default(),
+            |s, _| {
+                let node = json!({"t":"card","c":[
+                    {"t":"text","p":{"value":"Settings"}},
+                    {"t":"check","p":{"label":"One"}},
+                    {"t":"check","p":{"label":"Two"}},
+                    {"t":"button","p":{"label":"Save"}}
+                ]});
+                col()
+                    .w_full()
+                    .child(tree(s, &crate::theme::kit(false), "w", &node))
+            },
+            (280.0, 320.0),
+            rune::Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let [_, y, _, height] = rt.presented("widget-check-r.1").unwrap().0;
+        let [_, next, _, _] = rt.presented("widget-check-r.2").unwrap().0;
+        let lines: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.rect[3] == 1.0 && e.rect[2] > 200.0 && e.fill.a > 0.0)
+            .collect();
+        assert_eq!(lines.len(), 1);
+        assert!((next - y - height - GAP).abs() < 0.1);
+        assert!((lines[0].rect[1] + 0.5 - (next - GAP / 2.0)).abs() < 0.1);
+    }
 
     #[test]
     fn a_card_becomes_markdown_with_its_addresses() {

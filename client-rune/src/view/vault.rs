@@ -1145,7 +1145,7 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
         .w_full()
         .max_w(660.0)
         .padding(16.0)
-        .gap(14.0)
+        .gap(6.5)
         .child(
             row()
                 .w_full()
@@ -1163,7 +1163,8 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
                     .grow(1.0),
                 )
                 .children(view_button),
-        );
+        )
+        .child(theme::hairline(k));
     if single_key_secret {
         let mut private = draft.kind.private_fields();
         let secret_el = private.next().map(|(key, label)| {
@@ -1202,10 +1203,12 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
             .wrap_anywhere()
         }));
     if details && visible {
-        body = body.child(detail_fields(s, k, draft.kind));
+        body = body
+            .child(crate::theme::hairline(k))
+            .child(detail_fields(s, k, draft.kind));
     } else if !single_key_secret && !generating && public_key.is_none() && credential_editable {
         for (key, label) in draft.kind.private_fields() {
-            body = body.child(secret_input(
+            body = body.child(crate::theme::hairline(k)).child(secret_input(
                 s,
                 k,
                 key,
@@ -1226,7 +1229,7 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
         }
     }
     if let Some(key) = public_key {
-        body = body.child(
+        body = body.child(crate::theme::hairline(k)).child(
             col()
                 .w_full()
                 .gap(6.0)
@@ -1253,7 +1256,7 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
         );
     }
     if let Some(authorizations) = ssh_authorizations(s, k, scope, &draft) {
-        body = body.child(authorizations);
+        body = body.child(crate::theme::hairline(k)).child(authorizations);
     }
     if ssh {
         body = body
@@ -1306,15 +1309,14 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
 }
 
 fn detail_fields(s: &State, k: &Kit, kind: Kind) -> El {
-    col()
-        .w_full()
-        .gap(6.0)
+    let rows = kind
+        .private_fields()
+        .filter_map(|(key, label)| detail_line(s, k, key, label))
+        .collect();
+    super::divided(k, rows)
+        .gap(3.5)
         .key("vault-details")
         .instant_changes()
-        .children(
-            kind.private_fields()
-                .filter_map(|(key, label)| detail_line(s, k, key, label)),
-        )
 }
 
 fn shared_details(s: &State, k: &Kit, draft: Draft) -> El {
@@ -1358,7 +1360,7 @@ fn shared_details(s: &State, k: &Kit, draft: Draft) -> El {
         .w_full()
         .max_w(660.0)
         .padding(16.0)
-        .gap(12.0)
+        .gap(5.5)
         .child(
             col()
                 .w_full()
@@ -1375,6 +1377,7 @@ fn shared_details(s: &State, k: &Kit, draft: Draft) -> El {
                 ),
         )
         .children(pending.then(|| reading(s, k)))
+        .children(visible.then(|| theme::hairline(k)))
         .children(visible.then(|| detail_fields(s, k, kind)))
         .child(theme::hairline(k))
         .child(
@@ -1525,21 +1528,32 @@ fn ssh_authorizations(s: &State, k: &Kit, scope: Scope<'_>, draft: &Draft) -> Op
                     .font(font(k, 12.0, 500.0))
                     .color(k.c.text_muted),
             )
-            .children(targets.iter().filter_map(|(name, ids)| {
-                let ids = ids.as_array()?;
-                let bots = bot_entries(answer)
-                    .filter(|(id, _)| ids.iter().any(|granted| granted.as_str() == Some(*id)))
-                    .filter_map(|(_, bot)| bot["name"].as_str())
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                let bots = if bots.is_empty() { tr("无") } else { bots };
-                Some(
-                    text(format!("{name} · {bots}"))
-                        .font(font(k, 12.0, 400.0))
-                        .color(k.c.text_weak)
-                        .wrap_anywhere(),
+            .child(
+                super::divided(
+                    k,
+                    targets
+                        .iter()
+                        .filter_map(|(name, ids)| {
+                            let ids = ids.as_array()?;
+                            let bots = bot_entries(answer)
+                                .filter(|(id, _)| {
+                                    ids.iter().any(|granted| granted.as_str() == Some(*id))
+                                })
+                                .filter_map(|(_, bot)| bot["name"].as_str())
+                                .collect::<Vec<_>>()
+                                .join(" · ");
+                            let bots = if bots.is_empty() { tr("无") } else { bots };
+                            Some(
+                                text(format!("{name} · {bots}"))
+                                    .font(font(k, 12.0, 400.0))
+                                    .color(k.c.text_weak)
+                                    .wrap_anywhere(),
+                            )
+                        })
+                        .collect(),
                 )
-            })),
+                .gap(3.5),
+            ),
     )
 }
 
@@ -1775,7 +1789,7 @@ fn ssh_settings(
     let connection_card = col()
         .w_full()
         .padding(12.0)
-        .gap(10.0)
+        .gap(4.5)
         .radius(theme::radius::MD)
         .border(0.5, k.c.border_muted)
         .child(
@@ -1793,6 +1807,7 @@ fn ssh_settings(
                 )
                 .child(sub_actions),
         )
+        .child(theme::hairline(k))
         .child(
             row()
                 .w_full()
@@ -1805,6 +1820,7 @@ fn ssh_settings(
                 )
                 .child(field(user).w(0.0).min_w(0.0).grow(1.0)),
         )
+        .child(theme::hairline(k))
         .child(
             row()
                 .w_full()
@@ -1812,7 +1828,11 @@ fn ssh_settings(
                 .child(field(host).w(0.0).min_w(0.0).grow(1.0))
                 .child(field(port).w(84.0)),
         )
-        .children(remaining.into_iter().map(field))
+        .children(
+            remaining
+                .into_iter()
+                .flat_map(|spec| [theme::hairline(k), field(spec)]),
+        )
         .child(theme::hairline(k))
         .child(shell_row)
         .child(theme::hairline(k))

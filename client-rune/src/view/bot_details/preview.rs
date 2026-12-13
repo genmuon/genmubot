@@ -92,7 +92,7 @@ pub(super) fn form(s: &State, k: &Kit, team: bool, repo: &str, disabled: bool) -
         return None;
     }
     let path = path(team, repo);
-    let mut body = col().gap(6.0).min_w(0.0).px(6.0);
+    let mut body = col().gap(2.5).min_w(0.0).px(6.0);
     let Some(data) = s.panel_cache.get(&path).filter(|data| data.is_object()) else {
         return Some(body.child(crate::view::loading(k)));
     };
@@ -137,7 +137,9 @@ pub(super) fn form(s: &State, k: &Kit, team: bool, repo: &str, disabled: bool) -
             })
             .build(k)
             .key(key);
-        body = body.child(crate::view::field::field(k, tr(label), false, input));
+        body = body
+            .children((index > 0).then(|| crate::theme::hairline(k)))
+            .child(crate::view::field::field(k, tr(label), false, input));
     }
     let allow_private_key = format!("{path}-{ALLOW_PRIVATE}");
     let allow_private = s
@@ -160,7 +162,7 @@ pub(super) fn form(s: &State, k: &Kit, team: bool, repo: &str, disabled: bool) -
         })
         .build(k)
         .key(allow_private_key);
-    body = body.child(private_toggle);
+    body = body.child(crate::theme::hairline(k)).child(private_toggle);
     let [environment, host, creator] = values;
     let host = host.to_ascii_lowercase();
     let origin = format!("https://{host}/");
@@ -206,7 +208,10 @@ pub(super) fn form(s: &State, k: &Kit, team: bool, repo: &str, disabled: bool) -
             move |s| change(s, &path, TeamChange::Delete),
         )
     });
-    Some(body.child(row().gap(8.0).child(save).children(remove)))
+    Some(
+        body.child(crate::theme::hairline(k))
+            .child(row().gap(8.0).child(save).children(remove)),
+    )
 }
 
 #[cfg(test)]
