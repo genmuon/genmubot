@@ -132,6 +132,186 @@ fn sse_decoder_preserves_multibyte_utf8_split_across_chunks() {
     assert_eq!(out[0].data, "{\"text\":\"你好世界🚀\"}");
 }
 
+#[test]
+fn parallel_read_prefix_never_crosses_an_ordered_call() {
+    let names = [
+        Some("read_file"),
+        Some("grep_search"),
+        Some("list_files"),
+        Some("edit_file"),
+        Some("run_command"),
+        None,
+    ];
+    for code in 0..6usize.pow(6) {
+        let calls: [_; 6] = std::array::from_fn(|i| names[code / 6usize.pow(i as u32) % 6]);
+        let batch = crate::bridge_extras::independent_reads(&calls, |name| *name);
+        let expected = calls
+            .iter()
+            .position(|name| !names[..3].contains(name))
+            .unwrap_or(6)
+            .min(4);
+        assert_eq!(batch.len(), expected);
+    }
+}
+
+#[tokio::test]
+async fn ordered_calls_keep_ids_and_errors_across_reads_writes_and_resume() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    let app = Router::new().fallback(post(move |Json(body): Json<Value>| {
+        let mut log = seen.lock().unwrap();
+        log.push(body);
+        let first = log.len() == 1;
+        async move {
+            let delta = if first {
+                let calls: Vec<_> = [
+                    ("write_file", json!({"path":"a","content":"before"})),
+                    ("read_file", json!({"path":"a"})),
+                    ("list_files", json!({})),
+                    ("read_file", json!({"path":"a","limit":0})),
+                    ("unavailable", json!({})),
+                    (
+                        "edit_file",
+                        json!({"path":"a","old_string":"before","new_string":"after"}),
+                    ),
+                    ("grep_search", json!({"pattern":"after"})),
+                    ("read_file", json!({"path":"a"})),
+                ]
+                .iter()
+                .enumerate()
+                .map(|(i, (name, args))| {
+                    json!({
+                        "index":i,"id":format!("call{i}"),"type":"function",
+                        "function":{"name":name,"arguments":args.to_string()}
+                    })
+                })
+                .collect();
+                json!({"tool_calls":calls})
+            } else {
+                json!({"content":"done"})
+            };
+            let data = json!({"choices":[{"delta":delta}]});
+            (
+                [("content-type", "text/event-stream")],
+                format!("data: {data}\n\ndata: [DONE]\n\n"),
+            )
+        }
+    }));
+    let (base_url, server) = spawn_mock_server(app).await;
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = tempfile::tempdir().unwrap();
+    let mut cfg = Config {
+        protocol: Protocol::OpenAi,
+        base_url,
+        model: "fixture".into(),
+        access: Access::Workspace,
+        offline_commands: true,
+        no_builtin_tools: false,
+        effort: None,
+        resume: None,
+        lease: None,
+        sessions_dir: Some(sessions.path().to_owned()),
+        key_file: None,
+        blocked_loopback_ports: Vec::new(),
+    };
+    for prompt in ["start", "continue"] {
+        let mut out = Vec::new();
+        execute_run(
+            &cfg,
+            dir.path(),
+            prompt,
+            "fixture",
+            None,
+            crate::http_client::no_proxy_no_redirect(),
+            &mut out,
+        )
+        .await
+        .unwrap();
+        let result: Value =
+            serde_json::from_str(std::str::from_utf8(&out).unwrap().lines().last().unwrap())
+                .unwrap();
+        cfg.resume = Some(result["session_id"].as_str().unwrap().to_owned());
+    }
+    server.abort();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a")).unwrap(),
+        "after"
+    );
+    let log = requests.lock().unwrap();
+    assert_eq!(log.len(), 3);
+    for body in &log[1..] {
+        let tools: Vec<_> = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .collect();
+        assert_eq!(tools.len(), 8);
+        for (i, tool) in tools.iter().enumerate() {
+            assert_eq!(tool["tool_call_id"], format!("call{i}"));
+        }
+        for (i, expected) in [
+            (1, "before"),
+            (3, "limit"),
+            (4, "unavailable"),
+            (6, "after"),
+            (7, "after"),
+        ] {
+            assert!(
+                tools[i]["content"].as_str().unwrap().contains(expected),
+                "{:?}",
+                tools[i]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn argument_errors_identify_the_field_and_excess_without_aborting_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file");
+    std::fs::write(&path, "hello").unwrap();
+    let ctx = ToolContext::init(
+        dir.path().to_owned(),
+        Access::ReadOnly,
+        true,
+        false,
+        String::new(),
+        None,
+        None,
+    )
+    .await;
+    for value in [
+        Value::Null,
+        json!(0),
+        json!(-1),
+        json!("2"),
+        json!(1.5),
+        json!(false),
+    ] {
+        for key in ["offset", "limit"] {
+            let (error, failed) = ctx
+                .execute("read_file", &json!({"path":"file",key:value}))
+                .await;
+            assert!(failed && error.contains(key), "{error}");
+        }
+    }
+    for n in [11u64, 12, 999, u64::MAX] {
+        let (error, failed) = ctx.execute("list_files", &json!({"max_depth":n})).await;
+        assert!(
+            failed && error.contains("max_depth") && error.contains(&(n - 10).to_string()),
+            "{error}"
+        );
+    }
+    for name in ["file", "absent"] {
+        assert!(ctx.execute("list_files", &json!({"path":name})).await.1);
+    }
+    assert!(crate::bridge_extras::read_file_bounded(&path, 2, "2 byte")
+        .unwrap_err()
+        .contains("by 3 bytes"));
+    assert!(!ctx.execute("read_file", &json!({"path":"file"})).await.1);
+}
+
 async fn spawn_mock_server(app: Router) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

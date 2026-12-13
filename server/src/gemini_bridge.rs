@@ -1143,8 +1143,8 @@ fn tool_read_file(root: &Path, args: &Value, access: Access) -> Result<Value, St
         (String::from_utf8_lossy(&bytes).into_owned(), false)
     };
     let text = text_owned.as_str();
-    let offset = args["offset"].as_u64().unwrap_or(1).max(1) as usize;
-    let limit = args["limit"].as_u64().map(|n| n as usize);
+    let offset = crate::bridge_extras::positive_argument(args, "offset", usize::MAX)?.unwrap_or(1);
+    let limit = crate::bridge_extras::positive_argument(args, "limit", usize::MAX)?;
     let lines: Vec<&str> = text.lines().collect();
     let total_lines = lines.len();
     let start_idx = offset.saturating_sub(1).min(total_lines);
@@ -1175,7 +1175,7 @@ fn tool_read_file(root: &Path, args: &Value, access: Access) -> Result<Value, St
 }
 
 fn tool_list_files(root: &Path, args: &Value, access: Access) -> Result<Value, String> {
-    let raw_path = args["path"].as_str().unwrap_or(".");
+    let raw_path = crate::bridge_extras::optional_path(args)?;
     let dir = resolve_tool_path(root, raw_path, access, false)?;
     if !dir.is_dir() {
         return Err(format!("Not a directory: {raw_path}"));
@@ -1183,7 +1183,7 @@ fn tool_list_files(root: &Path, args: &Value, access: Access) -> Result<Value, S
     let canon_root = root
         .canonicalize()
         .map_err(|_| "Cannot canonicalize workspace root")?;
-    let max_depth = args["max_depth"].as_u64().unwrap_or(4).clamp(1, 8) as usize;
+    let max_depth = crate::bridge_extras::positive_argument(args, "max_depth", 8)?.unwrap_or(4);
     let mut entries = Vec::new();
     let mut truncated = false;
     let mut stack: Vec<(PathBuf, usize)> = vec![(dir.clone(), 0)];
@@ -1244,16 +1244,15 @@ fn tool_grep_search(root: &Path, args: &Value, access: Access) -> Result<Value, 
         .as_str()
         .filter(|p| !p.is_empty())
         .ok_or("Missing required argument: pattern")?;
-    let raw_path = args["path"].as_str().unwrap_or(".");
+    let raw_path = crate::bridge_extras::optional_path(args)?;
     let target = resolve_tool_path(root, raw_path, access, false)?;
     let canon_root = root
         .canonicalize()
         .map_err(|_| "Cannot canonicalize workspace root")?;
     let case_sensitive = args["case_sensitive"].as_bool().unwrap_or(true);
-    let max_matches = args["max_matches"]
-        .as_u64()
-        .unwrap_or(50)
-        .clamp(1, MAX_GREP_MATCHES as u64) as usize;
+    let max_matches =
+        crate::bridge_extras::positive_argument(args, "max_matches", MAX_GREP_MATCHES)?
+            .unwrap_or(50);
     let needle = if case_sensitive {
         pattern.to_owned()
     } else {
@@ -2162,20 +2161,17 @@ async fn execute_builtin_tool_scrubbed(
 ) -> Result<Value, String> {
     let allow_web = access != Access::ReadOnly && !offline_commands;
     match name {
-        "read_file" => {
+        "read_file" | "list_files" | "grep_search" => {
             let root = workspace_root.to_path_buf();
             let args = args.clone();
-            tokio::task::spawn_blocking(move || tool_read_file(&root, &args, access))
+            let read = match name {
+                "read_file" => tool_read_file,
+                "list_files" => tool_list_files,
+                _ => tool_grep_search,
+            };
+            tokio::task::spawn_blocking(move || read(&root, &args, access))
                 .await
-                .unwrap_or_else(|_| Err("read_file task failed".into()))
-        }
-        "list_files" => tool_list_files(workspace_root, args, access),
-        "grep_search" => {
-            let root = workspace_root.to_path_buf();
-            let args = args.clone();
-            tokio::task::spawn_blocking(move || tool_grep_search(&root, &args, access))
-                .await
-                .unwrap_or_else(|_| Err("grep_search task failed".into()))
+                .unwrap_or_else(|_| Err(format!("{name} task failed")))
         }
         "fetch_url" => {
             if offline_commands {
@@ -2745,10 +2741,39 @@ fn run_bridge_inner<'a>(
             let mut response_parts = Vec::new();
             let mut result_blocks = Vec::new();
             let mut subagent_calls_this_turn: usize = 0;
-            for call in &assembler.function_calls {
+            let mut reads = Vec::new().into_iter();
+            for (index, call) in assembler.function_calls.iter().enumerate() {
+                if reads.len() == 0 {
+                    let batch = crate::bridge_extras::independent_reads(
+                        &assembler.function_calls[index..],
+                        |c| {
+                            (!mcp_tools.contains(&c.name) && c.args.is_object())
+                                .then_some(c.name.as_str())
+                        },
+                    );
+                    reads = futures_util::future::join_all(batch.iter().map(|c| {
+                        execute_builtin_tool_scrubbed(
+                            &workspace_root,
+                            &c.name,
+                            &c.args,
+                            cli.access,
+                            cli.offline_commands,
+                            &[],
+                        )
+                    }))
+                    .await
+                    .into_iter();
+                }
                 let is_subagent_call =
                     call.name == "spawn_subagent" && !mcp_tools.contains(&call.name);
-                let outcome = if mcp_tools.contains(&call.name) {
+                let outcome = if let Some(reply) = reads.next() {
+                    reply
+                } else if !call.args.is_object() {
+                    Err(format!(
+                        "Arguments for tool '{}' must be a JSON object",
+                        call.name
+                    ))
+                } else if mcp_tools.contains(&call.name) {
                     if let Some(proxy) = &mcp_client {
                         proxy.call(&call.name, call.args.clone()).await
                     } else {

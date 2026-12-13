@@ -693,12 +693,13 @@ impl ToolContext {
             let Some(proxy) = &self.proxy else {
                 return ("Genmubot MCP tool lease is unavailable".into(), true);
             };
-            let args = if input.is_object() {
-                input.clone()
-            } else {
-                json!({})
-            };
-            return match proxy.call(&mcp_target, args).await {
+            if !input.is_object() {
+                return (
+                    format!("Arguments for tool '{name}' must be a JSON object"),
+                    true,
+                );
+            }
+            return match proxy.call(&mcp_target, input.clone()).await {
                 Ok(value) => {
                     let raw = format_mcp_value(&value);
                     let scrubbed = self.scrub(&raw);
@@ -719,24 +720,18 @@ impl ToolContext {
         }
 
         let result = match name {
-            "read_file" => {
+            "read_file" | "list_files" | "grep_search" => {
                 let workspace = self.workspace.clone();
                 let access = self.access;
                 let input = input.clone();
-                tokio::task::spawn_blocking(move || tool_read_file_sync(&workspace, access, &input))
+                let read = match name {
+                    "read_file" => tool_read_file_sync,
+                    "list_files" => tool_list_files_sync,
+                    _ => tool_grep_search_sync,
+                };
+                tokio::task::spawn_blocking(move || read(&workspace, access, &input))
                     .await
-                    .unwrap_or_else(|_| Err("read_file task failed".into()))
-            }
-            "list_files" => self.tool_list_files(input),
-            "grep_search" => {
-                let workspace = self.workspace.clone();
-                let access = self.access;
-                let input = input.clone();
-                tokio::task::spawn_blocking(move || {
-                    tool_grep_search_sync(&workspace, access, &input)
-                })
-                .await
-                .unwrap_or_else(|_| Err("grep_search task failed".into()))
+                    .unwrap_or_else(|_| Err(format!("{name} task failed")))
             }
             "fetch_url" => {
                 if self.offline_commands {
@@ -813,41 +808,6 @@ impl ToolContext {
     #[cfg(test)]
     fn tool_read_file(&self, input: &Value) -> Result<String, String> {
         tool_read_file_sync(&self.workspace, self.access, input)
-    }
-
-    fn tool_list_files(&self, input: &Value) -> Result<String, String> {
-        let path_str = input["path"].as_str().unwrap_or(".");
-        let max_depth = input["max_depth"]
-            .as_u64()
-            .map(|d| d.clamp(1, 10) as usize)
-            .unwrap_or(3);
-        let root = resolve_tool_path(&self.workspace, path_str, self.access)?;
-        let canonical_ws = self
-            .workspace
-            .canonicalize()
-            .unwrap_or_else(|_| self.workspace.clone());
-        let mut entries = Vec::new();
-        let mut truncated = false;
-        collect_files(
-            &root,
-            &root,
-            &canonical_ws,
-            self.access,
-            max_depth,
-            0,
-            &mut entries,
-            &mut truncated,
-        );
-        entries.sort();
-        let mut out = entries.join("\n");
-        if truncated {
-            out.push_str("\n...[truncated at 200 entries]");
-        }
-        if out.is_empty() {
-            Ok("(empty directory)".into())
-        } else {
-            Ok(out)
-        }
     }
 
     fn tool_write_file(&self, input: &Value) -> Result<String, String> {
@@ -1092,13 +1052,47 @@ fn builtin_tool_defs_with_options(
     defs
 }
 
+fn tool_list_files_sync(workspace: &Path, access: Access, input: &Value) -> Result<String, String> {
+    let path_str = crate::bridge_extras::optional_path(input)?;
+    let max_depth = crate::bridge_extras::positive_argument(input, "max_depth", 10)?.unwrap_or(3);
+    let root = resolve_tool_path(workspace, path_str, access)?;
+    if !root.is_dir() {
+        return Err(format!("Not a directory: {path_str}"));
+    }
+    let canonical_ws = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_owned());
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    collect_files(
+        &root,
+        &root,
+        &canonical_ws,
+        access,
+        max_depth,
+        0,
+        &mut entries,
+        &mut truncated,
+    );
+    entries.sort();
+    let mut out = entries.join("\n");
+    if truncated {
+        out.push_str("\n...[truncated at 200 entries]");
+    }
+    if out.is_empty() {
+        Ok("(empty directory)".into())
+    } else {
+        Ok(out)
+    }
+}
+
 fn tool_read_file_sync(workspace: &Path, access: Access, input: &Value) -> Result<String, String> {
     let path_str = input["path"]
         .as_str()
         .ok_or("Missing required string parameter 'path'")?;
     let path = resolve_tool_path(workspace, path_str, access)?;
-    let offset = input["offset"].as_u64().map(|v| v.max(1) as usize);
-    let limit = input["limit"].as_u64().map(|v| v.max(1) as usize);
+    let offset = crate::bridge_extras::positive_argument(input, "offset", usize::MAX)?;
+    let limit = crate::bridge_extras::positive_argument(input, "limit", usize::MAX)?;
     let read_cap = if offset.is_some() || limit.is_some() {
         MAX_LINE_SCAN_BYTES
     } else {
@@ -1256,7 +1250,7 @@ fn tool_grep_search_sync(
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or("Missing required non-empty string parameter 'pattern'")?;
-    let path_str = input["path"].as_str().unwrap_or(".");
+    let path_str = crate::bridge_extras::optional_path(input)?;
     let case_insensitive = input["case_insensitive"].as_bool().unwrap_or(false);
     let root = resolve_tool_path(workspace, path_str, access)?;
     let needle = if case_insensitive {
@@ -3571,12 +3565,12 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
                 .await?;
             }
 
-            let tool_uses: Vec<(String, String, Value)> = outcome
+            let tool_uses: Vec<(&str, &str, &Value)> = outcome
                 .blocks
                 .iter()
                 .filter_map(|b| match b {
                     ContentBlock::ToolUse { id, name, input } => {
-                        Some((id.clone(), name.clone(), input.clone()))
+                        Some((id.as_str(), name.as_str(), input))
                     }
                     _ => None,
                 })
@@ -3611,11 +3605,31 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
             let mut tool_results = Vec::with_capacity(tool_uses.len());
             let mut user_content = Vec::with_capacity(tool_uses.len());
             let mut subagent_calls_this_turn: usize = 0;
-            for (id, name, input) in tool_uses {
-                let (content, is_error) = if let Some(parse_err) = outcome.malformed_tools.get(&id)
-                {
+            let mut reads = Vec::new().into_iter();
+            for (index, &(id, name, input)) in tool_uses.iter().enumerate() {
+                if reads.len() == 0 {
+                    let batch = crate::bridge_extras::independent_reads(
+                        &tool_uses[index..],
+                        |&(id, name, _)| {
+                            (!config.no_builtin_tools
+                                && !outcome.malformed_tools.contains_key(id)
+                                && tool_ctx.resolve_mcp_name(name).is_none())
+                            .then_some(name)
+                        },
+                    );
+                    reads = futures_util::future::join_all(
+                        batch
+                            .iter()
+                            .map(|&(_, name, input)| tool_ctx.execute(name, input)),
+                    )
+                    .await
+                    .into_iter();
+                }
+                let (content, is_error) = if let Some(result) = reads.next() {
+                    result
+                } else if let Some(parse_err) = outcome.malformed_tools.get(id) {
                     (scrub_text(parse_err, api_key), true)
-                } else if name == "spawn_subagent" && tool_ctx.resolve_mcp_name(&name).is_none() {
+                } else if name == "spawn_subagent" && tool_ctx.resolve_mcp_name(name).is_none() {
                     if config.no_builtin_tools {
                         (
                             tool_ctx.scrub("Built-in tool spawn_subagent is disabled"),
@@ -3648,7 +3662,7 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
                             true,
                         )
                     } else {
-                        match crate::bridge_extras::parse_subagent_tasks(&input) {
+                        match crate::bridge_extras::parse_subagent_tasks(input) {
                             Err(err) => (tool_ctx.scrub(&err), true),
                             Ok(tasks) => {
                                 if subagent_tasks_total.saturating_add(tasks.len())
@@ -3681,7 +3695,7 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
                         }
                     }
                 } else {
-                    tool_ctx.execute(&name, &input).await
+                    tool_ctx.execute(name, input).await
                 };
                 user_content.push(json!({
                     "type": "tool_result",
@@ -3690,7 +3704,7 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
                     "is_error": is_error,
                 }));
                 tool_results.push(ToolResultBlock {
-                    tool_use_id: id,
+                    tool_use_id: id.to_owned(),
                     content,
                     is_error,
                 });

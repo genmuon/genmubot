@@ -1811,7 +1811,10 @@ pub fn read_file_bounded(path: &Path, max_bytes: u64, label: &str) -> Result<Vec
         return Err("Not a regular file".into());
     }
     if pre_meta.len() > max_bytes {
-        return Err(format!("File exceeds {label} limit"));
+        return Err(format!(
+            "File exceeds {label} limit by {} bytes",
+            pre_meta.len() - max_bytes
+        ));
     }
     let file = std::fs::File::open(path).map_err(|e| format!("Failed to open file: {e}"))?;
     let meta = file
@@ -1821,16 +1824,72 @@ pub fn read_file_bounded(path: &Path, max_bytes: u64, label: &str) -> Result<Vec
         return Err("Not a regular file".into());
     }
     if meta.len() > max_bytes {
-        return Err(format!("File exceeds {label} limit"));
+        return Err(format!(
+            "File exceeds {label} limit by {} bytes",
+            meta.len() - max_bytes
+        ));
     }
     let mut buf = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|e| format!("Failed to read file: {e}"))?;
     if buf.len() as u64 > max_bytes {
-        return Err(format!("File exceeds {label} limit"));
+        return Err(format!(
+            "File grew beyond {label} limit by at least {} bytes",
+            buf.len() as u64 - max_bytes
+        ));
     }
     Ok(buf)
+}
+
+/// Only a contiguous prefix of known local reads may run together. The caller
+/// resolves tool aliases first so a connector with the same name stays ordered.
+pub(crate) fn independent_reads<'a, T>(
+    calls: &'a [T],
+    local_name: impl Fn(&'a T) -> Option<&'a str>,
+) -> &'a [T] {
+    let count = calls
+        .iter()
+        .take(4)
+        .take_while(|call| {
+            matches!(
+                local_name(call),
+                Some("read_file" | "list_files" | "grep_search")
+            )
+        })
+        .count();
+    &calls[..count]
+}
+
+pub(crate) fn positive_argument(
+    args: &Value,
+    name: &str,
+    max: usize,
+) -> Result<Option<usize>, String> {
+    let Some(value) = args.get(name) else {
+        return Ok(None);
+    };
+    let n = value
+        .as_u64()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| format!("Argument '{name}' must be a positive integer starting at 1"))?;
+    if n > max as u64 {
+        return Err(format!(
+            "Argument '{name}' exceeds the maximum of {max} by {}",
+            n - max as u64
+        ));
+    }
+    Ok(Some(n as usize))
+}
+
+pub(crate) fn optional_path(args: &Value) -> Result<&str, String> {
+    match args.get("path") {
+        None => Ok("."),
+        Some(path) => path
+            .as_str()
+            .filter(|p| !p.trim().is_empty())
+            .ok_or_else(|| "Argument 'path' must be a non-empty string".to_owned()),
+    }
 }
 
 pub(crate) fn provider_aborted(reason: &str) -> bool {
