@@ -22,7 +22,7 @@ pub fn definitions() -> Vec<Value> {
     vec![
         tool(
             "computer_list",
-            "列出用户的电脑和它们现在是否在线。apps 为 true 的能操作应用，commands 为 true 的能用 computer_run_command、computer_read_file、computer_write_file。",
+            "列出用户的电脑。apps 为 true 时能操作应用，commands 为 true 时能用 computer_run_command、computer_read_file、computer_write_file。work_reconnected_at 是执行服务上次恢复连接的时间，任务期间断线重连后先核对现状再继续，不要直接重复提交。",
             json!({"type":"object","properties":{},"additionalProperties":false}),
         ),
         tool(

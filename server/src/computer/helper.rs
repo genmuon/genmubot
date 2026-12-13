@@ -197,11 +197,7 @@ impl Hub {
             remote.os = description.os;
         }
         // Its helper may have been heard already; only a work poll takes what it missed.
-        let arrived = remote
-            .work_seen
-            .is_none_or(|seen| seen.elapsed() >= Duration::from_secs(ONLINE_SECONDS));
-        remote.work_seen = Some(Instant::now());
-        Ok((id, arrived))
+        Ok((id, remote.record_work_poll()))
     }
     /// A desktop that has not been heard from for longer than counts as online.
     #[cfg(any(test, feature = "test-support"))]
@@ -318,6 +314,7 @@ impl Hub {
                 "installed": remote.helper_seen.is_some(),
                 "online": remote.online(),
                 "work_online": remote.work_online(),
+                "work_reconnected_at": remote.work_reconnected_at.map(crate::time_util::rfc3339),
                 "screen": remote.screen,
                 "terminal": remote.terminal,
                 "permissions": remote.permissions,

@@ -1992,6 +1992,36 @@ fn handoff_keeps_the_newest_turns_within_budget() {
     assert_eq!(clip("中文字符", 4), "中…");
 }
 #[test]
+fn an_interrupted_run_hands_off_its_visible_progress_without_replaying_it() {
+    let (a, _d) = fixture();
+    let next = {
+        let mut c = a.db();
+        let previous = saved_task(&a, &mut c, "lost", "first request", "interrupted");
+        event(
+            &c,
+            &previous,
+            "output",
+            json!({"type":"thread.started","thread_id":"uncertain"}),
+        )
+        .unwrap();
+        event(
+            &c,
+            &previous,
+            "output",
+            json!({"type":"item.completed","item":{"type":"agent_message","text":"partial note"}}),
+        )
+        .unwrap();
+        saved_task(&a, &mut c, "next", "continue", "queued")
+    };
+    let run = plan(&a, &next);
+    assert!(run.resume_id.is_none());
+    let history = run.handoff.unwrap();
+    assert!(history.contains("执行中断"));
+    assert!(history.contains("partial note"));
+    assert!(history.contains("first request"));
+}
+
+#[test]
 fn handoff_keeps_long_recent_turns_whole_and_cuts_only_the_oldest() {
     let (a, _d) = fixture();
     let mut c = a.db.lock().unwrap();

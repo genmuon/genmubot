@@ -446,7 +446,10 @@ pub async fn call(
         computers.retain(|computer| computer["owner_only"] != true || computer["id"] != LOCAL);
         let commands = a.hooks.policy().own_computer(a);
         for computer in &mut computers {
-            computer["apps"] = json!(computer["owner_only"] != true);
+            computer["apps"] = json!(
+                computer["owner_only"] != true
+                    && (computer["id"] == LOCAL || computer["online"] == true)
+            );
             computer["commands"] = json!(
                 commands
                     && computer["id"] != LOCAL
@@ -599,6 +602,7 @@ struct Remote {
     pid: u32,
     helper_seen: Option<Instant>,
     work_seen: Option<Instant>,
+    work_reconnected_at: Option<i64>,
     /// It also serves its owner's personal primary (`RunPoll::isolated_primary`).
     primary: bool,
     held: bool,
@@ -622,6 +626,7 @@ impl Remote {
             pid: 0,
             helper_seen: None,
             work_seen: None,
+            work_reconnected_at: None,
             primary: false,
             held: false,
             screen: false,
@@ -642,6 +647,14 @@ impl Remote {
         // Screen control and work polling are independent, including on wake.
         self.work_seen
             .is_some_and(|seen| seen.elapsed() < Duration::from_secs(ONLINE_SECONDS))
+    }
+    fn record_work_poll(&mut self) -> bool {
+        let arrived = !self.work_online();
+        if arrived && self.work_seen.is_some() {
+            self.work_reconnected_at = Some(crate::time_util::now());
+        }
+        self.work_seen = Some(Instant::now());
+        arrived
     }
     /// A Linux computer of the owner's gives them its shell; no bot's hands work there, only its
     /// commands and files (`shell`). Their other Macs and Windows PCs run bots' calls (`agent`),
@@ -723,4 +736,12 @@ fn work_readiness_tracks_the_executor_independently_of_screen_control() {
             assert_eq!(remote.work_online(), worker == Some(now));
         }
     }
+    remote.work_seen = None;
+    assert!(remote.record_work_poll());
+    assert_eq!(remote.work_reconnected_at, None);
+    remote.work_seen = Some(stale);
+    assert!(remote.record_work_poll());
+    let recovered = remote.work_reconnected_at.unwrap();
+    assert!(!remote.record_work_poll());
+    assert_eq!(remote.work_reconnected_at, Some(recovered));
 }

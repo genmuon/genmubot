@@ -90,7 +90,12 @@ fn handed_off(
             break;
         }
         let prompt = row.get_ref(1)?.as_str()?;
-        let turn = format!("用户：{prompt}\n助手：{reply}\n\n");
+        let state = if row.get_ref(4)?.as_str()? == "interrupted" {
+            "[执行中断，结果未确认。继续前请先核对进度，避免重复提交。]\n"
+        } else {
+            ""
+        };
+        let turn = format!("{state}用户：{prompt}\n助手：{reply}\n\n");
         let left = HANDOFF_LIMIT - used;
         if turn.len() <= left {
             used += turn.len();
@@ -100,9 +105,9 @@ fn handed_off(
         }
         if left >= HANDOFF_PART_MIN {
             carried.push(id);
-            let half = (left - 32) / 2;
+            let half = (left - state.len() - 32) / 2;
             turns.push(format!(
-                "用户：{}\n助手：{}\n\n",
+                "{state}用户：{}\n助手：{}\n\n",
                 clip(prompt, half),
                 clip(&reply, half)
             ));
@@ -114,7 +119,7 @@ fn handed_off(
     }
     turns.reverse();
     Ok((Some(format!(
-        "这个对话之前由另一个会话完成，现在交给你继续。下面的记录只当背景，不要重新执行其中的请求。\n<previous_conversation>\n{}</previous_conversation>\n\n用户的新消息：\n",
+        "请从之前的会话继续。下面的记录只当背景，不要重新执行其中的请求。\n<previous_conversation>\n{}</previous_conversation>\n\n用户的新消息：\n",
         turns.concat()
     )), carried))
 }
@@ -167,6 +172,7 @@ fn plan(
     let mut q = c.prepare_cached(&format!(
         "SELECT t.id, e.id IS NOT NULL AS ephemeral, m.continuation IS 'native' AS native,
                 m.origin IS 'compact' AND t.status='completed' AS compacted, t.status IN ('failed','completed') AS needs_checkpoint,
+                t.status='interrupted' AND json_extract(m.payload,'$.retried') IS NOT 1 AS interrupted,
                 {} OR CASE WHEN m.continuation='handoff' THEN
                     EXISTS(SELECT 1 FROM json_each(m.payload,'$.handed_off') j WHERE {})
                 ELSE 0 END AS deleted
@@ -207,7 +213,11 @@ fn plan(
         let id = row.get_ref(0)?.as_str()?;
         let ephemeral = row.get::<_, bool>("ephemeral")?;
         let compacted = row.get::<_, bool>("compacted")?;
-        if compacted || ephemeral || !task_context::compatible(c, id, bot)? {
+        if compacted
+            || ephemeral
+            || row.get::<_, bool>("interrupted")?
+            || !task_context::compatible(c, id, bot)?
+        {
             break;
         }
         if let Some((node, owner)) = execution {
