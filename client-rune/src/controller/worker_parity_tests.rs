@@ -567,7 +567,7 @@ fn resending_a_code_starts_a_new_attempt_for_the_same_email_only_after_expiry() 
     );
     let hooks = crate::hooks::default_hooks();
     let (kind, result) = resend().run(&mut api, hooks.as_ref());
-    assert!(matches!(kind, onboarding::Kind::Start));
+    assert!(matches!(kind, onboarding::Kind::Start { email } if email == "owner@example.test"));
     assert_eq!(result.unwrap()["attempt_id"], "new-attempt");
     let requests = fixture.join().unwrap();
     assert_eq!(requests[0].path, "/api/genmu/resend");

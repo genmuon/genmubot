@@ -3803,15 +3803,7 @@ fn apply_snapshot(
     }
     let team_changed = state.boot["team"] != boot["team"];
     let cli_jobs_changed = state.boot["cli_jobs"] != boot["cli_jobs"];
-    let appearance_revoked = crate::view::quota::owns(state, "plan:appearance")
-        && boot["entitlements"]["items"]
-            .as_array()
-            .is_some_and(|items| !items.iter().any(|item| item == "plan:appearance"));
     state.boot = boot;
-    if appearance_revoked && state.panel.as_deref() == Some("appearance") {
-        let hooks = Arc::clone(&state.hooks);
-        hooks.runtime().on_appearance_revoked(state);
-    }
     pictured(state);
     if state.team().is_none() {
         crate::view::stage::close(state);

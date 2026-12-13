@@ -2498,9 +2498,9 @@ pub fn terminal(s: &mut State) {
     let prompt = "\x1b[1;32mboss@nas\x1b[0m:\x1b[1;34m~\x1b[0m$ ";
     let log1 = loc(
         s,
-        "支持者计划改为 $10",
-        "Update Supporter plan to $10",
-        "サポータープランを $10 に変更",
+        "支持者计划改为 $25 一次性买断",
+        "Update Supporter plan to $25 one-time",
+        "サポータープランを $25 買い切りに変更",
     );
     let log2 = loc(
         s,
@@ -4458,6 +4458,38 @@ mod localization_tests {
             }
         }
         (state_strings, ui_strings)
+    }
+
+    #[test]
+    #[ignore = "switches the process language; run with localization_tests in isolation"]
+    fn mailbox_titles_follow_the_locale_only_for_the_server_default() {
+        let _guard = LanguageGuard;
+        for &(lang, _) in &genmubot_client_core::i18n::LANGUAGES {
+            let (_, ui) = run_scene(lang, |s| {
+                mail_signin(s);
+                // The server returns the same name on creation and sign-out in every locale.
+                s.islands[0]["name"] = json!("邮箱");
+            });
+            let expected = crate::theme::tr("邮箱");
+            let header = ui
+                .iter()
+                .find(|(key, _)| key == "ui.mail-widget-header.label");
+            assert_eq!(header.map(|(_, title)| title), Some(&expected), "{lang}");
+            for (kind, raw, shown) in [
+                ("mail", "邮箱", expected.as_str()),
+                ("mail", "Inbox A", "Inbox A"),
+                ("mail", "owner@example.invalid", "owner@example.invalid"),
+                ("mail", "日历", "日历"),
+                ("custom", "邮箱", "邮箱"),
+            ] {
+                let item = json!({"kind":kind, "name":raw});
+                assert_eq!(
+                    view::connector_widget::name(&item).as_deref(),
+                    Some(shown),
+                    "{lang} {item}"
+                );
+            }
+        }
     }
 
     #[test]
