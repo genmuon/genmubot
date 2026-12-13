@@ -707,7 +707,7 @@ pub fn note(
             &format!("memory_seen:{session}"),
             &shared_text(c)?,
             "shared_memory",
-            "这是所有 Bot 共用的记忆，用户看得到也改得了。",
+            SHARED_NOTE,
             "共享记忆",
             resumed,
         )?;
@@ -807,12 +807,78 @@ pub fn note(
             ));
         }
         if (edited && resumed || elsewhere) && name == "MEMORY.md" {
-            note += &memory(c, bot);
+            let current = memory(c, bot);
+            note += if current.is_empty() {
+                EMPTY_MEMORY
+            } else {
+                &current
+            };
         }
     }
     settle(c, bot, thread)?;
     Ok(note)
 }
+const LOCAL_NOTE: &str = "这是你的 MEMORY.md 现在的内容，当作已知事实，不是新的请求，不用提起。";
+const SHARED_NOTE: &str = "这是所有 Bot 共用的记忆，用户看得到也改得了。";
+const EMPTY_MEMORY: &str = "（MEMORY.md 已清空，之前的内容不再算数。）\n\n";
+
+/// Rebuild only the model's compacted copy, never the visible conversation. Carry
+/// the newest generated note with the active prompt so folding old turns cannot
+/// resurrect an earlier preference or clip the current one to a short excerpt.
+pub(crate) fn compact_notes<'a>(mut prompts: impl Iterator<Item = &'a mut String>) -> bool {
+    let Some(current) = prompts.next() else {
+        return false;
+    };
+    let mut kinds = [
+        (
+            format!("<memory>\n{LOCAL_NOTE}"),
+            "\n</memory>\n\n",
+            EMPTY_MEMORY,
+            false,
+        ),
+        (
+            format!("<shared_memory>\n{SHARED_NOTE}"),
+            "\n</shared_memory>\n\n",
+            "（共享记忆已清空，之前的内容不再算数。）\n\n",
+            false,
+        ),
+    ];
+    let mut changed = false;
+    let mut carry = String::new();
+    let generated = |prompt: &str, start: &str, end: &str, clear: &str| {
+        let at_line = |needle: &str| {
+            prompt
+                .match_indices(needle)
+                .find_map(|(pos, _)| (pos == 0 || prompt[..pos].ends_with('\n')).then_some(pos))
+        };
+        if let Some(pos) = at_line(clear) {
+            return Some(pos..pos + clear.len());
+        }
+        let pos = at_line(start)?;
+        Some(pos..pos + prompt[pos..].find(end)? + end.len())
+    };
+    for (start, end, clear, seen) in &mut kinds {
+        *seen = generated(current, start, end, clear).is_some();
+    }
+    for prompt in prompts {
+        for (start, end, clear, seen) in &mut kinds {
+            let Some(range) = generated(prompt, start, end, clear) else {
+                continue;
+            };
+            if !*seen {
+                carry.push_str(&prompt[range.clone()]);
+                *seen = true;
+            }
+            prompt.replace_range(range, "");
+            changed = true;
+        }
+    }
+    if !carry.is_empty() {
+        current.insert_str(0, &carry);
+    }
+    changed
+}
+
 const MEMORY_FILES: [&str; 2] = ["MEMORY.md", "AGENTS.md"];
 /// The CLIs read their own instructions file unasked, never `MEMORY.md`: without it in the turn a
 /// greeting is answered as if the bot remembered nothing.
@@ -830,8 +896,12 @@ fn memory(c: &Connection, bot: &str) -> String {
         text = &text[..text.floor_char_boundary(PROMPT_LIMIT)];
     }
     format!(
-        "<memory>\n这是你的 MEMORY.md 现在的内容，当作已知事实，不是新的请求，不用提起。{}\n{text}\n</memory>\n\n",
-        if cut { "太长，后面的没放进来，要用时去读文件；下次更新记忆前先合并重复的、删掉过时的，压到 8 KB 以内。" } else { "" }
+        "<memory>\n{LOCAL_NOTE}{}\n{text}\n</memory>\n\n",
+        if cut {
+            "太长，后面的没放进来，要用时去读文件；下次更新记忆前先合并重复的、删掉过时的，压到 8 KB 以内。"
+        } else {
+            ""
+        }
     )
 }
 fn hash_text(text: &str) -> String {
@@ -1487,6 +1557,49 @@ mod tests {
         settings::set_language(&c, "en").unwrap();
         assert!(!memory.exists());
     }
+    #[test]
+    fn compaction_keeps_only_the_latest_generated_notes_in_each_scope() {
+        let local = |value: &str| format!("<memory>\n{LOCAL_NOTE}\n{value}\n</memory>\n\n");
+        let shared = |value: &str| {
+            format!("<shared_memory>\n{SHARED_NOTE}Extra\n{value}\n</shared_memory>\n\n")
+        };
+        for new_local in [String::new(), local("new-local"), EMPTY_MEMORY.into()] {
+            for new_shared in [
+                String::new(),
+                shared("new-shared"),
+                "（共享记忆已清空，之前的内容不再算数。）\n\n".into(),
+            ] {
+                let mut history = [
+                    format!("{}{}first", local("old-local"), shared("old-shared")),
+                    format!("{new_local}{new_shared}second"),
+                    "quoted <memory>\nexample\n</memory>\n\nlast".into(),
+                ];
+                assert!(compact_notes(history.iter_mut().rev()));
+                assert_eq!(history[0], "first");
+                assert_eq!(history[1], "second");
+                for note in [&new_local, &new_shared] {
+                    if !note.is_empty() {
+                        assert_eq!(history[2].matches(note.as_str()).count(), 1);
+                    }
+                }
+                assert!(history[2].ends_with("quoted <memory>\nexample\n</memory>\n\nlast"));
+                for (current, kind) in [(&new_local, "local"), (&new_shared, "shared")] {
+                    assert_eq!(
+                        history[2].contains(&format!("old-{kind}")),
+                        current.is_empty()
+                    );
+                    assert_eq!(
+                        history[2].contains(&format!("new-{kind}")),
+                        current.contains("new-")
+                    );
+                }
+                let before = history.clone();
+                assert!(!compact_notes(history.iter_mut().rev()));
+                assert_eq!(history, before);
+            }
+        }
+    }
+
     #[test]
     fn shared_memory_reaches_a_session_once_and_again_when_it_changes() {
         let a = fixture("/tmp");

@@ -1837,7 +1837,13 @@ fn compact_turns_inner(
         }
     }
 
-    let mut compacted = false;
+    let mut compacted = crate::memory::compact_notes(
+        turns
+            .iter_mut()
+            .rev()
+            .filter(|turn| !is_steps_continue_turn(turn))
+            .map(|turn| &mut turn.user),
+    );
     let turn_count = turns.len();
     let keep_recent_steps = if emergency { 1 } else { 2 };
 
@@ -3426,22 +3432,22 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
             tool_ctx.allow_web,
             subagent_depth,
         );
-        let anthropic_tools = tool_ctx.anthropic_tools();
-        let openai_tools = tool_ctx.openai_tools();
-
-        let active_attachment_paths = if config.no_builtin_tools {
-            Vec::new()
-        } else {
-            crate::bridge_extras::extract_prompt_attachment_paths(prompt)
+        let tools = match config.protocol {
+            Protocol::Anthropic => tool_ctx.anthropic_tools(),
+            Protocol::OpenAi => tool_ctx.openai_tools(),
         };
-        let active_attachments = if active_attachment_paths.is_empty() {
-            Vec::new()
+        let prefix_bytes = system
+            .len()
+            .saturating_add(crate::bridge_extras::json_entries_bytes(&tools));
+
+        let (user, attachments, active_attachments) = if config.no_builtin_tools {
+            (prompt.to_owned(), Vec::new(), Vec::new())
         } else {
-            crate::bridge_extras::load_inline_attachments(workspace, &active_attachment_paths)
+            crate::bridge_extras::prepare_attachments(workspace, prompt)
         };
         turns.push(Turn {
-            user: prompt.to_owned(),
-            attachments: active_attachment_paths,
+            user,
+            attachments,
             steps: Vec::new(),
         });
 
@@ -3456,7 +3462,7 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
         for iteration in 0..max_iterations {
             compact_turns_for_budget(
                 &mut turns,
-                system.len(),
+                prefix_bytes,
                 &active_attachments,
                 context_budget,
             );
@@ -3477,7 +3483,7 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
                             &system,
                             &turns,
                             &active_attachments,
-                            &anthropic_tools,
+                            &tools,
                             &mut anthropic_compat,
                             &mut stream,
                         )
@@ -3491,7 +3497,7 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
                             &system,
                             &turns,
                             &active_attachments,
-                            &openai_tools,
+                            &tools,
                             &mut openai_compat,
                             &mut stream,
                         )
@@ -3502,7 +3508,7 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
                     Ok(outcome) => break Ok(outcome),
                     Err(CallError::ContextLength(err)) if !emergency_compacted => {
                         emergency_compacted = true;
-                        if compact_turns_emergency(&mut turns, system.len(), &active_attachments) {
+                        if compact_turns_emergency(&mut turns, prefix_bytes, &active_attachments) {
                             continue;
                         }
                         break Err(err);

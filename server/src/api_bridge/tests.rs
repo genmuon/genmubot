@@ -2329,7 +2329,7 @@ async fn multimodal_attachments_load_once_and_resume_does_not_reinline_prior_tur
         protocol: Protocol::Anthropic,
         base_url,
         model: "claude-sonnet-test".into(),
-        access: Access::ReadOnly,
+        access: Access::Workspace,
         offline_commands: false,
         no_builtin_tools: false,
         effort: None,
@@ -2376,6 +2376,16 @@ async fn multimodal_attachments_load_once_and_resume_does_not_reinline_prior_tur
 
     let reqs = requests.lock().unwrap();
     assert_eq!(reqs.len(), 3);
+    // Changing screenshots, invoking tools and resuming cannot reorder the prefix.
+    for request in &reqs[1..] {
+        assert_eq!(request["system"], reqs[0]["system"]);
+        assert_eq!(request["tools"], reqs[0]["tools"]);
+    }
+    assert!(reqs[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v["name"] == "web_search"));
     // Step 0 and Step 1 of Turn 1 both carry turn1.png (loaded once, even after disk removal).
     assert!(reqs[0]["messages"][0]["content"]
         .as_array()

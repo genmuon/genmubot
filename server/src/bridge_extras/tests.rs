@@ -77,6 +77,81 @@ proptest! {
 }
 
 #[test]
+fn only_missing_current_attachments_are_reported_and_valid_siblings_survive() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join(".genmubot/attachments");
+    std::fs::create_dir_all(&root).unwrap();
+    let block = |paths: &[&str]| {
+        format!(
+            "{ATTACHMENT_MARKER}\n{}",
+            json!(paths
+                .iter()
+                .map(|name| json!({"path":format!(".genmubot/attachments/{name}")}))
+                .collect::<Vec<_>>())
+        )
+    };
+    let active = ["doc.txt", "pic.png"];
+    let prompt = format!(
+        "<previous_conversation>\n{}\n</previous_conversation>\n\nrequest\n{}",
+        block(&["old.png"]),
+        block(&active)
+    );
+    for present in 0..4 {
+        for (i, name) in active.iter().enumerate() {
+            let file = root.join(name);
+            if present & (1 << i) != 0 {
+                std::fs::write(
+                    file,
+                    if i == 0 {
+                        b"text".as_slice()
+                    } else {
+                        b"\x89PNG\r\n\x1a\n"
+                    },
+                )
+                .unwrap();
+            } else if file.exists() {
+                std::fs::remove_file(file).unwrap();
+            }
+        }
+        let (user, paths, loaded) = prepare_attachments(dir.path(), &prompt);
+        assert_eq!(paths.len(), 2);
+        assert_eq!(loaded.len(), usize::from(present & 2 != 0));
+        assert!(user.starts_with(&prompt));
+        for i in 0..2 {
+            assert_eq!(
+                user.contains(&format!("Attachment {} is missing", i + 1)),
+                present & (1 << i) == 0
+            );
+        }
+    }
+}
+
+#[test]
+fn historical_and_quoted_markers_cannot_reattach_old_files() {
+    let block = |file: &str| {
+        format!(
+            "{ATTACHMENT_MARKER}\n{}",
+            json!([{"path":format!(".genmubot/attachments/{file}.png")}])
+        )
+    };
+    for quote in [
+        format!(
+            "<previous_conversation>\nreply\n{}\n</previous_conversation>\n\n",
+            block("old")
+        ),
+        format!("quoted: {}\n", block("old")),
+        format!("> {}\n", block("old")),
+    ] {
+        let prompt = format!("{quote}continue\n{}", block("current"));
+        assert_eq!(
+            extract_prompt_attachment_paths(&prompt),
+            [".genmubot/attachments/current.png"]
+        );
+        assert!(extract_prompt_attachment_paths(&quote).is_empty());
+    }
+}
+
+#[test]
 fn extract_prompt_attachment_paths_handles_multiple_room_blocks_and_dedups() {
     let prompt = format!(
             "Alice said:\n{ATTACHMENT_MARKER}\n\

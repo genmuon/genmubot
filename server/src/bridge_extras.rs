@@ -172,7 +172,16 @@ pub fn extract_prompt_attachment_paths(prompt: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
 
+    // Only this turn's prompt owns attachments. The handoff is quoted conversation,
+    // including previous uploads and possibly tool output spelling the marker.
+    let prompt = prompt
+        .split_once("<previous_conversation>\n")
+        .and_then(|(_, tail)| tail.split_once("</previous_conversation>\n\n"))
+        .map_or(prompt, |(_, active)| active);
     for (pos, _) in prompt.match_indices(ATTACHMENT_MARKER) {
+        if pos != 0 && !prompt[..pos].ends_with('\n') {
+            continue;
+        }
         let after_marker = &prompt[pos + ATTACHMENT_MARKER.len()..];
         let after_ws = after_marker.trim_start_matches([' ', '\t']);
         let after_nl = if let Some(rest) = after_ws.strip_prefix("\r\n") {
@@ -206,6 +215,31 @@ pub fn extract_prompt_attachment_paths(prompt: &str) -> Vec<String> {
     }
 
     out
+}
+
+/// Resolve only the active turn. Prior attachments are historical references,
+/// so removing a file cannot invalidate a checkpoint or re-upload its replacement.
+pub fn prepare_attachments(
+    workspace: &Path,
+    prompt: &str,
+) -> (String, Vec<String>, Vec<InlineAttachment>) {
+    let paths = extract_prompt_attachment_paths(prompt);
+    let mut user = prompt.to_owned();
+    if paths.is_empty() {
+        return (user, paths, Vec::new());
+    }
+    let loaded = load_inline_attachments(workspace, &paths);
+    for (index, path) in paths.iter().take(MAX_INLINE_ATTACHMENTS).enumerate() {
+        if !loaded.iter().any(|a| a.path == *path)
+            && matches!(workspace.join(path).try_exists(), Ok(false))
+        {
+            user.push_str(&format!(
+                "\n[Attachment {} is missing. Its contents are unavailable.]",
+                index + 1
+            ));
+        }
+    }
+    (user, paths, loaded)
 }
 
 fn detect_media_mime(bytes: &[u8]) -> Option<(&'static str, AttachmentKind)> {
@@ -868,6 +902,13 @@ pub async fn read_stream_head_tail<R: AsyncRead + Unpin>(
         head.extend_from_slice(b);
         Ok((head, true))
     }
+}
+
+pub(crate) fn json_entries_bytes(contents: &[Value]) -> usize {
+    contents
+        .iter()
+        .map(|entry| entry.to_string().len())
+        .fold(0usize, usize::saturating_add)
 }
 
 /// Conservative UTF-8 byte-to-token estimate (`ceil(bytes / 3)`), safe for mixed CJK/ASCII.

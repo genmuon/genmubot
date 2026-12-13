@@ -1846,12 +1846,9 @@ fn strip_inline_data_for_persistence(contents: &mut [Value]) {
 }
 
 fn build_user_content(workspace_root: &Path, prompt: &str) -> Value {
-    let mut parts = vec![json!({"text": prompt})];
-    let paths = crate::bridge_extras::extract_prompt_attachment_paths(prompt);
-    if !paths.is_empty() {
-        let loaded = crate::bridge_extras::load_inline_attachments(workspace_root, &paths);
-        parts.extend(crate::bridge_extras::gemini_attachment_parts(&loaded));
-    }
+    let (user, _, loaded) = crate::bridge_extras::prepare_attachments(workspace_root, prompt);
+    let mut parts = vec![json!({"text": user})];
+    parts.extend(crate::bridge_extras::gemini_attachment_parts(&loaded));
     json!({
         "role": "user",
         "parts": parts,
@@ -1900,13 +1897,6 @@ fn is_tool_steps_continue_entry(entry: &Value) -> bool {
 
 fn is_real_user_turn(entry: &Value) -> bool {
     is_plain_user_turn(entry) && !is_tool_steps_continue_entry(entry)
-}
-
-fn gemini_contents_bytes(contents: &[Value]) -> usize {
-    contents
-        .iter()
-        .map(|entry| entry.to_string().len())
-        .fold(0usize, usize::saturating_add)
 }
 
 // Completed turns have separate user/model summaries. Active tool steps stay in entry order.
@@ -1991,18 +1981,20 @@ fn summarize_gemini_tool_steps(entries: &[Value], existing_summary: Option<&str>
 /// Preserves valid alternating user/model roles, `functionCall`/`functionResponse` pairing,
 /// and the active user turn prompt/instructions/attachments verbatim.
 /// Returns `true` if any compaction occurred.
+#[cfg(test)]
 fn compact_gemini_contents_for_budget(contents: &mut Vec<Value>, budget_tokens: u64) -> bool {
-    compact_gemini_contents_inner(contents, budget_tokens, false)
+    compact_gemini_contents_inner(contents, budget_tokens, 0, false)
 }
 
 /// Aggressive single-shot compaction triggered reactively on HTTP 400 context-length errors.
 fn compact_gemini_contents_emergency(contents: &mut Vec<Value>) -> bool {
-    compact_gemini_contents_inner(contents, 0, true)
+    compact_gemini_contents_inner(contents, 0, 0, true)
 }
 
 fn compact_gemini_contents_inner(
     contents: &mut Vec<Value>,
     budget_tokens: u64,
+    declaration_bytes: usize,
     emergency: bool,
 ) -> bool {
     if contents.is_empty() || (!emergency && budget_tokens == 0) {
@@ -2010,13 +2002,24 @@ fn compact_gemini_contents_inner(
     }
     let threshold_75 = budget_tokens.saturating_mul(3) / 4;
     if !emergency {
-        let est = crate::bridge_extras::estimate_tokens_from_bytes(gemini_contents_bytes(contents));
+        let est = crate::bridge_extras::estimate_tokens_from_bytes(
+            declaration_bytes.saturating_add(crate::bridge_extras::json_entries_bytes(contents)),
+        );
         if est <= threshold_75 {
             return false;
         }
     }
 
-    let mut compacted = false;
+    let mut compacted = crate::memory::compact_notes(
+        contents
+            .iter_mut()
+            .rev()
+            .filter(|entry| is_real_user_turn(entry))
+            .filter_map(|entry| match entry.pointer_mut("/parts/0/text")? {
+                Value::String(s) => Some(s),
+                _ => None,
+            }),
+    );
     let keep_tail = if emergency { 2 } else { 4 };
 
     // Pass 1: Compact older `functionResponse.response` payloads (> 600 bytes) while strictly
@@ -2060,8 +2063,9 @@ fn compact_gemini_contents_inner(
     let threshold_80 = budget_tokens.saturating_mul(4) / 5;
     let over_pass2 = |entries: &[Value]| -> bool {
         emergency
-            || crate::bridge_extras::estimate_tokens_from_bytes(gemini_contents_bytes(entries))
-                > threshold_80
+            || crate::bridge_extras::estimate_tokens_from_bytes(
+                declaration_bytes.saturating_add(crate::bridge_extras::json_entries_bytes(entries)),
+            ) > threshold_80
     };
 
     if contents.len() <= keep_tail + 2 || !over_pass2(contents) {
@@ -2091,8 +2095,8 @@ fn compact_gemini_contents_inner(
             ];
             // A single turn must shrink meaningfully to justify replacement.
             if split > 2
-                || gemini_contents_bytes(&replacement).saturating_add(256)
-                    < gemini_contents_bytes(&contents[..split])
+                || crate::bridge_extras::json_entries_bytes(&replacement).saturating_add(256)
+                    < crate::bridge_extras::json_entries_bytes(&contents[..split])
             {
                 contents.splice(..split, replacement);
                 compacted = true;
@@ -2130,7 +2134,8 @@ fn compact_gemini_contents_inner(
             json!({"role": "user", "parts": [{"text": COMPACT_STEPS_CONTINUE}]}),
         ];
         if split - start > 2
-            || gemini_contents_bytes(&replacement) < gemini_contents_bytes(&contents[start..split])
+            || crate::bridge_extras::json_entries_bytes(&replacement)
+                < crate::bridge_extras::json_entries_bytes(&contents[start..split])
         {
             contents.splice(start..split, replacement);
             compacted = true;
@@ -2473,11 +2478,12 @@ fn run_bridge_inner<'a>(
         let mut usage = UsageTotals::default();
         let mut final_text = String::new();
         let context_budget = crate::bridge_extras::model_context_budget_tokens(&cli.model);
+        let declaration_bytes = crate::bridge_extras::json_entries_bytes(&declarations);
         let mut subagent_calls_total: usize = 0;
         let mut subagent_tasks_total: usize = 0;
 
         for iteration in 1..=max_iterations {
-            compact_gemini_contents_for_budget(&mut contents, context_budget);
+            compact_gemini_contents_inner(&mut contents, context_budget, declaration_bytes, false);
             let mut emergency_compacted = false;
             let msg_id = format!("gemini-{iteration}");
             let mut retried = false;
@@ -4054,6 +4060,33 @@ dK0Hj/rEB9f6KPUBp4Kys8U=
                 format!("{COMPACT_SUMMARY_PREFIX}prior\n- User: request"),
                 format!("- Model: [calls: read, edit] first {text}\n- Model: [calls: last] "),
             )
+        );
+    }
+
+    #[test]
+    fn tool_declarations_count_towards_compaction_before_the_next_call() {
+        let mut entries = vec![
+            json!({"role":"user","parts":[{"text":"first".repeat(400)}]}),
+            json!({"role":"model","parts":[{"text":"answer".repeat(400)}]}),
+            json!({"role":"user","parts":[{"text":"second"}]}),
+            json!({"role":"model","parts":[{"text":"ok"}]}),
+            json!({"role":"user","parts":[{"text":"third"}]}),
+            json!({"role":"model","parts":[{"text":"ok"}]}),
+            json!({"role":"user","parts":[{"text":"keep current"}]}),
+        ];
+        let bytes =
+            crate::bridge_extras::json_entries_bytes(&[json!({"description":"tool".repeat(1000)})]);
+        assert!(!compact_gemini_contents_inner(&mut entries, 3000, 0, false));
+        assert!(compact_gemini_contents_inner(
+            &mut entries,
+            3000,
+            bytes,
+            false
+        ));
+        assert!(is_compacted_summary_entry(&entries[0]));
+        assert_eq!(
+            entry_first_text(entries.last().unwrap()),
+            Some("keep current")
         );
     }
 
