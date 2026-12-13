@@ -142,6 +142,8 @@ struct Desktop {
     /// Started in the tray at login: the updated app reopens there too.
     #[cfg(updates)]
     background: bool,
+    #[cfg(target_os = "linux")]
+    hidden_since: Option<std::time::Instant>,
     /// A hidden start shows its window once when the startup update fails.
     #[cfg(updates)]
     gate_revealed: bool,
@@ -327,6 +329,8 @@ pub fn init(handle: AppHandle<State>, config: &configuration::Configuration) -> 
             next_update: Instant::now() + Duration::from_secs(60),
             #[cfg(updates)]
             background: config.background(),
+            #[cfg(target_os = "linux")]
+            hidden_since: config.background().then(std::time::Instant::now),
             #[cfg(updates)]
             gate_revealed: false,
             #[cfg(updates)]
@@ -543,9 +547,34 @@ pub fn poll(state: &mut State, tx: &mut Tx) -> bool {
     #[cfg(not(target_os = "linux"))]
     FOCUSED.store(notifications::native::app_focused(), Ordering::Release);
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
-    SHOWN.store(visible(), Ordering::Release);
+    {
+        let now_visible = visible();
+        if !SHOWN.swap(now_visible, Ordering::AcqRel) && now_visible && state.ready {
+            crate::view::island_dock::sync(state);
+        }
+    }
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     let mut changed = switch_account(state);
+    // Linux has no tray. Give the live list time to load on login, but never
+    // leave an unreachable app after a failed start or removal of the last pane.
+    #[cfg(target_os = "linux")]
+    DESKTOP.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(desktop) = slot.as_mut() else { return };
+        if let Some(since) = desktop.hidden_since {
+            if desktop._handle.is_visible() {
+                desktop.hidden_since = None;
+            } else if !state.island_dock.has_live_window()
+                && (state.bots_loaded && state.ready && !state.snapshot_preview
+                    || state.fatal.is_some()
+                    || state.onboarding.active() && !state.onboarding.is_quiet_startup()
+                    || since.elapsed() >= Duration::from_secs(15))
+            {
+                desktop.hidden_since = None;
+                desktop._handle.open();
+            }
+        }
+    });
     #[cfg(any(target_os = "ios", target_os = "android"))]
     let mut changed = false;
     #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -981,6 +1010,12 @@ pub fn on_close(state: &mut State, tx: &mut Tx) {
         }
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
         content::close_window();
+        #[cfg(target_os = "linux")]
+        DESKTOP.with(|slot| {
+            if let Some(desktop) = slot.borrow_mut().as_mut() {
+                desktop.hidden_since = Some(std::time::Instant::now());
+            }
+        });
         // Reopened from the tray or the Dock, the window is a new one: Rune opens it at the
         // size last asked of it, not the one the user dragged the old one to.
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -1192,6 +1227,13 @@ pub(crate) fn on_window(window: &rune::WindowHandle) {
     window_size::on_window(window);
 }
 
+pub(crate) fn main_placement() -> Option<rune::WindowPlacement> {
+    if !window_open() {
+        return None;
+    }
+    NATIVE_WINDOW.with(|slot| slot.borrow().as_ref()?.placement())
+}
+
 fn window_on_screen(window: &rune::WindowHandle) -> bool {
     window_visible_state(window, true)
 }
@@ -1201,6 +1243,10 @@ fn window_not_minimized(window: &rune::WindowHandle) -> bool {
 }
 
 fn window_visible_state(window: &rune::WindowHandle, check_occlusion: bool) -> bool {
+    #[cfg(target_os = "linux")]
+    if window.is_minimized() == Some(true) {
+        return false;
+    }
     window
         .with_raw_handle(|handle| {
             #[cfg(target_os = "macos")]

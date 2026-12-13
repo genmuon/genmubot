@@ -37,7 +37,7 @@ fn collapsed_widgets_pause_without_losing_their_runtime() {
     let mut s = state(COUNTER);
     let run = run_scope(&s, "w").unwrap();
     super::super::island_dock::collapse(&mut s);
-    assert!(poll(&mut s, Instant::now(), true).is_none());
+    assert_eq!(poll(&mut s, Instant::now(), true), (None, false));
     assert!(!current(&s, "w", &run));
     open(&mut s);
     assert!(current(&s, "w", &run));
@@ -52,6 +52,54 @@ fn collapsed_widgets_pause_without_losing_their_runtime() {
     super::super::island_dock::collapse(&mut s);
     poll(&mut s, Instant::now(), true);
     assert!(run_scope(&s, "w").is_none());
+}
+
+#[test]
+fn only_detached_widgets_tick_and_read_when_the_workbench_is_hidden() {
+    const CLOCK: &str =
+        r#"let n = 0; every(1000, () => n++); widget({view: () => text(String(n))})"#;
+    fn scene() -> State {
+        let mut s = state(CLOCK);
+        s.islands.push(json!({"id":"desk","version":"v1"}));
+        fixture_load(&mut s, "desk", CLOCK, json!({}));
+        s
+    }
+
+    let size = (1180.0, 800.0);
+    let mut rt = rune::App::new(rune::AppSpec::new(
+        "Workbench",
+        size,
+        scene,
+        crate::view::view,
+    ))
+    .headless_runtime(size, rune::Env::new(false, 1.0));
+    rt.frame(0.0);
+    rt.update(|s, tx| crate::view::island_dock::fixture_detach(s, "desk", tx));
+    rt.frame(0.0);
+    let s = &mut rt.state;
+    let run = run_scope(s, "w").unwrap();
+    s.widgets
+        .wanted
+        .borrow_mut()
+        .insert(("w".into(), run, "https://example.test/bg.png".into()));
+    for item in &mut s.islands {
+        item["data_version"] = "new".into();
+    }
+    let now = Instant::now() + Duration::from_secs(5);
+    let next = Some(Duration::from_secs(1));
+    assert_eq!(poll(s, now, false), (next, true));
+    assert_eq!(s.widgets.live["desk"].tree["p"]["value"], "1");
+    assert_eq!(s.widgets.live["w"].tree["p"]["value"], "0");
+    assert!(matches!(take_job(s), Job::Data { island, .. } if island == "desk"));
+    assert_eq!(poll(s, now, false), (next, false));
+    assert!(s.widgets.jobs.is_empty());
+
+    s.islands[0]["version"] = "v2".into();
+    assert_eq!(poll(s, now, false), (next, false));
+    assert!(run_scope(s, "w").is_none());
+    assert!(s.widgets.jobs.is_empty());
+    poll(s, now, true);
+    assert!(matches!(take_job(s), Job::Code { island, .. } if island == "w"));
 }
 
 #[test]

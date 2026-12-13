@@ -2,6 +2,14 @@
 
 A widget is a JS program written by a Bot. The program can only build its interface from Genmubot's parts, and the Rune client draws them with its own native components (the playground on the website runs the same prelude in the browser, for demonstration only). The logic can be anything; the frame always looks like Genmubot. Old HTML widgets are not supported.
 
+## Desktop widgets
+
+On a desktop, drag a widget by its header or bookmark and release outside the main window or at its very edge. Drag the widget header back onto Genmubot to dock it again. Double-click the header to switch in either direction. Use the system title bar to move a window over Genmubot without docking it. On Wayland the compositor controls placement, so use a double-click or the window close button to dock it.
+
+Closing the main window keeps desktop widgets running. Closing an individual widget window returns it to the workbench. Quit Genmubot to stop all widgets. On Linux, where there is no tray, close the workbench after docking the last widget to quit.
+
+Windows are restored for the same local profile and workbench on the next launch. Turn on **Settings → General → Open at login** to restore them when you sign in to your computer. Each widget keeps its existing data, permissions and script instance when it moves.
+
 ## Data directory and matching releases
 
 Real data from format 3 onward is upgraded step by step. Earlier formats only ever held test data: at startup a read-only check refuses them, the old files are left as they are, and the program neither clears them nor switches to another data directory.

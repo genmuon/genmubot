@@ -1,6 +1,6 @@
 //! The Genmubot OSS client library. Desktop binaries invoke [`run_with_hooks`] with either
 //! [`hooks::NoopClientHooks`] (Personal Open-Source Edition) or an external extension hook bundle.
-// Linux has no tray, login item, embedded browser or update channel yet: what only those use is
+// Linux has no tray, embedded browser or update channel yet: what only those use is
 // dead there. The macOS and Windows builds, where it all runs, still check for dead code.
 #![cfg_attr(target_os = "linux", allow(dead_code))]
 pub mod app_spec;

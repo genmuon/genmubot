@@ -32,18 +32,23 @@ fn release_window_caches(state: &mut State) {
         artwork.shrink_to_fit();
     }
     desktop::downloads::clear_thumbs();
-    state.panel_cache.trim_for_background();
-    state.connector_widgets.release_cards();
+    view::connector_widget::trim_for_background(state);
 }
 
 fn close(state: &mut State, tx: &mut Tx) {
-    mail_operations::invalidate();
-    state.mail.clear_transient();
+    if !state.island_dock.has_mail_window(&state.islands) {
+        mail_operations::invalidate();
+        state.mail.clear_transient();
+    }
     controller::flush_preferences(state);
     controller::save_snapshot_if_ready(state);
     desktop::on_close(state, tx);
     release_window_caches(state);
-    // Linux has no tray to come back from or quit with: closing the window quits.
+    // Without a tray the last visible window is the way back into the workbench.
+    #[cfg(target_os = "linux")]
+    if state.island_dock.has_live_window() && state.bridge.is_some() {
+        return;
+    }
     if state.bridge.is_none() || cfg!(target_os = "linux") {
         tx.quit();
     }
@@ -233,6 +238,7 @@ fn run_with_hooks(hooks: std::sync::Arc<dyn crate::hooks::ClientHooks>) -> Resul
             .keep_running()
             .release_gpu_when_closed()
             .on_focus(desktop::on_focus)
+            .on_quit(|s, _| controller::flush_preferences(s))
             .on_close(close);
     }
     hooks.register_locales();
@@ -296,6 +302,55 @@ fn run_with_hooks(hooks: std::sync::Arc<dyn crate::hooks::ClientHooks>) -> Resul
         .map(|config| config.profile().to_path_buf());
     #[cfg(windows)]
     let caption_handle = handle.clone();
+    #[cfg(target_os = "linux")]
+    let startup = handle.clone();
+    let start = move |config: &desktop::configuration::Configuration| {
+        match desktop::init(handle.clone(), config) {
+            #[cfg(windows)]
+            Err(error) => {
+                let _ = rfd::MessageDialog::new()
+                    .set_title("Genmubot")
+                    .set_description(format!(
+                        "{}\n{}",
+                        genmubot_client_core::i18n::t(&error, &[]),
+                        genmubot_client_core::i18n::t("请重新打开应用以重试。", &[])
+                    ))
+                    .set_level(rfd::MessageLevel::Error)
+                    .show();
+                handle.update(|_, tx| tx.quit());
+            }
+            #[cfg(not(windows))]
+            Err(error) => {
+                handle.open();
+                handle.update(move |state, _| {
+                    // No updater runs without the desktop, so the gate would never lift.
+                    state.startup_update = false;
+                    state.status = error.clone();
+                    state.error = Some(error);
+                });
+            }
+            // With an update channel the desktop poll starts the backend once the
+            // startup check allows it.
+            #[cfg(updates)]
+            Ok(()) => {}
+            #[cfg(not(updates))]
+            Ok(()) => {
+                handle.update(|state, _| {
+                    if !state.fixture {
+                        desktop::start(state);
+                    }
+                });
+            }
+        }
+    };
+    // Wayland does not create a hidden main window. Start the same workbench
+    // from the event loop before waiting for a window that may never be shown.
+    #[cfg(target_os = "linux")]
+    if let Some(config) = configuration.clone().filter(|config| config.background()) {
+        let background_start = start.clone();
+        startup.update(move |_, _| background_start(&config));
+        configuration = None;
+    }
     let result = app
         .on_window(move |window| {
             #[cfg(windows)]
@@ -318,43 +373,7 @@ fn run_with_hooks(hooks: std::sync::Arc<dyn crate::hooks::ClientHooks>) -> Resul
             };
             #[cfg(any(target_os = "macos", windows))]
             desktop::window_size::on_show(_window);
-            match desktop::init(handle.clone(), &config) {
-                #[cfg(windows)]
-                Err(error) => {
-                    let _ = rfd::MessageDialog::new()
-                        .set_title("Genmubot")
-                        .set_description(format!(
-                            "{}\n{}",
-                            genmubot_client_core::i18n::t(&error, &[]),
-                            genmubot_client_core::i18n::t("请重新打开应用以重试。", &[])
-                        ))
-                        .set_level(rfd::MessageLevel::Error)
-                        .show();
-                    handle.update(|_, tx| tx.quit());
-                }
-                #[cfg(not(windows))]
-                Err(error) => {
-                    handle.open();
-                    handle.update(move |state, _| {
-                        // No updater runs without the desktop, so the gate would never lift.
-                        state.startup_update = false;
-                        state.status = error.clone();
-                        state.error = Some(error);
-                    });
-                }
-                // With an update channel the desktop poll starts the backend once the
-                // startup check allows it.
-                #[cfg(updates)]
-                Ok(()) => {}
-                #[cfg(not(updates))]
-                Ok(()) => {
-                    handle.update(|state, _| {
-                        if !state.fixture {
-                            desktop::start(state);
-                        }
-                    });
-                }
-            }
+            start(&config);
         })
         .standard_menus()
         .try_run();
