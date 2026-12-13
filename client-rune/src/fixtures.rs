@@ -4457,6 +4457,38 @@ mod localization_tests {
     }
 
     #[test]
+    #[ignore = "switches the process language; run with localization_tests in isolation"]
+    fn mailbox_titles_follow_the_locale_only_for_the_server_default() {
+        let _guard = LanguageGuard;
+        for &(lang, _) in &genmubot_client_core::i18n::LANGUAGES {
+            let (_, ui) = run_scene(lang, |s| {
+                mail_signin(s);
+                // The server returns the same name on creation and sign-out in every locale.
+                s.islands[0]["name"] = json!("邮箱");
+            });
+            let expected = crate::theme::tr("邮箱");
+            let header = ui
+                .iter()
+                .find(|(key, _)| key == "ui.mail-widget-header.label");
+            assert_eq!(header.map(|(_, title)| title), Some(&expected), "{lang}");
+            for (kind, raw, shown) in [
+                ("mail", "邮箱", expected.as_str()),
+                ("mail", "Inbox A", "Inbox A"),
+                ("mail", "owner@example.invalid", "owner@example.invalid"),
+                ("mail", "日历", "日历"),
+                ("custom", "邮箱", "邮箱"),
+            ] {
+                let item = json!({"kind":kind, "name":raw});
+                assert_eq!(
+                    view::connector_widget::name(&item).as_deref(),
+                    Some(shown),
+                    "{lang} {item}"
+                );
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "switches the whole process's language; run alone: cargo test --lib localization_tests -- --ignored --test-threads=1"]
     fn english_scenes_have_zero_han_leaks() {
         let _guard = LanguageGuard;

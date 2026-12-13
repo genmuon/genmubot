@@ -1470,8 +1470,11 @@ fn edit(s: &mut State, id: &str, menu: Menu) {
     if super::connector_widget::read_only(item) {
         return close_popup(s);
     }
-    let key = if menu == Menu::Icon { "emoji" } else { "name" };
-    s.island_dock.input = TextEdit::new(item[key].as_str().unwrap_or(""));
+    s.island_dock.input = if menu == Menu::Icon {
+        TextEdit::new(item["emoji"].as_str().unwrap_or(""))
+    } else {
+        TextEdit::new(super::connector_widget::name(item).unwrap_or_default())
+    };
     // The rename form takes focus as it opens.
     s.island_dock.input.focused = menu == Menu::Rename;
     if let Some(Popup::Bookmark { menu: value, .. }) = &mut s.island_dock.popup {
@@ -2088,8 +2091,8 @@ pub(super) fn popup(s: &State, k: &Kit, width: f32, height: f32) -> Option<El> {
             let item = island(s, id)?;
             let menu = *menu;
             let id = id.clone();
-            let fallback = tr("挂件");
-            let name = item["name"].as_str().unwrap_or(&fallback);
+            let title = super::connector_widget::name(item).unwrap_or_else(|| tr("挂件"));
+            let name = title.as_str();
             let blocked = s.busy || !s.ready;
             let confirm_title = if menu == Menu::Clear {
                 genmubot_client_core::i18n::t("清空「{0}」？", &[name])
@@ -2145,6 +2148,10 @@ pub(super) fn popup(s: &State, k: &Kit, width: f32, height: f32) -> Option<El> {
                         let id = id.clone();
                         std::rc::Rc::new(move |s: &mut State| {
                             let value = s.island_dock.input.text.trim().to_owned();
+                            // An unchanged localized title must not become a permanent rename.
+                            if value == title {
+                                return close_popup(s);
+                            }
                             if !value.is_empty() {
                                 mutate(
                                     s,
@@ -3831,6 +3838,16 @@ mod tests {
         click(&mut rt, "island-more-one");
         click(&mut rt, "island-rename");
         assert!(rt.find("island-edit-input").is_some());
+        click(&mut rt, "island-edit-save");
+        assert!(rt.state.island_dock.popup.is_none());
+        assert!(
+            !rt.state
+                .actions
+                .iter()
+                .any(|a| matches!(unwrapped(a), Action::EditIsland { .. }))
+        );
+        click(&mut rt, "island-more-one");
+        click(&mut rt, "island-rename");
         rt.state.island_dock.input = TextEdit::new("新日历");
         click(&mut rt, "island-edit-save");
         assert!(rt.state.actions.iter().any(|a| matches!(
