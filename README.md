@@ -30,10 +30,13 @@ Choose your package under **Assets** in [GitHub Releases](https://github.com/gen
 | --- | --- | --- |
 | macOS 14+ · Apple silicon | `Genmubot-Personal-macos-arm64.dmg` | Drag **Genmubot Personal** to Applications and open it. |
 | macOS 14+ · Intel | `Genmubot-Personal-macos-x64.dmg` | Drag **Genmubot Personal** to Applications and open it. |
-| Windows x64 | `Genmubot-Personal-windows-x64.zip` | Extract the whole folder and open `GenmubotRune.exe`. Requires Edge WebView2 Runtime. |
-| Linux x64 · Ubuntu 22.04 or compatible | `Genmubot-Personal-linux-x64.tar.gz` | Extract the whole folder and run `./GenmubotRune` inside it. |
+| Windows x64 | `Genmubot-Personal-windows-x64.exe` | Install for your Windows account and open **Genmubot Personal** from Start. Requires the Edge WebView2 Runtime. |
+| Linux x64 · Ubuntu 22.04 or compatible | `Genmubot-Personal-linux-x64.deb` | Open in your package manager, install, then launch **Genmubot Personal**. |
+| Linux ARM64 · Ubuntu 22.04 or compatible | `Genmubot-Personal-linux-arm64.deb` | Open in your package manager, install, then launch **Genmubot Personal**. |
 
-Compare the file's SHA-256 with `SHA256SUMS` from the same release. The macOS app has an ad hoc signature and no Apple notarization. The Windows binaries are unsigned. Your OS may warn or block startup.
+For a portable copy, extract the entire `Genmubot-Personal-windows-x64.zip` and open `GenmubotRune.exe`. On Linux, extract `Genmubot-Personal-linux-x64.tar.gz` or `Genmubot-Personal-linux-arm64.tar.gz` and run `./GenmubotRune` in the extracted folder. Keep the adjacent `bin` folder in place.
+
+Compare the file's SHA-256 with `SHA256SUMS` from the same release. The macOS app has an ad hoc signature and no Apple notarization. Windows and Linux packages are unsigned. Your OS may warn or block startup.
 
 Quit other editions first. The default profile (`~/.genmubot-rune`) and port (4438) are shared. To keep data separate, pass `--rune-home` with an absolute path and `--rune-port` with an unused port.
 

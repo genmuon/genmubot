@@ -16,6 +16,7 @@ TARGETS = {
     "macos-x64": ("x86_64-apple-darwin", "dmg"),
     "windows-x64": ("x86_64-pc-windows-msvc", "zip"),
     "linux-x64": ("x86_64-unknown-linux-gnu", "tar.gz"),
+    "linux-arm64": ("aarch64-unknown-linux-gnu", "tar.gz"),
 }
 NAME = "Genmubot Personal"
 
@@ -68,6 +69,39 @@ def mac_bundle(stage, build, version, arch):
     (stage / "Applications").symlink_to("/Applications")
 
 
+def debian_package(folder, asset, version, arch):
+    root = folder.parent.parent / "deb"
+    (root / "DEBIAN").mkdir(parents=True)
+    (root / "DEBIAN/control").write_text(f"""Package: genmubot-personal
+Version: {version}
+Architecture: {arch}
+Maintainer: Genmuon <genmuon@users.noreply.github.com>
+Section: utils
+Priority: optional
+Depends: libc6 (>= 2.35), libgcc-s1, libfontconfig1, libxkbcommon0, libx11-6, libxcb1, libwayland-client0, libdbus-1-3, libvulkan1
+Recommends: mesa-vulkan-drivers | vulkan-icd, xdg-utils
+Homepage: https://github.com/genmuon/genmubot
+Description: Genmubot Personal desktop client and local server
+""")
+    (root / "opt").mkdir()
+    folder.rename(root / "opt/genmubot-personal")
+    apps = root / "usr/share/applications"
+    apps.mkdir(parents=True)
+    desktop = apps / "genmubot-personal.desktop"
+    desktop.write_text(f"""[Desktop Entry]
+Type=Application
+Name={NAME}
+Exec=/opt/genmubot-personal/GenmubotRune
+Icon=genmubot-personal
+Terminal=false
+Categories=Utility;
+""")
+    icons = root / "usr/share/icons/hicolor/512x512/apps"
+    icons.mkdir(parents=True)
+    shutil.copy("client-rune/assets/icon-512.png", icons / "genmubot-personal.png")
+    run("dpkg-deb", "--root-owner-group", "-Zxz", "-z3", "--build", root, asset)
+
+
 def package(platform, output):
     target, extension = TARGETS[platform]
     build = Path(os.environ.get("CARGO_TARGET_DIR", "target")).resolve()
@@ -75,7 +109,8 @@ def package(platform, output):
     suffix = ".exe" if extension == "zip" else ""
     version = next(bump.found())[2]
     output.mkdir(parents=True, exist_ok=True)
-    asset = output / f"Genmubot-Personal-{platform}.{extension}"
+    base = f"Genmubot-Personal-{platform}"
+    asset = output / f"{base}.{extension}"
 
     with tempfile.TemporaryDirectory() as temp:
         stage = Path(temp) / "image"
@@ -98,13 +133,18 @@ def package(platform, output):
             run("hdiutil", "verify", asset)
         else:
             shutil.copy("LICENSE", folder)
-            if extension == "tar.gz":
+            if extension == "zip":
+                # Both downloads carry exactly the same binaries and license.
+                shutil.make_archive(str(output / base), "zip", stage, NAME)
+                run("ISCC.exe", f"/DSourceFolder={folder}", f"/DAppVersion={version}",
+                    f"/O{output.resolve()}", f"/F{base}", "scripts/package-personal.iss")
+            else:
                 for executable in (server, client):
                     if "not found" in subprocess.check_output(["ldd", executable], text=True):
                         raise SystemExit(f"Missing shared library for {executable}")
-            # MSVC statically links the WebView2 loader. Windows supplies the runtime.
-            shutil.make_archive(str(asset).removesuffix("." + extension),
-                                "zip" if extension == "zip" else "gztar", stage, NAME)
+                shutil.make_archive(str(output / base), "gztar", stage, NAME)
+                arch = "amd64" if platform == "linux-x64" else "arm64"
+                debian_package(folder, output / f"{base}.deb", version, arch)
     print(asset)
 
 

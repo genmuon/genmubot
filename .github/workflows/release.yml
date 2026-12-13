@@ -8,6 +8,7 @@ on:
     paths:
       - '.github/workflows/release.yml'
       - 'scripts/package-personal.py'
+      - 'scripts/package-personal.iss'
   workflow_dispatch:
 
 permissions:
@@ -32,10 +33,13 @@ jobs:
             os: windows-latest
           - platform: linux-x64
             os: ubuntu-22.04
+          - platform: linux-arm64
+            os: ubuntu-22.04-arm
     runs-on: ${{ matrix.os }}
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=lld
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=lld
       MACOSX_DEPLOYMENT_TARGET: '14.0'
       PYTHONUTF8: '1'
     steps:
@@ -63,8 +67,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             lld libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev \
-            libdbus-1-dev libfontconfig1-dev pkg-config
-      - name: Put the Windows resource compiler on PATH
+            libdbus-1-dev libfontconfig1-dev pkg-config desktop-file-utils
+      - name: Locate the Windows resource and installer compilers
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -72,12 +76,47 @@ jobs:
             Sort-Object FullName -Descending | Select-Object -First 1
           if (-not $rc) { throw "rc.exe not found in the Windows SDK" }
           Add-Content $env:GITHUB_PATH $rc.DirectoryName
+          if (-not (Get-Command ISCC.exe -ErrorAction SilentlyContinue)) {
+            $inno = "${env:ProgramFiles(x86)}\Inno Setup 6"
+            if (-not (Test-Path "$inno\ISCC.exe")) { throw "Inno Setup 6 not found" }
+            Add-Content $env:GITHUB_PATH $inno
+          }
       - name: Build the Personal Edition
         shell: bash
         run: |
           cargo build --locked --release --manifest-path server/Cargo.toml --bin genmubot
           cargo build --locked --release --manifest-path client-rune/Cargo.toml --bin GenmubotRune
           python scripts/package-personal.py "${{ matrix.platform }}"
+      - name: Verify the Debian desktop entry and bundled binaries
+        if: runner.os == 'Linux'
+        run: |
+          deb=dist/personal/Genmubot-Personal-${{ matrix.platform }}.deb
+          test "$(dpkg-deb -f "$deb" Architecture)" = "$(dpkg --print-architecture)"
+          test "$(dpkg-deb -f "$deb" Package)" = genmubot-personal
+          root="$RUNNER_TEMP/personal-deb"
+          dpkg-deb -x "$deb" "$root"
+          desktop-file-validate "$root/usr/share/applications/genmubot-personal.desktop"
+          test -s "$root/usr/share/icons/hicolor/512x512/apps/genmubot-personal.png"
+          for file in GenmubotRune bin/genmubot; do
+            test -x "$root/opt/genmubot-personal/$file"
+            cmp "$root/opt/genmubot-personal/$file" "$CARGO_TARGET_DIR/release/${file##*/}"
+          done
+      - name: Test the per-user installer and uninstaller
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $folder = "$env:LOCALAPPDATA\Programs\Genmubot Personal"
+          $flags = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-'
+          $installer = 'dist\personal\Genmubot-Personal-windows-x64.exe'
+          if ((Start-Process $installer -ArgumentList $flags -Wait -PassThru).ExitCode) { throw 'Install failed' }
+          foreach ($file in 'GenmubotRune.exe', 'bin\genmubot.exe') {
+            $source = Join-Path "$env:CARGO_TARGET_DIR\release" (Split-Path $file -Leaf)
+            if ((Get-FileHash "$folder\$file").Hash -ne (Get-FileHash $source).Hash) {
+              throw "Unexpected installed file: $file"
+            }
+          }
+          if ((Start-Process "$folder\unins000.exe" -ArgumentList $flags -Wait -PassThru).ExitCode) { throw 'Uninstall failed' }
+          if ((Test-Path "$folder\GenmubotRune.exe") -or (Test-Path "$folder\bin\genmubot.exe")) { throw 'Incomplete uninstall' }
       - uses: actions/upload-artifact@v7
         with:
           name: personal-${{ matrix.platform }}
@@ -96,16 +135,19 @@ jobs:
           merge-multiple: true
       - name: Check all platforms and write SHA256SUMS
         run: |
-          files=(Genmubot-Personal-{macos-arm64.dmg,macos-x64.dmg,windows-x64.zip,linux-x64.tar.gz})
+          files=(Genmubot-Personal-{macos-arm64.dmg,macos-x64.dmg,windows-x64.{zip,exe},linux-{x64,arm64}.{tar.gz,deb}})
           for file in "${files[@]}"; do test -s "$file"; done
-          unzip -t Genmubot-Personal-windows-x64.zip
           unzip -q Genmubot-Personal-windows-x64.zip -d windows
-          tar -xzf Genmubot-Personal-linux-x64.tar.gz
           test -s "windows/Genmubot Personal/GenmubotRune.exe"
           test -s "windows/Genmubot Personal/bin/genmubot.exe"
-          test -x "Genmubot Personal/GenmubotRune"
-          test -x "Genmubot Personal/bin/genmubot"
+          for arch in x64 arm64; do
+            mkdir "$arch"
+            tar -xzf "Genmubot-Personal-linux-$arch.tar.gz" -C "$arch"
+            test -x "$arch/Genmubot Personal/GenmubotRune"
+            test -x "$arch/Genmubot Personal/bin/genmubot"
+          done
           sha256sum "${files[@]}" > SHA256SUMS
+          sha256sum -c --strict SHA256SUMS
       - uses: actions/upload-artifact@v7
         with:
           name: personal-checksums
@@ -130,7 +172,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           files=(Genmubot-Personal-*)
-          test "${#files[@]}" -eq 4
+          test "${#files[@]}" -eq 8
           sha256sum -c --strict SHA256SUMS
           tag="$GITHUB_REF_NAME"
           url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
@@ -138,11 +180,15 @@ jobs:
           cat > notes.md <<EOF
           ## Genmubot Personal Edition
 
-          [macOS Apple silicon]($base/Genmubot-Personal-macos-arm64.dmg) · [macOS Intel]($base/Genmubot-Personal-macos-x64.dmg) · [Windows x64]($base/Genmubot-Personal-windows-x64.zip) · [Linux x64]($base/Genmubot-Personal-linux-x64.tar.gz) · [SHA256SUMS]($base/SHA256SUMS)
+          - macOS 14+: [Apple silicon]($base/Genmubot-Personal-macos-arm64.dmg) · [Intel]($base/Genmubot-Personal-macos-x64.dmg)
+          - Windows x64: [Per-user installer]($base/Genmubot-Personal-windows-x64.exe) · [ZIP]($base/Genmubot-Personal-windows-x64.zip)
+          - Linux x64: [DEB]($base/Genmubot-Personal-linux-x64.deb) · [tar.gz]($base/Genmubot-Personal-linux-x64.tar.gz)
+          - Linux ARM64: [DEB]($base/Genmubot-Personal-linux-arm64.deb) · [tar.gz]($base/Genmubot-Personal-linux-arm64.tar.gz)
+          - [SHA256SUMS for all eight downloads]($base/SHA256SUMS)
 
           Open the app to start the bundled local server. No GenmuID is required. Model providers still require their own authorization.
 
-          The macOS apps are ad hoc signed and unnotarized. The Windows ZIP contains unsigned binaries. See the [installation and source guide]($url/blob/$tag/README.md) or use the [signed website packages](https://genmubot.com).
+          The macOS apps are ad hoc signed and unnotarized. The Windows installer, Windows binaries and Linux packages are unsigned. See the [installation and source guide]($url/blob/$tag/README.md) or use the [signed website packages](https://genmubot.com).
           EOF
           # With assets, gh stages a draft and publishes only after every upload succeeds.
           gh release create "$tag" --verify-tag --title "Genmubot $tag" \

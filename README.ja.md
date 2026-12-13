@@ -30,10 +30,13 @@ Genmubot は、すでにお持ちの AI サブスクリプションと API キ�
 | --- | --- | --- |
 | macOS 14 以降 · Apple シリコン | `Genmubot-Personal-macos-arm64.dmg` | **Genmubot Personal** を「アプリケーション」にドラッグして開きます。 |
 | macOS 14 以降 · Intel | `Genmubot-Personal-macos-x64.dmg` | **Genmubot Personal** を「アプリケーション」にドラッグして開きます。 |
-| Windows x64 | `Genmubot-Personal-windows-x64.zip` | すべて展開し、`GenmubotRune.exe` を開きます。Edge WebView2 ランタイムが必要です。 |
-| Linux x64 · Ubuntu 22.04 または互換環境 | `Genmubot-Personal-linux-x64.tar.gz` | すべて展開し、フォルダー内で `./GenmubotRune` を実行します。 |
+| Windows x64 | `Genmubot-Personal-windows-x64.exe` | 現在のユーザー用にインストールし、スタートメニューから **Genmubot Personal** を開きます。Edge WebView2 ランタイムが必要です。 |
+| Linux x64 · Ubuntu 22.04 または互換環境 | `Genmubot-Personal-linux-x64.deb` | パッケージマネージャーでインストールし、**Genmubot Personal** を起動します。 |
+| Linux ARM64 · Ubuntu 22.04 または互換環境 | `Genmubot-Personal-linux-arm64.deb` | パッケージマネージャーでインストールし、**Genmubot Personal** を起動します。 |
 
-ダウンロードしたファイルの SHA-256 を同じリリースの `SHA256SUMS` と照合してください。macOS 版はアドホック署名のみで Apple の公証を受けていません。Windows 版は未署名です。OS が警告を表示したり、起動をブロックしたりすることがあります。
+インストールせずに使う場合、Windows では `Genmubot-Personal-windows-x64.zip` をすべて展開して `GenmubotRune.exe` を開きます。Linux では `Genmubot-Personal-linux-x64.tar.gz` または `Genmubot-Personal-linux-arm64.tar.gz` を展開し、そのフォルダーで `./GenmubotRune` を実行します。同じ場所にある `bin` フォルダーも必要です。
+
+ダウンロードしたファイルの SHA-256 を同じリリースの `SHA256SUMS` と照合してください。macOS 版はアドホック署名のみで Apple の公証を受けていません。Windows 版と Linux 版は未署名です。OS が警告を表示したり、起動をブロックしたりすることがあります。
 
 ほかのエディションは先に終了してください。既定では `~/.genmubot-rune` とポート 4438 を共有します。データを分けるには、`--rune-home` に別のフォルダーの絶対パス、`--rune-port` に未使用のポートを指定します。
 

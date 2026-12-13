@@ -30,10 +30,13 @@ Genmubot 把你已有的 AI 订阅或 API Key（**Claude Code**、**Codex**、**
 | --- | --- | --- |
 | macOS 14 及以上 · Apple 芯片 | `Genmubot-Personal-macos-arm64.dmg` | 将 **Genmubot Personal** 拖入「应用程序」后打开。 |
 | macOS 14 及以上 · Intel | `Genmubot-Personal-macos-x64.dmg` | 将 **Genmubot Personal** 拖入「应用程序」后打开。 |
-| Windows x64 | `Genmubot-Personal-windows-x64.zip` | 完整解压后双击 `GenmubotRune.exe`，需要 Edge WebView2 运行时。 |
-| Linux x64 · Ubuntu 22.04 或兼容系统 | `Genmubot-Personal-linux-x64.tar.gz` | 完整解压，进入目录运行 `./GenmubotRune`。 |
+| Windows x64 | `Genmubot-Personal-windows-x64.exe` | 为当前用户安装，从开始菜单打开 **Genmubot Personal**。需要 Edge WebView2 运行时。 |
+| Linux x64 · Ubuntu 22.04 或兼容系统 | `Genmubot-Personal-linux-x64.deb` | 用系统软件安装器打开并安装，然后启动 **Genmubot Personal**。 |
+| Linux ARM64 · Ubuntu 22.04 或兼容系统 | `Genmubot-Personal-linux-arm64.deb` | 用系统软件安装器打开并安装，然后启动 **Genmubot Personal**。 |
 
-请用同一版本的 `SHA256SUMS` 核对下载文件的 SHA-256。macOS 应用仅有临时签名，未经 Apple 公证。Windows 程序未签名。系统可能弹出警告或阻止启动。
+如需免安装，Windows 可完整解压 `Genmubot-Personal-windows-x64.zip` 后打开 `GenmubotRune.exe`。Linux 可按架构解压 `Genmubot-Personal-linux-x64.tar.gz` 或 `Genmubot-Personal-linux-arm64.tar.gz`，进入解压目录运行 `./GenmubotRune`。请保留同目录下的 `bin` 文件夹。
+
+请用同一版本的 `SHA256SUMS` 核对下载文件的 SHA-256。macOS 应用仅有临时签名，未经 Apple 公证。Windows 和 Linux 安装包未签名。系统可能弹出警告或阻止启动。
 
 请先退出其他版本。各版本默认共用 `~/.genmubot-rune` 和端口 4438。需要隔离数据时，用 `--rune-home` 指定独立目录的绝对路径，用 `--rune-port` 指定空闲端口。
 
