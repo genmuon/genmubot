@@ -1927,10 +1927,11 @@ pub fn sweep(c: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
 fn tell_expired(a: &App, c: &Connection, id: &str) -> Result<Option<String>, ApiError> {
     let action = get(a, c, id)?;
     let connector = action["connector"].as_str().unwrap_or_default();
-    if connector == permission::CONNECTOR || connector == QUESTION {
-        return Ok(None);
-    }
     let bot = action["bot_id"].as_str().unwrap_or_default().to_owned();
+    if connector == permission::CONNECTOR || connector == QUESTION {
+        // No message for an expired question. A queued report may now be ready.
+        return Ok(Some(bot));
+    }
     let content = format!(
         "你提交的操作 {connector} {} {} 等了 {} 小时没人批准，已经过期，没有执行。告诉用户这件事；还需要的话，等用户确认后再重新提交。",
         action["request"]["method"].as_str().unwrap_or_default(),

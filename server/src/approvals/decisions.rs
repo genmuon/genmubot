@@ -243,6 +243,11 @@ pub(super) fn reject_claimed(
         crate::channels::record_approval_message(&tx, link_id, msg_id, &id, "reject")?;
     }
     tx.commit()?;
+    drop(c);
+    // A rejection creates no continuation to wake a waiting child report.
+    if claimed {
+        bot_workbench::drain(&a, action["bot_id"].as_str().unwrap());
+    }
     Ok((action, claimed))
 }
 

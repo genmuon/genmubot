@@ -39,10 +39,12 @@ fn composer_send_enabled(s: &State) -> bool {
 }
 
 fn stop_reply(s: &mut State) {
-    if s.ready && s.running && s.may_stop() {
-        if let Some((task, _, _)) = s.thinking.first() {
-            s.dispatch(Action::Stop(task.clone()));
-        }
+    if s.ready
+        && s.running
+        && s.may_stop()
+        && let Some((task, _, _)) = s.thinking.first()
+    {
+        s.dispatch(Action::Stop(task.clone()));
     }
 }
 

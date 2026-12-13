@@ -332,8 +332,19 @@ pub fn personal_chat(c: &Connection, task: &str) -> rusqlite::Result<Option<Stri
         .optional()
 }
 
+// Keep the report in its existing queue slot while its parent asks a human.
+// An answer can be queued *after* the report. Give that answer the first turn.
 const READY: &str = "t.status='queued' AND NOT EXISTS (
-    SELECT 1 FROM bot_messages m WHERE m.task_id=t.id AND m.continuation_reason='held')";
+    SELECT 1 FROM bot_messages m WHERE m.task_id=t.id AND (
+        m.continuation_reason='held' OR (m.origin='report' AND EXISTS (
+            SELECT 1 FROM delegations d JOIN connector_actions a ON a.task_id=d.parent_task
+            WHERE d.task_id=t.id AND (a.status IN ('pending','approved') OR EXISTS (
+                SELECT 1 FROM bot_messages reply JOIN tasks r ON r.id=reply.task_id
+                WHERE reply.bot_id=t.bot_id AND reply.request_id='action:'||a.id
+                  AND r.status IN ('queued','running')
+            ))
+        ))
+    ))";
 
 /// Check again under the registration and claim locks. A stop may have landed
 /// after the scheduler picked this task, or while its worker waited for a project.

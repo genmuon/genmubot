@@ -778,6 +778,24 @@ async fn the_owners_avatar_is_an_allowed_emoji_or_none() {
     assert_eq!(read(), None);
 }
 #[tokio::test]
+async fn another_launch_cannot_replace_the_registered_worker() {
+    let (a, _d) = with_bot();
+    a.db().execute("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','b','prompt','queued','key')",[]).unwrap();
+    let (cancel, rx) = watch::channel(false);
+    a.stops.lock().unwrap().insert("t".into(), cancel);
+    for _ in 0..4 {
+        assert!(!launch(a.clone(), "t".into()));
+    }
+    a.stops
+        .lock()
+        .unwrap()
+        .remove("t")
+        .unwrap()
+        .send(true)
+        .unwrap();
+    assert!(*rx.borrow());
+}
+#[tokio::test]
 async fn a_worker_that_panics_leaves_its_bot_free() {
     let a = test_app();
     {
