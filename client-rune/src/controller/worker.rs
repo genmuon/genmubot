@@ -4131,12 +4131,24 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
 
     fn shutdown(&mut self) {
         self.stop_sync_waiter();
-        // Explicit Quit cancels queued writes but still flushes the last captured editor state.
-        // Bridge::drop stops the desktop backend right after Quit, so there only the
-        // device-local part can be saved.
-        for command in self.receive.try_iter() {
-            if let Command::Preferences { session, value } = command {
-                self.pending_preferences = Some((session, value, Instant::now()));
+        // Quit skips queued actions but keeps the latest layout and drafts, including
+        // a command prefetched while checking for an update.
+        for command in self
+            .next_command
+            .take()
+            .into_iter()
+            .chain(self.receive.try_iter())
+        {
+            if let Command::Preferences { session, value } = command
+                && self.api.as_ref().and_then(Api::session) == Some(session)
+            {
+                stage_preferences(
+                    &mut self.pending_preferences,
+                    &mut self.shared_snapshot,
+                    session,
+                    value,
+                    Instant::now(),
+                );
             }
         }
         if let Some((session, value, _)) = self.pending_preferences.take()
@@ -4171,7 +4183,7 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
             self.backend.restart();
         }
         if !self.control.is_released() {
-            self.backend.quit();
+            self.control.stop();
         }
     }
 }
@@ -5674,8 +5686,7 @@ fn close_thread(
     chat: &Chat,
     mut removed: impl FnMut(String, Result<Value, String>),
 ) -> Result<(), String> {
-    // A confirmed close names its own conversation (the screen-top island's list closes ones
-    // that are not open); an unconfirmed one is only ever the tab still open.
+    // A confirmed close names its own conversation. An unsaved draft must still be open.
     if bot != Some(target.bot.as_str())
         || target.thread.is_empty()
         || (!confirmed && thread != Some(target.thread.as_str()))
@@ -5915,7 +5926,7 @@ mod etag_tests {
         assert!(!local_setup_unfinished(None));
     }
 
-    fn test_worker() -> (
+    pub(super) fn test_worker() -> (
         Worker<impl Fn(Event) + Clone + Send + Sync + 'static>,
         mpsc::Receiver<Event>,
     ) {

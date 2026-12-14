@@ -14,7 +14,7 @@
 
 <br />
 
-<img src="docs/assets/readme/hero-zh.webp" alt="Genmubot — Rust 原生多引擎 AI 工作台与系统灵动岛" width="100%" />
+<img src="docs/assets/readme/hero-zh.webp" alt="Genmubot 工作台左侧的 Bot 列表和 GitHub PR 挂件、中间的聊天记录，以及右侧当前 Bot 名称下方的对话选择框" width="100%" />
 
 </div>
 
@@ -44,18 +44,13 @@ Genmubot 把你已有的 AI 订阅或 API Key（**Claude Code**、**Codex**、**
 
 <table>
   <tr>
-    <td width="50%" align="center">
-      <img src="docs/assets/readme/card-island-zh.webp" alt="系统灵动岛 — 不切窗口直接选选项与秒批" width="100%" />
-    </td>
-    <td width="50%" align="center">
+    <td width="33%" align="center">
       <img src="docs/assets/readme/card-widgets-zh.webp" alt="QuickJS 原生沙箱挂件与内置 IMAP/POP3 邮件客户端" width="100%" />
     </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center">
+    <td width="33%" align="center">
       <img src="docs/assets/readme/card-space-zh.webp" alt="人机协同资料空间 — 本地 CRDT 文档与多维表格" width="100%" />
     </td>
-    <td width="50%" align="center">
+    <td width="33%" align="center">
       <img src="docs/assets/readme/card-connectors-zh.webp" alt="连接器、MCP 与零门槛三步迁移" width="100%" />
     </td>
   </tr>
@@ -65,7 +60,7 @@ Genmubot 把你已有的 AI 订阅或 API Key（**Claude Code**、**Codex**、**
 
 - **Rust + [Rune](https://github.com/anomalyco/rune) 原生桌面端（`client-rune/`）** — 基于 [Rune](https://github.com/anomalyco/rune) 的 GPU 加速 macOS / Windows / Linux 原生界面，零 Electron 内存膨胀，具备液态毛玻璃渲染与物理弹簧动效。（仅在 macOS / Windows 预览富文本邮件或文档时按需拉起系统 WebView；Linux 端预览由系统默认应用打开。）
 - **多引擎 Bot 工作台** — 支持 Codex、Claude Code、OpenCode、Antigravity、Grok Build 以及内置直连 HTTP API Bridge（OpenAI / Anthropic / Google Gemini）。支持原生会话恢复、运行中随时接管纠偏、独立私有工作区、`MEMORY.md`、`skills/`、定时任务（按时间或监听文件变化运行）与全局搜索。
-- **交互式灵动岛与分层权限/审批** — 面向单人可信本机的分层权限模型：每个 Bot 可独立设置访问档位（`只读` / `工作区` / `完全权限`；macOS/Linux 新建个人 Bot 默认完全权限以保证顺手，随时可收窄到工作区沙箱或只读，从市场安装的 Bot 默认工作区且无连接器）。Bot 提问选选项（`ask_user`）或连接器审批可在屏幕顶部灵动岛点选；SSH 部署、发邮件、操控电脑、高风险 GitHub 写入等操作在主窗口核对详情。完整信任边界见 [docs/security.md](docs/security.md)。
+- **Bot 权限与审批** — 每个 Bot 可独立设置为`只读`、`工作区`或`完全权限`。在 macOS 和 Linux 上，自己新建的 Bot 默认拥有完全权限，可以随时调低。从市场安装的 Bot 默认只能访问工作区，且未启用连接器。在 Bot 侧栏的「需要你」里查看待回答的问题和待审批的操作。点问题回到原对话回复。SSH 部署、发邮件、操控电脑和高风险 GitHub 写入等操作在主窗口核对详情。完整信任边界见 [docs/security.md](docs/security.md)。
 - **零门槛「从其他 AI 迁移」** — 在「创建新 Bot → 从其他 AI 迁移」内提供三层迁移：
   1. **粘贴记忆**：内置一键复制导出提示词，轻松从 ChatGPT / Claude / Gemini / DeepSeek 迁入长期背景与偏好；
   2. **导入文件**：原生解析 ChatGPT / Claude 官方 `.zip`、`conversations.json`、`memories.json`、`CLAUDE.md`、`AGENTS.md`、`.cursorrules` 及开放社区迁移 JSON；

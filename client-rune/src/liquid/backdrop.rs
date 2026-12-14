@@ -13,7 +13,6 @@ struct Inputs {
     fade: [f32; 2],
     srgb: bool,
     dark: bool,
-    solid: bool,
     tint: f32,
 }
 
@@ -84,7 +83,6 @@ impl Backdrop {
             fade: f.fade_stops(),
             srgb: f.srgb_blend(),
             dark: paint.dark,
-            solid: paint.solid,
             tint: paint.tint,
         };
         if let Some(previous) = saved {

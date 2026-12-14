@@ -143,55 +143,40 @@ fn ids_are_stable_weighted_and_do_not_collide() {
 #[test]
 fn the_tint_setting_dims_dark_glass_and_milks_light_glass() {
     let size = [300.0, 200.0];
-    assert!(
-        lens(0, 1.0, false, true, false, size).tint_amount
-            > lens(0, 0.0, false, true, false, size).tint_amount
-    );
-    assert_eq!(milk(1.0, false, true), 0.0, "dark glass has no milk");
-    assert!(milk(1.0, false, false) > milk(0.0, false, false));
-    assert!(milk(0.0, true, false) > 0.9, "solid glass is nearly opaque");
+    assert!(lens(1.0, true, false, size).tint_amount > lens(0.0, true, false, size).tint_amount);
+    assert_eq!(milk(1.0, true), 0.0, "dark glass has no milk");
+    assert!(milk(1.0, false) > milk(0.0, false));
     assert_eq!(
-        lens(0, 0.3, false, false, false, size).bevel,
+        lens(0.3, false, false, size).bevel,
         100.0,
         "the whole face bends"
     );
-    assert_eq!(lens(0, 0.3, false, false, false, [600.0, 80.0]).depth, 24.0);
-    assert_eq!(lens(0, 0.3, false, false, false, [300.0, 40.0]).depth, 12.0);
+    assert_eq!(lens(0.3, false, false, [600.0, 80.0]).depth, 24.0);
+    assert_eq!(lens(0.3, false, false, [300.0, 40.0]).depth, 12.0);
     assert_eq!(
-        lens(0, 0.3, false, false, false, [300.0, 360.0]).depth,
+        lens(0.3, false, false, [300.0, 360.0]).depth,
         24.0,
         "a tall menu bends no deeper than the composer"
     );
-    let glass = lens(0, 0.3, false, false, false, size);
+    let glass = lens(0.3, false, false, size);
     assert!(
         glass.frost > 0.5 && glass.dispersion == 0.0,
         "every glass piece is frosted"
     );
-    assert_eq!(
-        lens(0, 0.3, true, false, false, size).dispersion,
-        0.0,
-        "solid glass splits no colour"
-    );
-    // Menus and the pill over a message: less blur and less dimming, still no colour split, and
-    // the solid look keeps its own paper.
-    assert!(crate::theme::clear(10) && crate::theme::clear(crate::theme::MESSAGE_TOOLS + 7));
+    assert!(crate::theme::clear(crate::theme::MESSAGE_TOOLS + 7));
+    assert!(!crate::theme::clear(10) && !crate::theme::clear(12));
     assert!(!crate::theme::clear(4) && !crate::theme::clear(200));
-    let clear = lens(0, 0.3, false, true, true, size);
+    let clear = lens(0.3, true, true, size);
     assert!(clear.frost > 0.0 && clear.frost < glass.frost && clear.dispersion == 0.0);
-    assert!(clear.tint_amount < lens(0, 0.3, false, true, false, size).tint_amount);
-    assert_eq!(
-        lens(0, 0.3, true, false, true, size).frost,
-        lens(0, 0.3, true, false, false, size).frost
-    );
+    assert!(clear.tint_amount < lens(0.3, true, false, size).tint_amount);
 }
 
-fn paint(tint: f32, solid: bool, colors: bool) -> Paint {
+fn paint(tint: f32, colors: bool) -> Paint {
     Paint {
         neutral: rune::Color::WHITE,
         sheet: rune::Color::WHITE,
         srgb: true,
         tint,
-        solid,
         dark: false,
         colors: colors.then_some((rgb(0xff0000), rgb(0x0000ff))),
         accent: rgb(0x6f50f2),
@@ -208,37 +193,45 @@ fn milk_covers_the_bezel_and_hover_draws_a_flowing_accent_edge() {
         clip: [0.0, 0.0, 1000.0, 1000.0],
         ..<Instance as bytemuck::Zeroable>::zeroed()
     };
-    let layers = |solid, colors, edge, fallback| {
+    let layers = |colors, edge, fallback| {
         let mut out = Vec::new();
-        paint(0.3, solid, colors).over(&slot, edge, fallback, &mut out);
+        paint(0.3, colors).over(&slot, edge, fallback, &mut out);
         out
     };
-    let resting = layers(false, false, [0.0, 0.0], false);
+    let resting = layers(false, [0.0, 0.0], false);
     assert_eq!(resting.len(), 1, "only the milk at rest");
     assert_eq!(
         (resting[0].rect, resting[0].radii),
         (slot.rect, slot.radii),
         "no clear ring around the sheet"
     );
-    let fallback = layers(false, false, [0.0, 0.0], true);
+    let fallback = layers(false, [0.0, 0.0], true);
     assert!(
-        fallback[0].fill[3] > 0.9,
+        fallback[0].fill[3] == 1.0,
         "missing backdrop falls back to an opaque readable sheet"
     );
-    let washed = layers(false, true, [0.0, 0.0], false);
+    let washed = layers(true, [0.0, 0.0], false);
     assert_eq!(
         washed[1].params[1], KIND_RADIAL,
         "the flow colours wash the glass"
     );
-    let hovered = layers(false, false, [0.25, 1.0], false);
+    let hovered = layers(false, [0.25, 1.0], false);
     let ring = &hovered[1];
     assert_eq!(ring.params[0], 1.0, "a 1pt ring");
     assert!((ring.border[3] - 0.35).abs() < 1e-4);
-    let solid = layers(true, false, [0.25, 1.0], false);
-    assert!((solid[1].border[3] - 0.2).abs() < 1e-4);
+    for id in [9, 10, 12] {
+        let effect = mark(id, Weight::Sheet);
+        let menu = Instance {
+            border: [(effect & 0xffff) as f32, (effect >> 16) as f32, 0., 0.],
+            ..slot
+        };
+        let mut out = Vec::new();
+        paint(0.3, false).over(&menu, [0.0, 0.0], false, &mut out);
+        assert_eq!(out[0].fill[3], crate::theme::overlay_opacity(0.3));
+    }
     let lit = |edge: &[Instance]| edge.iter().skip(2).map(|i| i.clip[2]).fold(0.0, f32::max);
     assert!(
-        lit(&layers(false, false, [0.5, 1.0], false)) > lit(&hovered),
+        lit(&layers(false, [0.5, 1.0], false)) > lit(&hovered),
         "the light runs left to right"
     );
 }

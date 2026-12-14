@@ -71,13 +71,16 @@ Every surface follows the scale: the composer and onboarding card are 16, the cl
 and glass panels 12 (`theme::glass_radius`), the action card and stat slab 8 like every card.
 A test fails on a view that sets a corner with a bare number.
 
-Glass only floats over content that moves behind it: the composer, the chat title, menus and
-the colour card, hover cards, the widget popup, and the phone's back key and bookmarks. Panels
-fixed over the page (the Bot list, the owner bar, widget panes, the update cards)
-and sheets read at length (settings and the other workbench sheets, dialogs on them) are solid:
-the glass sheet made opaque, with its corner and depth.
-`theme::material` lists every surface id with its material, and a test fails on a
-`theme::surface` call whose id is not listed.
+Only Flow renders glass, including the native material on supported desktop windows.
+Solid and Clay use opaque surfaces even for dropdowns, hover cards, bookmarks and held tabs.
+Their dialog backdrops dim without blurring. In Flow, settings and dialogs remain opaque.
+Each surface ID must be listed in `theme::material`. The active look determines whether that
+surface may sample its backdrop.
+
+The Bot list selects a Bot, whether docked or in its own desktop window. Both placements use
+the same sidebar and workbench state. Its conversations live in the right panel, under the Bot's
+name in Overview. A narrow window opens the same list directly from the right panel key.
+The conversation field and other selects share the same 32pt trigger and menu rows.
 
 The page is one plain ground. Its moving light is only ever the owner's own colours from
 Appearance (`theme::flow_light`): with none chosen nothing is drawn, so there is no default

@@ -1621,7 +1621,7 @@ pub fn waiting_actions(a: &crate::App, c: &Connection) -> rusqlite::Result<Vec<V
     waiting_cards(a, c, false)
 }
 
-/// Personal questions can appear in the desktop overlay. Shared questions are
+/// Personal questions can appear in the Bot list. Shared questions are
 /// only delivered in their own conversation.
 pub fn waiting_questions(a: &crate::App, c: &Connection) -> rusqlite::Result<Vec<Value>> {
     if a.hooks.policy().shared(a) {

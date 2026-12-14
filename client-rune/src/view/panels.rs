@@ -107,7 +107,11 @@ pub(super) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
     } else {
         usage::peek(s, k)
             .into_iter()
-            .chain(super::bot_pulls::peek(s, k, view))
+            .chain(
+                (!super::island_dock::detached(s, super::island_dock::BOT))
+                    .then(|| super::bot_pulls::peek(s, k))
+                    .flatten(),
+            )
             .chain(s.hooks.navigation().company_peek_overlay(s, k, view))
             .collect()
     }
@@ -626,7 +630,7 @@ pub fn close(s: &mut State) {
         }
         Some("message-tools") => s.message_menu = None,
         Some(super::conversation::SEND_MENU) => s.menu_at = None,
-        Some(super::conversation::THREAD_MENU) => s.thread_rename = None,
+        Some(super::conversation::THREAD_MENU) => s.thread_tools = None,
         Some(super::island_dock::MENU) => {
             s.menu_at = None;
             super::island_dock::close_popup(s);
@@ -2049,22 +2053,24 @@ pub(in crate::view) fn stacked_w(
 ) -> El {
     let w = width.min(view[0] - 40.0);
     let h = height.min(760.0).min(view[1] - 32.0);
-    el().key("stacked-dialog-layer")
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .center()
-        .fill(crate::theme::scrim(s, k))
-        .backdrop_blur(4.0)
-        .child(
-            crate::theme::surface(
-                super::clip_inside(sheet, [crate::theme::glass_radius(s); 4]),
-                s,
-                k,
-                13,
-            )
-            .role("dialog")
-            .size(w, h)
-            .modal(true, close),
+    crate::theme::shade(
+        el().key("stacked-dialog-layer")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .center(),
+        s,
+        k,
+    )
+    .child(
+        crate::theme::surface(
+            super::clip_inside(sheet, [crate::theme::glass_radius(s); 4]),
+            s,
+            k,
+            13,
         )
+        .role("dialog")
+        .size(w, h)
+        .modal(true, close),
+    )
 }
 
 /// The new-bot dialog's height, `width` wide: it hugs its content.

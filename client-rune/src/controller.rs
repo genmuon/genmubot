@@ -171,7 +171,11 @@ impl Bridge {
 
 impl Drop for Bridge {
     fn drop(&mut self) {
+        self.control.request_quit();
         let _ = self.commands.send(Command::Quit);
+        if self.preferences_loaded && self.worker.as_ref().is_some_and(|w| !w.is_finished()) {
+            self.control.wait_for_flush();
+        }
         self.control.stop();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -2969,7 +2973,7 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
             state.retry_sources.clear();
             state.threads.clear();
             state.main_pending_approvals = 0;
-            state.thread_rename = None;
+            state.thread_tools = None;
             state.private_thread = None;
             true
         }
@@ -3254,8 +3258,8 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
                 Err(error) => state.error = Some(error),
                 Ok(()) => {}
             }
-            // A decision made on the Bot list or Dynamic Island takes its card away, whichever way it went.
-            if !state.waiting.is_empty() || !state.waiting_questions.is_empty() {
+            // A decision made in the Bot list or conversation takes its card away, whichever way it went.
+            if !state.waiting.is_empty() {
                 read_once(state, WAITING);
             }
             true
@@ -3682,7 +3686,7 @@ fn apply_session_reset(state: &mut State) -> bool {
         state.threads.clear();
     }
     state.main_pending_approvals = 0;
-    state.thread_rename = None;
+    state.thread_tools = None;
     state.private_thread = None;
     if state.closing_thread.take().is_some()
         && state.panel.as_deref() == Some(crate::view::CLOSE_THREAD_PANEL)
@@ -3893,7 +3897,6 @@ fn apply_snapshot(
     // The Bot list's approval cards follow the counts the rows show.
     if !has_waiting {
         state.waiting.clear();
-        state.waiting_questions.clear();
         state.waiting_batch_confirm = None;
         state.waiting_retry = None;
     } else if counts_changed || (changed && state.waiting_retry.is_none()) {
@@ -4739,12 +4742,12 @@ pub fn apply_panel(state: &mut State, path: String, value: Result<Value, String>
             state.waiting_retry = Some((Instant::now() + waiting_wait(failed), failed));
             return false;
         };
-        let next = crate::presentation::waiting(&value["actions"]);
+        let mut next = crate::presentation::waiting_questions(&value["questions"]);
+        next.extend(crate::presentation::waiting(&value["actions"]));
         if state.waiting != next {
             state.waiting_batch_confirm = None;
         }
         state.waiting = next;
-        state.waiting_questions = crate::presentation::waiting_questions(&value["questions"]);
         state.waiting_retry = None;
         return true;
     }
@@ -5478,11 +5481,11 @@ fn apply_thread_meta_saved(
         }
         sort_threads(&mut state.threads);
         if state
-            .thread_rename
+            .thread_tools
             .as_ref()
-            .is_some_and(|(id, _)| id == &thread)
+            .is_some_and(|tools| tools.id == thread)
         {
-            state.thread_rename = None;
+            state.thread_tools = None;
         }
         state.chat_ui_fingerprint = None;
     }
@@ -5569,11 +5572,11 @@ fn apply_thread_closed(
     if state.selected.as_deref() == Some(target.bot.as_str()) {
         state.threads.retain(|tab| tab["id"] != target.thread);
         if state
-            .thread_rename
+            .thread_tools
             .as_ref()
-            .is_some_and(|(id, _)| id == &target.thread)
+            .is_some_and(|tools| tools.id == target.thread)
         {
-            state.thread_rename = None;
+            state.thread_tools = None;
         }
         if state.thread.as_deref() == Some(target.thread.as_str()) {
             state.select_thread(None);
@@ -5744,7 +5747,6 @@ fn reset_business_state(state: &mut State) {
     state.boot = Value::Null;
     state.bots.clear();
     state.waiting.clear();
-    state.waiting_questions.clear();
     state.waiting_batch_confirm = None;
     state.waiting_retry = None;
     state.groups.clear();

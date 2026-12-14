@@ -982,15 +982,8 @@ fn view(pick: &Pick, cx: &mut Cx<Pick>) -> El {
     shell(bar)
 }
 
-/// Whether the bar is the system's Liquid Glass, which bends and tints what is behind the
-/// window: on a Mac, unless the owner chose clay or a plain colour. Rune's own glass reads only
-/// what Rune drew, and other apps' windows aren't that, so Windows keeps the theme's surface.
-pub(super) fn glassy(s: &State) -> bool {
-    cfg!(target_os = "macos") && !matches!(s.glass_mode.as_str(), "clay" | "solid")
-}
-
 fn face(bar: El, s: &State, k: &rune_kit::Kit) -> El {
-    if !glassy(s) {
+    if !crate::theme::native_glass(s) {
         return crate::theme::surface(bar, s, k, 16);
     }
     bar.radius(crate::theme::radius::LG)
@@ -1394,7 +1387,7 @@ mod tests {
             .expect("selection-bar rendered");
         let k = crate::theme::with_system(&rt.state.view, true);
         assert!(!k.dark, "explicit light app theme overrides dark system");
-        if glassy(&rt.state.view) {
+        if crate::theme::native_glass(&rt.state.view) {
             let expected = crate::theme::sheet(&rt.state.view, &k).alpha(0.85);
             assert!(
                 (bar.fill.a - expected.a).abs() < 0.01

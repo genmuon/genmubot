@@ -272,13 +272,10 @@ pub(super) fn lift(s: &State, id: &str, element: El) -> El {
         .cursor(rune::Cursor::Grabbing)
 }
 
-/// Whether a press on this bookmark is only the end of dragging it (before or after the drop).
-pub(super) fn ends_drag(s: &mut State, id: &str) -> bool {
-    carried(s, id)
-        || s.island_dock
-            .dropped
-            .take()
-            .is_some_and(|dropped| dropped == id)
+/// A keyboard or accessibility press never belongs to an earlier pointer drag.
+pub(super) fn ends_drag(s: &mut State, id: &str, tx: &rune::Tx) -> bool {
+    tx.press_point().is_some()
+        && (carried(s, id) || s.island_dock.dropped.take().as_deref() == Some(id))
 }
 
 /// Whether this bookmark is being carried by the pointer.

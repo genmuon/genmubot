@@ -750,7 +750,7 @@ fn unsent_bookmarks_survive_server_thread_refresh_and_keep_their_own_draft() {
     s.pending.insert("alpha".into(), vec!["unsent".into()]);
     s.drafts.insert("alpha#unsent".into(), "分页草稿".into());
     let mut rt = runtime(s, (1120.0, 780.0));
-    rt.tap_key(conversation::THREAD_MENU);
+    rt.clicks(&["chat-side-toggle", conversation::THREAD_MENU]);
     rt.tap_key("thread-unsent");
     assert_eq!(rt.state.thread.as_deref(), Some("unsent"));
     assert_eq!(rt.state.composer.text, "分页草稿");

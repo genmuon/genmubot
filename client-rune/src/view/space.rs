@@ -1761,15 +1761,20 @@ fn press(s: &mut State, item: &Value) {
         _ if cfg!(any(target_os = "ios", target_os = "android")) || s.fixture => {
             s.space.shown = Some(normalized)
         }
-        _ => super::content::open(
-            s,
-            crate::desktop::content::Request::SpaceFile {
-                path: path.to_owned(),
-                name: title(&normalized),
-            },
-        ),
+        _ => {
+            super::island_dock::show_workbench(s, BOOKMARK);
+            super::content::open(
+                s,
+                crate::desktop::content::Request::SpaceFile {
+                    path: path.to_owned(),
+                    name: title(&normalized),
+                },
+            );
+            return;
+        }
     }
     if s.space.shown.as_ref().is_some_and(carded) {
+        super::island_dock::show_workbench(s, BOOKMARK);
         s.panel = Some(CARD.into());
     }
 }
@@ -1984,23 +1989,28 @@ pub(super) fn pane(s: &State, k: &Kit) -> El {
                 k,
                 !s.ready || space.busy(),
                 |s| {
+                    super::island_dock::show_workbench(s, BOOKMARK);
                     s.space.close_menus();
                     s.panel = Some(ADD.into());
                     s.menu_at = None;
                 },
             )
         }))
-        .child(icon_button(
-            "space-minimize",
-            tr("最小化"),
-            &icons::MINIMIZE2,
-            28.0,
-            k,
-            |s| {
-                s.space.exit_selection();
-                super::island_dock::minimize(s, BOOKMARK);
-            },
-        ));
+        .child(if super::island_dock::detached(s, BOOKMARK) {
+            super::island_dock::shrink_key(k, "space-minimize")
+        } else {
+            icon_button(
+                "space-minimize",
+                tr("最小化"),
+                &icons::MINIMIZE2,
+                28.0,
+                k,
+                |s| {
+                    s.space.exit_selection();
+                    super::island_dock::minimize(s, BOOKMARK);
+                },
+            )
+        });
     let mut body = col()
         .key("space-body")
         .w_full()
@@ -2236,6 +2246,7 @@ fn crumbs(s: &State, k: &Kit, name: String) -> El {
         path = path.child(
             crumb(CRUMBS, tr("上一级"), rune::icon(&icons::DOTS, 16.0))
                 .on_press(|s: &mut State| {
+                    super::island_dock::show_workbench(s, BOOKMARK);
                     s.space.close_menus();
                     s.panel = Some(CRUMBS.into());
                     s.menu_at = None;
@@ -3124,13 +3135,22 @@ fn open_menu(s: &mut State, item: &Value, at: Option<rune::PointerPress>) {
     if !s.ready || s.space.busy() {
         return;
     }
+    super::island_dock::show_workbench(s, BOOKMARK);
     s.space.close_menus();
     s.space.menu = Some(item.clone());
     s.panel = Some(MENU.into());
-    s.menu_at = at.map(|p| [p.x, p.y]);
+    s.menu_at = at
+        .filter(|_| !super::island_dock::detached(s, BOOKMARK))
+        .map(|p| [p.x, p.y]);
 }
 
-pub(super) fn menu_anchor(s: &State) -> Option<String> {
+pub(super) fn menu_anchor(s: &State, panel: &str) -> Option<String> {
+    if super::island_dock::detached(s, BOOKMARK) {
+        return None;
+    }
+    if matches!(panel, ADD | CRUMBS) {
+        return Some(panel.to_owned());
+    }
     let path = s.space.menu.as_ref()?["path"].as_str()?;
     s.menu_at.is_none().then(|| format!("space-more-{path}"))
 }
@@ -3494,10 +3514,7 @@ pub(super) fn layer(s: &State, k: &Kit, [width, height]: [f32; 2]) -> Option<El>
         el().absolute(0.0, 0.0)
             .size(width, height)
             .child(
-                el().absolute(0.0, 0.0)
-                    .size(width, height)
-                    .fill(crate::theme::scrim(s, k))
-                    .backdrop_blur(4.0)
+                crate::theme::shade(el().absolute(0.0, 0.0).size(width, height), s, k)
                     .a11y_hidden(),
             )
             .child(sheet),
@@ -3691,7 +3708,10 @@ fn trash(s: &State, k: &Kit) -> El {
                             28.0,
                             k,
                             off,
-                            move |s| s.space.deleting = Some(gone.clone()),
+                            move |s| {
+                                super::island_dock::show_workbench(s, BOOKMARK);
+                                s.space.deleting = Some(gone.clone());
+                            },
                         ));
                     list_row(
                         k,
@@ -5037,6 +5057,38 @@ mod tests {
                 .iter()
                 .any(|action| matches!(action, Action::UploadBytes { .. }))
         );
+    }
+
+    #[test]
+    fn detached_space_menus_ignore_window_local_coordinates() {
+        let size = (1180.0, 800.0);
+        let mut rt = rune::App::new(rune::AppSpec::new(
+            "Workbench",
+            size,
+            || State {
+                ready: true,
+                fixture: true,
+                ..State::default()
+            },
+            crate::view::view,
+        ))
+        .headless_runtime(size, Env::new(false, 1.0));
+        rt.frame(0.0);
+        rt.update(|s, tx| {
+            fixture(s, "mine");
+            assert_eq!(menu_anchor(s, ADD).as_deref(), Some(ADD));
+            crate::view::island_dock::fixture_detach(s, BOOKMARK, tx);
+        });
+        rt.frame(0.0);
+        let key = rt.shared_window_keys()[0].to_owned();
+        rt.with_window(&key, |w| right_click(w, "space-item-mine/周报.md"))
+            .unwrap();
+        rt.frame(0.0);
+        assert_eq!(rt.state.panel.as_deref(), Some(MENU));
+        assert!(rt.state.menu_at.is_none());
+        for panel in [MENU, ADD, CRUMBS] {
+            assert!(menu_anchor(&rt.state, panel).is_none());
+        }
     }
 
     #[test]

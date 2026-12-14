@@ -36,11 +36,6 @@ pub(crate) fn hover_control(s: &State, control: &str, inside: bool) {
     s.characters.hover_control(control, inside);
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
-pub(crate) fn poke_control(s: &State, control: &str) {
-    s.characters.poke_control(control);
-}
-
 pub(crate) fn poll(s: &State, now: f64, tx: &mut rune::Tx) -> bool {
     s.characters.pressed(crate::desktop::primary_pointer_down());
     s.characters.poll(
@@ -52,20 +47,6 @@ pub(crate) fn poll(s: &State, now: f64, tx: &mut rune::Tx) -> bool {
             || crate::desktop::visible(),
         tx,
     )
-}
-
-/// Polls character animations hosted in a secondary overlay window whose state type is `S`
-/// (such as the floating screen island) using that overlay's own visibility.
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
-pub(crate) fn poll_in<S: 'static>(
-    s: &State,
-    now: f64,
-    visible: bool,
-    pressed: bool,
-    tx: &mut rune::Tx,
-) -> bool {
-    s.characters.pressed(pressed);
-    s.characters.poll_in::<S>(now, visible, tx)
 }
 
 /// How far gear is drawn past the head's 56-unit canvas on every side, in art units. Hats stand
@@ -190,22 +171,6 @@ pub fn avatar_in<S: 'static>(s: &State, bot: &Value, size: f32, dark: bool) -> E
         activity(s, bot),
         size >= 52.0,
         "ui",
-        PortraitSource::Current,
-    )
-}
-
-/// Avatar for the floating screen island in both folded and unfolded states: tracks pointer gaze
-/// and shares a stable `"island"` control identity for hover/click reactions across morphs.
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
-pub(crate) fn island_avatar<S: 'static>(s: &State, bot: &Value, size: f32, dark: bool) -> El {
-    avatar_with::<S>(
-        s,
-        bot,
-        size,
-        dark,
-        activity(s, bot),
-        true,
-        "island",
         PortraitSource::Current,
     )
 }

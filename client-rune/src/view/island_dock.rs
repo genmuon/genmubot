@@ -13,6 +13,7 @@ mod prompts;
 mod resize;
 mod windows;
 pub(crate) use windows::poll_windows;
+pub(super) use windows::shrink_key;
 
 #[cfg(test)]
 pub(crate) fn fixture_detach(s: &mut State, id: &str, tx: &mut rune::Tx) {
@@ -61,6 +62,8 @@ pub(crate) struct DockState {
     visits: HashMap<String, u32>,
     pub(crate) windows: BTreeMap<String, windows::WidgetWindow>,
     restore_pending: bool,
+    /// The native window to expand on the next UI update when navigation has no Tx.
+    expand_pending: Option<String>,
     placement_due: Option<std::time::Instant>,
     pub panel: PanelBox,
     pub feedback: HashMap<String, Feedback>,
@@ -129,50 +132,56 @@ fn market(s: &State) -> bool {
     s.team().is_none()
 }
 
+fn bookmark<'a>(s: &State, item: &'a Value) -> Option<Bookmark<'a>> {
+    let id = item["id"].as_str()?;
+    if id.is_empty() || matches!(id, BOT | SPACE) || !super::connector_widget::visible(s, item) {
+        return None;
+    }
+    let name = super::connector_widget::name(item)
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| dockable(item).then(|| tr("挂件")))?;
+    let mail = item["kind"] == "mail";
+    Some(Bookmark {
+        id,
+        // Signing in names a mailbox after its address; the bookmark says what it is instead.
+        name: if mail && name.contains('@') {
+            tr("邮件")
+        } else {
+            name
+        },
+        // Empty: drawn as the kind's line icon, not a text glyph the system
+        // turns into a colour emoji.
+        emoji: item["emoji"].as_str().unwrap_or(""),
+        mail,
+        brand: super::connector_widget::kind(item).map(super::connector_widget::app),
+        team: Some(item),
+        pinned: item["pinned"] == true,
+    })
+}
+
+fn pane_bookmark<'a>(s: &'a State, id: &str) -> Option<Bookmark<'a>> {
+    let (id, name, emoji) = match id {
+        BOT => (BOT, "Bot".into(), "☉"),
+        SPACE => (SPACE, tr("资料空间"), "▤"),
+        _ => return bookmark(s, island(s, id)?),
+    };
+    Some(Bookmark {
+        id,
+        name,
+        emoji,
+        mail: false,
+        brand: None,
+        team: None,
+        pinned: false,
+    })
+}
+
 fn items(s: &State) -> Vec<Bookmark<'_>> {
-    let mut rows = vec![Bookmark {
-        id: BOT,
-        name: "Bot".into(),
-        emoji: "☉",
-        mail: false,
-        brand: None,
-        team: None,
-        pinned: false,
-    }];
-    rows.push(Bookmark {
-        id: SPACE,
-        name: tr("资料空间"),
-        emoji: "▤",
-        mail: false,
-        brand: None,
-        team: None,
-        pinned: false,
-    });
-    rows.extend(s.islands.iter().filter_map(|item| {
-        let id = item["id"].as_str()?;
-        if id.is_empty() || matches!(id, BOT | SPACE) || !super::connector_widget::visible(s, item)
-        {
-            return None;
-        }
-        let name = super::connector_widget::name(item)?;
-        let mail = item["kind"] == "mail";
-        Some(Bookmark {
-            id,
-            // Signing in names a mailbox after its address; the bookmark says what it is instead.
-            name: if mail && name.contains('@') {
-                tr("邮件")
-            } else {
-                name
-            },
-            // Empty: drawn as the kind's line icon, not a text glyph the system
-            // turns into a colour emoji.
-            emoji: item["emoji"].as_str().unwrap_or(""),
-            mail,
-            brand: super::connector_widget::kind(item).map(super::connector_widget::app),
-            team: Some(item),
-            pinned: item["pinned"] == true,
-        })
-    }));
+    let mut rows: Vec<_> = [BOT, SPACE]
+        .into_iter()
+        .filter_map(|id| pane_bookmark(s, id))
+        .collect();
+    rows.extend(s.islands.iter().filter_map(|item| bookmark(s, item)));
     rows.sort_by_key(|item| {
         (
             !item.pinned,
@@ -225,7 +234,7 @@ fn columns(s: &State) -> Vec<Vec<&str>> {
         |id| s.island_dock.window(id).is_none() && visible_pane(s, id),
         |id| s.island_dock.visits.get(id).copied().unwrap_or_default(),
     );
-    if columns.is_empty() && (space.narrow || !s.ready) {
+    if columns.is_empty() && (space.narrow || !s.ready) && !detached(s, BOT) {
         columns.push(vec![BOT]);
     }
     columns
@@ -233,6 +242,16 @@ fn columns(s: &State) -> Vec<Vec<&str>> {
 
 pub fn narrow(s: &State) -> bool {
     s.island_dock.space.get().narrow
+}
+
+/// In a narrow workbench the Bot tab can point to a separate desktop window.
+/// A widget in the foreground still belongs to the Widgets tab.
+pub(super) fn on_bots_tab(s: &State) -> bool {
+    columns(s)
+        .into_iter()
+        .flatten()
+        .next()
+        .is_none_or(|id| id == BOT)
 }
 
 /// The window's width as last measured.
@@ -352,7 +371,14 @@ fn widget_pane(s: &State, k: &Kit, id: &str) -> El {
 pub(super) fn panels(s: &State, k: &Kit, narrow: bool, width: f32) -> Option<El> {
     let columns = columns(s);
     if columns.is_empty() {
-        return None;
+        return (narrow && s.selected.is_none() && detached(s, BOT)).then(|| {
+            col().h_full().center().child(button(
+                "sidebar-restore",
+                tr("打开 Bot 列表"),
+                k,
+                show_bots,
+            ))
+        });
     }
     let space = s.island_dock.space.get();
     // A tablet or an unfolded phone wide enough for the dock moves and sizes panes as a computer does.
@@ -400,9 +426,11 @@ pub(crate) fn requests(s: &State) -> Vec<(String, Request)> {
     if !s.ready {
         return Vec::new();
     }
-    columns(s)
+    s.mail
+        .card
+        .as_deref()
+        .filter(|id| is_shown(s, id))
         .into_iter()
-        .flatten()
         .filter_map(|id| {
             let item = island(s, id).filter(|_| !super::quota::frozen(s, id))?;
             (item["kind"] == "mail")
@@ -437,6 +465,14 @@ pub(super) fn show_workbench(s: &State, id: &str) {
     if !s.fixture && detached(s, id) {
         crate::desktop::return_to_window();
     }
+}
+
+pub(super) fn showing_body(s: &State, id: &str, main_visible: bool) -> bool {
+    !s.island_dock
+        .windows
+        .get(id)
+        .is_some_and(windows::WidgetWindow::compact)
+        && foreground(s, id, main_visible)
 }
 
 pub(super) fn foreground(s: &State, id: &str, main_visible: bool) -> bool {
@@ -649,7 +685,7 @@ pub(super) fn show_bots(s: &mut State) {
 
 /// The phone's widget tab: the owner's first widget, or the market while there is none.
 pub(super) fn show_widgets(s: &mut State) {
-    if !is_shown(s, BOT) {
+    if !on_bots_tab(s) {
         return;
     }
     let widgets = items(s)
@@ -677,7 +713,11 @@ pub(crate) fn show(s: &mut State, id: &str) {
         .window(id)
         .filter(|w| !w.is_closed() && windows::allowed(s, id))
     {
-        window.focus();
+        if s.island_dock.windows[id].compact() {
+            s.island_dock.expand_pending = Some(window.key().to_owned());
+        } else {
+            window.focus();
+        }
         return;
     }
     s.island_dock.collapsed = false;
@@ -1065,6 +1105,36 @@ fn move_bookmark(s: &mut State, id: &str, offset: isize) {
     s.island_dock.order = order;
 }
 
+fn bookmark_mark(s: &State, k: &Kit, item: &Bookmark<'_>, size: f32) -> El {
+    match item.id {
+        SPACE => rune::icon(&super::panels::icons::FOLDER, size)
+            .color(k.c.text_base)
+            .group_color(k.c.text_accent),
+        BOT => rune::icon(&super::panels::icons::BOT, size)
+            .color(k.c.text_base)
+            .group_color(k.c.text_accent),
+        _ if super::quota::frozen(s, item.id) => {
+            rune::icon(&icons::SNOWFLAKE, size).color(k.c.text_muted)
+        }
+        _ if item.emoji.is_empty() && item.brand.is_some() => {
+            super::panels::connections::brand_mark_sized(item.brand.unwrap_or_default(), size, k)
+        }
+        _ if item.emoji.is_empty() => rune::icon(
+            if item.mail {
+                &super::panels::icons::MAIL
+            } else {
+                &icons::LAYOUT_DASHBOARD
+            },
+            size,
+        )
+        .color(k.c.text_base)
+        .group_color(k.c.text_accent),
+        _ => text(item.emoji)
+            .font(font(k, size, 400.0))
+            .color(k.c.text_muted),
+    }
+}
+
 pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
     let mut list = if narrow { row() } else { col().items_stretch() }.gap(6.0);
     // Beside an open panel the bookmarks tuck under its edge; with none, they float whole.
@@ -1102,42 +1172,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         } else {
             format!("island-bookmark-{id}")
         };
-        // A bookmark's drawing takes the accent under the pointer.
-        let mark = match item.id {
-            SPACE => rune::icon(
-                &super::panels::icons::FOLDER,
-                if narrow { 16.0 } else { 15.0 },
-            )
-            .color(k.c.text_base)
-            .group_color(k.c.text_accent),
-            BOT => rune::icon(&super::panels::icons::BOT, if narrow { 16.0 } else { 15.0 })
-                .color(k.c.text_base)
-                .group_color(k.c.text_accent),
-            _ if super::quota::frozen(s, item.id) => {
-                rune::icon(&icons::SNOWFLAKE, if narrow { 16.0 } else { 15.0 })
-                    .color(k.c.text_muted)
-            }
-            _ if item.emoji.is_empty() && item.brand.is_some() => {
-                super::panels::connections::brand_mark_sized(
-                    item.brand.unwrap_or_default(),
-                    if narrow { 16.0 } else { 15.0 },
-                    k,
-                )
-            }
-            _ if item.emoji.is_empty() => rune::icon(
-                if item.mail {
-                    &super::panels::icons::MAIL
-                } else {
-                    &icons::LAYOUT_DASHBOARD
-                },
-                if narrow { 16.0 } else { 15.0 },
-            )
-            .color(k.c.text_base)
-            .group_color(k.c.text_accent),
-            _ => text(item.emoji)
-                .font(font(k, 15.0, 400.0))
-                .color(k.c.text_muted),
-        };
+        let mark = bookmark_mark(s, k, &item, if narrow { 16.0 } else { 15.0 });
         let spoken = match item.id {
             BOT => tr("打开 Bot 列表"),
             SPACE => tr("打开资料空间"),
@@ -1181,21 +1216,13 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                 item.team
                     .and_then(|island| super::connector_widget::team_mark(island, k)),
             )
-            .on_press(move |s: &mut State| {
-                if !gesture::ends_drag(s, &open) {
-                    show(s, &open)
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                if !gesture::ends_drag(s, &open, tx) {
+                    show(s, &open);
                 }
             });
         key = crate::theme::focus_ring(k, key, crate::theme::radius::MD);
-        if id == BOT {
-            // The minimized Bot list still says when a Bot has news or waits on you.
-            let all = super::sidebar::news(s);
-            key = key
-                .children(super::sidebar::unread_dot(&all, k))
-                .children(super::sidebar::pending_badge(&all, k));
-        } else {
-            key = key.children(shelf_badge(s, &id, k));
-        }
+        key = key.children(shelf_badge(s, &id, k, false));
         if !matches!(id.as_str(), BOT | SPACE) {
             let context = id.clone();
             key = key
@@ -1413,9 +1440,12 @@ fn calendar_upcoming(s: &State, kind: &str, now: chrono::DateTime<chrono::Utc>) 
 }
 
 /// Subtle micro-badges on minimized first-party widget bookmarks.
-fn shelf_badge(s: &State, id: &str, k: &Kit) -> Option<El> {
+fn shelf_badge(s: &State, id: &str, k: &Kit, island_mode: bool) -> Option<El> {
     if super::quota::frozen(s, id) {
         return None;
+    }
+    if id == BOT {
+        return super::sidebar::news_marks(s, k, island_mode);
     }
     let kind = island(s, id).and_then(|item| item["kind"].as_str())?;
     match kind {
@@ -2088,12 +2118,14 @@ fn confirm(s: &State, k: &Kit, width: f32, height: f32, id: &str, menu: Menu, ti
     el().absolute(0.0, 0.0)
         .size(width, height)
         .child(
-            el().key("island-confirm-shade")
-                .absolute(0.0, 0.0)
-                .size(width, height)
-                .fill(crate::theme::scrim(s, k))
-                .backdrop_blur(4.0)
-                .a11y_hidden(),
+            crate::theme::shade(
+                el().key("island-confirm-shade")
+                    .absolute(0.0, 0.0)
+                    .size(width, height),
+                s,
+                k,
+            )
+            .a11y_hidden(),
         )
         .child(sheet)
 }
@@ -2283,12 +2315,14 @@ pub(super) fn popup(s: &State, k: &Kit, width: f32, height: f32) -> Option<El> {
         el().absolute(0.0, 0.0)
             .size(width, height)
             .child(
-                el().key("island-popup-shade")
-                    .absolute(0.0, 0.0)
-                    .size(width, height)
-                    .fill(crate::theme::scrim(s, k))
-                    .backdrop_blur(4.0)
-                    .a11y_hidden(),
+                crate::theme::shade(
+                    el().key("island-popup-shade")
+                        .absolute(0.0, 0.0)
+                        .size(width, height),
+                    s,
+                    k,
+                )
+                .a11y_hidden(),
             )
             .child(sheet),
     )
@@ -2495,7 +2529,7 @@ mod tests {
             rt.frame(0.0);
             rt.settle_all();
             rt.frame(0.0);
-            for key in ["sidebar-search", "space-minimize", "chat-title"] {
+            for key in ["sidebar-search", "space-minimize", "bot-panel-header"] {
                 let ([_, y, ..], _) = rt.presented(key).unwrap();
                 assert!(y >= top + height, "{key} at {ui_size}%: {y}");
             }
@@ -2531,15 +2565,13 @@ mod tests {
             rt.frame(0.0);
             let ([_, y, ..], _) = rt.presented(key).unwrap();
             assert!(y >= top + height, "{key} top: {y}");
-            let ([_, y, ..], _) = rt.presented("chat-title").unwrap();
-            assert!(y >= top + height, "chat-title top: {y}");
-            let (x, y) = rt.find(key).unwrap();
-            rt.pointer_down(x, y);
-            rt.pointer_up(x, y);
-            rt.frame(0.0);
-            rt.settle_all();
-            rt.frame(0.0);
-            assert!(rt.find("sidebar-search").is_some());
+            let title = if width == 500.0 {
+                "chat-heading"
+            } else {
+                "chat-side-toggle"
+            };
+            let ([x, y, ..], _) = rt.presented(title).unwrap();
+            assert!(y >= top + height || x > 100.0, "{title} at {x}, {y}");
         }
     }
 

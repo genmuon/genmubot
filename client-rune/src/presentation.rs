@@ -786,29 +786,15 @@ fn safe_action(action: &Value, secrets: &[String]) -> Value {
 /// The Bot list's approval cards: each stored action as a chat would show it, with `home`, the
 /// Bot whose row it sits under.
 pub fn waiting(actions: &Value) -> Vec<Value> {
-    let actions = actions.as_array().map(Vec::as_slice).unwrap_or_default();
-    let secrets = known_secrets(actions);
-    actions
-        .iter()
-        .filter(|action| {
-            action_snapshot(action).is_some()
-                && action["request"].is_object()
-                && action["connector"] != "question"
-        })
-        .map(|action| {
-            let mut shown = safe_action(action, &secrets);
-            shown["home"] = json!(string(action, "home"));
-            if let Some(thread) = action["thread"].as_str().filter(|t| !t.is_empty()) {
-                shown["thread"] = json!(thread);
-            }
-            shown
-        })
-        .collect()
+    waiting_rows(actions, false)
 }
 
-/// Pending `ask_user` questions returned alongside `/api/actions/waiting` for personal workbenches,
-/// sanitized through `safe_action` with `home` and `thread` preserved for the Dynamic Island.
+/// Only personal workbenches return questions. Their answer controls stay in the conversation.
 pub fn waiting_questions(actions: &Value) -> Vec<Value> {
+    waiting_rows(actions, true)
+}
+
+fn waiting_rows(actions: &Value, questions: bool) -> Vec<Value> {
     let actions = actions.as_array().map(Vec::as_slice).unwrap_or_default();
     let secrets = known_secrets(actions);
     actions
@@ -816,8 +802,10 @@ pub fn waiting_questions(actions: &Value) -> Vec<Value> {
         .filter(|action| {
             action_snapshot(action).is_some()
                 && action["request"].is_object()
-                && action["connector"] == "question"
-                && action["status"].as_str().is_none_or(|st| st == "pending")
+                && (action["connector"] == "question") == questions
+                // A read-only approval still explains the policy in its conversation.
+                // Only the sidebar filters who has an action to take.
+                && (!questions || action["status"].as_str().is_none_or(|st| st == "pending"))
         })
         .map(|action| {
             let mut shown = safe_action(action, &secrets);

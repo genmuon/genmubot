@@ -318,6 +318,33 @@ fn hiding_the_preferred_model_sends_a_complete_choice_payload_and_clears_prefere
 }
 
 #[test]
+fn a_settings_dropdown_and_its_dialog_keep_the_opaque_theme_when_switching_looks() {
+    use rune::render::{KIND_BACKDROP_BLUR, KIND_EFFECT};
+    let mut s = provider_state();
+    s.glass_colors = vec!["#ff0055".into()];
+    let mut rt = runtime(s, (1180.0, 800.0));
+    rt.clicks(&["provider-toggle-codex", "provider-preferred-codex-trigger"]);
+    for look in ["solid", "clay"] {
+        rt.upd(|s| s.glass_mode = look.into());
+        settle_rt(&mut rt);
+        let dropdown = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("provider-preferred-codex-content"))
+            .unwrap();
+        assert_eq!(dropdown.fill.a, 1.0, "{look}");
+        assert!(
+            !rt.instances
+                .iter()
+                .any(|i| matches!(i.params[1], KIND_EFFECT | KIND_BACKDROP_BLUR)),
+            "{look}"
+        );
+    }
+    rt.tap_key("option0");
+    assert!(rt.no("provider-preferred-codex-content"));
+}
+
+#[test]
 fn preferred_model_offers_only_models_and_shows_the_cli_default_while_none_is_saved() {
     let mut s = provider_state();
     s.put("/providers", json!({"providers":[{"id":"codex","name":"Codex","installed":true,"enabled":true,"signed_in":true,"preferred":null,"hidden":[],"added":[],"models":[
@@ -1007,6 +1034,51 @@ fn question_prompt_without_links_omits_copy_link_button() {
 }
 
 #[test]
+fn switcher_confirms_the_named_tab_without_leaving_the_open_draft() {
+    let mut s = state();
+    s.thread = Some("draft".into());
+    s.pending.insert("alpha".into(), vec!["draft".into()]);
+    s.threads = vec![
+        json!({"id":"saved","title":"Weekly report"}),
+        json!({"id":"archive","archived":true}),
+    ];
+    let mut rt = runtime(s, (1120.0, 780.0));
+    rt.tap_key("chat-side-toggle");
+    rt.clear();
+    rt.tap_key("chat-thread-picker");
+    assert!(rt.no("thread-close-archive") && rt.no("thread-close-draft"));
+    assert!(rt.no("thread-close-saved"));
+    rt.tap_key("thread-actions-saved");
+    rt.tap_key("thread-close-saved");
+    assert_eq!(rt.state.thread.as_deref(), Some("draft"));
+    assert!(rt.has("thread-close-confirm") && rt.state.actions.is_empty());
+    assert!(rt.elements().iter().any(|e| {
+        e.text
+            .as_deref()
+            .is_some_and(|t| t.contains("Weekly report"))
+    }));
+    rt.tap_key("thread-close-cancel");
+    assert!(rt.state.closing_thread.is_none());
+    assert_eq!(rt.state.thread.as_deref(), Some("draft"));
+
+    rt.tap_key("chat-thread-picker");
+    assert!(rt.no("thread-close-saved"));
+    rt.tap_key("thread-actions-saved");
+    rt.tap_key("thread-close-saved");
+    rt.upd(|s| s.threads[0]["archived"] = true.into());
+    rt.tap_key("thread-close-confirm");
+    assert!(rt.state.actions.is_empty());
+    rt.upd(|s| s.threads[0]["archived"] = false.into());
+    rt.tap_key("thread-close-confirm");
+    assert!(matches!(
+        rt.state.actions.pop(),
+        Some(Action::CloseThread { target, confirmed: true })
+            if target.bot == "alpha" && target.thread == "saved"
+    ));
+    assert_eq!(rt.state.thread.as_deref(), Some("draft"));
+}
+
+#[test]
 fn saved_bookmarks_require_confirmation_and_unsent_bookmarks_close_directly() {
     let mut s = state();
     s.threads.push(json!({"id":"saved","title":"已保存"}));
@@ -1223,6 +1295,52 @@ fn a_task_summary_stays_inside_the_reply_column() {
     let [_, _, plan, _] = rect(&rt, "plan-task-1");
     assert!(bubble > 500.0, "the words fill a wide bubble: {bubble}");
     assert!(plan <= bubble + 0.5, "{bubble} {plan}");
+}
+
+#[test]
+fn live_status_follows_growing_messages_without_covering_the_reply() {
+    let mut s = state();
+    s.messages = vec![json!({"role":"user","id":1,"text":"Weekly plan"})];
+    s.thinking = vec![
+        ("first".into(), "alpha".into(), String::new()),
+        ("second".into(), "alpha".into(), String::new()),
+    ];
+    let mut rt = runtime(s, (390.0, 760.0));
+    assert!(rt.has("thinking-first") && rt.has("thinking-second"));
+    let before = rect(&rt, "thinking-second")[1];
+    rt.upd(|s| {
+        s.replace_messages(vec![
+            s.messages[0].clone(),
+            json!({"role":"assistant","id":2, "task_id":"first","streaming":true,
+                   "text":"Review this week’s plan. ".repeat(8)}),
+        ]);
+    });
+    settle_rt(&mut rt);
+    assert!(rt.no("thinking-first") && rt.has("thinking-second"));
+    let status = rect(&rt, "thinking-second");
+    assert!(status[1] > before, "{before} -> {status:?}");
+    assert!(rt.has("message-bubble"));
+    assert!(
+        rt.elements()
+            .iter()
+            .filter(|e| e.key.as_deref() == Some("message-bubble"))
+            .all(|e| e.rect[1] + e.rect[3] <= status[1] + 0.5)
+    );
+    rt.upd(|s| {
+        s.thinking.clear();
+        s.replace_messages(vec![
+            s.messages[0].clone(),
+            s.messages[1].clone(),
+            json!({"role":"assistant","id":3,"task_id":"second","text":"Done"}),
+        ]);
+    });
+    settle_rt(&mut rt);
+    assert!(rt.no("thinking-second"));
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("Done"))
+    );
 }
 
 #[test]

@@ -288,7 +288,7 @@ fn pull(pr: &Value, k: &Kit) -> Option<El> {
     )
 }
 
-pub(super) fn peek(s: &State, k: &Kit, _view: [f32; 2]) -> Option<El> {
+pub(super) fn peek(s: &State, k: &Kit) -> Option<El> {
     if !s.developer || s.panel.is_some() {
         return None;
     }
@@ -353,9 +353,19 @@ pub(super) fn peek(s: &State, k: &Kit, _view: [f32; 2]) -> Option<El> {
         )
         .on_press(move |s: &mut State| {
             dismiss(s);
+            super::sidebar::reveal_chat(s);
             s.select_bot(jump_bot.clone());
         });
-    let mut card = col().w(320.0).padding(6.0).gap(2.0).child(header);
+    // Keep the avatar reachable and let Rune fit the preview alongside it,
+    // including in a narrow desktop window at the user's chosen zoom.
+    let mut card = col()
+        .w(320.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .shrink()
+        .padding(6.0)
+        .gap(2.0)
+        .child(header);
     card = match reply {
         None => card.child(super::loading(k)),
         Some(Err(error)) => card.child(super::notice::danger(k, error.to_string())),
@@ -373,6 +383,8 @@ pub(super) fn peek(s: &State, k: &Kit, _view: [f32; 2]) -> Option<El> {
                     .w_full()
                     .min_w(0.0)
                     .max_h(360.0)
+                    .min_h(0.0)
+                    .shrink()
                     .gap(2.0)
                     .scroll(rune::ScrollSpec {
                         stick_bottom: false,
@@ -400,7 +412,7 @@ pub(super) fn peek(s: &State, k: &Kit, _view: [f32; 2]) -> Option<El> {
                 hover_card(s, &hover_bot, inside);
                 tx.wake_after(Duration::ZERO);
             })
-            .anchored(
+            .anchored_fit(
                 format!("bot-avatar-{bot_id}"),
                 Side::Right,
                 Align::Start,
@@ -478,7 +490,7 @@ mod tests {
                 let mut root = rune::el()
                     .size(800.0, 600.0)
                     .child(rune::el().key("bot-avatar-b1").size(28.0, 28.0));
-                if let Some(card) = peek(s, &k, [800.0, 600.0]) {
+                if let Some(card) = peek(s, &k) {
                     root = root.child(card);
                 }
                 root

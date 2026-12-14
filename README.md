@@ -14,7 +14,7 @@
 
 <br />
 
-<img src="docs/assets/readme/hero-en.webp" alt="Genmubot — Native Rust multi-engine AI workbench with GitHub PR widget and Dynamic Island" width="100%" />
+<img src="docs/assets/readme/hero-en.webp" alt="Genmubot with the Bot list and GitHub pull requests on the left, chat in the middle, and the selected Bot’s conversation picker on the right" width="100%" />
 
 </div>
 
@@ -44,18 +44,13 @@ Quit other editions first. The default profile (`~/.genmubot-rune`) and port (44
 
 <table>
   <tr>
-    <td width="50%" align="center">
-      <img src="docs/assets/readme/card-island-en.webp" alt="Dynamic Island — Pick options and approve actions without leaving your app" width="100%" />
-    </td>
-    <td width="50%" align="center">
+    <td width="33%" align="center">
       <img src="docs/assets/readme/card-widgets-en.webp" alt="Sandboxed QuickJS Native Widgets and Built-in IMAP/POP3 Mail Client" width="100%" />
     </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center">
+    <td width="33%" align="center">
       <img src="docs/assets/readme/card-space-en.webp" alt="Human + Bot CRDT Co-Edited Docs and Tables" width="100%" />
     </td>
-    <td width="50%" align="center">
+    <td width="33%" align="center">
       <img src="docs/assets/readme/card-connectors-en.webp" alt="Connectors, MCP, and Zero-Friction AI Migration" width="100%" />
     </td>
   </tr>
@@ -65,7 +60,7 @@ Quit other editions first. The default profile (`~/.genmubot-rune`) and port (44
 
 - **Native Rust & [Rune](https://github.com/anomalyco/rune) Desktop UI (`client-rune/`)** — GPU-accelerated native macOS, Windows, and Linux client built on [Rune](https://github.com/anomalyco/rune) with zero Electron bloat, liquid-glass rendering, spring motion, and a low memory footprint. (On macOS and Windows, the OS WebView is only loaded on demand for rich HTML mail and document previews; on Linux previews open in your external app.)
 - **Multi-Engine Bot Workbench** — Run long-lived bots via Codex, Claude Code, OpenCode, Antigravity, Grok Build, or the built-in direct HTTP API bridge (OpenAI, Anthropic, Google Gemini). Native session resume, mid-run steering, per-bot private workspaces, persistent `MEMORY.md`, `skills/`, routines, and global search.
-- **Interactive Dynamic Island & Tiered Access / Approvals** — Local-first personal workbench with per-bot access tiers (`Read-only`, `Workspace`, `Full`; new owner-created bots default to `Full` on macOS/Linux for smooth local workflows and can be narrowed at any time, while bots installed from the market start in `Workspace` with no connectors). Pick options (`ask_user`) or approve connector actions right from the Dynamic Island; high-risk operations (SSH deploy, mail send, computer use, destructive GitHub writes) require review in the main window. See [docs/security.md](docs/security.md) for the exact trust model and sandbox boundaries.
+- **Bot access and approvals** — Each Bot has its own access level (`Read-only`, `Workspace`, `Full`). On macOS and Linux, Bots you create start with `Full`. You can reduce access at any time. Bots installed from the market start in `Workspace` with no connectors. Find pending questions and approvals under **Needs you** in the Bot sidebar. Open a question to reply in its original chat. Review high-risk actions such as SSH deployments, sending mail, computer use and destructive GitHub writes in the main window. See [docs/security.md](docs/security.md) for the exact trust model and sandbox boundaries.
 - **Zero-Friction AI Migration** — Migrate from ChatGPT, Claude, Gemini, DeepSeek, or local CLI tools right inside *Create new Bot → Migrate from another AI*:
   1. **Paste Memory** (one-click export prompt to summarize your context from any AI)
   2. **Import Files** (ChatGPT & Claude official `.zip` / `conversations.json` / `memories.json`, `CLAUDE.md`, `AGENTS.md`, `.cursorrules`, and open migration JSON)
