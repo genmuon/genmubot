@@ -279,10 +279,6 @@ pub async fn patch(State(a): State<App>, Json(changes): Json<Value>) -> ApiResul
     if let Some(language) = changes.remove("language") {
         settings::set_language(&transaction, language.as_str().unwrap())?;
     }
-    // Glass edits from a client without a preset picker still select its custom colours.
-    if changes.contains_key("glassColors") && !changes.contains_key("flowPalette") {
-        preferences.as_object_mut().unwrap().remove("flowPalette");
-    }
     let changed_json = !changes.is_empty();
     preferences.as_object_mut().unwrap().extend(changes);
     validate(&preferences)?;
@@ -348,38 +344,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn flow_presets_keep_the_old_preference_shape_and_custom_colours() {
+    async fn glass_only_and_button_only_patches_preserve_each_other() {
         let a = fixture();
-        for id in ["auto", "teal", "mulberry", "olive", "ocean", "custom"] {
-            let reply = patch(
-                State(a.clone()),
-                Json(json!({"flowPalette":id,"glassColors":["#609090"]})),
-            )
-            .await
-            .unwrap()
-            .0;
-            assert_eq!(reply["flowPalette"], id);
-            assert_eq!(
-                reply["preferences"],
-                json!({"language":"zh","glassColors":["#609090"]})
-            );
+        let mut glass = Value::Null;
+        for id in ["teal", "mulberry", "olive", "ocean"] {
+            let buttons = patch(State(a.clone()), Json(json!({"flowPalette":id})))
+                .await
+                .unwrap()
+                .0;
+            assert_eq!(buttons["flowPalette"], id);
+            assert!(buttons["preferences"].get("flowPalette").is_none());
+            assert_eq!(buttons["preferences"]["glassColors"], glass);
+            for colours in [json!(["#609090"]), json!([]), json!(["#abcd01", "#234567"])] {
+                let reply = patch(State(a.clone()), Json(json!({"glassColors":colours})))
+                    .await
+                    .unwrap()
+                    .0;
+                assert_eq!(reply["flowPalette"], id);
+                assert_eq!(reply["preferences"]["glassColors"], colours);
+                glass = colours;
+            }
         }
         assert!(
             patch(State(a.clone()), Json(json!({"flowPalette":"invalid"})))
                 .await
                 .is_err()
         );
-        let changed = patch(State(a.clone()), Json(json!({"themeMode":"dark"})))
-            .await
-            .unwrap()
-            .0;
-        assert_eq!(changed["flowPalette"], "custom");
-        let legacy = patch(State(a.clone()), Json(json!({"glassColors":["#dddddd"]})))
-            .await
-            .unwrap()
-            .0;
-        assert_eq!(legacy["flowPalette"], "auto");
-        assert_eq!(legacy["preferences"]["glassColors"], json!(["#dddddd"]));
+        let saved = read(State(a), HeaderMap::new()).await.unwrap().0;
+        assert_eq!(saved["flowPalette"], "ocean");
+        assert_eq!(saved["preferences"]["glassColors"], glass);
     }
 
     #[tokio::test]

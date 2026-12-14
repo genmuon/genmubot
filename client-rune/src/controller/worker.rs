@@ -4906,11 +4906,15 @@ fn stage_preferences(
 ) {
     if baseline.is_none() {
         let mut initial = genmubot_client_core::workbench_preferences(&value);
-        // The first frame can already contain a palette picked before sign-in.
-        // Compare only that selection with the primary, keeping other defaults local.
+        // The first frame has already restored the primary's values and applied explicit
+        // choices made in setup. Compare the two colour settings independently.
         if let Some(palette) = shared.get("flowPalette") {
             initial["flowPalette"] = palette.clone();
         }
+        initial["glassColors"] = shared
+            .get("glassColors")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
         *baseline = Some(initial);
     }
     *pending = Some((session, value, now));
@@ -5012,8 +5016,6 @@ fn save_preferences(
         });
         if shared.get("flowPalette").is_none() {
             changes.remove("flowPalette");
-        } else if changes.contains_key("glassColors") {
-            changes.insert("flowPalette".into(), current["flowPalette"].clone());
         }
     }
     if delta.as_object().is_some_and(|delta| !delta.is_empty()) {

@@ -512,6 +512,8 @@ pub struct Onboarding {
     pub language_first: bool,
     /// A deliberate first-screen pick survives connecting or restarting the primary.
     pub(crate) first_palette: Option<&'static str>,
+    /// Only a deliberate edit in the optional appearance step replaces the workbench glass.
+    pub(crate) glass_edited: bool,
 }
 
 #[derive(Default)]
@@ -985,6 +987,7 @@ impl Onboarding {
             relogin_email: self.relogin_email.take(),
             language_first: self.language_first,
             first_palette: self.first_palette,
+            glass_edited: self.glass_edited,
             ..Self::desktop()
         };
         match result {
@@ -2467,6 +2470,9 @@ fn language_card(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             },
         ));
     }
+    let button_label = tr("按键颜色");
+    let label_font = crate::theme::font(k, 15.0, 500.0);
+    let label_width = rune::text::measure(&button_label, &[], label_font, None).0;
     let field = row()
         .key("onboarding-language-trigger")
         .role("combobox")
@@ -2545,20 +2551,21 @@ fn language_card(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                         .w_full()
                         .min_h(44.0)
                         .px(12.0)
+                        .py(6.0)
                         .gap(8.0)
                         .center_y()
+                        .flex_wrap()
                         .child(
                             icon(&crate::view::panels::icons::PALETTE, 16.0).color(k.c.text_muted),
                         )
                         .child(
-                            text(tr("配色"))
-                                .font(crate::theme::font(k, 15.0, 500.0))
+                            text(button_label)
+                                .font(label_font)
                                 .color(k.c.text_base)
                                 .grow(1.0)
-                                .min_w(0.0)
-                                .wrap(),
+                                .min_w(label_width),
                         )
-                        .child(crate::view::panels::appearance::palette_bar(s, k, false)),
+                        .child(crate::view::panels::appearance::palette_bar(s, k)),
                 ),
         )
         .child(primary(
@@ -7022,6 +7029,7 @@ mod tests {
         use rune::{Env, Runtime};
         let state = State {
             fixture: true,
+            flow_palette: "olive".into(),
             onboarding: Onboarding {
                 session: Some(7),
                 phase: Phase::Look,
@@ -7052,12 +7060,30 @@ mod tests {
         assert!(rt.find("theme-dark").is_some());
         assert!(rt.find("glass-tint").is_some());
 
-        // The first screen is the only place in setup that offers a Flow palette.
+        // Only the first screen sets the button colour. The glass is still editable here.
         assert!(rt.find("flow-palette").is_none());
-        assert!(rt.find("swatches-flow-0").is_none());
+        assert!(rt.find("swatches-flow-0").is_some());
+        assert!(rt.find("swatches-flow-1").is_some());
         press(&mut rt, "theme-dark");
         assert_eq!(rt.state.theme_mode, "dark");
         assert!(rt.state.dark);
+
+        press(&mut rt, "swatch-flow-0-#4c93c9");
+        press(&mut rt, "swatch-flow-1-#c23b3b");
+        assert_eq!(rt.state.glass_colors, ["#4c93c9", "#c23b3b"]);
+        assert!(rt.state.onboarding.glass_edited);
+        assert_eq!(rt.state.flow_palette, "olive");
+        press(&mut rt, "colour-picker-flow-0");
+        rt.update(|s, _| {
+            s.edits
+                .get_mut("custom-flow-0")
+                .unwrap()
+                .replace_text("#1A2B3C")
+        });
+        rt.frame(0.0);
+        press(&mut rt, "apply-custom-flow-0");
+        assert_eq!(rt.state.glass_colors, ["#1a2b3c", "#c23b3b"]);
+        assert_eq!(rt.state.flow_palette, "olive");
 
         // Glass transparency slider responds immediately.
         let before_tint = rt.state.glass_tint;

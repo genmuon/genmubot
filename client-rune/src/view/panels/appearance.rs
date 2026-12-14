@@ -56,10 +56,10 @@ fn bar_buttons(s: &State, k: &Kit) -> El {
     group(k).key("appearance-bar-buttons").child(picks)
 }
 
-/// The first screen offers just the presets. Settings can also reopen the glass editors.
-pub(crate) fn palette_bar(s: &State, k: &Kit, with_custom: bool) -> El {
-    let selected = crate::theme::flow_palette(s).map(|p| p.id);
-    let mut bar = choices(k, "flow-palette", "配色");
+/// The same button colours on the welcome screen and in Flow settings.
+pub(crate) fn palette_bar(s: &State, k: &Kit) -> El {
+    let selected = crate::theme::button_palette(s).id;
+    let mut bar = choices(k, "flow-palette", "按键颜色");
     for palette in crate::theme::FLOW_PALETTES {
         let id = palette.id;
         bar = bar.child(crate::view::tabs::swatch(
@@ -67,24 +67,13 @@ pub(crate) fn palette_bar(s: &State, k: &Kit, with_custom: bool) -> El {
             &format!("palette-{id}"),
             &tr(palette.name),
             palette.swatch(k.dark),
-            selected == Some(id),
+            selected == id,
             move |s| {
-                close_colour_card(s);
                 s.flow_palette = id.into();
                 if s.onboarding.language_first {
                     s.onboarding.first_palette = Some(id);
                 }
             },
-        ));
-    }
-    if with_custom {
-        bar = bar.child(choice(
-            k,
-            "palette-custom",
-            &tr("自定义"),
-            selected.is_none(),
-            false,
-            |s| s.flow_palette = "custom".into(),
         ));
     }
     bar
@@ -148,31 +137,28 @@ pub(crate) fn colour_controls(s: &State, k: &Kit, compact: bool, show_palette: b
             if show_palette {
                 colours = colours
                     .child(
-                        setting_row("配色", palette_bar(s, k, true), k)
-                            .key("appearance-palette-row"),
+                        setting_row("按键颜色", palette_bar(s, k), k).key("appearance-palette-row"),
                     )
                     .child(divider(k).key("appearance-palette-div"));
-                if crate::theme::flow_palette(s).is_none() {
-                    colours = colours
-                        .child(swatches(s, k, "flow-0", compact))
-                        .child(divider(k).key("appearance-flow-div-1"))
-                        .child(swatches(s, k, "flow-1", compact))
-                        .child(divider(k).key("appearance-flow-div-2"));
-                }
             }
-            colours = colours.child(
-                slider(
-                    k,
-                    "glass-tint",
-                    "玻璃透明度",
-                    s.glass_tint,
-                    0.0..=100.0,
-                    5.0,
-                    compact,
-                    |s| &mut s.glass_tint,
-                )
-                .key("appearance-glass-tint-row"),
-            );
+            colours = colours
+                .child(swatches(s, k, "flow-0", compact))
+                .child(divider(k).key("appearance-flow-div-1"))
+                .child(swatches(s, k, "flow-1", compact))
+                .child(divider(k).key("appearance-flow-div-2"))
+                .child(
+                    slider(
+                        k,
+                        "glass-tint",
+                        "玻璃透明度",
+                        s.glass_tint,
+                        0.0..=100.0,
+                        5.0,
+                        compact,
+                        |s| &mut s.glass_tint,
+                    )
+                    .key("appearance-glass-tint-row"),
+                );
         }
     }
     colours
@@ -275,8 +261,8 @@ pub fn clay_ink(hue: &str) -> Option<&'static str> {
 }
 
 fn choose_swatch(s: &mut State, slot: &str, colour: &str) {
-    if matches!(slot, "flow-0" | "flow-1") {
-        s.flow_palette = "custom".into();
+    if s.onboarding.active() && matches!(slot, "flow-0" | "flow-1") {
+        s.onboarding.glass_edited = true;
     }
     match slot {
         "solid" => s.glass_solid = colour.to_owned(),
@@ -894,7 +880,6 @@ mod tests {
             Env::new(false, 1.0),
         );
         rt.frame(0.0);
-        tap(&mut rt, "palette-custom");
         tap(&mut rt, "colour-picker-flow-0");
         assert!(rt.find("colour-card").is_some());
         tap(&mut rt, "colour-card-scrim");
@@ -910,7 +895,6 @@ mod tests {
             Env::new(false, 1.0),
         );
         rt.frame(0.0);
-        tap(&mut rt, "palette-custom");
         tap(&mut rt, "colour-picker-flow-0");
         assert_eq!(rt.state.edits["custom-flow-0"].text, "#3a4fd1");
         rt.update(|s, _| {
@@ -936,7 +920,6 @@ mod tests {
             Env::new(false, 1.0),
         );
         rt.frame(0.0);
-        tap(&mut rt, "palette-custom");
         tap(&mut rt, "swatch-flow-0-#4c93c9");
         tap(&mut rt, "swatch-flow-1-#c23b3b");
         assert_eq!(rt.state.glass_colors, ["#4c93c9", "#c23b3b"]);
@@ -948,27 +931,37 @@ mod tests {
     }
 
     #[test]
-    fn presets_restore_the_plain_ground_without_losing_existing_glass_edits() {
-        let s = State {
-            glass_colors: vec!["#4c93c9".into(), "#c23b3b".into()],
-            ..State::default()
-        };
-        let saved = crate::theme::flow_light(&s).unwrap();
-        let mut rt = Runtime::new(s, view, (820.0, 1500.0), Env::new(false, 1.0));
+    fn flow_buttons_and_both_glass_colours_can_be_changed_independently() {
+        let mut rt = Runtime::new(
+            State::default(),
+            view,
+            (820.0, 1500.0),
+            Env::new(false, 1.0),
+        );
         rt.frame(0.0);
-        assert!(rt.find("swatches-flow-1").is_some());
+        assert!(rt.find("palette-custom").is_none());
         for p in crate::theme::FLOW_PALETTES {
             tap(&mut rt, &format!("palette-{}", p.id));
-            assert!(rt.find("swatches-flow-0").is_none());
-            assert!(crate::theme::flow_light(&rt.state).is_none());
-            for dark in [true, false] {
-                let k = crate::theme::with_system(&rt.state, dark);
-                assert_eq!(k.c.bg_accent, p.swatch(dark));
-                assert_eq!(
-                    crate::theme::sheet(&rt.state, &k),
-                    crate::theme::sheet(&State::default(), &k)
-                );
+            assert!(rt.find("swatches-flow-0").is_some());
+            assert!(rt.find("swatches-flow-1").is_some());
+            tap(&mut rt, "swatch-flow-0-#4c93c9");
+            tap(&mut rt, "swatch-flow-1-#c23b3b");
+            assert_eq!(rt.state.flow_palette, p.id);
+            let light = crate::theme::flow_light(&rt.state).unwrap();
+            for next in crate::theme::FLOW_PALETTES {
+                tap(&mut rt, &format!("palette-{}", next.id));
+                assert_eq!(rt.state.glass_colors, ["#4c93c9", "#c23b3b"]);
+                assert_eq!(crate::theme::flow_light(&rt.state), Some(light));
+                for dark in [false, true] {
+                    assert_eq!(
+                        crate::theme::with_system(&rt.state, dark).c.bg_accent,
+                        next.swatch(dark)
+                    );
+                }
             }
+            tap(&mut rt, "swatch-flow-0-blank");
+            assert!(rt.state.glass_colors.is_empty());
+            assert_eq!(rt.state.flow_palette, "ocean");
         }
         for mode in ["solid", "clay"] {
             tap(&mut rt, &format!("glass-mode-{mode}"));
@@ -976,8 +969,6 @@ mod tests {
         }
         tap(&mut rt, "glass-mode-flow");
         assert_eq!(rt.state.flow_palette, "ocean");
-        tap(&mut rt, "palette-custom");
-        assert_eq!(crate::theme::flow_light(&rt.state), Some(saved));
         assert!(rt.find("swatches-flow-0").is_some());
     }
 

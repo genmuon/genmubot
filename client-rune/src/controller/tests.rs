@@ -4851,24 +4851,39 @@ fn cold_start_snapshot_dismisses_and_clears_disk_on_interactive_login_or_sign_ou
 }
 
 #[test]
-fn setup_preserves_existing_glass_colours_and_only_replaces_a_picked_palette() {
-    for (picked, setup) in [(false, true), (true, true), (false, false), (true, false)] {
-        let (mut state, _, events) = connected();
-        state.bridge.as_mut().unwrap().carry_setup_preferences = setup;
-        state.flow_palette = "ocean".into();
-        state.onboarding.first_palette = picked.then_some("ocean");
-        events
-            .send(restored_preferences(
-                0,
-                json!({
-                    "flowPalette":"custom","glassColors":["#609090","#abcd01"]
-                }),
-            ))
-            .unwrap();
-        poll_once(&mut state);
-        assert_eq!(state.flow_palette, if picked { "ocean" } else { "custom" });
-        assert_eq!(state.glass_colors, ["#609090", "#abcd01"]);
-        assert_eq!(crate::theme::flow_light(&state).is_some(), !picked);
+fn setup_only_replaces_the_colours_explicitly_picked_on_this_device() {
+    for setup in [true, false] {
+        for pick_buttons in [false, true] {
+            for pick_glass in [false, true] {
+                let (mut state, _, events) = connected();
+                state.bridge.as_mut().unwrap().carry_setup_preferences = setup;
+                state.flow_palette = "ocean".into();
+                state.glass_colors = vec!["#112233".into()];
+                state.onboarding.first_palette = pick_buttons.then_some("ocean");
+                state.onboarding.glass_edited = pick_glass;
+                events
+                    .send(restored_preferences(
+                        0,
+                        json!({
+                            "flowPalette":"olive","glassColors":["#609090","#abcd01"]
+                        }),
+                    ))
+                    .unwrap();
+                poll_once(&mut state);
+                assert_eq!(
+                    state.flow_palette,
+                    if pick_buttons { "ocean" } else { "olive" }
+                );
+                if pick_glass {
+                    assert_eq!(state.glass_colors, ["#112233"]);
+                } else {
+                    assert_eq!(state.glass_colors, ["#609090", "#abcd01"]);
+                }
+                assert!(crate::theme::flow_light(&state).is_some());
+                assert!(state.onboarding.first_palette.is_none());
+                assert!(!state.onboarding.glass_edited);
+            }
+        }
     }
 }
 
@@ -4878,6 +4893,7 @@ fn onboarding_setup_preferences_survive_initial_empty_preferences_load() {
     state.glass_mode = "flow".into();
     state.flow_palette = "mulberry".into();
     state.onboarding.first_palette = Some("mulberry");
+    state.onboarding.glass_edited = true;
     state.theme_mode = "dark".into();
     state.dark = true;
     state.glass_colors = vec!["#1a2b3c".into(), "#c23b3b".into()];

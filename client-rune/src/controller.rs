@@ -1530,12 +1530,12 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             if let Some(palette) = state.onboarding.first_palette.take() {
                 value["flowPalette"] = json!(palette);
             }
+            if std::mem::take(&mut state.onboarding.glass_edited) {
+                value["glassColors"] = json!(state.glass_colors);
+            }
             if std::mem::take(&mut bridge.carry_setup_preferences) {
                 let current = saved(state);
                 if let Some(target) = value.as_object_mut() {
-                    target
-                        .entry("glassColors")
-                        .or_insert_with(|| current["glassColors"].clone());
                     for key in [
                         "theme",
                         "themeMode",

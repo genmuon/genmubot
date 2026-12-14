@@ -1998,12 +1998,15 @@ fn first_frame_palette_edits_reach_the_primary_but_legacy_servers_keep_their_key
         }
         let script = scripted(&owner, responses);
         let mut ctx = PrefsCtx::new(owner.api.clone(), owner.api.desktop_preferences().unwrap());
-        let state = crate::model::State {
-            flow_palette: "ocean".into(),
-            // A first-run preset must never upload an unrelated local glass colour.
+        let mut state = crate::model::State {
             glass_colors: vec!["#112233".into()],
             ..Default::default()
         };
+        // Restore the primary before the first save, just as an untouched glass row does.
+        let mut restored = ctx.shared.clone();
+        restored["flowPalette"] = json!("ocean");
+        super::super::apply_preferences(&mut state, session, restored);
+        assert_eq!(state.glass_colors, ["#609090"]);
         let mut pending = None;
         stage_preferences(
             &mut pending,
@@ -2024,6 +2027,43 @@ fn first_frame_palette_edits_reach_the_primary_but_legacy_servers_keep_their_key
         }
         assert_eq!(ctx.reload().local_flow_palette(&scope), Some("ocean"));
     }
+}
+
+#[test]
+fn glass_edits_never_send_the_cached_button_choice() {
+    let owner = Owner::new();
+    let session = owner.api.session().unwrap();
+    let scope = pref_scope("owner", "mac");
+    let mut state = crate::model::State {
+        flow_palette: "olive".into(),
+        ..Default::default()
+    };
+    let mut ctx = PrefsCtx::new(
+        owner.api.clone(),
+        genmubot_client_core::workbench_preferences(&super::super::saved(&state)),
+    );
+    // Another device has changed the button colour since this frame was loaded.
+    let reply =
+        json!({"preferences":{"glassColors":["#112233","#609090"]},"flowPalette":"mulberry"});
+    let script = scripted(&owner, vec![(200, reply)]);
+    state.glass_colors = vec!["#112233".into(), "#609090".into()];
+    let mut pending = None;
+    stage_preferences(
+        &mut pending,
+        &mut ctx.baseline,
+        &ctx.shared,
+        session,
+        super::super::saved(&state),
+        Instant::now(),
+    );
+    let (_, value, _) = pending.unwrap();
+    ctx.save(session, &scope, value).unwrap();
+    let requests = script.join().unwrap();
+    assert_eq!(
+        requests[0].body,
+        json!({"glassColors":["#112233","#609090"]})
+    );
+    assert_eq!(ctx.shared["flowPalette"], "mulberry");
 }
 
 #[test]
