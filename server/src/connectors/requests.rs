@@ -850,14 +850,13 @@ impl Hub {
             .rest_scoped(c, request, &token, timeout, installation, github_query)
             .await?;
         // A 401 from the selected installation list or the actual request gets one refresh.
+        let expected_token = (team_github || directory.is_some()).then_some(token.as_str());
         if response
             .as_ref()
             .is_none_or(|response| response.status() == 401)
-            && self.expire(c, team_github.then_some(token.as_str()))
+            && self.expire(c, expected_token)
         {
-            token = self
-                .token_from(a, c, team_github.then_some(token.as_str()))
-                .await?;
+            token = self.token_from(a, c, expected_token).await?;
             response = self
                 .rest_scoped(c, request, &token, timeout, installation, github_query)
                 .await?;
@@ -866,9 +865,13 @@ impl Hub {
             .as_ref()
             .is_none_or(|response| response.status() == 401)
         {
-            let expected = installation
-                .map(|id| self.team_github_entry(&token, id))
-                .transpose()?;
+            let expected = if let Some(id) = installation {
+                Some(self.team_github_entry(&token, id)?)
+            } else if directory.is_some() {
+                Some(self.github_grant(&token).ok_or("授权会话已经改变。")?)
+            } else {
+                None
+            };
             self.lost(
                 c,
                 &unauthorized(c),

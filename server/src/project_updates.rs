@@ -1327,6 +1327,83 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn a_late_widget_401_only_invalidates_the_connection_that_was_read() {
+        use axum::{http::StatusCode, routing, Router};
+
+        for (replace, refreshable) in [(false, false), (true, false), (true, true)] {
+            let a = crate::solo_app();
+            let hub = a.connectors.clone();
+            hub.store
+                .update("github", |entry| {
+                    entry
+                        .fields
+                        .insert("access_token".into(), "original".into());
+                    entry.fields.insert("expires_at".into(), "0".into());
+                    entry.verified_at = Some("verified".into());
+                })
+                .unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            *hub.test_base.lock().unwrap() =
+                Some(format!("http://{}", listener.local_addr().unwrap()));
+            let upstream = Router::new()
+                .route(
+                    "/user/installations",
+                    routing::get(|| async {
+                        Json(json!({"total_count":1, "installations":[{"id":7}]}))
+                    }),
+                )
+                .route(
+                    "/user/installations/7/repositories",
+                    routing::get(|| async {
+                        Json(json!({"total_count":1, "repositories":[{"full_name":"org/app"}]}))
+                    }),
+                )
+                .route(
+                    "/graphql",
+                    routing::post(move || async move {
+                        if replace {
+                            hub.store
+                                .update("github", |entry| {
+                                    entry
+                                        .fields
+                                        .insert("access_token".into(), "replacement".into());
+                                    if refreshable {
+                                        entry
+                                            .fields
+                                            .insert("refresh_token".into(), "fixture".into());
+                                    }
+                                })
+                                .unwrap();
+                        }
+                        StatusCode::UNAUTHORIZED
+                    }),
+                );
+            let server =
+                tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+            let Json(feed) = get(
+                State(a.clone()),
+                HeaderMap::new(),
+                Query(Selection {
+                    repos: "org/app".into(),
+                    count: None,
+                }),
+            )
+            .await
+            .unwrap();
+            server.abort();
+            assert_eq!(feed["projects"][0]["status"], "unavailable");
+            let saved = a.connectors.store.get("github").unwrap();
+            assert_eq!(
+                saved.fields["access_token"],
+                if replace { "replacement" } else { "original" }
+            );
+            assert_eq!(saved.fields["expires_at"], "0");
+            assert_eq!(saved.verified_at.is_some(), replace);
+            assert_eq!(saved.error.is_none(), replace);
+        }
+    }
+
+    #[tokio::test]
     async fn github_widget_picker_and_feed_share_one_live_directory_per_refresh() {
         use crate::hooks::*;
         use std::io::Write;
