@@ -1703,7 +1703,7 @@ fn bot_row(s: &State, bot: &Value, k: &Kit, draggable: bool) -> El {
                 .child(
                     text(subtitle)
                         .font(font(k, 12.0, 400.0).lh(line(k, 16.8)))
-                        .color(k.c.text_muted)
+                        .color(crate::theme::row_caption(s, k, selected))
                         .max_lines(1),
                 ),
         )

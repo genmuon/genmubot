@@ -1,4 +1,4 @@
-//! Iris colours shared with the existing workbench's design tokens.
+//! Colours shared by the workbench and first-run setup.
 use rune::{Color, El, TextStyle, el};
 use rune_kit::Kit;
 
@@ -45,8 +45,7 @@ fn c(value: &str) -> Color {
     parse(value).expect("static palette colour")
 }
 
-/// The house palette (UI spec, Colour): ten ramps, each role one step of one of them. Only the
-/// steps the client draws with are here; the spec lists every step.
+/// The house palette (UI spec, Colour). Each role picks a step from a colour ramp.
 pub mod palette {
     /// Canvas: the page, light.
     pub const PAPER_50: &str = "#F3F1EC";
@@ -64,7 +63,14 @@ pub mod palette {
     pub const GRAPHITE_600: &str = "#6D6C68";
     pub const GRAPHITE_400: &str = "#A2A19F";
     pub const GRAPHITE_300: &str = "#BEBDBB";
-    /// Primary.
+    /// Default controls and labels on the neutral Flow background.
+    pub const ORANGE_200: &str = "#FFDDBC";
+    pub const ORANGE_400: &str = "#F5A367";
+    pub const ORANGE_500: &str = "#D67B34";
+    pub const ORANGE_600: &str = "#B55314";
+    pub const ORANGE_650: &str = "#AC4C0F";
+    pub const ORANGE_700: &str = "#7C390C";
+    /// Indigo preset and chart colours.
     pub const INDIGO_300: &str = "#A4BBFF";
     pub const INDIGO_400: &str = "#7E9AFE";
     pub const INDIGO_500: &str = "#5B78FA";
@@ -235,6 +241,15 @@ pub fn chosen_fill(k: &Kit) -> Color {
         return k.c.text_base.alpha(if k.dark { 0.16 } else { 0.10 });
     }
     k.c.bg_accent.alpha(0.24)
+}
+
+/// On the default selection wash the usual muted ink loses contrast.
+pub(crate) fn row_caption(s: &crate::model::State, k: &Kit, selected: bool) -> Color {
+    if selected && uses_glass(s) && s.glass_colors.is_empty() {
+        k.c.text_accent
+    } else {
+        k.c.text_muted
+    }
 }
 
 /// A surface the accent marks without choosing it (a badge, a plan, a highlighted card): `under`
@@ -829,18 +844,19 @@ impl Button {
     }
 }
 
-/// flow.css --flow-base on a primary key: the accent with 20% of --ui-accent-shade (black under a
-/// dark accent, white over a light one); clay keeps its ink. Hover is brightness(1.08).
+/// Use a dedicated action colour as-is. A single custom accent keeps its 20% shade,
+/// except in Clay where the unshaded ink is part of the preset.
 pub fn primary_fill(k: &Kit) -> Color {
-    if is_clay(k) {
-        return k.c.bg_accent;
+    let base = k.c.bg_icon_button_contrast;
+    if base != k.c.bg_accent || is_clay(k) {
+        return base;
     }
-    let shade = if k.c.bg_accent.luminance() < 0.33 {
+    let shade = if base.luminance() < 0.33 {
         Color::BLACK
     } else {
         Color::WHITE
     };
-    mix_oklab(k.c.bg_accent, shade, 0.2)
+    mix_oklab(base, shade, 0.2)
 }
 
 /// flow.css: a faint white band drifts across a primary key, one tile a loop (9s).
@@ -989,13 +1005,14 @@ pub fn kit(dark: bool) -> Kit {
     k.c.icon_base = k.c.text_base;
     k.c.icon_muted = k.c.text_muted;
     k.c.icon_faint = k.c.text_faint;
-    let iris = if dark { c(INDIGO_500) } else { c(INDIGO_600) };
-    accent(
-        &mut k,
-        iris,
-        if dark { c(INDIGO_300) } else { c(INDIGO_700) },
-        Color::WHITE,
-    );
+    if dark {
+        // The track needs contrast against a white thumb, the button against dark text.
+        accent(&mut k, c(ORANGE_500), c(ORANGE_200), c(GRAPHITE_900));
+        k.c.bg_icon_button_contrast = c(ORANGE_400);
+    } else {
+        accent(&mut k, c(ORANGE_600), c(ORANGE_700), Color::WHITE);
+        k.c.bg_icon_button_contrast = c(ORANGE_650);
+    }
     for (kind, slot) in [
         (Kind::Success, &mut k.c.success),
         (Kind::Warning, &mut k.c.warning),
@@ -1013,8 +1030,8 @@ pub fn kit(dark: bool) -> Kit {
     k.c.border_base = c(ink).alpha(if dark { 0.13 } else { 0.09 });
     k.c.border_muted = k.c.border_base;
     k.c.border_weak = k.c.border_base;
-    k.c.hover = iris.alpha(if dark { 0.17 } else { 0.07 });
-    k.c.pressed = iris.alpha(0.14);
+    k.c.hover = k.c.bg_accent.alpha(if dark { 0.17 } else { 0.07 });
+    k.c.pressed = k.c.bg_accent.alpha(0.14);
     k.ty.ui = TextStyle::new(14.0, 400.0).lh(21.0);
     k.ty.ui_compact = TextStyle::new(13.0, 400.0).lh(18.0);
     k
@@ -1327,8 +1344,13 @@ pub fn with_system(s: &crate::model::State, system_dark: bool) -> Kit {
         k.c.std_text = ink;
         k.c.icon_base = ink;
         k.c.text_weak = tint(k.c.text_weak, 0.08);
-        k.c.text_muted = tint(k.c.text_muted, 0.08);
-        k.c.text_faint = tint(k.c.text_faint, 0.08);
+        let muted = if k.dark && s.glass_colors.is_empty() {
+            mix_oklab(k.c.text_muted, ink, 0.15)
+        } else {
+            k.c.text_muted
+        };
+        k.c.text_muted = tint(muted, 0.08);
+        k.c.text_faint = k.c.text_muted;
         k.c.icon_muted = k.c.text_muted;
         k.c.icon_faint = k.c.text_faint;
     }
@@ -1925,6 +1947,52 @@ mod tests {
         assert_eq!(mixed, mix_srgb(a, b, 0.5));
     }
 
+    #[test]
+    fn default_flow_keeps_actions_and_selected_labels_legible_in_both_appearances() {
+        for mode in ["system", "light", "dark"] {
+            for system_dark in [false, true] {
+                let s = State {
+                    theme_mode: mode.into(),
+                    ..State::default()
+                };
+                let k = with_system(&s, system_dark);
+                assert_eq!(k.dark, mode == "dark" || (mode == "system" && system_dark));
+                let c = &k.c;
+                let button = primary_fill(&k);
+                let check = |name: &str, fg, bg, floor| {
+                    let ratio = contrast(fg, bg);
+                    assert!(ratio >= floor, "{name} (dark={}): {ratio}", k.dark);
+                };
+                check("accent", c.submit_fg, c.bg_accent, 4.5);
+                check("switch thumb", Color::WHITE, c.bg_accent, 3.0);
+                check("slider mark", c.knob_on, c.bg_accent, 3.0);
+                check("submit", c.submit_fg, button, 4.5);
+                check(
+                    "submit hover",
+                    c.submit_fg,
+                    mix_oklab(button, Color::WHITE, 0.08),
+                    4.5,
+                );
+                let amount = chosen_fill(&k).a;
+                for bg in [c.page, sheet(&s, &k)] {
+                    check("body", c.text_base, bg, 4.5);
+                    check("secondary", row_caption(&s, &k, false), bg, 4.5);
+                    check("focus", c.border_focus, bg, 3.0);
+                    check("button", button, bg, 3.0);
+                    // The native render targets can blend a translucent row in either colour space.
+                    for selected in [
+                        bg.mix(c.bg_accent, amount),
+                        mix_srgb(bg, c.bg_accent, amount),
+                    ] {
+                        check("selected title", c.text_base, selected, 4.5);
+                        check("selected label", c.text_accent, selected, 4.5);
+                        check("selected preview", row_caption(&s, &k, true), selected, 4.5);
+                    }
+                }
+            }
+        }
+    }
+
     fn material_view(s: &State, _: &mut Cx<State>) -> El {
         let k = with_system(s, false);
         col()
@@ -2138,6 +2206,21 @@ mod tests {
                 .iter()
                 .any(|i| i.params[1] == rune::render::KIND_EFFECT)
         );
+    }
+
+    #[test]
+    fn explicit_flow_colours_override_the_default_in_both_appearances() {
+        let s = State {
+            glass_colors: vec![INDIGO_600.into(), "#e2664b".into()],
+            ..State::default()
+        };
+        for dark in [false, true] {
+            let k = with_system(&s, dark);
+            assert_eq!(k.c.bg_accent, c(INDIGO_600));
+            assert_eq!(k.c.bg_icon_button_contrast, k.c.bg_accent);
+            assert_eq!(k.c.submit_fg, Color::WHITE);
+            assert_eq!(row_caption(&s, &k, true), k.c.text_muted);
+        }
     }
 
     #[test]
