@@ -452,9 +452,6 @@ pub struct Onboarding {
     /// Only advance after the refreshed catalogue confirms every selected CLI is ready.
     setup_finished: bool,
     customize: bool,
-    /// Carry only deliberate choices across the first workbench read.
-    pub(crate) palette_picked: bool,
-    pub(crate) glass_picked: bool,
     /// A move of the primary to this computer: what the backend last said.
     moving: Value,
     /// The owner chose to replace the offline primary: the ways to do it are open.
@@ -508,6 +505,8 @@ pub struct Onboarding {
     link: Option<crate::hooks::TeamLink>,
     /// This device's first run: the language is picked before the sign-in card.
     pub language_first: bool,
+    /// A deliberate first-screen pick survives connecting or restarting the primary.
+    pub(crate) first_palette: Option<&'static str>,
 }
 
 #[derive(Default)]
@@ -948,6 +947,7 @@ impl Onboarding {
             link: self.link.take(),
             relogin_email: self.relogin_email.take(),
             language_first: self.language_first,
+            first_palette: self.first_palette,
             ..Self::desktop()
         };
         match result {
@@ -2287,7 +2287,7 @@ fn hello(code: &str) -> &'static str {
 /// once, so it greets and reads in the language chosen before Continue leads to sign-in.
 const LANGUAGE_SELECT: &str = "onboarding-language";
 
-/// The first page: hello in the current language, that language in a select, then Continue.
+/// A greeting, language and colour choices, then Continue.
 /// The open list goes into `layer`, over the page.
 fn language_card(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     use genmubot_client_core::i18n::{LANGUAGES, current};
@@ -2326,7 +2326,7 @@ fn language_card(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .focusable(true)
         .focus_halo(k, crate::theme::radius::MD)
         .w_full()
-        .h(36.0)
+        .h(44.0)
         .px(12.0)
         .gap(8.0)
         .center_y()
@@ -2335,7 +2335,7 @@ fn language_card(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .fill(if open {
             crate::theme::hover_fill(k)
         } else {
-            k.c.text_base.alpha(0.04)
+            Color::TRANSPARENT
         })
         .hover(crate::theme::hover_fill(k))
         .child(icon(&crate::view::icons::GLOBE, 16.0).color(k.c.text_muted))
@@ -2386,7 +2386,31 @@ fn language_card(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                         .color(k.c.text_muted),
                 ),
         )
-        .child(field)
+        .child(
+            crate::theme::card(k)
+                .child(field)
+                .child(crate::theme::hairline(k))
+                .child(
+                    row()
+                        .w_full()
+                        .min_h(44.0)
+                        .px(12.0)
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            icon(&crate::view::panels::icons::PALETTE, 16.0).color(k.c.text_muted),
+                        )
+                        .child(
+                            text(tr("配色"))
+                                .font(crate::theme::font(k, 15.0, 500.0))
+                                .color(k.c.text_base)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .wrap(),
+                        )
+                        .child(crate::view::panels::appearance::palette_bar(s, k, false)),
+                ),
+        )
         .child(primary(
             k,
             "onboarding-language-continue",
@@ -3092,7 +3116,7 @@ fn back_to_look(s: &mut State) {
 }
 
 /// Live frosted-glass preview sitting directly over the viewport's aurora on `Phase::Look`
-/// so theme, dark/light mode, colour swatches, custom palette and glass opacity show in real time.
+/// so material, light or dark mode and glass opacity show in real time.
 fn look_preview(s: &State, k: &Kit) -> El {
     let mode_name = match s.glass_mode.as_str() {
         "solid" => tr("纯色"),
@@ -3344,26 +3368,12 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
         }
     };
     let customize = || {
-        let mut form = crate::theme::card(k);
-        if crate::theme::uses_glass(s) {
-            form = form
-                .child(crate::view::panels::appearance::palette_row(
-                    s, k, true, busy,
-                ))
-                .child(crate::theme::hairline(k));
-        }
-        form.child(
-            crate::theme::Toggle::new(o.customize)
-                .label(tr("自定义外观和主 Bot"))
-                .disabled(busy)
-                .on_toggle(|s: &mut State| s.onboarding.customize = !s.onboarding.customize)
-                .build(k)
-                .w_full()
-                .min_h(34.0)
-                .px(10.0)
-                .py(4.0)
-                .key("onboarding-customize"),
-        )
+        Checkbox::new(o.customize)
+            .label(tr("自定义外观和主 Bot"))
+            .disabled(busy)
+            .on_toggle(|s: &mut State| s.onboarding.customize = !s.onboarding.customize)
+            .build(k)
+            .key("onboarding-customize")
     };
     match o.phase {
         Phase::Starting => {
@@ -3945,7 +3955,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
             let compact = window_width < 560.0;
             card = card
                 .child(crate::view::panels::appearance::colour_controls(
-                    s, k, compact,
+                    s, k, compact, false,
                 ))
                 // Like every other step: the main action first, the way back under it.
                 .child(primary(
@@ -4375,6 +4385,7 @@ mod tests {
         assert!(onboarding.take_request().is_none());
         let mut rt = team_runtime(onboarding);
         assert!(rt.find("onboarding-email").is_none());
+        press(&mut rt, "palette-mulberry");
         // The current language sits in a select_menu glass popover holding all fifteen.
         assert!(rt.find("option2").is_none());
         assert!(rt.find("onboarding-language-content").is_none());
@@ -4391,6 +4402,8 @@ mod tests {
         assert!(rt.find("onboarding-language-continue").unwrap().1 < 760.0);
         press(&mut rt, "onboarding-language-continue");
         assert!(rt.find("onboarding-email").is_some());
+        assert_eq!(rt.state.flow_palette, "mulberry");
+        assert!(rt.find("flow-palette").is_none());
     }
 
     #[test]
@@ -6697,42 +6710,53 @@ mod tests {
     }
 
     #[test]
-    fn quick_palette_changes_the_preview_without_adding_a_setup_step() {
-        for step in ["models-choice", "models"] {
-            let mut onboarding = Onboarding::fixture(step);
-            onboarding.session = Some(7);
-            onboarding.viewport = [360.0, 780.0];
-            let mut rt = state_runtime(
-                State {
-                    fixture: true,
-                    onboarding,
-                    ..State::default()
-                },
-                (360.0, 780.0),
+    fn first_screen_palette_survives_sign_in_and_is_never_repeated() {
+        let mut onboarding = Onboarding::fixture("language");
+        onboarding.language_first = true;
+        onboarding.viewport = [360.0, 780.0];
+        let mut rt = state_runtime(
+            State {
+                fixture: true,
+                onboarding,
+                ..State::default()
+            },
+            (360.0, 780.0),
+        );
+        let top = rt.find("onboarding-language-trigger").unwrap().1;
+        let bottom = rt.find("onboarding-language-continue").unwrap().1;
+        assert!(rt.find("palette-custom").is_none());
+        for p in crate::theme::FLOW_PALETTES {
+            let key = format!("palette-{}", p.id);
+            let at = rt.find(&key).unwrap();
+            assert!(at.1 > top && at.1 < bottom && at.0 < 360.0);
+            press(&mut rt, &key);
+            assert_eq!(rt.state.onboarding.first_palette, Some(p.id));
+            assert_eq!(
+                crate::theme::with_system(&rt.state, false).c.bg_accent,
+                p.swatch(false)
             );
-            let toggle = rt.find("onboarding-customize").unwrap();
-            assert!(rt.find("palette-custom").is_none());
-            for p in crate::theme::FLOW_PALETTES {
-                let key = format!("palette-{}", p.id);
-                let at = rt.find(&key).unwrap();
-                assert!(at.1 < toggle.1 && at.0 < 360.0);
-                press(&mut rt, &key);
-                assert_eq!(rt.state.flow_palette, p.id);
-                assert!(rt.state.onboarding.palette_picked);
-                assert!(!rt.state.onboarding.customize);
-                assert_eq!(
-                    crate::theme::with_system(&rt.state, false).c.bg_accent,
-                    p.swatch(false)
-                );
-            }
-            press(&mut rt, "onboarding-skip-models");
-            assert!(matches!(
-                rt.state.onboarding.take_request(),
-                Some(Request::Complete {
-                    preserve_navigation: false,
-                    ..
-                })
-            ));
+            assert!(!rt.state.onboarding.customize);
+            assert!(rt.find("onboarding-language-content").is_none());
+        }
+        press(&mut rt, "onboarding-language-continue");
+        assert!(rt.find("flow-palette").is_none());
+        assert_eq!(rt.state.flow_palette, "ocean");
+        rt.state
+            .onboarding
+            .session(Some(8), Ok(json!({"configured":true})), false);
+        assert_eq!(rt.state.onboarding.first_palette, Some("ocean"));
+        for step in [
+            "login",
+            "verify",
+            "servers",
+            "models-choice",
+            "models",
+            "look",
+            "bot-details",
+        ] {
+            rt.update(|s, _| s.onboarding = Onboarding::fixture(step));
+            redraw(&mut rt);
+            assert!(rt.find("flow-palette").is_none(), "{step}");
             assert_eq!(rt.state.flow_palette, "ocean");
         }
     }
@@ -6764,7 +6788,7 @@ mod tests {
         );
         rt.frame(0.0);
 
-        // Live frosted preview card and all flow controls are visible.
+        // The live preview still follows material, brightness and opacity.
         assert!(rt.find("onboarding-look-preview").is_some());
         assert!(rt.find("glass-mode-flow").is_some());
         assert!(rt.find("glass-mode-solid").is_some());
@@ -6772,30 +6796,12 @@ mod tests {
         assert!(rt.find("theme-dark").is_some());
         assert!(rt.find("glass-tint").is_some());
 
-        // Dark / light mode and preset colours update live.
+        // The first screen is the only place in setup that offers a Flow palette.
+        assert!(rt.find("flow-palette").is_none());
+        assert!(rt.find("swatches-flow-0").is_none());
         press(&mut rt, "theme-dark");
         assert_eq!(rt.state.theme_mode, "dark");
         assert!(rt.state.dark);
-        press(&mut rt, "palette-ocean");
-        assert_eq!(rt.state.flow_palette, "ocean");
-        press(&mut rt, "palette-custom");
-        press(&mut rt, "swatch-flow-0-#4c93c9");
-        press(&mut rt, "swatch-flow-1-#c23b3b");
-        assert_eq!(rt.state.glass_colors, ["#4c93c9", "#c23b3b"]);
-
-        // Custom HSV colour picker opens during onboarding without waiting for quota caches.
-        press(&mut rt, "colour-picker-flow-0");
-        assert!(rt.find("colour-card").is_some());
-        rt.update(|s, _| {
-            s.edits
-                .get_mut("custom-flow-0")
-                .unwrap()
-                .replace_text("#1A2B3C")
-        });
-        rt.frame(0.0);
-        press(&mut rt, "apply-custom-flow-0");
-        assert_eq!(rt.state.glass_colors, ["#1a2b3c", "#c23b3b"]);
-        assert!(rt.find("colour-card").is_none());
 
         // Glass transparency slider responds immediately.
         let before_tint = rt.state.glass_tint;
@@ -6807,13 +6813,32 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.state.glass_tint > before_tint);
 
+        press(&mut rt, "glass-mode-solid");
+        assert_eq!(rt.state.glass_mode, "solid");
+        press(&mut rt, "swatch-solid-#10175f");
+        assert_eq!(rt.state.glass_solid, "#10175f");
+
+        // Custom HSV colour picker opens during onboarding without waiting for quota caches.
+        press(&mut rt, "colour-picker-solid");
+        assert!(rt.find("colour-card").is_some());
+        rt.update(|s, _| {
+            s.edits
+                .get_mut("custom-solid")
+                .unwrap()
+                .replace_text("#1A2B3C")
+        });
+        rt.frame(0.0);
+        press(&mut rt, "apply-custom-solid");
+        assert_eq!(rt.state.glass_solid, "#1a2b3c");
+        assert!(rt.find("colour-card").is_none());
+
         // Clicking outside (scrim) or Escape dismisses the open colour picker, then themes switch cleanly.
-        press(&mut rt, "colour-picker-flow-0");
+        press(&mut rt, "colour-picker-solid");
         assert!(rt.find("colour-card").is_some());
         press(&mut rt, "colour-card-scrim");
         assert!(rt.find("colour-card").is_none());
 
-        press(&mut rt, "colour-picker-flow-0");
+        press(&mut rt, "colour-picker-solid");
         assert!(rt.find("colour-card").is_some());
         let mut tx = rune::Tx::default();
         assert!(crate::view::window_key(
@@ -6826,11 +6851,6 @@ mod tests {
         ));
         redraw(&mut rt);
         assert!(rt.find("colour-card").is_none());
-
-        press(&mut rt, "glass-mode-solid");
-        assert_eq!(rt.state.glass_mode, "solid");
-        press(&mut rt, "swatch-solid-#10175f");
-        assert_eq!(rt.state.glass_solid, "#10175f");
 
         press(&mut rt, "glass-mode-clay");
         assert_eq!(rt.state.glass_mode, "clay");
@@ -6941,6 +6961,7 @@ mod tests {
             let cases: &[(&str, Setup)] = &[
                 ("language", |s| {
                     s.onboarding = Onboarding::fixture("language");
+                    s.onboarding.language_first = true;
                 }),
                 ("login", |s| {
                     s.onboarding = Onboarding::fixture("login");

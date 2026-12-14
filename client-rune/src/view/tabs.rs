@@ -285,19 +285,18 @@ pub(in crate::view) fn swatch(
     name: &str,
     colour: rune::Color,
     selected: bool,
-    disabled: bool,
     choose: impl Fn(&mut State) + 'static,
 ) -> El {
     let mut dot = rune::el()
         .size(18.0, 18.0)
-        .radius(9.0)
+        .radius(crate::theme::radius::PILL)
         .fill(colour)
         .center()
         .a11y_hidden();
     if selected {
-        dot = dot.child(rune::icon(k.glyph.check, 12.0).color(k.c.submit_fg));
+        dot = dot.child(rune::icon(k.glyph.check, 14.0).color(k.c.submit_fg));
     }
-    held(key, disabled, choose, |choose| {
+    held(key, false, choose, |choose| {
         tab_body(
             k,
             key,
@@ -306,7 +305,7 @@ pub(in crate::view) fn swatch(
             false,
             Some(CLOSED_WIDTH),
             selected,
-            disabled,
+            false,
             move |s, _| choose(s),
         )
     })

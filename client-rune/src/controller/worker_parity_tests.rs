@@ -2000,7 +2000,8 @@ fn first_frame_palette_edits_reach_the_primary_but_legacy_servers_keep_their_key
         let mut ctx = PrefsCtx::new(owner.api.clone(), owner.api.desktop_preferences().unwrap());
         let state = crate::model::State {
             flow_palette: "ocean".into(),
-            glass_colors: vec!["#609090".into()],
+            // A first-run preset must never upload an unrelated local glass colour.
+            glass_colors: vec!["#112233".into()],
             ..Default::default()
         };
         let mut pending = None;

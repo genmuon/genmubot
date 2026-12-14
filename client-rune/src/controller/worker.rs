@@ -4906,15 +4906,11 @@ fn stage_preferences(
 ) {
     if baseline.is_none() {
         let mut initial = genmubot_client_core::workbench_preferences(&value);
-        // The first frame can already contain colours picked while connecting the model.
-        // Compare just those fields with the primary, keeping all other defaults local.
+        // The first frame can already contain a palette picked before sign-in.
+        // Compare only that selection with the primary, keeping other defaults local.
         if let Some(palette) = shared.get("flowPalette") {
             initial["flowPalette"] = palette.clone();
         }
-        initial["glassColors"] = shared
-            .get("glassColors")
-            .cloned()
-            .unwrap_or_else(|| json!([]));
         *baseline = Some(initial);
     }
     *pending = Some((session, value, now));

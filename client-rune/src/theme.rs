@@ -722,9 +722,6 @@ impl Toggle {
                     .font(font(k, 13.0, 500.0))
                     .color(k.c.text_base)
                     .grow(1.0)
-                    .min_w(0.0)
-                    .shrink()
-                    .wrap()
                     .a11y_hidden(),
             );
         }

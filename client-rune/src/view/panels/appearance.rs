@@ -56,8 +56,8 @@ fn bar_buttons(s: &State, k: &Kit) -> El {
     group(k).key("appearance-bar-buttons").child(picks)
 }
 
-/// The model step has no space for the glass editors. A shortcut only changes the palette.
-pub(crate) fn palette_row(s: &State, k: &Kit, shortcut: bool, busy: bool) -> El {
+/// The first screen offers just the presets. Settings can also reopen the glass editors.
+pub(crate) fn palette_bar(s: &State, k: &Kit, with_custom: bool) -> El {
     let selected = crate::theme::flow_palette(s).map(|p| p.id);
     let mut bar = choices(k, "flow-palette", "配色");
     for palette in crate::theme::FLOW_PALETTES {
@@ -68,32 +68,30 @@ pub(crate) fn palette_row(s: &State, k: &Kit, shortcut: bool, busy: bool) -> El 
             &tr(palette.name),
             palette.swatch(k.dark),
             selected == Some(id),
-            busy,
             move |s| {
                 close_colour_card(s);
                 s.flow_palette = id.into();
-                s.onboarding.palette_picked = s.onboarding.active();
+                if s.onboarding.language_first {
+                    s.onboarding.first_palette = Some(id);
+                }
             },
         ));
     }
-    if !shortcut {
+    if with_custom {
         bar = bar.child(choice(
             k,
             "palette-custom",
             &tr("自定义"),
             selected.is_none(),
-            busy,
-            |s| {
-                s.flow_palette = "custom".into();
-                s.onboarding.palette_picked = s.onboarding.active();
-            },
+            false,
+            |s| s.flow_palette = "custom".into(),
         ));
     }
-    setting_row("配色", bar, k).key("appearance-palette-row")
+    bar
 }
 
 /// Shared theme, dark/light mode, colour swatches, custom palette trigger and glass opacity card.
-pub(crate) fn colour_controls(s: &State, k: &Kit, compact: bool) -> El {
+pub(crate) fn colour_controls(s: &State, k: &Kit, compact: bool, show_palette: bool) -> El {
     let mut material = choices(k, "glass-material", "主题");
     for (mode, name) in [("flow", "流光"), ("solid", "纯色"), ("clay", "软陶")] {
         material = material.child(choice(
@@ -147,15 +145,20 @@ pub(crate) fn colour_controls(s: &State, k: &Kit, compact: bool) -> El {
             colours = colours.child(swatches(s, k, "clay", compact));
         }
         _ => {
-            colours = colours
-                .child(palette_row(s, k, false, false))
-                .child(divider(k).key("appearance-palette-div"));
-            if crate::theme::flow_palette(s).is_none() {
+            if show_palette {
                 colours = colours
-                    .child(swatches(s, k, "flow-0", compact))
-                    .child(divider(k).key("appearance-flow-div-1"))
-                    .child(swatches(s, k, "flow-1", compact))
-                    .child(divider(k).key("appearance-flow-div-2"));
+                    .child(
+                        setting_row("配色", palette_bar(s, k, true), k)
+                            .key("appearance-palette-row"),
+                    )
+                    .child(divider(k).key("appearance-palette-div"));
+                if crate::theme::flow_palette(s).is_none() {
+                    colours = colours
+                        .child(swatches(s, k, "flow-0", compact))
+                        .child(divider(k).key("appearance-flow-div-1"))
+                        .child(swatches(s, k, "flow-1", compact))
+                        .child(divider(k).key("appearance-flow-div-2"));
+                }
             }
             colours = colours.child(
                 slider(
@@ -177,7 +180,7 @@ pub(crate) fn colour_controls(s: &State, k: &Kit, compact: bool) -> El {
 
 /// `bar`: the window has the owner bar (a phone has tabs instead).
 pub(super) fn appearance(s: &State, k: &Kit, compact: bool, bar: bool) -> El {
-    let colours = colour_controls(s, k, compact);
+    let colours = colour_controls(s, k, compact, true);
     let section = |title: &str, card: El| {
         col()
             .w_full()
@@ -274,10 +277,6 @@ pub fn clay_ink(hue: &str) -> Option<&'static str> {
 fn choose_swatch(s: &mut State, slot: &str, colour: &str) {
     if matches!(slot, "flow-0" | "flow-1") {
         s.flow_palette = "custom".into();
-        if s.onboarding.active() {
-            s.onboarding.palette_picked = true;
-            s.onboarding.glass_picked = true;
-        }
     }
     match slot {
         "solid" => s.glass_solid = colour.to_owned(),
