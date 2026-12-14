@@ -28,31 +28,7 @@ impl Owner {
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
         let home = tempfile::tempdir().unwrap();
-        let script = home.path().join("owned-ready-fixture");
-        fs::write(
-            &script,
-            "#!/bin/sh\nprintf 'GENMUBOT_DESKTOP_READY\\n'\ncat >/dev/null\n",
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
-        let server = Arc::new(Server::start(
-            script,
-            port,
-            home.path().to_owned(),
-            home.path().join("backend.log"),
-            "Parity fixture failed".into(),
-        ));
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let session = loop {
-            if let BackendState::Ready(session) = server.state() {
-                break session;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "owned fixture did not become ready"
-            );
-            thread::sleep(Duration::from_millis(5));
-        };
+        let (server, session) = crate::controller::tests::ready_backend(port, home.path());
         let mut api = Api::new(port, server.clone(), Some(session));
         api.csrf = "fixture-csrf-token".into();
         Self {
@@ -357,13 +333,8 @@ fn setup_reply(path: &str, primary: &str, team: Option<(&str, bool)>) -> Option<
     })
 }
 
-fn mutate_bot(
-    api: &Api,
-    action: Action,
-    bot: Option<&str>,
-    tab: Option<&str>,
-) -> Result<Value, String> {
-    mutate(api, action, bot, tab, false, &Chat::default(), &mut None)
+fn mutate_bot(api: &Api, action: Action, bot: Option<&str>) -> Result<Value, String> {
+    mutate(api, action, bot, &Chat::default(), &mut None)
 }
 
 struct TestWorker {
@@ -506,7 +477,7 @@ fn shared_widget_settings_patch_only_the_changed_field_on_the_team_route() {
             change: TeamChange::Patch(body),
             reply: TeamReply::Page(path),
         };
-        assert_eq!(mutate_bot(&owner.api, action, None, None).unwrap(), saved);
+        assert_eq!(mutate_bot(&owner.api, action, None).unwrap(), saved);
     }
     let requests = fixture.join().unwrap();
     assert!(
@@ -528,14 +499,8 @@ fn team_connector_widget_creation_does_not_retry_on_the_personal_route() {
             (200, json!({"id":"personal-widget"})),
         ],
     );
-    let create = |kind: &str| {
-        mutate_bot(
-            &owner.api,
-            Action::CreateConnectorIsland(kind.into()),
-            None,
-            None,
-        )
-    };
+    let create =
+        |kind: &str| mutate_bot(&owner.api, Action::CreateConnectorIsland(kind.into()), None);
     assert!(create("team-notion").is_err());
     assert_eq!(create("notion").unwrap()["id"], "personal-widget");
     let requests = fixture.join().unwrap();
@@ -629,6 +594,86 @@ fn consecutive_chat_snapshots_preserve_mail_approval_transitions() {
     super::super::poll(&mut state, 0.0, &mut rune::Tx::default());
     crate::mail_operations::invalidate();
     assert!(state.mail.boxes["box"].pages[&page].list.is_empty());
+}
+
+#[test]
+fn a_lost_or_malformed_send_receipt_gets_one_read_instead_of_another_write() {
+    let owner = Owner::new();
+    let send = || {
+        send_message(
+            &owner.api,
+            HttpAction {
+                method: Method::Post,
+                path: "/bots/alpha/messages".to_owned(),
+                scope: Scope::new(owner.api.session().unwrap(), "alpha", Some("notes")),
+                body: Some(
+                    json!({"request_id":"abc","content":"keep this draft","thread":"notes"}),
+                ),
+            },
+        )
+    };
+    let listener = owner.listener.try_clone().unwrap();
+    let lost = thread::spawn(move || {
+        let mut stream = accept(&listener);
+        let post = request(&mut stream);
+        assert_eq!(post.method, "POST");
+        assert_eq!(post.body["request_id"], "abc");
+        drop(stream);
+        let mut stream = accept(&listener);
+        let read = request(&mut stream);
+        assert_eq!(read.method, "GET");
+        assert_eq!(
+            read.path,
+            "/api/bots/alpha/messages?request_id=abc&thread=notes"
+        );
+        respond(
+            &mut stream,
+            200,
+            &json!({"request_id":"abc","task_id":"original"}),
+        );
+    });
+    assert_eq!(send().unwrap(), "original");
+    lost.join().unwrap();
+    for body in [
+        Value::Null,
+        json!({}),
+        json!({"task_id":"  "}),
+        json!({"message":{"request_id":"wrong","task_id":"new"}}),
+        json!({"task":{"id":"a"},"message":{"task_id":"b"}}),
+        json!({"task":{"id":"t","bot_id":"other"}}),
+    ] {
+        let replies = scripted(
+            &owner,
+            vec![
+                (200, body),
+                (200, json!({"request_id":"other","task_id":"t"})),
+            ],
+        );
+        assert!(send().is_err());
+        let requests = replies.join().unwrap();
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[1].method, "GET");
+    }
+    let replies = scripted(
+        &owner,
+        vec![
+            (409, json!({"error":"stale"})),
+            (
+                200,
+                json!({"message":{"request_id":"abc","task_id":"real"},"task":{"id":"real"}}),
+            ),
+        ],
+    );
+    assert_eq!(send().unwrap_err(), "stale");
+    assert_eq!(send().unwrap(), "real");
+    assert!(
+        replies
+            .join()
+            .unwrap()
+            .iter()
+            .all(|req| req.method == "POST")
+    );
+    assert_no_request(&owner);
 }
 
 #[test]
@@ -758,7 +803,11 @@ fn chat_reads_and_message_sends_do_not_wait_for_each_other() {
             key: "beta".into(),
             sent: "Ready".into(),
             attachment_ids: Vec::new(),
-            body: snapshot.payload(),
+            body: snapshot
+                .request("fixture-send", &snapshot.scope)
+                .unwrap()
+                .body
+                .unwrap(),
             snapshot,
         })
         .unwrap();
@@ -2048,7 +2097,6 @@ fn model_switch_gates_send_on_the_real_http_path(
     state.attachment_ready.insert(draft_key);
     state.composer = rune::TextEdit::new("message after model");
     let api = owner.api.clone();
-    let worker_tab = state.thread.clone();
     let worker = thread::spawn(move || {
         let mut completed = 0;
         while completed < operations {
@@ -2065,7 +2113,7 @@ fn model_switch_gates_send_on_the_real_http_path(
                             | Action::ChooseTabModel { .. }
                             | Action::ChooseCompanyModel { .. }
                     ));
-                    let reply = mutate_bot(&api, action, Some("alpha"), worker_tab.as_deref());
+                    let reply = mutate_bot(&api, action, Some("alpha"));
                     if company && let Ok(model) = &reply {
                         events
                             .send(Event::CompanyModelSaved {

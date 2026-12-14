@@ -343,7 +343,7 @@ pub fn browser_tool_schemas() -> Vec<Value> {
     vec![
         mcp_tool(
             "browser_navigate",
-            "在隔离的后台虚拟浏览器中打开指定网页 URL，返回最终页面地址和标题。不会干扰用户的真实桌面和浏览器。",
+            "在隔离的后台虚拟浏览器中打开公开网页，返回最终地址和标题。localhost 指向浏览器所在环境，不能访问执行节点的本地服务。预览优先使用项目已有的部署链接，没有可用链接时说明需要在运行项目的电脑上查看。",
             json!({
                 "type": "object",
                 "required": ["url"],
@@ -452,8 +452,9 @@ pub async fn execute_browser_tool(
             .await
             .map_err(|e| e.to_string())?;
         match reply {
+            SurfaceReplyPayload::Ack { .. } => Ok(()),
             SurfaceReplyPayload::Error { message } => Err(message),
-            _ => Ok(()),
+            _ => Err(SurfaceError::InputUnconfirmed.to_string()),
         }
     };
 

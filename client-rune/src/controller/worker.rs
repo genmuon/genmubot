@@ -682,15 +682,69 @@ struct SendPoll {
     operation: u64,
     sent: Option<Event>,
     unsent: Option<Event>,
-    reply: mpsc::Receiver<Result<Option<String>, String>>,
+    reply: mpsc::Receiver<Result<String, String>>,
 }
 
-fn sent_task_id(value: &Value) -> Option<String> {
-    value["message"]["task_id"]
+/// One POST only. A read of the same author's receipt can resolve a lost
+/// response, but an empty success body must never clear the user's draft.
+fn send_message(api: &Api, request: HttpAction) -> Result<String, String> {
+    ensure_current(api, &request)?;
+    let body = request.body.ok_or("消息格式无效")?;
+    let key = body["request_id"]
         .as_str()
-        .or_else(|| value["task"]["id"].as_str())
         .filter(|id| !id.is_empty())
-        .map(str::to_owned)
+        .ok_or("消息格式无效")?
+        .to_owned();
+    let chat = &request.scope.conversation;
+    let error = match api.post_slow_coded(&request.path, body, 15) {
+        Ok(value) => {
+            let ids = [
+                &value["message"]["task_id"],
+                &value["task"]["id"],
+                &value["task_id"],
+            ];
+            let agrees = |fields: &[&Value], expected: &str| {
+                fields
+                    .iter()
+                    .all(|v| v.is_null() || v.as_str() == Some(expected))
+            };
+            if let Some(id) = ids.iter().find_map(|v| v.as_str())
+                && !id.trim().is_empty()
+                && agrees(&ids, id)
+                && agrees(
+                    &[&value["message"]["request_id"], &value["request_id"]],
+                    &key,
+                )
+                && agrees(
+                    &[&value["message"]["bot_id"], &value["task"]["bot_id"]],
+                    &chat.bot,
+                )
+            {
+                return Ok(id.to_owned());
+            }
+            genmubot_client_core::i18n::t("未收到有效回执，请先检查对话再重试。", &[])
+        }
+        Err(err) if (400..500).contains(&err.status) => return Err(err.said),
+        Err(err) => err.said,
+    };
+    if api.is_current()
+        && let Ok(receipt) = api.get_slow(
+            &format!(
+                "{}?request_id={}&thread={}",
+                request.path,
+                encode(&key),
+                encode(&chat.thread)
+            ),
+            3,
+        )
+        && receipt["request_id"] == key
+        && let Some(id) = receipt["task_id"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty())
+    {
+        return Ok(id.to_owned());
+    }
+    Err(error)
 }
 
 impl SendPoll {
@@ -706,7 +760,7 @@ impl SendPoll {
         let api = api.clone();
         let (send, reply) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = send.send(composition_request(&api, request).map(|v| sent_task_id(&v)));
+            let _ = send.send(send_message(&api, request));
             wake_worker(&wake);
         });
         Self {
@@ -718,7 +772,7 @@ impl SendPoll {
         }
     }
 
-    fn reply(&self) -> Option<Result<Option<String>, String>> {
+    fn reply(&self) -> Option<Result<String, String>> {
         match self.reply.try_recv() {
             Ok(reply) => Some(reply),
             Err(mpsc::TryRecvError::Empty) => None,
@@ -746,13 +800,13 @@ fn finish_send(
     operation: u64,
     sent: Option<Event>,
     unsent: Option<Event>,
-    reply: Result<Option<String>, String>,
+    reply: Result<String, String>,
 ) {
     match (&reply, sent, unsent) {
         (Ok(task_id), Some(Event::WidgetSent { scope, key, .. }), _) => emit(Event::WidgetSent {
             scope,
             key,
-            task_id: task_id.clone(),
+            task_id: Some(task_id.clone()),
         }),
         (Ok(_), Some(event), _) => emit(event),
         (Err(error), Some(Event::WidgetSent { scope, key, .. }), _) => emit(Event::WidgetFailed {
@@ -2707,8 +2761,6 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                 client,
                 action,
                 self.selected.as_deref(),
-                self.thread.as_deref(),
-                self.selected_is_room,
                 &self.chat,
                 &mut self.create_attempt,
             )
@@ -5026,27 +5078,14 @@ pub(super) fn mutate_for_test(
     api: &Api,
     action: Action,
     bot: Option<&str>,
-    thread: Option<&str>,
 ) -> Result<Value, String> {
-    let mut create_attempt = None;
-    mutate(
-        api,
-        action,
-        bot,
-        thread,
-        false,
-        &Chat::default(),
-        &mut create_attempt,
-    )
+    mutate(api, action, bot, &Chat::default(), &mut None)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn mutate(
     api: &Api,
     action: Action,
     bot: Option<&str>,
-    thread: Option<&str>,
-    room: bool,
     chat: &Chat,
     create_attempt: &mut Option<(String, String)>,
 ) -> Result<Value, String> {
@@ -5056,10 +5095,14 @@ fn mutate(
             task,
             expected,
             content,
-        } => api.patch(
-            &queued_path(&scope.conversation, &task),
-            json!({"expected":expected,"content":content}),
-        ),
+            resume,
+        } => {
+            let mut body = json!({"expected":expected,"content":content});
+            if resume {
+                body["resume"] = true.into();
+            }
+            api.patch(&queued_path(&scope.conversation, &task), body)
+        }
         Action::CancelQueued {
             scope,
             task,
@@ -5068,17 +5111,7 @@ fn mutate(
             &queued_path(&scope.conversation, &task),
             Some(json!({"expected":expected})),
         ),
-        Action::Stop => {
-            let task = bot
-                .and_then(|bot| chat.replying_task(bot, thread, room))
-                .and_then(|task| task["id"].as_str())
-                .ok_or("当前没有正在运行的任务。")?;
-            api.post(
-                &of_bot(format!("/tasks/{}/stop", encode(task)), bot),
-                json!({}),
-            )
-        }
-        Action::StopBackground(task) => api.post(
+        Action::Stop(task) => api.post(
             &of_bot(format!("/tasks/{}/stop", encode(&task)), bot),
             json!({}),
         ),
@@ -5742,10 +5775,14 @@ fn close_thread(
     Ok(())
 }
 
-fn composition_request(api: &Api, action: crate::composition::HttpAction) -> Result<Value, String> {
+fn ensure_current(api: &Api, action: &HttpAction) -> Result<(), String> {
     if api.session() != Some(action.scope.session) || !api.is_current() {
         return Err("后台已经重启，请检查后手动重试。".into());
     }
+    Ok(())
+}
+fn composition_request(api: &Api, action: HttpAction) -> Result<Value, String> {
+    ensure_current(api, &action)?;
     match action.method {
         crate::composition::Method::Get => api.get(&action.path),
         crate::composition::Method::Post => {
@@ -6204,31 +6241,8 @@ mod etag_tests {
 
     #[cfg(unix)]
     fn ready_test_api(port: u16) -> (tempfile::TempDir, Arc<Server>, u32, Api) {
-        use std::os::unix::fs::PermissionsExt;
-
         let home = tempfile::tempdir().unwrap();
-        let script = home.path().join("ready-etag-fixture");
-        std::fs::write(
-            &script,
-            "#!/bin/sh\nprintf 'GENMUBOT_DESKTOP_READY\\n'\ncat >/dev/null\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let server = Arc::new(Server::start(
-            script,
-            port,
-            home.path().to_owned(),
-            home.path().join("backend.log"),
-            "etag fixture failed".into(),
-        ));
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let session = loop {
-            if let BackendState::Ready(session) = server.state() {
-                break session;
-            }
-            assert!(Instant::now() < deadline, "etag fixture did not start");
-            std::thread::sleep(Duration::from_millis(5));
-        };
+        let (server, session) = crate::controller::tests::ready_backend(port, home.path());
         let api = Api::new(port, server.clone(), Some(session));
         (home, server, session, api)
     }

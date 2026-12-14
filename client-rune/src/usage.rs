@@ -269,7 +269,7 @@ impl Live {
             A::NewThread => "new_thread",
             A::CloseThread { .. } => "close_thread",
             A::Reaction(_) => "reaction",
-            A::Stop | A::StopBackground(_) => "stop",
+            A::Stop(_) => "stop",
             A::Retry(_) | A::RetrySnapshot(_) | A::RetryRoomTurn(_) => "retry",
             A::UploadFiles { .. } | A::UploadBytes { .. } | A::AttachWorkspaceFile { .. } => {
                 "attach"

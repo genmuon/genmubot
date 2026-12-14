@@ -39,6 +39,16 @@ fn composer_send_enabled(s: &State) -> bool {
             || !s.selected_repositories().is_empty())
 }
 
+fn stop_reply(s: &mut State) {
+    if s.ready
+        && s.running
+        && s.may_stop()
+        && let Some((task, _, _)) = s.thinking.first()
+    {
+        s.dispatch(Action::Stop(task.clone()));
+    }
+}
+
 pub(super) fn send_menu(s: &State) -> menu::Menu {
     use crate::model::SendOrigin;
     let send = s.running && composer_send_enabled(s) && s.composer.preedit().is_none();
@@ -60,9 +70,7 @@ pub(super) fn send_menu(s: &State) -> menu::Menu {
         .sep()
         .item("composer-stop", tr("停止当前任务"), |s| {
             super::panels::close(s);
-            if s.ready && s.running && s.may_stop() {
-                s.dispatch(Action::Stop);
-            }
+            stop_reply(s);
         })
         .icon(&icons::SQUARE)
         .danger()
@@ -107,7 +115,7 @@ fn background_runs(s: &State, k: &Kit) -> Option<El> {
                         .variant(rune_kit::ButtonVariant::Ghost)
                         .control_size(rune_kit::ControlSize::Small)
                         .disabled(disabled)
-                        .on_press(move |s| s.dispatch(Action::StopBackground(task.clone())))
+                        .on_press(move |s| s.dispatch(Action::Stop(task.clone())))
                         .build(k)
                         .key(format!("background-stop-{}", run.task_id)),
                 ),
@@ -256,6 +264,7 @@ fn save_queue_editor(s: &mut State) -> bool {
         task: edit.task.clone(),
         expected: edit.expected.clone(),
         content: edit.text.text.clone(),
+        resume: false,
     });
     true
 }
@@ -425,18 +434,49 @@ fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
         let task = &message.task;
         let expected = &message.text;
         let label = queued_row_label(s, message);
-        let promote = can_promote_queued(s, message).then(|| {
+        let label = if message.held {
+            format!("{} · {label}", tr("已暂停"))
+        } else {
+            label
+        };
+        let promote = if message.held {
             let task = task.clone();
             let expected = expected.clone();
-            link_capsule(
-                k,
-                &format!("queue-promote-{task}"),
-                &tr("立即补充"),
-                k.c.text_accent,
-                None,
+            Some(
+                link_capsule(
+                    k,
+                    &format!("queue-resume-{task}"),
+                    &tr("继续"),
+                    k.c.text_accent,
+                    None,
+                )
+                .disabled(disabled)
+                .on_press(move |s: &mut State| {
+                    if let Some(scope) = s.composition_scope() {
+                        s.dispatch(Action::EditQueued {
+                            scope,
+                            task: task.clone(),
+                            expected: expected.clone(),
+                            content: expected.clone(),
+                            resume: true,
+                        });
+                    }
+                }),
             )
-            .on_press(move |s: &mut State| promote_queued_message(s, &task, &expected))
-        });
+        } else {
+            can_promote_queued(s, message).then(|| {
+                let task = task.clone();
+                let expected = expected.clone();
+                link_capsule(
+                    k,
+                    &format!("queue-promote-{task}"),
+                    &tr("立即补充"),
+                    k.c.text_accent,
+                    None,
+                )
+                .on_press(move |s: &mut State| promote_queued_message(s, &task, &expected))
+            })
+        };
         let edit = super::icon_key::icon_key(
             format!("queue-edit-{task}"),
             tr("编辑排队消息"),
@@ -508,7 +548,7 @@ fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
         .pt(10.0)
         .gap(4.0)
         .child(
-            text(if card_waiting {
+            text(if card_waiting && messages.iter().any(|m| !m.held) {
                 tr("Bot 在等你批准，这些消息排在后面")
             } else {
                 tr("已排队")
@@ -3720,7 +3760,7 @@ fn composer(s: &State, k: &Kit, narrow: bool, width: f32, height: f32, sidebar_w
         .disabled(!allowed)
         .on_press(move |s: &mut State| {
             if stopping {
-                s.dispatch(Action::Stop);
+                stop_reply(s);
             } else {
                 s.queue_send();
             }
@@ -4174,11 +4214,7 @@ pub(super) fn working(s: &State, k: &Kit, task: &str) -> Option<El> {
         })
     });
     let elapsed = (!queued && !writing(s, task))
-        .then(|| {
-            let started = thinking_started_ms(s, task)?;
-            let since = s.task_clock_ms.checked_sub(started)?;
-            (since >= 0).then_some((since / 1000) as u64)
-        })
+        .then(|| thinking_elapsed(s, task))
         .flatten()
         .map(|secs| {
             text(genmubot_client_core::i18n::t(
@@ -4222,7 +4258,7 @@ pub(super) fn working(s: &State, k: &Kit, task: &str) -> Option<El> {
     let task = task.to_owned();
     let stop = (s.ready && s.may_stop()).then(|| {
         link_capsule(k, "message-quiet-stop", &tr("停止"), k.c.text_accent, None)
-            .on_press(move |s: &mut State| s.dispatch(Action::StopBackground(task.clone())))
+            .on_press(move |s: &mut State| s.dispatch(Action::Stop(task.clone())))
     });
     Some(
         col().gap(4.0).min_w(0.0).child(line).child(
@@ -4290,20 +4326,30 @@ fn thinking_rows(s: &State, k: &Kit) -> El {
     rows
 }
 
-fn thinking_started_ms(s: &State, task: &str) -> Option<i64> {
-    s.messages
-        .iter()
-        .filter(|m| m["task_id"] == task)
-        .filter_map(|m| {
-            m["activity"]["started_ms"].as_i64().or_else(|| {
-                m["created_at"]
-                    .as_str()
-                    .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
-                    .map(|dt| dt.timestamp_millis())
-            })
-        })
-        .min()
-        .or_else(|| s.task_heard.get(task).copied())
+fn active_seconds(activity: &Value, now: i64) -> Option<u64> {
+    let end = activity["waiting_since_ms"].as_i64().unwrap_or(now);
+    let elapsed = end.checked_sub(activity["started_ms"].as_i64()?)?;
+    let wait = activity["waited_ms"].as_i64().unwrap_or_default().max(0);
+    (elapsed >= 0).then(|| (elapsed.saturating_sub(wait).max(0) / 1000) as u64)
+}
+
+fn thinking_elapsed(s: &State, task: &str) -> Option<u64> {
+    let mut first = None;
+    for m in s.messages.iter().filter(|m| m["task_id"] == task) {
+        if m["activity"]["started_ms"].is_number() {
+            return active_seconds(&m["activity"], s.task_clock_ms);
+        }
+        if let Some(at) = m["created_at"]
+            .as_str()
+            .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+            .map(|dt| dt.timestamp_millis())
+        {
+            first = Some(first.map_or(at, |time: i64| time.min(at)));
+        }
+    }
+    let start = first.or_else(|| s.task_heard.get(task).copied())?;
+    let since = s.task_clock_ms.checked_sub(start)?;
+    (since >= 0).then_some((since / 1000) as u64)
 }
 
 pub(super) fn poll_task_time(s: &mut State, tx: &mut rune::Tx) -> bool {
@@ -4459,10 +4505,10 @@ pub(super) fn task_summary_indexed(
         .unwrap_or_default();
     let activity = &m["activity"];
     let running = live && activity["finished"] != true;
-    let start = activity["started_ms"].as_i64();
     let elapsed = activity["elapsed_secs"].as_u64().or_else(|| {
-        let since_start = s.task_clock_ms.checked_sub(start?)?;
-        (running && since_start >= 0).then_some((since_start / 1000) as u64)
+        running
+            .then(|| active_seconds(activity, s.task_clock_ms))
+            .flatten()
     });
     let waiting = activity["bots"]
         .as_array()
@@ -4505,9 +4551,9 @@ pub(super) fn task_summary_indexed(
     let default_open = running && s.developer;
     let open = expandable && default_open != s.edits.contains_key(&flag);
     let mut fields = Vec::new();
-    if waiting {
+    if waiting || activity["waiting_since_ms"].is_number() {
         fields.push(tr("等待用户处理"));
-    } else if running && (start.is_some() || !steps.is_empty()) {
+    } else if running && (activity["started_ms"].is_number() || !steps.is_empty()) {
         fields.push(tr("正在处理"));
         if !open && let Some(activity) = super::run_steps::live_activity(steps) {
             fields.push(activity);
@@ -4515,6 +4561,9 @@ pub(super) fn task_summary_indexed(
     }
     if let Some(elapsed) = elapsed {
         fields.push(t("用时 {0}", &[&duration(elapsed)]));
+        if !running && let Some(ms) = activity["waited_ms"].as_u64().filter(|n| *n >= 1000) {
+            fields.push(t("等待审批 {0}", &[&duration(ms / 1000)]));
+        }
     }
     if !steps.is_empty() {
         let completed = !live && !waiting && m["failed"] != true && m["end_note"].is_null();
@@ -6112,16 +6161,19 @@ mod tests {
                     task: "q-text".into(),
                     text: "稍后执行这条".into(),
                     has_attachments: false,
+                    held: false,
                 },
                 QueuedMessage {
                     task: "q-files".into(),
                     text: String::new(),
                     has_attachments: true,
+                    held: false,
                 },
                 QueuedMessage {
                     task: "q-count".into(),
                     text: String::new(),
                     has_attachments: true,
+                    held: false,
                 },
             ]),
             ..State::default()
@@ -6366,6 +6418,18 @@ mod tests {
         rt.key(KeyEvent::from(Key::Up));
         rt.frame(0.0);
         assert!(!rt.state.editing_current_turn());
+    }
+
+    #[test]
+    fn active_clock_freezes_and_resumes_without_charging_for_approval() {
+        let mut run = json!({"started_ms":1000,"waiting_since_ms":2000});
+        for now in [2000, 10000, 90000] {
+            assert_eq!(active_seconds(&run, now), Some(1));
+        }
+        run["waiting_since_ms"] = Value::Null;
+        run["waited_ms"] = json!(88000);
+        assert_eq!(active_seconds(&run, 91000), Some(2));
+        assert_eq!(active_seconds(&Value::Null, 91000), None);
     }
 
     #[test]

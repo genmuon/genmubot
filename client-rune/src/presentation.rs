@@ -40,7 +40,7 @@ fn string<'a>(value: &'a Value, key: &str) -> &'a str {
     value[key].as_str().unwrap_or("")
 }
 
-fn sensitive(key: &str) -> bool {
+fn sensitive(key: &str, include_codes: bool) -> bool {
     let mut buf = [0u8; 20];
     let mut len = 0usize;
     for b in key.bytes() {
@@ -53,6 +53,22 @@ fn sensitive(key: &str) -> bool {
     }
     if len <= 18 {
         let norm = &buf[..len];
+        // Drop these fields locally. A six-digit code is not a global ban on
+        // the same number in a pull request, link or unrelated amount.
+        if include_codes
+            && matches!(
+                norm,
+                b"otp"
+                    | b"totp"
+                    | b"verificationcode"
+                    | b"onetimecode"
+                    | b"onetimepassword"
+                    | b"logincode"
+                    | b"devicecode"
+            )
+        {
+            return true;
+        }
         return matches!(
             norm,
             b"secret"
@@ -146,7 +162,7 @@ fn gather_secrets(parent: &Value, secrets: &mut Vec<String>, forms: [Option<&Val
                         .into_iter()
                         .flatten()
                         .any(|form| form_has_field(form, parent));
-                if sensitive(key)
+                if sensitive(key, false)
                     && !(key == "secret" && fields.contains_key("question"))
                     && !form_key
                     && let Some(text) = value.as_str().filter(|text| text.len() >= 4)
@@ -212,6 +228,16 @@ pub(crate) fn redact_text(text: &str, secrets: &[String]) -> String {
     // while refusing these explicit credential-bearing forms even without a separate field.
     if text.len() < 6 {
         return text;
+    }
+    if text.as_bytes().iter().any(u8::is_ascii_digit) {
+        static CODE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(
+                r#"(?i)(\b(?:verification[ _-]?code|login[ _-]?code|one[ _-]?time[ _-]?(?:code|password)|[t]?otp)\b|验证码|驗證碼|認証コード|確認コード|인증번호)([ \t]*(?:is\b|为|為|是|は)?[ \t]*[:：=]?[ \t]*["']?)(?:[0-9]{3}[ -][0-9]{3}|[0-9]{4,8})(?-u:\b)"#
+            ).unwrap()
+        });
+        if let std::borrow::Cow::Owned(clean) = CODE.replace_all(&text, "$1$2[redacted]") {
+            text = clean;
+        }
     }
     let has_space = text.as_bytes().contains(&b' ');
     let has_eq = text.as_bytes().contains(&b'=');
@@ -286,7 +312,7 @@ fn safe_value(value: &Value, secrets: &[String], depth: usize) -> Value {
         Value::Object(fields) => Value::Object(
             fields
                 .iter()
-                .filter(|(key, _)| !sensitive(key))
+                .filter(|(key, _)| !sensitive(key, true))
                 .map(|(key, value)| (key.clone(), safe_value(value, secrets, depth + 1)))
                 .collect(),
         ),
@@ -599,8 +625,10 @@ pub(crate) fn clear_gmail_preview_cache() {
 }
 
 #[cfg(test)]
-static GMAIL_PREVIEW_PARSES: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    // Only count parses initiated by this test, even during parallel UI runs.
+    static GMAIL_PREVIEW_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 fn gmail_preview_digest(raw: &str, secrets: &[String]) -> [u8; 32] {
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
@@ -634,7 +662,7 @@ fn gmail_preview_cached(action: &Value, request: &Value, secrets: &[String]) -> 
         return hit;
     }
     #[cfg(test)]
-    GMAIL_PREVIEW_PARSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    GMAIL_PREVIEW_PARSES.set(GMAIL_PREVIEW_PARSES.get() + 1);
     let preview = URL_SAFE_NO_PAD
         .decode(raw)
         .or_else(|_| URL_SAFE.decode(raw))
@@ -701,6 +729,7 @@ fn safe_action(action: &Value, secrets: &[String]) -> Value {
             "initiator",
             "admin_only",
             "connector_name",
+            "connector_account",
             "standing",
             "can_decide",
             "can_keep_grant",
@@ -890,6 +919,9 @@ fn changed_files(files: &Value, secrets: &[String]) -> Value {
 fn work_activity(records: &[&Value], task: Option<&Value>, secrets: &[String]) -> Value {
     let mut started = None;
     let mut ended = None;
+    let mut pending = HashSet::new();
+    let mut waiting_since = None;
+    let mut waited_ms = 0_i64;
     let mut terminal = false;
     let mut execution = None;
     let mut latest_report = None;
@@ -899,6 +931,28 @@ fn work_activity(records: &[&Value], task: Option<&Value>, secrets: &[String]) -
         let data = &event["data"];
         match event["kind"].as_str() {
             Some("running") if started.is_none() => started = web_rules::event_time(entry),
+            Some("connector_action") if !terminal && data["waits_for_approval"] == true => {
+                if let (Some(id), Some(start), Some(at)) = (
+                    data["action_id"].as_str(),
+                    started,
+                    web_rules::event_time(entry),
+                ) && pending.insert(id)
+                    && pending.len() == 1
+                {
+                    waiting_since = Some(at.max(start));
+                }
+            }
+            Some("connector_action_started" | "connector_action_finished") if !terminal => {
+                if data["action_id"]
+                    .as_str()
+                    .is_some_and(|id| pending.remove(id))
+                    && pending.is_empty()
+                    && let (Some(from), Some(to)) =
+                        (waiting_since.take(), web_rules::event_time(entry))
+                {
+                    waited_ms += (to - from).num_milliseconds().max(0);
+                }
+            }
             Some("execution")
                 if matches!(
                     data["node"]["kind"].as_str(),
@@ -920,6 +974,9 @@ fn work_activity(records: &[&Value], task: Option<&Value>, secrets: &[String]) -
             Some("completed" | "failed" | "stopped" | "interrupted") => {
                 terminal = true;
                 ended = web_rules::event_time(entry).or(ended);
+                if let (Some(from), Some(to)) = (waiting_since.take(), ended) {
+                    waited_ms += (to - from).num_milliseconds().max(0);
+                }
             }
             Some("delegated") => {
                 if let (Some(id), Some(name)) = (data["task_id"].as_str(), data["name"].as_str())
@@ -955,7 +1012,11 @@ fn work_activity(records: &[&Value], task: Option<&Value>, secrets: &[String]) -
             return None;
         }
         let end = latest_report.map_or(end, |report| end.max(report));
-        (end >= start).then(|| (end - start).num_seconds() as u64)
+        (end >= start).then(|| {
+            let total = (end - start).num_milliseconds();
+            waited_ms = waited_ms.min(total);
+            ((total - waited_ms) / 1000) as u64
+        })
     });
     if started.is_none() && bots.is_empty() && execution.is_none() {
         return Value::Null;
@@ -968,6 +1029,12 @@ fn work_activity(records: &[&Value], task: Option<&Value>, secrets: &[String]) -
             json!({"name":redact_text(name, secrets), "status":status})
         ).collect::<Vec<_>>()
     });
+    if waited_ms > 0 {
+        activity["waited_ms"] = json!(waited_ms);
+    }
+    if let Some(waiting) = waiting_since {
+        activity["waiting_since_ms"] = json!(waiting.timestamp_millis());
+    }
     if let Some(execution) = execution {
         activity["execution"] = execution;
     }
@@ -1733,16 +1800,16 @@ mod cache_tests {
             "action": action.clone()
         })];
 
-        let before = GMAIL_PREVIEW_PARSES.load(std::sync::atomic::Ordering::Relaxed);
+        let before = GMAIL_PREVIEW_PARSES.get();
         let first = dialogue(&entries);
-        let after_first = GMAIL_PREVIEW_PARSES.load(std::sync::atomic::Ordering::Relaxed);
+        let after_first = GMAIL_PREVIEW_PARSES.get();
         assert_eq!(after_first - before, 1, "initial render parses once");
 
         for _ in 0..4 {
             let repeated = dialogue(&entries);
             assert_eq!(repeated, first);
         }
-        let after_repeats = GMAIL_PREVIEW_PARSES.load(std::sync::atomic::Ordering::Relaxed);
+        let after_repeats = GMAIL_PREVIEW_PARSES.get();
         assert_eq!(
             after_repeats, after_first,
             "repeated renders must reuse cached gmail_preview without reparsing"
@@ -1758,7 +1825,7 @@ mod cache_tests {
             }),
         );
         let redacted = dialogue(&with_secret);
-        let after_secret = GMAIL_PREVIEW_PARSES.load(std::sync::atomic::Ordering::Relaxed);
+        let after_secret = GMAIL_PREVIEW_PARSES.get();
         assert_eq!(
             after_secret - after_repeats,
             1,
@@ -1775,7 +1842,7 @@ mod cache_tests {
 
         clear_gmail_preview_cache();
         let _ = dialogue(&with_secret);
-        let after_clear = GMAIL_PREVIEW_PARSES.load(std::sync::atomic::Ordering::Relaxed);
+        let after_clear = GMAIL_PREVIEW_PARSES.get();
         assert_eq!(
             after_clear - after_secret,
             1,

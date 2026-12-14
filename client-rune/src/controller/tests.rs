@@ -1,5 +1,35 @@
 use super::*;
 
+/// Keep the real child lifecycle while avoiding an executable write just before
+/// every parallel spawn. Every owner still gets its own port, home and session.
+#[cfg(unix)]
+pub(crate) fn ready_backend(
+    port: u16,
+    home: &std::path::Path,
+) -> (std::sync::Arc<genmubot_client_core::Server>, u32) {
+    use genmubot_client_core::State as Backend;
+    let server = std::sync::Arc::new(genmubot_client_core::Server::start(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ready-backend.sh"),
+        port,
+        home.to_owned(),
+        home.join("backend.log"),
+        "Fixture failed".into(),
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match server.state() {
+            Backend::Ready(session) => return (server, session),
+            Backend::Starting if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            state => {
+                server.quit();
+                panic!("Owned fixture failed to start on port {port}: {state:?}");
+            }
+        }
+    }
+}
+
 pub(crate) fn answer_panel(state: &mut State, tx: &mut Tx, path: &str, value: Value) {
     assert!(
         apply(state, panel_ev(path, Ok(value)), tx),
@@ -3140,12 +3170,9 @@ fn thread_fork_switches_to_new_thread_and_posts_to_fork_endpoint() {
 
     #[cfg(unix)]
     let reply = {
-        use genmubot_client_core::{Api, Server, server::State as ServerState};
+        use genmubot_client_core::Api;
         use std::io::{Read, Write};
         use std::net::TcpListener;
-        use std::os::unix::fs::PermissionsExt;
-        use std::sync::Arc;
-        use std::time::{Duration, Instant};
 
         // 1. Worker posts to POST /api/bots/{id}/threads/fork with exact payload.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3166,28 +3193,7 @@ fn thread_fork_switches_to_new_thread_and_posts_to_fork_endpoint() {
         });
 
         let home = tempfile::tempdir().unwrap();
-        let script = home.path().join("ready-fixture");
-        std::fs::write(
-            &script,
-            "#!/bin/sh\nprintf 'GENMUBOT_DESKTOP_READY\\n'\ncat >/dev/null\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let owned = Arc::new(Server::start(
-            script,
-            port,
-            home.path().to_owned(),
-            home.path().join("backend.log"),
-            "fork fixture failed".into(),
-        ));
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let session = loop {
-            if let ServerState::Ready(session) = owned.state() {
-                break session;
-            }
-            assert!(Instant::now() < deadline, "fixture: {:?}", owned.state());
-            std::thread::sleep(Duration::from_millis(10));
-        };
+        let (owned, session) = ready_backend(port, home.path());
         let mut api = Api::new(port, owned.clone(), Some(session));
         api.csrf = "fixture-csrf-token".into();
         let result = worker::mutate_for_test(
@@ -3199,7 +3205,6 @@ fn thread_fork_switches_to_new_thread_and_posts_to_fork_endpoint() {
                 up_to_task_id: "task-99".into(),
             },
             Some("alpha"),
-            Some("t-origin"),
         );
         owned.quit();
         let reply = result.expect("fork POST succeeds");
@@ -3255,12 +3260,9 @@ fn in_place_thread_compact_stays_on_same_thread_clears_dev_context_and_posts_com
 
     #[cfg(unix)]
     let reply = {
-        use genmubot_client_core::{Api, Server, server::State as ServerState};
+        use genmubot_client_core::Api;
         use std::io::{Read, Write};
         use std::net::TcpListener;
-        use std::os::unix::fs::PermissionsExt;
-        use std::sync::Arc;
-        use std::time::{Duration, Instant};
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -3280,28 +3282,7 @@ fn in_place_thread_compact_stays_on_same_thread_clears_dev_context_and_posts_com
         });
 
         let home = tempfile::tempdir().unwrap();
-        let script = home.path().join("ready-fixture");
-        std::fs::write(
-            &script,
-            "#!/bin/sh\nprintf 'GENMUBOT_DESKTOP_READY\\n'\ncat >/dev/null\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let owned = Arc::new(Server::start(
-            script,
-            port,
-            home.path().to_owned(),
-            home.path().join("backend.log"),
-            "compact fixture failed".into(),
-        ));
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let session = loop {
-            if let ServerState::Ready(session) = owned.state() {
-                break session;
-            }
-            assert!(Instant::now() < deadline, "fixture: {:?}", owned.state());
-            std::thread::sleep(Duration::from_millis(10));
-        };
+        let (owned, session) = ready_backend(port, home.path());
         let mut api = Api::new(port, owned.clone(), Some(session));
         api.csrf = "fixture-csrf-token".into();
         let result = worker::mutate_for_test(
@@ -3312,7 +3293,6 @@ fn in_place_thread_compact_stays_on_same_thread_clears_dev_context_and_posts_com
                 source_thread: Some("t-origin".into()),
             },
             Some("alpha"),
-            Some("t-origin"),
         );
         owned.quit();
         let reply = result.expect("compact POST succeeds");

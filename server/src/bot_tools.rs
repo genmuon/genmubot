@@ -1398,7 +1398,7 @@ impl Scope {
                 self.check(id)?;
                 self.app
                     .connectors
-                    .tools_for_bot(&self.app, id, &arguments["tools"])
+                    .tools_for_bot_page(&self.app, id, &arguments["tools"], &arguments["cursor"])
                     .await
             }
             "connector_call" => {

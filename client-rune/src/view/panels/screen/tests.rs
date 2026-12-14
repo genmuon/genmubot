@@ -668,13 +668,11 @@ fn a_takeover_reply_from_an_old_session_cannot_hand_back_the_new_one() {
 #[cfg(unix)]
 #[test]
 fn requests_waiting_to_send_are_cancelled_when_the_page_closes() {
-    use genmubot_client_core::{Server, State as ServerState};
     use std::{
         fs,
         io::{Read, Write},
         net::TcpListener,
-        os::unix::fs::PermissionsExt,
-        sync::{Arc, mpsc},
+        sync::mpsc,
         thread,
     };
 
@@ -687,31 +685,10 @@ fn requests_waiting_to_send_are_cancelled_when_the_page_closes() {
             .as_nanos()
     ));
     fs::create_dir(&home).unwrap();
-    let executable = home.join("owned-child");
-    fs::write(
-        &executable,
-        "#!/bin/sh\nprintf 'GENMUBOT_DESKTOP_READY\\n'\ncat >/dev/null\n",
-    )
-    .unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     listener.set_nonblocking(true).unwrap();
-    let server = Arc::new(Server::start(
-        executable,
-        port,
-        home.clone(),
-        home.join("fixture.log"),
-        "fixture".into(),
-    ));
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let session = loop {
-        if let ServerState::Ready(session) = server.state() {
-            break session;
-        }
-        assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(5));
-    };
+    let (server, session) = crate::controller::tests::ready_backend(port, &home);
     let mut api = Api::new(port, server.clone(), Some(session));
     api.csrf = "synthetic-screen-csrf".into();
     let (stop, stopped) = mpsc::channel();
@@ -2235,12 +2212,10 @@ fn virtual_frame_body_omits_watching_flag() {
 #[cfg(unix)]
 #[test]
 fn virtual_browser_fetch_omits_watching_and_returns_virtual_frame() {
-    use genmubot_client_core::{Server, State as ServerState};
     use std::{
         fs,
         io::{Read, Write},
         net::TcpListener,
-        os::unix::fs::PermissionsExt,
         sync::{Arc, mpsc},
         thread,
     };
@@ -2254,30 +2229,9 @@ fn virtual_browser_fetch_omits_watching_and_returns_virtual_frame() {
             .as_nanos()
     ));
     fs::create_dir(&home).unwrap();
-    let executable = home.join("owned-child");
-    fs::write(
-        &executable,
-        "#!/bin/sh\nprintf 'GENMUBOT_DESKTOP_READY\\n'\ncat >/dev/null\n",
-    )
-    .unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    let server = Arc::new(Server::start(
-        executable,
-        port,
-        home.clone(),
-        home.join("fixture.log"),
-        "fixture".into(),
-    ));
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let session = loop {
-        if let ServerState::Ready(session) = server.state() {
-            break session;
-        }
-        assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(5));
-    };
+    let (server, session) = crate::controller::tests::ready_backend(port, &home);
     let mut api = Api::new(port, server.clone(), Some(session));
     api.csrf = "synthetic-virtual-csrf".into();
     let (body_tx, body_rx) = mpsc::channel();

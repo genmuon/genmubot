@@ -132,6 +132,291 @@ fn sse_decoder_preserves_multibyte_utf8_split_across_chunks() {
     assert_eq!(out[0].data, "{\"text\":\"你好世界🚀\"}");
 }
 
+#[test]
+fn parallel_read_prefix_never_crosses_an_ordered_call() {
+    let names = [
+        Some("read_file"),
+        Some("grep_search"),
+        Some("list_files"),
+        Some("edit_file"),
+        Some("run_command"),
+        None,
+    ];
+    for code in 0..6usize.pow(6) {
+        let calls: [_; 6] = std::array::from_fn(|i| names[code / 6usize.pow(i as u32) % 6]);
+        let batch = crate::bridge_extras::independent_reads(&calls, |name| *name);
+        let expected = calls
+            .iter()
+            .position(|name| !names[..3].contains(name))
+            .unwrap_or(6)
+            .min(4);
+        assert_eq!(batch.len(), expected);
+    }
+}
+
+#[tokio::test]
+async fn workspace_reads_edits_and_commands_share_one_root_and_detect_intervening_writes() {
+    let ws = tempfile::tempdir().unwrap();
+    let here = ws.path().canonicalize().unwrap();
+    let path = here.join("sample.txt");
+    let rw = ToolContext::init(
+        here,
+        Access::Workspace,
+        false,
+        false,
+        String::new(),
+        None,
+        None,
+    )
+    .await;
+    let read = json!({"path":"sample.txt"});
+    let write = json!({"path":"sample.txt","content":"new"});
+    let edit = json!({"path":"sample.txt","old_string":"old","new_string":"new"});
+    std::fs::write(&path, "old-1").unwrap();
+    assert!(rw.execute("write_file", &write).await.1);
+    assert!(rw.execute("read_file", &read).await.0.contains("old-1"));
+    #[cfg(unix)]
+    assert!(
+        !rw.execute(
+            "run_command",
+            &json!({"command":"printf old-2 > sample.txt"})
+        )
+        .await
+        .1
+    );
+    #[cfg(not(unix))]
+    std::fs::write(&path, "old-2").unwrap();
+    for (name, args) in [("write_file", &write), ("edit_file", &edit)] {
+        let (reason, failed) = rw.execute(name, args).await;
+        assert!(failed && reason.contains("changed"), "{reason}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old-2");
+    }
+    assert!(rw.execute("read_file", &read).await.0.contains("old-2"));
+    assert!(!rw.execute("edit_file", &edit).await.1);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "new-2");
+    assert!(!rw.execute("write_file", &write).await.1);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+    std::fs::remove_file(&path).unwrap();
+    assert!(rw.execute("write_file", &write).await.1);
+    assert!(!path.exists());
+    // A new read proves absence. A file created in the meantime still wins.
+    assert!(rw.execute("read_file", &read).await.1);
+    std::fs::write(&path, "peer").unwrap();
+    assert!(rw.execute("write_file", &write).await.1);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "peer");
+    std::fs::remove_file(&path).unwrap();
+    assert!(rw.execute("read_file", &read).await.1);
+    assert!(!rw.execute("write_file", &write).await.1);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+}
+#[tokio::test]
+#[cfg(unix)]
+async fn a_short_wait_returns_the_same_command_once_and_stop_does_not_restart_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = ToolContext::init(
+        dir.path().to_owned(),
+        Access::Workspace,
+        false,
+        false,
+        String::new(),
+        None,
+        None,
+    )
+    .await;
+    let start = json!({"command":"printf x >> count; sleep 0.15; printf final","yield_ms":1});
+    let info: Value = serde_json::from_str(&ctx.tool_run_command(&start).await.unwrap()).unwrap();
+    assert_eq!(info["status"], "running");
+    let wait = json!({"job_id":info["job_id"]});
+    let mixed = json!({"job_id":info["job_id"],"command":"printf y >> count"});
+    assert!(ctx.tool_run_command(&mixed).await.is_err());
+    assert_eq!(ctx.tool_run_command(&wait).await.unwrap(), "final");
+    assert!(ctx.tool_run_command(&wait).await.is_err());
+    assert_eq!(std::fs::read(dir.path().join("count")).unwrap(), b"x");
+    let mut active = Vec::new();
+    for _ in 0..crate::fleet::background::LIMIT {
+        let info: Value = serde_json::from_str(
+            &ctx.tool_run_command(&json!({"command":"sleep 30","yield_ms":1}))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        active.push(info["job_id"].clone());
+    }
+    assert!(ctx.tool_run_command(&start).await.is_err());
+    for id in active {
+        let cancel = json!({"job_id":id,"cancel":true});
+        assert!(ctx
+            .tool_run_command(&cancel)
+            .await
+            .unwrap()
+            .contains("cancelled"));
+        assert!(ctx.tool_run_command(&cancel).await.is_err());
+    }
+    assert_eq!(
+        ctx.tool_run_command(&json!({"command":"printf done"}))
+            .await
+            .unwrap(),
+        "done"
+    );
+}
+#[tokio::test]
+async fn ordered_calls_keep_ids_and_errors_across_reads_writes_and_resume() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    let app = Router::new().fallback(post(move |Json(body): Json<Value>| {
+        let mut log = seen.lock().unwrap();
+        log.push(body);
+        let first = log.len() == 1;
+        async move {
+            let delta = if first {
+                let calls: Vec<_> = [
+                    ("write_file", json!({"path":"a","content":"before"})),
+                    ("read_file", json!({"path":"a"})),
+                    ("list_files", json!({})),
+                    ("read_file", json!({"path":"a","limit":0})),
+                    ("unavailable", json!({})),
+                    (
+                        "edit_file",
+                        json!({"path":"a","old_string":"before","new_string":"after"}),
+                    ),
+                    ("grep_search", json!({"pattern":"after"})),
+                    ("read_file", json!({"path":"a"})),
+                ]
+                .iter()
+                .enumerate()
+                .map(|(i, (name, args))| {
+                    json!({
+                        "index":i,"id":format!("call{i}"),"type":"function",
+                        "function":{"name":name,"arguments":args.to_string()}
+                    })
+                })
+                .collect();
+                json!({"tool_calls":calls})
+            } else {
+                json!({"content":"done"})
+            };
+            let data = json!({"choices":[{"delta":delta}]});
+            (
+                [("content-type", "text/event-stream")],
+                format!("data: {data}\n\ndata: [DONE]\n\n"),
+            )
+        }
+    }));
+    let (base_url, server) = spawn_mock_server(app).await;
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = tempfile::tempdir().unwrap();
+    let mut cfg = Config {
+        protocol: Protocol::OpenAi,
+        base_url,
+        model: "fixture".into(),
+        access: Access::Workspace,
+        offline_commands: true,
+        no_builtin_tools: false,
+        effort: None,
+        resume: None,
+        lease: None,
+        sessions_dir: Some(sessions.path().to_owned()),
+        key_file: None,
+        blocked_loopback_ports: Vec::new(),
+    };
+    for prompt in ["start", "continue"] {
+        let mut out = Vec::new();
+        execute_run(
+            &cfg,
+            dir.path(),
+            prompt,
+            "fixture",
+            None,
+            crate::http_client::no_proxy_no_redirect(),
+            &mut out,
+        )
+        .await
+        .unwrap();
+        let result: Value =
+            serde_json::from_str(std::str::from_utf8(&out).unwrap().lines().last().unwrap())
+                .unwrap();
+        cfg.resume = Some(result["session_id"].as_str().unwrap().to_owned());
+    }
+    server.abort();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a")).unwrap(),
+        "after"
+    );
+    let log = requests.lock().unwrap();
+    assert_eq!(log.len(), 3);
+    for body in &log[1..] {
+        let tools: Vec<_> = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .collect();
+        assert_eq!(tools.len(), 8);
+        for (i, tool) in tools.iter().enumerate() {
+            assert_eq!(tool["tool_call_id"], format!("call{i}"));
+        }
+        for (i, expected) in [
+            (1, "before"),
+            (3, "limit"),
+            (4, "unavailable"),
+            (6, "after"),
+            (7, "after"),
+        ] {
+            assert!(
+                tools[i]["content"].as_str().unwrap().contains(expected),
+                "{:?}",
+                tools[i]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn argument_errors_identify_the_field_and_excess_without_aborting_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file");
+    std::fs::write(&path, "hello").unwrap();
+    let ctx = ToolContext::init(
+        dir.path().to_owned(),
+        Access::ReadOnly,
+        true,
+        false,
+        String::new(),
+        None,
+        None,
+    )
+    .await;
+    for value in [
+        Value::Null,
+        json!(0),
+        json!(-1),
+        json!("2"),
+        json!(1.5),
+        json!(false),
+    ] {
+        for key in ["offset", "limit"] {
+            let (error, failed) = ctx
+                .execute("read_file", &json!({"path":"file",key:value}))
+                .await;
+            assert!(failed && error.contains(key), "{error}");
+        }
+    }
+    for n in [11u64, 12, 999, u64::MAX] {
+        let (error, failed) = ctx.execute("list_files", &json!({"max_depth":n})).await;
+        assert!(
+            failed && error.contains("max_depth") && error.contains(&(n - 10).to_string()),
+            "{error}"
+        );
+    }
+    for name in ["file", "absent"] {
+        assert!(ctx.execute("list_files", &json!({"path":name})).await.1);
+    }
+    assert!(crate::bridge_extras::read_file_bounded(&path, 2, "2 byte")
+        .unwrap_err()
+        .contains("by 3 bytes"));
+    assert!(!ctx.execute("read_file", &json!({"path":"file"})).await.1);
+}
+
 async fn spawn_mock_server(app: Router) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -696,6 +981,125 @@ async fn builtin_workspace_tools_respect_access_and_scrub_secrets() {
     assert!(!cmd_out.contains("sk-secret-env"));
 }
 
+#[tokio::test]
+async fn invalid_or_missing_resume_never_starts_an_empty_conversation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("prior.json");
+    for state in [
+        None,
+        Some(""),
+        Some("!"),
+        Some(r#"{"version":1,"turns":[]}"#),
+        Some(r#"{"version":2,"turns":[{"user":"old","steps":[]}]}"#),
+    ] {
+        if let Some(contents) = state {
+            std::fs::write(&path, contents).unwrap();
+        }
+        let config = Config {
+            protocol: Protocol::OpenAi,
+            base_url: "http://127.0.0.1:1/v1".into(),
+            model: "fixture".into(),
+            access: Access::ReadOnly,
+            offline_commands: true,
+            no_builtin_tools: true,
+            effort: None,
+            resume: Some("prior".into()),
+            lease: None,
+            sessions_dir: Some(dir.path().to_owned()),
+            key_file: None,
+            blocked_loopback_ports: Vec::new(),
+        };
+        let mut out = Vec::new();
+        let err = execute_run(
+            &config,
+            dir.path(),
+            "new",
+            "",
+            None,
+            crate::http_client::no_proxy_no_redirect(),
+            &mut out,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("session history"), "{state:?}: {err}");
+        assert!(out.is_empty());
+        assert_eq!(std::fs::read_to_string(&path).ok().as_deref(), state);
+    }
+}
+
+#[tokio::test]
+async fn replay_of_an_interrupted_step_keeps_results_and_never_replays_tools() {
+    for protocol in [Protocol::OpenAi, Protocol::Anthropic] {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let received = requests.clone();
+        let app = Router::new().fallback(post(move |Json(body): Json<Value>| {
+            let mut seen = received.lock().unwrap();
+            seen.push(body);
+            let n = seen.len();
+            async move {
+                let sse = match (protocol, n) {
+                    (Protocol::OpenAi, 1) => "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"one\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"note\\\"}\"}}]}}]}\n\ndata: [DONE]\n\n",
+                    (Protocol::OpenAi, 2) => "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+                    (Protocol::OpenAi, _) => "data: {\"choices\":[{\"delta\":{\"content\":\"full\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    (Protocol::Anthropic, 1) => "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"one\",\"name\":\"read_file\",\"input\":{\"path\":\"note\"}}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+                    (Protocol::Anthropic, 2) => "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n",
+                    (Protocol::Anthropic, _) => "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"full\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+                };
+                ([("content-type", "text/event-stream")], sse)
+            }
+        }));
+        let (base_url, server) = spawn_mock_server(app).await;
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join("note");
+        std::fs::write(&note, "found").unwrap();
+        let config = Config {
+            protocol,
+            base_url,
+            model: "fixture".into(),
+            access: Access::ReadOnly,
+            offline_commands: true,
+            no_builtin_tools: false,
+            effort: None,
+            resume: None,
+            lease: None,
+            // Simulate an unavailable checkpoint directory after successful inference.
+            sessions_dir: Some(note),
+            key_file: None,
+            blocked_loopback_ports: Vec::new(),
+        };
+        let mut out = Vec::new();
+        execute_run(
+            &config,
+            dir.path(),
+            "summarize",
+            "fixture",
+            None,
+            crate::http_client::no_proxy_no_redirect(),
+            &mut out,
+        )
+        .await
+        .unwrap();
+        server.abort();
+        let calls = requests.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[1], calls[2]);
+        assert!(calls[1].to_string().contains("found"));
+        let records: Vec<Value> = std::str::from_utf8(&out)
+            .unwrap()
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        assert_eq!(records.iter().filter(|e| e["type"] == "user").count(), 1);
+        let result = records.last().unwrap();
+        assert_eq!(result["result"], "full");
+        assert_eq!(result["session_id"], "");
+        assert_eq!(result["is_error"], false);
+        assert!(!records
+            .iter()
+            .any(|e| e["type"] == "stream_event" && e.to_string().contains("full")));
+    }
+}
+
 #[test]
 fn session_persistence_trims_cleanly_to_max_saved_turns() {
     let dir = tempfile::tempdir().unwrap();
@@ -711,8 +1115,8 @@ fn session_persistence_trims_cleanly_to_max_saved_turns() {
             }],
         })
         .collect();
-    save_session(Some(dir.path()), "sess-trim", &turns).unwrap();
-    let loaded = load_session(Some(dir.path()), "sess-trim");
+    save_session(Some(dir.path()), "sess-trim", turns).unwrap();
+    let loaded = load_session(Some(dir.path()), "sess-trim").unwrap();
     assert_eq!(loaded.len(), MAX_SAVED_TURNS);
     assert_eq!(loaded.first().unwrap().user, "turn-20");
     assert_eq!(loaded.last().unwrap().user, "turn-99");
@@ -1174,6 +1578,15 @@ async fn non_sse_json_refusal_and_empty_eof_emit_error_instead_of_success() {
                             ),
                         )
                             .into_response(),
+                        3..=5 => (
+                            StatusCode::OK,
+                            [("content-type", "text/event-stream")],
+                            Body::from(match m {
+                                3 => "data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n",
+                                4 => "data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\ndata: {\"error\":{\"message\":\"upstream abort\"}}\n\n",
+                                _ => "data: {\"choices\":[{\"delta\":{\"content\":\"half\"},\"finish_reason\":\"cancelled\"}]}\n\ndata: [DONE]\n\n",
+                            }),
+                        ).into_response(),
                         // 2: premature empty EOF
                         _ => (
                             StatusCode::OK,
@@ -1208,6 +1621,9 @@ async fn non_sse_json_refusal_and_empty_eof_emit_error_instead_of_success() {
         (0, "insufficient_quota"),
         (1, "content_filter"),
         (2, "empty"),
+        (3, "incomplete"),
+        (4, "upstream abort"),
+        (5, "cancelled"),
     ] {
         *mode.lock().unwrap() = case;
         let mut out = Vec::new();
@@ -1227,6 +1643,7 @@ async fn non_sse_json_refusal_and_empty_eof_emit_error_instead_of_success() {
         assert_eq!(last["type"], "result");
         assert_eq!(last["subtype"], "error_during_execution");
         assert_eq!(last["is_error"], true);
+        assert_eq!(last["session_id"], "");
     }
 
     server_handle.abort();
@@ -2018,7 +2435,7 @@ async fn multimodal_attachments_load_once_and_resume_does_not_reinline_prior_tur
         protocol: Protocol::Anthropic,
         base_url,
         model: "claude-sonnet-test".into(),
-        access: Access::ReadOnly,
+        access: Access::Workspace,
         offline_commands: false,
         no_builtin_tools: false,
         effort: None,
@@ -2065,6 +2482,16 @@ async fn multimodal_attachments_load_once_and_resume_does_not_reinline_prior_tur
 
     let reqs = requests.lock().unwrap();
     assert_eq!(reqs.len(), 3);
+    // Changing screenshots, invoking tools and resuming cannot reorder the prefix.
+    for request in &reqs[1..] {
+        assert_eq!(request["system"], reqs[0]["system"]);
+        assert_eq!(request["tools"], reqs[0]["tools"]);
+    }
+    assert!(reqs[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v["name"] == "web_search"));
     // Step 0 and Step 1 of Turn 1 both carry turn1.png (loaded once, even after disk removal).
     assert!(reqs[0]["messages"][0]["content"]
         .as_array()

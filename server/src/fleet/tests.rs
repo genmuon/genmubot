@@ -365,6 +365,65 @@ fn delegation_uses_the_source_snapshot_and_intersects_target_permissions() {
     assert!(ask(&a, &mut c, "b", "t", "Alice", "Wrong source owner").is_err());
 }
 #[test]
+fn an_idle_child_does_not_hold_the_parent_and_its_report_waits_for_the_answer() {
+    let a = crate::solo_app();
+    let mut c = fixture();
+    ask(&a, &mut c, "a", "t", "Bob", "Build").unwrap();
+    let child: String = c
+        .query_row("SELECT id FROM tasks WHERE bot_id='b'", [], |r| r.get(0))
+        .unwrap();
+    c.execute_batch(
+        "INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,expires_at)
+         VALUES('ask','a','t','question','{}','hash','pending',4102444800);"
+    ).unwrap();
+    assert_eq!(
+        finish_task(&a, &c, "t", Ok(())).unwrap(),
+        Some(("completed", None))
+    );
+    output(&c, &child, json!({"type":"result","result":"done"}));
+    assert_eq!(
+        finish_task(&a, &c, &child, Ok(())).unwrap(),
+        Some(("completed", Some("a".into())))
+    );
+    let report: String = c
+        .query_row(
+            "SELECT task_id FROM bot_messages WHERE origin='report'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let ready = |id: &str| bot_workbench::ready_bot(&c, id).unwrap().is_some();
+    for status in [
+        "pending",
+        "approved",
+        "expired",
+        "cancelled",
+        "rejected",
+        "answered",
+        "failed",
+        "executed",
+    ] {
+        c.execute("UPDATE connector_actions SET status=?1", [status])
+            .unwrap();
+        assert_eq!(
+            ready(&report),
+            !matches!(status, "pending" | "approved"),
+            "{status}"
+        );
+    }
+    c.execute_batch(
+        "UPDATE connector_actions SET status='answered';
+         INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('reply','a','ok','queued','new');
+         INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason)
+         VALUES('reply','a','action:ask','reply','{}','','');"
+    ).unwrap();
+    assert!(ready("reply"));
+    assert!(!ready(&report));
+    c.execute("UPDATE tasks SET status='completed' WHERE id='reply'", [])
+        .unwrap();
+    assert!(ready(&report));
+}
+#[test]
 fn a_report_and_task_completion_commit_together() {
     let a = crate::solo_app();
     let mut c = fixture();

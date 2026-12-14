@@ -1,4 +1,29 @@
 use super::*;
+#[test]
+fn labelled_verification_codes_do_not_hide_pr_numbers_or_links() {
+    let references = "PR #123456 https://example.test/repo/pull/123456 issue 4567 status code 400";
+    for label in [
+        "OTP=",
+        "verification code is ",
+        "Login code: ",
+        "验证码是",
+        "驗證碼：",
+        "認証コードは",
+        "인증번호 ",
+    ] {
+        for code in ["123456", "4567", "123 456", "123-456", "00123456"] {
+            let text = format!("{label}{code}。{references}");
+            let safe = redact_text(&text, &[]);
+            assert_eq!(safe, format!("{label}[redacted]。{references}"));
+            assert_eq!(redact_text(&safe, &[]), safe);
+        }
+    }
+    let request = json!({"otp":"123456","verification_code":4567,"body":{"oneTimeCode":"123456","text":references}});
+    assert_eq!(
+        redacted_approval_display(&request),
+        json!({"body":{"text":references}})
+    );
+}
 
 fn event(id: i64, task: &str, kind: &str, data: Value) -> Value {
     json!({"id":id,"task_id":task,"kind":"task_event","event":{"kind":kind,"data":data}})
@@ -1633,6 +1658,46 @@ fn a_run_still_going_counts_its_changes_until_the_recorded_ones_replace_them() {
     let changes: Vec<&Value> = rows.iter().filter(|row| row["role"] == "changes").collect();
     assert_eq!(changes.len(), 1);
     assert_eq!(changes[0]["files"][0]["added"], 3);
+}
+
+#[test]
+fn approval_time_is_a_union_of_blocking_intervals_only() {
+    let stamped = |sec, kind, id, blocking| {
+        let mut entry = event(
+            sec,
+            "t",
+            kind,
+            json!({"action_id":id, "waits_for_approval":blocking}),
+        );
+        entry["event"]["created_at"] = json!(format!("2026-11-28T10:00:{sec:02}Z"));
+        entry
+    };
+    let run = |entries: &[Value]| work_activity(&entries.iter().collect::<Vec<_>>(), None, &[]);
+    for terminal in ["completed", "stopped", "interrupted", "failed"] {
+        let mut events = vec![
+            stamped(0, "running", "", false),
+            stamped(1, "connector_action", "a", true),
+            stamped(2, "connector_action", "notice", false),
+            stamped(3, "connector_action", "b", true),
+            stamped(4, "connector_action_started", "a", false),
+            stamped(5, "connector_action_finished", "a", false),
+        ];
+        let live = run(&events);
+        assert_eq!(
+            live["waiting_since_ms"],
+            live["started_ms"].as_i64().unwrap() + 1000
+        );
+        events.extend([
+            stamped(6, "connector_action_finished", "b", false),
+            stamped(8, "connector_action", "c", true),
+            stamped(11, terminal, "", false),
+            stamped(12, "connector_action_finished", "c", false),
+        ]);
+        let finished = run(&events);
+        assert_eq!(finished["elapsed_secs"], 3);
+        assert_eq!(finished["waited_ms"], 8000);
+        assert!(finished["waiting_since_ms"].is_null());
+    }
 }
 
 #[test]

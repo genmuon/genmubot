@@ -736,12 +736,13 @@ fn unready_state_never_dispatches_a_send() {
 fn stop_remains_available_while_another_mutation_is_in_flight() {
     let mut s = state();
     s.running = true;
+    s.thinking = vec![("visible".into(), "b".into(), String::new())];
     s.busy = true;
     let mut rt = runtime(s, (1120.0, 780.0));
     rt.tap_key("stop");
     rt.upd(|s| s.composer = TextEdit::new("待发送"));
     rt.tap_key("send");
-    assert!(matches!(rt.state.actions.as_slice(), [Action::Stop]));
+    assert!(matches!(rt.state.actions.as_slice(), [Action::Stop(task)] if task == "visible"));
 }
 
 #[test]

@@ -281,7 +281,7 @@ pub fn file_checksum(path: &FsPath) -> Result<String, ApiError> {
         }
         file
     };
-    Ok(format!("{:x}", Sha256::digest(chat_sized(file)?)))
+    Ok(content_sha256(&chat_sized(file)?))
 }
 
 /// Open a small local file without following links at any component, including the parent.
@@ -1523,7 +1523,7 @@ fn workspace_root_accepts_absolute_and_canonical_windows_paths() {
 pub async fn share(a: &App, bot: &str, task: &str, path: &str) -> Result<Value, String> {
     let (project, thread, filename, bytes) = read_for_bot(a, bot, task, path).await?;
     check_chat_file(&filename, &bytes).map_err(|error| error.1)?;
-    let hash = format!("{:x}", Sha256::digest(&bytes));
+    let hash = content_sha256(&bytes);
     // Codex's pictures go in by themselves, and the bot often sends the same one again.
     // Looked up and saved under one lock, so two at once still make one.
     let c = a.db.lock().unwrap();

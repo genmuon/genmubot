@@ -77,6 +77,81 @@ proptest! {
 }
 
 #[test]
+fn only_missing_current_attachments_are_reported_and_valid_siblings_survive() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join(".genmubot/attachments");
+    std::fs::create_dir_all(&root).unwrap();
+    let block = |paths: &[&str]| {
+        format!(
+            "{ATTACHMENT_MARKER}\n{}",
+            json!(paths
+                .iter()
+                .map(|name| json!({"path":format!(".genmubot/attachments/{name}")}))
+                .collect::<Vec<_>>())
+        )
+    };
+    let active = ["doc.txt", "pic.png"];
+    let prompt = format!(
+        "<previous_conversation>\n{}\n</previous_conversation>\n\nrequest\n{}",
+        block(&["old.png"]),
+        block(&active)
+    );
+    for present in 0..4 {
+        for (i, name) in active.iter().enumerate() {
+            let file = root.join(name);
+            if present & (1 << i) != 0 {
+                std::fs::write(
+                    file,
+                    if i == 0 {
+                        b"text".as_slice()
+                    } else {
+                        b"\x89PNG\r\n\x1a\n"
+                    },
+                )
+                .unwrap();
+            } else if file.exists() {
+                std::fs::remove_file(file).unwrap();
+            }
+        }
+        let (user, paths, loaded) = prepare_attachments(dir.path(), &prompt);
+        assert_eq!(paths.len(), 2);
+        assert_eq!(loaded.len(), usize::from(present & 2 != 0));
+        assert!(user.starts_with(&prompt));
+        for i in 0..2 {
+            assert_eq!(
+                user.contains(&format!("Attachment {} is missing", i + 1)),
+                present & (1 << i) == 0
+            );
+        }
+    }
+}
+
+#[test]
+fn historical_and_quoted_markers_cannot_reattach_old_files() {
+    let block = |file: &str| {
+        format!(
+            "{ATTACHMENT_MARKER}\n{}",
+            json!([{"path":format!(".genmubot/attachments/{file}.png")}])
+        )
+    };
+    for quote in [
+        format!(
+            "<previous_conversation>\nreply\n{}\n</previous_conversation>\n\n",
+            block("old")
+        ),
+        format!("quoted: {}\n", block("old")),
+        format!("> {}\n", block("old")),
+    ] {
+        let prompt = format!("{quote}continue\n{}", block("current"));
+        assert_eq!(
+            extract_prompt_attachment_paths(&prompt),
+            [".genmubot/attachments/current.png"]
+        );
+        assert!(extract_prompt_attachment_paths(&quote).is_empty());
+    }
+}
+
+#[test]
 fn extract_prompt_attachment_paths_handles_multiple_room_blocks_and_dedups() {
     let prompt = format!(
             "Alice said:\n{ATTACHMENT_MARKER}\n\
@@ -1512,13 +1587,44 @@ proptest! {
 }
 
 #[test]
+fn exactly_one_concurrent_writer_can_replace_a_read_version() {
+    for size in [0, 1, 1024, 65_537] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared.txt");
+        let data = vec![b'a'; size];
+        std::fs::write(&path, &data).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let ok = std::thread::scope(|scope| {
+            let jobs = [b"first".as_slice(), b"second".as_slice()].map(|next| {
+                let versions = FileVersions::default();
+                versions.observe(&path, &data, None);
+                let (path, gate) = (&path, &barrier);
+                scope.spawn(move || {
+                    gate.wait();
+                    versions.write(path, next, None).is_ok()
+                })
+            });
+            jobs.into_iter()
+                .map(|j| j.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(ok.iter().filter(|v| **v).count(), 1);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            if ok[0] { "first" } else { "second" }
+        );
+    }
+}
+#[test]
 fn apply_file_edit_rejects_empty_old_string() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("sample.txt");
     std::fs::write(&file, "hello world\n").unwrap();
 
     for replace_all in [false, true] {
-        let err = apply_file_edit(&file, "", "replacement", replace_all, 1024).unwrap_err();
+        let err = FileVersions::default()
+            .edit(&file, "", "replacement", replace_all, 1024)
+            .unwrap_err();
         assert!(
             err.contains("empty"),
             "expected empty old_string error, got: {err}"
@@ -1590,6 +1696,42 @@ async fn wait_pid_gone(pid: i32) -> bool {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn command_timeout_and_turn_cleanup_stop_all_local_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = run_shell_command("sleep 30", dir.path(), Duration::from_millis(20), 100).await;
+    assert!(run.unwrap_err().contains("timed out"));
+    let tools = WorkspaceTools::default();
+    let args = json!({"command":"echo $$ > running; sleep 30","yield_ms":1});
+    let CommandReply::State(running) = tools
+        .command(&args, dir.path(), |_| unreachable!())
+        .await
+        .unwrap()
+    else {
+        panic!("did not yield")
+    };
+    let wait = json!({"job_id": running["job_id"]});
+    assert!(WorkspaceTools::default()
+        .command(&wait, dir.path(), |_| unreachable!())
+        .await
+        .is_err());
+    let pid = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if let Some(pid) = std::fs::read_to_string(dir.path().join("running"))
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+            {
+                return pid;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(tools);
+    assert!(wait_pid_gone(pid).await);
+}
+#[cfg(unix)]
+#[tokio::test]
 async fn run_shell_command_terminates_detached_grandchild_with_redirected_stdio() {
     let dir = tempfile::tempdir().unwrap();
     let pid_file = dir.path().join("bg.pid");
@@ -1600,7 +1742,7 @@ async fn run_shell_command_terminates_detached_grandchild_with_redirected_stdio(
     let out = run_shell_command(&cmd, dir.path(), Duration::from_secs(10), 64 * 1024)
         .await
         .unwrap();
-    assert_eq!(out.exit_code, 0);
+    assert_eq!(out.exit_code, Some(0));
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "done");
 
     let pid: i32 = std::fs::read_to_string(&pid_file)
@@ -1650,7 +1792,7 @@ async fn run_shell_command_preserves_output_when_grandchild_holds_pipe_open() {
     );
 
     let out1 = res1.unwrap();
-    assert_eq!(out1.exit_code, 0);
+    assert_eq!(out1.exit_code, Some(0));
     assert!(
         String::from_utf8_lossy(&out1.stdout).contains("hello-before-bg"),
         "stdout lost on drain timeout: {:?}",
@@ -1663,7 +1805,7 @@ async fn run_shell_command_preserves_output_when_grandchild_holds_pipe_open() {
     );
 
     let out2 = res2.unwrap();
-    assert_eq!(out2.exit_code, 0);
+    assert_eq!(out2.exit_code, Some(0));
     assert!(
         String::from_utf8_lossy(&out2.stdout).contains("fast-stdout"),
         "already-closed stdout lost when stderr timed out: {:?}",

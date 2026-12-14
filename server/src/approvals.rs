@@ -530,6 +530,7 @@ const LIFETIME_SECONDS: i64 = 24 * 3600;
 const RESULT_LIMIT: usize = 64 * 1024;
 const MAIL_DELIVERY: &str = "_mail_delivery";
 const ATTACHED_FILES: &str = "_attached_files";
+const ACCOUNT: &str = "connector_account";
 pub const QUESTION: &str = "question";
 pub const REQUEST_PREFIX: &str = "action:";
 
@@ -795,7 +796,13 @@ CREATE TABLE IF NOT EXISTS bot_approval_modes(bot_id TEXT PRIMARY KEY REFERENCES
 }
 // Keep the same action visible in each source conversation, including after it is decided.
 fn action_event(c: &Connection, task: &str, kind: &str, data: Value) -> rusqlite::Result<()> {
-    event(c, task, kind, data.clone())?;
+    // Only the caller of the synchronous permission prompt stops working.
+    // Its parents receive a notification and may still be running.
+    let mut local = data.clone();
+    if kind == "connector_action" && data["connector"] == permission::CONNECTOR {
+        local["waits_for_approval"] = json!(true);
+    }
+    event(c, task, kind, local)?;
     let mut shown = std::collections::HashSet::new();
     let current: String =
         c.query_row("SELECT bot_id FROM tasks WHERE id=?1", [task], |r| r.get(0))?;
@@ -1197,6 +1204,7 @@ fn row_raw(a: &App, r: &rusqlite::Row) -> rusqlite::Result<Value> {
     let attached = request
         .as_object_mut()
         .and_then(|request| request.remove(ATTACHED_FILES));
+    let account = request.as_object_mut().and_then(|r| r.remove(ACCOUNT));
     if mail_delivery(
         &connector,
         request["method"].as_str().unwrap_or_default(),
@@ -1236,6 +1244,9 @@ fn row_raw(a: &App, r: &rusqlite::Row) -> rusqlite::Result<Value> {
     }
     if let Some(attached) = attached {
         action[ATTACHED_FILES] = attached;
+    }
+    if let Some(account) = account {
+        action[ACCOUNT] = account;
     }
     if a.tool_provider.connector_id() == Some(connector.as_str()) {
         if let Some(fields) = request["path"]
@@ -1355,15 +1366,22 @@ fn ownership(a: &crate::App, c: &Connection, action: &mut Value) -> rusqlite::Re
     Ok(())
 }
 /// The request as the table keeps it, and the hash a decision has to name.
-fn stored_with_files(request: &ConnectorRequest, attached: Option<&Value>) -> (String, String) {
+fn stored_with_files(
+    request: &ConnectorRequest,
+    attached: Option<&Value>,
+    account: Option<&str>,
+) -> (String, String) {
     let mail_current = mail_delivery(&request.connector, &request.method, &request.path)
         && request
             .body
             .as_ref()
             .is_some_and(|body| ["forward", "files"].iter().any(|key| !body[*key].is_null()));
     let has_attached = attached.is_some_and(|v| v.as_object().is_some_and(|m| !m.is_empty()));
-    let text = if mail_current || has_attached {
+    let text = if mail_current || has_attached || account.is_some() {
         let mut stored = serde_json::to_value(request).expect("Request serializes");
+        if let Some(account) = account {
+            stored[ACCOUNT] = json!(account);
+        }
         if mail_current {
             stored[MAIL_DELIVERY] = json!(true);
         }
@@ -1416,7 +1434,8 @@ fn create_record(
         }
         Value::Object(map)
     });
-    let (text, hash) = stored_with_files(request, attached.as_ref());
+    let account = a.connectors.approval_account(&request.connector);
+    let (text, hash) = stored_with_files(request, attached.as_ref(), account.as_deref());
     let id = Uuid::new_v4().to_string();
     c.execute(
         "INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,expires_at) VALUES(?1,?2,?3,?4,?5,?6,'pending',?7)",
@@ -1927,10 +1946,11 @@ pub fn sweep(c: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
 fn tell_expired(a: &App, c: &Connection, id: &str) -> Result<Option<String>, ApiError> {
     let action = get(a, c, id)?;
     let connector = action["connector"].as_str().unwrap_or_default();
-    if connector == permission::CONNECTOR || connector == QUESTION {
-        return Ok(None);
-    }
     let bot = action["bot_id"].as_str().unwrap_or_default().to_owned();
+    if connector == permission::CONNECTOR || connector == QUESTION {
+        // No message for an expired question. A queued report may now be ready.
+        return Ok(Some(bot));
+    }
     let content = format!(
         "你提交的操作 {connector} {} {} 等了 {} 小时没人批准，已经过期，没有执行。告诉用户这件事；还需要的话，等用户确认后再重新提交。",
         action["request"]["method"].as_str().unwrap_or_default(),

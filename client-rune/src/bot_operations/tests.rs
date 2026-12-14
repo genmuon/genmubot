@@ -318,12 +318,11 @@ fn current_main_busy_market_and_special_guards_follow_react() {
 #[cfg(unix)]
 mod transport {
     use super::*;
-    use genmubot_client_core::{Server, State};
+    use genmubot_client_core::Server;
     use std::{
         fs,
         io::{Read, Write},
         net::{TcpListener, TcpStream},
-        os::unix::fs::PermissionsExt,
         sync::Arc,
         thread::{self, JoinHandle},
         time::{Duration, Instant},
@@ -458,32 +457,7 @@ mod transport {
                 }
                 writes
             });
-            let executable = home.path().join("synthetic-owned-child");
-            fs::write(
-                &executable,
-                "#!/bin/sh\nprintf 'GENMUBOT_DESKTOP_READY\\n'\ncat >/dev/null\n",
-            )
-            .unwrap();
-            fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
-            let server = Arc::new(Server::start(
-                executable,
-                port,
-                home.path().to_owned(),
-                home.path().join("fixture.log"),
-                "fixture".into(),
-            ));
-            let deadline = Instant::now() + Duration::from_secs(3);
-            let session = loop {
-                if let State::Ready(session) = server.state() {
-                    break session;
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "synthetic child: {:?}",
-                    server.state()
-                );
-                thread::sleep(Duration::from_millis(5));
-            };
+            let (server, session) = crate::controller::tests::ready_backend(port, home.path());
             let mut api = Api::new(port, server.clone(), Some(session));
             api.csrf = "fixture-csrf".into();
             Self {

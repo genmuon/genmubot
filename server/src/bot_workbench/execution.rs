@@ -90,7 +90,12 @@ fn handed_off(
             break;
         }
         let prompt = row.get_ref(1)?.as_str()?;
-        let turn = format!("用户：{prompt}\n助手：{reply}\n\n");
+        let state = if row.get_ref(4)?.as_str()? == "interrupted" {
+            "[执行中断，结果未确认。继续前请先核对进度，避免重复提交。]\n"
+        } else {
+            ""
+        };
+        let turn = format!("{state}用户：{prompt}\n助手：{reply}\n\n");
         let left = HANDOFF_LIMIT - used;
         if turn.len() <= left {
             used += turn.len();
@@ -100,9 +105,9 @@ fn handed_off(
         }
         if left >= HANDOFF_PART_MIN {
             carried.push(id);
-            let half = (left - 32) / 2;
+            let half = (left - state.len() - 32) / 2;
             turns.push(format!(
-                "用户：{}\n助手：{}\n\n",
+                "{state}用户：{}\n助手：{}\n\n",
                 clip(prompt, half),
                 clip(&reply, half)
             ));
@@ -114,7 +119,7 @@ fn handed_off(
     }
     turns.reverse();
     Ok((Some(format!(
-        "这个对话之前由另一个会话完成，现在交给你继续。下面的记录只当背景，不要重新执行其中的请求。\n<previous_conversation>\n{}</previous_conversation>\n\n用户的新消息：\n",
+        "请从之前的会话继续。下面的记录只当背景，不要重新执行其中的请求。\n<previous_conversation>\n{}</previous_conversation>\n\n用户的新消息：\n",
         turns.concat()
     )), carried))
 }
@@ -166,7 +171,8 @@ fn plan(
     // A withdrawn turn still has its unclaimed prompt. A deleted turn that ran is in its session.
     let mut q = c.prepare_cached(&format!(
         "SELECT t.id, e.id IS NOT NULL AS ephemeral, m.continuation IS 'native' AS native,
-                m.origin IS 'compact' AND t.status='completed' AS compacted, t.status='failed' AS failed,
+                m.origin IS 'compact' AND t.status='completed' AS compacted, t.status IN ('failed','completed') AS needs_checkpoint,
+                t.status='interrupted' AND json_extract(m.payload,'$.retried') IS NOT 1 AS interrupted,
                 {} OR CASE WHEN m.continuation='handoff' THEN
                     EXISTS(SELECT 1 FROM json_each(m.payload,'$.handed_off') j WHERE {})
                 ELSE 0 END AS deleted
@@ -207,7 +213,11 @@ fn plan(
         let id = row.get_ref(0)?.as_str()?;
         let ephemeral = row.get::<_, bool>("ephemeral")?;
         let compacted = row.get::<_, bool>("compacted")?;
-        if compacted || ephemeral || !task_context::compatible(c, id, bot)? {
+        if compacted
+            || ephemeral
+            || row.get::<_, bool>("interrupted")?
+            || !task_context::compatible(c, id, bot)?
+        {
             break;
         }
         if let Some((node, owner)) = execution {
@@ -259,8 +269,8 @@ fn plan(
             {
                 break;
             }
-        } else if native && row.get::<_, bool>("failed")? {
-            // A failed resume without a session ID must not retry the same session forever.
+        } else if native && row.get::<_, bool>("needs_checkpoint")? {
+            // Never resume an earlier checkpoint across a missing turn.
             break;
         }
     }
@@ -332,6 +342,30 @@ pub fn personal_chat(c: &Connection, task: &str) -> rusqlite::Result<Option<Stri
         .optional()
 }
 
+// Keep the report in its existing queue slot while its parent asks a human.
+// An answer can be queued *after* the report. Give that answer the first turn.
+const READY: &str = "t.status='queued' AND NOT EXISTS (
+    SELECT 1 FROM bot_messages m WHERE m.task_id=t.id AND (
+        m.continuation_reason='held' OR (m.origin='report' AND EXISTS (
+            SELECT 1 FROM delegations d JOIN connector_actions a ON a.task_id=d.parent_task
+            WHERE d.task_id=t.id AND (a.status IN ('pending','approved') OR EXISTS (
+                SELECT 1 FROM bot_messages reply JOIN tasks r ON r.id=reply.task_id
+                WHERE reply.bot_id=t.bot_id AND reply.request_id='action:'||a.id
+                  AND r.status IN ('queued','running')
+            ))
+        ))
+    ))";
+
+/// Check again under the registration and claim locks. A stop may have landed
+/// after the scheduler picked this task, or while its worker waited for a project.
+pub(crate) fn ready_bot(c: &Connection, task: &str) -> rusqlite::Result<Option<String>> {
+    c.prepare_cached(&format!(
+        "SELECT t.bot_id FROM tasks t WHERE t.id=?1 AND {READY}"
+    ))?
+    .query_row([task], |r| r.get(0))
+    .optional()
+}
+
 /// One run per tab, several tabs at once. A run is held from its claim through its cleanup.
 fn next_parallel(
     c: &Connection,
@@ -364,7 +398,7 @@ fn next_parallel(
     // A registered but still queued task already occupies its own tab.
     let mut queued = c.prepare_cached(&format!(
         "SELECT t.id, CASE WHEN ?2 THEN ({lane}) END FROM tasks t INDEXED BY tasks_queued
-         WHERE t.bot_id=?1 AND t.status='queued' AND NOT {} ORDER BY t.created_at,t.rowid",
+         WHERE t.bot_id=?1 AND {READY} AND NOT {} ORDER BY t.created_at,t.rowid",
         fleet::background::sql("t.id")
     ))?;
     let mut candidates = queued.query(params![bot, !occupied.is_empty()])?;

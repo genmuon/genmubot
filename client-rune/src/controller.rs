@@ -2281,9 +2281,7 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                 if mutation
                     && (!state.ready
                         || tab_waits_for_source
-                        || (state.busy
-                            && !model_choice
-                            && !matches!(&action, Action::Stop | Action::StopBackground(_))))
+                        || (state.busy && !model_choice && !matches!(&action, Action::Stop(_))))
                 {
                     if let Some((target, switches)) = model_operation {
                         changed |= state.pending_composer_speeds.remove(&target).is_some();

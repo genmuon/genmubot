@@ -412,6 +412,107 @@ async fn a_long_tool_reply_is_cut_for_bots_but_whole_for_cards() {
     assert_eq!(whole["content"][0]["text"], long);
 }
 #[tokio::test]
+async fn a_broken_or_repeating_second_page_never_becomes_the_catalog() {
+    for page in [
+        json!({}),
+        json!({"tools":{}}),
+        json!({"tools":[{}]}),
+        json!({"tools":[],"nextCursor":"again"}),
+        json!({"tools":[],"nextCursor":7}),
+    ] {
+        let a = crate::solo_app();
+        let hub = hub();
+        signed_in(&hub, "notion");
+        let mut answers = Vec::new();
+        for body in [
+            json!({"tools":[{"name":"first"}],"nextCursor":"again"}),
+            page,
+        ] {
+            answers.extend([
+                (MCP_HELLO.0, rpc(1, json!({}))),
+                ("202 Accepted", String::new()),
+                ("200 OK", rpc(2, body)),
+            ]);
+        }
+        mock(&hub, answers).await;
+        assert!(hub
+            .list_tools(&a, builtin("notion").unwrap())
+            .await
+            .is_err());
+        assert!(hub.tools.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn bounded_catalog_pages_and_definition_fragments_round_trip() {
+    let a = crate::solo_app();
+    let hub = hub();
+    let mut tools: Vec<_> = (0..520)
+        .map(|i| json!({"name":format!("tool{i}"),"description":"日本語".repeat(35)}))
+        .collect();
+    tools[200]["inputSchema"] = json!({"description":"漢字🚀\\\"".repeat(6100)});
+    hub.tools.lock().unwrap().insert(
+        "futu",
+        (
+            tools.clone().into(),
+            Instant::now() + Duration::from_secs(60),
+        ),
+    );
+    for wanted in [
+        Value::Null,
+        json!(["tool200"]),
+        json!(tools.iter().map(|t| &t["name"]).collect::<Vec<_>>()),
+    ] {
+        let mut cursor = Value::Null;
+        let mut names = Vec::new();
+        let mut fragment = String::new();
+        for _ in 0..50 {
+            let page = hub
+                .tools_for_bot_page(&a, "futu", &wanted, &cursor)
+                .await
+                .unwrap();
+            assert!(page.to_string().len() <= 32 * 1024);
+            if let Some(part) = page["definition_fragment"].as_str() {
+                fragment.push_str(part);
+                if let Ok(whole) = serde_json::from_str::<Value>(&fragment) {
+                    assert_eq!(whole, tools[200]);
+                    names.push(whole["name"].clone());
+                    fragment.clear();
+                }
+            }
+            names.extend(
+                page["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|t| t["name"].clone()),
+            );
+            cursor = page["next_cursor"].clone();
+            if cursor.is_null() {
+                break;
+            }
+        }
+        assert!(fragment.is_empty() && cursor.is_null());
+        let expected: Vec<_> = tools
+            .iter()
+            .filter(|t| {
+                wanted
+                    .as_array()
+                    .is_none_or(|list| list.contains(&t["name"]))
+            })
+            .map(|t| t["name"].clone())
+            .collect();
+        assert_eq!(names, expected);
+    }
+    for cursor in [json!(false), json!("bad"), json!("999:0"), json!("0:99999")] {
+        assert!(hub
+            .tools_for_bot_page(&a, "futu", &Value::Null, &cursor)
+            .await
+            .is_err());
+    }
+}
+
+#[tokio::test]
 async fn tool_pagination_cannot_cache_an_incomplete_catalog() {
     let a = crate::solo_app();
     let hub = hub();

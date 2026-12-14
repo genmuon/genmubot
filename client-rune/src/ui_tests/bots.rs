@@ -1172,7 +1172,7 @@ fn a_run_quiet_for_ten_minutes_says_it_may_be_stuck_with_stop_at_hand() {
     });
     assert!(rt.has("message-quiet"));
     rt.tap_key("message-quiet-stop");
-    assert!(matches!(last_act(&rt), Some(Action::StopBackground(task)) if task == "task-1"));
+    assert!(matches!(last_act(&rt), Some(Action::Stop(task)) if task == "task-1"));
 }
 
 #[test]

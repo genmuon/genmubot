@@ -31,14 +31,11 @@ const MAX_ITERATIONS: usize = 40;
 const MAX_SAVED_TURNS: usize = 80;
 const MAX_FILE_READ_BYTES: usize = 64 * 1024;
 const MAX_EDIT_FILE_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_SESSION_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_LINE_SCAN_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CMD_OUTPUT_BYTES: usize = 64 * 1024;
-const MAX_CMD_STREAM_HALF_BYTES: usize = 128 * 1024;
 const MAX_MCP_RESULT_BYTES: usize = 128 * 1024;
 const MAX_HTTP_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_ERROR_MSG_BYTES: usize = 4096;
-const CMD_TIMEOUT: Duration = Duration::from_secs(60);
 const STREAM_CHUNK_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_LIST_ENTRIES: usize = 200;
 const MAX_GREP_MATCHES: usize = 100;
@@ -541,6 +538,7 @@ struct ToolContext {
     proxy: Option<ProxyConfig>,
     tools: Vec<ToolDef>,
     mcp_names: HashSet<String>,
+    local: crate::bridge_extras::WorkspaceTools,
 }
 
 impl Drop for ToolContext {
@@ -653,6 +651,7 @@ impl ToolContext {
             proxy,
             tools,
             mcp_names,
+            local: Default::default(),
         }
     }
 
@@ -694,12 +693,13 @@ impl ToolContext {
             let Some(proxy) = &self.proxy else {
                 return ("Genmubot MCP tool lease is unavailable".into(), true);
             };
-            let args = if input.is_object() {
-                input.clone()
-            } else {
-                json!({})
-            };
-            return match proxy.call(&mcp_target, args).await {
+            if !input.is_object() {
+                return (
+                    format!("Arguments for tool '{name}' must be a JSON object"),
+                    true,
+                );
+            }
+            return match proxy.call(&mcp_target, input.clone()).await {
                 Ok(value) => {
                     let raw = format_mcp_value(&value);
                     let scrubbed = self.scrub(&raw);
@@ -720,24 +720,19 @@ impl ToolContext {
         }
 
         let result = match name {
-            "read_file" => {
+            "read_file" | "list_files" | "grep_search" => {
                 let workspace = self.workspace.clone();
                 let access = self.access;
                 let input = input.clone();
-                tokio::task::spawn_blocking(move || tool_read_file_sync(&workspace, access, &input))
-                    .await
-                    .unwrap_or_else(|_| Err("read_file task failed".into()))
-            }
-            "list_files" => self.tool_list_files(input),
-            "grep_search" => {
-                let workspace = self.workspace.clone();
-                let access = self.access;
-                let input = input.clone();
-                tokio::task::spawn_blocking(move || {
-                    tool_grep_search_sync(&workspace, access, &input)
+                let files = self.local.files.clone();
+                let name_owned = name.to_owned();
+                tokio::task::spawn_blocking(move || match name_owned.as_str() {
+                    "read_file" => tool_read_file_sync(&workspace, access, &input, &files),
+                    "list_files" => tool_list_files_sync(&workspace, access, &input),
+                    _ => tool_grep_search_sync(&workspace, access, &input),
                 })
                 .await
-                .unwrap_or_else(|_| Err("grep_search task failed".into()))
+                .unwrap_or_else(|_| Err(format!("{name} task failed")))
             }
             "fetch_url" => {
                 if self.offline_commands {
@@ -813,42 +808,7 @@ impl ToolContext {
 
     #[cfg(test)]
     fn tool_read_file(&self, input: &Value) -> Result<String, String> {
-        tool_read_file_sync(&self.workspace, self.access, input)
-    }
-
-    fn tool_list_files(&self, input: &Value) -> Result<String, String> {
-        let path_str = input["path"].as_str().unwrap_or(".");
-        let max_depth = input["max_depth"]
-            .as_u64()
-            .map(|d| d.clamp(1, 10) as usize)
-            .unwrap_or(3);
-        let root = resolve_tool_path(&self.workspace, path_str, self.access)?;
-        let canonical_ws = self
-            .workspace
-            .canonicalize()
-            .unwrap_or_else(|_| self.workspace.clone());
-        let mut entries = Vec::new();
-        let mut truncated = false;
-        collect_files(
-            &root,
-            &root,
-            &canonical_ws,
-            self.access,
-            max_depth,
-            0,
-            &mut entries,
-            &mut truncated,
-        );
-        entries.sort();
-        let mut out = entries.join("\n");
-        if truncated {
-            out.push_str("\n...[truncated at 200 entries]");
-        }
-        if out.is_empty() {
-            Ok("(empty directory)".into())
-        } else {
-            Ok(out)
-        }
+        tool_read_file_sync(&self.workspace, self.access, input, &self.local.files)
     }
 
     fn tool_write_file(&self, input: &Value) -> Result<String, String> {
@@ -865,7 +825,9 @@ impl ToolContext {
         }
         // Re-verify confinement after directory creation to prevent symlink races.
         let verified = resolve_tool_path(&self.workspace, path_str, self.access)?;
-        std::fs::write(&verified, content).map_err(|e| format!("Failed to write file: {e}"))?;
+        self.local
+            .files
+            .write(&verified, content.as_bytes(), None)?;
         Ok(format!("Wrote {} bytes to {path_str}", content.len()))
     }
 
@@ -882,7 +844,7 @@ impl ToolContext {
             .ok_or("Missing required string parameter 'new_string'")?;
         let replace_all = input["replace_all"].as_bool().unwrap_or(false);
         let path = resolve_tool_path(&self.workspace, path_str, self.access)?;
-        let replacements = crate::bridge_extras::apply_file_edit(
+        let replacements = self.local.files.edit(
             &path,
             old_string,
             new_string,
@@ -895,28 +857,17 @@ impl ToolContext {
     }
 
     async fn tool_run_command(&self, input: &Value) -> Result<String, String> {
-        let cmd_str = input["command"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .ok_or("Missing required non-empty string parameter 'command'")?;
-        let workdir = match input["workdir"].as_str().filter(|s| !s.is_empty()) {
-            Some(dir) => resolve_tool_path(&self.workspace, dir, self.access)?,
-            None => self
-                .workspace
-                .canonicalize()
-                .map_err(|_| "Workspace directory is unavailable")?,
+        use crate::bridge_extras::CommandReply;
+        let output = match self
+            .local
+            .command(input, &self.workspace, |dir| {
+                resolve_tool_path(&self.workspace, dir, self.access)
+            })
+            .await?
+        {
+            CommandReply::Finished(output) => output,
+            CommandReply::State(info) => return Ok(info.to_string()),
         };
-        if !workdir.is_dir() {
-            return Err("workdir is not a directory".into());
-        }
-
-        let output = crate::bridge_extras::run_shell_command(
-            cmd_str,
-            &workdir,
-            CMD_TIMEOUT,
-            MAX_CMD_STREAM_HALF_BYTES,
-        )
-        .await?;
         let mut combined = String::new();
         if !output.stdout.is_empty() {
             combined.push_str(&String::from_utf8_lossy(&output.stdout));
@@ -930,15 +881,14 @@ impl ToolContext {
         }
         let scrubbed = self.scrub(&combined);
         let mut text = crate::bridge_extras::compact_tool_output(&scrubbed, MAX_CMD_OUTPUT_BYTES);
-        if text.is_empty() {
-            text = format!("(exited with status {})", output.exit_code);
-        } else if output.exit_code != 0 {
-            text.push_str(&format!("\n[exit code: {}]", output.exit_code));
+        if output.truncated || scrubbed.len() > MAX_CMD_OUTPUT_BYTES {
+            text.push_str("\n[output truncated]");
         }
-        if output.exit_code == 0 {
-            Ok(text)
-        } else {
-            Err(text)
+        match output.exit_code {
+            None => Err(format!("{text}\n[command ended without an exit code]")),
+            Some(0) if text.is_empty() => Ok("(exited with status 0)".to_owned()),
+            Some(0) => Ok(text),
+            Some(code) => Err(format!("{text}\n[exit code: {code}]")),
         }
     }
 }
@@ -1047,7 +997,7 @@ fn builtin_tool_defs_with_options(
             ToolDef {
                 name: "write_file".into(),
                 mcp_name: None,
-                description: "Create or overwrite a file in the workspace.".into(),
+                description: "Create or overwrite a file in the workspace. Use read_file first for existing files.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -1077,35 +1027,67 @@ fn builtin_tool_defs_with_options(
             defs.push(ToolDef {
                 name: "run_command".into(),
                 mcp_name: None,
-                description:
-                    "Run a shell command in the workspace (60s timeout, 64 KiB output cap).".into(),
-                parameters: json!({
-                    "type": "object",
-                    "properties": {
-                        "command": { "type": "string", "description": "Shell command to execute" },
-                        "workdir": { "type": "string", "description": "Optional working directory relative to workspace" }
-                    },
-                    "required": ["command"]
-                }),
+                description: crate::bridge_extras::SHELL_DESCRIPTION.into(),
+                parameters: crate::bridge_extras::shell_parameters(),
             });
         }
     }
     defs
 }
 
-fn tool_read_file_sync(workspace: &Path, access: Access, input: &Value) -> Result<String, String> {
+fn tool_list_files_sync(workspace: &Path, access: Access, input: &Value) -> Result<String, String> {
+    let path_str = crate::bridge_extras::optional_path(input)?;
+    let max_depth = crate::bridge_extras::positive_argument(input, "max_depth", 10)?.unwrap_or(3);
+    let root = resolve_tool_path(workspace, path_str, access)?;
+    if !root.is_dir() {
+        return Err(format!("Not a directory: {path_str}"));
+    }
+    let canonical_ws = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_owned());
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    collect_files(
+        &root,
+        &root,
+        &canonical_ws,
+        access,
+        max_depth,
+        0,
+        &mut entries,
+        &mut truncated,
+    );
+    entries.sort();
+    let mut out = entries.join("\n");
+    if truncated {
+        out.push_str("\n...[truncated at 200 entries]");
+    }
+    if out.is_empty() {
+        Ok("(empty directory)".into())
+    } else {
+        Ok(out)
+    }
+}
+
+fn tool_read_file_sync(
+    workspace: &Path,
+    access: Access,
+    input: &Value,
+    files: &crate::bridge_extras::FileVersions,
+) -> Result<String, String> {
     let path_str = input["path"]
         .as_str()
         .ok_or("Missing required string parameter 'path'")?;
     let path = resolve_tool_path(workspace, path_str, access)?;
-    let offset = input["offset"].as_u64().map(|v| v.max(1) as usize);
-    let limit = input["limit"].as_u64().map(|v| v.max(1) as usize);
+    let offset = crate::bridge_extras::positive_argument(input, "offset", usize::MAX)?;
+    let limit = crate::bridge_extras::positive_argument(input, "limit", usize::MAX)?;
     let read_cap = if offset.is_some() || limit.is_some() {
         MAX_LINE_SCAN_BYTES
     } else {
         MAX_FILE_READ_BYTES
     };
 
+    files.begin_read(&path)?;
     let (text_owned, file_truncated) = if crate::bridge_extras::is_office_or_pdf_path(&path) {
         let bytes = crate::bridge_extras::read_file_bounded(
             &path,
@@ -1115,13 +1097,9 @@ fn tool_read_file_sync(workspace: &Path, access: Access, input: &Value) -> Resul
         let doc = crate::bridge_extras::extract_office_or_pdf_text(&path, &bytes, read_cap)
             .transpose()?
             .unwrap_or_default();
+        files.observe(&path, &bytes, None);
         (doc.text, doc.truncated)
     } else {
-        let pre_meta =
-            std::fs::metadata(&path).map_err(|e| format!("Failed to read file metadata: {e}"))?;
-        if !pre_meta.is_file() {
-            return Err("Not a regular file".into());
-        }
         let mut file =
             std::fs::File::open(&path).map_err(|e| format!("Failed to open file: {e}"))?;
         let meta = file
@@ -1138,6 +1116,7 @@ fn tool_read_file_sync(workspace: &Path, access: Access, input: &Value) -> Resul
         if truncated {
             buf.truncate(read_cap);
         }
+        files.observe(&path, &buf, truncated.then_some(&meta));
         (String::from_utf8_lossy(&buf).into_owned(), truncated)
     };
     let text = text_owned.as_str();
@@ -1257,7 +1236,7 @@ fn tool_grep_search_sync(
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or("Missing required non-empty string parameter 'pattern'")?;
-    let path_str = input["path"].as_str().unwrap_or(".");
+    let path_str = crate::bridge_extras::optional_path(input)?;
     let case_insensitive = input["case_insensitive"].as_bool().unwrap_or(false);
     let root = resolve_tool_path(workspace, path_str, access)?;
     let needle = if case_insensitive {
@@ -1473,9 +1452,9 @@ impl SseDecoder {
     ) -> Result<(Vec<SseEvent>, bool), CallError> {
         let chunk = tokio::time::timeout(STREAM_CHUNK_TIMEOUT, response.chunk())
             .await
-            .map_err(|_| CallError::Other("API Error: stream timed out".to_owned()))?
+            .map_err(|_| CallError::Interrupted("API Error: stream timed out".to_owned()))?
             .map_err(|e| {
-                CallError::Other(format!("API Error: stream {}", classify_reqwest_error(&e)))
+                CallError::Interrupted(format!("API Error: stream {}", classify_reqwest_error(&e)))
             })?;
         Ok(match chunk {
             Some(bytes) => (self.push_chunk(&bytes)?, false),
@@ -1844,7 +1823,13 @@ fn compact_turns_inner(
         }
     }
 
-    let mut compacted = false;
+    let mut compacted = crate::memory::compact_notes(
+        turns
+            .iter_mut()
+            .rev()
+            .filter(|turn| !is_steps_continue_turn(turn))
+            .map(|turn| &mut turn.user),
+    );
     let turn_count = turns.len();
     let keep_recent_steps = if emergency { 1 } else { 2 };
 
@@ -2545,6 +2530,7 @@ fn choose_anthropic_400_fallback(
 }
 
 enum CallError {
+    Interrupted(String),
     ContextLength(String),
     Other(String),
 }
@@ -2552,7 +2538,7 @@ enum CallError {
 impl CallError {
     fn into_message(self) -> String {
         match self {
-            Self::ContextLength(msg) | Self::Other(msg) => msg,
+            Self::ContextLength(msg) | Self::Interrupted(msg) | Self::Other(msg) => msg,
         }
     }
 }
@@ -2659,6 +2645,7 @@ async fn call_anthropic<W: AsyncWrite + Unpin>(
     let mut blocks: BTreeMap<usize, AnthropicBlockAcc> = BTreeMap::new();
     let mut usage = UsageTotals::default();
     let mut stop_reason: Option<String> = None;
+    let mut done_marker = false;
     let mut saw_any_event = false;
 
     loop {
@@ -2666,14 +2653,22 @@ async fn call_anthropic<W: AsyncWrite + Unpin>(
 
         for ev in events {
             let trimmed = ev.data.trim();
-            if trimmed.is_empty() || trimmed == "[DONE]" {
+            if trimmed == "[DONE]" {
+                done_marker = true;
+                break;
+            }
+            if trimmed.is_empty() {
                 continue;
             }
             let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
                 continue;
             };
             saw_any_event = true;
-            let kind = v["type"].as_str().unwrap_or(ev.event.as_str());
+            let kind = if !v["error"].is_null() {
+                "error"
+            } else {
+                v["type"].as_str().unwrap_or(ev.event.as_str())
+            };
             match kind {
                 "message_start" => {
                     let u = &v["message"]["usage"];
@@ -2867,6 +2862,7 @@ async fn call_anthropic<W: AsyncWrite + Unpin>(
                         usage.cache_creation_input_tokens = n;
                     }
                 }
+                "message_stop" => done_marker = true,
                 "error" => {
                     let detail = extract_error_message(trimmed, api_key);
                     return Err(CallError::Other(format!("API Error: stream {detail}")));
@@ -2875,7 +2871,7 @@ async fn call_anthropic<W: AsyncWrite + Unpin>(
             }
         }
 
-        if done_stream {
+        if done_stream || done_marker {
             break;
         }
     }
@@ -2885,9 +2881,14 @@ async fn call_anthropic<W: AsyncWrite + Unpin>(
             "API Error: upstream returned an empty or non-SSE stream".into(),
         ));
     }
+    if !done_marker && stop_reason.is_none() {
+        return Err(CallError::Interrupted(
+            "API Error: incomplete model stream".into(),
+        ));
+    }
     if let Some(reason) = stop_reason
         .as_deref()
-        .filter(|r| matches!(*r, "refusal" | "content_filter"))
+        .filter(|r| crate::bridge_extras::provider_aborted(r))
     {
         return Err(CallError::Other(format!(
             "API Error: response stopped by upstream ({reason})"
@@ -3126,9 +3127,14 @@ async fn call_openai<W: AsyncWrite + Unpin>(
             "API Error: upstream returned an empty or non-SSE stream".into(),
         ));
     }
+    if !done_marker && finish_reason.is_none() {
+        return Err(CallError::Interrupted(
+            "API Error: incomplete model stream".into(),
+        ));
+    }
     if let Some(reason) = finish_reason
         .as_deref()
-        .filter(|r| matches!(*r, "content_filter" | "refusal"))
+        .filter(|r| crate::bridge_extras::provider_aborted(r))
     {
         let detail = if refusal_buf.is_empty() {
             String::new()
@@ -3226,64 +3232,22 @@ fn assistant_event_blocks(blocks: &[ContentBlock]) -> Vec<Value> {
         .collect()
 }
 
-fn load_session(sessions_dir: Option<&Path>, session_id: &str) -> Vec<Turn> {
-    let Some(dir) = sessions_dir else {
-        return Vec::new();
-    };
-    if !valid_session_id(session_id) {
-        return Vec::new();
+fn load_session(dir: Option<&Path>, id: &str) -> Result<Vec<Turn>, String> {
+    use crate::bridge_extras::NO_HISTORY;
+    let saved: SessionFile = crate::bridge_extras::read_session(dir.ok_or(NO_HISTORY)?, id)?;
+    if saved.version != 1
+        || saved.turns.is_empty()
+        || saved.turns.iter().any(|t| t.steps.is_empty())
+    {
+        return Err(NO_HISTORY.into());
     }
-    let path = dir.join(format!("{session_id}.json"));
-    let Ok(bytes) =
-        crate::bridge_extras::read_file_bounded(&path, MAX_SESSION_FILE_BYTES, "16 MiB session")
-    else {
-        return Vec::new();
-    };
-    serde_json::from_slice::<SessionFile>(&bytes)
-        .map(|s| s.turns)
-        .unwrap_or_default()
+    Ok(saved.turns)
 }
 
-fn save_session(
-    sessions_dir: Option<&Path>,
-    session_id: &str,
-    turns: &[Turn],
-) -> Result<(), String> {
-    let Some(dir) = sessions_dir else {
-        return Ok(());
-    };
-    if !valid_session_id(session_id) {
-        return Err("Invalid session ID".into());
-    }
-    crate::service::private_dir(std::fs::DirBuilder::new().recursive(true))
-        .create(dir)
-        .map_err(|e| format!("Cannot create api-bridge sessions dir: {e}"))?;
-    let trimmed = if turns.len() > MAX_SAVED_TURNS {
-        &turns[turns.len() - MAX_SAVED_TURNS..]
-    } else {
-        turns
-    };
-    let payload = serde_json::to_vec(&SessionFile {
-        version: 1,
-        turns: trimmed.to_vec(),
-    })
-    .map_err(|e| format!("Cannot serialize session: {e}"))?;
-
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)
-        .map_err(|e| format!("Cannot create session temp file: {e}"))?;
-    std::io::Write::write_all(&mut tmp, &payload)
-        .map_err(|e| format!("Cannot write session file: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tmp.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("Cannot set session file permissions: {e}"))?;
-    }
-    let target = dir.join(format!("{session_id}.json"));
-    tmp.persist(&target)
-        .map_err(|e| format!("Cannot persist session file: {e}"))?;
-    Ok(())
+fn save_session(dir: Option<&Path>, id: &str, mut turns: Vec<Turn>) -> Result<(), String> {
+    let Some(dir) = dir else { return Ok(()) };
+    turns.drain(..turns.len().saturating_sub(MAX_SAVED_TURNS));
+    crate::bridge_extras::persist_session(dir, id, &SessionFile { version: 1, turns })
 }
 
 async fn run_spawn_subagent(
@@ -3406,12 +3370,12 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
     Box::pin(async move {
         validate_credential_policy(&config.base_url, api_key)?;
         validate_loopback_target(&config.base_url, &config.blocked_loopback_ports)?;
-        let session_id = config
+        let mut session_id = config
             .resume
             .clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let mut turns = if persist_session && config.resume.is_some() {
-            load_session(config.sessions_dir.as_deref(), &session_id)
+            load_session(config.sessions_dir.as_deref(), &session_id)?
         } else {
             Vec::new()
         };
@@ -3454,22 +3418,22 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
             tool_ctx.allow_web,
             subagent_depth,
         );
-        let anthropic_tools = tool_ctx.anthropic_tools();
-        let openai_tools = tool_ctx.openai_tools();
-
-        let active_attachment_paths = if config.no_builtin_tools {
-            Vec::new()
-        } else {
-            crate::bridge_extras::extract_prompt_attachment_paths(prompt)
+        let tools = match config.protocol {
+            Protocol::Anthropic => tool_ctx.anthropic_tools(),
+            Protocol::OpenAi => tool_ctx.openai_tools(),
         };
-        let active_attachments = if active_attachment_paths.is_empty() {
-            Vec::new()
+        let prefix_bytes = system
+            .len()
+            .saturating_add(crate::bridge_extras::json_entries_bytes(&tools));
+
+        let (user, attachments, active_attachments) = if config.no_builtin_tools {
+            (prompt.to_owned(), Vec::new(), Vec::new())
         } else {
-            crate::bridge_extras::load_inline_attachments(workspace, &active_attachment_paths)
+            crate::bridge_extras::prepare_attachments(workspace, prompt)
         };
         turns.push(Turn {
-            user: prompt.to_owned(),
-            attachments: active_attachment_paths,
+            user,
+            attachments,
             steps: Vec::new(),
         });
 
@@ -3484,12 +3448,18 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
         for iteration in 0..max_iterations {
             compact_turns_for_budget(
                 &mut turns,
-                system.len(),
+                prefix_bytes,
                 &active_attachments,
                 context_budget,
             );
             let mut emergency_compacted = false;
+            let mut retried_stream = false;
             let step_result = loop {
+                // A replay can have a different prefix. Publish only its authoritative blocks,
+                // never a second series of deltas for the same step.
+                let mut sink = tokio::io::sink();
+                let mut stream: &mut (dyn AsyncWrite + Unpin + Send) =
+                    if retried_stream { &mut sink } else { &mut *out };
                 let res = match config.protocol {
                     Protocol::Anthropic => {
                         call_anthropic(
@@ -3499,9 +3469,9 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
                             &system,
                             &turns,
                             &active_attachments,
-                            &anthropic_tools,
+                            &tools,
                             &mut anthropic_compat,
-                            out,
+                            &mut stream,
                         )
                         .await
                     }
@@ -3513,9 +3483,9 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
                             &system,
                             &turns,
                             &active_attachments,
-                            &openai_tools,
+                            &tools,
                             &mut openai_compat,
-                            out,
+                            &mut stream,
                         )
                         .await
                     }
@@ -3524,10 +3494,14 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
                     Ok(outcome) => break Ok(outcome),
                     Err(CallError::ContextLength(err)) if !emergency_compacted => {
                         emergency_compacted = true;
-                        if compact_turns_emergency(&mut turns, system.len(), &active_attachments) {
+                        if compact_turns_emergency(&mut turns, prefix_bytes, &active_attachments) {
                             continue;
                         }
                         break Err(err);
+                    }
+                    Err(CallError::Interrupted(_)) if !retried_stream => {
+                        retried_stream = true;
+                        continue;
                     }
                     Err(err) => break Err(err.into_message()),
                 }
@@ -3543,7 +3517,7 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
                             "type": "result",
                             "subtype": "error_during_execution",
                             "is_error": true,
-                            "session_id": session_id,
+                            "session_id": "",
                             "result": scrubbed,
                             "usage": total_usage.to_json(),
                         }),
@@ -3583,12 +3557,12 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
                 .await?;
             }
 
-            let tool_uses: Vec<(String, String, Value)> = outcome
+            let tool_uses: Vec<(&str, &str, &Value)> = outcome
                 .blocks
                 .iter()
                 .filter_map(|b| match b {
                     ContentBlock::ToolUse { id, name, input } => {
-                        Some((id.clone(), name.clone(), input.clone()))
+                        Some((id.as_str(), name.as_str(), input))
                     }
                     _ => None,
                 })
@@ -3603,15 +3577,9 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
                             "type": "result",
                             "subtype": "error_during_execution",
                             "is_error": true,
-                            "session_id": session_id,
+                            "session_id": "",
                             "result": msg,
-                            "usage": {
-                                "input_tokens": total_usage.input_tokens,
-                                "output_tokens": total_usage.output_tokens,
-                                "cache_read_input_tokens": total_usage.cache_read_input_tokens,
-                                "cache_creation_input_tokens": total_usage.cache_creation_input_tokens,
-                                "api_bridge": true,
-                            }
+                            "usage": total_usage.to_json()
                         }),
                     )
                     .await;
@@ -3629,11 +3597,31 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
             let mut tool_results = Vec::with_capacity(tool_uses.len());
             let mut user_content = Vec::with_capacity(tool_uses.len());
             let mut subagent_calls_this_turn: usize = 0;
-            for (id, name, input) in tool_uses {
-                let (content, is_error) = if let Some(parse_err) = outcome.malformed_tools.get(&id)
-                {
+            let mut reads = Vec::new().into_iter();
+            for (index, &(id, name, input)) in tool_uses.iter().enumerate() {
+                if reads.len() == 0 {
+                    let batch = crate::bridge_extras::independent_reads(
+                        &tool_uses[index..],
+                        |&(id, name, _)| {
+                            (!config.no_builtin_tools
+                                && !outcome.malformed_tools.contains_key(id)
+                                && tool_ctx.resolve_mcp_name(name).is_none())
+                            .then_some(name)
+                        },
+                    );
+                    reads = futures_util::future::join_all(
+                        batch
+                            .iter()
+                            .map(|&(_, name, input)| tool_ctx.execute(name, input)),
+                    )
+                    .await
+                    .into_iter();
+                }
+                let (content, is_error) = if let Some(result) = reads.next() {
+                    result
+                } else if let Some(parse_err) = outcome.malformed_tools.get(id) {
                     (scrub_text(parse_err, api_key), true)
-                } else if name == "spawn_subagent" && tool_ctx.resolve_mcp_name(&name).is_none() {
+                } else if name == "spawn_subagent" && tool_ctx.resolve_mcp_name(name).is_none() {
                     if config.no_builtin_tools {
                         (
                             tool_ctx.scrub("Built-in tool spawn_subagent is disabled"),
@@ -3666,7 +3654,7 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
                             true,
                         )
                     } else {
-                        match crate::bridge_extras::parse_subagent_tasks(&input) {
+                        match crate::bridge_extras::parse_subagent_tasks(input) {
                             Err(err) => (tool_ctx.scrub(&err), true),
                             Ok(tasks) => {
                                 if subagent_tasks_total.saturating_add(tasks.len())
@@ -3699,7 +3687,7 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
                         }
                     }
                 } else {
-                    tool_ctx.execute(&name, &input).await
+                    tool_ctx.execute(name, input).await
                 };
                 user_content.push(json!({
                     "type": "tool_result",
@@ -3708,7 +3696,7 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
                     "is_error": is_error,
                 }));
                 tool_results.push(ToolResultBlock {
-                    tool_use_id: id,
+                    tool_use_id: id.to_owned(),
                     content,
                     is_error,
                 });
@@ -3735,7 +3723,12 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
             if iteration + 1 == max_iterations {
                 let msg = format!("Reached maximum tool loop limit ({max_iterations} iterations)");
                 if persist_session {
-                    let _ = save_session(config.sessions_dir.as_deref(), &session_id, &turns);
+                    if let Err(error) =
+                        save_session(config.sessions_dir.as_deref(), &session_id, turns)
+                    {
+                        eprintln!("{error}");
+                        session_id.clear();
+                    }
                 }
                 let _ = emit_json(
                     out,
@@ -3745,13 +3738,7 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
                         "is_error": true,
                         "session_id": session_id,
                         "result": msg,
-                        "usage": {
-                            "input_tokens": total_usage.input_tokens,
-                            "output_tokens": total_usage.output_tokens,
-                            "cache_read_input_tokens": total_usage.cache_read_input_tokens,
-                            "cache_creation_input_tokens": total_usage.cache_creation_input_tokens,
-                            "api_bridge": true,
-                        }
+                        "usage": total_usage.to_json()
                     }),
                 )
                 .await;
@@ -3759,8 +3746,12 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
             }
         }
 
+        // A completed write must not be repeated because the optional resume file failed.
         if persist_session {
-            let _ = save_session(config.sessions_dir.as_deref(), &session_id, &turns);
+            if let Err(error) = save_session(config.sessions_dir.as_deref(), &session_id, turns) {
+                eprintln!("{error}");
+                session_id.clear();
+            }
         }
         emit_json(
             out,
@@ -3770,13 +3761,7 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
                 "is_error": false,
                 "session_id": session_id,
                 "result": final_text,
-                "usage": {
-                    "input_tokens": total_usage.input_tokens,
-                    "output_tokens": total_usage.output_tokens,
-                    "cache_read_input_tokens": total_usage.cache_read_input_tokens,
-                    "cache_creation_input_tokens": total_usage.cache_creation_input_tokens,
-                    "api_bridge": true,
-                }
+                "usage": total_usage.to_json()
             }),
         )
         .await?;

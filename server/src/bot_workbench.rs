@@ -17,10 +17,12 @@ pub use execution::ephemeral_cli;
 pub use execution::personal_chat;
 pub use execution::plan_start;
 pub use execution::plan_without_cli_session;
+pub(crate) use execution::ready_bot;
 pub use execution::{clip, drain, handoff, last_reply, resume_waiting};
+pub(crate) use messages::hold_after_stop;
 pub use messages::{
     cancel_queued, edit_queued, enqueue, enqueue_approval_result, enqueue_greeting, enqueue_in,
-    freeze_queued_prompt, go_first, insert_from, insert_from_as, insert_from_room, remark,
+    freeze_queued_prompt, go_first, insert_from, insert_from_as, insert_from_room, receipt, remark,
     room_turn, room_turn_told, send, send_route, steer_as, supplement_target,
 };
 pub use messages::{enqueue_mail_watch, turn_compact_mode, turn_plan_mode, PLAN_MODE_PROMPT};
@@ -725,7 +727,11 @@ async fn chat_for(
                 .find(|a| a["id"] == event["data"]["action_id"])
             {
                 Some(action) if action.get("approval_notice").is_some() => {
+                    let waiting = event["data"]["waits_for_approval"] == true;
                     event["data"] = json!({"action_id":action["id"],"status":action["status"]});
+                    if waiting {
+                        event["data"]["waits_for_approval"] = json!(true);
+                    }
                 }
                 Some(_) => {}
                 None => *event = Value::Null,

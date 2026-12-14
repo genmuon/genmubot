@@ -47,7 +47,6 @@ const MAX_HTTP_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_TOKEN_BODY_BYTES: usize = 64 * 1024;
 const MAX_READ_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_EDIT_FILE_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_CMD_STREAM_HALF_BYTES: usize = 128 * 1024;
 const MAX_LIST_ENTRIES: usize = 500;
 const MAX_GREP_MATCHES: usize = 200;
 const MAX_GREP_FILE_BYTES: u64 = 1024 * 1024;
@@ -55,7 +54,6 @@ const MAX_GREP_DEPTH: usize = 16;
 const MAX_GREP_FILES: usize = 5_000;
 const MAX_GREP_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_GREP_DURATION: Duration = Duration::from_secs(10);
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(300);
 const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(60);
 
@@ -964,7 +962,7 @@ fn builtin_tool_declarations_with_options(
         decls.extend([
             json!({
                 "name": "write_file",
-                "description": "Write or overwrite a file with the given text content, creating parent directories if needed.",
+                "description": "Create a file with text content and any missing parent directories. Use read_file first for existing files.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -992,14 +990,8 @@ fn builtin_tool_declarations_with_options(
         if !offline_commands {
             decls.push(json!({
                 "name": "run_command",
-                "description": "Run a shell command in the workspace directory (60s timeout, 64 KiB output cap).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "command": { "type": "string", "description": "Shell command to execute" }
-                    },
-                    "required": ["command"]
-                }
+                "description": crate::bridge_extras::SHELL_DESCRIPTION,
+                "parameters": crate::bridge_extras::shell_parameters()
             }));
         }
     }
@@ -1115,14 +1107,21 @@ pub fn resolve_tool_path(
     Ok(final_path)
 }
 
+#[cfg(test)]
 fn tool_read_file(root: &Path, args: &Value, access: Access) -> Result<Value, String> {
+    read_versioned(root, args, access, &Default::default())
+}
+fn read_versioned(
+    root: &Path,
+    args: &Value,
+    access: Access,
+    files: &crate::bridge_extras::FileVersions,
+) -> Result<Value, String> {
     let raw_path = args["path"]
         .as_str()
         .ok_or("Missing required argument: path")?;
-    let path = resolve_tool_path(root, raw_path, access, false)?;
-    if !path.is_file() {
-        return Err(format!("Not a regular file: {raw_path}"));
-    }
+    let path = resolve_tool_path(root, raw_path, access, true)?;
+    files.begin_read(&path)?;
     let (text_owned, file_truncated) = if crate::bridge_extras::is_office_or_pdf_path(&path) {
         let bytes = crate::bridge_extras::read_file_bounded(
             &path,
@@ -1136,15 +1135,17 @@ fn tool_read_file(root: &Path, args: &Value, access: Access) -> Result<Value, St
         )
         .transpose()?
         .unwrap_or_default();
+        files.observe(&path, &bytes, None);
         (doc.text, doc.truncated)
     } else {
         let bytes =
             crate::bridge_extras::read_file_bounded(&path, MAX_READ_FILE_BYTES, "4 MiB read")?;
+        files.observe(&path, &bytes, None);
         (String::from_utf8_lossy(&bytes).into_owned(), false)
     };
     let text = text_owned.as_str();
-    let offset = args["offset"].as_u64().unwrap_or(1).max(1) as usize;
-    let limit = args["limit"].as_u64().map(|n| n as usize);
+    let offset = crate::bridge_extras::positive_argument(args, "offset", usize::MAX)?.unwrap_or(1);
+    let limit = crate::bridge_extras::positive_argument(args, "limit", usize::MAX)?;
     let lines: Vec<&str> = text.lines().collect();
     let total_lines = lines.len();
     let start_idx = offset.saturating_sub(1).min(total_lines);
@@ -1175,7 +1176,7 @@ fn tool_read_file(root: &Path, args: &Value, access: Access) -> Result<Value, St
 }
 
 fn tool_list_files(root: &Path, args: &Value, access: Access) -> Result<Value, String> {
-    let raw_path = args["path"].as_str().unwrap_or(".");
+    let raw_path = crate::bridge_extras::optional_path(args)?;
     let dir = resolve_tool_path(root, raw_path, access, false)?;
     if !dir.is_dir() {
         return Err(format!("Not a directory: {raw_path}"));
@@ -1183,7 +1184,7 @@ fn tool_list_files(root: &Path, args: &Value, access: Access) -> Result<Value, S
     let canon_root = root
         .canonicalize()
         .map_err(|_| "Cannot canonicalize workspace root")?;
-    let max_depth = args["max_depth"].as_u64().unwrap_or(4).clamp(1, 8) as usize;
+    let max_depth = crate::bridge_extras::positive_argument(args, "max_depth", 8)?.unwrap_or(4);
     let mut entries = Vec::new();
     let mut truncated = false;
     let mut stack: Vec<(PathBuf, usize)> = vec![(dir.clone(), 0)];
@@ -1244,16 +1245,15 @@ fn tool_grep_search(root: &Path, args: &Value, access: Access) -> Result<Value, 
         .as_str()
         .filter(|p| !p.is_empty())
         .ok_or("Missing required argument: pattern")?;
-    let raw_path = args["path"].as_str().unwrap_or(".");
+    let raw_path = crate::bridge_extras::optional_path(args)?;
     let target = resolve_tool_path(root, raw_path, access, false)?;
     let canon_root = root
         .canonicalize()
         .map_err(|_| "Cannot canonicalize workspace root")?;
     let case_sensitive = args["case_sensitive"].as_bool().unwrap_or(true);
-    let max_matches = args["max_matches"]
-        .as_u64()
-        .unwrap_or(50)
-        .clamp(1, MAX_GREP_MATCHES as u64) as usize;
+    let max_matches =
+        crate::bridge_extras::positive_argument(args, "max_matches", MAX_GREP_MATCHES)?
+            .unwrap_or(50);
     let needle = if case_sensitive {
         pattern.to_owned()
     } else {
@@ -1350,7 +1350,12 @@ fn tool_grep_search(root: &Path, args: &Value, access: Access) -> Result<Value, 
     }))
 }
 
-fn tool_write_file(root: &Path, args: &Value, access: Access) -> Result<Value, String> {
+fn tool_write_file(
+    root: &Path,
+    args: &Value,
+    access: Access,
+    files: &crate::bridge_extras::FileVersions,
+) -> Result<Value, String> {
     if access == Access::ReadOnly {
         return Err("write_file is not allowed in read_only access mode".into());
     }
@@ -1367,15 +1372,19 @@ fn tool_write_file(root: &Path, args: &Value, access: Access) -> Result<Value, S
     }
     // Re-verify confinement after directory creation when below Full.
     let resolved = resolve_tool_path(root, raw_path, access, true)?;
-    std::fs::write(&resolved, content.as_bytes())
-        .map_err(|e| format!("Failed to write file: {e}"))?;
+    files.write(&resolved, content.as_bytes(), None)?;
     Ok(json!({
         "path": raw_path,
         "bytes_written": content.len(),
     }))
 }
 
-fn tool_edit_file(root: &Path, args: &Value, access: Access) -> Result<Value, String> {
+fn tool_edit_file(
+    root: &Path,
+    args: &Value,
+    access: Access,
+    files: &crate::bridge_extras::FileVersions,
+) -> Result<Value, String> {
     if access == Access::ReadOnly {
         return Err("edit_file is not allowed in read_only access mode".into());
     }
@@ -1391,7 +1400,7 @@ fn tool_edit_file(root: &Path, args: &Value, access: Access) -> Result<Value, St
         .ok_or("Missing required argument: new_string")?;
     let replace_all = args["replace_all"].as_bool().unwrap_or(false);
     let path = resolve_tool_path(root, raw_path, access, false)?;
-    let replacements = crate::bridge_extras::apply_file_edit(
+    let replacements = files.edit(
         &path,
         old_string,
         new_string,
@@ -1411,7 +1420,15 @@ async fn tool_run_command(
     access: Access,
     offline_commands: bool,
 ) -> Result<Value, String> {
-    tool_run_command_scrubbed(root, args, access, offline_commands, &[]).await
+    tool_run_command_scrubbed(
+        root,
+        args,
+        access,
+        offline_commands,
+        &[],
+        &Default::default(),
+    )
+    .await
 }
 
 async fn tool_run_command_scrubbed(
@@ -1420,6 +1437,7 @@ async fn tool_run_command_scrubbed(
     access: Access,
     offline_commands: bool,
     secrets: &[String],
+    local: &crate::bridge_extras::WorkspaceTools,
 ) -> Result<Value, String> {
     if access == Access::ReadOnly {
         return Err("run_command is not allowed in read_only access mode".into());
@@ -1427,23 +1445,23 @@ async fn tool_run_command_scrubbed(
     if offline_commands {
         return Err("run_command is disabled in offline mode".into());
     }
-    let cmd_str = args["command"]
-        .as_str()
-        .filter(|s| !s.trim().is_empty())
-        .ok_or("Missing required argument: command")?;
-    let output = crate::bridge_extras::run_shell_command(
-        cmd_str,
-        root,
-        COMMAND_TIMEOUT,
-        MAX_CMD_STREAM_HALF_BYTES,
-    )
-    .await?;
+    use crate::bridge_extras::CommandReply;
+    let output = match local
+        .command(args, root, |dir| {
+            resolve_tool_path(root, dir, access, false)
+        })
+        .await?
+    {
+        CommandReply::Finished(output) => output,
+        CommandReply::State(info) => return Ok(info),
+    };
     let stdout_raw = scrub_multiline(&String::from_utf8_lossy(&output.stdout), secrets);
     let stderr_raw = scrub_multiline(&String::from_utf8_lossy(&output.stderr), secrets);
     let stdout = crate::bridge_extras::compact_tool_output(&stdout_raw, MAX_TOOL_OUTPUT_BYTES);
     let stderr = crate::bridge_extras::compact_tool_output(&stderr_raw, MAX_TOOL_OUTPUT_BYTES / 2);
     Ok(json!({
         "exit_code": output.exit_code,
+        "truncated": output.truncated || stdout_raw.len()>MAX_TOOL_OUTPUT_BYTES || stderr_raw.len()>MAX_TOOL_OUTPUT_BYTES/2,
         "stdout": stdout,
         "stderr": stderr,
     }))
@@ -1459,10 +1477,13 @@ struct UsageTotals {
 impl UsageTotals {
     fn add_metadata(&mut self, meta: &Value) {
         let prompt = meta["promptTokenCount"].as_i64().unwrap_or(0).max(0);
-        let cached = meta["cachedContentTokenCount"].as_i64().unwrap_or(0).max(0);
+        let cached = meta["cachedContentTokenCount"]
+            .as_i64()
+            .unwrap_or(0)
+            .clamp(0, prompt);
         let candidates = meta["candidatesTokenCount"].as_i64().unwrap_or(0).max(0);
         let thoughts = meta["thoughtsTokenCount"].as_i64().unwrap_or(0).max(0);
-        let uncached_input = prompt.saturating_sub(cached);
+        let uncached_input = prompt - cached;
         self.input_tokens = self.input_tokens.saturating_add(uncached_input);
         self.cache_read_input_tokens = self.cache_read_input_tokens.saturating_add(cached);
         self.output_tokens = self
@@ -1507,6 +1528,7 @@ struct SseAssembler {
     finish_reason: Option<String>,
     msg_id: String,
     started_message: bool,
+    done_marker: bool,
     open_block: Option<(i64, &'static str)>,
     next_block_index: i64,
 }
@@ -1630,7 +1652,11 @@ impl SseAssembler {
             return;
         };
         let payload = payload.trim();
-        if payload.is_empty() || payload == "[DONE]" {
+        if payload == "[DONE]" {
+            self.done_marker = true;
+            return;
+        }
+        if payload.is_empty() {
             return;
         }
         let Ok(chunk) = serde_json::from_str::<Value>(payload) else {
@@ -1782,12 +1808,19 @@ fn extract_api_error_message(body: &str, secrets: &[String]) -> String {
     scrub_error(&raw, secrets)
 }
 
-fn load_session(dir: &Path, session_id: &str) -> Vec<Value> {
-    let path = dir.join(format!("{session_id}.json"));
-    let Ok(bytes) = std::fs::read(&path) else {
-        return Vec::new();
-    };
-    serde_json::from_slice::<Vec<Value>>(&bytes).unwrap_or_default()
+fn load_session(dir: &Path, id: &str) -> Result<Vec<Value>, String> {
+    let contents: Vec<Value> = crate::bridge_extras::read_session(dir, id)?;
+    if contents.is_empty()
+        || contents.iter().any(|turn| {
+            !matches!(turn["role"].as_str(), Some("user" | "model"))
+                || !turn["parts"]
+                    .as_array()
+                    .is_some_and(|parts| !parts.is_empty())
+        })
+    {
+        return Err(crate::bridge_extras::NO_HISTORY.into());
+    }
+    Ok(contents)
 }
 
 fn trim_history(contents: &mut Vec<Value>) {
@@ -1835,12 +1868,9 @@ fn strip_inline_data_for_persistence(contents: &mut [Value]) {
 }
 
 fn build_user_content(workspace_root: &Path, prompt: &str) -> Value {
-    let mut parts = vec![json!({"text": prompt})];
-    let paths = crate::bridge_extras::extract_prompt_attachment_paths(prompt);
-    if !paths.is_empty() {
-        let loaded = crate::bridge_extras::load_inline_attachments(workspace_root, &paths);
-        parts.extend(crate::bridge_extras::gemini_attachment_parts(&loaded));
-    }
+    let (user, _, loaded) = crate::bridge_extras::prepare_attachments(workspace_root, prompt);
+    let mut parts = vec![json!({"text": user})];
+    parts.extend(crate::bridge_extras::gemini_attachment_parts(&loaded));
     json!({
         "role": "user",
         "parts": parts,
@@ -1889,13 +1919,6 @@ fn is_tool_steps_continue_entry(entry: &Value) -> bool {
 
 fn is_real_user_turn(entry: &Value) -> bool {
     is_plain_user_turn(entry) && !is_tool_steps_continue_entry(entry)
-}
-
-fn gemini_contents_bytes(contents: &[Value]) -> usize {
-    contents
-        .iter()
-        .map(|entry| entry.to_string().len())
-        .fold(0usize, usize::saturating_add)
 }
 
 // Completed turns have separate user/model summaries. Active tool steps stay in entry order.
@@ -1980,18 +2003,20 @@ fn summarize_gemini_tool_steps(entries: &[Value], existing_summary: Option<&str>
 /// Preserves valid alternating user/model roles, `functionCall`/`functionResponse` pairing,
 /// and the active user turn prompt/instructions/attachments verbatim.
 /// Returns `true` if any compaction occurred.
+#[cfg(test)]
 fn compact_gemini_contents_for_budget(contents: &mut Vec<Value>, budget_tokens: u64) -> bool {
-    compact_gemini_contents_inner(contents, budget_tokens, false)
+    compact_gemini_contents_inner(contents, budget_tokens, 0, false)
 }
 
 /// Aggressive single-shot compaction triggered reactively on HTTP 400 context-length errors.
 fn compact_gemini_contents_emergency(contents: &mut Vec<Value>) -> bool {
-    compact_gemini_contents_inner(contents, 0, true)
+    compact_gemini_contents_inner(contents, 0, 0, true)
 }
 
 fn compact_gemini_contents_inner(
     contents: &mut Vec<Value>,
     budget_tokens: u64,
+    declaration_bytes: usize,
     emergency: bool,
 ) -> bool {
     if contents.is_empty() || (!emergency && budget_tokens == 0) {
@@ -1999,13 +2024,24 @@ fn compact_gemini_contents_inner(
     }
     let threshold_75 = budget_tokens.saturating_mul(3) / 4;
     if !emergency {
-        let est = crate::bridge_extras::estimate_tokens_from_bytes(gemini_contents_bytes(contents));
+        let est = crate::bridge_extras::estimate_tokens_from_bytes(
+            declaration_bytes.saturating_add(crate::bridge_extras::json_entries_bytes(contents)),
+        );
         if est <= threshold_75 {
             return false;
         }
     }
 
-    let mut compacted = false;
+    let mut compacted = crate::memory::compact_notes(
+        contents
+            .iter_mut()
+            .rev()
+            .filter(|entry| is_real_user_turn(entry))
+            .filter_map(|entry| match entry.pointer_mut("/parts/0/text")? {
+                Value::String(s) => Some(s),
+                _ => None,
+            }),
+    );
     let keep_tail = if emergency { 2 } else { 4 };
 
     // Pass 1: Compact older `functionResponse.response` payloads (> 600 bytes) while strictly
@@ -2049,8 +2085,9 @@ fn compact_gemini_contents_inner(
     let threshold_80 = budget_tokens.saturating_mul(4) / 5;
     let over_pass2 = |entries: &[Value]| -> bool {
         emergency
-            || crate::bridge_extras::estimate_tokens_from_bytes(gemini_contents_bytes(entries))
-                > threshold_80
+            || crate::bridge_extras::estimate_tokens_from_bytes(
+                declaration_bytes.saturating_add(crate::bridge_extras::json_entries_bytes(entries)),
+            ) > threshold_80
     };
 
     if contents.len() <= keep_tail + 2 || !over_pass2(contents) {
@@ -2080,8 +2117,8 @@ fn compact_gemini_contents_inner(
             ];
             // A single turn must shrink meaningfully to justify replacement.
             if split > 2
-                || gemini_contents_bytes(&replacement).saturating_add(256)
-                    < gemini_contents_bytes(&contents[..split])
+                || crate::bridge_extras::json_entries_bytes(&replacement).saturating_add(256)
+                    < crate::bridge_extras::json_entries_bytes(&contents[..split])
             {
                 contents.splice(..split, replacement);
                 compacted = true;
@@ -2119,7 +2156,8 @@ fn compact_gemini_contents_inner(
             json!({"role": "user", "parts": [{"text": COMPACT_STEPS_CONTINUE}]}),
         ];
         if split - start > 2
-            || gemini_contents_bytes(&replacement) < gemini_contents_bytes(&contents[start..split])
+            || crate::bridge_extras::json_entries_bytes(&replacement)
+                < crate::bridge_extras::json_entries_bytes(&contents[start..split])
         {
             contents.splice(start..split, replacement);
             compacted = true;
@@ -2137,7 +2175,16 @@ async fn execute_builtin_tool(
     access: Access,
     offline_commands: bool,
 ) -> Result<Value, String> {
-    execute_builtin_tool_scrubbed(workspace_root, name, args, access, offline_commands, &[]).await
+    execute_builtin_tool_scrubbed(
+        workspace_root,
+        name,
+        args,
+        access,
+        offline_commands,
+        &[],
+        &Default::default(),
+    )
+    .await
 }
 
 async fn execute_builtin_tool_scrubbed(
@@ -2147,23 +2194,22 @@ async fn execute_builtin_tool_scrubbed(
     access: Access,
     offline_commands: bool,
     secrets: &[String],
+    local: &crate::bridge_extras::WorkspaceTools,
 ) -> Result<Value, String> {
     let allow_web = access != Access::ReadOnly && !offline_commands;
     match name {
-        "read_file" => {
+        "read_file" | "list_files" | "grep_search" => {
             let root = workspace_root.to_path_buf();
             let args = args.clone();
-            tokio::task::spawn_blocking(move || tool_read_file(&root, &args, access))
-                .await
-                .unwrap_or_else(|_| Err("read_file task failed".into()))
-        }
-        "list_files" => tool_list_files(workspace_root, args, access),
-        "grep_search" => {
-            let root = workspace_root.to_path_buf();
-            let args = args.clone();
-            tokio::task::spawn_blocking(move || tool_grep_search(&root, &args, access))
-                .await
-                .unwrap_or_else(|_| Err("grep_search task failed".into()))
+            let files = local.files.clone();
+            let name_owned = name.to_owned();
+            tokio::task::spawn_blocking(move || match name_owned.as_str() {
+                "read_file" => read_versioned(&root, &args, access, &files),
+                "list_files" => tool_list_files(&root, &args, access),
+                _ => tool_grep_search(&root, &args, access),
+            })
+            .await
+            .unwrap_or_else(|_| Err(format!("{name} task failed")))
         }
         "fetch_url" => {
             if offline_commands {
@@ -2187,38 +2233,31 @@ async fn execute_builtin_tool_scrubbed(
                     .map(|content| json!({"content": content}))
             }
         }
-        "write_file" => tool_write_file(workspace_root, args, access),
-        "edit_file" => tool_edit_file(workspace_root, args, access),
+        "write_file" => tool_write_file(workspace_root, args, access, &local.files),
+        "edit_file" => tool_edit_file(workspace_root, args, access, &local.files),
         "run_command" => {
-            tool_run_command_scrubbed(workspace_root, args, access, offline_commands, secrets).await
+            tool_run_command_scrubbed(
+                workspace_root,
+                args,
+                access,
+                offline_commands,
+                secrets,
+                local,
+            )
+            .await
         }
         other => Err(format!("Unknown tool: {other}")),
     }
 }
 
 fn save_session(dir: &Path, session_id: &str, contents: &[Value]) -> Result<(), String> {
-    crate::service::private_dir(std::fs::DirBuilder::new().recursive(true))
-        .create(dir)
-        .map_err(|_| "Cannot create Gemini sessions directory")?;
     let mut trimmed = contents.to_vec();
     trim_history(&mut trimmed);
-    strip_inline_data_for_persistence(&mut trimmed);
-    let bytes = serde_json::to_vec(&trimmed).map_err(|_| "Cannot encode Gemini session")?;
-    let mut tmp =
-        tempfile::NamedTempFile::new_in(dir).map_err(|_| "Cannot create Gemini session file")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tmp.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|_| "Cannot set Gemini session permissions")?;
+    if trimmed.is_empty() {
+        return Err(crate::bridge_extras::NO_HISTORY.into());
     }
-    tmp.write_all(&bytes)
-        .map_err(|_| "Cannot write Gemini session file")?;
-    let target = dir.join(format!("{session_id}.json"));
-    tmp.persist(&target)
-        .map_err(|_| "Cannot persist Gemini session file")?;
-    Ok(())
+    strip_inline_data_for_persistence(&mut trimmed);
+    crate::bridge_extras::persist_session(dir, session_id, &trimmed)
 }
 
 fn build_request_body(
@@ -2392,12 +2431,12 @@ fn run_bridge_inner<'a>(
             return Err("Invalid Gemini model ID".into());
         }
 
-        let session_id = cli
+        let mut session_id = cli
             .resume
             .clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let mut contents = if persist_session && cli.resume.is_some() {
-            load_session(&cli.sessions_dir, &session_id)
+            load_session(&cli.sessions_dir, &session_id)?
         } else {
             Vec::new()
         };
@@ -2421,6 +2460,7 @@ fn run_bridge_inner<'a>(
             .filter_map(|d| d["name"].as_str().map(str::to_owned))
             .collect();
         let mut mcp_client: Option<crate::tool_proxy::ProxyConfig> = None;
+        let local = crate::bridge_extras::WorkspaceTools::default();
         let mut mcp_tools: HashSet<String> = HashSet::new();
 
         // Subagents strictly never receive MCP tools or tool leases.
@@ -2480,13 +2520,16 @@ fn run_bridge_inner<'a>(
         let mut usage = UsageTotals::default();
         let mut final_text = String::new();
         let context_budget = crate::bridge_extras::model_context_budget_tokens(&cli.model);
+        let declaration_bytes = crate::bridge_extras::json_entries_bytes(&declarations);
         let mut subagent_calls_total: usize = 0;
         let mut subagent_tasks_total: usize = 0;
 
         for iteration in 1..=max_iterations {
-            compact_gemini_contents_for_budget(&mut contents, context_budget);
+            compact_gemini_contents_inner(&mut contents, context_budget, declaration_bytes, false);
             let mut emergency_compacted = false;
-            let mut resp = loop {
+            let msg_id = format!("gemini-{iteration}");
+            let mut retried = false;
+            let assembler = loop {
                 let (endpoint, auth_res) = {
                     let mut guard = auth.lock().await;
                     let ep = guard.stream_endpoint(&cli.model)?;
@@ -2503,7 +2546,7 @@ fn run_bridge_inner<'a>(
                             "type": "result",
                             "subtype": "error_during_execution",
                             "is_error": true,
-                            "session_id": session_id,
+                            "session_id": "",
                             "result": err_text,
                             "usage": usage.to_json(),
                         }));
@@ -2513,7 +2556,7 @@ fn run_bridge_inner<'a>(
 
                 let body =
                     build_request_body(&contents, &declarations, &cli.model, cli.effort.as_deref());
-                let resp = match client
+                let mut resp = match client
                     .post(&endpoint)
                     .header(hdr_name, hdr_val)
                     .header(reqwest::header::ACCEPT, "text/event-stream")
@@ -2528,7 +2571,7 @@ fn run_bridge_inner<'a>(
                             "type": "result",
                             "subtype": "error_during_execution",
                             "is_error": true,
-                            "session_id": session_id,
+                            "session_id": "",
                             "result": err_text,
                             "usage": usage.to_json(),
                         }));
@@ -2563,52 +2606,68 @@ fn run_bridge_inner<'a>(
                         "type": "result",
                         "subtype": "error_during_execution",
                         "is_error": true,
-                        "session_id": session_id,
+                        "session_id": "",
                         "result": err_text,
                         "usage": usage.to_json(),
                     }));
                     return Err(err_text);
                 }
-                break resp;
+                let mut assembler = SseAssembler::new(msg_id.clone());
+                let mut events = Vec::new();
+                let mut interrupted = false;
+                loop {
+                    events.clear();
+                    let chunk = resp.chunk().await;
+                    let eof = match chunk {
+                        Ok(Some(bytes)) => {
+                            if let Err(error) = assembler.feed_bytes(&bytes, &mut events) {
+                                assembler.stream_error = Some(format!("API Error: 502 {error}"));
+                            }
+                            false
+                        }
+                        Ok(None) => {
+                            assembler.finish_stream(&mut events);
+                            true
+                        }
+                        Err(_) => {
+                            interrupted = true;
+                            break;
+                        }
+                    };
+                    if !retried {
+                        for event in &events {
+                            emit(event).map_err(|e| e.to_string())?;
+                        }
+                    }
+                    if eof || assembler.done_marker || assembler.stream_error.is_some() {
+                        break;
+                    }
+                }
+                if let Some(reason) = assembler
+                    .finish_reason
+                    .as_deref()
+                    .filter(|r| crate::bridge_extras::provider_aborted(r))
+                {
+                    assembler.stream_error = Some(format!(
+                        "Gemini response stopped by upstream (finishReason: {reason})"
+                    ));
+                }
+                // Some compatible endpoints send only final usage instead of a stop marker.
+                if assembler.stream_error.is_none()
+                    && assembler.block_reason.is_none()
+                    && (interrupted
+                        || (!assembler.done_marker
+                            && assembler.finish_reason.is_none()
+                            && assembler.last_usage.is_none()))
+                {
+                    if !retried {
+                        retried = true;
+                        continue;
+                    }
+                    assembler.stream_error = Some("API Error: incomplete model stream".into());
+                }
+                break assembler;
             };
-
-            let msg_id = format!("gemini-{iteration}");
-            let mut assembler = SseAssembler::new(msg_id.clone());
-            let mut stream_events = Vec::new();
-            while let Some(chunk) = resp.chunk().await.map_err(|e| {
-                let msg = format!("API Error: 502 {}", classify_reqwest_error(&e));
-                let _ = emit(&json!({
-                    "type": "result",
-                    "subtype": "error_during_execution",
-                    "is_error": true,
-                    "session_id": session_id,
-                    "result": msg,
-                    "usage": usage.to_json(),
-                }));
-                msg
-            })? {
-                stream_events.clear();
-                if let Err(err) = assembler.feed_bytes(&chunk, &mut stream_events) {
-                    let err_text = format!("API Error: 502 {err}");
-                    let _ = emit(&json!({
-                        "type": "result",
-                        "subtype": "error_during_execution",
-                        "is_error": true,
-                        "session_id": session_id,
-                        "result": err_text,
-                        "usage": usage.to_json(),
-                    }));
-                    return Err(err_text);
-                }
-                for ev in &stream_events {
-                    emit(ev).map_err(|e| e.to_string())?;
-                }
-            }
-            stream_events.clear();
-            assembler.finish_stream(&mut stream_events);
-            for ev in &stream_events {
-                emit(ev).map_err(|e| e.to_string())?;
-            }
 
             if let Some(meta) = &assembler.last_usage {
                 usage.add_metadata(meta);
@@ -2624,7 +2683,7 @@ fn run_bridge_inner<'a>(
                     "type": "result",
                     "subtype": "error_during_execution",
                     "is_error": true,
-                    "session_id": session_id,
+                    "session_id": "",
                     "result": err_text,
                     "usage": usage.to_json(),
                 }));
@@ -2699,7 +2758,7 @@ fn run_bridge_inner<'a>(
                             "type": "result",
                             "subtype": "error_during_execution",
                             "is_error": true,
-                            "session_id": session_id,
+                            "session_id": "",
                             "result": err_text,
                             "usage": usage.to_json(),
                         }));
@@ -2707,7 +2766,10 @@ fn run_bridge_inner<'a>(
                     }
                 }
                 if persist_session {
-                    let _ = save_session(&cli.sessions_dir, &session_id, &contents);
+                    if let Err(error) = save_session(&cli.sessions_dir, &session_id, &contents) {
+                        eprintln!("{error}");
+                        session_id.clear();
+                    }
                 }
                 let secrets = auth.lock().await.secrets_to_scrub();
                 let scrubbed_final = scrub_multiline(&final_text, &secrets);
@@ -2726,10 +2788,40 @@ fn run_bridge_inner<'a>(
             let mut response_parts = Vec::new();
             let mut result_blocks = Vec::new();
             let mut subagent_calls_this_turn: usize = 0;
-            for call in &assembler.function_calls {
+            let mut reads = Vec::new().into_iter();
+            for (index, call) in assembler.function_calls.iter().enumerate() {
+                if reads.len() == 0 {
+                    let batch = crate::bridge_extras::independent_reads(
+                        &assembler.function_calls[index..],
+                        |c| {
+                            (!mcp_tools.contains(&c.name) && c.args.is_object())
+                                .then_some(c.name.as_str())
+                        },
+                    );
+                    reads = futures_util::future::join_all(batch.iter().map(|c| {
+                        execute_builtin_tool_scrubbed(
+                            &workspace_root,
+                            &c.name,
+                            &c.args,
+                            cli.access,
+                            cli.offline_commands,
+                            &[],
+                            &local,
+                        )
+                    }))
+                    .await
+                    .into_iter();
+                }
                 let is_subagent_call =
                     call.name == "spawn_subagent" && !mcp_tools.contains(&call.name);
-                let outcome = if mcp_tools.contains(&call.name) {
+                let outcome = if let Some(reply) = reads.next() {
+                    reply
+                } else if !call.args.is_object() {
+                    Err(format!(
+                        "Arguments for tool '{}' must be a JSON object",
+                        call.name
+                    ))
+                } else if mcp_tools.contains(&call.name) {
                     if let Some(proxy) = &mcp_client {
                         proxy.call(&call.name, call.args.clone()).await
                     } else {
@@ -2796,6 +2888,7 @@ fn run_bridge_inner<'a>(
                         cli.access,
                         cli.offline_commands,
                         &secrets,
+                        &local,
                     )
                     .await
                 };
@@ -2862,13 +2955,15 @@ fn run_bridge_inner<'a>(
                 "parts": response_parts,
             }));
             if persist_session {
-                let _ = save_session(&cli.sessions_dir, &session_id, &contents);
+                if let Err(error) = save_session(&cli.sessions_dir, &session_id, &contents) {
+                    eprintln!("{error}");
+                    if iteration == max_iterations {
+                        session_id.clear();
+                    }
+                }
             }
         }
 
-        if persist_session {
-            let _ = save_session(&cli.sessions_dir, &session_id, &contents);
-        }
         let secrets = auth.lock().await.secrets_to_scrub();
         let scrubbed_final = scrub_multiline(&final_text, &secrets);
         emit(&json!({
@@ -3102,6 +3197,26 @@ dK0Hj/rEB9f6KPUBp4Kys8U=
     }
 
     #[test]
+    fn cached_gemini_input_is_a_subset_of_each_prompt_even_after_prior_turns() {
+        for prompt in 0..=12 {
+            for cached in 0..=16 {
+                let mut totals = UsageTotals::default();
+                for (size, hits) in [(9, 3), (prompt, cached)] {
+                    totals.add_metadata(
+                        &json!({"promptTokenCount":size,"cachedContentTokenCount":hits}),
+                    );
+                }
+                assert_eq!(
+                    totals.input_tokens + totals.cache_read_input_tokens,
+                    9 + prompt
+                );
+                assert_eq!(totals.cache_read_input_tokens, 3 + cached.min(prompt));
+                assert!(totals.input_tokens >= 6);
+            }
+        }
+    }
+
+    #[test]
     fn sse_assembler_handles_split_utf8_and_preserves_thought_signature() {
         let mut assembler = SseAssembler::new("gemini-1".into());
         let mut events = Vec::new();
@@ -3256,6 +3371,23 @@ dK0Hj/rEB9f6KPUBp4Kys8U=
             global_auth.stream_endpoint("gemini-3-pro").unwrap(),
             "https://aiplatform.googleapis.com/v1/projects/genmu-test-proj/locations/global/publishers/google/models/gemini-3-pro:streamGenerateContent?alt=sse"
         );
+    }
+
+    #[test]
+    fn gemini_resume_requires_a_real_history_and_preserves_the_last_good_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load_session(dir.path(), "old").is_err());
+        for body in ["", "x", "[]", "[{}]", r#"[{"role":"model","parts":[]}]"#] {
+            std::fs::write(dir.path().join("old.json"), body).unwrap();
+            assert!(load_session(dir.path(), "old").is_err(), "{body}");
+        }
+        let good = vec![json!({"role":"user","parts":[{"text":"keep"}]})];
+        save_session(dir.path(), "old", &good).unwrap();
+        let big = vec![json!({"role":"user","parts":[{"text":"x".repeat(16*1024*1024)}]})];
+        assert!(save_session(dir.path(), "old", &big)
+            .unwrap_err()
+            .contains("bytes"));
+        assert_eq!(load_session(dir.path(), "old").unwrap(), good);
     }
 
     #[tokio::test]
@@ -3519,6 +3651,7 @@ dK0Hj/rEB9f6KPUBp4Kys8U=
         let last = emitted.last().unwrap();
         assert_eq!(last["type"], "result");
         assert_eq!(last["is_error"], true);
+        assert_eq!(last["session_id"], "");
         assert!(!last.to_string().contains(secret));
     }
 
@@ -3662,6 +3795,47 @@ dK0Hj/rEB9f6KPUBp4Kys8U=
     }
 
     #[tokio::test]
+    #[cfg(unix)]
+    async fn gemini_commands_report_the_directory_truncation_and_missing_exit_status() {
+        let root = tempfile::tempdir().unwrap();
+        let sub = root.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("input.txt"), "same root").unwrap();
+        for (command, exit, cut) in [
+            ("cat input.txt", Some(0), false),
+            ("exit 1", Some(1), false),
+            ("kill -TERM $$", None, false),
+            ("head -c 300000 /dev/zero; printf tail", Some(0), true),
+        ] {
+            let result = tool_run_command(
+                root.path(),
+                &json!({"command":command,"workdir":"sub"}),
+                Access::Workspace,
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(result["exit_code"], json!(exit));
+            assert_eq!(result["truncated"], cut);
+            if cut {
+                assert!(result["stdout"].as_str().unwrap().ends_with("tail"));
+            }
+            if command.starts_with("cat") {
+                assert_eq!(result["stdout"], "same root");
+            }
+        }
+        for workdir in [json!("missing"), json!(42), json!("sub/input.txt")] {
+            assert!(tool_run_command(
+                root.path(),
+                &json!({"command":"true","workdir":workdir}),
+                Access::Workspace,
+                false
+            )
+            .await
+            .is_err());
+        }
+    }
+    #[tokio::test]
     async fn offline_commands_disables_run_command_and_safety_block_returns_error() {
         let decls_online = builtin_tool_declarations(Access::Workspace, false);
         assert!(decls_online.iter().any(|d| d["name"] == "run_command"));
@@ -3731,6 +3905,7 @@ dK0Hj/rEB9f6KPUBp4Kys8U=
         assert_eq!(last["type"], "result");
         assert_eq!(last["subtype"], "error_during_execution");
         assert_eq!(last["is_error"], true);
+        assert_eq!(last["session_id"], "");
     }
 
     #[tokio::test]
@@ -3996,6 +4171,33 @@ dK0Hj/rEB9f6KPUBp4Kys8U=
                 format!("{COMPACT_SUMMARY_PREFIX}prior\n- User: request"),
                 format!("- Model: [calls: read, edit] first {text}\n- Model: [calls: last] "),
             )
+        );
+    }
+
+    #[test]
+    fn tool_declarations_count_towards_compaction_before_the_next_call() {
+        let mut entries = vec![
+            json!({"role":"user","parts":[{"text":"first".repeat(400)}]}),
+            json!({"role":"model","parts":[{"text":"answer".repeat(400)}]}),
+            json!({"role":"user","parts":[{"text":"second"}]}),
+            json!({"role":"model","parts":[{"text":"ok"}]}),
+            json!({"role":"user","parts":[{"text":"third"}]}),
+            json!({"role":"model","parts":[{"text":"ok"}]}),
+            json!({"role":"user","parts":[{"text":"keep current"}]}),
+        ];
+        let bytes =
+            crate::bridge_extras::json_entries_bytes(&[json!({"description":"tool".repeat(1000)})]);
+        assert!(!compact_gemini_contents_inner(&mut entries, 3000, 0, false));
+        assert!(compact_gemini_contents_inner(
+            &mut entries,
+            3000,
+            bytes,
+            false
+        ));
+        assert!(is_compacted_summary_entry(&entries[0]));
+        assert_eq!(
+            entry_first_text(entries.last().unwrap()),
+            Some("keep current")
         );
     }
 
@@ -4866,6 +5068,25 @@ dK0Hj/rEB9f6KPUBp4Kys8U=
         assert_eq!(emitted2.last().unwrap()["result"], "Recovered after 400");
     }
 
+    #[test]
+    fn gemini_only_overwrites_a_version_read_by_this_job() {
+        let ws = tempfile::tempdir().unwrap();
+        let files = crate::bridge_extras::FileVersions::default();
+        let request = json!({"path":"notes.txt","content":"base"});
+        tool_write_file(ws.path(), &request, Access::Workspace, &files).unwrap();
+        let path = ws.path().join("notes.txt");
+        std::fs::write(&path, "peer").unwrap();
+        assert!(tool_write_file(ws.path(), &request, Access::Workspace, &files).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "peer");
+        read_versioned(ws.path(), &request, Access::Workspace, &files).unwrap();
+        tool_write_file(ws.path(), &request, Access::Workspace, &files).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "base");
+        std::fs::remove_file(&path).unwrap();
+        assert!(tool_write_file(ws.path(), &request, Access::Workspace, &files).is_err());
+        assert!(read_versioned(ws.path(), &request, Access::Workspace, &files).is_err());
+        tool_write_file(ws.path(), &request, Access::Workspace, &files).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "base");
+    }
     #[test]
     fn read_file_extracts_office_and_pdf_documents_with_line_slicing() {
         let ws = tempfile::tempdir().unwrap();

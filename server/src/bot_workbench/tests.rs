@@ -619,6 +619,51 @@ fn hold_busy(a: &App) -> watch::Sender<bool> {
     tx
 }
 #[tokio::test]
+async fn lost_message_receipt_is_read_only_and_scoped_to_the_original_sender() {
+    let (a, _d) = fixture();
+    let _busy = hold_busy(&a);
+    let lookup = |bot: &str, key: &str, thread: &str| {
+        receipt(
+            State(a.clone()),
+            Path(bot.into()),
+            Query(serde_json::from_value(json!({"request_id":key,"thread":thread})).unwrap()),
+            HeaderMap::new(),
+        )
+    };
+    assert!(lookup("b", "lost", "").await.unwrap()["task_id"].is_null());
+    let send_once = || send(State(a.clone()), Path("b".into()), Json(request("lost")));
+    let original = send_once().await.unwrap();
+    let id = original["task"]["id"].as_str().unwrap();
+    for bot in ["b", "other"] {
+        for key in ["lost", "unknown"] {
+            for tab in ["", "other"] {
+                let result = lookup(bot, key, tab).await.unwrap();
+                let expected = (bot == "b" && key == "lost" && tab.is_empty()).then_some(id);
+                assert_eq!(result.0, json!({"request_id":key,"task_id":expected}));
+            }
+        }
+    }
+    assert_eq!(send_once().await.unwrap()["task"]["id"], id);
+    assert_eq!(
+        a.db()
+            .query_row("SELECT count(*) FROM tasks WHERE bot_id='b'", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    for (author, origin) in [(Some("elsewhere"), "user"), (None, "routine")] {
+        a.db()
+            .execute(
+                "UPDATE bot_messages SET author=?2,origin=?3 WHERE task_id=?1",
+                params![id, author, origin],
+            )
+            .unwrap();
+        assert!(lookup("b", "lost", "").await.unwrap()["task_id"].is_null());
+        assert_eq!(send_once().await.unwrap_err().0, StatusCode::CONFLICT);
+    }
+}
+
+#[tokio::test]
 async fn messages_queue_while_busy_and_retries_stay_single() {
     let (a, _d) = fixture();
     let _busy = hold_busy(&a);
@@ -762,6 +807,131 @@ async fn chat_secrets_previous_attachment_cannot_be_sent_into_a_new_task() {
     .await
     .unwrap();
     assert_eq!(original["task"]["id"], replay["task"]["id"]);
+}
+
+#[tokio::test]
+async fn a_late_stop_cannot_cancel_the_next_worker_or_hold_its_queue() {
+    let (a, _d) = fixture();
+    let previous = hold_busy(&a);
+    let first = previous.subscribe();
+    let stop_first = || crate::stop(State(a.clone()), Path("busy".into()), HeaderMap::new());
+    let _ = stop_first().await.unwrap();
+    assert!(*first.borrow());
+    a.stops.lock().unwrap().remove("busy");
+    let (next, watch) = watch::channel(false);
+    a.db().execute("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('new','b','next','queued','new')",[]).unwrap();
+    a.stops.lock().unwrap().insert("new".into(), next);
+    assert!(!crate::launch(a.clone(), "new".into()));
+    a.db()
+        .execute("UPDATE tasks SET status='running' WHERE id='new'", [])
+        .unwrap();
+    let mut deferred = request("after");
+    deferred.queue = true;
+    let _ = send(State(a.clone()), Path("b".into()), Json(deferred))
+        .await
+        .unwrap();
+    let _ = stop_first().await.unwrap();
+    assert!(!*watch.borrow());
+    assert_eq!(super::task(&a.db(), "new").unwrap()["status"], "running");
+    let queued = messages::queued_in(&a.db(), "b", "", None).unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_ne!(queued[0]["held"], true);
+    let _ = crate::stop(State(a.clone()), Path("new".into()), HeaderMap::new())
+        .await
+        .unwrap();
+    assert!(*watch.borrow());
+}
+
+#[tokio::test]
+async fn stop_holds_only_pending_corrections_in_this_chat_until_explicit_resume() {
+    let (a, _d) = fixture();
+    let busy = hold_busy(&a);
+    let stopped = busy.subscribe();
+    let post = |id: &str| {
+        let mut msg = request(id);
+        msg.queue = true;
+        send(State(a.clone()), Path("b".into()), Json(msg))
+    };
+    let mut tasks = Vec::new();
+    for name in ["first", "second", "third", "other", "another-tab"] {
+        let sent = post(name).await.unwrap();
+        tasks.push(sent["task"]["id"].as_str().unwrap().to_owned());
+    }
+    {
+        let c = a.db();
+        c.execute(
+            "UPDATE bot_messages SET author='peer' WHERE task_id=?1",
+            [&tasks[3]],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO thread_tasks(task_id,thread_id) VALUES(?1,'another')",
+            [&tasks[4]],
+        )
+        .unwrap();
+    }
+    let stop_busy = || crate::stop(State(a.clone()), Path("busy".into()), HeaderMap::new());
+    let _ = stop_busy().await.unwrap();
+    assert!(*stopped.borrow());
+    {
+        let c = a.db();
+        let queue = messages::queued_in(&c, "b", "", None).unwrap();
+        assert_eq!(queue.len(), 3);
+        for (entry, task) in queue.iter().zip(&tasks) {
+            assert_eq!(entry["task"], *task);
+            assert_eq!(entry["held"], true);
+        }
+        // Other tabs and authors can run independently on worker cleanup.
+        for task in &tasks[3..] {
+            let held: bool = c
+                .query_row(
+                    "SELECT continuation_reason='held' FROM bot_messages WHERE task_id=?1",
+                    [task],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(!held);
+        }
+        init_db(&c).unwrap();
+    }
+    a.stops.lock().unwrap().remove("busy");
+    resume_waiting(&a).unwrap();
+    crate::wait_workers(&a).await;
+    for task in &tasks[..3] {
+        assert!(!crate::launch(a.clone(), task.clone()));
+    }
+    assert!(execution::next_run(&a, &a.db(), "b").unwrap().is_none());
+    let edit = |expected: &str, content: &str, resume: bool| {
+        edit_queued(
+            State(a.clone()),
+            Path(("b".into(), tasks[0].clone())),
+            Query(serde_json::from_value(json!({})).unwrap()),
+            HeaderMap::new(),
+            Ok(Json(
+                serde_json::from_value(
+                    json!({"expected":expected,"content":content,"resume":resume}),
+                )
+                .unwrap(),
+            )),
+        )
+    };
+    let _ = edit("message first", "updated", false).await.unwrap();
+    assert!(execution::next_run(&a, &a.db(), "b").unwrap().is_none());
+    assert_eq!(
+        edit("message first", "message first", true)
+            .await
+            .unwrap_err()
+            .0,
+        StatusCode::CONFLICT
+    );
+    let _ = edit("updated", "updated", true).await.unwrap();
+    crate::wait_workers(&a).await;
+    assert_ne!(super::task(&a.db(), &tasks[0]).unwrap()["status"], "queued");
+    let before = messages::queued_in(&a.db(), "b", "", None).unwrap();
+    assert_eq!(before.len(), 2);
+    assert!(before.iter().all(|row| row["held"] == true));
+    let _ = stop_busy().await.unwrap();
+    assert_eq!(messages::queued_in(&a.db(), "b", "", None).unwrap(), before);
 }
 
 #[tokio::test]
@@ -1564,6 +1734,40 @@ async fn a_resume_that_died_starts_over_from_the_history() {
     assert!(run.handoff.unwrap().contains("question one"));
 }
 #[test]
+fn a_failed_checkpoint_overrides_init_and_cannot_skip_a_saved_turn() {
+    for (status, failed) in [("completed", false), ("failed", true)] {
+        let (a, _d) = fixture();
+        let task = {
+            let mut c = a.db.lock().unwrap();
+            let old = saved_task(&a, &mut c, "old", "old text", "completed");
+            event(
+                &c,
+                &old,
+                "output",
+                json!({"type":"thread.started","thread_id":"earlier"}),
+            )
+            .unwrap();
+            let recent = saved_task(&a, &mut c, "recent", "recent text", status);
+            c.execute(
+                "UPDATE bot_messages SET continuation='native' WHERE task_id=?1",
+                [&recent],
+            )
+            .unwrap();
+            for e in [
+                json!({"type":"system","subtype":"init","session_id":"earlier"}),
+                json!({"type":"result","is_error":failed,"session_id":""}),
+            ] {
+                event(&c, &recent, "output", e).unwrap();
+            }
+            saved_task(&a, &mut c, "next", "follow up", "queued")
+        };
+        let next = plan(&a, &task);
+        assert!(next.resume_id.is_none());
+        assert!(next.handoff.unwrap().contains("old text"));
+    }
+}
+
+#[test]
 fn a_completed_run_keeps_its_reply_and_drops_its_deltas() {
     let (a, _d) = fixture();
     let c = a.db.lock().unwrap();
@@ -1790,6 +1994,36 @@ fn handoff_keeps_the_newest_turns_within_budget() {
     assert!(text.find("q20").unwrap() < text.find("q27").unwrap());
     assert_eq!(clip("中文字符", 4), "中…");
 }
+#[test]
+fn an_interrupted_run_hands_off_its_visible_progress_without_replaying_it() {
+    let (a, _d) = fixture();
+    let next = {
+        let mut c = a.db();
+        let previous = saved_task(&a, &mut c, "lost", "first request", "interrupted");
+        event(
+            &c,
+            &previous,
+            "output",
+            json!({"type":"thread.started","thread_id":"uncertain"}),
+        )
+        .unwrap();
+        event(
+            &c,
+            &previous,
+            "output",
+            json!({"type":"item.completed","item":{"type":"agent_message","text":"partial note"}}),
+        )
+        .unwrap();
+        saved_task(&a, &mut c, "next", "continue", "queued")
+    };
+    let run = plan(&a, &next);
+    assert!(run.resume_id.is_none());
+    let history = run.handoff.unwrap();
+    assert!(history.contains("执行中断"));
+    assert!(history.contains("partial note"));
+    assert!(history.contains("first request"));
+}
+
 #[test]
 fn handoff_keeps_long_recent_turns_whole_and_cuts_only_the_oldest() {
     let (a, _d) = fixture();

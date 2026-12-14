@@ -611,8 +611,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn recovering_a_signed_out_profile_preserves_its_data_and_the_other_backend() {
-        use std::os::unix::fs::PermissionsExt;
-        use std::time::{Duration, Instant};
         let home = tempfile::tempdir().unwrap();
         let home = home.path().canonicalize().unwrap();
         let mut accounts = open(&home);
@@ -626,30 +624,8 @@ mod tests {
         }
         accounts.switch(AccountRequest::Add, || None).unwrap();
         accounts.named(Some("b@example.test"));
-        let program = home.join("synthetic-backend");
-        std::fs::write(
-            &program,
-            "#!/bin/sh\nprintf 'GENMUBOT_DESKTOP_READY\\n'\ncat >/dev/null\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let backend = Arc::new(Server::start(
-            program,
-            accounts.port(),
-            accounts.profile().to_owned(),
-            home.join("synthetic.log"),
-            "synthetic failure".into(),
-        ));
-        let until = Instant::now() + Duration::from_secs(5);
-        while backend.state() == genmubot_client_core::server::State::Starting
-            && Instant::now() < until
-        {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(matches!(
-            backend.state(),
-            genmubot_client_core::server::State::Ready(_)
-        ));
+        let (backend, _) =
+            crate::controller::tests::ready_backend(accounts.port(), accounts.profile());
         let running = backend.state();
         accounts.accounts[1].backend = Some(backend.clone());
 

@@ -228,7 +228,7 @@ mod transport {
         fs,
         io::{Read, Write},
         net::{TcpListener, TcpStream},
-        os::unix::fs::{DirBuilderExt, PermissionsExt},
+        os::unix::fs::DirBuilderExt,
         path::{Path, PathBuf},
         sync::{
             Arc,
@@ -276,25 +276,7 @@ mod transport {
     impl Owner {
         fn new(port: u16) -> Self {
             let home = TempHome::new();
-            let script = home.path().join("owned-ready-fixture");
-            fs::write(
-                &script,
-                "#!/bin/sh\nprintf 'GENMUBOT_DESKTOP_READY\\n'\ncat >/dev/null\n",
-            )
-            .unwrap();
-            fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
-            let server = Arc::new(Server::start(
-                script,
-                port,
-                home.path().to_owned(),
-                home.path().join("backend.log"),
-                "Provider fixture failed".into(),
-            ));
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while !matches!(server.state(), State::Ready(_)) {
-                assert!(Instant::now() < deadline, "fixture: {:?}", server.state());
-                thread::sleep(Duration::from_millis(10));
-            }
+            let (server, _) = crate::controller::tests::ready_backend(port, home.path());
             Self {
                 server,
                 _home: home,

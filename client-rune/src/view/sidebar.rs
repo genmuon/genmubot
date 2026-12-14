@@ -975,7 +975,12 @@ pub(super) fn tray_action_summary(s: &State, action: &Value) -> String {
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| super::timeline::approvals::connector(s, connector));
     let doing = super::timeline::approvals::doing(request["method"].as_str().unwrap_or(""), path);
-    if name.is_empty() {
+    if let Some(account) = action["connector_account"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+    {
+        format!("{name} · {doing} · {account}")
+    } else if name.is_empty() {
         doing
     } else {
         format!("{name} · {doing}")

@@ -455,6 +455,11 @@ fn completion_and_its_event_are_atomic_and_never_overwrite_stop() {
         Some(("completed", None))
     );
     assert_eq!(task(&c, "t").unwrap()["status"], "completed");
+    // A worker may retry its terminal receipt after losing the acknowledgement.
+    for receipt in [Ok(()), Err("late error".to_owned())] {
+        assert_eq!(finish_task(&a, &c, "t", receipt).unwrap(), None);
+        assert_eq!(task(&c, "t").unwrap()["status"], "completed");
+    }
     c.execute("UPDATE tasks SET status='stopped' WHERE id='t'", [])
         .unwrap();
     assert_eq!(finish_task(&a, &c, "t", Ok(())).unwrap(), None);
@@ -776,6 +781,24 @@ async fn the_owners_avatar_is_an_allowed_emoji_or_none() {
     assert_eq!(read().as_deref(), Some("🦊"));
     assert!(set("").await);
     assert_eq!(read(), None);
+}
+#[tokio::test]
+async fn another_launch_cannot_replace_the_registered_worker() {
+    let (a, _d) = with_bot();
+    a.db().execute("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','b','prompt','queued','key')",[]).unwrap();
+    let (cancel, rx) = watch::channel(false);
+    a.stops.lock().unwrap().insert("t".into(), cancel);
+    for _ in 0..4 {
+        assert!(!launch(a.clone(), "t".into()));
+    }
+    a.stops
+        .lock()
+        .unwrap()
+        .remove("t")
+        .unwrap()
+        .send(true)
+        .unwrap();
+    assert!(*rx.borrow());
 }
 #[tokio::test]
 async fn a_worker_that_panics_leaves_its_bot_free() {

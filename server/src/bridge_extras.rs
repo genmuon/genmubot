@@ -3,13 +3,17 @@
 
 use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::Read,
     net::{IpAddr, SocketAddr},
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
     process::Stdio,
-    sync::atomic::{compiler_fence, Ordering},
+    sync::{
+        atomic::{compiler_fence, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -172,7 +176,16 @@ pub fn extract_prompt_attachment_paths(prompt: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
 
+    // Only this turn's prompt owns attachments. The handoff is quoted conversation,
+    // including previous uploads and possibly tool output spelling the marker.
+    let prompt = prompt
+        .split_once("<previous_conversation>\n")
+        .and_then(|(_, tail)| tail.split_once("</previous_conversation>\n\n"))
+        .map_or(prompt, |(_, active)| active);
     for (pos, _) in prompt.match_indices(ATTACHMENT_MARKER) {
+        if pos != 0 && !prompt[..pos].ends_with('\n') {
+            continue;
+        }
         let after_marker = &prompt[pos + ATTACHMENT_MARKER.len()..];
         let after_ws = after_marker.trim_start_matches([' ', '\t']);
         let after_nl = if let Some(rest) = after_ws.strip_prefix("\r\n") {
@@ -206,6 +219,31 @@ pub fn extract_prompt_attachment_paths(prompt: &str) -> Vec<String> {
     }
 
     out
+}
+
+/// Resolve only the active turn. Prior attachments are historical references,
+/// so removing a file cannot invalidate a checkpoint or re-upload its replacement.
+pub fn prepare_attachments(
+    workspace: &Path,
+    prompt: &str,
+) -> (String, Vec<String>, Vec<InlineAttachment>) {
+    let paths = extract_prompt_attachment_paths(prompt);
+    let mut user = prompt.to_owned();
+    if paths.is_empty() {
+        return (user, paths, Vec::new());
+    }
+    let loaded = load_inline_attachments(workspace, &paths);
+    for (index, path) in paths.iter().take(MAX_INLINE_ATTACHMENTS).enumerate() {
+        if !loaded.iter().any(|a| a.path == *path)
+            && matches!(workspace.join(path).try_exists(), Ok(false))
+        {
+            user.push_str(&format!(
+                "\n[Attachment {} is missing. Its contents are unavailable.]",
+                index + 1
+            ));
+        }
+    }
+    (user, paths, loaded)
 }
 
 fn detect_media_mime(bytes: &[u8]) -> Option<(&'static str, AttachmentKind)> {
@@ -868,6 +906,13 @@ pub async fn read_stream_head_tail<R: AsyncRead + Unpin>(
         head.extend_from_slice(b);
         Ok((head, true))
     }
+}
+
+pub(crate) fn json_entries_bytes(contents: &[Value]) -> usize {
+    contents
+        .iter()
+        .map(|entry| entry.to_string().len())
+        .fold(0usize, usize::saturating_add)
 }
 
 /// Conservative UTF-8 byte-to-token estimate (`ceil(bytes / 3)`), safe for mixed CJK/ASCII.
@@ -1811,7 +1856,10 @@ pub fn read_file_bounded(path: &Path, max_bytes: u64, label: &str) -> Result<Vec
         return Err("Not a regular file".into());
     }
     if pre_meta.len() > max_bytes {
-        return Err(format!("File exceeds {label} limit"));
+        return Err(format!(
+            "File exceeds {label} limit by {} bytes",
+            pre_meta.len() - max_bytes
+        ));
     }
     let file = std::fs::File::open(path).map_err(|e| format!("Failed to open file: {e}"))?;
     let meta = file
@@ -1821,16 +1869,138 @@ pub fn read_file_bounded(path: &Path, max_bytes: u64, label: &str) -> Result<Vec
         return Err("Not a regular file".into());
     }
     if meta.len() > max_bytes {
-        return Err(format!("File exceeds {label} limit"));
+        return Err(format!(
+            "File exceeds {label} limit by {} bytes",
+            meta.len() - max_bytes
+        ));
     }
     let mut buf = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|e| format!("Failed to read file: {e}"))?;
     if buf.len() as u64 > max_bytes {
-        return Err(format!("File exceeds {label} limit"));
+        return Err(format!(
+            "File grew beyond {label} limit by at least {} bytes",
+            buf.len() as u64 - max_bytes
+        ));
     }
     Ok(buf)
+}
+
+/// Only a contiguous prefix of known local reads may run together. The caller
+/// resolves tool aliases first so a connector with the same name stays ordered.
+pub(crate) fn independent_reads<'a, T>(
+    calls: &'a [T],
+    local_name: impl Fn(&'a T) -> Option<&'a str>,
+) -> &'a [T] {
+    let count = calls
+        .iter()
+        .take(4)
+        .take_while(|call| {
+            matches!(
+                local_name(call),
+                Some("read_file" | "list_files" | "grep_search")
+            )
+        })
+        .count();
+    &calls[..count]
+}
+
+pub(crate) fn positive_argument(
+    args: &Value,
+    name: &str,
+    max: usize,
+) -> Result<Option<usize>, String> {
+    let Some(value) = args.get(name) else {
+        return Ok(None);
+    };
+    let n = value
+        .as_u64()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| format!("Argument '{name}' must be a positive integer starting at 1"))?;
+    if n > max as u64 {
+        return Err(format!(
+            "Argument '{name}' exceeds the maximum of {max} by {}",
+            n - max as u64
+        ));
+    }
+    Ok(Some(n as usize))
+}
+
+pub(crate) fn optional_path(args: &Value) -> Result<&str, String> {
+    match args.get("path") {
+        None => Ok("."),
+        Some(path) => path
+            .as_str()
+            .filter(|p| !p.trim().is_empty())
+            .ok_or_else(|| "Argument 'path' must be a non-empty string".to_owned()),
+    }
+}
+
+pub(crate) fn provider_aborted(reason: &str) -> bool {
+    matches!(
+        reason.to_ascii_lowercase().as_str(),
+        "abort"
+            | "aborted"
+            | "cancel"
+            | "cancelled"
+            | "canceled"
+            | "error"
+            | "failed"
+            | "refusal"
+            | "content_filter"
+            | "safety"
+            | "blocked"
+            | "recitation"
+    )
+}
+
+const MAX_SESSION_FILE_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const NO_HISTORY: &str = "Cannot resume: session history is missing or invalid";
+
+pub(crate) fn read_session<T: serde::de::DeserializeOwned>(
+    dir: &Path,
+    id: &str,
+) -> Result<T, String> {
+    if !crate::runner::valid_session_id(id) {
+        return Err(NO_HISTORY.into());
+    }
+    let path = dir.join(format!("{id}.json"));
+    let bytes = read_file_bounded(&path, MAX_SESSION_FILE_BYTES, "16 MiB session")
+        .map_err(|error| format!("{NO_HISTORY} ({error})"))?;
+    serde_json::from_slice(&bytes).map_err(|_| NO_HISTORY.into())
+}
+
+pub(crate) fn persist_session(
+    dir: &Path,
+    id: &str,
+    history: &impl serde::Serialize,
+) -> Result<(), String> {
+    if !crate::runner::valid_session_id(id) {
+        return Err("Invalid session ID".into());
+    }
+    let bytes = serde_json::to_vec(history).map_err(|_| "Cannot encode session history")?;
+    if bytes.len() as u64 > MAX_SESSION_FILE_BYTES {
+        return Err(format!(
+            "Session history exceeds 16 MiB by {} bytes",
+            bytes.len() as u64 - MAX_SESSION_FILE_BYTES
+        ));
+    }
+    crate::service::private_dir(std::fs::DirBuilder::new().recursive(true))
+        .create(dir)
+        .map_err(|_| "Cannot create sessions directory")?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|_| "Cannot create session file")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|_| "Cannot set session permissions")?;
+    }
+    std::io::Write::write_all(&mut tmp, &bytes).map_err(|_| "Cannot write session file")?;
+    tmp.persist(dir.join(format!("{id}.json")))
+        .map_err(|_| "Cannot persist session file")?;
+    Ok(())
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -4871,39 +5041,271 @@ pub fn scrub_secrets(text: &str, secrets: &[&str]) -> String {
     redact_bearer_and_oauth_tokens(&clean)
 }
 
-pub fn apply_file_edit(
-    path: &Path,
-    old_string: &str,
-    new_string: &str,
-    replace_all: bool,
-    max_bytes: u64,
-) -> Result<usize, String> {
-    if old_string.is_empty() {
-        return Err("old_string must not be empty".into());
-    }
-    let bytes = read_file_bounded(path, max_bytes, "2 MiB edit")?;
-    let original = String::from_utf8(bytes).map_err(|_| "File is not valid UTF-8")?;
-    let count = original.matches(old_string).count();
-    if count == 0 {
-        return Err("old_string not found in file".into());
-    }
-    if count > 1 && !replace_all {
-        return Err(format!(
-            "old_string matched {count} times; provide more context or set replace_all=true"
-        ));
-    }
-    let updated = if replace_all {
-        original.replace(old_string, new_string)
-    } else {
-        original.replacen(old_string, new_string, 1)
-    };
-    std::fs::write(path, updated.as_bytes())
-        .map_err(|e| format!("Failed to write updated file: {e}"))?;
-    Ok(if replace_all { count } else { 1 })
+// One per bridge run. Retain only the fingerprint of what the model saw, never a file copy.
+#[derive(Clone, Default)]
+pub(crate) struct FileVersions(Arc<Mutex<HashMap<PathBuf, FileVersion>>>);
+
+#[derive(Clone, Copy)]
+struct FileVersion {
+    hash: [u8; 32],
+    sampled: u64,
+    // Reads of large files are capped. Also check the size and timestamp beyond that prefix.
+    remainder: Option<(u64, Option<std::time::SystemTime>)>,
 }
 
+impl FileVersions {
+    /// A fresh read can establish absence after a deletion. The next write
+    /// still uses create_new, so a concurrent replacement is never overwritten.
+    pub(crate) fn begin_read(&self, path: &Path) -> Result<(), String> {
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.is_file() => Ok(()),
+            Ok(_) => Err("Not a regular file".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.0.lock().unwrap().remove(path);
+                Err("File does not exist".into())
+            }
+            Err(error) => Err(format!("Failed to read file metadata: {error}")),
+        }
+    }
+
+    pub(crate) fn observe(&self, path: &Path, bytes: &[u8], partial: Option<&std::fs::Metadata>) {
+        let observed = FileVersion {
+            hash: Sha256::digest(bytes).into(),
+            sampled: bytes.len() as u64,
+            remainder: partial.map(|m| (m.len(), m.modified().ok())),
+        };
+        self.0.lock().unwrap().insert(path.to_owned(), observed);
+    }
+
+    pub(crate) fn write(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        original: Option<&[u8]>,
+    ) -> Result<(), String> {
+        use std::io::{Seek, Write};
+        const STALE: &str = "File changed or is in use. Read it again before writing.";
+        let expected = self.0.lock().unwrap().get(path).copied();
+        let create = expected.is_none() && original.is_none();
+        let mut file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create_new(create)
+            .open(path)
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::AlreadyExists => {
+                    "File exists. Read it with read_file before replacing it.".to_string()
+                }
+                std::io::ErrorKind::NotFound => STALE.to_string(),
+                _ => format!("Failed to open file for writing: {e}"),
+            })?;
+        // Serialize cooperating bridge processes from the comparison through the write.
+        file.try_lock().map_err(|_| STALE.to_string())?;
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        if !meta.is_file() {
+            return Err("Not a regular file".into());
+        }
+        if let Some(seen) = expected {
+            if let Some((len, time)) = seen.remainder {
+                if meta.len() != len || time.is_none() || meta.modified().ok() != time {
+                    return Err(STALE.into());
+                }
+            } else if meta.len() != seen.sampled {
+                return Err(STALE.into());
+            }
+        }
+        // An edit has a full preimage, even when the original read was only a prefix.
+        if let Some(before) = original {
+            if meta.len() != before.len() as u64
+                || expected.is_some_and(|v| {
+                    before
+                        .get(..v.sampled as usize)
+                        .is_none_or(|part| Sha256::digest(part)[..] != v.hash)
+                })
+            {
+                return Err(STALE.into());
+            }
+        }
+        let check = original
+            .map(|b| (b.len() as u64, <[u8; 32]>::from(Sha256::digest(b))))
+            .or_else(|| expected.map(|v| (v.sampled, v.hash)));
+        if let Some((len, hash)) = check {
+            let mut digest = Sha256::new();
+            let count = std::io::copy(&mut Read::take(&mut file, len), &mut digest)
+                .map_err(|e| e.to_string())?;
+            if count != len || digest.finalize()[..] != hash {
+                return Err(STALE.into());
+            }
+            file.rewind().map_err(|e| e.to_string())?;
+        } else if meta.len() != 0 {
+            return Err(STALE.into());
+        }
+        file.write_all(bytes)
+            .and_then(|_| file.set_len(bytes.len() as u64))
+            .map_err(|e| format!("Failed to write file: {e}"))?;
+        self.observe(path, bytes, None);
+        Ok(())
+    }
+
+    pub(crate) fn edit(
+        &self,
+        path: &Path,
+        old_string: &str,
+        new_string: &str,
+        replace_all: bool,
+        max_bytes: u64,
+    ) -> Result<usize, String> {
+        if old_string.is_empty() {
+            return Err("old_string must not be empty".into());
+        }
+        let bytes = read_file_bounded(path, max_bytes, "2 MiB edit")?;
+        let original = String::from_utf8(bytes).map_err(|_| "File is not valid UTF-8")?;
+        let count = original.matches(old_string).count();
+        if count == 0 {
+            return Err("old_string not found in file".into());
+        }
+        if count > 1 && !replace_all {
+            return Err(format!(
+                "old_string matched {count} times; provide more context or set replace_all=true"
+            ));
+        }
+        let updated = if replace_all {
+            original.replace(old_string, new_string)
+        } else {
+            original.replacen(old_string, new_string, 1)
+        };
+        self.write(path, updated.as_bytes(), Some(original.as_bytes()))?;
+        Ok(if replace_all { count } else { 1 })
+    }
+}
+
+pub(crate) const SHELL_DESCRIPTION: &str =
+    "Run a workspace command (60s hard timeout). Set yield_ms to get a job_id if still running. Pass only job_id to wait for that result, or job_id with cancel=true to stop it. Do not start the command again. Jobs end with this turn.";
+
+pub(crate) fn shell_parameters() -> Value {
+    json!({"type":"object","properties":{
+        "command":{"type":"string","description":"Shell command, for a new job only"},
+        "workdir":{"type":"string","description":"Optional directory relative to the workspace"},
+        "yield_ms":{"type":"integer","minimum":1,"maximum":60000},
+        "job_id":{"type":"string"},
+        "cancel":{"type":"boolean"}
+    }})
+}
+
+pub(crate) enum CommandReply {
+    State(Value),
+    Finished(ShellCommandOutput),
+}
+
+type CommandJob = tokio::task::JoinHandle<Result<ShellCommandOutput, String>>;
+
+#[derive(Default)]
+pub(crate) struct WorkspaceTools {
+    pub files: FileVersions,
+    jobs: tokio::sync::Mutex<HashMap<uuid::Uuid, CommandJob>>,
+}
+
+impl Drop for WorkspaceTools {
+    fn drop(&mut self) {
+        for (_, job) in self.jobs.get_mut().drain() {
+            job.abort();
+        }
+    }
+}
+
+impl WorkspaceTools {
+    // Commands are ordered barriers in the model's tool list. Only an explicit short wait
+    // leaves a handle in this turn. A timeout or a cancelled job is never resubmitted.
+    pub(crate) async fn command(
+        &self,
+        args: &Value,
+        root: &Path,
+        resolve: impl FnOnce(&str) -> Result<PathBuf, String>,
+    ) -> Result<CommandReply, String> {
+        let mut jobs = self.jobs.lock().await;
+        let cancel = match args.get("cancel") {
+            None => false,
+            Some(v) => v.as_bool().ok_or("cancel must be a boolean")?,
+        };
+        if let Some(value) = args.get("job_id") {
+            if ["command", "workdir", "yield_ms"]
+                .iter()
+                .any(|k| args.get(*k).is_some())
+            {
+                return Err("Pass only job_id and optionally cancel when joining a command".into());
+            }
+            let id = value
+                .as_str()
+                .and_then(|s| uuid::Uuid::parse_str(s).ok())
+                .ok_or("Invalid command job_id")?;
+            let job = jobs
+                .get_mut(&id)
+                .ok_or("Unknown or already collected command in this turn")?;
+            if cancel {
+                job.abort();
+            }
+            let result = job.await;
+            jobs.remove(&id);
+            return match result {
+                Err(err) if cancel && err.is_cancelled() => Ok(CommandReply::State(
+                    json!({"status":"cancelled","job_id":id}),
+                )),
+                Err(_) => {
+                    Err("Command result unavailable. Check the outcome before retrying.".into())
+                }
+                Ok(result) => result.map(CommandReply::Finished),
+            };
+        }
+        if cancel {
+            return Err("A command job_id is required to cancel".into());
+        }
+        if jobs.len() >= crate::fleet::background::LIMIT as usize {
+            return Err("Collect or cancel an outstanding command before starting another".into());
+        }
+        let wait = positive_argument(args, "yield_ms", 60_000)?;
+        let cmd = args["command"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("Missing required non-empty string parameter 'command'")?
+            .to_owned();
+        let dir = match args.get("workdir") {
+            Some(v) => resolve(
+                v.as_str()
+                    .filter(|d| !d.trim().is_empty())
+                    .ok_or("Invalid command workdir")?,
+            )?,
+            None => root
+                .canonicalize()
+                .map_err(|_| "Workspace directory is unavailable")?,
+        };
+        if !dir.is_dir() {
+            return Err("workdir is not a directory".into());
+        }
+        let run =
+            async move { run_shell_command(&cmd, &dir, Duration::from_secs(60), 128 * 1024).await };
+        let Some(wait) = wait else {
+            return run.await.map(CommandReply::Finished);
+        };
+        let id = uuid::Uuid::new_v4();
+        let job = jobs.entry(id).or_insert_with(|| tokio::spawn(run));
+        match tokio::time::timeout(Duration::from_millis(wait as u64), job).await {
+            Err(_) => Ok(CommandReply::State(
+                json!({"status":"running","job_id":id,"next":"Wait using only job_id. Do not repeat the command."}),
+            )),
+            Ok(result) => {
+                jobs.remove(&id);
+                result
+                    .map_err(|_| "Command result unavailable. Check the outcome before retrying.")?
+                    .map(CommandReply::Finished)
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct ShellCommandOutput {
-    pub exit_code: i32,
+    pub exit_code: Option<i32>,
+    pub truncated: bool,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
 }
@@ -4950,10 +5352,9 @@ pub async fn run_shell_command(
             Some(stream) => {
                 read_stream_head_tail(stream, max_stream_half_bytes, max_stream_half_bytes)
                     .await
-                    .map(|(b, _)| b)
-                    .unwrap_or_default()
+                    .unwrap_or_else(|_| (Vec::new(), true))
             }
-            None => Vec::new(),
+            None => (Vec::new(), true),
         }
     });
     let mut err_task = tokio::spawn(async move {
@@ -4961,10 +5362,9 @@ pub async fn run_shell_command(
             Some(stream) => {
                 read_stream_head_tail(stream, max_stream_half_bytes, max_stream_half_bytes)
                     .await
-                    .map(|(b, _)| b)
-                    .unwrap_or_default()
+                    .unwrap_or_else(|_| (Vec::new(), true))
             }
-            None => Vec::new(),
+            None => (Vec::new(), true),
         }
     });
     let status = match tokio::time::timeout(timeout, child.wait()).await {
@@ -4991,14 +5391,14 @@ pub async fn run_shell_command(
             ));
         }
     };
-    let mut stdout_bytes: Option<Vec<u8>> = None;
-    let mut stderr_bytes: Option<Vec<u8>> = None;
+    let mut stdout_bytes = None;
+    let mut stderr_bytes = None;
     let drain_ok = tokio::time::timeout(Duration::from_secs(2), async {
         let out_fut = async {
-            stdout_bytes = Some((&mut out_task).await.unwrap_or_default());
+            stdout_bytes = Some((&mut out_task).await.unwrap_or_else(|_| (Vec::new(), true)));
         };
         let err_fut = async {
-            stderr_bytes = Some((&mut err_task).await.unwrap_or_default());
+            stderr_bytes = Some((&mut err_task).await.unwrap_or_else(|_| (Vec::new(), true)));
         };
         tokio::join!(out_fut, err_fut);
     })
@@ -5013,12 +5413,14 @@ pub async fn run_shell_command(
         let _ = tokio::time::timeout(Duration::from_millis(250), async {
             let out_fut = async {
                 if stdout_bytes.is_none() {
-                    stdout_bytes = Some((&mut out_task).await.unwrap_or_default());
+                    stdout_bytes =
+                        Some((&mut out_task).await.unwrap_or_else(|_| (Vec::new(), true)));
                 }
             };
             let err_fut = async {
                 if stderr_bytes.is_none() {
-                    stderr_bytes = Some((&mut err_task).await.unwrap_or_default());
+                    stderr_bytes =
+                        Some((&mut err_task).await.unwrap_or_else(|_| (Vec::new(), true)));
                 }
             };
             tokio::join!(out_fut, err_fut);
@@ -5031,10 +5433,13 @@ pub async fn run_shell_command(
             err_task.abort();
         }
     }
+    let (stdout, out_cut) = stdout_bytes.unwrap_or_else(|| (Vec::new(), true));
+    let (stderr, err_cut) = stderr_bytes.unwrap_or_else(|| (Vec::new(), true));
     Ok(ShellCommandOutput {
-        exit_code: status.code().unwrap_or(-1),
-        stdout: stdout_bytes.unwrap_or_default(),
-        stderr: stderr_bytes.unwrap_or_default(),
+        exit_code: status.code(),
+        truncated: out_cut || err_cut,
+        stdout,
+        stderr,
     })
 }
 

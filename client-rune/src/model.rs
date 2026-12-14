@@ -600,6 +600,8 @@ pub(crate) struct QueuedMessage {
     pub task: String,
     pub text: String,
     pub has_attachments: bool,
+    #[serde(default)]
+    pub held: bool,
 }
 
 /// Work the Bot handed to a background run of itself from this conversation, still going.
@@ -842,14 +844,14 @@ pub enum Action {
         scope: AttachmentScope,
         id: String,
     },
-    Stop,
-    /// Stops one background run (`BackgroundRun::task_id`).
-    StopBackground(String),
+    /// Capture the visible task before a refresh can replace it with its successor.
+    Stop(String),
     EditQueued {
         scope: crate::composition::Scope,
         task: String,
         expected: String,
         content: String,
+        resume: bool,
     },
     CancelQueued {
         scope: crate::composition::Scope,
@@ -1133,8 +1135,7 @@ impl Action {
         }
         matches!(
             self,
-            Self::Stop
-                | Self::StopBackground(_)
+            Self::Stop(_)
                 | Self::EditQueued { .. }
                 | Self::CancelQueued { .. }
                 | Self::PromoteQueued { .. }

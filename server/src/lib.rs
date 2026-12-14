@@ -839,6 +839,7 @@ pub async fn stop(State(a): State<App>, Path(id): Path<String>, headers: HeaderM
         } else {
             String::new()
         };
+        bot_workbench::hold_after_stop(&tx, &bot, &id)?;
         let mut bots = halt(&a, &tx, &id)?;
         bots.extend(rooms::hush(&a, &tx, &id)?);
         let stopped = task(&tx, &id)?;
@@ -865,6 +866,11 @@ fn native_session(c: &Connection, id: &str) -> rusqlite::Result<Option<String>> 
     let mut query = c.prepare("SELECT data FROM events WHERE task_id=?1 AND kind='output' AND json_extract(data,'$.type') IN ('thread.started','system','result') ORDER BY id DESC")?;
     for data in query.query_map([id], |r| r.get::<_, String>(0))? {
         if let Ok(v) = serde_json::from_str::<Value>(&data?) {
+            // Only an explicit missing checkpoint overrides init. A native CLI may
+            // report a failed request even though it already started a live session.
+            if v["type"] == "result" && v["session_id"] == "" {
+                return Ok(None);
+            }
             let candidate = if provider == "codex" && v["type"] == "thread.started" {
                 v.get("thread_id")
             } else if (v["type"] == "system" || v["type"] == "result")
@@ -896,13 +902,17 @@ pub fn launch(a: App, id: String) -> bool {
         if a.shutting_down.load(Ordering::SeqCst) {
             return false;
         }
-        let Ok(t) = task(&c, &id) else { return false };
-        if t["status"] != "queued" {
+        let Ok(Some(bot)) = bot_workbench::ready_bot(&c, &id) else {
             return false;
-        }
-        a.stops.lock().unwrap().insert(id.clone(), stop_tx);
+        };
+        let mut stops = a.stops.lock().unwrap();
+        let std::collections::hash_map::Entry::Vacant(slot) = stops.entry(id.clone()) else {
+            return false;
+        };
+        slot.insert(stop_tx);
+        drop(stops);
         a.live_previews.register(&id);
-        t["bot_id"].as_str().unwrap().to_owned()
+        bot
     };
     let tracking = a.clone();
     let handle = tokio::spawn(async move {
@@ -2321,7 +2331,7 @@ fn claim_and_plan_turn(
     }
     // A removed room member can be stopped by brief while its turn is still queued.
     let room = rooms::brief(a, &c, id).ok().flatten();
-    if task(&c, id).ok().is_none_or(|t| t["status"] != "queued") {
+    if bot_workbench::ready_bot(&c, id).ok().flatten().as_deref() != Some(bot) {
         return None;
     }
     // Take the starting ceiling. Connector revocations can narrow it during the run.
@@ -3493,13 +3503,46 @@ pub async fn settle_turn(
 /// A standing yes was given with one account signed in. A new key or a new sign-in may be another
 /// account's, so each of them starts from asking again, as a disconnect does.
 pub fn forget_grants(a: &App, connector: &str) -> rusqlite::Result<()> {
-    a.db.lock()
-        .unwrap()
-        .execute(
-            "DELETE FROM connector_grants WHERE connector=?1",
-            [connector],
-        )
-        .map(drop)
+    // Replacing one shared login changes the identity behind all of its services.
+    let services = json!(a.connectors.login_services(connector)).to_string();
+    let c = a.db();
+    let tx = c.unchecked_transaction()?;
+    tx.execute(
+        "DELETE FROM connector_grants WHERE connector IN (SELECT value FROM json_each(?1))",
+        [&services],
+    )?;
+    let pending = {
+        let mut q = tx.prepare(
+            "SELECT id,task_id,bot_id FROM connector_actions
+             WHERE status='pending' AND connector IN (SELECT value FROM json_each(?1))",
+        )?;
+        let rows = q.query_map([&services], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (id, task, _) in &pending {
+        approvals::cancel_action(&tx, task, id)?;
+    }
+    tx.commit()?;
+    drop(c);
+    if !pending.is_empty() {
+        a.sync.bump_waiting();
+        a.sync.bump_bots();
+        for bot in pending
+            .into_iter()
+            .map(|(_, _, bot)| bot)
+            .collect::<std::collections::HashSet<_>>()
+        {
+            a.sync.bump_chat(&bot);
+            bot_workbench::drain(a, &bot);
+        }
+    }
+    Ok(())
 }
 /// Saving proves nothing, so anything complete enough to try is tried straight away.
 async fn save_connector(
@@ -4231,7 +4274,10 @@ pub fn business_router(a: &App, extra: Router<App>) -> Router<App> {
             post(checkpoints::reapply_route),
         )
         .route("/api/bots/{id}/turns/{task}/retry", post(rooms::retry))
-        .route("/api/bots/{id}/messages", post(bot_workbench::send_route))
+        .route(
+            "/api/bots/{id}/messages",
+            post(bot_workbench::send_route).get(bot_workbench::receipt),
+        )
         .route(
             "/api/bots/{id}/queued/{task}",
             axum::routing::patch(bot_workbench::edit_queued).delete(bot_workbench::cancel_queued),
