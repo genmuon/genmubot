@@ -5002,8 +5002,7 @@ async fn run_server(desktop: bool) -> Result<(), Box<dyn std::error::Error>> {
         computers
     };
     a.computers = Arc::new(computers);
-    // The owner's other desktops only forward to the primary; this is how it reaches their
-    // screens.
+    // A viewer-only desktop uses local CLI usage data without opening a business database.
     if cfg!(any(target_os = "macos", windows, target_os = "linux")) && desktop && !business {
         // The primary asks what this computer's CLIs used, its own runs included.
         a.usage = Arc::new(usage::Usage::local(
@@ -5011,7 +5010,6 @@ async fn run_server(desktop: bool) -> Result<(), Box<dyn std::error::Error>> {
             a.shutting_down.clone(),
             &a.profile,
         ));
-        computer::spawn_agent(a.clone());
         // A Bot may run here too: its CLI needs what a primary gives its own.
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
@@ -5106,6 +5104,11 @@ async fn run_server(desktop: bool) -> Result<(), Box<dyn std::error::Error>> {
         node::take_back(&a);
         market::spawn_watcher(a.clone());
         a.hooks.lifecycle().start_background_tasks(&a, replaced)?;
+    }
+    // Hosting a local workbench no longer excludes viewing another one. The agent
+    // stays idle until this desktop has an authenticated remote target.
+    if cfg!(any(target_os = "macos", windows, target_os = "linux")) && desktop {
+        computer::spawn_agent(a.clone());
     }
     start_desktop_execution(&a);
     let listener = listener.ok_or("Genmubot has no listener")?;

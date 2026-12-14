@@ -1944,6 +1944,7 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             Action::AccountSignOut
             | Action::TeamWorkbench(_)
             | Action::ChooseOwnedTeam(_)
+            | Action::ChoosePersonalHost { .. }
             | Action::DeleteOwnedTeam { .. }
             | Action::MovePrimary(_)
             | Action::MoveSpace(_) => !state.pending_computer_moves.is_empty(),
@@ -2379,6 +2380,7 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                         Action::AccountSignOut
                             | Action::TeamWorkbench(_)
                             | Action::ChooseOwnedTeam(_)
+                            | Action::ChoosePersonalHost { .. }
                     ) {
                         retire_dictation(state);
                     }

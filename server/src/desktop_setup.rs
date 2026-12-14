@@ -1,4 +1,4 @@
-//! Native identity/control plane. A desktop has one explicitly designated GenmuID primary.
+//! Native identity/control plane. A local host can also view another workbench.
 use super::*;
 use axum::http::header;
 
@@ -400,7 +400,8 @@ async fn local(State(a): State<App>, headers: HeaderMap) -> ApiResult {
     activate_local(&a, &owner, id).await
 }
 
-pub async fn activate_local(a: &App, owner: &str, id: Uuid) -> ApiResult {
+/// Save the local host role without changing which workbench the window is viewing.
+pub async fn remember_local_host(a: &App, owner: &str, id: Uuid) -> Result<String, ApiError> {
     let (active, token) = a
         .hooks
         .lifecycle()
@@ -431,6 +432,11 @@ pub async fn activate_local(a: &App, owner: &str, id: Uuid) -> ApiResult {
             entry.fields.insert("host_id".into(), id.to_string());
         })
         .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "无法保存主服务器".into()))?;
+    Ok(token)
+}
+
+pub async fn activate_local(a: &App, owner: &str, id: Uuid) -> ApiResult {
+    let token = remember_local_host(a, owner, id).await?;
     if a.desktop_primary
         .as_ref()
         .is_none_or(|role| role.id != id || role.owner != owner)

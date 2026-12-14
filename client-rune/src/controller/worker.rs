@@ -990,6 +990,7 @@ fn run_with_backend_profile_and_hooks(
         api: None,
         setup_api: None,
         setup_attempted: false,
+        preparing_local_host: false,
         workbench_open: false,
         workbench: None,
         previous_state: None,
@@ -1106,7 +1107,7 @@ enum MutationFollowup {
     },
     Team(TeamReply),
     SwitchWorkbench {
-        choosing_team: bool,
+        flush_preferences: bool,
     },
     RefreshOwnedTeams,
     DeleteOwnedTeam,
@@ -1192,11 +1193,13 @@ impl MutationFollowup {
             },
             Action::Team { reply, .. } => Self::Team(reply.clone()),
             Action::TeamWorkbench(_) => Self::SwitchWorkbench {
-                choosing_team: false,
+                flush_preferences: false,
             },
-            Action::ChooseOwnedTeam(_) => Self::SwitchWorkbench {
-                choosing_team: true,
-            },
+            Action::ChooseOwnedTeam(_) | Action::ChoosePersonalHost { .. } => {
+                Self::SwitchWorkbench {
+                    flush_preferences: true,
+                }
+            }
             Action::CreateOwnedTeam(_) | Action::EditOwnedTeam { .. } => Self::RefreshOwnedTeams,
             Action::DeleteOwnedTeam { .. } => Self::DeleteOwnedTeam,
             Action::Routine { bot_id, change } => match change {
@@ -1274,6 +1277,7 @@ struct Worker<F> {
     api: Option<Api>,
     setup_api: Option<Api>,
     setup_attempted: bool,
+    preparing_local_host: bool,
     workbench_open: bool,
     workbench: Option<WorkbenchConnection>,
     previous_state: Option<BackendState>,
@@ -1783,13 +1787,30 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
         }
     }
 
+    /// A freshly signed-in viewer may need to reopen as a local host. If verifying
+    /// its role still fails after that restart, leave Retry available instead of looping.
+    fn needs_host_restart(&mut self, result: &mut genmubot_client_core::Reply) -> bool {
+        let requested = result.as_ref().is_ok_and(|v| v["restart_required"] == true);
+        if requested && self.preparing_local_host {
+            *result = Err(genmubot_client_core::i18n::t("后台未启动，请重试。", &[]));
+            self.preparing_local_host = false;
+            return false;
+        }
+        self.preparing_local_host = requested;
+        requested
+    }
+
     fn poll_initial_onboarding(&mut self, state: &BackendState) {
         if let BackendState::Ready(session) = *state
             && !self.workbench_open
             && !self.setup_attempted
         {
             self.setup_attempted = true;
-            let (client, result) = read_onboarding_session(self.port, &self.backend, session);
+            let (client, mut result) = read_onboarding_session(self.port, &self.backend, session);
+            if self.needs_host_restart(&mut result) {
+                self.restart_session();
+                return;
+            }
             self.setup_api = client;
             let restore = !self.pending_local_setup;
             self.emit(Event::Onboarding(SetupResponse::Session(
@@ -2162,7 +2183,7 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                 self.shared_snapshot = None;
                 self.reset_sync_state();
                 self.emit(Event::SessionReset);
-                let (session, result) = match self.backend.state() {
+                let (session, mut result) = match self.backend.state() {
                     BackendState::Ready(session) => {
                         let (client, result) =
                             read_onboarding_session(self.port, &self.backend, session);
@@ -2191,6 +2212,10 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                         Err(genmubot_client_core::i18n::t("后台未启动，请重试。", &[])),
                     ),
                 };
+                if self.needs_host_restart(&mut result) {
+                    self.restart_session();
+                    return LoopStep::SkipPoll;
+                }
                 self.emit(Event::Onboarding(SetupResponse::Session(
                     session, result, restore,
                 )));
@@ -2744,7 +2769,7 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
             || matches!(
                 followup,
                 MutationFollowup::SwitchWorkbench {
-                    choosing_team: true
+                    flush_preferences: true
                 } | MutationFollowup::DeleteOwnedTeam
             );
         let result = mutation_api(&self.api, session).and_then(|client| {
@@ -2810,9 +2835,8 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
         if matches!(followup, MutationFollowup::RefreshOwnedTeams) && result.is_ok() {
             self.emit_owned_teams_reload(session);
         }
-        // Another workbench on the same sign-in: everything is read again from the session,
-        // as after a launch, without restarting the backend. Both owned-team switches and
-        // handed-workbench switches must drop the previous workbench's business state immediately.
+        // Reload from the same sign-in and drop the old workbench's business state
+        // immediately, including when switching between two personal devices.
         let switching = matches!(followup, MutationFollowup::SwitchWorkbench { .. });
         if result.is_ok() && (switching || closed_team) {
             self.emit(Event::OwnedTeamChanged);
@@ -5542,6 +5566,15 @@ fn mutate(
         Action::TeamWorkbench(user) => {
             api.post("/desktop-setup/team/workbench", json!({ "user": user }))
         }
+        Action::ChoosePersonalHost {
+            owner,
+            current_id,
+            host_id,
+        } => api.put_slow(
+            "/desktop-setup/workbench",
+            json!({"owner":owner, "current_id":current_id, "host_id":host_id}),
+            65,
+        ),
         Action::ChooseOwnedTeam(id) => {
             api.put_slow(crate::view::panels::OWNED_TEAMS, json!({"id": id}), 65)
         }
@@ -6014,6 +6047,7 @@ mod etag_tests {
             api: None,
             setup_api: None,
             setup_attempted: false,
+            preparing_local_host: false,
             workbench_open: true,
             workbench: None,
             previous_state: None,
@@ -6073,6 +6107,17 @@ mod etag_tests {
             install_session: None,
         };
         (worker, ev_rx)
+    }
+
+    #[test]
+    fn a_local_host_restarts_once_and_leaves_retry_available() {
+        let (mut worker, _events) = test_worker();
+        let mut opening = Ok(json!({"restart_required":true}));
+        assert!(worker.needs_host_restart(&mut opening));
+        assert!(!worker.needs_host_restart(&mut opening));
+        assert!(opening.is_err());
+        assert!(worker.needs_host_restart(&mut Ok(json!({"restart_required":true}))));
+        assert!(!worker.needs_host_restart(&mut Ok(json!({}))));
     }
 
     /// Retry on the startup card starts a backend that failed to start; with nothing to
