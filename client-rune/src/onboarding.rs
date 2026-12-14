@@ -3573,7 +3573,13 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                             .map(|(id, name)| provider_button(s, k, id, name, busy)),
                     ),
                 )
-                .child(terms(k, o.terms));
+                .child(terms(k, o.terms))
+                .child(label(
+                    k,
+                    &tr(
+                        "登录后，同一账号的其他设备可访问这台电脑上的 Bot 和文件。退出登录即断开。",
+                    ),
+                ));
         }
         Phase::Team => card = team_page(k, card, o),
         Phase::Verify => {
@@ -3786,11 +3792,11 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                 )
             };
             if PHONE {
-                // A phone only connects to a primary; it cannot be one or rent one.
+                // A phone can open a personal workbench but cannot host one.
                 if o.hosts.is_empty() {
                     card = card.child(label(
                         k,
-                        &tr("先在电脑上安装 Genmubot，用同一个 GenmuID 登录并选「使用本设备」，再回来刷新。"),
+                        &tr("先在电脑上打开 Genmubot，用同一账号登录并保持在线，再回到这里刷新。"),
                     ));
                 }
                 card = card.child(list.child(sign_out()));
@@ -5834,6 +5840,12 @@ mod tests {
                 assert!(rt.find("onboarding-privacy-link").is_some());
                 assert!(rt.find("onboarding-crash-reports").is_none());
                 assert!(rt.find("onboarding-error-report-notice").is_none());
+                assert!(shown(
+                    &rt,
+                    &tr(
+                        "登录后，同一账号的其他设备可访问这台电脑上的 Bot 和文件。退出登录即断开。"
+                    )
+                ));
                 assert!(!rt.state.onboarding.terms);
                 press(&mut rt, "onboarding-terms");
                 assert!(rt.state.onboarding.terms);
