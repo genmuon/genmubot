@@ -376,6 +376,105 @@ fn rt_poll(rt: &mut rune::Runtime<State>) {
 }
 
 #[test]
+fn checklist_tracks_real_replies_and_keeps_the_result_outside_its_history() {
+    fn snapshot(n: usize) -> Value {
+        let live = n < 2;
+        let mut rows = Vec::new();
+        let mut items = Vec::new();
+        for (i, title) in ["Read the inbox", "Prepare the report"].iter().enumerate() {
+            let status = if i < n {
+                "completed"
+            } else if i == n {
+                "in_progress"
+            } else {
+                "pending"
+            };
+            rows.push(json!([title, status, 0, []]));
+            items.push(json!({"text":title,"status":status}));
+        }
+        let mut body = json!({
+            "bot":{"id":"fixture-main"},
+            "tasks":[{"id":"report","bot_id":"fixture-main","status":if live {"running"} else {"completed"}}],
+            "entries":[
+                {"id":1,"kind":"user_message","content":"Prepare a report","task_id":"report"},
+                {"id":2,"kind":"task_event","task_id":"report","event":{"kind":"output","data":{"type":"item.updated","item":{"type":"todo_list","items":items}}}}
+            ]
+        });
+        if live {
+            body["thinking"] = json!([{"id":"report","bot_id":"fixture-main","plan":rows}]);
+        } else {
+            body["entries"].as_array_mut().unwrap().push(json!({
+                "id":3,"kind":"task_event","task_id":"report","event":{"kind":"output",
+                "data":{"type":"assistant","message":{"id":"m3","content":[{"type":"text","text":"Report ready"}]}}}
+            }));
+        }
+        body
+    }
+    for (width, reduced) in [(390.0, false), (1180.0, false), (320.0, true)] {
+        let mut state = State::default();
+        crate::fixtures::chat(&mut state);
+        state.chat_view = 42;
+        state.thread = None;
+        let mut rt = runtime(state, (width, 800.0));
+        rt.poll = Some(crate::view::poll_motion);
+        rt.set_system_reduced_motion(reduced);
+        let update = |rt: &mut rune::Runtime<State>, n| {
+            rt.update(|s, tx| {
+                assert!(apply_chat(
+                    s,
+                    42,
+                    "fixture-main".into(),
+                    None,
+                    snapshot(n),
+                    tx
+                ));
+            });
+            rt.frame(0.0);
+        };
+        update(&mut rt, 0);
+        settle(&mut rt);
+        let id = "checklist-42-report";
+        let from = rt.presented(&format!("{id}-0-row")).unwrap().0;
+        update(&mut rt, 1);
+        let slot = format!("{id}-0-slot");
+        rt.frame(0.10);
+        let during = rt.presented(&slot).unwrap().0;
+        settle(&mut rt);
+        let docked = rt.presented(&slot).unwrap().0;
+        if reduced {
+            assert_eq!(during, docked);
+        } else {
+            assert!(
+                from[0] < during[0] && during[0] < docked[0],
+                "{from:?} {during:?} {docked:?}"
+            );
+        }
+        assert!(rt.find(&format!("{id}-item-0")).is_none());
+        assert!(rt.find(&format!("{id}-item-1")).is_some());
+        update(&mut rt, 2);
+        assert_eq!(rt.state.motion.landing.contains_key("report"), !reduced);
+        for _ in 0..50 {
+            rt.frame(0.02);
+        }
+        assert!(rt.state.motion.landing.is_empty());
+        assert!(rt.find(&format!("{id}-list")).is_none());
+        for open in [true, false] {
+            let (x, y) = rt.find(id).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            settle(&mut rt);
+            assert_eq!(rt.find(&format!("{id}-item-0")).is_some(), open);
+            assert_eq!(rt.find(&format!("{id}-item-1")).is_some(), open);
+            assert!(
+                rt.elements()
+                    .iter()
+                    .any(|e| e.text.as_deref() == Some("Report ready"))
+            );
+        }
+    }
+}
+
+#[test]
 fn a_failed_initial_github_preview_read_releases_the_task_cards_loading_marker() {
     let mut state = State {
         backend_session: Some(7),

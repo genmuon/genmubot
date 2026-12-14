@@ -70,6 +70,8 @@ struct AnchorCache {
 }
 
 pub struct MotionState {
+    /// Keep a completed counter mounted until the last icon has landed.
+    pub(crate) landing: HashMap<String, (usize, f64)>,
     pub offsets: [Live<[f32; 2]>; 2],
     settings: PageSlide,
     pins: RefCell<PinArrivals>,
@@ -88,6 +90,7 @@ pub struct MotionState {
 impl Default for MotionState {
     fn default() -> Self {
         Self {
+            landing: HashMap::new(),
             offsets: [Live::new([0.0, 0.0]), Live::new([0.0, 0.0])],
             settings: PageSlide::default(),
             pins: RefCell::new(PinArrivals::default()),
@@ -442,7 +445,12 @@ pub fn poll(s: &mut State, time: f64, tx: &mut Tx) -> bool {
     if let Some(wait) = s.motion.step(time, visible) {
         tx.wake_after(wait);
     }
-    // Live publication wakes paint without committing a new view or limiting input frames.
+    let count = s.motion.landing.len();
+    s.motion.landing.retain(|_, (_, until)| *until > tx.clock());
+    if count != s.motion.landing.len() {
+        tx.animated();
+        return true;
+    }
     false
 }
 

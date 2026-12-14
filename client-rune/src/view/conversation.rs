@@ -4235,7 +4235,8 @@ pub(super) fn working(s: &State, k: &Kit, task: &str) -> Option<El> {
             }
         })
     });
-    let elapsed = (!queued && !writing(s, task))
+    let in_reply = writing(s, task);
+    let elapsed = (!queued && !in_reply)
         .then(|| thinking_elapsed(s, task))
         .flatten()
         .map(|secs| {
@@ -4275,6 +4276,17 @@ pub(super) fn working(s: &State, k: &Kit, task: &str) -> Option<El> {
             })
         })
     else {
+        // A running checklist already names the work. Preserve queue position,
+        // the browser link and the stalled-task controls when applicable.
+        if !queued
+            && !browsing
+            && in_reply
+            && s.plans
+                .get(task)
+                .is_some_and(|steps| steps.iter().any(|step| step.1 != "completed"))
+        {
+            return None;
+        }
         return Some(line);
     };
     let task = task.to_owned();
@@ -4334,9 +4346,9 @@ fn thinking_rows(s: &State, k: &Kit) -> El {
             });
             let head = super::timeline::reply_head(
                 s,
-                Some(who),
+                (Some(who), who["name"].as_str().unwrap_or("Bot")),
                 face,
-                who["name"].as_str().unwrap_or("Bot"),
+                false,
                 working(s, k, task),
                 None,
                 k,
@@ -4391,14 +4403,14 @@ pub(super) fn poll_task_time(s: &mut State, tx: &mut rune::Tx) -> bool {
 /// The steps down a thread: finished ones ticked and dimmed with the time they took, the one
 /// the Bot is on turning, the rest waiting as empty rings. A step that used a connected app
 /// wears that app's logo in the ring's place, the tick or the turning in its corner.
-pub(super) fn trail(k: &Kit, key: &str, plan: &[crate::presentation::Step]) -> El {
+pub(super) fn trail(k: &Kit, key: &str, plan: &[crate::presentation::Step], live: bool) -> El {
     let done = plan.iter().filter(|step| step.1 == "completed").count();
     let mut list = col()
         .role("list")
         .label(format!("{} {done}/{}", tr("任务清单"), plan.len()))
         .w_full();
     for (i, (step, status, secs, tools)) in plan.iter().enumerate() {
-        let (done, doing) = (status == "completed", status == "in_progress");
+        let (done, doing) = (status == "completed", live && status == "in_progress");
         let last = i + 1 == plan.len();
         let mark = match tools
             .iter()
@@ -4483,7 +4495,7 @@ fn app_mark(k: &Kit, app: &str, done: bool, doing: bool) -> El {
     mark
 }
 
-fn took(secs: u64) -> String {
+pub(super) fn took(secs: u64) -> String {
     use genmubot_client_core::i18n::t;
     if secs < 60 {
         t("{0} 秒", &[&secs.to_string()])

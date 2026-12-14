@@ -2904,7 +2904,7 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
             let hooks = Arc::clone(&state.hooks);
             hooks.runtime().handle_ui_event(state, payload.0)
         }
-        Event::Onboarding(response) => apply_onboarding(state, response),
+        Event::Onboarding(response) => apply_onboarding(state, response, tx),
         Event::BotOperation {
             action,
             result,
@@ -3392,8 +3392,9 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
     }
 }
 
-fn apply_onboarding(state: &mut State, response: crate::onboarding::Response) -> bool {
+fn apply_onboarding(state: &mut State, response: crate::onboarding::Response, tx: &mut Tx) -> bool {
     use crate::onboarding::Response;
+    let previous = state.onboarding.setup_index();
     match response {
         Response::Opening => {
             if state.snapshot_preview {
@@ -3444,7 +3445,10 @@ fn apply_onboarding(state: &mut State, response: crate::onboarding::Response) ->
             }
             state.onboarding.reply(kind, result)
         }
-        Response::Finished(result) => state.onboarding.finished(result),
+        Response::Finished(result) => state.onboarding.finished(result, tx),
+    }
+    if state.onboarding.setup_index() > previous {
+        tx.animated();
     }
     if state.snapshot_preview && state.onboarding.active() && !state.onboarding.is_quiet_startup() {
         let clear_disk = state.onboarding.requires_auth_or_signed_out();
@@ -4387,6 +4391,9 @@ fn apply_prepared_chat(
                     .get(&draft_key)
                     .is_some_and(|&seen| seen > max_id));
         state.record_last_read_for(draft_key, max_id, stale_seen);
+    }
+    if !first_load && !state.chat_loading {
+        crate::view::steps::advance(state, &prepared.plans, &prepared.messages, tx);
     }
     let read_changed = state.chat_loading
         || state.chat_read_error.is_some()
