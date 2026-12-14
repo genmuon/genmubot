@@ -1,7 +1,7 @@
 //! Liquid glass: rune-fx's lens at every glass slot. The whole face is one curved, frosted sheet
 //! that bends and blurs what lies behind it, so every glass piece reads as the same material; dark
-//! glass dims it so white text reads, light glass lays a thin milk under dark text. Solid glass
-//! keeps its near-opaque sheet. The web keeps its SVG filter (web/src/ui/liquid.ts).
+//! glass dims it so white text reads, light glass lays a thin milk under dark text.
+//! Solid and Clay use ordinary surfaces and need no optical pipeline.
 use crate::model::State;
 use rune::{
     Compositor, El, Frame,
@@ -112,34 +112,7 @@ const MAX_DEPTH: f32 = 24.0;
 
 /// The lens for one slot of `size` pt. `tint` is the glass-tint setting (0..1); `clear` glass
 /// (`theme::clear`) blurs and dims less.
-fn lens(
-    weight: u32,
-    tint: f32,
-    solid: bool,
-    dark: bool,
-    clear: bool,
-    size: [f32; 2],
-) -> LensParams {
-    // Glass.css shadows are painted with the rest of the frame (paint::css_shadows), and the
-    // module under the pointer gets an accent edge (`overlay`), not a brighter rim.
-    if solid {
-        let bevel = match weight {
-            1 => 4.0,
-            2 => 5.0,
-            3 => 4.0,
-            _ => 7.0,
-        };
-        return LensParams {
-            bevel,
-            depth: bevel * 0.9,
-            magnification: 1.02,
-            dispersion: 0.0,
-            frost: 0.25 + 0.6 * tint,
-            shadow: 0.0,
-            rim: rim(dark),
-            ..Default::default()
-        };
-    }
+fn lens(tint: f32, dark: bool, clear: bool, size: [f32; 2]) -> LensParams {
     // The bevel reaches the middle, so the whole face is curved, not a flat sheet with a bent
     // edge (which reads as a ring). The vendored lens bends along a smoothed depth, so a long
     // panel shows no fold where its edges meet.
@@ -191,29 +164,20 @@ fn drop(dark: bool, size: [f32; 2]) -> LensParams {
     }
 }
 
-/// Glass.css --liquid-fill over the lens. Dark glass has none (the lens dims instead); light
-/// glass keeps a thin milk under its dark text, following the glass-tint setting; solid glass is
-/// nearly opaque.
-fn milk(tint: f32, solid: bool, dark: bool) -> f32 {
-    if solid {
-        0.92
-    } else if dark {
-        0.0
-    } else {
-        0.2 + 0.6 * tint
-    }
+/// The Flow tint above a lens. Dark glass dims the backdrop in the lens itself.
+fn milk(tint: f32, dark: bool) -> f32 {
+    if dark { 0.0 } else { 0.2 + 0.6 * tint }
 }
 
 /// What the frame paints over each glass slot, under its content.
 struct Paint {
     neutral: rune::Color,
-    /// Opaque theme sheet used in solid mode or when a slot cannot sample a backdrop.
+    /// Opaque theme sheet used when a slot cannot sample a backdrop.
     sheet: rune::Color,
     srgb: bool,
     tint: f32,
-    solid: bool,
     dark: bool,
-    /// The flow colours (Glass.css --liquid-tint), none in solid or before any is chosen.
+    /// The flow colours (Glass.css --liquid-tint), none before any is chosen.
     colors: Option<(rune::Color, rune::Color)>,
     accent: rune::Color,
 }
@@ -236,7 +200,6 @@ impl Paint {
         out: &mut Vec<Instance>,
     ) {
         let k = slot.params[3].max(0.01);
-        let solid = self.solid || opaque_fallback;
         let base = Instance {
             border: [0.0; 4],
             params: [0.0, KIND_RECT, 0.0, 1.0],
@@ -246,16 +209,19 @@ impl Paint {
         // The milk covers the whole sheet, bezel included, as iOS's material does: clearing
         // the bezel showed the lens's refraction band as a ring around every panel.
         let [x, _, w, h] = slot.rect;
+        let id = surface_id(mark_of(slot));
+        let (color, alpha) = if opaque_fallback {
+            (self.sheet, 1.0)
+        } else if matches!(id, 9 | 10 | 12) {
+            // Menu and hover text sits on top of other text. Keep the glass edge but
+            // veil the content underneath, as on the detached widget's status strip.
+            (self.neutral, crate::theme::overlay_opacity(self.tint))
+        } else {
+            let strength = if crate::theme::clear(id) { CLEAR } else { 1.0 };
+            (self.neutral, milk(self.tint, self.dark) * strength)
+        };
         out.push(Instance {
-            fill: self.premul(
-                if solid { self.sheet } else { self.neutral },
-                milk(self.tint, solid, self.dark)
-                    * if !solid && crate::theme::clear(surface_id(mark_of(slot))) {
-                        CLEAR
-                    } else {
-                        1.0
-                    },
-            ),
+            fill: self.premul(color, alpha),
             ..base
         });
         let gradient = |fill: [f32; 4], uv: [f32; 4], t1: f32| Instance {
@@ -287,11 +253,11 @@ impl Paint {
                 });
             }
         }
-        // Glass.css: the module under the pointer draws a 1pt accent edge (0.35, solid 0.2)
+        // Glass.css: the module under the pointer draws a 1pt accent edge (0.35)
         // whose light runs left to right, one loop in six seconds.
         let [phase, shown] = edge;
         if shown > 0.0 {
-            let alpha = if self.solid { 0.2 } else { 0.35 } * shown;
+            let alpha = 0.35 * shown;
             let ring = |color: [f32; 4]| Instance {
                 fill: [0.0; 4],
                 border: color,
@@ -372,6 +338,10 @@ impl Compositor<State> for Liquid {
         self.video.prepare(f.device, f.queue, feed.as_deref());
         let video = &mut self.video;
         let under_fresh = std::mem::take(&mut self.under_fresh);
+        let optical = crate::theme::uses_glass(&f.rt.state);
+        if !optical {
+            self.page = None;
+        }
         let mounted: HashSet<u32> =
             f.rt.instances
                 .iter()
@@ -406,9 +376,9 @@ impl Compositor<State> for Liquid {
             return;
         }
         let kit = crate::theme::with_system(&f.rt.state, f.rt.env().system_dark);
-        let can_backdrop = target_supports_backdrop(f.target.texture());
-        let solid = f.rt.state.glass_mode == "solid";
-        let dark = if solid || !can_backdrop {
+        // An outgoing Flow layer can still be fading out after a theme switch.
+        let can_backdrop = optical && target_supports_backdrop(f.target.texture());
+        let dark = if !can_backdrop {
             kit.dark
         } else {
             match f.rt.state.theme_mode.as_str() {
@@ -420,20 +390,15 @@ impl Compositor<State> for Liquid {
         let tint = (f.rt.state.glass_tint / 100.0).clamp(0.0, 1.0);
         // The fill rides right after its slot, so the frame's content still paints over it.
         let sheet = crate::theme::sheet(&f.rt.state, &kit);
-        let neutral = if solid {
-            sheet
-        } else {
-            crate::theme::sheet_base(dark)
-        };
+        let neutral = crate::theme::sheet_base(dark);
         let srgb = f.srgb_blend();
         let paint = Paint {
             neutral,
             sheet,
             srgb,
             tint,
-            solid,
             dark,
-            colors: (!solid && can_backdrop)
+            colors: can_backdrop
                 .then(|| {
                     let colors = &f.rt.state.glass_colors;
                     let first = colors.first().and_then(|v| crate::theme::parse(v))?;
@@ -509,7 +474,7 @@ impl Compositor<State> for Liquid {
                 Fx::lens(if surface_id(mark) == crate::view::lens::GLASS {
                     drop(dark, [w, h])
                 } else {
-                    lens(mark & 3, tint, solid, dark, clear, [w, h])
+                    lens(tint, dark, clear, [w, h])
                 })
                 .on(Shape::rounded(x, y, w, h, r))
                 .at(1.0)

@@ -1250,11 +1250,8 @@ fn the_latest_turn_can_be_edited_or_its_reply_regenerated() {
     assert!(rt.no("message-edit-1"));
 }
 
-/// The side-panel and ⋯ keys move from the big island into the thin one, and the
-/// thin one moves to the window's top-right corner (under Windows' caption keys there; a scene
-/// draws no caption, as on a Mac or Linux). The chat and its side panel start under it.
 #[test]
-fn the_side_panel_and_more_keys_sit_in_the_thin_island_in_the_window_s_corner() {
+fn the_side_panel_and_more_keys_share_the_window_toolbar() {
     let mut rt = runtime(state(), (1180.0, 800.0));
     let inside = |outer: [f32; 4], inner: [f32; 4]| {
         inner[0] >= outer[0]
@@ -1262,25 +1259,26 @@ fn the_side_panel_and_more_keys_sit_in_the_thin_island_in_the_window_s_corner() 
             && inner[0] + inner[2] <= outer[0] + outer[2]
             && inner[1] + inner[3] <= outer[1] + outer[3]
     };
-    let thin = rect(&rt, "dev-context-capsule");
-    let big = rect(&rt, "chat-title");
+    let tools = rect(&rt, "chat-tools");
+    assert!(rt.no(conversation::THREAD_MENU));
     for key in ["chat-side-toggle", conversation::MORE_MENU] {
-        assert!(inside(thin, rect(&rt, key)), "{key} in the thin island");
-        assert!(!inside(big, rect(&rt, key)), "{key} not in the big one");
+        assert!(inside(tools, rect(&rt, key)), "{key} in the toolbar");
     }
-    // In the corner, clear of the big island, which keeps its place in the middle of the chat.
     assert!(
-        (thin[0] + thin[2] - (1180.0 - 10.0)).abs() <= 1.0,
-        "{thin:?}"
+        (tools[0] + tools[2] - (1180.0 - 10.0)).abs() <= 1.0,
+        "{tools:?}"
     );
-    assert!(thin[1] < 10.0, "{thin:?}");
-    assert!(thin[1] + thin[3] <= big[1], "{thin:?} above {big:?}");
+    assert!(tools[1] < 10.0, "{tools:?}");
+    assert!(tools[1] + tools[3] <= rect(&rt, "chat-scroll")[1]);
     // They still work from there, and the side panel opens under the corner.
     rt.tap_key("chat-side-toggle");
     assert!(rt.state.chat_side);
     let side = rect(&rt, "chat-side");
-    let thin = rect(&rt, "dev-context-capsule");
-    assert!(side[1] >= thin[1] + thin[3], "{side:?} under {thin:?}");
+    let tools = rect(&rt, "chat-tools");
+    assert!(side[1] >= tools[1] + tools[3], "{side:?} under {tools:?}");
+    let picker = rect(&rt, conversation::THREAD_MENU);
+    let name = rect(&rt, "bot-name-edit");
+    assert!(inside(side, picker) && picker[1] >= name[1] + name[3]);
     rt.tap_key(conversation::MORE_MENU);
     assert_eq!(rt.panel(), Some(conversation::MORE_MENU));
 }
@@ -1300,9 +1298,9 @@ fn the_corner_keeps_only_its_keys_when_the_pills_would_reach_the_bot_list() {
     // The small context ring stays.
     assert!(tight.no("dev-capsule-repo") && tight.has("chat-side-toggle"));
     assert!(tight.has(conversation::CONTEXT_MENU));
-    let thin = rect(&tight, "dev-context-capsule");
+    let tools = rect(&tight, "chat-tools");
     let list = rect(&tight, "sidebar");
-    assert!(thin[0] > list[0] + list[2], "{thin:?} right of {list:?}");
+    assert!(tools[0] > list[0] + list[2], "{tools:?} right of {list:?}");
 }
 
 #[test]
@@ -1369,7 +1367,7 @@ fn everyone_sees_the_context_ring_and_only_developers_the_repository() {
         e.path.contains("chat-side-context/")
             && (e.role == "progressbar" || e.text.as_deref() == Some(""))
     }));
-    // A chat-only Bot outside developer mode has no side panel; the ring falls back to its menu.
+    // Members can switch conversations without opening Bot settings. The ring keeps its menu.
     let mut chat_only = open_rt((1440.0, 900.0), |s| {
         fixtures::chat_dev_corner(s);
         s.developer = false;
@@ -1379,7 +1377,11 @@ fn everyone_sees_the_context_ring_and_only_developers_the_repository() {
         }
     });
     assert!(chat_only.state.chat_only());
-    assert!(chat_only.has(conversation::CONTEXT_MENU) && chat_only.no("chat-side-toggle"));
+    assert!(chat_only.has(conversation::CONTEXT_MENU) && chat_only.has("chat-side-toggle"));
+    chat_only.tap_key("chat-side-toggle");
+    assert!(chat_only.has("thread-main") && chat_only.no("bot-side-home"));
+    assert!(!chat_only.state.chat_side);
+    chat_only.tap_key("chat-side-close");
     chat_only.tap_key(conversation::CONTEXT_MENU);
     assert!(!chat_only.state.chat_side);
     assert_eq!(chat_only.panel(), Some(conversation::CONTEXT_MENU));
@@ -1389,20 +1391,20 @@ fn everyone_sees_the_context_ring_and_only_developers_the_repository() {
 /// With the side panel open, the corner island is as wide as the panel and
 /// their edges line up.
 #[test]
-fn the_corner_island_is_as_wide_as_the_open_side_panel() {
+fn the_toolbar_aligns_with_the_open_side_panel() {
     for width in [0.0, 520.0] {
         let rt = open_rt((1440.0, 900.0), |s| {
             fixtures::chat_dev_corner(s);
             s.chat_side = true;
             s.chat_side_width = width;
         });
-        let (thin, side) = (rect(&rt, "dev-context-capsule"), rect(&rt, "chat-side"));
-        assert!((thin[0] - side[0]).abs() < 1.0, "{thin:?} over {side:?}");
-        assert!((thin[2] - side[2]).abs() < 1.0, "{thin:?} over {side:?}");
+        let (tools, side) = (rect(&rt, "chat-tools"), rect(&rt, "chat-side"));
+        assert!((tools[0] - side[0]).abs() < 1.0, "{tools:?} over {side:?}");
+        assert!((tools[2] - side[2]).abs() < 1.0, "{tools:?} over {side:?}");
     }
 }
 
-/// On Windows the thin island sits under the caption keys, right-aligned as on
+/// On Windows the toolbar sits under the caption keys, right-aligned as on
 /// a Mac, where the side panel starts.
 #[test]
 fn the_corner_sits_under_windows_caption_keys_and_by_a_mac_s_traffic_lights() {
@@ -1417,34 +1419,139 @@ fn the_corner_sits_under_windows_caption_keys_and_by_a_mac_s_traffic_lights() {
     );
 }
 
-/// With the big island at the screen's top the window keeps only the thin one and its keys; a
-/// narrow window keeps the big one, as a phone does.
 #[test]
-fn the_big_island_leaves_the_window_for_the_screen_top() {
-    let mut rt = runtime(state(), (1180.0, 800.0));
-    assert!(rt.has("chat-title") && rt.has(conversation::THREAD_MENU));
-    rt.upd(|s| s.screen_island_out = true);
-    assert!(rt.no("chat-title") && rt.no(conversation::THREAD_MENU));
-    assert!(rt.has("dev-context-capsule") && rt.has("chat-side-toggle"));
+fn thread_selection_only_belongs_to_the_current_bots_right_panel() {
+    let check = |rt: &Runtime<State>| {
+        let elements = rt.elements();
+        let mut pickers = elements
+            .iter()
+            .filter(|e| e.key.as_deref() == Some(conversation::THREAD_MENU));
+        let picker = pickers.next().unwrap();
+        assert!(
+            picker.path.contains("chat-side/") && picker.path.contains("bot-side-home"),
+            "{}",
+            picker.path
+        );
+        assert_eq!(picker.role, "combobox");
+        assert!(pickers.next().is_none());
+        assert!(rt.no("chat-title"));
+    };
+    let mut s = state();
+    s.threads = vec![json!({"id":"saved","title":"本周计划"})];
+    let mut rt = runtime(s, (1180.0, 800.0));
+    assert!(rt.no(conversation::THREAD_MENU));
+    assert_eq!(rect(&rt, "chat-header")[3], 8.0);
+    rt.tap_key("sidebar-minimize");
+    assert!(rt.no(conversation::THREAD_MENU));
     rt.tap_key("chat-side-toggle");
-    assert!(rt.state.chat_side);
-    // The messages start just under the thin island now.
-    let room = rect(&rt, "chat-head-room")[3];
-    assert!(room < 50.0, "head room {room}");
-    let mut narrow = runtime(state(), (390.0, 800.0));
-    narrow.upd(|s| {
-        s.screen_island_out = true;
+    check(&rt);
+    rt.tap_key(conversation::THREAD_MENU);
+    assert!(rt.has("thread-main"));
+    rt.tap_key("thread-saved");
+    assert_eq!(rt.state.thread.as_deref(), Some("saved"));
+    rt.tap_key("sidebar-restore");
+    check(&rt);
+    rt.tap_key("bot-beta");
+    check(&rt);
+    rt.tap_key(conversation::THREAD_MENU);
+    assert!(rt.has("thread-main") && rt.no("thread-saved"));
+    rt.tap_key("thread-main");
+    rt.tap_key("chat-side-close");
+    assert!(rt.no(conversation::THREAD_MENU));
+}
+
+#[test]
+fn the_thread_menu_follows_its_moving_field_and_a_bot_change_closes_it() {
+    let mut rt = open_rt((1180.0, 800.0), |s| {
+        s.threads = vec![json!({"id":"saved","title":"本周计划","pending_approvals":2})];
     });
-    assert!(narrow.has("chat-title") && narrow.has("back-bots"));
-    assert!(narrow.has(conversation::MORE_MENU));
+    // Do not settle the sidebar before clicking. An anchor cached only when its spring
+    // comes to rest used to leave the menu in the middle of the window for the first click.
+    for (key, frames) in [("chat-side-toggle", 16), (conversation::THREAD_MENU, 8)] {
+        let (x, y) = rt.find(key).unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for _ in 0..frames {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+    let field = rect(&rt, conversation::THREAD_MENU);
+    let menu = rect(&rt, "workbench-menu");
+    assert!(
+        (menu[0] - field[0]).abs() < 2.0 && menu[1] >= field[1] + field[3],
+        "{menu:?} {field:?}"
+    );
+    assert!(rt.has("thread-pending-badge"));
+    rt.tap_key("thread-actions-saved");
+    assert!(rt.has("thread-pin-saved"));
+    rt.upd(|s| s.select_bot("beta".into()));
+    settle_rt(&mut rt);
+    assert!(rt.state.thread_tools.is_none() && rt.state.panel.is_none());
+    rt.hidden(&["workbench-menu", "thread-pin-saved", "thread-pending-badge"]);
+    rt.tap_key(conversation::THREAD_MENU);
+    assert!(rt.has("thread-main") && rt.no("thread-saved"));
+}
+
+#[test]
+fn selecting_a_conversation_uncovers_the_chat_only_when_the_panel_overlaps_it() {
+    for (width, docked) in [(860.0, false), (1260.0, true)] {
+        let mut rt = open_rt((width, 720.0), |s| {
+            s.threads = vec![json!({"id":"saved","title":"本周计划"})];
+        });
+        rt.clicks(&[
+            "chat-side-toggle",
+            conversation::THREAD_MENU,
+            "thread-saved",
+        ]);
+        assert_eq!(rt.state.thread.as_deref(), Some("saved"));
+        assert_eq!(rt.has("chat-side"), docked, "{width}");
+    }
+}
+
+#[test]
+fn narrow_chat_and_members_open_only_their_conversations_on_the_right() {
+    for width in [320.0, 1180.0] {
+        let mut s = state();
+        if width > 320.0 {
+            s.bots[0]["team"] = json!({"role":"member"});
+            s.private_thread = Some("u-test-alpha".into());
+        }
+        s.threads = vec![json!({"id":"saved","title":"本周计划"})];
+        let mut rt = runtime(s, (width, 680.0));
+        assert!(rt.no(conversation::THREAD_MENU));
+        if width == 320.0 {
+            assert!(rt.has("back-bots") && rt.has(conversation::MORE_MENU));
+            assert!(rect(&rt, "chat-header")[3] <= 48.0);
+        }
+        rt.tap_key("chat-side-toggle");
+        rt.shown(&[
+            "chat-side",
+            "chat-side-title",
+            "thread-main",
+            "thread-saved",
+        ]);
+        rt.hidden(&["bot-side-home", "bot-name-edit", "bot-tab-access"]);
+        let side = rect(&rt, "chat-side");
+        assert!((side[0] + side[2] - width + 8.0).abs() < 0.5, "{side:?}");
+        let key = rect(&rt, "chat-side-toggle");
+        assert!(side[1] >= key[1] + key[3]);
+        if width > 320.0 {
+            assert!(rt.has("thread-private") && rt.no("thread-actions-saved"));
+        }
+        rt.tap_key("chat-side-close");
+        assert!(rt.no("chat-side") && rt.state.bot_details.bot.is_none());
+        if width == 320.0 {
+            rt.tap_key("back-bots");
+            assert!(rt.has("bot-panel-header") && rt.no(conversation::THREAD_MENU));
+        }
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 #[test]
-fn the_general_page_has_the_side_usage_bar_and_the_island_switch() {
+fn the_general_page_keeps_the_usage_bar_without_a_chat_overlay_setting() {
     let mut s = state();
     s.panel = Some("settings".into());
-    s.screen_island = true;
     let mut rt = runtime(s, (1180.0, 800.0));
     let (x, y) = rt.find("general-settings").expect("the settings page");
     rt.wheel(x, y, -2000.0);
@@ -1459,22 +1566,12 @@ fn the_general_page_has_the_side_usage_bar_and_the_island_switch() {
         label(&rt, "general-usage-edge").as_deref(),
         Some("侧边用量栏")
     );
-    assert_eq!(
-        label(&rt, "general-screen-island").as_deref(),
-        Some("灵动岛")
-    );
     assert!(!rt.shows("屏幕边显示用量"));
-    // Each switch says what it puts on screen.
+    assert!(rt.no("general-screen-island"));
     assert!(rt.has_text("在屏幕边缘显示一条可随时查看额度的浮条"));
-    assert!(rt.has_text("在屏幕顶部显示当前对话状态与快捷切换条"));
     assert!(
         rt.has_text("显示代码改动、终端、GitHub PR 面板、SSH 部署与自定义 MCP；不影响权限和审批。")
     );
-    assert!(rect(&rt, "general-screen-island")[1] > rect(&rt, "general-usage-edge")[1]);
-    rt.tap_key("general-screen-island");
-    assert!(!rt.state.screen_island);
-    rt.tap_key("general-screen-island");
-    assert!(rt.state.screen_island);
 }
 
 #[test]

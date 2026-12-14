@@ -3,8 +3,7 @@
 //! settings (view/bot_details.rs), each opening in the panel, its Space holding the chat's
 //! files; then what waits on the owner, and the task list the Bot is on (else the last it
 //! finished). A chat without those settings lists its files here instead. Opened from the
-//! chat's title bar, the Bot's name there and its face by a message; not on a phone, whose
-//! settings are a sheet.
+//! toolbar or a Bot avatar in a message. Phones use a settings sheet.
 use super::*;
 use crate::presentation::Step;
 use std::collections::HashSet;
@@ -98,6 +97,13 @@ pub(super) fn toggle(s: &mut State) {
         close(s);
     } else {
         open(s);
+    }
+}
+
+/// Keep a docked panel visible, but get a floating panel out of the way of the result.
+pub(super) fn close_overlay(s: &mut State) {
+    if s.chat_side && is_overlay_sheet(s) {
+        close(s);
     }
 }
 
@@ -245,31 +251,18 @@ pub(super) fn documents(s: &State) -> Vec<String> {
 
 /// What waits on the owner, newest first: the question the Bot asked, or what it asked to do.
 fn waiting_entries(s: &State) -> Vec<(Option<i64>, String)> {
-    use super::timeline::approvals::{connector, doing};
     s.messages
         .iter()
         .rev()
         .filter(|m| matches!(m["role"].as_str(), Some("approval" | "question")))
-        .filter(|m| m["action"]["status"] == "pending")
+        .filter(|m| {
+            m["action"]["status"] == "pending" && super::sidebar::needs_decision(&m["action"])
+        })
         .map(|m| {
-            let entry_id = crate::model::message_entry_id(m);
-            let request = &m["action"]["request"];
-            let label = if m["role"] == "question" {
-                request["body"]["questions"][0]["question"]
-                    .as_str()
-                    .filter(|q| !q.trim().is_empty())
-                    .map_or_else(|| tr("向你提问"), str::to_owned)
-            } else {
-                format!(
-                    "{} · {}",
-                    connector(s, m["action"]["connector"].as_str().unwrap_or("")),
-                    doing(
-                        request["method"].as_str().unwrap_or(""),
-                        request["path"].as_str().unwrap_or("")
-                    )
-                )
-            };
-            (entry_id, label)
+            (
+                crate::model::message_entry_id(m),
+                super::sidebar::tray_action_summary(s, &m["action"]),
+            )
         })
         .collect()
 }
@@ -359,11 +352,22 @@ fn named(k: &Kit, key: String, name: String, press: impl Fn(&mut State) + 'stati
     super::list_row::states(k, e, false)
 }
 
+pub(super) fn jump_to_waiting(s: &mut State, bot: &str, entry_id: i64) {
+    super::stage::close(s);
+    close_overlay(s);
+    s.follow_search_hit(&crate::model::SearchHit {
+        entry_id,
+        bot_id: bot.to_owned(),
+        text: String::new(),
+        from: "bot".into(),
+        thread: s.thread.clone(),
+    });
+}
+
 fn ask(s: &State, k: &Kit, i: usize, entry_id: Option<i64>, what: String) -> El {
     let key = format!("chat-side-waiting-{i}");
     if let (Some(entry_id), Some(bot_id)) = (entry_id, s.selected.as_deref()) {
         let hit_bot = bot_id.to_owned();
-        let hit_text = what.clone();
         return super::list_row::states(
             k,
             row()
@@ -383,19 +387,7 @@ fn ask(s: &State, k: &Kit, i: usize, entry_id: Option<i64>, what: String) -> El 
                         .min_w(0.0)
                         .grow(1.0),
                 )
-                .on_press(move |s: &mut State| {
-                    super::stage::close(s);
-                    if is_overlay_sheet(s) {
-                        close(s);
-                    }
-                    s.follow_search_hit(&crate::model::SearchHit {
-                        entry_id,
-                        bot_id: hit_bot.clone(),
-                        text: hit_text.clone(),
-                        from: "bot".into(),
-                        thread: s.thread.clone(),
-                    });
-                }),
+                .on_press(move |s: &mut State| jump_to_waiting(s, &hit_bot, entry_id)),
             false,
         );
     }
@@ -495,9 +487,7 @@ fn bookmarks_section(s: &State, k: &Kit) -> Option<El> {
                 )
                 .on_press(move |s: &mut State| {
                     super::stage::close(s);
-                    if is_overlay_sheet(s) {
-                        close(s);
-                    }
+                    close_overlay(s);
                     s.follow_search_hit(&crate::model::SearchHit {
                         entry_id,
                         bot_id: hit_bot.clone(),
@@ -550,6 +540,11 @@ fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
         });
     // A group's settings are its own card, and whoever only chats with a team Bot has none.
     let settings = bot.filter(|bot| super::bot_details::has_side_settings(bot));
+    if settings.is_none()
+        && let Some(picker) = bot.and_then(|b| super::conversation::thread_picker(s, k, b))
+    {
+        body = body.child(picker.mb(8.0));
+    }
     if let Some(bot) = settings {
         // A page gone into is all the panel holds, until its way back in the title bar.
         if let Some((tab, page)) = super::bot_details::side_page(s, k, bot) {
@@ -1404,6 +1399,48 @@ fn grips(s: &State, k: &Kit, room: f32, zoom: f32) -> [El; 3] {
     [grip([-1, 0]), grip([0, 1]), grip([-1, 1])]
 }
 
+/// A narrow window or a member without Bot settings opens just the conversations
+/// at the right edge. The choices and their actions are the desktop selector's menu.
+pub(super) const THREAD_HEADER: f32 = 44.0;
+
+pub(super) fn thread_drawer(s: &State, k: &Kit, list: El) -> El {
+    let bot = s
+        .bots
+        .iter()
+        .find(|b| b["id"].as_str() == s.selected.as_deref());
+    let name = bot.and_then(|b| b["name"].as_str()).unwrap_or("Bot");
+    let header = row()
+        .h(THREAD_HEADER)
+        .pl(12.0)
+        .pr(6.0)
+        .gap(8.0)
+        .center_y()
+        .children(bot.map(|b| crate::art::avatar(s, b, 24.0, k.dark)))
+        .child(
+            text(name.to_owned())
+                .key("chat-side-title")
+                .role("heading")
+                .font(font(k, 14.0, 600.0))
+                .color(k.c.text_base)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(round_icon_button(
+            "chat-side-close",
+            tr("收起这段对话"),
+            &icons::X,
+            32.0,
+            k,
+            super::panels::close,
+        ));
+    col()
+        .key("chat-side")
+        .min_h(0.0)
+        .child(header)
+        .child(list.h(0.0).grow(1.0).min_h(0.0))
+}
+
 /// `room` is how tall the window leaves the panel.
 pub(super) fn panel(s: &State, k: &Kit, room: f32) -> El {
     use crate::model::ChatSideTab;
@@ -1596,6 +1633,16 @@ mod tests {
         assert!(asked[0].contains(" · "));
         s.messages.push(json!({"role":"question","action":{"status":"pending","connector":"question","request":{"body":{"questions":[{"question":"用哪个邮箱发？"}]}}}}));
         assert_eq!(waiting(&s)[0], "用哪个邮箱发？");
+        s.messages.push(
+            json!({"role":"question","action":{"status":"pending","connector":"question",
+            "request":{"body":{"questions":[{"secret":true,"question":"private prompt"}]}}}}),
+        );
+        s.messages
+            .push(json!({"role":"approval","action":{"status":"pending","can_decide":false}}));
+        s.messages
+            .push(json!({"role":"approval","action":{"status":"pending","expires_at":1}}));
+        assert_eq!(waiting(&s).len(), 3);
+        assert_eq!(waiting(&s)[0], tr("安全输入"));
         // A list being worked on comes before the one finished.
         s.thinking = vec![("t2".into(), String::new(), String::new())];
         s.plans.insert(

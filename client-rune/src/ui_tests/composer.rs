@@ -519,14 +519,14 @@ fn a_rooms_speed_control_and_model_menu_tune_only_the_chosen_member() {
 }
 
 #[test]
-fn someone_who_only_chats_with_a_team_bot_presses_its_title_without_an_error() {
+fn a_chat_only_team_bot_with_no_other_threads_needs_no_selector() {
     let mut s = state();
     s.bots[0]["team"] = json!({"department": "", "private": false, "role": "member"});
     s.selected = s.bots[0]["id"].as_str().map(str::to_owned);
     s.messages.clear();
-    let mut rt = runtime(s, (1120.0, 780.0));
+    let rt = runtime(s, (1120.0, 780.0));
     assert!(rt.no(conversation::MORE_MENU));
-    rt.tap_key(conversation::THREAD_MENU);
+    assert!(rt.no(conversation::THREAD_MENU) && rt.no("chat-side-toggle"));
     assert_eq!(rt.state.error, None);
     assert_eq!(rt.state.bot_details.bot, None);
     assert_eq!(rt.state.panel, None);
@@ -1429,9 +1429,10 @@ fn desktop_widget_bookmarks_keep_their_material_past_sixty_four() {
             let slot = rt.instances.iter().find(|instance| {
                 instance.params[1] == KIND_EFFECT && instance.rect == bookmark.rect
             });
-            if mode == "clay" {
-                assert_eq!(bookmark.fill, rune::Color::WHITE, "{key}");
-                assert!(slot.is_none(), "{key} should have no clay lens");
+            if mode != "flow" {
+                let k = crate::theme::with_system(&rt.state, false);
+                assert_eq!(bookmark.fill, crate::theme::sheet(&rt.state, &k), "{key}");
+                assert!(slot.is_none(), "{key} should have no lens in {mode}");
             } else {
                 let slot = slot.unwrap_or_else(|| panic!("missing {mode} lens for {key}"));
                 let mark = (slot.border[0] as u32, slot.border[1] as u32);

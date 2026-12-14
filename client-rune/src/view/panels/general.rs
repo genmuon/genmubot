@@ -301,19 +301,6 @@ pub(super) fn general(s: &State, k: &Kit) -> El {
             ),
             k,
         ));
-        computer.push(setting_row_hint(
-            "灵动岛",
-            "在屏幕顶部显示当前对话状态与快捷切换条",
-            switch(
-                k,
-                "general-screen-island",
-                "灵动岛",
-                s.screen_island,
-                false,
-                |s| s.screen_island = !s.screen_island,
-            ),
-            k,
-        ));
     }
     if s.autostart_available {
         let enabled = s.autostart;

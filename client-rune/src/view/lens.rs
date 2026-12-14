@@ -36,6 +36,7 @@ pub(crate) fn begin(s: &State) {
     let lifted = s
         .lens
         .as_ref()
+        .filter(|_| crate::theme::uses_glass(s))
         .map(|held| {
             row_of(&held.key, held.rect)
                 .into_iter()
@@ -145,6 +146,9 @@ fn landed(key: &str, rect: [f32; 4], x: f32) -> Option<(String, Choose)> {
 /// The glass over the held tab, for the canvas at `origin` drawn at `zoom`. It goes last, so it
 /// bends the tabs under it.
 pub(crate) fn glass(s: &State, origin: [f32; 2], zoom: f32) -> Option<El> {
+    if !crate::theme::uses_glass(s) {
+        return None;
+    }
     let held = s.lens.as_ref()?;
     let row = row_of(&held.key, held.rect);
     let [_, y, w, h] = held.rect;

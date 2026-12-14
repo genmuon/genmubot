@@ -1239,6 +1239,12 @@ pub(crate) struct ChatReadPoint {
     pub cursor: i64,
 }
 
+/// The open conversation's action list, or its inline editor while renaming.
+pub(crate) struct ThreadTools {
+    pub id: String,
+    pub rename: Option<TextEdit>,
+}
+
 pub struct State {
     pub hooks: std::sync::Arc<dyn crate::hooks::ClientHooks>,
     #[allow(dead_code)]
@@ -1283,9 +1289,6 @@ pub struct State {
     /// joined by `#`) hidden from the desktop screen-edge usage bar. Empty means show all.
     pub usage_edge_hidden: Vec<String>,
     pub usage_edge_computer: Option<String>,
-    pub screen_island: bool,
-    /// That island is on screen now, so the chat header leaves it out.
-    pub screen_island_out: bool,
     pub selection_anywhere: bool,
     pub(crate) selection_rules: crate::view::selection_bar::Rules,
     pub selection_trusted: bool,
@@ -1314,10 +1317,8 @@ pub struct State {
     pub(crate) release_notes: Option<(String, Vec<Value>)>,
     pub boot: Value,
     pub bots: Vec<Value>,
-    /// Approvals still to decide, as the Bot list shows them: `presentation::waiting`.
+    /// The Bot list has one inbox. Questions link to their conversation and are never batch actions.
     pub waiting: Vec<Value>,
-    /// Pending `ask_user` questions across personal bots: `presentation::waiting_questions`.
-    pub waiting_questions: Vec<Value>,
     /// After a failed read of them: when to ask again, and how many reads failed in a row.
     pub waiting_retry: Option<(Instant, u32)>,
     /// Frozen batch confirmation snapshot for the desktop waiting tray: `(decision, items)`.
@@ -1362,8 +1363,7 @@ pub struct State {
     pub threads: Vec<Value>,
     /// Pending approvals count on the Bot's main thread, as reported by the chat endpoint.
     pub main_pending_approvals: u64,
-    /// Active inline thread rename inside the thread picker menu: `(thread_id, TextEdit)`.
-    pub thread_rename: Option<(String, TextEdit)>,
+    pub(crate) thread_tools: Option<ThreadTools>,
     /// The private tab a member may open with the selected team Bot, as its chat says.
     pub private_thread: Option<String>,
     pub selected: Option<String>,
@@ -1632,8 +1632,6 @@ impl Default for State {
             usage_edge: false,
             usage_edge_hidden: Vec::new(),
             usage_edge_computer: None,
-            screen_island: false,
-            screen_island_out: false,
             selection_anywhere: false,
             selection_rules: Default::default(),
             selection_trusted: true,
@@ -1656,7 +1654,6 @@ impl Default for State {
             boot: Value::Null,
             bots: vec![],
             waiting: vec![],
-            waiting_questions: vec![],
             waiting_retry: None,
             waiting_batch_confirm: None,
             old_data_due: None,
@@ -1689,7 +1686,7 @@ impl Default for State {
             message_keys_revision: 0,
             threads: vec![],
             main_pending_approvals: 0,
-            thread_rename: None,
+            thread_tools: None,
             private_thread: None,
             selected: None,
             selection_explicitly_cleared: false,
@@ -2895,7 +2892,7 @@ impl State {
             self.main_pending_approvals = 0;
             self.private_thread = None;
         }
-        self.thread_rename = None;
+        self.thread_tools = None;
     }
 
     pub fn select_bot(&mut self, id: String) {
@@ -2905,11 +2902,14 @@ impl State {
         self.select_bot_in(id, None);
     }
 
-    fn dismiss_room_header_menu(&mut self) {
+    fn dismiss_chat_menu(&mut self) {
         if matches!(
             self.panel.as_deref(),
             Some(
-                crate::view::conversation::ROOM_MODE_MENU
+                crate::view::conversation::THREAD_MENU
+                    | crate::view::conversation::MORE_MENU
+                    | crate::view::conversation::CONTEXT_MENU
+                    | crate::view::conversation::ROOM_MODE_MENU
                     | crate::view::conversation::ROOM_SUMMARIZE_MENU
             )
         ) {
@@ -2944,7 +2944,7 @@ impl State {
                 .unwrap_or(""),
         );
         self.reset_active_chat(true);
-        self.dismiss_room_header_menu();
+        self.dismiss_chat_menu();
         let team_connectors = self
             .bots
             .iter()
@@ -2983,7 +2983,7 @@ impl State {
         self.thread = None;
         self.composer = TextEdit::new("");
         self.reset_active_chat(true);
-        self.dismiss_room_header_menu();
+        self.dismiss_chat_menu();
         self.running = false;
         self.begin_chat_view();
         self.dispatch(Action::DeselectBot);

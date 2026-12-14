@@ -6,9 +6,15 @@ A widget is a JS program written by a Bot. The program can only build its interf
 
 On a desktop, drag a widget by its header or bookmark and release outside the main window or at its very edge. Drag the widget header back onto Genmubot to dock it again. Double-click the header to switch in either direction. Use the system title bar to move a window over Genmubot without docking it. On Wayland the compositor controls placement, so use a double-click or the window close button to dock it.
 
+Select **Minimize** in the widget header to leave a round icon on the desktop. Click the icon to see the widget name and its status in an island. Mail shows the unread count, GitHub shows pending reviews and the calendar signals upcoming events. Click the name or the workbench bookmark to restore the full window at its previous size. The island's minimize button returns to the icon. Drag either compact form to move it or drop it back onto the workbench.
+
+The Bot list can live on the desktop too. Drag the **Bot** header or its bookmark out of the workbench. The list shows work in progress, unread replies and **Needs you** while the workbench is closed. Click a Bot to return to its chat or choose a pending item to open its conversation. The round icon signals new activity. The island shows work in progress, unread replies and the pending count.
+
+All three forms follow normal window stacking. Search, Bot menus and workbench sheets such as a mail draft bring the workbench forward. To switch conversations, open the right panel and use the menu under the Bot’s name. On narrow screens, the right panel button opens the conversation list directly. Background alerts use system notifications.
+
 Closing the main window keeps desktop widgets running. Closing an individual widget window returns it to the workbench. Quit Genmubot to stop all widgets. On Linux, where there is no tray, close the workbench after docking the last widget to quit.
 
-Windows are restored for the same local profile and workbench on the next launch. Turn on **Settings → General → Open at login** to restore them when you sign in to your computer. Each widget keeps its existing data, permissions and script instance when it moves.
+The next launch restores each widget’s last form and placement for the same local profile and workbench. Turn on **Settings → General → Open at login** to restore them when you sign in to your computer. Each widget keeps its existing data, permissions and script instance when it moves.
 
 ## Data directory and matching releases
 

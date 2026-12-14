@@ -174,7 +174,7 @@ fn every_surface_names_its_material() {
     for (id, what) in [
         (1, "Bot list"),
         (2, "owner bar"),
-        (3, "chat title"),
+        (3, "virtual browser indicator"),
         (4, "composer"),
         (8, "phone tab bar"),
         (18, "chat side panel"),
@@ -1187,6 +1187,103 @@ fn a_widget_request_redacts_its_preview_but_sends_the_original() {
 }
 
 #[test]
+fn a_long_conversation_list_fits_a_resized_right_panel_and_scrolls_to_its_last_item() {
+    let mut rt = open_rt((1440.0, 720.0), |s| {
+        s.chat_side_width = 520.0;
+        s.threads = (0..80)
+            .map(|i| json!({"id":format!("saved{i}"),"title":format!("本周计划 {i}")}))
+            .collect();
+    });
+    rt.clicks(&["chat-side-toggle", conversation::THREAD_MENU]);
+    let [x, y, w, h] = rect(&rt, "workbench-menu");
+    let field = rect(&rt, conversation::THREAD_MENU);
+    assert_eq!((x, w), (field[0], field[2]));
+    assert!(h <= 240.0 && y + h <= 712.0, "menu at {y} height {h}");
+    rt.wheel(x + 60.0, y + 45.0, -4000.0);
+    rt.frame(0.0);
+    settle_rt(&mut rt);
+    rt.tap_key("thread-actions-saved79");
+    assert!(rt.has("thread-actions-back"));
+    rt.tap_key("thread-actions-back");
+    rt.wheel(x + 60.0, y + 45.0, -4000.0);
+    rt.frame(0.0);
+    settle_rt(&mut rt);
+    rt.tap_key("thread-saved79");
+    assert_eq!(rt.state.thread.as_deref(), Some("saved79"));
+    assert!(rt.has("chat-side") && rt.no("workbench-menu"));
+}
+
+#[test]
+fn conversation_menu_respects_the_current_look_and_returns_to_the_same_thread() {
+    use rune::render::{KIND_BACKDROP_BLUR, KIND_EFFECT};
+    for size in [(320.0, 640.0), (1180.0, 800.0)] {
+        let mut s = state();
+        s.threads = vec![json!({"id":"saved","title":"本周计划"})];
+        s.glass_colors = vec!["#ff0055".into()];
+        let mut rt = runtime(s, size);
+        rt.tap_key("chat-side-toggle");
+        if size.0 > 320.0 {
+            rt.tap_key(conversation::THREAD_MENU);
+        }
+        rt.clear();
+        let menu = |rt: &Runtime<State>| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("workbench-menu"))
+                .unwrap()
+        };
+        if size.0 > 320.0 {
+            let trigger = rect(&rt, conversation::THREAD_MENU);
+            assert_eq!(trigger[3], 32.0);
+            assert_eq!(menu(&rt).rect[2], trigger[2]);
+            assert_eq!(menu(&rt).rect[0], trigger[0]);
+        } else {
+            assert_eq!(rect(&rt, "thread-saved")[3], menu::SHEET_ROW);
+        }
+        for (mode, paper) in [
+            ("solid", "#dbe6f1"),
+            ("solid", "#272739"),
+            ("clay", "#272739"),
+            ("flow", "#272739"),
+        ] {
+            rt.upd(|s| {
+                s.glass_mode = mode.into();
+                s.glass_solid = paper.into();
+            });
+            settle_rt(&mut rt);
+            let check = |rt: &Runtime<State>| {
+                let surface = menu(rt);
+                let samples_backdrop = rt
+                    .instances
+                    .iter()
+                    .any(|i| i.params[1] == KIND_EFFECT || i.params[1] == KIND_BACKDROP_BLUR);
+                assert_eq!(samples_backdrop, mode == "flow", "{mode} {size:?}");
+                if mode != "flow" {
+                    let k = crate::theme::with_system(&rt.state, false);
+                    assert_eq!(surface.fill, crate::theme::sheet(&rt.state, &k));
+                    assert_eq!(surface.fill.a, 1.0);
+                }
+            };
+            check(&rt);
+            assert!(rt.no("thread-close-saved") && rt.no("thread-pin-saved"));
+            rt.tap_key("thread-actions-saved");
+            check(&rt);
+            assert!(rt.has("thread-close-saved") && rt.has("thread-pin-saved"));
+            rt.tap_key("thread-actions-back");
+            assert!(rt.has("thread-main") && rt.has("thread-saved"));
+            assert!(rt.state.thread.is_none() && rt.state.actions.is_empty());
+        }
+        rt.tap_key("thread-actions-saved");
+        key_press(&mut rt, Key::Escape);
+        settle_rt(&mut rt);
+        assert!(rt.has("thread-main") && rt.state.thread_tools.is_none());
+        rt.tap_key("thread-saved");
+        assert_eq!(rt.state.thread.as_deref(), Some("saved"));
+        assert!(rt.no("workbench-menu"));
+    }
+}
+
+#[test]
 fn a_long_conversation_name_stays_inside_the_heading_and_picker() {
     let title = "公司资料挂载验收：请实际执行只读挂载并汇报结果";
     for size in [(320.0, 640.0), (1180.0, 800.0)] {
@@ -1200,11 +1297,17 @@ fn a_long_conversation_name_stays_inside_the_heading_and_picker() {
                 "{size:?}: {name:?} {region:?}"
             );
         };
-        inside(
-            rect(&rt, "chat-heading"),
-            rect(&rt, conversation::THREAD_MENU),
-        );
-        rt.tap_key(conversation::THREAD_MENU);
+        if size.0 > 320.0 {
+            rt.tap_key("chat-side-toggle");
+            inside(
+                rect(&rt, "chat-heading"),
+                rect(&rt, conversation::THREAD_MENU),
+            );
+            rt.tap_key(conversation::THREAD_MENU);
+        } else {
+            inside(rect(&rt, "chat-heading"), rect(&rt, "chat-navigation"));
+            rt.tap_key("chat-side-toggle");
+        }
         let all = rt.elements();
         let tab = all
             .iter()
@@ -1241,7 +1344,7 @@ fn a_group_conversation_heading_keeps_members_and_name_in_its_menu() {
         .find(|element| element.key.as_deref() == Some("chat-heading"))
         .unwrap();
     assert_eq!(header.text.as_deref(), Some("发布小组"));
-    rt.tap_key(conversation::THREAD_MENU);
+    assert!(rt.no(conversation::THREAD_MENU) && rt.no("chat-side-toggle"));
     assert!(rt.state.panel.is_none());
     rt.tap_key(conversation::MORE_MENU);
     assert!(rt.no("thread-new"));

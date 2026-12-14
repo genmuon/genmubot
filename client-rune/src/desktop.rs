@@ -39,8 +39,6 @@ pub mod downloads;
 pub(crate) mod edge;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod instance;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-pub(crate) mod island;
 pub mod notifications;
 #[cfg(updates)]
 mod release_notes;
@@ -171,8 +169,6 @@ thread_local! {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     static EDGE: RefCell<Option<edge::Bar>> = const { RefCell::new(None) };
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    static ISLAND: RefCell<Option<island::Bar>> = const { RefCell::new(None) };
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
     static ANYWHERE: RefCell<Option<anywhere::Bar>> = const { RefCell::new(None) };
     #[cfg(updates)]
     static NEXT_INSTALL: RefCell<Option<updater::InstallRequest>> = const { RefCell::new(None) };
@@ -201,22 +197,18 @@ fn notification_error() -> &'static Mutex<Option<String>> {
     ERROR.get_or_init(|| Mutex::new(None))
 }
 
-/// Adds the usage bar beside the window, the conversation's Dynamic Island at the screen's top,
-/// and the selection toolbar over other apps as dormant surfaces that hold no native window or
-/// GPU resources until shown, so toggling switches in Settings works immediately. Before the
-/// event loop runs, on its thread, for a real profile only.
+/// The usage bar and selection toolbar hold no native window or GPU resources until shown.
+/// Install them on the event loop thread before it runs, for a real profile only.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub fn install_edge(app: &mut rune::App<State>, handle: AppHandle<State>, profile: &Path) {
     let picker = anywhere::install(app, handle.clone(), profile);
     ANYWHERE.with(|slot| *slot.borrow_mut() = Some(picker));
-    let top = island::install(app, handle.clone(), profile);
-    ISLAND.with(|slot| *slot.borrow_mut() = Some(top));
     let bar = edge::install(app, handle, profile);
     EDGE.with(|slot| *slot.borrow_mut() = Some(bar));
 }
 
-/// Opens the conversation a banner or the screen-top island points at.
-pub(crate) fn go_to(state: &mut State, target: notifications::Target) {
+/// Opens the conversation a native notification points at.
+fn go_to(state: &mut State, target: notifications::Target) {
     if state.fixture || !state.ready {
         return;
     }
@@ -233,7 +225,7 @@ pub(crate) fn go_to(state: &mut State, target: notifications::Target) {
         ),
         Some("") => state.select_main(target.bot),
         Some(_) => state.select_bot_in(target.bot, target.tab),
-        None => state.select_bot(target.bot),
+        None => crate::view::sidebar::select_status_bot(state, &target.bot),
     }
 }
 
@@ -507,7 +499,6 @@ fn switch_account(state: &mut State) -> bool {
                 // default as a flip and delete its saved switch.
                 usage_edge: old.usage_edge,
                 usage_edge_hidden: old.usage_edge_hidden,
-                screen_island: old.screen_island,
                 selection_anywhere: old.selection_anywhere,
                 selection_rules: old.selection_rules,
                 selection_trusted: old.selection_trusted,
@@ -617,12 +608,6 @@ pub fn poll(state: &mut State, tx: &mut Tx) -> bool {
             EDGE.with(|slot| {
                 if let Some(bar) = slot.borrow_mut().as_mut() {
                     bar.sync(state);
-                }
-            });
-            // The chat's header leaves the big island out once it is at the screen's top.
-            ISLAND.with(|slot| {
-                if let Some(bar) = slot.borrow_mut().as_mut() {
-                    changed |= bar.sync(state);
                 }
             });
             ANYWHERE.with(|slot| {
@@ -1103,9 +1088,8 @@ pub fn observe(session: u32, bots: &[Value], preferences: notifications::Prefere
             monitor.observer.reset(session);
             notifications::native::clear_routes();
         }
-        monitor
-            .observer
-            .set_focused(FOCUSED.load(Ordering::Acquire));
+        // An active desktop widget does not mean the user can see the conversation.
+        monitor.observer.set_focused(chat_focused());
         monitor.observer.observe_for(session, bots, preferences)
     };
     for notice in notices {
@@ -1838,6 +1822,43 @@ mod tests {
         assert_ne!(
             profile_identity(Path::new("/fixture/a")),
             profile_identity(Path::new("/fixture/b"))
+        );
+    }
+
+    #[test]
+    fn notification_opens_the_pending_thread_and_honors_an_explicit_reply_target() {
+        use serde_json::json;
+        let mut s = State {
+            ready: true,
+            selected: Some("alpha".into()),
+            bots: vec![
+                json!({"id":"alpha"}),
+                json!({"id":"beta","pending_actions":1}),
+            ],
+            waiting: vec![
+                json!({"id":"closed","home":"beta","thread":"closed","status":"answered"}),
+                json!({"id":"private","home":"beta","thread":"other","can_decide":false}),
+                json!({"id":"ask","home":"beta","thread":"review","connector":"question"}),
+            ],
+            ..State::default()
+        };
+        s.thread_of.insert("beta".into(), "old".into());
+        let target = |tab: Option<&str>| notifications::Target {
+            bot: "beta".into(),
+            tab: tab.map(str::to_owned),
+        };
+        go_to(&mut s, target(None));
+        assert_eq!(s.selected.as_deref(), Some("beta"));
+        assert_eq!(s.thread.as_deref(), Some("review"));
+        go_to(&mut s, target(Some("reply")));
+        assert_eq!(s.thread.as_deref(), Some("reply"));
+        go_to(&mut s, target(Some("")));
+        assert_eq!(s.thread, None);
+        s.bots[1]["team"] = json!({"private":true, "role":"member"});
+        go_to(&mut s, target(Some("")));
+        assert_eq!(
+            s.thread.as_deref(),
+            Some(crate::composition::SHARED_CHAT_THREAD)
         );
     }
 

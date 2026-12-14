@@ -384,6 +384,10 @@ fn card(cx: &Cx, node: &Value, path: &str) -> El {
     carry(cx, body, path, node, press)
 }
 
+fn card_title(card: &Value) -> Option<&str> {
+    str_of(card, "title").or_else(|| str_of(card, "source"))
+}
+
 /// A row or a pressable stat in a card is carried into the chat on its own, under its card's
 /// title: one PR, one page, one event, not the whole card. Its own press still fires on a click;
 /// a part with none (`inert`) passes the click on to the card's press, as before it took the
@@ -391,7 +395,7 @@ fn card(cx: &Cx, node: &Value, path: &str) -> El {
 fn carry_card(cx: &Cx, e: El, path: &str, node: &Value, inert: bool) -> El {
     match cx.card {
         Some(card) => {
-            let source = str_of(card, "title").or_else(|| str_of(card, "source"));
+            let source = card_title(card);
             let one = json!({"t": "card", "p": {"source": source}, "c": [node]});
             let press = handler(card, "press").filter(|_| inert);
             carry(cx, e, path, &one, press)
@@ -1254,7 +1258,7 @@ fn slider(cx: &Cx, node: &Value, key: &str) -> El {
     let step = p["step"].as_f64().filter(|s| *s > 0.0).unwrap_or(1.0) as f32;
     let value = p["value"].as_f64().unwrap_or(min as f64) as f32;
     let value_text = format_slider_value(value, step);
-    let label = str_of(node, "label");
+    let label = str_of(node, "label").filter(|label| !label.trim().is_empty());
     // In a card the track stops at the card's padding.
     let width = cx.room.clamp(80.0, 480.0);
     let change = handler(node, "change");
@@ -1267,7 +1271,13 @@ fn slider(cx: &Cx, node: &Value, key: &str) -> El {
     };
     let control = super::super::parts::Slider {
         key: format!("{key}-control"),
-        label: label.unwrap_or_default().to_owned(),
+        // An optional visible caption must not leave a focusable control unnamed.
+        label: label
+            .or_else(|| cx.card.and_then(card_title))
+            .or_else(|| island(cx.s, cx.id)?["name"].as_str())
+            .filter(|name| !name.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| tr("挂件")),
         value,
         min,
         max: max.max(min),
@@ -2356,6 +2366,40 @@ mod tests {
         let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
         assert!(texts.contains(&"温度".to_owned()), "{texts:?}");
         assert!(texts.contains(&"-2.5".to_owned()), "{texts:?}");
+    }
+
+    #[test]
+    fn a_slider_without_a_caption_keeps_the_card_name_for_screen_readers() {
+        fn view(s: &State, _: &mut rune::Cx<State>) -> El {
+            let node = json!({
+                "t":"card", "p":{"source":"Mixer"}, "c":[
+                    {"t":"slider","p":{"value":10,"change":{"$h":1}}},
+                    {"t":"slider","p":{"value":20,"label":"Bass","change":{"$h":2}}}
+                ]
+            });
+            tree(s, &crate::theme::kit(false), "w", &node)
+        }
+        let mut rt = rune::Runtime::new(
+            State::default(),
+            view,
+            (320.0, 240.0),
+            rune::Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let names: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.role == "slider")
+            .filter_map(|e| e.label)
+            .collect();
+        assert_eq!(names, ["Mixer", "Bass"]);
+        assert_eq!(
+            rt.elements()
+                .iter()
+                .filter(|e| e.text.as_deref() == Some("Mixer"))
+                .count(),
+            1
+        );
     }
 
     #[test]

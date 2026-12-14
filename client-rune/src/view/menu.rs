@@ -9,9 +9,9 @@ use crate::model::State;
 use crate::theme::font;
 
 const PAD: f32 = 4.0;
-const ROW: f32 = 28.0;
+pub(super) const ROW: f32 = 28.0;
 /// Menu.css [data-sheet]: a phone's action sheet, its rows a thumb tall.
-const SHEET_ROW: f32 = 48.0;
+pub(super) const SHEET_ROW: f32 = 48.0;
 const DETAIL_ROW: f32 = 56.0;
 /// Menu.tsx LINGER: how long the pointer may rest on another row before a submenu closes.
 const LINGER: std::time::Duration = std::time::Duration::from_millis(200);

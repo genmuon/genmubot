@@ -82,12 +82,12 @@ const TRAFFIC_LIGHT_CENTER: f32 = 18.0;
 pub(crate) const TRAFFIC_LIGHT_TOP: f32 = TRAFFIC_LIGHT_CENTER - rune::Chrome::TRAFFIC_LIGHT * 0.5;
 const TRAFFIC_LIGHT_BOTTOM: f32 = TRAFFIC_LIGHT_TOP + rune::Chrome::TRAFFIC_LIGHT;
 
-/// The thin island's height in the window's corner: its 24-point keys.
+/// The toolbar's height in the window's corner: its keys and vertical padding.
 const CORNER_HEIGHT: f32 = 32.0;
 /// Its margin from the window's right edge, the side panel's own.
 const CORNER_RIGHT: f32 = 10.0;
 
-/// The thin island's top in the window's top-right corner, in the canvas's points: level with a
+/// The toolbar's top in the window's top-right corner, in the canvas's points: level with a
 /// Mac's traffic lights, and under Windows' caption keys, where the side panel
 /// starts too.
 fn corner_top(caption: f32, zoom: f32) -> f32 {
@@ -183,9 +183,10 @@ fn has_active_preedit(s: &State) -> bool {
         || s.queue_editor
             .as_ref()
             .is_some_and(|edit| edit.text.preedit().is_some())
-        || s.thread_rename
+        || s.thread_tools
             .as_ref()
-            .is_some_and(|(_, edit)| edit.preedit().is_some())
+            .and_then(|tools| tools.rename.as_ref())
+            .is_some_and(|edit| edit.preedit().is_some())
         || s.edits.values().any(|edit| edit.preedit().is_some())
         || s.pages.values().any(|page| {
             page.edit.preedit().is_some()
@@ -531,7 +532,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .h_full()
             .fill(k.c.page)
             .child(crate::theme::aurora(s, &k, width, height))
-            .child(crate::liquid::page_probe().key("page"))
+            .child(crate::theme::page_probe(s).key("page"))
             .child(
                 col()
                     .w_full()
@@ -612,8 +613,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         (10.0 + narrow_title_inset).max(chrome_clearance),
         narrow,
     );
-    let bot_panel_visible = island_dock::is_shown(s, island_dock::BOT);
-    if !bot_panel_visible {
+    let on_bots_tab = narrow && s.selected.is_none() && island_dock::on_bots_tab(s);
+    if !island_dock::is_shown(s, island_dock::BOT) {
         motion::clear_pins(s);
     }
     let dock_box = island_dock::geometry(s);
@@ -654,7 +655,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     {
         let (top, bottom) = if narrow {
             // Off the Bot list, the widget bookmarks run along the top.
-            let top = if bot_panel_visible {
+            let top = if on_bots_tab {
                 narrow_title_inset
             } else {
                 narrow_shelf_top + 36.0
@@ -693,7 +694,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         } else {
             0.0
         };
-        // The thin island in the window's top-right corner: the chat and its side panel start
+        // The toolbar in the window's top-right corner: the chat and its side panel start
         // under it.
         let mut clear = 0.0_f32;
         let (top, right) = (corner_top(caption_height, zoom), CORNER_RIGHT);
@@ -701,17 +702,17 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         // Beside the chat while that leaves the chat 420pt, over its right edge in less.
         let side_open = !narrow && s.chat_side && s.selected.is_some();
         let side_w = chat_side::width(s);
-        if !narrow && let Some(mut thin) = conversation::corner_island(s, &k, width * zoom, room) {
+        if !narrow && let Some(mut tools) = conversation::corner_tools(s, &k, width * zoom, room) {
             clear = top + CORNER_HEIGHT + 4.0;
             chat_top = chat_top.max(clear - 10.0);
-            // With the side panel open, the island is as wide as the panel under it.
+            // With the side panel open, the toolbar is as wide as the panel under it.
             if side_open {
-                thin = thin.min_w(side_w);
+                tools = tools.min_w(side_w);
             }
-            corner = Some(thin.pin(None, Some(top), Some(right), None));
+            corner = Some(tools.pin(None, Some(top), Some(right), None));
         }
         let side = side_open && width - sidebar_width - side_w - 30.0 >= 420.0;
-        // Under the thin island when it is in the corner; the panel's height is what is left.
+        // Under the toolbar when it is in the corner; the panel's height is what is left.
         let side_top = side_top(dock_box.top, caption_height, zoom).max(clear);
         let side_room = height - side_top - 10.0;
         let taken = sidebar_width + if side { side_w + 10.0 } else { 0.0 };
@@ -751,7 +752,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         window = window
             .fill(k.c.page)
             .child(crate::theme::aurora(s, &k, width, height))
-            .child(crate::liquid::page_probe().key("page"));
+            .child(crate::theme::page_probe(s).key("page"));
     }
     if caption_height == 0.0 {
         window = window.child(
@@ -800,7 +801,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     window = window.children(widget::overlays(s, &k));
     let preview_width = (width - 16.0 / zoom).clamp(0.0, 220.0);
     window = window.children(widget::carried(s, &k, preview_width).into_iter().flatten());
-    window = window.children(mail::drag_chip(s, &k, preview_width).into_iter().flatten());
+    if s.bot_carried.is_none() || !island_dock::detached(s, island_dock::BOT) {
+        window = window.children(mail::drag_chip(s, &k, preview_width).into_iter().flatten());
+    }
     if !narrow {
         window = window.child(
             owner_bar(s, &k)
@@ -813,7 +816,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .pin(Some(10.0), None, Some(10.0), Some(8.0))
                 .w(width - 20.0),
         );
-        if s.panel.is_none() && !bot_panel_visible && !stage_alone {
+        if s.panel.is_none() && !on_bots_tab && !stage_alone {
             window = window.child(
                 island_dock::shelf(s, &k, true, 36.0)
                     .absolute(12.0, narrow_shelf_top)
@@ -910,7 +913,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 s,
                 &k,
                 &tr(conversation::CLOSE_THREAD_TITLE),
-                &tr(conversation::CLOSE_THREAD_DETAILS),
+                &conversation::close_thread_details(s),
                 w,
             ) + if s.error.is_some() { 46.0 } else { 0.0 })
             .min(height - 16.0);
@@ -996,19 +999,21 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         let reduced = cx.is_reduced_motion();
         if !menu {
             window = window.child(
-                el().key("modal-shade")
-                    .absolute(0.0, 0.0)
-                    .size(width, height)
-                    .fill(crate::theme::scrim(s, &k))
-                    .backdrop_blur(4.0)
-                    .a11y_hidden()
-                    .transition(motion::overlay_transition(
-                        rune::Transition::opacity(),
-                        false,
-                        reduced,
-                    )),
+                crate::theme::shade(
+                    el().key("modal-shade")
+                        .absolute(0.0, 0.0)
+                        .size(width, height),
+                    s,
+                    &k,
+                )
+                .a11y_hidden()
+                .transition(motion::overlay_transition(
+                    rune::Transition::opacity(),
+                    false,
+                    reduced,
+                )),
             );
-            window = window.child(crate::liquid::page_probe());
+            window = window.child(crate::theme::page_probe(s));
         }
         let sheet_motion = if pinned && !reduced {
             // Native WebView and PDF previews keep their final host rectangle.
@@ -1308,7 +1313,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .origin(0.0, 0.0)
                     .scale(zoom),
             )
-            .child(crate::liquid::page_probe().key("page"))
+            .child(crate::theme::page_probe(s).key("page"))
             .child(windows_chrome::drag())
             .child(window)
             .child(windows_chrome::buttons(s, &k));
@@ -1322,7 +1327,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .origin(0.0, 0.0)
                     .scale(zoom),
             )
-            .child(crate::liquid::page_probe().key("page"))
+            .child(crate::theme::page_probe(s).key("page"))
             .child(window);
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1609,16 +1614,38 @@ pub fn select_field(
     disabled: bool,
     toggle: impl Fn(&mut State) + 'static,
 ) -> El {
-    let field = crate::theme::raise_on(
+    select_trigger(
         k,
         row()
             .key(key)
-            .role("combobox")
             .label(label)
+            .a11y_value(value.to_owned())
+            .w_full(),
+        text(value.to_owned())
+            .font(crate::theme::font(k, 13.0, 400.0))
+            .color(k.c.text_base)
+            .truncate(),
+        open,
+        disabled,
+        toggle,
+    )
+}
+
+fn select_trigger(
+    k: &Kit,
+    field: El,
+    value: El,
+    open: bool,
+    disabled: bool,
+    toggle: impl Fn(&mut State) + 'static,
+) -> El {
+    let field = crate::theme::raise_on(
+        k,
+        field
+            .role("combobox")
             .expanded(open)
             .focusable(!disabled)
             .disabled(disabled)
-            .w_full()
             .h(32.0)
             .pl(10.0)
             .pr(8.0)
@@ -1628,17 +1655,13 @@ pub fn select_field(
         select_fill(k, open),
     )
     .focus_halo(k, crate::theme::radius::MD)
-    // Input.css: hover lifts the key to the solid neutral-25.
     .hover(crate::theme::key_hover(k))
+    .child(value.grow(1.0).min_w(0.0))
     .child(
-        text(value.to_owned())
-            .font(crate::theme::font(k, 13.0, 400.0))
-            .color(k.c.text_base)
-            .max_lines(1)
-            .grow(1.0)
-            .min_w(0.0),
+        rune::icon(&icons::CHEVRON_DOWN, 14.0)
+            .key("chevron")
+            .color(k.c.text_weak),
     )
-    .child(rune::icon(&icons::CHEVRON_DOWN, 14.0).color(k.c.text_weak))
     .on_press(toggle);
     if disabled { field.opacity(0.45) } else { field }
 }
@@ -1656,7 +1679,7 @@ fn select_fill(k: &Kit, open: bool) -> Color {
 
 pub const SELECT_OPEN: &str = "select-sm-open";
 
-/// An open select's list on the menu glass (Menu.tsx), hung under `{key}-trigger`: a scrim that
+/// An open select's list on the menu surface (Menu.tsx), hung under `{key}-trigger`: a scrim that
 /// closes it, then the menu. `current` is ticked; picking one closes it and calls `choose`.
 #[allow(clippy::too_many_arguments)]
 pub fn select_menu(
@@ -1699,6 +1722,12 @@ pub(crate) fn toggle_select(s: &mut State, key: &str) {
     }
 }
 
+/// Give selects about seven rows. Fit to the drawn field even during a panel transition.
+fn fit_select(list: El, anchor: &str, height: f32) -> El {
+    list.h(height.min(240.0))
+        .anchored_fit(anchor, rune::Side::Bottom, rune::Align::Start, 4.0)
+}
+
 /// Any `list` hung as [`select_menu`] hangs its own, for a list whose rows carry more than a
 /// name. Its items close it themselves (`toggle_select`).
 pub(crate) fn hung_menu(
@@ -1724,28 +1753,26 @@ pub(crate) fn hung_menu(
             .child(list.build(k)),
     );
     let anchor = format!("{key}-trigger");
+    let surface = crate::theme::surface(
+        clip_inside(scrolled, [crate::theme::corner(s, 10); 4]),
+        s,
+        k,
+        10,
+    )
+    .key(format!("{key}-content"))
+    .role("menu")
+    .label(label.to_owned())
+    // As wide as its trigger, at most Menu's cap: a long name is cut, not the window.
+    .w(w.max(min_width).min(368.0));
     [
         rune_kit::scrim(format!("{key}-scrim"), close),
-        crate::theme::surface(
-            clip_inside(scrolled, [crate::theme::corner(s, 10); 4]),
-            s,
-            k,
-            10,
-        )
-        .key(format!("{key}-content"))
-        .role("menu")
-        .label(label.to_owned())
-        // As wide as its trigger, at most Menu's cap: a long name is cut, not the window.
-        .w(w.max(min_width).min(368.0))
-        // About seven rows, so a longer list shows it scrolls.
-        .h(h.min(240.0))
-        .anchored_fit(anchor.clone(), rune::Side::Bottom, rune::Align::Start, 4.0)
-        .focus_return(anchor)
-        .modal(true, close),
+        fit_select(surface, &anchor, h)
+            .focus_return(anchor)
+            .modal(true, close),
     ]
 }
 
-/// Select size="sm": a 28pt key whose width defaults to its longest choice.
+/// Select size="sm": a 32pt key whose width defaults to its longest choice.
 /// With `layer` it only mounts the open menu there (the trigger stays in the page).
 #[allow(clippy::too_many_arguments)]
 pub fn select_sm(
@@ -1798,42 +1825,22 @@ pub fn select_sm(
         }
         return el();
     }
-    let field = crate::theme::raise_on(
+    select_trigger(
         k,
         row()
             .key(format!("{key}-trigger"))
-            .role("combobox")
             .label(label)
             .a11y_value(shown.clone())
-            .expanded(open)
-            .focusable(!disabled)
-            .disabled(disabled)
-            .w(width)
-            .h(32.0)
-            .pl(10.0)
-            .pr(8.0)
-            .gap(6.0)
-            .center_y()
-            .radius(crate::theme::radius::MD),
-        select_fill(k, open),
-    )
-    .focus_halo(k, crate::theme::radius::MD)
-    .hover(crate::theme::key_hover(k))
-    .child(
+            .w(width),
         text(shown)
             .key("value")
             .font(face)
             .color(k.c.text_base)
-            .truncate()
-            .grow(1.0),
+            .truncate(),
+        open,
+        disabled,
+        toggle,
     )
-    .child(
-        rune::icon(&icons::CHEVRON_DOWN, 14.0)
-            .key("chevron")
-            .color(k.c.text_weak),
-    )
-    .on_press(toggle);
-    if disabled { field.opacity(0.45) } else { field }
 }
 
 /// TextLink with words only.
@@ -2205,6 +2212,10 @@ fn menu_layer(
         .or(vault_menu)
         .or(team_card_menu)
         .or(s.panel.as_deref())?;
+    let desktop_bots =
+        matches!(panel, "bot-add" | "bot-menu") && island_dock::detached(s, island_dock::BOT);
+    let thread_drawer = panel == conversation::THREAD_MENU && (narrow || !s.chat_side);
+    let thread_select = panel == conversation::THREAD_MENU && !thread_drawer;
     let (list, anchor, label) = match panel {
         menu if switcher_menu == Some(menu) => (
             s.hooks.navigation().team_switcher_menu(s, k)?,
@@ -2264,8 +2275,15 @@ fn menu_layer(
             "速度",
         ),
         conversation::THREAD_MENU => (
-            conversation::thread_menu(s, k)?,
-            Some(panel.to_owned()),
+            conversation::thread_menu(s, k, narrow)?,
+            Some(
+                if thread_drawer {
+                    "chat-side-toggle"
+                } else {
+                    panel
+                }
+                .to_owned(),
+            ),
             "切换对话",
         ),
         conversation::MORE_MENU => (
@@ -2291,11 +2309,11 @@ fn menu_layer(
         conversation::SEND_MENU => (conversation::send_menu(s), None, "发送选项"),
         context_menu::PANEL => (context_menu::menu(s, k)?, None, "菜单"),
         island_dock::MENU => (island_dock::bookmark_menu(s)?, None, "挂件菜单"),
-        space::MENU => (space::item_menu(s)?, space::menu_anchor(s), "菜单"),
-        space::ADD => (space::add_menu(s), Some(space::ADD.to_owned()), "新建"),
+        space::MENU => (space::item_menu(s)?, space::menu_anchor(s, panel), "菜单"),
+        space::ADD => (space::add_menu(s), space::menu_anchor(s, panel), "新建"),
         space::CRUMBS => (
             space::crumbs_menu(s),
-            Some(space::CRUMBS.to_owned()),
+            space::menu_anchor(s, panel),
             "上一级",
         ),
         mail::FOLDERS_MENU => (
@@ -2315,16 +2333,26 @@ fn menu_layer(
         ),
         _ => return None,
     };
+    // Window-local row and header positions have no meaning in the workbench.
+    let anchor = if desktop_bots { None } else { anchor };
     // The control that opened it, which takes focus back when it closes.
     let trigger = match panel {
+        _ if desktop_bots => Some(
+            if narrow {
+                "tab-bots"
+            } else {
+                "sidebar-restore"
+            }
+            .to_owned(),
+        ),
         "bot-add" => Some("new-bot".to_owned()),
         sidebar::OWNER_MENU => Some("settings-entry".to_owned()),
         "composer-tools" => Some("composer-plus".to_owned()),
         bot_details::APPROVAL_MENU
         | "composer-speed"
-        | conversation::THREAD_MENU
         | conversation::MORE_MENU
         | conversation::CONTEXT_MENU => Some(panel.to_owned()),
+        conversation::THREAD_MENU => anchor.clone(),
         conversation::ROOM_MODE_MENU => Some(conversation::ROOM_MODE_PILL.to_owned()),
         conversation::ROOM_SUMMARIZE_MENU => Some(conversation::ROOM_SUMMARIZE_BTN.to_owned()),
         conversation::SEND_MENU => Some(
@@ -2342,8 +2370,7 @@ fn menu_layer(
         "bot-menu" => s.bot_menu.bot.as_ref().map(|id| format!("bot-{id}")),
         "message-tools" => timeline::tools_anchor(s),
         island_dock::MENU => island_dock::menu_trigger(s),
-        space::MENU => space::menu_anchor(s),
-        space::ADD | space::CRUMBS => Some(panel.to_owned()),
+        space::MENU | space::ADD | space::CRUMBS => space::menu_anchor(s, panel),
         mail::FOLDERS_MENU => mail::folders_anchor(s),
         connector_widget::MENU | connector_widget::TEAM_MENU => connector_widget::menu_anchor(s),
         connector_widget::pull::BOT_MENU => connector_widget::pull::bot_menu_anchor(s),
@@ -2374,7 +2401,19 @@ fn menu_layer(
         ) || matches!(hang, menu::Anchor::Point(_)));
     let list = list.sheet(sheet);
     let size = list.size(k);
-    let [left, top, w, h] = if sheet {
+    let [left, top, w, h] = if thread_drawer {
+        let w = chat_side::WIDTH.min((view[0] - 16.0).max(0.0));
+        let top = match hang {
+            menu::Anchor::Rect([_, y, _, h]) => y + h + 6.0,
+            menu::Anchor::Point(_) => 8.0,
+        };
+        let h = (size[1] + chat_side::THREAD_HEADER).min((view[1] - top - 8.0).max(0.0));
+        [view[0] - w - 8.0, top, w, h]
+    } else if thread_select {
+        // Match the field inside the panel and its scroll margins. Rune fits a long list to
+        // the space above or below the field, even while the sidebar is still sliding in.
+        [0.0, 0.0, chat_side::width(s) - 32.0, size[1]]
+    } else if sheet {
         menu::sheet_frame(size, view)
     } else {
         let size = [size[0], menu::room(hang, size, view)];
@@ -2437,8 +2476,14 @@ fn menu_layer(
     } else {
         panels::close
     };
+    let content = scrolled(list);
+    let content = if thread_drawer {
+        chat_side::thread_drawer(s, k, content)
+    } else {
+        content
+    };
     let mut surface = crate::theme::surface(
-        clip_inside(scrolled(list), [crate::theme::corner(s, 10); 4]),
+        clip_inside(content, [crate::theme::corner(s, 10); 4]),
         s,
         k,
         10,
@@ -2446,15 +2491,38 @@ fn menu_layer(
     .key("workbench-menu")
     .role("menu")
     .label(tr(label))
-    .absolute(left, top)
-    .size(w, h)
-    .transition(if sheet {
+    .w(w)
+    .transition(if thread_drawer {
+        motion::overlay_transition(
+            rune::Transition::offset(24.0, 0.0).combined(rune::Transition::opacity()),
+            true,
+            reduced,
+        )
+    } else if sheet {
         sheet_motion()
     } else {
         motion::anchored_overlay(s, panel, [left, top, w, h], reduced, true, origin)
     });
+    surface = if thread_select {
+        fit_select(surface, conversation::THREAD_MENU, h)
+    } else {
+        surface.h(h).absolute(left, top)
+    };
     if let Some(trigger) = trigger {
         surface = surface.focus_return(trigger);
+    }
+    if panel == conversation::THREAD_MENU
+        && s.thread_tools
+            .as_ref()
+            .is_some_and(|tools| tools.rename.is_none())
+    {
+        surface = surface.on_key(|s: &mut State, event, _| {
+            if matches!(event.key, rune::Key::Left | rune::Key::Escape) {
+                s.thread_tools = None;
+                return true;
+            }
+            false
+        });
     }
     if panel == "bot-menu" {
         // SubMenu: → on its row opens it.

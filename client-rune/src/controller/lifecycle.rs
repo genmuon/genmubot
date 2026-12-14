@@ -2,7 +2,7 @@
 //! prevent explicit Quit or keep a phone waiting on a suspended tunnel.
 use genmubot_client_core::{Server, State};
 use std::sync::{
-    Arc, Mutex,
+    Arc, Condvar, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -12,6 +12,7 @@ struct Inner {
     /// The window moved to another account; this one's backend runs on.
     released: AtomicBool,
     server: Mutex<Option<Arc<Server>>>,
+    server_taken: Condvar,
     /// A verified hot-updated backend the worker switches to once nothing runs.
     hot: Mutex<Option<std::path::PathBuf>>,
     /// A full update waits to install; the worker retires the backend once nothing runs.
@@ -22,8 +23,7 @@ struct Inner {
     paying: AtomicBool,
 }
 
-/// Clone one into the worker and retain one in Bridge. After Rune's run returns,
-/// Bridge sends Quit, calls stop(), then joins its retained worker JoinHandle.
+/// Clone one into the worker and retain one in Bridge. Only explicit Quit stops the child.
 /// `stop` can wait for the core's bounded graceful child shutdown; do not call it
 /// from an ordinary close-window handler, where the worker must keep running.
 #[derive(Clone, Default)]
@@ -161,16 +161,32 @@ impl Control {
         }
     }
 
+    pub(super) fn request_quit(&self) {
+        self.inner.quitting.store(true, Ordering::Release);
+    }
+
+    /// A responsive worker saves the final preferences and takes the child itself.
+    /// A stuck request must still be interrupted by the UI's call to stop.
+    pub(super) fn wait_for_flush(&self) {
+        let server = self.inner.server.lock().unwrap_or_else(|e| e.into_inner());
+        drop(self.inner.server_taken.wait_timeout_while(
+            server,
+            std::time::Duration::from_millis(500),
+            |server| server.is_some(),
+        ));
+    }
+
     /// Stop only the installed child. Idempotent, and safe before install or while
     /// a blocking API call owns another Arc to the same Server.
     pub(super) fn stop(&self) {
-        self.inner.quitting.store(true, Ordering::Release);
+        self.request_quit();
         let server = self
             .inner
             .server
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take();
+        self.inner.server_taken.notify_all();
         if let Some(server) = server {
             server.quit();
         }
@@ -320,6 +336,33 @@ mod tests {
             bridge.release().unwrap().join().unwrap();
             assert!(control_free_alive(&fixture));
         }
+    }
+
+    #[test]
+    fn quit_still_interrupts_a_worker_blocked_on_the_owned_child() {
+        let fixture = Fixture::new();
+        let server = fixture.server.clone();
+        let (ready, waiting) = std::sync::mpsc::channel();
+        let mut bridge = super::super::spawn(
+            None,
+            move |_, _, control, _| {
+                control.install(server).unwrap();
+                ready.send(()).unwrap();
+                // Emulate a request that only returns once its backend is stopped.
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while control.inner.server.lock().unwrap().is_some() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            },
+            || {},
+        )
+        .unwrap();
+        waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+        bridge.preferences_loaded = true;
+        let start = Instant::now();
+        drop(bridge);
+        assert!(start.elapsed() < Duration::from_secs(4));
+        fixture.assert_stopped();
     }
 
     #[test]

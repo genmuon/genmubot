@@ -4056,7 +4056,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
     if look_phase {
         root = root
             .child(crate::theme::aurora(s, k, window_width, window_height))
-            .child(crate::liquid::page_probe().key("page"));
+            .child(crate::theme::page_probe(s).key("page"));
     }
     root = root.child(crate::view::parts::bare_scrollbar(
         k,
@@ -4090,7 +4090,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
         );
     }
     if !look_phase {
-        root = root.child(crate::liquid::page_probe().key("page"));
+        root = root.child(crate::theme::page_probe(s).key("page"));
     }
     if look_phase {
         let colour_layer = crate::view::panels::appearance::colour_card(s, k);

@@ -363,25 +363,31 @@ fn pane(s: &State, k: &Kit, widget: Option<&str>) -> El {
             move |s| super::island_dock::open_delete(s, &id),
         )
     }))
-    .child(icon_button(
-        close_key,
-        tr(if widget.is_some() {
-            "最小化"
+    .child(
+        if widget.is_some_and(|id| super::island_dock::detached(s, id)) {
+            super::island_dock::shrink_key(k, close_key)
         } else {
-            "关闭面板"
-        }),
-        if widget.is_some() {
-            &icons::MINIMIZE2
-        } else {
-            &icons::X
+            icon_button(
+                close_key,
+                tr(if widget.is_some() {
+                    "最小化"
+                } else {
+                    "关闭面板"
+                }),
+                if widget.is_some() {
+                    &icons::MINIMIZE2
+                } else {
+                    &icons::X
+                },
+                if widget.is_some() { key_size } else { 28.0 },
+                k,
+                move |s| match widget_id.as_deref() {
+                    Some(id) => super::island_dock::minimize(s, id),
+                    None => close(s),
+                },
+            )
         },
-        if widget.is_some() { key_size } else { 28.0 },
-        k,
-        move |s| match widget_id.as_deref() {
-            Some(id) => super::island_dock::minimize(s, id),
-            None => close(s),
-        },
-    ));
+    );
     let header = match widget {
         Some(id) => super::island_dock::drag_header(s, header, id),
         None => super::reader::head(k, header),
@@ -512,18 +518,19 @@ pub(super) fn link_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
     let w = 400.0_f32.min(view[0] - 32.0);
     let h = super::confirm_dialog::height(s, k, &title, &leads, w).min(view[1] - 32.0);
     let (left, top) = ((view[0] - w) * 0.5, (view[1] - h) * 0.5);
-    let shade = el()
-        .key("content-link-shade")
-        .absolute(0.0, 0.0)
-        .size(view[0], view[1])
-        .fill(crate::theme::scrim(s, k))
-        .backdrop_blur(4.0)
-        .a11y_hidden()
-        .transition(super::motion::overlay_transition(
-            rune::Transition::opacity(),
-            false,
-            reduced,
-        ));
+    let shade = crate::theme::shade(
+        el().key("content-link-shade")
+            .absolute(0.0, 0.0)
+            .size(view[0], view[1]),
+        s,
+        k,
+    )
+    .a11y_hidden()
+    .transition(super::motion::overlay_transition(
+        rune::Transition::opacity(),
+        false,
+        reduced,
+    ));
     let sheet = crate::theme::surface(super::clip_inside(dialog, [radius; 4]), s, k, 13)
         .corners([radius; 4])
         .key("content-link-confirmation")
@@ -542,7 +549,7 @@ pub(super) fn link_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
         .modal(true, move |s: &mut State| {
             take_link(s, dismiss.as_deref());
         });
-    vec![shade, crate::liquid::page_probe(), sheet]
+    vec![shade, crate::theme::page_probe(s), sheet]
 }
 
 /// True when any modal, overlay, or delete confirmation sits above the Mail WebView slot so

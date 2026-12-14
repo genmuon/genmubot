@@ -1,4 +1,5 @@
 //! Floating Bot panel and the independent owner bar.
+use super::island_dock::BOT;
 use super::*;
 use crate::model::BotStatus;
 use std::rc::Rc;
@@ -358,12 +359,32 @@ enum Contact {
     Hidden(usize),
     /// A waiting approval (its place in `State::waiting`) and whether its Bot's row is above it.
     Card(usize, bool),
-    /// Desktop cross-bot waiting approvals quick tray (indices into `State::waiting`).
+    /// Links to conversations with pending questions or approvals.
     WaitingTray(Vec<usize>),
 }
 
-/// The sidebar group key that collapses the desktop waiting approvals tray.
+/// The group key for the collapsible inbox in the Bot list.
 const WAITING_TRAY_GROUP: &str = "waiting-approvals-tray";
+
+fn waiting_home(action: &Value) -> &str {
+    action["home"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .or_else(|| action["bot_id"].as_str())
+        .unwrap_or_default()
+}
+
+pub(super) fn needs_decision(action: &Value) -> bool {
+    action["can_decide"] != false
+        && action["status"].as_str().is_none_or(|st| st == "pending")
+        && !super::timeline::approvals::is_expired(action)
+}
+
+fn action_pending(action: &Value) -> bool {
+    needs_decision(action)
+        && action["id"].as_str().is_some_and(|id| !id.is_empty())
+        && !waiting_home(action).is_empty()
+}
 
 /// Some reviewers can decide an approval here but cannot open its author's private thread.
 fn approval_outside_chat(s: &State, action: &Value) -> bool {
@@ -376,6 +397,7 @@ fn approval_outside_chat(s: &State, action: &Value) -> bool {
 }
 
 pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
+    let desktop = island_dock::detached(s, BOT);
     let (mut bots, mut pinned, mut asleep, mut hidden) = (vec![], vec![], vec![], vec![]);
     for (i, bot) in s.bots.iter().enumerate() {
         if bot["hidden"] == true {
@@ -408,31 +430,30 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
     let mut contacts_rows = Vec::new();
     // A phone decides where it lands: each waiting approval sits under the Bot whose row leads
     // to it. If its Bot is elsewhere in the list, the card comes first and names the Bot.
-    let home = |n: usize| s.waiting[n]["home"].as_str().unwrap_or("");
+    let home = |n: usize| waiting_home(&s.waiting[n]);
     let rowed = |n: usize| waiting.iter().any(|i| s.bots[*i]["id"] == home(n));
-    let elsewhere = |n: &usize| approval_outside_chat(s, &s.waiting[*n]);
-    let cards: Vec<usize> = (0..s.waiting.len())
-        .filter(|n| narrow || elsewhere(n))
-        .collect();
-    let tray_items: Vec<usize> = if narrow {
-        Vec::new()
-    } else {
-        (0..s.waiting.len())
-            .filter(|n| {
-                let action = &s.waiting[*n];
-                let target_home = home(*n);
-                !elsewhere(n)
-                    && action["connector"] != "question"
-                    && action["status"].as_str().is_none_or(|st| st == "pending")
-                    && action["id"].as_str().is_some_and(|id| !id.is_empty())
-                    && !target_home.is_empty()
-                    && !s
-                        .bots
-                        .iter()
-                        .any(|b| b["id"] == target_home && b["hidden"] == true)
+    let mut cards = Vec::new();
+    let mut tray_items = Vec::new();
+    for (i, action) in s.waiting.iter().enumerate() {
+        if !action_pending(action) {
+            continue;
+        }
+        let outside = approval_outside_chat(s, action);
+        // A reviewer with no access to the conversation still needs the standalone approval.
+        // A question is only ever answered in its source conversation.
+        if (narrow || outside) && action["connector"] != "question" {
+            cards.push(i);
+        } else if !outside
+            && s.bots.iter().any(|b| {
+                b["id"] == home(i)
+                    && b["hidden"] != true
+                    && b["deleted"] != true
+                    && !super::quota::sleeping(s, home(i))
             })
-            .collect()
-    };
+        {
+            tray_items.push(i);
+        }
+    }
     if !waiting.is_empty() || !cards.is_empty() || !tray_items.is_empty() {
         contacts_rows.push(Contact::Heading("waiting".into(), tr("需要你")));
         if !tray_items.is_empty() {
@@ -625,13 +646,18 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
                 &icons::SEARCH,
                 32.0,
                 k,
-                State::open_search,
+                |s| {
+                    island_dock::show_workbench(s, BOT);
+                    s.open_search();
+                },
             )
             .size(32.0, 32.0),
         );
     s.motion.mark_mounted_anchor("new-bot");
     let head = head.child(
         icon_button("new-bot", tr("新建"), &icons::PLUS, 32.0, k, |s| {
+            island_dock::show_workbench(s, BOT);
+            s.menu_at = None;
             open_panel(s, "bot-add", None)
         })
         .size(32.0, 32.0)
@@ -639,6 +665,8 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
     );
     let head = if narrow {
         head
+    } else if desktop {
+        head.child(island_dock::shrink_key(k, "sidebar-minimize").size(32.0, 32.0))
     } else {
         head.child(
             icon_button(
@@ -647,22 +675,17 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
                 &icons::MINIMIZE2,
                 32.0,
                 k,
-                |s| super::island_dock::minimize(s, super::island_dock::BOT),
+                |s| island_dock::minimize(s, BOT),
             )
             .size(32.0, 32.0)
             .label(tr("最小化 Bot 面板")),
         )
     };
-    let mut bot_panel =
-        col()
-            .key("bot-panel")
-            .grow(1.0)
-            .min_h(0.0)
-            .child(super::island_dock::drag_header(
-                s,
-                head,
-                super::island_dock::BOT,
-            ));
+    let mut bot_panel = col()
+        .key("bot-panel")
+        .grow(1.0)
+        .min_h(0.0)
+        .child(island_dock::drag_header(s, head, BOT));
     if narrow
         && s.selected.is_none()
         && let Some(error) = &s.error
@@ -675,7 +698,7 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
         );
     }
     let bot_panel = bot_panel.children(guest_banner(s, k)).child(contacts);
-    let bot_panel = if narrow {
+    let bot_panel = if narrow || desktop {
         bot_panel
     } else {
         crate::theme::surface(bot_panel, s, k, 1)
@@ -684,7 +707,7 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
         .key("sidebar")
         .h_full()
         .min_h(0.0)
-        .min_w(if narrow { 0.0 } else { 230.0 })
+        .min_w(if narrow || desktop { 0.0 } else { 230.0 })
         .child(bot_panel);
     if empty {
         // The empty state with its one action.
@@ -692,7 +715,10 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
             col().w_full().padding(8.0).child(
                 empty_state(s, k, &panels::icons::BOT, &tr("还没有 Bot"), true).child(
                     crate::theme::Button::new(tr("创建新 Bot"))
-                        .on_press(open_new_bot)
+                        .on_press(|s: &mut State| {
+                            island_dock::show_workbench(s, BOT);
+                            open_new_bot(s);
+                        })
                         .build(k)
                         .key("sidebar-empty-new")
                         .mt(4.0),
@@ -752,6 +778,7 @@ fn guest_banner(s: &State, k: &Kit) -> Option<El> {
                     "回到自己的工作台",
                     s.busy,
                     |s| {
+                        island_dock::show_workbench(s, BOT);
                         let hooks = std::sync::Arc::clone(&s.hooks);
                         hooks.navigation().open_handed_workbench(s, None);
                     },
@@ -831,13 +858,10 @@ fn contact_row(s: &State, k: &Kit, narrow: bool, width: f32, contact: &Contact) 
             k,
             "沉睡",
             (super::quota::can_choose(s)).then(|| {
-                super::panels::small_action(
-                    k,
-                    "quota-choose",
-                    "选择保留",
-                    s.busy,
-                    super::quota::open_keep,
-                )
+                super::panels::small_action(k, "quota-choose", "选择保留", s.busy, |s| {
+                    island_dock::show_workbench(s, BOT);
+                    super::quota::open_keep(s);
+                })
             }),
         )
         .h(24.0)
@@ -920,10 +944,20 @@ fn contact_row(s: &State, k: &Kit, narrow: bool, width: f32, contact: &Contact) 
     }
 }
 
-pub(crate) fn tray_action_summary(s: &State, action: &Value) -> String {
+pub(super) fn tray_action_summary(s: &State, action: &Value) -> String {
     let connector = action["connector"].as_str().unwrap_or("");
     let request = &action["request"];
     let path = request["path"].as_str().unwrap_or("");
+    if connector == "question" {
+        let first = &request["body"]["questions"][0];
+        if first["secret"] == true {
+            return tr("安全输入");
+        }
+        return first["question"]
+            .as_str()
+            .filter(|q| !q.trim().is_empty())
+            .map_or_else(|| tr("向你提问"), str::to_owned);
+    }
     if connector == "permission" {
         let tool = path.trim_start_matches('/');
         return genmubot_client_core::i18n::t("Bot 想用 {0}", &[tool]);
@@ -1000,7 +1034,15 @@ pub(crate) fn batch_approve_eligible(action: &Value) -> bool {
 fn waiting_tray(s: &State, k: &Kit, indices: &[usize]) -> El {
     let open = !s.folded_groups.contains(WAITING_TRAY_GROUP);
     let count = indices.len();
-    let title = genmubot_client_core::i18n::t("待审批 ({0})", &[&count.to_string()]);
+    let title = if indices.iter().any(|&i| {
+        s.waiting
+            .get(i)
+            .is_some_and(|action| action["connector"] == "question")
+    }) {
+        genmubot_client_core::i18n::t("{0} 项等你处理", &[&count.to_string()])
+    } else {
+        genmubot_client_core::i18n::t("待审批 ({0})", &[&count.to_string()])
+    };
     let header = row()
         .key("waiting-tray-toggle")
         .role("button")
@@ -1043,12 +1085,7 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize]) -> El {
         };
         let id = action["id"].as_str().unwrap_or("").to_owned();
         let payload_hash = action["payload_hash"].as_str().unwrap_or("").to_owned();
-        let home = action["home"]
-            .as_str()
-            .filter(|h| !h.is_empty())
-            .or_else(|| action["bot_id"].as_str())
-            .unwrap_or("")
-            .to_owned();
+        let home = waiting_home(action).to_owned();
         let action_bot = action["bot_id"]
             .as_str()
             .filter(|b| !b.is_empty())
@@ -1058,17 +1095,13 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize]) -> El {
             .iter()
             .any(|b| b["id"] == action_bot && b["team"].is_object())
             .then(|| action_bot.to_owned());
-        if action["can_decide"] != false
-            && !id.is_empty()
-            && !payload_hash.is_empty()
-            && action["connector"] != "question"
-        {
+        if !payload_hash.is_empty() && action["connector"] != "question" {
             let item = crate::model::BatchActionItem {
                 id: id.clone(),
                 payload_hash,
                 bot: team_bot,
             };
-            if batch_approve_eligible(action) && !super::timeline::approvals::is_expired(action) {
+            if batch_approve_eligible(action) {
                 decidable_approve_items.push(item.clone());
             }
             decidable_reject_items.push(item);
@@ -1113,7 +1146,21 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize]) -> El {
                         .max_lines(1),
                 )
                 .on_press(move |s: &mut State| {
-                    s.select_bot_and_thread(&home, thread.as_deref().filter(|t| !t.is_empty()));
+                    reveal_chat(s);
+                    // A click in the chat already open should scroll to the actual question
+                    // or approval, even when the reader is looking at older messages.
+                    if s.selected.as_deref() == Some(home.as_str())
+                        && s.thread == thread
+                        && let Some(entry_id) = s
+                            .messages
+                            .iter()
+                            .find(|m| m["action"]["id"] == id)
+                            .and_then(crate::model::message_entry_id)
+                    {
+                        super::chat_side::jump_to_waiting(s, &home, entry_id);
+                    } else {
+                        s.select_bot_and_thread(&home, thread.as_deref());
+                    }
                 }),
         );
     }
@@ -1309,16 +1356,10 @@ fn pinned_grid(s: &State, k: &Kit, width: f32, pinned: &[usize]) -> Option<El> {
                                 .max_lines(1)
                                 .max_w(74.0),
                         )
-                        .children(unread_dot(bot, k)),
+                        .children(unread_dot(bot["unread"] == true, k)),
                 )
-                .on_press(move |s: &mut State| {
-                    s.panel = None;
-                    select_status_bot(s, &id);
-                })
-                .on_secondary_press(move |s: &mut State, p, _| {
-                    super::bot_menu::open(s, &menu_id);
-                    s.menu_at = Some([p.x, p.y]);
-                });
+                .on_press(move |s: &mut State| open_row(s, &id))
+                .on_secondary_press(move |s: &mut State, p, _| row_menu(s, &menu_id, p));
             // A chosen tile stands on `theme::chosen` like a chosen list row, which also marks
             // it in solid mode, where the accent ink is the text ink.
             grid = grid.child(if chosen {
@@ -1536,27 +1577,43 @@ pub(super) fn bot_status(bot: &Value) -> Option<BotStatus> {
     }
 }
 
+/// Returning from a desktop list must work even when the same chat is already selected.
+pub(super) fn reveal_chat(s: &mut State) {
+    if island_dock::detached(s, BOT) {
+        island_dock::show_workbench(s, BOT);
+        if s.stage.open.is_some() {
+            super::stage::close(s);
+        }
+    }
+    s.panel = None;
+}
+
+fn open_row(s: &mut State, id: &str) {
+    reveal_chat(s);
+    select_status_bot(s, id);
+}
+
+fn row_menu(s: &mut State, id: &str, at: rune::PointerPress) {
+    super::bot_menu::open(s, id);
+    if s.panel.as_deref() == Some("bot-menu") && s.bot_menu.bot.as_deref() == Some(id) {
+        island_dock::show_workbench(s, BOT);
+        s.menu_at = (!island_dock::detached(s, BOT)).then_some([at.x, at.y]);
+    }
+}
+
 /// Follow only thread IDs visible to the reader. An absent destination keeps the last open tab.
-pub(super) fn select_status_bot(s: &mut State, id: &str) {
+pub(crate) fn select_status_bot(s: &mut State, id: &str) {
     let Some(bot) = s.bots.iter().find(|bot| bot["id"] == id) else {
         return;
     };
     let tab = match bot_status(bot) {
         Some(BotStatus::Waiting) => s
-            .waiting_questions
+            .waiting
             .iter()
-            .chain(&s.waiting)
             .find(|action| {
-                let home = action["home"]
-                    .as_str()
-                    .filter(|home| !home.is_empty())
-                    .or_else(|| action["bot_id"].as_str());
-                home == Some(id)
+                waiting_home(action) == id
+                    && action_pending(action)
                     && !approval_outside_chat(s, action)
-                    && action["can_decide"] != false
-                    && action["status"]
-                        .as_str()
-                        .is_none_or(|status| status == "pending")
             })
             .map(|action| action["thread"].as_str().map(str::to_owned)),
         Some(BotStatus::Failed) => bot
@@ -1645,15 +1702,9 @@ fn bot_row(s: &State, bot: &Value, k: &Kit, draggable: bool) -> El {
                         .max_lines(1),
                 ),
         )
-        .on_press(move |s: &mut State| {
-            s.panel = None;
-            select_status_bot(s, &id);
-        })
-        .on_secondary_press(move |s: &mut State, p, _| {
-            super::bot_menu::open(s, &menu_id);
-            s.menu_at = Some([p.x, p.y]);
-        })
-        .children(unread_dot(bot, k))
+        .on_press(move |s: &mut State| open_row(s, &id))
+        .on_secondary_press(move |s: &mut State, p, _| row_menu(s, &menu_id, p))
+        .children(unread_dot(bot["unread"] == true, k))
         .children(pending_badge(bot, k));
     // A phone's finger scrolls the list; it moves a Bot from the Bot's menu.
     if draggable && !bot["team"].is_object() {
@@ -1692,11 +1743,11 @@ fn sleeping_row(s: &State, bot: &Value, k: &Kit) -> El {
                         .max_lines(1),
                 ),
         )
-        .on_press(super::quota::open_upgrade)
-        .on_secondary_press(move |s: &mut State, p, _| {
-            super::bot_menu::open(s, &id);
-            s.menu_at = Some([p.x, p.y]);
+        .on_press(|s: &mut State| {
+            island_dock::show_workbench(s, BOT);
+            super::quota::open_upgrade(s);
         })
+        .on_secondary_press(move |s: &mut State, p, _| row_menu(s, &id, p))
 }
 
 fn hidden_group_row(s: &State, count: usize, k: &Kit) -> El {
@@ -1783,6 +1834,7 @@ fn hidden_row(s: &State, bot: &Value, k: &Kit) -> El {
                     if open_id.is_empty() {
                         return;
                     }
+                    reveal_chat(s);
                     if super::quota::sleeping(s, &open_id) {
                         super::quota::open_upgrade(s);
                     } else {
@@ -1793,40 +1845,79 @@ fn hidden_row(s: &State, bot: &Value, k: &Kit) -> El {
         .child(restore_btn)
 }
 
-pub(super) fn unread_dot(bot: &Value, k: &Kit) -> Option<El> {
-    (bot["unread"] == true).then(|| super::badge::dot(tr("未读"), k))
+fn unread_dot(unread: bool, k: &Kit) -> Option<El> {
+    unread.then(|| super::badge::dot(tr("未读"), k))
 }
 
 fn pending_count(bot: &Value) -> u64 {
     bot["pending_actions"].as_u64().unwrap_or(0)
 }
 
-pub(super) fn pending_badge(bot: &Value, k: &Kit) -> Option<El> {
+fn pending_badge(bot: &Value, k: &Kit) -> Option<El> {
     approval_badge(pending_count(bot), k)
 }
 
-fn approval_badge(count: u64, k: &Kit) -> Option<El> {
+pub(super) fn approval_badge(count: u64, k: &Kit) -> Option<El> {
     (count > 0).then(|| {
         super::badge::badge(count.to_string(), super::badge::Tone::Iris, k).label(
-            genmubot_client_core::i18n::t("{0} 个操作等你批准", &[&count.to_string()]),
+            genmubot_client_core::i18n::t("{0} 项等你处理", &[&count.to_string()]),
         )
     })
 }
 
-/// Whether any awake Bot has news, and how many approvals wait: what the Bot list's own
-/// bookmark and tab carry while the list is out of sight. Sleeping Bots cannot be opened, so
-/// they add nothing.
-pub(super) fn news(s: &State) -> Value {
-    let awake = || {
-        s.bots.iter().filter(|b| {
-            b["id"]
+/// The same live Bot rows feed the tab, bookmark and detached window.
+#[derive(Default)]
+struct News {
+    unread: bool,
+    pending: u64,
+    working: bool,
+}
+
+fn news(s: &State) -> News {
+    let mut news = News::default();
+    for bot in &s.bots {
+        if bot["sleeping"] == true
+            || bot["id"]
                 .as_str()
-                .is_none_or(|id| !super::quota::sleeping(s, id))
-        })
-    };
-    serde_json::json!({
-        "unread": awake().any(|b| b["unread"] == true),
-        "pending_actions": awake().filter_map(|b| b["pending_actions"].as_u64()).sum::<u64>(),
+                .is_some_and(|id| super::quota::sleeping(s, id))
+        {
+            continue;
+        }
+        news.unread |= bot["unread"] == true;
+        news.pending += pending_count(bot);
+        news.working |= busy(bot);
+    }
+    news
+}
+
+pub(super) fn news_dot(s: &State, k: &Kit) -> Option<El> {
+    let news = news(s);
+    if news.pending > 0 {
+        let label = genmubot_client_core::i18n::t("{0} 项等你处理", &[&news.pending.to_string()]);
+        Some(super::badge::dot(label, k))
+    } else {
+        unread_dot(news.unread, k)
+    }
+}
+
+pub(super) fn news_marks(s: &State, k: &Kit, island: bool) -> Option<El> {
+    let news = news(s);
+    let working = island && news.working;
+    (working || news.unread || news.pending > 0).then(|| {
+        row()
+            .center_y()
+            .min_w(0.0)
+            .gap(6.0)
+            .children(working.then(|| {
+                text(tr("工作中"))
+                    .key("bots-working")
+                    .font(font(k, 12.0, 500.0))
+                    .color(k.c.text_muted)
+                    .min_w(0.0)
+                    .truncate()
+            }))
+            .children(unread_dot(news.unread, k))
+            .children(approval_badge(news.pending, k))
     })
 }
 
@@ -1838,7 +1929,7 @@ const TAB: f32 = 48.0;
 /// the owner's own pages, each one tap from anywhere.
 pub(super) fn tab_bar(s: &State, k: &Kit) -> El {
     let company = super::stage::shows(s, super::stage::COMPANY);
-    let bots = !company && super::island_dock::is_shown(s, super::island_dock::BOT);
+    let bots = !company && island_dock::on_bots_tab(s);
     let news = news(s);
     let mut bar = row()
         .key("tab-bar")
@@ -1855,7 +1946,7 @@ pub(super) fn tab_bar(s: &State, k: &Kit) -> El {
             &panels::icons::BOT,
             bots,
             // Approvals outrank plain news: one mark, the more urgent one.
-            pending_badge(&news, k).or_else(|| unread_dot(&news, k)),
+            approval_badge(news.pending, k).or_else(|| unread_dot(news.unread, k)),
             |s| {
                 super::stage::close(s);
                 super::island_dock::show_bots(s)
@@ -2204,6 +2295,77 @@ mod tests {
         s.select_thread(Some("active".into()));
         select_status_bot(&mut s, "beta");
         assert_eq!(s.thread.as_deref(), Some("active"));
+    }
+
+    #[test]
+    fn questions_link_to_their_own_threads_and_never_join_batch_decisions() {
+        let mut s = waiting_state();
+        s.bots[1]["pinned"] = true.into();
+        s.bots.push(json!({"id":"hidden","hidden":true}));
+        let ask = |id: &str, home: &str, thread: &str| {
+            json!({
+                "id":id, "payload_hash":"hash", "status":"pending","home":home, "thread":thread,
+                "connector":"question", "request":{"body":{"questions":[{"question":id}]}}
+            })
+        };
+        let mut secret = ask("secret", "beta", "other");
+        secret["request"]["body"]["questions"][0] =
+            json!({"question":"private prompt","secret":"token"});
+        let mut denied = ask("denied", "beta", "forbidden");
+        denied["can_decide"] = false.into();
+        let mut expired = ask("expired", "beta", "stale");
+        expired["expires_at"] = 1.into();
+        let mut read_only = s.waiting[1].clone();
+        read_only["can_decide"] = false.into();
+        let response = json!({
+            "questions": [ask("first", "beta", "design"), secret, denied, expired, ask("gone", "hidden", "other")],
+            "actions": [s.waiting[0], read_only],
+        });
+        assert!(crate::controller::apply_panel(
+            &mut s,
+            crate::model::WAITING.into(),
+            Ok(response)
+        ));
+        let mut rt = Runtime::new(
+            s,
+            |s, _| {
+                sidebar(s, &crate::theme::kit(false), false, 280.0)
+                    .w_full()
+                    .h_full()
+            },
+            (280.0, 740.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("waiting-tray-item-first").is_some());
+        assert!(rt.find("waiting-tray-item-secret").is_some());
+        assert!(rt.find("waiting-tray-item-a1").is_some());
+        for id in ["a2", "denied", "gone", "expired"] {
+            assert!(rt.find(&format!("waiting-tray-item-{id}")).is_none());
+        }
+        assert!(rt.elements().iter().all(|el| {
+            !el.text.as_deref().unwrap_or("").contains("private prompt")
+                && !el.label.as_deref().unwrap_or("").contains("private prompt")
+        }));
+        assert!(rt.find("waiting-batch-approve").is_none());
+        assert!(rt.find("waiting-batch-reject").is_none());
+        tap(&mut rt, "waiting-tray-item-first");
+        assert_eq!(rt.state.selected.as_deref(), Some("beta"));
+        assert_eq!(rt.state.thread.as_deref(), Some("design"));
+        rt.update(|s, _| {
+            s.fixture = true;
+            s.messages = vec![
+                json!({"entry":42,"role":"question","action":{"id":"first","status":"pending"}}),
+            ];
+        });
+        rt.frame(0.);
+        tap(&mut rt, "waiting-tray-item-first");
+        assert_eq!(
+            rt.state.search.location.as_ref().map(|loc| loc.entry_id),
+            Some(42)
+        );
+        tap(&mut rt, "waiting-tray-item-secret");
+        assert_eq!(rt.state.thread.as_deref(), Some("other"));
     }
 
     #[test]
