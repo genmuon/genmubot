@@ -125,7 +125,12 @@ pub(crate) const FLOW_PALETTES: [FlowPalette; 4] = [
     },
 ];
 
-/// A Flow button colour never selects or suppresses a glass colour.
+/// The old custom choice took its accent from the glass, too.
+pub(crate) fn follows_glass(s: &crate::model::State) -> bool {
+    matches!(s.flow_palette.as_str(), "theme" | "custom")
+}
+
+/// The fixed palette also supplies the fallback when Follow theme has no tint.
 pub(crate) fn button_palette(s: &crate::model::State) -> &'static FlowPalette {
     FLOW_PALETTES
         .iter()
@@ -286,7 +291,16 @@ pub fn chosen_fill(k: &Kit) -> Color {
     if is_solid(k) {
         return k.c.text_base.alpha(if k.dark { 0.16 } else { 0.10 });
     }
-    k.c.bg_accent.alpha(0.24)
+    k.c.bg_accent.alpha(selection_alpha(k.dark, k.c.bg_accent))
+}
+
+// Keep the usual 24% wash, tapering to 8% for white on a dark surface.
+fn selection_alpha(dark: bool, colour: Color) -> f32 {
+    if dark {
+        0.24 / (3.0 * colour.luminance()).max(1.0)
+    } else {
+        0.24
+    }
 }
 
 /// A selected glass row needs the label ink even on a tinted sheet.
@@ -900,7 +914,7 @@ pub fn primary_fill(k: &Kit) -> Color {
     if base != k.c.bg_accent || is_clay(k) {
         return base;
     }
-    let shade = if base.luminance() < 0.33 {
+    let shade = if base.luminance() < 0.33 && k.c.submit_fg != Color::BLACK {
         Color::BLACK
     } else {
         Color::WHITE
@@ -910,7 +924,7 @@ pub fn primary_fill(k: &Kit) -> Color {
 
 /// Tint the glint to keep the label legible when hover and highlight overlap.
 pub(crate) fn action_highlight(k: &Kit) -> Color {
-    let tint = if !k.dark && k.c.bg_icon_button_contrast != k.c.bg_accent {
+    let tint = if k.c.submit_fg == Color::WHITE && !is_clay(k) {
         k.c.submit_highlight
     } else {
         Color::WHITE
@@ -1027,6 +1041,37 @@ fn accent(k: &mut Kit, color: Color, ink: Color, on_color: Color) {
     k.c.border_active = k.c.border_focus;
     k.c.knob_on = on_color;
     k.c.std_icon_invert = on_color;
+}
+
+/// Follow the first glass swatch, including custom hex values. The second swatch
+/// contributes to the moving light only.
+fn follow_glass(k: &mut Kit, colour: Color, surface: Color) {
+    let foreground = if contrast(Color::BLACK, colour) > contrast(Color::WHITE, colour) {
+        Color::BLACK
+    } else {
+        Color::WHITE
+    };
+    let ink = if k.dark { Color::WHITE } else { Color::BLACK };
+    let background = if contrast(ink, surface) < contrast(ink, k.c.page) {
+        surface
+    } else {
+        k.c.page
+    };
+    let amount = selection_alpha(k.dark, colour);
+    let selected = if k.dark {
+        background.mix(colour, amount)
+    } else {
+        mix_srgb(background, colour, amount)
+    };
+    let label = mix_for_contrast(colour, ink, 0.0, 4.55, background, selected);
+    accent(k, colour, label, foreground);
+    if contrast(colour, background) < 3.0 {
+        k.c.border_focus = label;
+        k.c.border_active = label;
+    }
+    k.c.submit_highlight = mix_oklab(colour, Color::WHITE, 0.28).alpha(k.c.submit_highlight.a);
+    k.c.hover = colour.alpha(0.09);
+    k.c.pressed = colour.alpha(0.15);
 }
 
 fn contrast(first: Color, second: Color) -> f32 {
@@ -1379,7 +1424,7 @@ pub fn with_system(s: &crate::model::State, system_dark: bool) -> Kit {
         k.c.hover = c(ink).alpha(0.08);
         k.c.pressed = c(ink).alpha(0.14);
     } else if s.glass_mode != "solid" {
-        // Glass tints the page and its ordinary ink. Controls keep their own colour.
+        // Glass tints the page and ordinary ink independently of the button choice.
         let glass = s.glass_colors.first().and_then(|v| parse(v));
         let tint =
             |from: Color, amount: f32| glass.map_or(from, |colour| mix_oklab(from, colour, amount));
@@ -1390,8 +1435,12 @@ pub fn with_system(s: &crate::model::State, system_dark: bool) -> Kit {
         k.c.icon_base = ink;
         k.c.text_weak = tint(k.c.text_weak, 0.08);
         let muted = tint(k.c.text_muted, 0.08);
-        k.c.text_muted = if glass.is_some() {
-            mix_for_contrast(muted, ink, 0.0, 4.51, k.c.page, sheet(s, &k))
+        k.c.text_muted = if let Some(colour) = glass {
+            let surface = sheet(s, &k);
+            if follows_glass(s) {
+                follow_glass(&mut k, colour, surface);
+            }
+            mix_for_contrast(muted, ink, 0.0, 4.51, k.c.page, surface)
         } else if k.dark {
             mix_oklab(muted, ink, 0.15)
         } else {
@@ -2261,6 +2310,59 @@ mod tests {
                 .iter()
                 .any(|i| i.params[1] == rune::render::KIND_EFFECT)
         );
+    }
+
+    #[test]
+    fn following_the_theme_keeps_controls_legible_on_light_and_dark_glass() {
+        for dark in [false, true] {
+            for value in [
+                INDIGO_600,
+                SKY_500,
+                SAGE_500,
+                AMBER_400,
+                CORAL_500,
+                CRIMSON_600,
+                "#6b6f76",
+                "#fff2b0",
+                "#f0ff96",
+                "#747474",
+                "#777777",
+                "#000000",
+                "#ffffff",
+            ] {
+                let s = State {
+                    flow_palette: "theme".into(),
+                    glass_colors: vec![value.into(), "#6789ab".into()],
+                    ..State::default()
+                };
+                let k = with_system(&s, dark);
+                let c = &k.c;
+                let check = |name, fg, bg, floor| {
+                    let ratio = contrast(fg, bg);
+                    assert!(ratio >= floor, "{value} dark={dark} {name} {ratio}");
+                };
+                assert_eq!(c.bg_accent, parse(value).unwrap());
+                check("control", c.submit_fg, c.bg_accent, 4.5);
+                let glow = action_highlight(&k);
+                let button = primary_fill(&k);
+                let hovered = mix_oklab(button, Color::WHITE, 0.08);
+                for fill in [button, hovered, hovered.mix(glow.alpha(1.0), glow.a)] {
+                    check("button", c.submit_fg, fill, 4.5);
+                }
+                let amount = chosen_fill(&k).a;
+                for bg in [c.page, sheet(&s, &k)] {
+                    check("focus", c.border_focus, bg, 3.0);
+                    check("label", c.text_accent, bg, 4.5);
+                    for selected in [
+                        bg.mix(c.bg_accent, amount),
+                        mix_srgb(bg, c.bg_accent, amount),
+                    ] {
+                        check("row", c.text_base, selected, 4.5);
+                        check("selection", c.text_accent, selected, 4.5);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

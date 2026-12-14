@@ -91,7 +91,9 @@ fn valid(key: &str, value: &Value) -> bool {
         "glassMode" => choice(value, &["flow", "solid", "clay"]),
         "flowPalette" => choice(
             value,
-            &["auto", "teal", "mulberry", "olive", "ocean", "custom"],
+            &[
+                "auto", "teal", "mulberry", "olive", "ocean", "theme", "custom",
+            ],
         ),
         "glassColors" => value
             .as_array()
@@ -347,7 +349,7 @@ mod tests {
     async fn glass_only_and_button_only_patches_preserve_each_other() {
         let a = fixture();
         let mut glass = Value::Null;
-        for id in ["teal", "mulberry", "olive", "ocean"] {
+        for id in ["theme", "teal", "mulberry", "olive", "ocean"] {
             let buttons = patch(State(a.clone()), Json(json!({"flowPalette":id})))
                 .await
                 .unwrap()

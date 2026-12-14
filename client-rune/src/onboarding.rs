@@ -2565,7 +2565,7 @@ fn language_card(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                                 .grow(1.0)
                                 .min_w(label_width),
                         )
-                        .child(crate::view::panels::appearance::palette_bar(s, k)),
+                        .child(crate::view::panels::appearance::palette_bar(s, k, false)),
                 ),
         )
         .child(primary(
@@ -6987,7 +6987,7 @@ mod tests {
         );
         let top = rt.find("onboarding-language-trigger").unwrap().1;
         let bottom = rt.find("onboarding-language-continue").unwrap().1;
-        assert!(rt.find("palette-custom").is_none());
+        assert!(rt.find("palette-follow").is_none());
         for p in crate::theme::FLOW_PALETTES {
             let key = format!("palette-{}", p.id);
             let at = rt.find(&key).unwrap();

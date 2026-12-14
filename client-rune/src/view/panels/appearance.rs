@@ -57,8 +57,9 @@ fn bar_buttons(s: &State, k: &Kit) -> El {
 }
 
 /// The same button colours on the welcome screen and in Flow settings.
-pub(crate) fn palette_bar(s: &State, k: &Kit) -> El {
+pub(crate) fn palette_bar(s: &State, k: &Kit, offer_follow: bool) -> El {
     let selected = crate::theme::button_palette(s).id;
+    let follows = offer_follow && crate::theme::follows_glass(s);
     let mut bar = choices(k, "flow-palette", "按键颜色");
     for palette in crate::theme::FLOW_PALETTES {
         let id = palette.id;
@@ -67,11 +68,28 @@ pub(crate) fn palette_bar(s: &State, k: &Kit) -> El {
             &format!("palette-{id}"),
             &tr(palette.name),
             palette.swatch(k.dark),
-            selected == id,
+            !follows && selected == id,
             move |s| {
                 s.flow_palette = id.into();
                 if s.onboarding.language_first {
                     s.onboarding.first_palette = Some(id);
+                }
+            },
+        ));
+    }
+    if offer_follow {
+        bar = bar.child(choice(
+            k,
+            "palette-follow",
+            &tr("跟随主题"),
+            follows,
+            false,
+            |s| {
+                if crate::theme::follows_glass(s) {
+                    s.flow_palette = s.previous_button_palette.take().unwrap_or("teal").into();
+                } else {
+                    s.previous_button_palette = Some(crate::theme::button_palette(s).id);
+                    s.flow_palette = "theme".into();
                 }
             },
         ));
@@ -137,7 +155,8 @@ pub(crate) fn colour_controls(s: &State, k: &Kit, compact: bool, show_palette: b
             if show_palette {
                 colours = colours
                     .child(
-                        setting_row("按键颜色", palette_bar(s, k), k).key("appearance-palette-row"),
+                        setting_row("按键颜色", palette_bar(s, k, true), k)
+                            .key("appearance-palette-row"),
                     )
                     .child(divider(k).key("appearance-palette-div"));
             }
@@ -975,6 +994,46 @@ mod tests {
         tap(&mut rt, "glass-mode-flow");
         assert_eq!(rt.state.flow_palette, "ocean");
         assert!(rt.find("swatches-flow-0").is_some());
+    }
+
+    #[test]
+    fn following_the_theme_tracks_only_the_first_glass_colour() {
+        let mut rt = Runtime::new(
+            State::default(),
+            view,
+            (820.0, 1500.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        tap(&mut rt, "palette-mulberry");
+        tap(&mut rt, "swatch-flow-0-#4c93c9");
+        tap(&mut rt, "swatch-flow-1-#c23b3b");
+        let accent = |s: &State| crate::theme::for_state(s).c.bg_accent;
+        let fixed = accent(&rt.state);
+        tap(&mut rt, "palette-follow");
+        assert_eq!(accent(&rt.state), hex("#4c93c9").unwrap());
+        tap(&mut rt, "swatch-flow-1-#6e8a6a");
+        assert_eq!(accent(&rt.state), hex("#4c93c9").unwrap());
+        tap(&mut rt, "swatch-flow-0-#e0a23a");
+        assert_eq!(accent(&rt.state), hex("#e0a23a").unwrap());
+        tap(&mut rt, "palette-follow");
+        assert_eq!(accent(&rt.state), fixed);
+        assert_eq!(rt.state.glass_colors, ["#e0a23a", "#6e8a6a"]);
+        tap(&mut rt, "palette-follow");
+        tap(&mut rt, "swatch-flow-0-blank");
+        assert_eq!(
+            accent(&rt.state),
+            crate::theme::FLOW_PALETTES[0].swatch(false)
+        );
+        tap(&mut rt, "swatch-flow-0-#c23b3b");
+        assert_eq!(accent(&rt.state), hex("#c23b3b").unwrap());
+        tap(&mut rt, "palette-ocean");
+        tap(&mut rt, "swatch-flow-0-#e0a23a");
+        assert_eq!(
+            accent(&rt.state),
+            crate::theme::FLOW_PALETTES[3].swatch(false)
+        );
+        assert_eq!(rt.state.glass_colors, ["#e0a23a"]);
     }
 
     #[test]

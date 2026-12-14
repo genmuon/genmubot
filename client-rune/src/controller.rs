@@ -1501,6 +1501,7 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                 connection: connection.clone(),
             };
             if bridge.workbench.as_ref() != Some(&workbench) {
+                state.previous_button_palette = None;
                 let adopt_preview = bridge.workbench.is_none()
                     && state.snapshot_preview
                     && state.snapshot_scope.as_ref() == Some(&workbench.scope);
