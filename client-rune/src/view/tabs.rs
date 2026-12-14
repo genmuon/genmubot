@@ -205,8 +205,6 @@ fn tab_tx<S: 'static>(
     disabled: bool,
     choose: impl Fn(&mut S, &mut rune::Tx) + 'static,
 ) -> El {
-    let choose = Rc::new(choose);
-    let press = choose.clone();
     // A glyph tab opens and closes as the mail reader's foot keys do: one keyed label row holds
     // a spring-animated glyph box and a single-line text node that slides out and fades in inside
     // the pill's rounded clip, and folds to 0pt width as it closes.
@@ -270,6 +268,65 @@ fn tab_tx<S: 'static>(
             .truncate()
             .motion(motion)
     };
+    let width = if !written && glyph.is_some() {
+        Some(CLOSED_WIDTH)
+    } else {
+        None
+    };
+    tab_body(
+        k, key, name, content, written, width, selected, disabled, choose,
+    )
+}
+
+/// A swatch shares its track, focus and keyboard handling with the text tabs.
+pub(in crate::view) fn swatch(
+    k: &Kit,
+    key: &str,
+    name: &str,
+    colour: rune::Color,
+    selected: bool,
+    disabled: bool,
+    choose: impl Fn(&mut State) + 'static,
+) -> El {
+    let mut dot = rune::el()
+        .size(18.0, 18.0)
+        .radius(9.0)
+        .fill(colour)
+        .center()
+        .a11y_hidden();
+    if selected {
+        dot = dot.child(rune::icon(k.glyph.check, 12.0).color(k.c.submit_fg));
+    }
+    held(key, disabled, choose, |choose| {
+        tab_body(
+            k,
+            key,
+            name,
+            dot,
+            false,
+            Some(CLOSED_WIDTH),
+            selected,
+            disabled,
+            move |s, _| choose(s),
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tab_body<S: 'static>(
+    k: &Kit,
+    key: &str,
+    name: &str,
+    content: El,
+    written: bool,
+    width: Option<f32>,
+    selected: bool,
+    disabled: bool,
+    choose: impl Fn(&mut S, &mut rune::Tx) + 'static,
+) -> El {
+    let choose = Rc::new(choose);
+    let press = choose.clone();
+    let motion = motion();
     let mut tab = row()
         .key(key)
         .role("tab")
@@ -297,8 +354,8 @@ fn tab_tx<S: 'static>(
         });
     tab = if written {
         tab.px(12.0)
-    } else if glyph.is_some() {
-        tab.px(0.0).w(CLOSED_WIDTH)
+    } else if let Some(width) = width {
+        tab.px(0.0).w(width)
     } else {
         tab.px(8.0)
     };

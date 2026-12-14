@@ -452,6 +452,9 @@ pub struct Onboarding {
     /// Only advance after the refreshed catalogue confirms every selected CLI is ready.
     setup_finished: bool,
     customize: bool,
+    /// Carry only deliberate choices across the first workbench read.
+    pub(crate) palette_picked: bool,
+    pub(crate) glass_picked: bool,
     /// A move of the primary to this computer: what the backend last said.
     moving: Value,
     /// The owner chose to replace the offline primary: the ways to do it are open.
@@ -3341,12 +3344,26 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
         }
     };
     let customize = || {
-        Checkbox::new(o.customize)
-            .label(tr("自定义外观和主 Bot"))
-            .disabled(busy)
-            .on_toggle(|s: &mut State| s.onboarding.customize = !s.onboarding.customize)
-            .build(k)
-            .key("onboarding-customize")
+        let mut form = crate::theme::card(k);
+        if crate::theme::uses_glass(s) {
+            form = form
+                .child(crate::view::panels::appearance::palette_row(
+                    s, k, true, busy,
+                ))
+                .child(crate::theme::hairline(k));
+        }
+        form.child(
+            crate::theme::Toggle::new(o.customize)
+                .label(tr("自定义外观和主 Bot"))
+                .disabled(busy)
+                .on_toggle(|s: &mut State| s.onboarding.customize = !s.onboarding.customize)
+                .build(k)
+                .w_full()
+                .min_h(34.0)
+                .px(10.0)
+                .py(4.0)
+                .key("onboarding-customize"),
+        )
     };
     match o.phase {
         Phase::Starting => {
@@ -6680,6 +6697,47 @@ mod tests {
     }
 
     #[test]
+    fn quick_palette_changes_the_preview_without_adding_a_setup_step() {
+        for step in ["models-choice", "models"] {
+            let mut onboarding = Onboarding::fixture(step);
+            onboarding.session = Some(7);
+            onboarding.viewport = [360.0, 780.0];
+            let mut rt = state_runtime(
+                State {
+                    fixture: true,
+                    onboarding,
+                    ..State::default()
+                },
+                (360.0, 780.0),
+            );
+            let toggle = rt.find("onboarding-customize").unwrap();
+            assert!(rt.find("palette-custom").is_none());
+            for p in crate::theme::FLOW_PALETTES {
+                let key = format!("palette-{}", p.id);
+                let at = rt.find(&key).unwrap();
+                assert!(at.1 < toggle.1 && at.0 < 360.0);
+                press(&mut rt, &key);
+                assert_eq!(rt.state.flow_palette, p.id);
+                assert!(rt.state.onboarding.palette_picked);
+                assert!(!rt.state.onboarding.customize);
+                assert_eq!(
+                    crate::theme::with_system(&rt.state, false).c.bg_accent,
+                    p.swatch(false)
+                );
+            }
+            press(&mut rt, "onboarding-skip-models");
+            assert!(matches!(
+                rt.state.onboarding.take_request(),
+                Some(Request::Complete {
+                    preserve_navigation: false,
+                    ..
+                })
+            ));
+            assert_eq!(rt.state.flow_palette, "ocean");
+        }
+    }
+
+    #[test]
     fn onboarding_appearance_step_changes_theme_colors_picker_and_glass_before_bot() {
         use rune::{Env, Runtime};
         let state = State {
@@ -6718,6 +6776,9 @@ mod tests {
         press(&mut rt, "theme-dark");
         assert_eq!(rt.state.theme_mode, "dark");
         assert!(rt.state.dark);
+        press(&mut rt, "palette-ocean");
+        assert_eq!(rt.state.flow_palette, "ocean");
+        press(&mut rt, "palette-custom");
         press(&mut rt, "swatch-flow-0-#4c93c9");
         press(&mut rt, "swatch-flow-1-#c23b3b");
         assert_eq!(rt.state.glass_colors, ["#4c93c9", "#c23b3b"]);

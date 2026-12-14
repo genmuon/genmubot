@@ -1548,6 +1548,7 @@ pub struct State {
     pub bot_groups_shown: Vec<String>,
     /// The chat tab last scrolled into view.
     pub glass_mode: String,
+    pub flow_palette: String,
     pub glass_colors: Vec<String>,
     pub glass_solid: String,
     pub glass_clay: String,
@@ -1815,6 +1816,7 @@ impl Default for State {
             bot_carried: None,
             bot_groups_shown: Vec::new(),
             glass_mode: "flow".into(),
+            flow_palette: "auto".into(),
             glass_colors: vec![],
             glass_solid: "#ffffff".into(),
             glass_clay: "sky".into(),

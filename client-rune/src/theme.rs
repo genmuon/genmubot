@@ -63,13 +63,6 @@ pub mod palette {
     pub const GRAPHITE_600: &str = "#6D6C68";
     pub const GRAPHITE_400: &str = "#A2A19F";
     pub const GRAPHITE_300: &str = "#BEBDBB";
-    /// Default controls and labels on the neutral Flow background.
-    pub const TEAL_200: &str = "#B6ECE2";
-    pub const TEAL_400: &str = "#75C5B8";
-    pub const TEAL_500: &str = "#30A094";
-    pub const TEAL_600: &str = "#07766E";
-    pub const TEAL_650: &str = "#00645E";
-    pub const TEAL_700: &str = "#00524D";
     /// Indigo preset and chart colours.
     pub const INDIGO_300: &str = "#A4BBFF";
     pub const INDIGO_400: &str = "#7E9AFE";
@@ -86,6 +79,70 @@ pub mod palette {
     pub const CRIMSON_600: &str = "#C23B3B";
 }
 use palette::*;
+
+/// Control fill, label ink and action fill on Flow's neutral paper, in that order.
+pub(crate) struct FlowPalette {
+    pub id: &'static str,
+    pub name: &'static str,
+    light: [&'static str; 3],
+    dark: [&'static str; 3],
+}
+
+impl FlowPalette {
+    fn tones(&self, dark: bool) -> [&'static str; 3] {
+        if dark { self.dark } else { self.light }
+    }
+
+    pub fn swatch(&self, dark: bool) -> Color {
+        c(self.tones(dark)[0])
+    }
+}
+
+pub(crate) const FLOW_PALETTES: [FlowPalette; 4] = [
+    FlowPalette {
+        id: "teal",
+        name: "松石青",
+        light: ["#07766E", "#00524D", "#00645E"],
+        dark: ["#30A094", "#B6ECE2", "#75C5B8"],
+    },
+    FlowPalette {
+        id: "mulberry",
+        name: "桑葚紫",
+        light: ["#995281", "#703360", "#883F71"],
+        dark: ["#BA7DA6", "#F4D5EA", "#DFA6CB"],
+    },
+    FlowPalette {
+        id: "olive",
+        name: "橄榄绿",
+        light: ["#666D30", "#4D5317", "#585E20"],
+        dark: ["#8A964B", "#E2E8BA", "#B4BE79"],
+    },
+    FlowPalette {
+        id: "ocean",
+        name: "海蓝",
+        light: ["#276CAE", "#144F88", "#195D99"],
+        dark: ["#5895D1", "#BDDEFF", "#85B6E6"],
+    },
+];
+
+/// Older preferences have no palette id. Keep their glass colours active when present.
+pub(crate) fn flow_palette(s: &crate::model::State) -> Option<&'static FlowPalette> {
+    match s.flow_palette.as_str() {
+        "custom" => None,
+        id => FLOW_PALETTES
+            .iter()
+            .find(|p| p.id == id)
+            .or_else(|| s.glass_colors.is_empty().then_some(&FLOW_PALETTES[0])),
+    }
+}
+
+fn active_glass(s: &crate::model::State) -> &[String] {
+    if flow_palette(s).is_some() {
+        &[]
+    } else {
+        &s.glass_colors
+    }
+}
 
 #[derive(Clone, Copy)]
 pub enum Kind {
@@ -245,7 +302,7 @@ pub fn chosen_fill(k: &Kit) -> Color {
 
 /// On the default selection wash the usual muted ink loses contrast.
 pub(crate) fn row_caption(s: &crate::model::State, k: &Kit, selected: bool) -> Color {
-    if selected && uses_glass(s) && s.glass_colors.is_empty() {
+    if selected && uses_glass(s) && active_glass(s).is_empty() {
         k.c.text_accent
     } else {
         k.c.text_muted
@@ -665,6 +722,9 @@ impl Toggle {
                     .font(font(k, 13.0, 500.0))
                     .color(k.c.text_base)
                     .grow(1.0)
+                    .min_w(0.0)
+                    .shrink()
+                    .wrap()
                     .a11y_hidden(),
             );
         }
@@ -865,7 +925,7 @@ pub fn primary_fill(k: &Kit) -> Color {
 /// Tint the glint to keep the label legible when hover and highlight overlap.
 pub(crate) fn action_highlight(k: &Kit) -> Color {
     let tint = if !k.dark && k.c.bg_icon_button_contrast != k.c.bg_accent {
-        c(TEAL_400)
+        k.c.submit_highlight
     } else {
         Color::WHITE
     };
@@ -966,6 +1026,7 @@ pub fn raised_fill(k: &Kit) -> Color {
 
 fn accent(k: &mut Kit, color: Color, ink: Color, on_color: Color) {
     k.c.bg_accent = color;
+    k.c.submit_highlight = Color::WHITE.alpha(k.c.submit_highlight.a);
     k.c.bg_icon_button_contrast = color;
     k.c.submit_fg = on_color;
     k.c.submit_icon = on_color;
@@ -989,6 +1050,10 @@ fn contrast(first: Color, second: Color) -> f32 {
 }
 
 pub fn kit(dark: bool) -> Kit {
+    kit_with_palette(dark, &FLOW_PALETTES[0])
+}
+
+fn kit_with_palette(dark: bool, palette: &FlowPalette) -> Kit {
     let mut k = Kit::neutral(dark);
     // Two text steps under the ink: secondary and muted (faint is muted).
     let (canvas, surface, ink, secondary, muted) = if dark {
@@ -1018,13 +1083,12 @@ pub fn kit(dark: bool) -> Kit {
     k.c.icon_base = k.c.text_base;
     k.c.icon_muted = k.c.text_muted;
     k.c.icon_faint = k.c.text_faint;
-    if dark {
-        // The track needs contrast against a white thumb, the button against dark text.
-        accent(&mut k, c(TEAL_500), c(TEAL_200), c(GRAPHITE_900));
-        k.c.bg_icon_button_contrast = c(TEAL_400);
-    } else {
-        accent(&mut k, c(TEAL_600), c(TEAL_700), Color::WHITE);
-        k.c.bg_icon_button_contrast = c(TEAL_650);
+    let [control, label, button] = palette.tones(dark);
+    let on_control = if dark { c(GRAPHITE_900) } else { Color::WHITE };
+    accent(&mut k, c(control), c(label), on_control);
+    k.c.bg_icon_button_contrast = c(button);
+    if !dark {
+        k.c.submit_highlight = c(palette.dark[2]).alpha(k.c.submit_highlight.a);
     }
     for (kind, slot) in [
         (Kind::Success, &mut k.c.success),
@@ -1264,11 +1328,12 @@ fn solid_tone(page: Color) -> SolidTone {
 }
 
 pub fn with_system(s: &crate::model::State, system_dark: bool) -> Kit {
-    let mut k = kit(match s.theme_mode.as_str() {
+    let dark = match s.theme_mode.as_str() {
         "dark" => true,
         "light" => false,
         _ => system_dark,
-    });
+    };
+    let mut k = kit_with_palette(dark, flow_palette(s).unwrap_or(&FLOW_PALETTES[0]));
     // clay.css rides on the solid theme: its ground is the paper, then its own ink and keys.
     let clay = (s.glass_mode == "clay").then_some(match s.glass_clay.as_str() {
         "sakura" => ("#f7eef0", "#fcf0f2", "#f7dae0", "#edc0ca", "#9c3f55"),
@@ -1328,7 +1393,7 @@ pub fn with_system(s: &crate::model::State, system_dark: bool) -> Kit {
         k.c.hover = c(ink).alpha(0.08);
         k.c.pressed = c(ink).alpha(0.14);
     } else if let Some(color) = (s.glass_mode != "solid")
-        .then(|| s.glass_colors.first().and_then(|v| parse(v)))
+        .then(|| active_glass(s).first().and_then(|v| parse(v)))
         .flatten()
     {
         let [lightness, a, b, alpha] = color.to_oklab();
@@ -1357,7 +1422,7 @@ pub fn with_system(s: &crate::model::State, system_dark: bool) -> Kit {
         k.c.std_text = ink;
         k.c.icon_base = ink;
         k.c.text_weak = tint(k.c.text_weak, 0.08);
-        let muted = if k.dark && s.glass_colors.is_empty() {
+        let muted = if k.dark && active_glass(s).is_empty() {
             mix_oklab(k.c.text_muted, ink, 0.15)
         } else {
             k.c.text_muted
@@ -1631,7 +1696,7 @@ pub fn sheet(s: &crate::model::State, k: &Kit) -> Color {
         _ => {}
     }
     let sheet = sheet_base(k.dark);
-    match s.glass_colors.first().and_then(|v| parse(v)) {
+    match active_glass(s).first().and_then(|v| parse(v)) {
         Some(colour) => mix_srgb(sheet, colour, if k.dark { 0.12 } else { 0.16 }),
         None => sheet,
     }
@@ -1815,8 +1880,9 @@ fn glass_face(
 /// The colours of the page's moving light: the owner's first, their second (or the first
 /// again) and the two mixed. None until the owner chooses a colour in Appearance.
 pub fn flow_light(s: &crate::model::State) -> Option<[Color; 3]> {
-    let a = s.glass_colors.first().and_then(|v| parse(v))?;
-    let b = s.glass_colors.get(1).and_then(|v| parse(v)).unwrap_or(a);
+    let colors = active_glass(s);
+    let a = colors.first().and_then(|v| parse(v))?;
+    let b = colors.get(1).and_then(|v| parse(v)).unwrap_or(a);
     Some([a, b, mix_srgb(a, b, 0.5)])
 }
 
@@ -1961,49 +2027,52 @@ mod tests {
     }
 
     #[test]
-    fn default_flow_keeps_actions_and_selected_labels_legible_in_both_appearances() {
-        for mode in ["system", "light", "dark"] {
-            for system_dark in [false, true] {
-                let s = State {
-                    theme_mode: mode.into(),
-                    ..State::default()
-                };
-                let k = with_system(&s, system_dark);
-                assert_eq!(k.dark, mode == "dark" || (mode == "system" && system_dark));
-                let c = &k.c;
-                let button = primary_fill(&k);
-                let check = |name: &str, fg, bg, floor| {
-                    let ratio = contrast(fg, bg);
-                    assert!(ratio >= floor, "{name} (dark={}): {ratio}", k.dark);
-                };
-                check("accent", c.submit_fg, c.bg_accent, 4.5);
-                check("switch thumb", Color::WHITE, c.bg_accent, 3.0);
-                check("slider mark", c.knob_on, c.bg_accent, 3.0);
-                let shine = action_highlight(&k);
-                for fill in [button, mix_oklab(button, Color::WHITE, 0.08)] {
-                    check("submit", c.submit_fg, fill, 4.5);
-                    // Even the brightest part of the moving band can cross the label on hover.
-                    for peak in [
-                        mix_srgb(fill, shine.alpha(1.0), shine.a),
-                        fill.mix(shine.alpha(1.0), shine.a),
-                    ] {
-                        check("submit highlight", c.submit_fg, peak, 4.5);
+    fn flow_presets_keep_actions_and_selected_labels_legible_in_both_appearances() {
+        for id in std::iter::once("auto").chain(FLOW_PALETTES.iter().map(|p| p.id)) {
+            for mode in ["system", "light", "dark"] {
+                for system_dark in [false, true] {
+                    let s = State {
+                        theme_mode: mode.into(),
+                        flow_palette: id.into(),
+                        ..State::default()
+                    };
+                    let k = with_system(&s, system_dark);
+                    assert_eq!(k.dark, mode == "dark" || (mode == "system" && system_dark));
+                    let c = &k.c;
+                    let button = primary_fill(&k);
+                    let check = |name: &str, fg, bg, floor| {
+                        let ratio = contrast(fg, bg);
+                        assert!(ratio >= floor, "{id}: {name} (dark={}): {ratio}", k.dark);
+                    };
+                    check("accent", c.submit_fg, c.bg_accent, 4.5);
+                    check("switch thumb", Color::WHITE, c.bg_accent, 3.0);
+                    check("slider mark", c.knob_on, c.bg_accent, 3.0);
+                    let shine = action_highlight(&k);
+                    for fill in [button, mix_oklab(button, Color::WHITE, 0.08)] {
+                        check("submit", c.submit_fg, fill, 4.5);
+                        // Even the brightest part of the moving band can cross the label on hover.
+                        for peak in [
+                            mix_srgb(fill, shine.alpha(1.0), shine.a),
+                            fill.mix(shine.alpha(1.0), shine.a),
+                        ] {
+                            check("submit highlight", c.submit_fg, peak, 4.5);
+                        }
                     }
-                }
-                let amount = chosen_fill(&k).a;
-                for bg in [c.page, sheet(&s, &k)] {
-                    check("body", c.text_base, bg, 4.5);
-                    check("secondary", row_caption(&s, &k, false), bg, 4.5);
-                    check("focus", c.border_focus, bg, 3.0);
-                    check("button", button, bg, 3.0);
-                    // The native render targets can blend a translucent row in either colour space.
-                    for selected in [
-                        bg.mix(c.bg_accent, amount),
-                        mix_srgb(bg, c.bg_accent, amount),
-                    ] {
-                        check("selected title", c.text_base, selected, 4.5);
-                        check("selected label", c.text_accent, selected, 4.5);
-                        check("selected preview", row_caption(&s, &k, true), selected, 4.5);
+                    let amount = chosen_fill(&k).a;
+                    for bg in [c.page, sheet(&s, &k)] {
+                        check("body", c.text_base, bg, 4.5);
+                        check("secondary", row_caption(&s, &k, false), bg, 4.5);
+                        check("focus", c.border_focus, bg, 3.0);
+                        check("button", button, bg, 3.0);
+                        // The native render targets can blend a translucent row in either colour space.
+                        for selected in [
+                            bg.mix(c.bg_accent, amount),
+                            mix_srgb(bg, c.bg_accent, amount),
+                        ] {
+                            check("selected title", c.text_base, selected, 4.5);
+                            check("selected label", c.text_accent, selected, 4.5);
+                            check("selected preview", row_caption(&s, &k, true), selected, 4.5);
+                        }
                     }
                 }
             }

@@ -4752,9 +4752,34 @@ fn cold_start_snapshot_dismisses_and_clears_disk_on_interactive_login_or_sign_ou
 }
 
 #[test]
+fn setup_preserves_the_workbenchs_glass_colours_and_only_replaces_a_picked_palette() {
+    for picked in [false, true] {
+        let (mut state, _, events) = connected();
+        state.bridge.as_mut().unwrap().carry_setup_preferences = true;
+        state.flow_palette = "ocean".into();
+        state.onboarding.palette_picked = picked;
+        events
+            .send(restored_preferences(
+                0,
+                json!({
+                    "flowPalette":"custom","glassColors":["#609090","#abcd01"]
+                }),
+            ))
+            .unwrap();
+        poll_once(&mut state);
+        assert_eq!(state.flow_palette, if picked { "ocean" } else { "custom" });
+        assert_eq!(state.glass_colors, ["#609090", "#abcd01"]);
+        assert_eq!(crate::theme::flow_light(&state).is_some(), !picked);
+    }
+}
+
+#[test]
 fn onboarding_setup_preferences_survive_initial_empty_preferences_load() {
     let (mut state, commands, events) = connected();
     state.glass_mode = "flow".into();
+    state.flow_palette = "mulberry".into();
+    state.onboarding.palette_picked = true;
+    state.onboarding.glass_picked = true;
     state.theme_mode = "dark".into();
     state.dark = true;
     state.glass_colors = vec!["#1a2b3c".into(), "#c23b3b".into()];
@@ -4768,6 +4793,7 @@ fn onboarding_setup_preferences_survive_initial_empty_preferences_load() {
     poll_once(&mut state);
 
     assert_eq!(state.glass_mode, "flow");
+    assert_eq!(state.flow_palette, "mulberry");
     assert_eq!(state.theme_mode, "dark");
     assert!(state.dark);
     assert_eq!(state.glass_colors, ["#1a2b3c", "#c23b3b"]);
@@ -4778,6 +4804,7 @@ fn onboarding_setup_preferences_survive_initial_empty_preferences_load() {
             cmd,
             Command::Preferences { value, .. }
                 if value["themeMode"] == "dark"
+                    && value["flowPalette"] == "mulberry"
                     && value["glassTint"] == 65.0
                     && value["glassColors"] == json!(["#1a2b3c", "#c23b3b"])
         )),

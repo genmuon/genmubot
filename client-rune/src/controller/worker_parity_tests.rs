@@ -1980,6 +1980,52 @@ fn complete_ui_snapshot_saves_scoped_navigation_and_only_patches_the_primary_del
 }
 
 #[test]
+fn first_frame_palette_edits_reach_the_primary_but_legacy_servers_keep_their_keys() {
+    for supported in [true, false] {
+        let owner = Owner::new();
+        let session = owner.api.session().unwrap();
+        let scope = pref_scope("owner", "mac");
+        let reply = |id: &str| {
+            let mut response = json!({"preferences":{"glassColors":["#609090"]}});
+            if supported {
+                response["flowPalette"] = json!(id);
+            }
+            response
+        };
+        let mut responses = vec![(200, reply("auto"))];
+        if supported {
+            responses.push((200, reply("ocean")));
+        }
+        let script = scripted(&owner, responses);
+        let mut ctx = PrefsCtx::new(owner.api.clone(), owner.api.desktop_preferences().unwrap());
+        let state = crate::model::State {
+            flow_palette: "ocean".into(),
+            glass_colors: vec!["#609090".into()],
+            ..Default::default()
+        };
+        let mut pending = None;
+        stage_preferences(
+            &mut pending,
+            &mut ctx.baseline,
+            &ctx.shared,
+            session,
+            super::super::saved(&state),
+            Instant::now(),
+        );
+        let (_, value, _) = pending.unwrap();
+        ctx.save(session, &scope, value).unwrap();
+        let requests = script.join().unwrap();
+        if supported {
+            assert_eq!(requests[1].body, json!({"flowPalette":"ocean"}));
+            assert_eq!(ctx.shared["flowPalette"], "ocean");
+        } else {
+            assert!(owner.listener.accept().is_err());
+        }
+        assert_eq!(ctx.reload().local_flow_palette(&scope), Some("ocean"));
+    }
+}
+
+#[test]
 fn an_edit_inside_the_first_debounce_window_is_sent_to_the_primary() {
     let owner = Owner::new();
     let scope = pref_scope("account", "mac");
@@ -1992,11 +2038,19 @@ fn an_edit_inside_the_first_debounce_window_is_sent_to_the_primary() {
     let mut pending = None;
     let now = Instant::now();
     let session = owner.api.session().unwrap();
-    stage_preferences(&mut pending, &mut ctx.baseline, session, initial, now);
+    stage_preferences(
+        &mut pending,
+        &mut ctx.baseline,
+        &ctx.shared,
+        session,
+        initial,
+        now,
+    );
     state.font_size = 18.0;
     stage_preferences(
         &mut pending,
         &mut ctx.baseline,
+        &ctx.shared,
         session,
         super::super::saved(&state),
         now + Duration::from_millis(50),
