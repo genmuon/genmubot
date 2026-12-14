@@ -336,6 +336,10 @@ impl Preview {
         self.window.handle.as_ref().is_some_and(|w| w.key() == key)
     }
 
+    pub(super) fn live(&self) -> bool {
+        self.window.handle.as_ref().is_some_and(|w| !w.is_closed())
+    }
+
     pub(super) fn follow(&mut self, point: (i32, i32), scale: f32) {
         if let (Some(w), Some(frame)) = (&self.window.handle, &mut self.window.frame) {
             frame.position = grabbed_origin(point, self.grab, scale);
@@ -867,6 +871,30 @@ mod tests {
         assert_eq!(point((-1350, 600)), Some([100., 200.]));
         assert_eq!(point((-1601, 600)), None);
         assert_eq!(point((0, 600)), None);
+    }
+
+    #[test]
+    fn a_compositor_without_screen_coordinates_keeps_the_whole_pane_until_release() {
+        let mut rt = runtime();
+        rt.set_window_pixels(None);
+        rt.settle_all();
+        rt.frame(0.0);
+        let ([x, y, _, h], _) = rt
+            .presented("island-pane-item/content-dialog/content-header")
+            .unwrap();
+        rt.pointer_down(x + 45., y + h / 2.);
+        rt.pointer_move(1190., 870.);
+        rt.frame(0.0);
+        let ([left, top, width, height], _) = rt.presented("island-pane-item").unwrap();
+        assert!(
+            left >= -1. && top >= -1. && left + width <= 1181. && top + height <= 801.,
+            "pane {left} {top} {width} {height}"
+        );
+        assert!(rt.shared_window_keys().is_empty());
+        rt.pointer_up(1190., 870.);
+        rt.frame(0.0);
+        assert!(detached(&rt.state, "item"));
+        assert_eq!(rt.shared_window_keys().len(), 1);
     }
 
     #[test]

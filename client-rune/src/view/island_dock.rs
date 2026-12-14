@@ -419,7 +419,8 @@ pub(super) fn panels(s: &State, k: &Kit, narrow: bool, width: f32) -> Option<El>
             } else {
                 cell.grow(1.0)
             };
-            lane = lane.child(gesture::lift(s, id, cell));
+            let bounds = sizes.as_ref().map(|lanes| lanes[index][at].box_);
+            lane = lane.child(gesture::lift(s, id, bounds, cell));
         }
         dock = dock.child(lane);
     }
@@ -1252,6 +1253,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                 gesture::lift(
                     s,
                     &id,
+                    None,
                     tab.scale(1.06).rotate(-2f32.to_radians()).shadow(
                         10.0,
                         24.0,

@@ -1,5 +1,12 @@
 //! Desktop surfaces share the workbench state, never a second client or connection.
-use rune::{El, WindowOptions};
+use super::{
+    bot_details, card_window, connector_widget, context_menu, conversation, island_dock, mail,
+    panels, sidebar, space, stage, update,
+};
+use crate::model::State;
+use rune::{Cx, El, SharedWindowSpec, Tx, WindowHandle, WindowOptions, col, el};
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(super) fn frameless() -> WindowOptions {
     WindowOptions::default()
@@ -46,14 +53,6 @@ pub(super) fn resizable(body: El) -> El {
     ])
 }
 
-use super::{
-    bot_details, card_window, connector_widget, context_menu, conversation, island_dock, mail,
-    panels, sidebar, space, stage, update,
-};
-use crate::model::State;
-use rune::{Cx, SharedWindowSpec, Tx, WindowHandle, col, el};
-use std::sync::atomic::{AtomicU64, Ordering};
-
 pub(super) fn fit(
     (x, y): (i32, i32),
     (w, h): (u32, u32),
@@ -82,7 +81,7 @@ pub(crate) struct Cards {
 }
 
 struct Host {
-    name: String,
+    name: Cow<'static, str>,
     window: WindowHandle,
     full: bool,
 }
@@ -124,9 +123,13 @@ impl Cards {
 }
 
 /// Selecting another item in the same reader should bring that reader forward again.
+fn host_name<'a>(s: &State, page: &'a str) -> &'a str {
+    card_window::base(s, page).map_or(page, |(key, _)| key)
+}
+
 pub(super) fn show(s: &mut State, page: &str) {
     if let Some(host) = &s.popouts.panel
-        && host.name == card_window::base(s, page).map_or(page, |(key, _)| key)
+        && host.name == host_name(s, page)
     {
         host.window.focus();
     }
@@ -139,7 +142,7 @@ fn placed(s: &mut State, frame: rune::WindowPlacement, tx: &mut Tx) -> bool {
         && !frame.maximized
         && let Some(host) = s.popouts.by_key(tx.window_key())
         && !host.full
-        && let Some((name, _)) = card_window::base(s, &host.name)
+        && let Cow::Borrowed(name) = host.name
     {
         s.popouts.frames.insert(name, frame);
     }
@@ -312,7 +315,7 @@ pub(crate) fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     if let Some(host) = &mut s.popouts.panel
-        && matches!(host.name.as_str(), "content" | space::CARD | "space-wide")
+        && matches!(host.name.as_ref(), "content" | space::CARD | "space-wide")
         && host.full != s.card_full
     {
         host.full = s.card_full;
@@ -325,8 +328,7 @@ pub(crate) fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
 }
 
 fn needs_window(s: &State, slot: &Option<Host>, page: Option<&str>) -> bool {
-    slot.as_ref().map(|h| h.name.as_str())
-        != page.map(|p| card_window::base(s, p).map_or(p, |(name, _)| name))
+    slot.as_ref().map(|h| h.name.as_ref()) != page.map(|p| host_name(s, p))
 }
 
 fn open(s: &State, stage_slot: bool, page: &str, tx: &mut Tx) -> Host {
@@ -433,7 +435,11 @@ fn open(s: &State, stage_slot: bool, page: &str, tx: &mut Tx) -> Host {
         });
     }
     Host {
-        name: name.to_owned(),
+        // Keep the original size key even when the next page has a different width.
+        name: base.map_or_else(
+            || Cow::Owned(page.to_owned()),
+            |(key, _)| Cow::Borrowed(key),
+        ),
         window: tx.open_shared_window(spec),
         full: false,
     }
@@ -494,7 +500,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let Some(page) = (if is_stage { stage_name(s) } else { panel(s) }) else {
         return el();
     };
-    if card_window::base(s, page).map_or(page, |(name, _)| name) != host.name {
+    if host_name(s, page) != host.name {
         return el();
     }
     let (width, height) = cx.window_size();

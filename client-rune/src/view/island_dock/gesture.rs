@@ -25,6 +25,7 @@ pub(super) fn preview_id<'a>(s: &'a State, key: Option<&str>) -> Option<&'a Stri
         .then_some(&carry.id)
 }
 
+#[derive(PartialEq)]
 enum Drop {
     Place {
         to: String,
@@ -212,7 +213,7 @@ pub(super) fn bind(s: &State, element: El, id: &str, shelf: bool) -> El {
                     let [x, y, w, h] = s.island_dock.drag_rects.get(&to)?.map(|v| v / zoom);
                     Some([x, if after { y + h + 2.0 } else { y - 4.0 }, w, 2.0])
                 });
-            carry.over = if moved && !sorting && !detach {
+            let over = if moved && !sorting && !detach {
                 let point = [
                     (carry.start[0] + drag.dx) / zoom,
                     (carry.start[1] + drag.dy) / zoom,
@@ -221,6 +222,7 @@ pub(super) fn bind(s: &State, element: El, id: &str, shelf: bool) -> El {
             } else {
                 None
             };
+            let mut only_position = false;
             if moved
                 && !sorting
                 && windows::allowed(s, &id)
@@ -229,15 +231,22 @@ pub(super) fn bind(s: &State, element: El, id: &str, shelf: bool) -> El {
             {
                 if let Some(preview) = &mut carry.preview {
                     preview.follow(point, tx.scale());
+                    only_position = carry.over == over;
                 } else if drag.phase == Phase::Move || detach {
                     carry.preview = Some(windows::Preview::begin(s, &id, carry.start, point, tx));
                 }
             } else {
                 carry.preview = None;
             }
+            carry.over = over;
             if drag.phase == Phase::Move {
                 s.island_dock.carry = Some(carry);
-                tx.instant();
+                // The native surface moved. Only a changed drop marker requires layout.
+                if only_position {
+                    tx.live_only();
+                } else {
+                    tx.instant();
+                }
                 return;
             }
             // Let go: the piece glides from under the pointer into its new place (or back home),
@@ -280,7 +289,7 @@ pub(super) fn bind(s: &State, element: El, id: &str, shelf: bool) -> El {
 }
 
 /// While carried, the piece rides on the pointer above everything else.
-pub(super) fn lift(s: &State, id: &str, element: El) -> El {
+pub(super) fn lift(s: &State, id: &str, bounds: Option<PanelBox>, element: El) -> El {
     let Some(carry) = s
         .island_dock
         .carry
@@ -289,11 +298,18 @@ pub(super) fn lift(s: &State, id: &str, element: El) -> El {
     else {
         return element;
     };
-    if carry.preview.is_some() {
+    if carry.preview.as_ref().is_some_and(windows::Preview::live) {
         // Keep the original hit target mounted to retain pointer capture.
         return element.opacity(0.0).cursor(rune::Cursor::Grabbing);
     }
-    let [x, y] = carry.shift;
+    let [mut x, mut y] = carry.shift;
+    // Wayland controls global placement. Hold the intact pane at the edge
+    // while the real pointer continues to decide the drop.
+    if let Some(pane) = bounds {
+        let area = s.island_dock.space.get();
+        x = x.clamp(-pane.left, (area.width - pane.right).max(-pane.left));
+        y = y.clamp(-pane.top, pane.bottom.max(-pane.top));
+    }
     element
         .offset(x, y)
         .offset_motion(rune::Anim::INSTANT)
