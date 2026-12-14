@@ -1031,6 +1031,12 @@ pub enum Action {
     /// sign-in.
     TeamWorkbench(Option<String>),
     ChooseOwnedTeam(Option<String>),
+    /// Switch only this client. Both local and remote workbenches have a host ID.
+    ChoosePersonalHost {
+        owner: String,
+        current_id: String,
+        host_id: String,
+    },
     CreateOwnedTeam(String),
     /// `{"name"?, "logo"?}` for a team on its card.
     EditOwnedTeam {
@@ -1192,6 +1198,7 @@ impl Action {
                 | Self::Team { .. }
                 | Self::TeamWorkbench(_)
                 | Self::ChooseOwnedTeam(_)
+                | Self::ChoosePersonalHost { .. }
                 | Self::CreateOwnedTeam(_)
                 | Self::EditOwnedTeam { .. }
                 | Self::DeleteOwnedTeam { .. }

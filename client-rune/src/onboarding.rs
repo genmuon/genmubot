@@ -857,6 +857,11 @@ impl Onboarding {
         }
     }
 
+    /// A list of personal workbenches supports connecting without moving any data.
+    fn workbenches(&self) -> bool {
+        self.hosts.iter().any(|host| host["workbench"] == true)
+    }
+
     /// The account's primary is listed and not online.
     fn primary_offline(&self) -> bool {
         self.primary.as_ref().is_some_and(|primary| {
@@ -868,7 +873,7 @@ impl Onboarding {
 
     /// Replacing is offered only for a primary that is gone, never next to one that answers.
     fn can_take_over(&self) -> bool {
-        self.supports_offline_replace && self.primary_offline()
+        self.supports_offline_replace && !self.workbenches() && self.primary_offline()
     }
 
     fn take_over(&mut self, mut body: Value) {
@@ -1037,7 +1042,9 @@ impl Onboarding {
                         self.phase = Phase::Servers;
                         self.quiet = restore;
                         self.call(Call::ResumeOwnedTeam(Some(online_teams[0].clone())));
-                    } else if !online_teams.is_empty() {
+                    } else if !online_teams.is_empty()
+                        || (data["workbenches"] == true && data["primary"]["online"] == false)
+                    {
                         self.show_servers();
                     } else if let Some(primary) = data["primary"]["id"].as_str() {
                         self.phase = Phase::Servers;
@@ -1727,6 +1734,7 @@ impl Onboarding {
                 if let Some(id) = self.primary.clone().filter(|id| {
                     !self.team_reconnect_failed
                         && online_teams.is_empty()
+                        && !(self.workbenches() && self.primary_offline())
                         && (back || self.host.as_ref() != Some(id))
                 }) {
                     if back {
@@ -1766,7 +1774,7 @@ impl Onboarding {
                 let joined = !local_setup
                     && !matches!(kind, Kind::LocalReady)
                     && self.primary.is_some()
-                    && self.primary == self.host;
+                    && (self.primary == self.host || self.workbenches());
                 let restoring = std::mem::take(&mut self.restore)
                     || joined
                     || matches!(kind, Kind::SelectOwnedTeam);
@@ -3288,7 +3296,7 @@ fn avatar_dialog(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
 
 /// What to do while the account's primary is offline: the page joins it once it answers.
 fn offline_hint(o: &Onboarding) -> Option<String> {
-    if !o.primary_offline() {
+    if !o.primary_offline() || o.workbenches() {
         return None;
     }
     let name = o
@@ -3338,6 +3346,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
         Phase::Verify => String::new(),
         Phase::Consent => tr("使用条款与隐私政策"),
         Phase::Team => tr("团队登录"),
+        Phase::Servers if o.workbenches() => tr("工作台"),
         Phase::Servers => tr("选择服务器"),
         Phase::Models => tr("连接模型"),
         Phase::Look => tr("外观"),
@@ -3733,20 +3742,35 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                     continue;
                 };
                 let online = host["online"] == true;
-                // Every host here is this account's primary server; a default name says nothing.
+                let personal = host["workbench"] == true;
                 let name = host["name"].as_str().unwrap_or_default();
-                let title = if name.is_empty() || name == "Genmubot" {
+                let title = if personal && !name.is_empty() {
+                    name.to_owned()
+                } else if name.is_empty() || name == "Genmubot" {
                     tr("主服务器")
                 } else {
                     format!("{} · {name}", tr("主服务器"))
                 };
+                let glyph = if personal && host["cloud"] != true {
+                    &crate::view::icons::MONITOR_BOLD
+                } else {
+                    &crate::view::icons::SERVER_BOLD
+                };
+                let detail = if host["local"] == true {
+                    (k.c.text_muted, tr("这台电脑"))
+                } else if host["expired"] == true {
+                    (k.c.text_muted, tr("已到期"))
+                } else {
+                    presence(online)
+                };
                 list = list.child(choice(
                     k,
                     &format!("onboarding-host-{id}"),
-                    &crate::view::icons::SERVER_BOLD,
+                    glyph,
                     title,
-                    Some(presence(online)),
-                    busy || !online || o.primary.as_ref().is_some_and(|primary| primary != &id),
+                    Some(detail),
+                    busy || !online
+                        || (!personal && o.primary.as_ref().is_some_and(|primary| primary != &id)),
                     move |s| s.onboarding.select(Some(id.clone())),
                 ));
             }
@@ -3774,9 +3798,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                     card = card.child(label(k, &hint));
                 }
             } else {
-                // An account has one primary: once it has one, this computer cannot be another.
-                // A machine registered without becoming primary does not count.
-                if o.primary.is_none() {
+                if !o.workbenches() && o.primary.is_none() {
                     list = list.child(choice_card(
                         k,
                         "onboarding-local",
@@ -4785,6 +4807,44 @@ mod tests {
             (1280.0, 860.0),
         );
         assert!(rt.find("onboarding-local").is_some());
+    }
+
+    #[test]
+    fn online_personal_workbenches_are_peers_even_when_the_last_one_is_offline() {
+        for (id, key) in [
+            ("mac", "onboarding-host-mac"),
+            ("notes", "onboarding-host-notes"),
+        ] {
+            let mut rt = state_runtime(
+                State {
+                    fixture: true,
+                    onboarding: Onboarding {
+                        session: Some(4),
+                        account: Some("me".into()),
+                        phase: Phase::Servers,
+                        primary: Some("pc".into()),
+                        hosts: vec![
+                            json!({"id":"pc","name":"Studio","workbench":true,"online":false}),
+                            json!({"id":"mac","name":"Laptop","workbench":true,"online":true,"local":true}),
+                            json!({"id":"notes","name":"Notes","workbench":true,"online":true,"cloud":true}),
+                        ],
+                        supports_offline_replace: true,
+                        quiet: false,
+                        ..Onboarding::desktop()
+                    },
+                    ..State::default()
+                },
+                (1024.0, 800.0),
+            );
+            assert!(shown(&rt, "Laptop") && shown(&rt, "Notes"));
+            assert!(rt.find("onboarding-local").is_none());
+            assert!(rt.find("onboarding-replace").is_none());
+            press(&mut rt, key);
+            assert!(matches!(
+                rt.state.onboarding.take_request(),
+                Some(Request::Call {session:4, call:Call::Select(Some(ref host))}) if host == id
+            ));
+        }
     }
 
     #[test]
