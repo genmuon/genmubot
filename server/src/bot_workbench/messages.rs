@@ -850,15 +850,17 @@ async fn send_as(
         if let Some(source) = &m.retry_of {
             payload["retry_of"] = json!(source);
         }
-        if let Some((id, previous, previous_task)) = tx
+        if let Some((id, previous, previous_task, same_sender)) = tx
             .query_row(
-                "SELECT id,payload,task_id FROM bot_messages WHERE bot_id=?1 AND request_id=?2",
-                params![bot_id, m.request_id],
+                "SELECT id,payload,task_id,author IS ?3 AND origin='user'
+                 FROM bot_messages WHERE bot_id=?1 AND request_id=?2",
+                params![bot_id, m.request_id, user],
                 |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
+                        r.get::<_, bool>(3)?,
                     ))
                 },
             )
@@ -884,7 +886,7 @@ async fn send_as(
                     fields.insert("mentions".into(), original);
                 }
             }
-            if previous != payload || thread_of(&tx, &previous_task)? != m.thread {
+            if !same_sender || previous != payload || thread_of(&tx, &previous_task)? != m.thread {
                 return Err(conflict("这个请求 ID 已用于别的消息"));
             }
             return message_result(&tx, &id);

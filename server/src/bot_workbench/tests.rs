@@ -651,13 +651,16 @@ async fn lost_message_receipt_is_read_only_and_scoped_to_the_original_sender() {
             .unwrap(),
         2
     );
-    a.db()
-        .execute(
-            "UPDATE bot_messages SET author='elsewhere' WHERE task_id=?1",
-            [id],
-        )
-        .unwrap();
-    assert!(lookup("b", "lost", "").await.unwrap()["task_id"].is_null());
+    for (author, origin) in [(Some("elsewhere"), "user"), (None, "routine")] {
+        a.db()
+            .execute(
+                "UPDATE bot_messages SET author=?2,origin=?3 WHERE task_id=?1",
+                params![id, author, origin],
+            )
+            .unwrap();
+        assert!(lookup("b", "lost", "").await.unwrap()["task_id"].is_null());
+        assert_eq!(send_once().await.unwrap_err().0, StatusCode::CONFLICT);
+    }
 }
 
 #[tokio::test]
