@@ -758,7 +758,7 @@ pub(crate) fn sync(s: &mut State) {
     s.island_dock.visits.retain(|id, _| exists(id));
     s.island_dock.drag_rects.retain(|id, _| exists(id));
     if matches!(&s.island_dock.popup, Some(Popup::Bookmark { id, menu, .. }) if
-        island(s, id).is_none_or(|item| *menu != Menu::Actions && super::connector_widget::read_only(item)))
+        !exists(id) || (*menu != Menu::Actions && island(s, id).is_none_or(super::connector_widget::read_only)))
     {
         if s.panel.as_deref() == Some(MENU) {
             s.panel = None;
@@ -876,7 +876,26 @@ fn open_menu(s: &mut State, id: &str, at: Option<rune::PointerPress>) {
     }
 }
 
-/// The open widget header's `⋯` overflow menu: exposes Pin, Rename, Change Icon, Ask, Clear, Delete.
+pub(super) fn more_key(s: &State, k: &Kit, id: &str, size: f32, disabled: bool) -> El {
+    let anchor = format!("island-more-{id}");
+    s.motion.mark_mounted_anchor(&anchor);
+    let id = id.to_owned();
+    icon_button_off(
+        anchor.clone(),
+        tr("更多操作"),
+        &icons::DOTS,
+        size,
+        k,
+        disabled,
+        move |s| open_header_menu(s, &id),
+    )
+    .on_drawn_layout_tx(move |s: &mut State, rect, tx| {
+        s.motion.record_anchor(&anchor, rect);
+        tx.live_only();
+    })
+}
+
+/// The detached Bot list and Space use the same header menu as other widgets.
 pub(super) fn open_header_menu(s: &mut State, id: &str) {
     if s.panel.as_deref() == Some(MENU)
         && matches!(
@@ -894,7 +913,7 @@ pub(super) fn open_header_menu(s: &mut State, id: &str) {
         close_popup(s);
         return;
     }
-    if island(s, id).is_some() {
+    if island(s, id).is_some() || detached(s, id) {
         close_popup(s);
         s.error = None;
         s.island_dock.popup = Some(Popup::Bookmark {
@@ -951,6 +970,17 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
         return None;
     };
     let from_header = *from_header;
+    let desktop = from_header && detached(s, id);
+    let dock = |list: super::menu::Menu| {
+        list.item_tx("widget-dock", tr("放回侧边栏"), windows::dock_current)
+    };
+    if desktop {
+        match id.as_str() {
+            BOT => return Some(dock(super::sidebar::add_menu(s).sep())),
+            SPACE => return Some(dock(super::space::desktop_menu(s))),
+            _ => {}
+        }
+    }
     let item = island(s, id)?;
     let blocked = s.busy || !s.ready;
     let pinned = item["pinned"] == true;
@@ -967,6 +997,29 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
         }
     };
     let mut list = super::menu::Menu::new(200.0);
+    if desktop {
+        if mail {
+            return Some(dock(super::mail::desktop_menu(s, id)));
+        }
+        if super::connector_widget::read_only(item) {
+            return Some(dock(list));
+        }
+        if let Some(kind) = super::connector_widget::kind(item)
+            && super::connector_widget::app(kind) == "github"
+        {
+            list = list
+                .item(
+                    format!("island-repositories-{id}"),
+                    tr("选择仓库"),
+                    move |s| {
+                        super::panels::close(s);
+                        super::connector_widget::open_menu(s, kind);
+                    },
+                )
+                .disabled(!s.ready);
+        }
+        list = dock(list).sep();
+    }
     if !narrow(s) && !detached(s, id) && windows::allowed(s, id) {
         let target = id.clone();
         let session = s.backend_session;

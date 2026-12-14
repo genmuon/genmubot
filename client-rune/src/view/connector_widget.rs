@@ -1246,7 +1246,13 @@ pub(super) fn menu_widget(s: &State) -> Option<&str> {
 }
 
 pub(super) fn menu_anchor(s: &State) -> Option<String> {
-    menu_widget(s).map(|id| format!("island-repositories-{id}"))
+    menu_widget(s).map(|id| {
+        if super::island_dock::detached(s, id) {
+            format!("island-more-{id}")
+        } else {
+            format!("island-repositories-{id}")
+        }
+    })
 }
 
 /// The header key that opens the repository choices.
@@ -1264,7 +1270,7 @@ pub(super) fn repositories_key(s: &State, k: &Kit, id: &str, kind: &'static str)
     )
 }
 
-fn open_menu(s: &mut State, kind: &str) {
+pub(super) fn open_menu(s: &mut State, kind: &str) {
     if team(kind) && !s.hooks.session().is_team_admin(s) {
         return;
     }

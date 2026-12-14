@@ -443,22 +443,16 @@ fn change_mode(s: &mut State, id: &str, mode: Mode, tx: &mut Tx) {
     s.island_dock.layouts_revision = s.island_dock.layouts_revision.wrapping_add(1);
 }
 
-pub(in crate::view) fn desktop_keys(k: &Kit, key: impl Into<String>, size: f32) -> [El; 2] {
+pub(in crate::view) fn desktop_keys(
+    s: &State,
+    k: &Kit,
+    id: &str,
+    key: impl Into<String>,
+    size: f32,
+) -> [El; 2] {
     use super::super::icon_key::icon_key_tx;
     [
-        icon_key_tx(
-            "widget-dock",
-            tr("放回侧边栏"),
-            &icons::ARROW_LEFT,
-            size,
-            k,
-            Default::default(),
-            |s, tx| {
-                if let Some(id) = current(s, tx.window_key()).cloned() {
-                    dock(s, &id);
-                }
-            },
-        ),
+        more_key(s, k, id, size, false),
         icon_key_tx(
             key,
             tr("最小化"),
@@ -469,6 +463,12 @@ pub(in crate::view) fn desktop_keys(k: &Kit, key: impl Into<String>, size: f32) 
             shrink,
         ),
     ]
+}
+
+pub(super) fn dock_current(s: &mut State, tx: &mut Tx) {
+    if let Some(id) = current(s, tx.window_key()).cloned() {
+        dock(s, &id);
+    }
 }
 
 fn shrink(s: &mut State, tx: &mut Tx) {
@@ -880,7 +880,7 @@ mod tests {
         rt
     }
 
-    fn opened(setup: fn(&mut State), id: &str) -> (rune::Runtime<State>, String) {
+    fn opened(setup: impl FnOnce(&mut State), id: &str) -> (rune::Runtime<State>, String) {
         let mut rt = runtime();
         rt.update(|s, tx| {
             setup(s);
@@ -1033,6 +1033,9 @@ mod tests {
             rt.with_window(&key, |window| {
                 window.frame(0.0);
                 assert!(window.find("widget-item").is_some());
+                assert!(window.find("island-edit-item").is_none());
+                press(window, "island-more-item");
+                assert!(window.find("island-ask").is_some());
                 press(window, "widget-dock");
             })
             .unwrap();
@@ -1184,11 +1187,16 @@ mod tests {
             rt.with_window(&key, |w| {
                 w.frame(0.0);
                 assert!(w.find(&format!("island-refresh-{id}")).is_some());
+                assert!(w.find(&format!("island-repositories-{id}")).is_none());
+                press(w, &format!("island-more-{id}"));
+                assert!(w.find("widget-dock").is_some());
+                assert_eq!(w.find("island-delete").is_some(), id == personal);
                 assert_eq!(
                     w.find(&format!("island-repositories-{id}")).is_some(),
                     id == personal
                 );
                 assert!(w.find("bot-panel-header").is_none());
+                press(w, &format!("island-more-{id}"));
             })
             .unwrap();
         }
@@ -1247,7 +1255,7 @@ mod tests {
             (
                 fixtures::github_widget as fn(&mut State),
                 "fixture-github",
-                "island-more-fixture-github",
+                "island-refresh-fixture-github",
                 "island-minimize-fixture-github",
             ),
             (
@@ -1262,7 +1270,12 @@ mod tests {
                 "space-search",
                 "space-minimize",
             ),
-            (fixtures::bot_list, BOT, "new-bot", "sidebar-minimize"),
+            (
+                fixtures::bot_list,
+                BOT,
+                "sidebar-search",
+                "sidebar-minimize",
+            ),
         ] {
             let (mut rt, key) = opened(setup, id);
             rt.with_window(&key, |w| {
@@ -1290,9 +1303,73 @@ mod tests {
                 let expected = shape(sibling);
                 assert_eq!(expected.0, expected.1, "{sibling}");
                 assert_eq!(expected.2, [crate::theme::radius::MD; 4], "{sibling}");
-                for button in ["widget-dock", minimize] {
+                let more = format!("island-more-{id}");
+                for button in [more.as_str(), minimize] {
                     assert_eq!(shape(button), expected, "{id} {button}");
                 }
+                for hidden in [
+                    "widget-dock",
+                    "new-bot",
+                    "mail-assistant",
+                    "mail-refresh",
+                    space::ADD,
+                    "space-recent",
+                    "island-repositories-fixture-github",
+                ] {
+                    assert!(w.find(hidden).is_none(), "{id} {hidden}");
+                }
+                press(w, &more);
+                assert!(w.find("widget-dock").is_some(), "{id}");
+                match id {
+                    BOT => assert!(w.find("bot-add-new").is_some()),
+                    space::BOOKMARK => assert!(w.find(space::ADD).is_some()),
+                    "fixture-mail" => {
+                        assert!(w.find("mail-assistant").is_some());
+                        assert!(w.find("mail-refresh").is_some());
+                    }
+                    _ => assert!(w.find("island-repositories-fixture-github").is_some()),
+                }
+                press(w, "widget-dock");
+            })
+            .unwrap();
+            rt.frame(0.);
+            assert!(!detached(&rt.state, id));
+            assert!(rt.state.island_dock.popup.is_none());
+            assert!(rt.state.panel.is_none());
+        }
+    }
+
+    #[test]
+    fn desktop_more_keeps_the_mailbox_and_folder_that_opened_it() {
+        use crate::{fixtures, mail_operations::MailAction, view::space};
+        let (mut rt, mail) = opened(fixtures::mail_inbox, "fixture-mail");
+        rt.with_window(&mail, |w| {
+            press(w, "island-more-fixture-mail");
+            w.state.mail.activate(Some("another-inbox".into()));
+            press(w, "mail-refresh");
+            assert!(matches!(
+                w.state.mail.actions.back(),
+                Some(MailAction::Refresh { scope, .. }) if scope.island == "fixture-mail"
+            ));
+            assert!(w.state.panel.is_none() && w.state.island_dock.popup.is_none());
+        })
+        .unwrap();
+
+        for folder in ["", "mine"] {
+            let (mut rt, space) = opened(|s| fixtures::space(s, folder), space::BOOKMARK);
+            rt.with_window(&space, |w| {
+                press(w, "island-more-space");
+                assert_eq!(w.find(space::ADD).is_some(), folder == "mine");
+                assert_eq!(w.find("space-recent").is_some(), folder.is_empty());
+                if folder.is_empty() {
+                    press(w, "space-recent");
+                    assert!(w.state.panel.is_none());
+                } else {
+                    press(w, space::ADD);
+                    assert!(w.find("space-new-folder").is_some());
+                    assert!(w.find("widget-dock").is_none());
+                }
+                assert!(w.state.island_dock.popup.is_none());
             })
             .unwrap();
         }
@@ -1342,7 +1419,13 @@ mod tests {
                 "island-more-fixture-github",
                 "island-repositories-fixture-github",
             ] {
-                rt.with_window(&widget, |w| press(w, button)).unwrap();
+                rt.with_window(&widget, |w| {
+                    press(w, "island-more-fixture-github");
+                    if button == "island-repositories-fixture-github" {
+                        press(w, button);
+                    }
+                })
+                .unwrap();
                 rt.frame(0.);
                 assert!(rt.find("menu-layer").is_none());
                 rt.with_window(&widget, |w| {
@@ -1356,7 +1439,7 @@ mod tests {
                             .rect
                     };
                     let [x, y, width, _] = rect("workbench-menu");
-                    let [bx, by, bw, bh] = rect(button);
+                    let [bx, by, bw, bh] = rect("island-more-fixture-github");
                     assert!(x >= 0. && x + width <= w.viewport().0 + 1.);
                     assert!(
                         x < bx + bw && x + width > bx && (y - by - bh).abs() < 14.,
@@ -1391,7 +1474,10 @@ mod tests {
             "island-repositories-fixture-github",
         ] {
             rt.with_window(&widget, |w| {
-                press(w, button);
+                press(w, "island-more-fixture-github");
+                if button == "island-repositories-fixture-github" {
+                    press(w, button);
+                }
                 w.settle_all();
                 w.frame(0.);
                 assert!(w.find("workbench-menu").is_some());
@@ -1684,7 +1770,7 @@ mod tests {
         assert!(rt.find("bot-menu-pin").is_none());
         rt.state.panel = None;
         rt.with_window(&key, |w| {
-            press(w, "new-bot");
+            press(w, &format!("island-more-{BOT}"));
             assert!(w.find("bot-add-new").is_some());
         })
         .unwrap();

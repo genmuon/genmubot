@@ -832,12 +832,79 @@ fn back(s: &mut State) {
     s.mail.notice = None;
 }
 
+fn signed_in(s: &View<'_>) -> bool {
+    s.mail.mailbox().is_some_and(|b| {
+        !b.relogin
+            && b.status
+                .as_ref()
+                .is_some_and(|status| status.address.is_some())
+    })
+}
+
+fn can_delete_mailbox(s: &View<'_>) -> bool {
+    s.mail
+        .mailbox()
+        .and_then(|b| b.status.as_ref())
+        .is_some_and(|status| status.address.is_none())
+}
+
+fn assistant(s: &mut State) {
+    if let Some(scope) = s.mail.scope() {
+        if s.mail
+            .mailbox()
+            .and_then(|b| b.status.as_ref())
+            .is_some_and(|status| status.bot.is_some())
+        {
+            if let Some(id) = s.mail.current.as_deref() {
+                super::island_dock::show_workbench(s, id);
+            }
+            s.mail.enqueue(MailAction::ReadAssistant(scope));
+        } else {
+            s.mail.confirmation = Some(Confirmation::MakeBot(scope));
+        }
+    }
+}
+
+fn delete_mailbox(s: &mut State) {
+    if let Some(scope) = s.mail.scope() {
+        s.mail.confirmation = Some(Confirmation::DeleteMailbox(scope));
+    }
+}
+
+pub(super) fn desktop_menu(state: &State, id: &str) -> super::menu::Menu {
+    let fallback = MailUi::default();
+    let s = View::new(state, Some(id.to_owned()), false, &fallback);
+    let blocked = s.mail.busy || !s.ready || s.mail.session.is_none();
+    let pick = |action: fn(&mut State)| {
+        s.action(move |s| {
+            super::panels::close(s);
+            action(s);
+        })
+    };
+    let menu = super::menu::Menu::new(200.);
+    if signed_in(&s) {
+        menu.item("mail-refresh", tr("刷新"), pick(|s| s.mail.refresh()))
+            .disabled(blocked)
+            .item("mail-assistant", tr("邮件助手"), pick(assistant))
+            .disabled(blocked)
+            .sep()
+    } else if can_delete_mailbox(&s) {
+        menu.item(
+            "mail-delete-mailbox",
+            t("删除 {0}", &[&island_name(&s, id)]),
+            pick(delete_mailbox),
+        )
+        .disabled(blocked)
+        .danger()
+        .sep()
+    } else {
+        menu
+    }
+}
+
 fn head(s: &View<'_>, k: &Kit, id: &str) -> El {
     let blocked = s.mail.busy || !s.ready || s.mail.session.is_none();
-    let b = s.mail.mailbox();
-    let status = b.and_then(|b| b.status.as_ref());
-    let signed_in =
-        status.is_some_and(|status| status.address.is_some()) && !b.is_some_and(|b| b.relogin);
+    let desktop = super::island_dock::detached(s, id);
     let name = island_name(s, id);
     let name = name.as_str();
     if !s.docked {
@@ -880,9 +947,8 @@ fn head(s: &View<'_>, k: &Kit, id: &str) -> El {
             .grow(1.0)
             .min_w(0.0),
     );
-    if status.is_some() {
-        if signed_in {
-            let has_bot = status.is_some_and(|status| status.bot.is_some());
+    if signed_in(s) {
+        if !desktop {
             head = head.child(tool(
                 s,
                 "mail-assistant",
@@ -890,18 +956,7 @@ fn head(s: &View<'_>, k: &Kit, id: &str) -> El {
                 &super::panels::icons::BOT,
                 blocked,
                 k,
-                move |s| {
-                    if let Some(scope) = s.mail.scope() {
-                        if has_bot {
-                            if let Some(id) = s.mail.current.as_deref() {
-                                super::island_dock::show_workbench(s, id);
-                            }
-                            s.mail.enqueue(MailAction::ReadAssistant(scope));
-                        } else {
-                            s.mail.confirmation = Some(Confirmation::MakeBot(scope));
-                        }
-                    }
-                },
+                assistant,
             ));
             head = head.child(tool(
                 s,
@@ -912,41 +967,42 @@ fn head(s: &View<'_>, k: &Kit, id: &str) -> El {
                 k,
                 |s| s.mail.refresh(),
             ));
-            head = head.child(tool(
-                s,
-                "mail-write",
-                if s.mail.compose().is_some() {
-                    "继续草稿"
-                } else {
-                    "写邮件"
-                },
-                &super::panels::icons::PENCIL,
-                blocked,
-                k,
-                |s| {
-                    s.mail.start_compose();
-                    open_card(s);
-                },
-            ));
         }
-        if status.is_some_and(|status| status.address.is_none()) {
-            head = head.child(super::icon_key::icon_key(
-                "mail-delete-mailbox",
-                t("删除 {0}", &[name]),
-                &super::icons::TRASH_2,
-                28.0,
-                k,
-                super::icon_key::Look::default().disabled(blocked),
-                s.action(|s: &mut State| {
-                    if let Some(scope) = s.mail.scope() {
-                        s.mail.confirmation = Some(Confirmation::DeleteMailbox(scope));
-                    }
-                }),
-            ));
-        }
+        head = head.child(tool(
+            s,
+            "mail-write",
+            if s.mail.compose().is_some() {
+                "继续草稿"
+            } else {
+                "写邮件"
+            },
+            &super::panels::icons::PENCIL,
+            blocked,
+            k,
+            |s| {
+                s.mail.start_compose();
+                open_card(s);
+            },
+        ));
+    } else if !desktop && can_delete_mailbox(s) {
+        head = head.child(super::icon_key::icon_key(
+            "mail-delete-mailbox",
+            t("删除 {0}", &[name]),
+            &super::icons::TRASH_2,
+            28.0,
+            k,
+            super::icon_key::Look::default().disabled(blocked),
+            s.action(delete_mailbox),
+        ));
     }
-    if super::island_dock::detached(s, id) {
-        return head.children(super::island_dock::desktop_keys(k, "mail-minimize", 28.0));
+    if desktop {
+        return head.children(super::island_dock::desktop_keys(
+            s,
+            k,
+            id,
+            "mail-minimize",
+            28.0,
+        ));
     }
     let minimize = id.to_owned();
     head.child(tool(
@@ -1045,12 +1101,7 @@ fn panel_body(s: &View<'_>, k: &Kit) -> El {
 /// `.mail-foot`: the letter's or the draft's actions, under a hairline, outside the scroll.
 fn foot(s: &View<'_>, k: &Kit) -> Option<El> {
     let b = s.mail.mailbox()?;
-    let signed_in = b
-        .status
-        .as_ref()
-        .is_some_and(|status| status.address.is_some())
-        && !b.relogin;
-    if !signed_in {
+    if !signed_in(s) {
         return None;
     }
     let tools = if s.mail.writing && s.mail.compose().is_some() {

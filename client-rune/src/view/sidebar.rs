@@ -322,15 +322,19 @@ pub(super) fn owner_menu(s: &State, k: &Kit) -> super::menu::Menu {
 }
 
 pub(super) fn add_menu(s: &State) -> super::menu::Menu {
-    let mut menu =
-        super::menu::Menu::new(200.0).item("bot-add-new", tr("创建新 Bot"), open_new_bot);
+    let mut menu = super::menu::Menu::new(200.0).item("bot-add-new", tr("创建新 Bot"), |s| {
+        super::panels::close(s);
+        open_new_bot(s);
+    });
     if s.hooks.session().can_create_team_bot(s) {
         menu = menu.item("bot-add-team", tr("创建团队 Bot"), |s| {
+            super::panels::close(s);
             let hooks = std::sync::Arc::clone(&s.hooks);
             hooks.navigation().open_new_team_bot(s);
         });
     }
     menu.item("bot-add-room", tr("拉群"), |s| {
+        super::panels::close(s);
         if super::quota::at_limit(s, "groups") {
             return super::quota::open_upgrade(s);
         }
@@ -653,19 +657,25 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
             )
             .size(key_size, key_size),
         );
-    s.motion.mark_mounted_anchor("new-bot");
-    let head = head.child(
+    let head = head.children((!desktop).then(|| {
+        s.motion.mark_mounted_anchor("new-bot");
         icon_button("new-bot", tr("新建"), &icons::PLUS, key_size, k, |s| {
             s.menu_at = None;
             open_panel(s, "bot-add", None)
         })
         .size(key_size, key_size)
-        .label(tr("新建")),
-    );
+        .label(tr("新建"))
+    }));
     let head = if narrow {
         head
     } else if desktop {
-        head.children(island_dock::desktop_keys(k, "sidebar-minimize", key_size))
+        head.children(island_dock::desktop_keys(
+            s,
+            k,
+            BOT,
+            "sidebar-minimize",
+            key_size,
+        ))
     } else {
         head.child(
             icon_button(

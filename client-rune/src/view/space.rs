@@ -294,6 +294,20 @@ impl SpaceState {
         self.trail.last().map_or("", |(path, _)| path)
     }
 
+    // A file is in its card, so the pane keeps the actions of its folder.
+    fn inside(&self) -> Option<&Value> {
+        self.shown.as_ref().filter(|item| !carded(item))
+    }
+
+    fn can_add(&self) -> bool {
+        self.inside().is_none() && matches!(self.listings.get(self.folder()), Some(Ok((_, true))))
+    }
+
+    fn show_recent(&self) -> bool {
+        self.inside()
+            .map_or_else(|| self.trail.is_empty(), |item| item["kind"] == "recent")
+    }
+
     #[cfg(test)]
     pub(crate) fn going(&self) -> Option<&str> {
         self.going.as_deref()
@@ -1923,14 +1937,38 @@ fn find(s: &mut State) {
     }
 }
 
+fn open_add(s: &mut State) {
+    s.space.close_menus();
+    s.panel = Some(ADD.into());
+    s.menu_at = None;
+}
+
+pub(super) fn desktop_menu(s: &State) -> super::menu::Menu {
+    let mut menu = super::menu::Menu::new(200.);
+    if s.space.show_recent() {
+        menu = menu.item("space-recent", tr("最近"), |s| {
+            super::panels::close(s);
+            toggle_recent(s);
+        });
+    }
+    if s.space.can_add() {
+        menu = menu
+            .item(ADD, tr("新建"), |s| {
+                super::panels::close(s);
+                open_add(s);
+            })
+            .disabled(!s.ready || s.space.busy());
+    }
+    menu
+}
+
 pub(super) fn pane(s: &State, k: &Kit) -> El {
     let space = &s.space;
-    // A file is in its card: the pane stays on its folder.
-    let inside = space.shown.as_ref().filter(|item| !carded(item));
-    let in_recent = inside.is_some_and(|item| item["kind"] == "recent");
+    let desktop = super::island_dock::detached(s, BOOKMARK);
+    let inside = space.inside();
+    let writable = space.can_add();
     let deep = inside.is_some() || !space.trail.is_empty();
     let listing = space.listings.get(space.folder());
-    let writable = inside.is_none() && matches!(listing, Some(Ok((_, true))));
     let name = match inside {
         Some(item) => title(item),
         None => space
@@ -1957,7 +1995,7 @@ pub(super) fn pane(s: &State, k: &Kit) -> El {
         } else {
             heading(s, k, "space-title", name, deep)
         })
-        .children(((!deep && inside.is_none()) || in_recent).then(|| {
+        .children((!desktop && space.show_recent()).then(|| {
             icon_button(
                 "space-recent",
                 tr("最近"),
@@ -1977,7 +2015,7 @@ pub(super) fn pane(s: &State, k: &Kit) -> El {
                 toggle_search,
             )
         }))
-        .children(writable.then(|| {
+        .children((!desktop && writable).then(|| {
             s.motion.mark_mounted_anchor(ADD);
             icon_button_off(
                 ADD,
@@ -1986,15 +2024,17 @@ pub(super) fn pane(s: &State, k: &Kit) -> El {
                 28.0,
                 k,
                 !s.ready || space.busy(),
-                |s| {
-                    s.space.close_menus();
-                    s.panel = Some(ADD.into());
-                    s.menu_at = None;
-                },
+                open_add,
             )
         }));
-    let header = if super::island_dock::detached(s, BOOKMARK) {
-        header.children(super::island_dock::desktop_keys(k, "space-minimize", 28.0))
+    let header = if desktop {
+        header.children(super::island_dock::desktop_keys(
+            s,
+            k,
+            BOOKMARK,
+            "space-minimize",
+            28.0,
+        ))
     } else {
         header.child(icon_button(
             "space-minimize",
@@ -3138,6 +3178,9 @@ fn open_menu(s: &mut State, item: &Value, at: Option<rune::PointerPress>) {
 }
 
 pub(super) fn menu_anchor(s: &State, panel: &str) -> Option<String> {
+    if panel == ADD && super::island_dock::detached(s, BOOKMARK) {
+        return Some(format!("island-more-{BOOKMARK}"));
+    }
     if matches!(panel, ADD | CRUMBS) {
         return Some(panel.to_owned());
     }
@@ -5093,9 +5136,11 @@ mod tests {
             assert!(w.find("menu-layer").is_some());
         })
         .unwrap();
-        for panel in [ADD, CRUMBS] {
-            assert_eq!(menu_anchor(&rt.state, panel).as_deref(), Some(panel));
-        }
+        assert_eq!(
+            menu_anchor(&rt.state, ADD).as_deref(),
+            Some("island-more-space")
+        );
+        assert_eq!(menu_anchor(&rt.state, CRUMBS).as_deref(), Some(CRUMBS));
     }
 
     #[test]

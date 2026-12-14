@@ -210,6 +210,8 @@ fn download(s: &State, k: &Kit) -> Option<El> {
 fn pane(s: &State, k: &Kit, widget: Option<&str>) -> El {
     let item = widget.and_then(|id| s.islands.iter().find(|item| item["id"] == id));
     let read_only = item.is_some_and(super::connector_widget::read_only);
+    let desktop = widget.filter(|id| super::island_dock::detached(s, id));
+    let inline = widget.filter(|_| desktop.is_none());
     let title = match widget {
         Some(_) => item
             .and_then(super::connector_widget::name)
@@ -297,7 +299,7 @@ fn pane(s: &State, k: &Kit, widget: Option<&str>) -> El {
         )),
     }
     .children(
-        widget
+        inline
             .zip(connector)
             .filter(|(_, kind)| !read_only && super::connector_widget::app(kind) == "github")
             .map(|(id, kind)| super::connector_widget::repositories_key(s, k, id, kind)),
@@ -312,7 +314,7 @@ fn pane(s: &State, k: &Kit, widget: Option<&str>) -> El {
             .filter(|_| !ice && connector.is_none())
             .and_then(|id| super::widget::refresh_key(s, k, id)),
     )
-    .children(widget.filter(|_| !ice && connector.is_none()).map(|id| {
+    .children(inline.filter(|_| !ice && connector.is_none()).map(|id| {
         let id = id.to_owned();
         icon_button_off(
             format!("island-edit-{id}"),
@@ -324,25 +326,11 @@ fn pane(s: &State, k: &Kit, widget: Option<&str>) -> El {
             move |s| super::island_dock::open_ask(s, &id),
         )
     }))
-    .children(widget.filter(|_| !ice && !read_only).map(|id| {
-        let id = id.to_owned();
-        let anchor = format!("island-more-{id}");
-        s.motion.mark_mounted_anchor(&anchor);
-        let open_id = id.clone();
-        icon_button_off(
-            anchor.clone(),
-            tr("更多操作"),
-            &icons::DOTS,
-            key_size,
-            k,
-            !s.ready || s.busy,
-            move |s| super::island_dock::open_header_menu(s, &open_id),
-        )
-        .on_drawn_layout_tx(move |s: &mut State, rect, tx| {
-            s.motion.record_anchor(&anchor, rect);
-            tx.live_only();
-        })
-    }))
+    .children(
+        inline
+            .filter(|_| !ice && !read_only)
+            .map(|id| super::island_dock::more_key(s, k, id, key_size, !s.ready || s.busy)),
+    )
     .children(
         widget
             .is_none()
@@ -351,25 +339,23 @@ fn pane(s: &State, k: &Kit, widget: Option<&str>) -> El {
     )
     .children(widget.is_none().then(|| download(s, k)).flatten())
     .children(widget.is_none().then(|| super::full_key(s, k)))
-    // A floating header already has a return button. Keep delete in its More menu.
-    .children(
-        widget
-            .filter(|id| !read_only && (ice || !super::island_dock::detached(s, id)))
-            .map(|id| {
-                let id = id.to_owned();
-                icon_button_off(
-                    format!("island-delete-{id}"),
-                    tr("删除"),
-                    &icons::TRASH_2,
-                    key_size,
-                    k,
-                    !s.ready || s.busy,
-                    move |s| super::island_dock::open_delete(s, &id),
-                )
-            }),
-    );
-    let header = if widget.is_some_and(|id| super::island_dock::detached(s, id)) {
-        header.children(super::island_dock::desktop_keys(k, close_key, key_size))
+    // A detached pane keeps management actions in More.
+    .children(inline.filter(|_| !read_only).map(|id| {
+        let id = id.to_owned();
+        icon_button_off(
+            format!("island-delete-{id}"),
+            tr("删除"),
+            &icons::TRASH_2,
+            key_size,
+            k,
+            !s.ready || s.busy,
+            move |s| super::island_dock::open_delete(s, &id),
+        )
+    }));
+    let header = if let Some(id) = desktop {
+        header.children(super::island_dock::desktop_keys(
+            s, k, id, close_key, key_size,
+        ))
     } else {
         header.child(icon_button(
             close_key,
