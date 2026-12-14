@@ -874,7 +874,7 @@ mod tests {
         let size = (1180.0, 800.0);
         let mut rt = App::new(AppSpec::new("Workbench", size, state, crate::view::view))
             .in_window_popup_menus(true)
-            .turn_scope_with_key(|_, _| {}, popout::leave)
+            .turn_scope_with_key(popout::enter, popout::leave)
             .headless_runtime(size, Env::new(false, 1.0));
         rt.frame(0.0);
         rt
@@ -1372,6 +1372,61 @@ mod tests {
                 .unwrap();
             }
         }
+    }
+
+    #[test]
+    fn widget_menus_preserve_an_open_settings_window_and_its_page() {
+        let (mut rt, widget) = opened(crate::fixtures::github_widget, "fixture-github");
+        rt.update(|s, tx| {
+            s.panel = Some("appearance".into());
+            s.glass_mode = "solid".into();
+            s.edits
+                .insert("custom-solid".into(), rune::TextEdit::new("#123456"));
+            popout::poll(s, 0., tx);
+        });
+        rt.frame(0.);
+        let settings = rt.state.popouts.panel().unwrap().key().to_owned();
+        for button in [
+            "island-more-fixture-github",
+            "island-repositories-fixture-github",
+        ] {
+            rt.with_window(&widget, |w| {
+                press(w, button);
+                w.settle_all();
+                w.frame(0.);
+                assert!(w.find("workbench-menu").is_some());
+            })
+            .unwrap();
+            rt.frame(0.);
+            assert_eq!(rt.state.panel.as_deref(), Some("appearance"), "{button}");
+            rt.with_window(&settings, |w| {
+                w.frame(0.);
+                assert!(w.find("settings-page-appearance").is_some());
+                assert!(w.find("colour-card").is_some());
+                assert!(w.find("workbench-menu").is_none());
+            })
+            .unwrap();
+            rt.with_window(&widget, |w| {
+                w.key(rune::KeyEvent {
+                    key: rune::Key::Escape,
+                    mods: Default::default(),
+                });
+                w.frame(0.);
+                assert!(w.find("workbench-menu").is_none());
+            })
+            .unwrap();
+            rt.frame(0.);
+            assert_eq!(rt.state.panel.as_deref(), Some("appearance"));
+            assert_eq!(rt.state.edits["custom-solid"].text, "#123456");
+            assert_eq!(rt.state.popouts.panel().unwrap().key(), settings);
+        }
+        rt.with_window(&widget, |w| press(w, "island-more-fixture-github"))
+            .unwrap();
+        remove(&mut rt.state, "fixture-github");
+        rt.frame(0.);
+        assert!(rt.state.island_dock.popup.is_none());
+        assert_eq!(rt.state.panel.as_deref(), Some("appearance"));
+        assert_eq!(rt.state.popouts.panel().unwrap().key(), settings);
     }
 
     #[test]

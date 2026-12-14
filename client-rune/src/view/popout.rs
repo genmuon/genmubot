@@ -128,6 +128,9 @@ pub(crate) struct Cards {
     observed_stage: Option<&'static str>,
     observed_prompt: Option<&'static str>,
     source: Option<String>,
+    /// A detached menu can coexist with a card that uses the same panel slot.
+    /// Only its originating widget sees the menu during its Rune turn.
+    widget_menu: Option<(String, String)>,
     /// Only fixed card kinds are remembered. Like inline card sizes these expire on reset.
     frames: std::collections::BTreeMap<&'static str, rune::WindowPlacement>,
     pub(super) width: std::cell::Cell<Option<f32>>,
@@ -159,6 +162,12 @@ fn hosted(slot: &Option<Host>) -> bool {
 }
 
 impl Cards {
+    fn menu_owner(&self, key: &str) -> bool {
+        self.widget_menu
+            .as_ref()
+            .is_some_and(|(owner, _)| owner == key)
+    }
+
     pub(crate) fn panel(&self) -> Option<&WindowHandle> {
         live(&self.panel)
     }
@@ -195,6 +204,12 @@ impl Cards {
 
 /// Keep a child in front of its own parent without pinning it above unrelated apps.
 fn focused(s: &mut State, active: bool, tx: &mut Tx) {
+    if !active
+        && let Some(key) = tx.window_key()
+        && s.island_dock.by_key(key).is_some()
+    {
+        dismiss_widget_menu(s, key);
+    }
     if active && let Some(child) = s.popouts.child(tx.window_key()) {
         if prompt(s).is_some() {
             child.focus();
@@ -219,7 +234,12 @@ pub(super) fn dismiss_widget_menu(s: &mut State, key: &str) {
     if context_menu::standard_open_in(s, Some(key)) {
         context_menu::dismiss_standard(s);
     }
-    if widget_menu_open(s, Some(key)) {
+    if s.popouts.menu_owner(key) && s.panel == s.popouts.observed {
+        // Removal can run from another window, outside the menu owner's turn.
+        enter(s, Some(key));
+        panels::close(s);
+        leave(s, Some(key));
+    } else if widget_menu_open(s, Some(key)) {
         panels::close(s);
     }
 }
@@ -271,15 +291,55 @@ fn placed(s: &mut State, frame: rune::WindowPlacement, tx: &mut Tx) -> bool {
     false
 }
 
+pub(crate) fn enter(s: &mut State, key: Option<&str>) {
+    if let Some((owner, menu)) = &mut s.popouts.widget_menu
+        && Some(owner.as_str()) == key
+        && let Some(page) = &mut s.panel
+    {
+        std::mem::swap(page, menu);
+    }
+}
+
+fn menu_turn(s: &State, key: &str) -> bool {
+    if s.popouts.menu_owner(key) {
+        // The menu is still open, or just closed. A real navigation wins.
+        return panel(s).is_none();
+    }
+    s.popouts.panel().is_some()
+        && widget_menu_open(s, Some(key))
+        && s.island_dock.by_key(key).is_some()
+}
+
+pub(crate) fn leave(s: &mut State, key: Option<&str>) {
+    if let Some(key) = key
+        && menu_turn(s, key)
+    {
+        // On the first press the action has already set s.panel to the menu.
+        // Later turns swap the same two strings, including when Escape clears it.
+        let held = s
+            .popouts
+            .widget_menu
+            .take()
+            .filter(|(owner, _)| owner == key)
+            .or_else(|| Some((key.to_owned(), s.popouts.observed.clone()?)));
+        if let Some((owner, page)) = held {
+            s.popouts.widget_menu = s.panel.replace(page).map(|menu| (owner, menu));
+            return;
+        }
+    }
+    observe(s, key);
+}
+
 /// Remember the origin of a navigation change, including controls that do not
 /// receive a Tx. Rune can poll within an input turn, before its leave hook.
-pub(crate) fn leave(s: &mut State, key: Option<&str>) {
+fn observe(s: &mut State, key: Option<&str>) {
     let key = key.filter(|key| *key != "main");
     let dialog = prompt(s).map(|p| p.name);
     if s.popouts.observed != s.panel
         || s.popouts.observed_stage != s.stage.open
         || s.popouts.observed_prompt != dialog
     {
+        s.popouts.widget_menu = None;
         s.popouts.observed.clone_from(&s.panel);
         s.popouts.observed_stage = s.stage.open;
         s.popouts.observed_prompt = dialog;
@@ -446,7 +506,10 @@ pub(crate) fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
         s.popouts = Cards::default();
         return had;
     }
-    leave(s, tx.window_key());
+    if tx.window_key().is_some_and(|key| menu_turn(s, key)) {
+        return false;
+    }
+    observe(s, tx.window_key());
     let mut changed = false;
     let stage = stage_name(s);
     if needs_window(s, &s.popouts.stage, stage) {
@@ -838,7 +901,7 @@ mod tests {
         spec.poll = Some(poll);
         let mut rt = App::new(spec)
             .in_window_popup_menus(true)
-            .turn_scope_with_key(|_, _| {}, leave)
+            .turn_scope_with_key(enter, leave)
             .headless_runtime(size, Env::new(false, 1.));
         rt.frame(0.);
         rt.update(|s, _| setup(s));

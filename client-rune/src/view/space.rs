@@ -5072,7 +5072,7 @@ mod tests {
             },
             crate::view::view,
         ))
-        .turn_scope_with_key(|_, _| {}, crate::view::popout::leave)
+        .turn_scope_with_key(crate::view::popout::enter, crate::view::popout::leave)
         .headless_runtime(size, Env::new(false, 1.0));
         rt.frame(0.0);
         rt.update(|s, tx| {

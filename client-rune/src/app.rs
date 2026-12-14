@@ -161,7 +161,7 @@ fn run_with_hooks(hooks: std::sync::Arc<dyn crate::hooks::ClientHooks>) -> Resul
     rune::orderly_exit();
     let mut app = App::new(spec)
         .args(rune_args)
-        .turn_scope_with_key(|_, _| {}, view::popout::leave)
+        .turn_scope_with_key(view::popout::enter, view::popout::leave)
         .chrome(Chrome {
             full_size_content: true,
             traffic_lights: Some((22.0, view::TRAFFIC_LIGHT_TOP)),

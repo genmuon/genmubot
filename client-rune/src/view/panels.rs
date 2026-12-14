@@ -659,6 +659,11 @@ pub fn close(s: &mut State) {
         }
         _ => {}
     }
+    // A widget menu does not own the card's pending edits or confirmation.
+    if s.panel.is_some() && s.popouts.top().is_some() && !super::popout::has_sheet(s) {
+        s.panel = None;
+        return;
+    }
     // A question left open goes with the sheet, so Escape never has a hidden one to put away.
     {
         let hooks = std::sync::Arc::clone(&s.hooks);
