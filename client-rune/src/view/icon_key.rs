@@ -46,6 +46,19 @@ pub fn icon_key(
     look: Look,
     action: impl Fn(&mut State) + 'static,
 ) -> El {
+    icon_key_tx(key, label, glyph, size, k, look, move |s, _| action(s))
+}
+
+/// The same header key for actions that need the originating window.
+pub(super) fn icon_key_tx(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    glyph: &'static Icon,
+    size: f32,
+    k: &Kit,
+    look: Look,
+    action: impl Fn(&mut State, &mut rune::Tx) + 'static,
+) -> El {
     icon_key_radius(
         key,
         label,
@@ -54,7 +67,7 @@ pub fn icon_key(
         crate::theme::radius::MD,
         k,
         look,
-        move |s, _| action(s),
+        action,
     )
 }
 

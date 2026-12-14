@@ -946,7 +946,7 @@ fn head(s: &View<'_>, k: &Kit, id: &str) -> El {
         }
     }
     if super::island_dock::detached(s, id) {
-        return head.child(super::island_dock::desktop_keys(k, "mail-minimize"));
+        return head.children(super::island_dock::desktop_keys(k, "mail-minimize", 28.0));
     }
     let minimize = id.to_owned();
     head.child(tool(

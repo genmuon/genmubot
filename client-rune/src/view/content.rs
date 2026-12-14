@@ -367,32 +367,30 @@ fn pane(s: &State, k: &Kit, widget: Option<&str>) -> El {
                     move |s| super::island_dock::open_delete(s, &id),
                 )
             }),
-    )
-    .child(
-        if widget.is_some_and(|id| super::island_dock::detached(s, id)) {
-            super::island_dock::desktop_keys(k, close_key)
-        } else {
-            icon_button(
-                close_key,
-                tr(if widget.is_some() {
-                    "最小化"
-                } else {
-                    "关闭面板"
-                }),
-                if widget.is_some() {
-                    &icons::MINIMIZE2
-                } else {
-                    &icons::X
-                },
-                if widget.is_some() { key_size } else { 28.0 },
-                k,
-                move |s| match widget_id.as_deref() {
-                    Some(id) => super::island_dock::minimize(s, id),
-                    None => close(s),
-                },
-            )
-        },
     );
+    let header = if widget.is_some_and(|id| super::island_dock::detached(s, id)) {
+        header.children(super::island_dock::desktop_keys(k, close_key, key_size))
+    } else {
+        header.child(icon_button(
+            close_key,
+            tr(if widget.is_some() {
+                "最小化"
+            } else {
+                "关闭面板"
+            }),
+            if widget.is_some() {
+                &icons::MINIMIZE2
+            } else {
+                &icons::X
+            },
+            if widget.is_some() { key_size } else { 28.0 },
+            k,
+            move |s| match widget_id.as_deref() {
+                Some(id) => super::island_dock::minimize(s, id),
+                None => close(s),
+            },
+        ))
+    };
     let header = match widget {
         Some(id) => super::island_dock::drag_header(s, header, id),
         None => super::reader::head(k, header),

@@ -617,6 +617,7 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
     let header_switcher = (narrow && !cfg!(any(target_os = "macos", windows)))
         .then(|| s.hooks.navigation().team_switcher_trigger(s, k, true))
         .flatten();
+    let key_size = 32.0;
     let head = row()
         .key("bot-panel-header")
         .min_h(36.0)
@@ -644,38 +645,38 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
                 "sidebar-search",
                 tr("搜索 Bot 和聊天记录"),
                 &icons::SEARCH,
-                32.0,
+                key_size,
                 k,
                 |s| {
                     s.open_search();
                 },
             )
-            .size(32.0, 32.0),
+            .size(key_size, key_size),
         );
     s.motion.mark_mounted_anchor("new-bot");
     let head = head.child(
-        icon_button("new-bot", tr("新建"), &icons::PLUS, 32.0, k, |s| {
+        icon_button("new-bot", tr("新建"), &icons::PLUS, key_size, k, |s| {
             s.menu_at = None;
             open_panel(s, "bot-add", None)
         })
-        .size(32.0, 32.0)
+        .size(key_size, key_size)
         .label(tr("新建")),
     );
     let head = if narrow {
         head
     } else if desktop {
-        head.child(island_dock::desktop_keys(k, "sidebar-minimize"))
+        head.children(island_dock::desktop_keys(k, "sidebar-minimize", key_size))
     } else {
         head.child(
             icon_button(
                 "sidebar-minimize",
                 tr("最小化"),
                 &icons::MINIMIZE2,
-                32.0,
+                key_size,
                 k,
                 |s| island_dock::minimize(s, BOT),
             )
-            .size(32.0, 32.0)
+            .size(key_size, key_size)
             .label(tr("最小化 Bot 面板")),
         )
     };

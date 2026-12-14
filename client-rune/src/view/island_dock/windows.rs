@@ -443,15 +443,14 @@ fn change_mode(s: &mut State, id: &str, mode: Mode, tx: &mut Tx) {
     s.island_dock.layouts_revision = s.island_dock.layouts_revision.wrapping_add(1);
 }
 
-pub(in crate::view) fn desktop_keys(k: &Kit, key: impl Into<String>) -> El {
-    row()
-        .center_y()
-        .gap(2.0)
-        .child(super::super::icon_key::round_icon_key_tx(
+pub(in crate::view) fn desktop_keys(k: &Kit, key: impl Into<String>, size: f32) -> [El; 2] {
+    use super::super::icon_key::icon_key_tx;
+    [
+        icon_key_tx(
             "widget-dock",
             tr("放回侧边栏"),
             &icons::ARROW_LEFT,
-            28.0,
+            size,
             k,
             Default::default(),
             |s, tx| {
@@ -459,24 +458,23 @@ pub(in crate::view) fn desktop_keys(k: &Kit, key: impl Into<String>) -> El {
                     dock(s, &id);
                 }
             },
-        ))
-        .child(shrink_key(k, key))
+        ),
+        icon_key_tx(
+            key,
+            tr("最小化"),
+            &icons::MINIMIZE2,
+            size,
+            k,
+            Default::default(),
+            shrink,
+        ),
+    ]
 }
 
-fn shrink_key(k: &Kit, key: impl Into<String>) -> El {
-    super::super::icon_key::round_icon_key_tx(
-        key,
-        tr("最小化"),
-        &icons::MINIMIZE2,
-        28.0,
-        k,
-        Default::default(),
-        |s, tx| {
-            if let Some(id) = current(s, tx.window_key()).cloned() {
-                change_mode(s, &id, Mode::Icon, tx);
-            }
-        },
-    )
+fn shrink(s: &mut State, tx: &mut Tx) {
+    if let Some(id) = current(s, tx.window_key()).cloned() {
+        change_mode(s, &id, Mode::Icon, tx);
+    }
 }
 
 fn current<'a>(s: &'a State, key: Option<&str>) -> Option<&'a String> {
@@ -834,7 +832,15 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
             .pr(6.0);
         line = line
             .child(movable(face, id))
-            .child(shrink_key(k, "widget-shrink"))
+            .child(super::super::icon_key::round_icon_key_tx(
+                "widget-shrink",
+                tr("最小化"),
+                &icons::MINIMIZE2,
+                28.0,
+                k,
+                Default::default(),
+                shrink,
+            ))
             .pr(8.0);
     }
     // The native window casts the outer shadow. Do not cut a second shadow into a square.
@@ -1231,6 +1237,64 @@ mod tests {
             );
             assert_eq!(rt.shared_window_keys().len(), 3);
             assert!(rt.find("pull-card").is_none());
+        }
+    }
+
+    #[test]
+    fn detached_header_actions_match_their_siblings_in_size_and_corner_radius() {
+        use crate::{fixtures, view::space};
+        for (setup, id, sibling, minimize) in [
+            (
+                fixtures::github_widget as fn(&mut State),
+                "fixture-github",
+                "island-more-fixture-github",
+                "island-minimize-fixture-github",
+            ),
+            (
+                fixtures::mail_inbox,
+                "fixture-mail",
+                "mail-write",
+                "mail-minimize",
+            ),
+            (
+                |s| fixtures::space(s, "mine"),
+                space::BOOKMARK,
+                "space-search",
+                "space-minimize",
+            ),
+            (fixtures::bot_list, BOT, "new-bot", "sidebar-minimize"),
+        ] {
+            let (mut rt, key) = opened(setup, id);
+            rt.with_window(&key, |w| {
+                w.frame(0.);
+                w.settle_all();
+                w.frame(0.);
+                let shape = |key: &str| {
+                    let [x, y, width, height] = w
+                        .presented(key)
+                        .unwrap_or_else(|| panic!("missing {key}"))
+                        .0;
+                    let face = w
+                        .instances
+                        .iter()
+                        .find(|i| {
+                            i.params[1] != rune::render::KIND_GLYPH
+                                && i.rect
+                                    .iter()
+                                    .zip([x, y, width, height])
+                                    .all(|(a, b)| (a - b).abs() < 0.5)
+                        })
+                        .unwrap_or_else(|| panic!("missing face for {key}"));
+                    (width, height, face.radii)
+                };
+                let expected = shape(sibling);
+                assert_eq!(expected.0, expected.1, "{sibling}");
+                assert_eq!(expected.2, [crate::theme::radius::MD; 4], "{sibling}");
+                for button in ["widget-dock", minimize] {
+                    assert_eq!(shape(button), expected, "{id} {button}");
+                }
+            })
+            .unwrap();
         }
     }
 

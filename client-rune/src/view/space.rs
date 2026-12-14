@@ -1992,22 +1992,22 @@ pub(super) fn pane(s: &State, k: &Kit) -> El {
                     s.menu_at = None;
                 },
             )
-        }))
-        .child(if super::island_dock::detached(s, BOOKMARK) {
-            super::island_dock::desktop_keys(k, "space-minimize")
-        } else {
-            icon_button(
-                "space-minimize",
-                tr("最小化"),
-                &icons::MINIMIZE2,
-                28.0,
-                k,
-                |s| {
-                    s.space.exit_selection();
-                    super::island_dock::minimize(s, BOOKMARK);
-                },
-            )
-        });
+        }));
+    let header = if super::island_dock::detached(s, BOOKMARK) {
+        header.children(super::island_dock::desktop_keys(k, "space-minimize", 28.0))
+    } else {
+        header.child(icon_button(
+            "space-minimize",
+            tr("最小化"),
+            &icons::MINIMIZE2,
+            28.0,
+            k,
+            |s| {
+                s.space.exit_selection();
+                super::island_dock::minimize(s, BOOKMARK);
+            },
+        ))
+    };
     let mut body = col()
         .key("space-body")
         .w_full()
