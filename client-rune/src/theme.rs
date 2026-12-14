@@ -21,7 +21,7 @@ pub mod radius {
 
 pub fn parse(value: &str) -> Option<Color> {
     let bytes = value.strip_prefix('#')?;
-    if bytes.len() != 6 || !bytes.is_ascii() {
+    if bytes.len() != 6 || !bytes.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let channel = |at| {
@@ -125,9 +125,9 @@ pub(crate) const FLOW_PALETTES: [FlowPalette; 4] = [
     },
 ];
 
-/// The old custom choice took its accent from the glass, too.
+/// The default and the former "custom" mode both track the first glass colour.
 pub(crate) fn follows_glass(s: &crate::model::State) -> bool {
-    matches!(s.flow_palette.as_str(), "theme" | "custom")
+    !FLOW_PALETTES.iter().any(|p| p.id == s.flow_palette)
 }
 
 /// The fixed palette also supplies the fallback when Follow theme has no tint.
@@ -288,8 +288,8 @@ pub fn chosen(k: &Kit, e: El) -> El {
 
 /// `chosen`'s fill, for a chosen thing that draws its own edge.
 pub fn chosen_fill(k: &Kit) -> Color {
-    if is_solid(k) {
-        return k.c.text_base.alpha(if k.dark { 0.16 } else { 0.10 });
+    if is_solid(k) || is_clay(k) {
+        return k.c.pressed;
     }
     k.c.bg_accent.alpha(selection_alpha(k.dark, k.c.bg_accent))
 }
@@ -924,7 +924,9 @@ pub fn primary_fill(k: &Kit) -> Color {
 
 /// Tint the glint to keep the label legible when hover and highlight overlap.
 pub(crate) fn action_highlight(k: &Kit) -> Color {
-    let tint = if k.c.submit_fg == Color::WHITE && !is_clay(k) {
+    let tint = if is_solid(k) || is_clay(k) {
+        mix_oklab(k.c.bg_accent, Color::WHITE, 0.2)
+    } else if k.c.submit_fg == Color::WHITE {
         k.c.submit_highlight
     } else {
         Color::WHITE
@@ -1045,18 +1047,9 @@ fn accent(k: &mut Kit, color: Color, ink: Color, on_color: Color) {
 
 /// Follow the first glass swatch, including custom hex values. The second swatch
 /// contributes to the moving light only.
-fn follow_glass(k: &mut Kit, colour: Color, surface: Color) {
-    let foreground = if contrast(Color::BLACK, colour) > contrast(Color::WHITE, colour) {
-        Color::BLACK
-    } else {
-        Color::WHITE
-    };
+fn follow_glass(k: &mut Kit, colour: Color, background: Color) {
+    let foreground = contrasting_ink(colour);
     let ink = if k.dark { Color::WHITE } else { Color::BLACK };
-    let background = if contrast(ink, surface) < contrast(ink, k.c.page) {
-        surface
-    } else {
-        k.c.page
-    };
     let amount = selection_alpha(k.dark, colour);
     let selected = if k.dark {
         background.mix(colour, amount)
@@ -1072,6 +1065,14 @@ fn follow_glass(k: &mut Kit, colour: Color, surface: Color) {
     k.c.submit_highlight = mix_oklab(colour, Color::WHITE, 0.28).alpha(k.c.submit_highlight.a);
     k.c.hover = colour.alpha(0.09);
     k.c.pressed = colour.alpha(0.15);
+}
+
+fn contrasting_ink(surface: Color) -> Color {
+    if contrast(Color::BLACK, surface) > contrast(Color::WHITE, surface) {
+        Color::BLACK
+    } else {
+        Color::WHITE
+    }
 }
 
 fn contrast(first: Color, second: Color) -> f32 {
@@ -1186,9 +1187,16 @@ fn mix_for_contrast(
     surface_b: Color,
 ) -> Color {
     let min_contrast = |cand: Color| contrast(cand, surface_a).min(contrast(cand, surface_b));
-    let initial = mix_oklab(base, ink, floor_amount);
+    let initial = if floor_amount == 0.0 {
+        base
+    } else {
+        mix_oklab(base, ink, floor_amount)
+    };
     if min_contrast(initial) >= min_ratio {
         return initial;
+    }
+    if min_contrast(ink) <= min_ratio {
+        return ink;
     }
     let (mut lo, mut hi) = (floor_amount, 1.0_f32);
     for _ in 0..10 {
@@ -1272,9 +1280,13 @@ fn solid_tone(page: Color) -> SolidTone {
         );
     }
 
-    let dark = page.luminance() < 0.27;
-    let ink = if dark { Color::WHITE } else { c(GRAPHITE_900) };
-    if dark {
+    // A mid-tone paper may need black ink even if it looks dark next to white.
+    let ink = if contrast(c(GRAPHITE_900), page) >= 4.65 {
+        c(GRAPHITE_900)
+    } else {
+        contrasting_ink(page)
+    };
+    if ink == Color::WHITE {
         let [l, ..] = page.to_oklab();
         // Mid-tone dark picker colours (e.g. #7a6a9a, #808080-#8c8c8c) lose white-ink contrast if
         // lifted higher; ground the sheet and card deeper so both keep >= 4.5:1 contrast against
@@ -1322,8 +1334,7 @@ fn solid_tone(page: Color) -> SolidTone {
         let [l, ..] = page.to_oklab();
         let mut sheet_dl = if l > 0.94 { -0.06 } else { -0.045 };
         let mut sheet = oklab_step(page, sheet_dl, 0.92);
-        // Near the 0.27 light luminance cutoff (e.g. #8e8e8e, #b08840), bound sheet darkening so
-        // primary ink on sheet keeps >= 4.5:1 WCAG contrast while card lifts above it.
+        // Bound sheet darkening near the crossover between black and white ink.
         while contrast(ink, sheet) < 4.6 && sheet_dl < 0.0 {
             sheet_dl = (sheet_dl + 0.01).min(0.0);
             sheet = oklab_step(page, sheet_dl, 0.92);
@@ -1338,6 +1349,9 @@ fn solid_tone(page: Color) -> SolidTone {
             if contrast(card, sheet) < 1.18 {
                 sheet = oklab_step(page, sheet_dl - 0.03, 0.92);
             }
+        }
+        if contrast(ink, sheet) < 4.55 {
+            sheet = page;
         }
         let bubble = if contrast(card, page) >= 1.15 {
             card
@@ -1364,7 +1378,7 @@ pub fn with_system(s: &crate::model::State, system_dark: bool) -> Kit {
         "light" => false,
         _ => system_dark,
     };
-    let mut k = kit_with_palette(dark, button_palette(s));
+    let mut k;
     // clay.css rides on the solid theme: its ground is the paper, then its own ink and keys.
     let clay = (s.glass_mode == "clay").then_some(match s.glass_clay.as_str() {
         "sakura" => ("#f7eef0", "#fcf0f2", "#f7dae0", "#edc0ca", "#9c3f55"),
@@ -1379,10 +1393,10 @@ pub fn with_system(s: &crate::model::State, system_dark: bool) -> Kit {
             Some((ground, ..)) => c(ground),
             None => parse(&s.glass_solid).unwrap_or(Color::WHITE),
         };
-        let dark = page.luminance() < 0.27;
-        k = kit(dark);
         let tone = solid_tone(page);
         let ink = tone.ink;
+        let dark = ink.luminance() > page.luminance();
+        k = kit(dark);
         k.c.page = page;
         k.c.bg_deep = page;
         k.c.bg_base = tone.sheet;
@@ -1394,18 +1408,44 @@ pub fn with_system(s: &crate::model::State, system_dark: bool) -> Kit {
         k.c.text_base = ink;
         k.c.text_strong = ink;
         k.c.std_text = ink;
-        k.c.text_weak = tone.text_weak;
-        k.c.text_muted = tone.text_muted;
-        k.c.text_faint = tone.text_muted;
+        let surfaces = [page, tone.sheet, tone.card];
+        let backdrop = surfaces
+            .into_iter()
+            .min_by(|a, b| contrast(ink, *a).total_cmp(&contrast(ink, *b)))
+            .unwrap();
+        let secondary =
+            |color, target| mix_for_contrast(color, ink, 0.0, target, backdrop, backdrop);
+        k.c.text_weak = secondary(tone.text_weak, 5.0);
+        k.c.text_muted = secondary(tone.text_muted, 4.56);
+        k.c.text_faint = k.c.text_muted;
         k.c.icon_base = ink;
-        k.c.icon_muted = tone.text_muted;
-        k.c.icon_faint = tone.text_muted;
+        k.c.icon_muted = k.c.text_muted;
+        k.c.icon_faint = k.c.text_muted;
         k.c.border_base = ink.alpha(if dark { 0.16 } else { 0.14 });
         k.c.border_muted = k.c.border_base;
         k.c.border_weak = k.c.border_base;
-        k.c.hover = ink.alpha(if dark { 0.09 } else { 0.06 });
-        k.c.pressed = ink.alpha(if dark { 0.15 } else { 0.11 });
-        accent(&mut k, ink, ink, page);
+        // A wash towards the ink can erase the contrast on medium papers.
+        let opposite = if dark { Color::BLACK } else { Color::WHITE };
+        let wash = if surfaces.into_iter().any(|bg| {
+            contrast(ink, bg.mix(ink, 0.10)) < 4.55 || contrast(ink, mix_srgb(bg, ink, 0.10)) < 4.55
+        }) {
+            opposite
+        } else {
+            ink
+        };
+        k.c.hover = wash.alpha(0.06);
+        k.c.pressed = wash.alpha(0.10);
+        let on_button = mix_for_contrast(
+            page,
+            opposite,
+            0.0,
+            5.0,
+            ink,
+            mix_oklab(ink, Color::WHITE, 0.08),
+        );
+        accent(&mut k, ink, ink, on_button);
+    } else {
+        k = kit_with_palette(dark, button_palette(s));
     }
     if let Some((_, tint, soft, edge, ink)) = clay {
         k.c.layer_01 = c(tint);
@@ -1422,7 +1462,7 @@ pub fn with_system(s: &crate::model::State, system_dark: bool) -> Kit {
         k.c.icon_faint = k.c.text_faint;
         accent(&mut k, c(ink), c(ink), Color::WHITE);
         k.c.hover = c(ink).alpha(0.08);
-        k.c.pressed = c(ink).alpha(0.14);
+        k.c.pressed = c(ink).alpha(0.10);
     } else if s.glass_mode != "solid" {
         // Glass tints the page and ordinary ink independently of the button choice.
         let glass = s.glass_colors.first().and_then(|v| parse(v));
@@ -1436,11 +1476,18 @@ pub fn with_system(s: &crate::model::State, system_dark: bool) -> Kit {
         k.c.text_weak = tint(k.c.text_weak, 0.08);
         let muted = tint(k.c.text_muted, 0.08);
         k.c.text_muted = if let Some(colour) = glass {
+            // Cards blend the neutral sheet into the tinted one. Keep labels
+            // legible at both extremes, including black glass in dark mode.
             let surface = sheet(s, &k);
+            let background = [surface, k.c.page, k.c.bg_base]
+                .into_iter()
+                .min_by(|a, b| contrast(ink, *a).total_cmp(&contrast(ink, *b)))
+                .unwrap();
             if follows_glass(s) {
-                follow_glass(&mut k, colour, surface);
+                follow_glass(&mut k, colour, background);
             }
-            mix_for_contrast(muted, ink, 0.0, 4.51, k.c.page, surface)
+            k.c.text_weak = mix_for_contrast(k.c.text_weak, ink, 0.0, 4.6, background, background);
+            mix_for_contrast(muted, ink, 0.0, 4.56, background, background)
         } else if k.dark {
             mix_oklab(muted, ink, 0.15)
         } else {
@@ -1685,7 +1732,7 @@ pub fn material(id: u32) -> Option<Material> {
         16 => Material::Solid,
         18 => Material::Frosted(Sheet, 14.0),
         19 => Material::Frosted(Pill, 11.0),
-        // Live glass preview card on the onboarding appearance step (onboarding.rs).
+        // The onboarding appearance form previews its own glass.
         21 => Material::Frosted(Sheet, 14.0),
         // Widget panes in the dock.
         64..=127 => Material::Frosted(Sheet, 14.0),
@@ -2191,6 +2238,69 @@ mod tests {
     }
 
     #[test]
+    fn paper_and_clay_keys_keep_their_ink_during_selection_and_hover() {
+        for (mode, colours) in [
+            (
+                "solid",
+                &[
+                    "#ffffff", "#f3f1ec", "#dad6cd", "#1f1e1c", "#000000", "#10175f", "#1a2817",
+                    "#808080", "#777777", "#757575", "#ff0000", "#87960f", "#00a51e", "#3d3652",
+                ][..],
+            ),
+            ("clay", &["sky", "sakura", "mint", "milk", "wisteria"][..]),
+        ] {
+            for &colour in colours {
+                let s = State {
+                    glass_mode: mode.into(),
+                    glass_solid: if mode == "solid" {
+                        colour.into()
+                    } else {
+                        "#000000".into()
+                    },
+                    glass_clay: if mode == "clay" {
+                        colour.into()
+                    } else {
+                        "sky".into()
+                    },
+                    ..State::default()
+                };
+                let k = with_system(&s, false);
+                let check = |fg, bg| {
+                    assert!(
+                        contrast(fg, bg) >= 4.5,
+                        "{colour} {} on {}",
+                        fg.hex(),
+                        bg.hex()
+                    )
+                };
+                let other = with_system(&s, true);
+                assert_eq!(k.c.page, other.c.page);
+                assert_eq!(k.c.bg_accent, other.c.bg_accent);
+                for bg in [k.c.page, sheet(&s, &k), face_fill(&k)] {
+                    check(k.c.text_muted, bg);
+                    check(k.c.text_weak, bg);
+                    let fill = chosen_fill(&k);
+                    for selected in [
+                        bg.mix(fill.alpha(1.0), fill.a),
+                        mix_srgb(bg, fill.alpha(1.0), fill.a),
+                    ] {
+                        check(k.c.text_base, selected);
+                        check(k.c.text_accent, selected);
+                    }
+                }
+                let primary = primary_fill(&k);
+                let shine = action_highlight(&k);
+                check(k.c.submit_fg, k.c.bg_accent);
+                for bg in [primary, mix_oklab(primary, Color::WHITE, 0.08)] {
+                    check(k.c.submit_fg, bg);
+                    check(k.c.submit_fg, bg.mix(shine.alpha(1.0), shine.a));
+                    check(k.c.submit_fg, mix_srgb(bg, shine.alpha(1.0), shine.a));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn cards_and_lines_stand_out_on_any_solid_paper() {
         for paper in [
             // All 7 curated SOLID_PALETTE presets
@@ -2350,7 +2460,16 @@ mod tests {
                     check("button", c.submit_fg, fill, 4.5);
                 }
                 let amount = chosen_fill(&k).a;
-                for bg in [c.page, sheet(&s, &k)] {
+                let panel = sheet(&s, &k);
+                let card = face_fill(&k);
+                for bg in [
+                    c.page,
+                    panel,
+                    panel.mix(card.alpha(1.0), card.a),
+                    mix_srgb(panel, card.alpha(1.0), card.a),
+                ] {
+                    check("muted", c.text_muted, bg, 4.5);
+                    check("secondary", c.text_weak, bg, 4.5);
                     check("focus", c.border_focus, bg, 3.0);
                     check("label", c.text_accent, bg, 4.5);
                     for selected in [

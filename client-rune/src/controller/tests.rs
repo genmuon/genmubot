@@ -2919,7 +2919,7 @@ fn a_failed_cli_upgrade_stays_with_its_provider_and_computer() {
 fn start_screen_waits_for_the_saved_look_and_background_then_never_returns() {
     let (mut state, receive, events) = connected();
     let k = crate::theme::kit(false);
-    let shown = |s: &State| crate::onboarding::view(s, &k, true).is_some();
+    let shown = |s: &State| crate::onboarding::view(s, &k, true, (1280.0, 860.0)).is_some();
     assert!(shown(&state), "the saved appearance has not arrived");
     // The worker sends the preferences before the first Bot list.
     events
@@ -4683,7 +4683,7 @@ fn cold_start_snapshot_hands_over_seamlessly_without_blank_flash() {
     // Frame 1: onboarding::view returns None so the workspace renders immediately.
     let kit = crate::theme::kit(false);
     assert!(
-        crate::onboarding::view(&state, &kit, true).is_none(),
+        crate::onboarding::view(&state, &kit, true, (1280.0, 860.0)).is_none(),
         "quiet startup with snapshot_preview must render workspace on frame 1"
     );
 
@@ -4694,7 +4694,7 @@ fn cold_start_snapshot_hands_over_seamlessly_without_blank_flash() {
     assert_eq!(state.bots.len(), 1);
     assert_eq!(state.messages.len(), 2);
     assert_eq!(state.threads.len(), 1);
-    assert!(crate::onboarding::view(&state, &kit, true).is_none());
+    assert!(crate::onboarding::view(&state, &kit, true, (1280.0, 860.0)).is_none());
 
     // Connected + matching-scope Preferences adopt workbench without wiping preview.
     events.send(Event::Connected(5)).unwrap();
@@ -4717,7 +4717,7 @@ fn cold_start_snapshot_hands_over_seamlessly_without_blank_flash() {
     assert_eq!(state.bots.len(), 1);
     assert_eq!(state.messages.len(), 2);
     assert!(
-        crate::onboarding::view(&state, &kit, true).is_none(),
+        crate::onboarding::view(&state, &kit, true, (1280.0, 860.0)).is_none(),
         "holding must not flash bouncing dots while snapshot_preview is active"
     );
 
@@ -4737,7 +4737,7 @@ fn cold_start_snapshot_hands_over_seamlessly_without_blank_flash() {
     assert!(state.settled);
     assert_eq!(state.bots[0]["name"], "Alpha Live");
     assert_eq!(state.messages.len(), 2);
-    assert!(crate::onboarding::view(&state, &kit, true).is_none());
+    assert!(crate::onboarding::view(&state, &kit, true, (1280.0, 860.0)).is_none());
 }
 
 #[test]
@@ -4829,7 +4829,7 @@ fn cold_start_snapshot_dismisses_and_clears_disk_on_interactive_login_or_sign_ou
     );
     let kit = crate::theme::kit(false);
     assert!(
-        crate::onboarding::view(&state, &kit, true).is_some(),
+        crate::onboarding::view(&state, &kit, true, (1280.0, 860.0)).is_some(),
         "interactive login card must be shown once preview is dismissed"
     );
 
@@ -4859,8 +4859,12 @@ fn setup_only_replaces_the_colours_explicitly_picked_on_this_device() {
                 state.bridge.as_mut().unwrap().carry_setup_preferences = setup;
                 state.flow_palette = "ocean".into();
                 state.glass_colors = vec!["#112233".into()];
-                state.onboarding.first_palette = pick_buttons.then_some("ocean");
-                state.onboarding.glass_edited = pick_glass;
+                if pick_buttons {
+                    state.onboarding.look_edits.insert("flowPalette");
+                }
+                if pick_glass {
+                    state.onboarding.look_edits.insert("glassColors");
+                }
                 events
                     .send(restored_preferences(
                         0,
@@ -4880,11 +4884,33 @@ fn setup_only_replaces_the_colours_explicitly_picked_on_this_device() {
                     assert_eq!(state.glass_colors, ["#609090", "#abcd01"]);
                 }
                 assert!(crate::theme::flow_light(&state).is_some());
-                assert!(state.onboarding.first_palette.is_none());
-                assert!(!state.onboarding.glass_edited);
+                assert!(state.onboarding.look_edits.is_empty());
             }
         }
     }
+}
+
+#[test]
+fn untouched_setup_rows_keep_the_workbench_appearance() {
+    let (mut state, _, events) = connected();
+    state.bridge.as_mut().unwrap().carry_setup_preferences = true;
+    events
+        .send(restored_preferences(
+            0,
+            json!({
+                "glassMode":"clay", "glassClay":"mint", "glassSolid":"#10175f", "themeMode":"dark",
+                "flowPalette":"teal", "glassTint":85, "glassColors":["#6e8a6a"]
+            }),
+        ))
+        .unwrap();
+    poll_once(&mut state);
+    assert_eq!(state.glass_mode, "clay");
+    assert_eq!(state.glass_clay, "mint");
+    assert_eq!(state.glass_solid, "#10175f");
+    assert_eq!(state.theme_mode, "dark");
+    assert_eq!(state.flow_palette, "teal");
+    assert_eq!(state.glass_tint, 85.0);
+    assert_eq!(state.glass_colors, ["#6e8a6a"]);
 }
 
 #[test]
@@ -4892,8 +4918,13 @@ fn onboarding_setup_preferences_survive_initial_empty_preferences_load() {
     let (mut state, commands, events) = connected();
     state.glass_mode = "flow".into();
     state.flow_palette = "mulberry".into();
-    state.onboarding.first_palette = Some("mulberry");
-    state.onboarding.glass_edited = true;
+    state.onboarding.look_edits.extend([
+        "flowPalette",
+        "glassColors",
+        "themeMode",
+        "theme",
+        "glassTint",
+    ]);
     state.theme_mode = "dark".into();
     state.dark = true;
     state.glass_colors = vec!["#1a2b3c".into(), "#c23b3b".into()];

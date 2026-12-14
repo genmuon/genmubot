@@ -4906,15 +4906,21 @@ fn stage_preferences(
 ) {
     if baseline.is_none() {
         let mut initial = genmubot_client_core::workbench_preferences(&value);
-        // The first frame has already restored the primary's values and applied explicit
-        // choices made in setup. Compare the two colour settings independently.
-        if let Some(palette) = shared.get("flowPalette") {
-            initial["flowPalette"] = palette.clone();
+        // The first frame already includes setup edits. Compare each appearance
+        // row with the same defaults used to hydrate a sparse primary response.
+        let defaults = super::saved(&crate::model::State::default());
+        for key in [
+            "theme",
+            "themeMode",
+            "glassMode",
+            "flowPalette",
+            "glassColors",
+            "glassSolid",
+            "glassClay",
+            "glassTint",
+        ] {
+            initial[key] = shared.get(key).unwrap_or(&defaults[key]).clone();
         }
-        initial["glassColors"] = shared
-            .get("glassColors")
-            .cloned()
-            .unwrap_or_else(|| json!([]));
         *baseline = Some(initial);
     }
     *pending = Some((session, value, now));

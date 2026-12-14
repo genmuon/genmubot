@@ -415,7 +415,6 @@ pub struct Onboarding {
     skipped_models: bool,
     completing_setup: bool,
     completed: Option<CompletedSetup>,
-    viewport: [f32; 2],
     session: Option<u32>,
     queued: Option<Request>,
     busy: bool,
@@ -510,10 +509,8 @@ pub struct Onboarding {
     link: Option<crate::hooks::TeamLink>,
     /// This device's first run: the language is picked before the sign-in card.
     pub language_first: bool,
-    /// A deliberate first-screen pick survives connecting or restarting the primary.
-    pub(crate) first_palette: Option<&'static str>,
-    /// Only a deliberate edit in the optional appearance step replaces the workbench glass.
-    pub(crate) glass_edited: bool,
+    /// Only rows touched during setup can override an existing workbench look.
+    pub(crate) look_edits: std::collections::BTreeSet<&'static str>,
 }
 
 #[derive(Default)]
@@ -725,6 +722,12 @@ impl Onboarding {
             };
         }
         o
+    }
+
+    pub(crate) fn edited_look(&mut self, key: &'static str) {
+        if self.active() {
+            self.look_edits.insert(key);
+        }
     }
 
     pub(crate) fn active(&self) -> bool {
@@ -980,14 +983,12 @@ impl Onboarding {
         local_only_skips_login: bool,
     ) {
         *self = Self {
-            viewport: self.viewport,
             session,
             quiet: false,
             link: self.link.take(),
             relogin_email: self.relogin_email.take(),
             language_first: self.language_first,
-            first_palette: self.first_palette,
-            glass_edited: self.glass_edited,
+            look_edits: std::mem::take(&mut self.look_edits),
             ..Self::desktop()
         };
         match result {
@@ -1676,7 +1677,6 @@ impl Onboarding {
             Kind::SignOut => {
                 *self = Self {
                     phase: Phase::Login,
-                    viewport: self.viewport,
                     session: self.session,
                     ..Self::default()
                 };
@@ -2442,7 +2442,7 @@ const LANGUAGE_SELECT: &str = "onboarding-language";
 
 /// A greeting, language and colour choices, then Continue.
 /// The open list goes into `layer`, over the page.
-fn language_card(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+fn language_card(s: &State, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
     use genmubot_client_core::i18n::{LANGUAGES, current};
     let now = current();
     let names: Vec<String> = LANGUAGES
@@ -2472,7 +2472,18 @@ fn language_card(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     }
     let button_label = tr("按键颜色");
     let label_font = crate::theme::font(k, 15.0, 500.0);
-    let label_width = rune::text::measure(&button_label, &[], label_font, None).0;
+    let swatches = crate::view::tabs::swatch_strip_width(crate::theme::FLOW_PALETTES.len());
+    // Two insets, the palette icon and two gaps share the row with the label.
+    let label_space = width - 2.0 * 12.0 - 16.0 - 2.0 * 8.0 - swatches;
+    let button_label = if rune::text::measure(&button_label, &[], label_font, None)
+        .0
+        .ceil()
+        > label_space
+    {
+        tr("颜色")
+    } else {
+        button_label
+    };
     let field = row()
         .key("onboarding-language-trigger")
         .role("combobox")
@@ -2554,16 +2565,17 @@ fn language_card(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                         .py(6.0)
                         .gap(8.0)
                         .center_y()
-                        .flex_wrap()
                         .child(
                             icon(&crate::view::panels::icons::PALETTE, 16.0).color(k.c.text_muted),
                         )
                         .child(
                             text(button_label)
+                                .key("onboarding-palette-label")
                                 .font(label_font)
                                 .color(k.c.text_base)
                                 .grow(1.0)
-                                .min_w(label_width),
+                                .min_w(0.0)
+                                .max_lines(1),
                         )
                         .child(crate::view::panels::appearance::palette_bar(s, k, false)),
                 ),
@@ -3239,82 +3251,6 @@ fn back_to_look(s: &mut State) {
     }
 }
 
-/// Live frosted-glass preview sitting directly over the viewport's aurora on `Phase::Look`
-/// so material, light or dark mode and glass opacity show in real time.
-fn look_preview(s: &State, k: &Kit) -> El {
-    let mode_name = match s.glass_mode.as_str() {
-        "solid" => tr("纯色"),
-        "clay" => tr("软陶"),
-        _ => tr("流光"),
-    };
-    let subtitle = if s.glass_mode == "flow" {
-        format!(
-            "{} · {}",
-            tr("预览"),
-            genmubot_client_core::i18n::t("不透明度 {0}%", &[&format!("{:.0}", s.glass_tint)])
-        )
-    } else {
-        tr("预览")
-    };
-    let badge = el()
-        .px(9.0)
-        .py(3.0)
-        .radius(crate::theme::radius::PILL)
-        .fill(k.c.bg_accent.alpha(0.14))
-        .child(
-            text(mode_name)
-                .font(crate::theme::font(k, 11.5, 600.0))
-                .color(k.c.text_accent),
-        );
-    let content = row()
-        .w_full()
-        .px(16.0)
-        .py(14.0)
-        .gap(12.0)
-        .center_y()
-        .child(
-            picture(
-                s,
-                "onboarding-look-preview-icon",
-                include_bytes!("../assets/icon-192.png"),
-                34.0,
-            )
-            .radius(crate::theme::radius::MD),
-        )
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(3.0)
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .center_y()
-                        .child(
-                            text("Genmubot")
-                                .font(crate::theme::font(k, 14.0, 700.0))
-                                .color(k.c.text_base),
-                        )
-                        .child(badge),
-                )
-                .child(
-                    text(subtitle)
-                        .font(crate::theme::font(k, 12.0, 400.0))
-                        .color(k.c.text_muted),
-                ),
-        )
-        .child(
-            el().size(28.0, 28.0)
-                .radius(crate::theme::radius::PILL)
-                .fill(k.c.bg_accent)
-                .a11y_hidden(),
-        );
-    crate::theme::surface(content, s, k, 21)
-        .key("onboarding-look-preview")
-        .w_full()
-}
-
 fn avatar_dialog(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
     use crate::view::{bot_avatar, panels};
 
@@ -3370,7 +3306,7 @@ fn offline_hint(o: &Onboarding) -> Option<String> {
     })
 }
 
-pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
+pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32)) -> Option<El> {
     let o = &s.onboarding;
     if s.snapshot_preview
         && !s.startup_update
@@ -3390,11 +3326,9 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
         return None;
     }
     let dark = k.dark;
-    let [window_width, window_height] = if o.viewport[1] > 0.0 {
-        o.viewport
-    } else {
-        [1280.0, 860.0]
-    };
+    let [top, right, bottom, left] = safe_area();
+    let window_width = width - left - right;
+    let window_height = height - top - bottom;
     // Its own asking about an offline primary leaves the page as it is.
     let busy = o.busy && !o.polling;
     let heading = match o.phase {
@@ -3411,13 +3345,24 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
         Phase::Inactive => String::new(),
     };
     let standard_width = (window_width * 0.34).clamp(400.0, 460.0);
+    let look_width = (window_width * 0.44).clamp(440.0, 540.0);
+    // Leave space for the swatches even on a narrow phone.
+    let padding = if window_width < 360.0 && (o.language_first || o.phase == Phase::Look) {
+        CARD_MARGIN
+    } else {
+        CARD_PADDING
+    };
+    let inner = |width: f32| width.min(window_width - 2.0 * CARD_MARGIN) - 2.0 * padding;
     let base = || {
-        col()
+        let card = col()
             .key("onboarding-card")
             .w_full()
-            .padding(CARD_PADDING)
-            .gap(12.0)
-            .radius(crate::theme::radius::XL)
+            .padding(padding)
+            .gap(12.0);
+        if o.phase == Phase::Look {
+            return crate::theme::surface(card, s, k, 21);
+        }
+        card.radius(crate::theme::radius::XL)
             .fill(k.c.bg_base)
             .border(0.5, k.c.border_muted)
             .shadow(
@@ -4073,10 +4018,13 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
             card = card.child(actions(footer));
         }
         Phase::Look => {
-            let compact = window_width < 560.0;
+            let compact_width = (window_width < 560.0).then(|| inner(look_width));
             card = card
                 .child(crate::view::panels::appearance::colour_controls(
-                    s, k, compact, false,
+                    s,
+                    k,
+                    compact_width,
+                    false,
                 ))
                 // Like every other step: the main action first, the way back under it.
                 .child(primary(
@@ -4166,7 +4114,12 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
     let quiet = (o.quiet || holding) && o.error.is_none() && s.error.is_none();
     let mut language_layer = Vec::new();
     let card = if o.language_first && o.phase == Phase::Login {
-        base().child(language_card(s, k, &mut language_layer))
+        base().child(language_card(
+            s,
+            k,
+            inner(standard_width),
+            &mut language_layer,
+        ))
     } else if quiet && let Some(result) = completion(s, k) {
         result
     } else if quiet {
@@ -4181,19 +4134,9 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
     };
     let look_phase = o.phase == Phase::Look && !quiet;
     let card_width = if look_phase {
-        (window_width * 0.44).clamp(440.0, 540.0)
+        look_width
     } else {
         standard_width
-    };
-    let card_stack = if look_phase {
-        col()
-            .w_full()
-            .max_w(card_width)
-            .gap(14.0)
-            .child(look_preview(s, k))
-            .child(card)
-    } else {
-        col().w_full().max_w(card_width).child(card)
     };
     let page = col()
         .w_full()
@@ -4201,7 +4144,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
         .center()
         .px(CARD_MARGIN)
         .py(32.0)
-        .child(card_stack);
+        .child(col().w_full().max_w(card_width).child(card));
     // Only the incoming page fades. The advancing icon flies independently.
     let page = if let Some(step) = o.setup_index() {
         page.key(format!("setup-page-{step}"))
@@ -4219,12 +4162,6 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
         .w_full()
         .h_full()
         .min_h(0.0)
-        .on_layout(|s: &mut State, [_, _, width, height]| {
-            let [top, right, bottom, left] = safe_area();
-            s.onboarding.viewport = [width - left - right, height - top - bottom];
-        })
-        // One plain ground, as the workbench it leads to; on Phase::Look, the live aurora
-        // renders behind the floating frosted preview card so theme and glass opacity show live.
         .fill(k.c.page);
     if look_phase {
         root = root
@@ -4238,17 +4175,16 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
             .h_full()
             .min_h(0.0)
             // The backdrop runs under the system bars; the card keeps clear of them.
-            .pt(safe_area()[0])
-            .pr(safe_area()[1])
-            .pb(safe_area()[2])
-            .pl(safe_area()[3])
+            .pt(top)
+            .pr(right)
+            .pb(bottom)
+            .pl(left)
             .scroll(rune::ScrollSpec {
                 stick_bottom: false,
             })
             .child(page),
     ));
     if o.phase == Phase::Bot && (o.stage == BotStage::Look || o.look.editing()) {
-        let [top, right, bottom, left] = safe_area();
         root = root.child(
             el().pin(Some(left), Some(top), Some(right), Some(bottom))
                 .children(avatar_dialog(s, k, [window_width, window_height])),
@@ -5131,7 +5067,7 @@ mod tests {
         };
         let mut runtime = Runtime::new(
             state,
-            |s, _| view(s, &crate::theme::kit(false), true).unwrap(),
+            |s, cx| view(s, &crate::theme::kit(false), true, cx.window_size()).unwrap(),
             (1180.0, 860.0),
             Env::new(false, 1.0),
         );
@@ -5299,7 +5235,7 @@ mod tests {
                         font_size,
                         ..Default::default()
                     },
-                    |s, _| view(s, &crate::theme::for_state(s), true).unwrap(),
+                    |s, cx| view(s, &crate::theme::for_state(s), true, cx.window_size()).unwrap(),
                     (w, 844.0),
                     rune::Env::new(false, 1.0),
                 );
@@ -5855,7 +5791,7 @@ mod tests {
                 onboarding: Onboarding::desktop(),
                 ..State::default()
             },
-            |s, _| view(s, &crate::theme::kit(false), true).unwrap(),
+            |s, cx| view(s, &crate::theme::kit(false), true, cx.window_size()).unwrap(),
             (1180.0, 860.0),
             Env::new(false, 1.0),
         );
@@ -6199,7 +6135,7 @@ mod tests {
     fn state_runtime(state: State, size: (f32, f32)) -> rune::Runtime<State> {
         let mut rt = rune::Runtime::new(
             state,
-            |s, _| view(s, &crate::theme::kit(false), true).unwrap(),
+            |s, cx| view(s, &crate::theme::kit(false), true, cx.window_size()).unwrap(),
             size,
             rune::Env::new(false, 1.0),
         );
@@ -6976,7 +6912,6 @@ mod tests {
     fn first_screen_palette_survives_sign_in_and_is_never_repeated() {
         let mut onboarding = Onboarding::fixture("language");
         onboarding.language_first = true;
-        onboarding.viewport = [360.0, 780.0];
         let mut rt = state_runtime(
             State {
                 fixture: true,
@@ -6988,12 +6923,18 @@ mod tests {
         let top = rt.find("onboarding-language-trigger").unwrap().1;
         let bottom = rt.find("onboarding-language-continue").unwrap().1;
         assert!(rt.find("palette-follow").is_none());
+        assert!(crate::theme::follows_glass(&rt.state));
+        assert!(rt.state.onboarding.look_edits.is_empty());
+        let label = rt.find("onboarding-palette-label").unwrap();
         for p in crate::theme::FLOW_PALETTES {
             let key = format!("palette-{}", p.id);
             let at = rt.find(&key).unwrap();
             assert!(at.1 > top && at.1 < bottom && at.0 < 360.0);
+            assert!(at.0 > label.0 && (at.1 - label.1).abs() <= 1.0);
             press(&mut rt, &key);
-            assert_eq!(rt.state.onboarding.first_palette, Some(p.id));
+            assert!(!crate::theme::follows_glass(&rt.state));
+            assert!(rt.state.onboarding.look_edits.contains("flowPalette"));
+            assert_eq!(rt.state.flow_palette, p.id);
             assert_eq!(
                 crate::theme::with_system(&rt.state, false).c.bg_accent,
                 p.swatch(false)
@@ -7007,7 +6948,7 @@ mod tests {
         rt.state
             .onboarding
             .session(Some(8), Ok(json!({"configured":true})), false);
-        assert_eq!(rt.state.onboarding.first_palette, Some("ocean"));
+        assert!(rt.state.onboarding.look_edits.contains("flowPalette"));
         for step in [
             "login",
             "verify",
@@ -7021,6 +6962,51 @@ mod tests {
             redraw(&mut rt);
             assert!(rt.find("flow-palette").is_none(), "{step}");
             assert_eq!(rt.state.flow_palette, "ocean");
+        }
+    }
+
+    #[test]
+    fn setup_swatches_stay_round_and_in_one_row_on_a_phone() {
+        for width in [320.0, 360.0, 390.0, 430.0] {
+            let mut rt = state_runtime(
+                State {
+                    fixture: true,
+                    onboarding: Onboarding::fixture("look"),
+                    ..Default::default()
+                },
+                (width, 844.0),
+            );
+            for (mode, slot, count) in [
+                ("flow", "flow-0", 9),
+                ("flow", "flow-1", 9),
+                ("solid", "solid", 8),
+                ("clay", "clay", 4),
+            ] {
+                rt.update(|s, _| s.glass_mode = mode.into());
+                redraw(&mut rt);
+                let prefix = format!("swatch-{slot}-");
+                let picker = format!("colour-picker-{slot}");
+                let dots: Vec<_> = rt
+                    .elements()
+                    .into_iter()
+                    .filter(|e| {
+                        e.key
+                            .as_deref()
+                            .is_some_and(|id| id.starts_with(&prefix) || id == picker)
+                    })
+                    .map(|e| e.rect)
+                    .collect();
+                assert_eq!(dots.len(), count, "{slot}/{width}");
+                for [x, y, w, h] in &dots {
+                    assert!(
+                        *w >= 20.0
+                            && (w - h).abs() <= 1.0
+                            && (y - dots[0][1]).abs() < 1.0
+                            && x + w <= width - CARD_MARGIN,
+                        "{slot}/{width} {dots:?}"
+                    );
+                }
+            }
         }
     }
 
@@ -7043,17 +7029,31 @@ mod tests {
         };
         let mut rt = Runtime::new(
             state,
-            |s, _| {
+            |s, cx| {
                 let k = crate::theme::for_state(s);
-                view(s, &k, true).unwrap()
+                view(s, &k, true, cx.window_size()).unwrap()
             },
             (1180.0, 860.0),
             Env::new(false, 1.0),
         );
         rt.frame(0.0);
 
-        // The live preview still follows material, brightness and opacity.
-        assert!(rt.find("onboarding-look-preview").is_some());
+        // The form itself samples the backdrop. No second preview above it.
+        assert!(rt.find("onboarding-look-preview").is_none());
+        let glass_form = |rt: &Runtime<State>| {
+            let card = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("onboarding-card"))
+                .unwrap()
+                .rect;
+            rt.instances.iter().any(|i| {
+                i.params[1] == rune::render::KIND_EFFECT
+                    && (i.rect[2] - card[2]).abs() < 1.0
+                    && (i.rect[3] - card[3]).abs() < 1.0
+            })
+        };
+        assert!(glass_form(&rt));
         assert!(rt.find("glass-mode-flow").is_some());
         assert!(rt.find("glass-mode-solid").is_some());
         assert!(rt.find("glass-mode-clay").is_some());
@@ -7071,7 +7071,7 @@ mod tests {
         press(&mut rt, "swatch-flow-0-#4c93c9");
         press(&mut rt, "swatch-flow-1-#c23b3b");
         assert_eq!(rt.state.glass_colors, ["#4c93c9", "#c23b3b"]);
-        assert!(rt.state.onboarding.glass_edited);
+        assert!(rt.state.onboarding.look_edits.contains("glassColors"));
         assert_eq!(rt.state.flow_palette, "olive");
         press(&mut rt, "colour-picker-flow-0");
         rt.update(|s, _| {
@@ -7094,9 +7094,11 @@ mod tests {
         });
         rt.frame(0.0);
         assert!(rt.state.glass_tint > before_tint);
+        assert!(glass_form(&rt));
 
         press(&mut rt, "glass-mode-solid");
         assert_eq!(rt.state.glass_mode, "solid");
+        assert!(!glass_form(&rt));
         press(&mut rt, "swatch-solid-#10175f");
         assert_eq!(rt.state.glass_solid, "#10175f");
 
@@ -7136,8 +7138,22 @@ mod tests {
 
         press(&mut rt, "glass-mode-clay");
         assert_eq!(rt.state.glass_mode, "clay");
+        assert!(!glass_form(&rt));
         press(&mut rt, "swatch-clay-sakura");
         assert_eq!(rt.state.glass_clay, "sakura");
+        assert_eq!(
+            rt.state.onboarding.look_edits,
+            [
+                "theme",
+                "themeMode",
+                "glassMode",
+                "glassColors",
+                "glassClay",
+                "glassSolid",
+                "glassTint"
+            ]
+            .into()
+        );
 
         // Continue advances to Bot creation, and Back from Bot avatar returns to Look.
         press(&mut rt, "onboarding-appearance-next");
@@ -7153,6 +7169,58 @@ mod tests {
 
     mod localization_tests {
         use super::*;
+
+        #[test]
+        #[ignore = "switches the whole process's language; run alone: cargo test --lib localization_tests -- --ignored --test-threads=1"]
+        fn the_first_four_colours_fit_on_one_line_in_every_language() {
+            use genmubot_client_core::i18n::{LANGUAGES, set_language};
+            for (lang, _) in LANGUAGES {
+                set_language(lang);
+                for width in [320.0, 360.0, 390.0, 1180.0] {
+                    let mut onboarding = Onboarding::fixture("language");
+                    onboarding.language_first = true;
+                    let mut rt = rune::Runtime::new(
+                        State {
+                            fixture: true,
+                            onboarding,
+                            ..Default::default()
+                        },
+                        |s, cx| {
+                            view(s, &crate::theme::for_state(s), true, cx.window_size()).unwrap()
+                        },
+                        (width, 780.0),
+                        rune::Env::new(false, 1.0),
+                    );
+                    rt.frame(0.0);
+                    let elems = rt.elements();
+                    let label = elems
+                        .iter()
+                        .find(|e| e.key.as_deref() == Some("onboarding-palette-label"))
+                        .unwrap();
+                    let [x, y, w, h] = label.rect;
+                    let font = crate::theme::font(&crate::theme::kit(false), 15.0, 500.0);
+                    let shown = label.text.as_deref().unwrap();
+                    assert!(shown == tr("按键颜色") || shown == tr("颜色"));
+                    assert!(
+                        rune::text::measure(shown, &[], font, None).0 <= w + 1.0,
+                        "{lang}/{width} {shown:?} {w}"
+                    );
+                    let mut end = x + w;
+                    for p in crate::theme::FLOW_PALETTES {
+                        let (cx, cy) = rt.find(&format!("palette-{}", p.id)).unwrap();
+                        assert!(
+                            cx > end
+                                && (cy - y - h * 0.5).abs() < 1.0
+                                && cx + 9.0 < width - CARD_MARGIN,
+                            "{lang}/{width} {}",
+                            p.id
+                        );
+                        end = cx;
+                    }
+                }
+            }
+            set_language("zh");
+        }
 
         #[test]
         #[ignore = "switches the whole process's language; run alone: cargo test --lib localization_tests -- --ignored --test-threads=1"]
@@ -7324,12 +7392,11 @@ mod tests {
                             ..State::default()
                         };
                         setup(&mut state);
-                        state.onboarding.viewport = [vw, vh];
                         let mut rt = Runtime::new(
                             state,
-                            |s, _| {
+                            |s, cx| {
                                 let k = crate::theme::for_state(s);
-                                view(s, &k, true).unwrap()
+                                view(s, &k, true, cx.window_size()).unwrap()
                             },
                             (vw, vh),
                             Env::new(false, 1.0),
@@ -7359,8 +7426,6 @@ mod tests {
                                 key,
                                 "onboarding-viewport"
                                     | "onboarding-card"
-                                    | "onboarding-look-preview"
-                                    | "onboarding-look-preview-icon"
                                     | "onboarding-hello"
                                     | "page"
                                     | "aurora"

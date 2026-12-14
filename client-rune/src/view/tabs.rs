@@ -17,6 +17,7 @@ use super::tr;
 pub(in crate::view) const HEIGHT: f32 = 24.0;
 /// The track's edge round its tabs.
 const INSET: f32 = 2.0;
+const GAP: f32 = 2.0;
 /// Shared spring for the track, tabs, glyphs and sliding names — matching the mail reader's foot
 /// keys (`mail::foot_row`).
 pub(in crate::view) fn motion() -> rune::Spring {
@@ -25,6 +26,11 @@ pub(in crate::view) fn motion() -> rune::Spring {
 /// Fixed capsule width for a collapsed glyph tab (`14pt` glyph centred in a `30x24` capsule),
 /// matching `mail::foot_row`'s fixed closed button so the glyph never shifts during expansion.
 const CLOSED_WIDTH: f32 = 30.0;
+
+/// The space for a row of swatches before the first layout.
+pub(crate) fn swatch_strip_width(count: usize) -> f32 {
+    2.0 * INSET + count as f32 * CLOSED_WIDTH + count.saturating_sub(1) as f32 * GAP
+}
 
 /// The strip the tabs stand in, one sunken track under all of them, so a tab not chosen is still
 /// part of a control and not a word loose on the background: arrows move between them.
@@ -49,7 +55,7 @@ pub(in crate::view) fn choices_in(k: &Kit, key: &str, title: &str) -> El {
         .label(tr(title))
         .focus_group()
         .padding(INSET)
-        .gap(2.0)
+        .gap(GAP)
         .center_y()
         .motion(motion())
         .radius(HEIGHT / 2.0 + INSET)

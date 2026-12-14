@@ -1528,29 +1528,14 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             }
             bridge.workbench = Some(workbench);
             bridge.preferences_loaded = true;
-            if let Some(palette) = state.onboarding.first_palette.take() {
-                value["flowPalette"] = json!(palette);
-            }
-            if std::mem::take(&mut state.onboarding.glass_edited) {
-                value["glassColors"] = json!(state.glass_colors);
-            }
+            let mut edited = std::mem::take(&mut state.onboarding.look_edits);
             if std::mem::take(&mut bridge.carry_setup_preferences) {
+                edited.extend(["developerMode", "language"]);
+            }
+            if !edited.is_empty() {
                 let current = saved(state);
-                if let Some(target) = value.as_object_mut() {
-                    for key in [
-                        "theme",
-                        "themeMode",
-                        "glassMode",
-                        "glassSolid",
-                        "glassClay",
-                        "glassTint",
-                        "developerMode",
-                        "language",
-                    ] {
-                        if let Some(v) = current.get(key) {
-                            target.insert(key.to_owned(), v.clone());
-                        }
-                    }
+                for key in edited {
+                    value[key] = current[key].clone();
                 }
             }
         }

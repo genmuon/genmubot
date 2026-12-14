@@ -2030,6 +2030,47 @@ fn first_frame_palette_edits_reach_the_primary_but_legacy_servers_keep_their_key
 }
 
 #[test]
+fn first_frame_carries_only_the_edited_appearance_values_to_the_primary() {
+    let owner = Owner::new();
+    let session = owner.api.session().unwrap();
+    let scope = pref_scope("owner", "mac");
+    let mut ctx = PrefsCtx::new(
+        owner.api.clone(),
+        json!({"flowPalette":"auto","glassClay":"milk"}),
+    );
+    let state = crate::model::State {
+        glass_mode: "solid".into(),
+        glass_solid: "#10175f".into(),
+        glass_clay: "milk".into(),
+        glass_tint: 65.0,
+        theme_mode: "light".into(),
+        ..Default::default()
+    };
+    let mut pending = None;
+    stage_preferences(
+        &mut pending,
+        &mut ctx.baseline,
+        &ctx.shared,
+        session,
+        super::super::saved(&state),
+        Instant::now(),
+    );
+    let (_, value, _) = pending.unwrap();
+    let expected =
+        json!({"glassMode":"solid","glassSolid":"#10175f","glassTint":65.0,"themeMode":"light"});
+    assert_eq!(
+        genmubot_client_core::workbench_preference_delta(ctx.baseline.as_ref(), &value),
+        expected
+    );
+    let script = scripted(
+        &owner,
+        vec![(200, json!({"preferences":expected,"flowPalette":"auto"}))],
+    );
+    ctx.save(session, &scope, value).unwrap();
+    assert_eq!(script.join().unwrap()[0].body, expected);
+}
+
+#[test]
 fn glass_edits_never_send_the_cached_button_choice() {
     let owner = Owner::new();
     let session = owner.api.session().unwrap();
