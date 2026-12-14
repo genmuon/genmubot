@@ -41,6 +41,217 @@ fn poll_once(state: &mut State) {
     poll(state, 0.0, &mut Tx::default());
 }
 
+#[test]
+fn compact_drop_waits_for_the_current_draft_and_resumes_only_once() {
+    for case in ["ok", "changed", "error", "full"] {
+        let mut s = State::default();
+        crate::fixtures::space(&mut s, "mine");
+        s.fixture = false;
+        s.deselect_bot();
+        s.select_bot("fixture-main".into());
+        let scope = s.attachment_scope().unwrap();
+        let read = s.attachment_reads[&scope.key];
+        s.pending_drop = Some((
+            scope.clone(),
+            crate::view::chat_drop::Item::File {
+                path: "mine/report.pdf".into(),
+                name: "report.pdf".into(),
+                folder: false,
+            },
+        ));
+        assert!(!apply_drafts(
+            &mut s,
+            scope.clone(),
+            0,
+            read - 1,
+            Ok(vec![])
+        ));
+        assert!(s.pending_drop.is_some());
+        if case == "changed" {
+            s.select_bot("fixture-work".into());
+            s.select_bot("fixture-main".into());
+        }
+        let result = match case {
+            "error" => Err("draft offline".into()),
+            "full" => Ok(vec![Value::Null; crate::attachments::MAX_DRAFT_FILES]),
+            _ => Ok(vec![]),
+        };
+        let read = s.attachment_reads[&scope.key];
+        assert!(apply_drafts(&mut s, scope.clone(), 0, read, result));
+        assert!(s.pending_drop.is_none());
+        assert!(apply_drafts(&mut s, scope.clone(), 0, read, Ok(vec![])));
+        assert_eq!(
+            s.pending_uploads().len(),
+            usize::from(case == "ok"),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn usage_refresh_moves_only_existing_meters_and_uses_the_new_totals_at_once() {
+    let report = |a: u64| {
+        json!({"bots":[
+            {"id":"a","name":"Alpha","tokens":a},
+            {"id":"b","name":"Beta","tokens":300}
+        ]})
+    };
+    let mut state = State::default();
+    crate::fixtures::usage(&mut state);
+    state.panel_cache.insert(USAGE_TODAY.into(), report(100));
+    let mut rt = rune::Runtime::new(
+        state,
+        crate::view::view,
+        (390., 844.),
+        rune::Env::new(false, 1.),
+    );
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.scroll_into_view("usage-today"));
+    rt.settle_all();
+    rt.frame(0.0);
+    let width = |rt: &rune::Runtime<State>| rt.presented("usage-today-segment-0").unwrap().0[2];
+    let before = width(&rt);
+    rt.update(|s, tx| {
+        tx.instant();
+        answer_panel(s, tx, USAGE_TODAY, report(900));
+    });
+    rt.frame(0.0);
+    rt.frame(0.06);
+    let during = width(&rt);
+    assert_eq!(
+        rt.state.panel_cache.get(USAGE_TODAY).unwrap()["bots"][0]["tokens"],
+        900
+    );
+    rt.settle_all();
+    rt.frame(0.0);
+    let after = width(&rt);
+    assert!(
+        before < during && during < after,
+        "{before} -> {during} -> {after}"
+    );
+}
+
+#[test]
+fn queue_reflows_in_place_only_after_a_confirmed_change_in_this_chat() {
+    let snapshot = |ids: &[&str]| {
+        json!({"bot":{"id":"alpha"}, "queued":ids.iter().map(|id| json!({
+            "task":id, "text":id, "has_attachments":false
+        })).collect::<Vec<_>>()})
+    };
+    for size in [(390.0, 840.0), (1180.0, 800.0)] {
+        for reduced in [false, true] {
+            let mut s = State {
+                ready: true,
+                fixture: true,
+                bots: vec![json!({"id":"alpha","name":"Alpha"})],
+                selected: Some("alpha".into()),
+                composer: rune::TextEdit::new("Draft"),
+                ..State::default()
+            };
+            apply_chat(
+                &mut s,
+                0,
+                "alpha".into(),
+                None,
+                snapshot(&["one", "two", "three"]),
+                &mut Tx::default(),
+            );
+            let mut rt = rune::Runtime::new(s, crate::view::view, size, rune::Env::new(false, 1.0));
+            rt.set_system_reduced_motion(reduced);
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let input = rt.presented("composer-input").unwrap().0;
+            let bottom = |rt: &rune::Runtime<State>| {
+                let [_, y, _, h] = rt.presented("composer").unwrap().0;
+                y + h
+            };
+            let base = bottom(&rt);
+            let check_rule = |rt: &rune::Runtime<State>, task: &str| {
+                let [x, y, w, h] = rt.presented(&format!("queued-{task}")).unwrap().0;
+                let rule = rt.presented(&format!("queue-rule-{task}")).unwrap().0;
+                assert_eq!(rule, [x, y + h - 1.0, w, 1.0]);
+            };
+            for task in ["one", "two", "three"] {
+                check_rule(&rt, task);
+            }
+            let top = rt.presented("queued-one").unwrap().0[1];
+            let last = rt.presented("queued-three").unwrap().0;
+            rt.update(|s, tx| {
+                tx.instant();
+                assert!(apply_chat(
+                    s,
+                    0,
+                    "alpha".into(),
+                    None,
+                    snapshot(&["one", "three"]),
+                    tx
+                ));
+            });
+            rt.frame(0.0);
+            rt.frame(0.05);
+            let during = rt.presented("queued-one").unwrap().0[1];
+            assert!(rt.find("queue-cancel-two").is_none());
+            assert_eq!(rt.presented("composer-input").unwrap().0, input);
+            assert_eq!(rt.presented("queued-three").unwrap().0, last);
+            rt.settle_all();
+            rt.frame(0.0);
+            let end = rt.presented("queued-one").unwrap().0[1];
+            check_rule(&rt, "one");
+            check_rule(&rt, "three");
+            assert!(rt.presented("queue-rule-two").is_none());
+            assert!(end > top);
+            if reduced {
+                assert_eq!(during, end);
+            } else {
+                assert!(
+                    top < during && during < end,
+                    "{size:?}: {top} -> {during} -> {end}"
+                );
+            }
+            rt.update(|s, tx| {
+                tx.instant();
+                assert!(apply_chat(
+                    s,
+                    0,
+                    "alpha".into(),
+                    None,
+                    snapshot(&["one", "three", "four"]),
+                    tx
+                ));
+            });
+            rt.frame(0.0);
+            rt.frame(0.05);
+            let inserted = rt.presented("queued-one").unwrap().0[1];
+            if reduced {
+                assert_eq!(inserted, top);
+            } else {
+                assert!(top < inserted && inserted < end);
+            }
+            assert!(rt.find("queue-cancel-four").is_some());
+            assert_eq!(rt.presented("composer-input").unwrap().0, input);
+            rt.settle_all();
+            rt.frame(0.0);
+            assert_eq!(rt.presented("queued-one").unwrap().0[1], top);
+            check_rule(&rt, "four");
+            rt.update(|s, tx| {
+                tx.instant();
+                assert!(apply_chat(s, 0, "alpha".into(), None, snapshot(&[]), tx));
+            });
+            rt.frame(0.0);
+            assert!(rt.find("queue-cancel-four").is_none());
+            rt.settle_all();
+            rt.frame(0.0);
+            assert_eq!(rt.state.composer.text, "Draft");
+            assert!(rt.presented("queue-rule-four").is_none());
+            // A short draft returns to its one-line layout when the last row
+            // leaves, keeping the bottom edge against the same margin.
+            assert!(rt.presented("composer-input").unwrap().0[3] < input[3]);
+            assert!((bottom(&rt) - base).abs() < 1.0);
+        }
+    }
+}
+
 pub(crate) fn apply_ev(state: &mut State, event: Event) -> bool {
     apply(state, event, &mut Tx::default())
 }

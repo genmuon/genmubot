@@ -1178,7 +1178,7 @@ fn sign_in(s: &View<'_>, k: &Kit) -> El {
     let Some(p) = provider(&f.provider) else {
         return el();
     };
-    let mut body = col().w_full().gap(8.0).child(
+    let mut rows = vec![
         list_line_static(
             32.0,
             Some(logo(p.id, k)),
@@ -1196,14 +1196,14 @@ fn sign_in(s: &View<'_>, k: &Kit) -> El {
                 s.mail.login.clear_secret();
             },
         )),
-    );
+    ];
     if p.id == "gmail"
         && s.mail
             .mailbox()
             .and_then(|b| b.status.as_ref())
             .is_some_and(|st| st.google)
     {
-        return body.child(row().w_full().child(primary(
+        rows.push(row().w_full().child(primary(
             s,
             "mail-google",
             "用已连接的 Google 账号",
@@ -1212,6 +1212,7 @@ fn sign_in(s: &View<'_>, k: &Kit) -> El {
             k,
             |s| invoke(s, MailAction::Google),
         )));
+        return super::divided(k, rows).gap(3.5);
     }
     let input = |edit: &rune::TextEdit,
                  label: String,
@@ -1233,7 +1234,7 @@ fn sign_in(s: &View<'_>, k: &Kit) -> El {
         }
         crate::theme::well(k, field.build(k), edit.focused).key(key.to_owned())
     };
-    body = body.child(super::field::field(
+    rows.push(super::field::field(
         k,
         tr("邮箱地址"),
         false,
@@ -1247,7 +1248,7 @@ fn sign_in(s: &View<'_>, k: &Kit) -> El {
         ),
     ));
     if p.id == "outlook" {
-        return body.child(row().w_full().child(primary(
+        rows.push(row().w_full().child(primary(
             s,
             "mail-microsoft",
             "用 Microsoft 账号登录",
@@ -1259,6 +1260,7 @@ fn sign_in(s: &View<'_>, k: &Kit) -> El {
                 invoke(s, |scope| MailAction::Microsoft { scope, address });
             },
         )));
+        return super::divided(k, rows).gap(3.5);
     }
     let mut secret = col().w_full().gap(4.0).child(super::field::field(
         k,
@@ -1284,60 +1286,59 @@ fn sign_in(s: &View<'_>, k: &Kit) -> El {
             move |s| s.dispatch(Action::OpenUrl(help.clone())),
         )));
     }
-    body = body.child(secret);
+    rows.push(secret);
     let custom = p.incoming.is_empty();
     if custom {
-        body = body
-            .child(super::field::field(
-                k,
+        rows.push(super::field::field(
+            k,
+            tr("收信服务器"),
+            false,
+            input(
+                &f.incoming,
                 tr("收信服务器"),
+                Some(if p.id == "pop" {
+                    tr("例如 pop.example.com:995…")
+                } else {
+                    tr("例如 imap.example.com:993…")
+                }),
                 false,
-                input(
-                    &f.incoming,
-                    tr("收信服务器"),
-                    Some(if p.id == "pop" {
-                        tr("例如 pop.example.com:995…")
-                    } else {
-                        tr("例如 imap.example.com:993…")
-                    }),
-                    false,
-                    "mail-login-incoming",
-                    |s| &mut s.mail.login.incoming,
-                ),
-            ))
-            .child(super::field::field(
-                k,
+                "mail-login-incoming",
+                |s| &mut s.mail.login.incoming,
+            ),
+        ));
+        rows.push(super::field::field(
+            k,
+            tr("发信服务器"),
+            false,
+            input(
+                &f.outgoing,
                 tr("发信服务器"),
+                Some(tr("例如 smtp.example.com:465…")),
                 false,
-                input(
-                    &f.outgoing,
-                    tr("发信服务器"),
-                    Some(tr("例如 smtp.example.com:465…")),
-                    false,
-                    "mail-login-outgoing",
-                    |s| &mut s.mail.login.outgoing,
-                ),
-            ))
-            // Some servers sign in with a name other than the address.
-            .child(super::field::field(
-                k,
+                "mail-login-outgoing",
+                |s| &mut s.mail.login.outgoing,
+            ),
+        ));
+        // Some servers sign in with a name other than the address.
+        rows.push(super::field::field(
+            k,
+            tr("用户名"),
+            false,
+            input(
+                &f.user,
                 tr("用户名"),
+                Some(tr("留空使用邮箱地址")),
                 false,
-                input(
-                    &f.user,
-                    tr("用户名"),
-                    Some(tr("留空使用邮箱地址")),
-                    false,
-                    "mail-login-user",
-                    |s| &mut s.mail.login.user,
-                ),
-            ));
+                "mail-login-user",
+                |s| &mut s.mail.login.user,
+            ),
+        ));
     }
     let invalid = blocked
         || !f.address.text.contains('@')
         || f.password.text.is_empty()
         || (custom && (f.incoming.text.trim().is_empty() || f.outgoing.text.trim().is_empty()));
-    body.child(
+    rows.push(
         row().w_full().child(
             primary(
                 s,
@@ -1362,7 +1363,8 @@ fn sign_in(s: &View<'_>, k: &Kit) -> El {
             )
             .default_button(),
         ),
-    )
+    );
+    super::divided(k, rows).gap(3.5)
 }
 
 fn compose(s: &View<'_>, k: &Kit) -> El {
@@ -2919,9 +2921,6 @@ fn mail_row(s: &View<'_>, k: &Kit, item: &Summary) -> El {
     let id = item.id.clone();
     let island = s.mail.current.clone().unwrap();
     let folder = b.folder.clone();
-    let key = format!("{island}\0{folder}\0{id}");
-    let store_key = key.clone();
-    let drag_key = key.clone();
     let open_id = id.clone();
     let menu_target = super::context_menu::Target::Mail {
         island: island.clone(),
@@ -2974,10 +2973,6 @@ fn mail_row(s: &View<'_>, k: &Kit, item: &Summary) -> El {
     .focus_halo(k, crate::theme::radius::MD)
     .press_scale(0.985);
     let line = line
-        .on_drawn_layout_tx(s.layout(move |s: &mut State, rect, tx| {
-            s.mail.row_rects.insert(store_key.clone(), rect);
-            tx.live_only();
-        }))
         .on_press(s.action(move |s: &mut State| {
             if let Some(b) = s.mail.mailbox_mut().filter(|b| b.selecting) {
                 if !b.selected.remove(&open_id) {
@@ -3000,48 +2995,51 @@ fn mail_row(s: &View<'_>, k: &Kit, item: &Summary) -> El {
     if b.selecting {
         return line;
     }
-    let line = line.on_drag(s.drag(move |s: &mut State, drag, tx| {
-        // Where the pointer is, in window points: the chip rides there, and the drop lands there.
-        let at = |s: &State| {
-            let rect = s.mail.row_rects.get(&drag_key).copied()?;
-            let zoom = crate::theme::zoom(s);
-            Some([rect[0] / zoom + drag.x, rect[1] / zoom + drag.y])
-        };
-        match drag.phase {
-            Phase::Down => {
-                drag.data = 0.0;
-            }
-            Phase::Move => {
-                if drag.dx.hypot(drag.dy) > 6.0 {
-                    if drag.data < 1.0 {
-                        drag.data = 1.0;
-                        s.mail.dragging = Some(reference.clone());
+    let line = line
+        .touch_drag_axis(true)
+        .on_drag(s.drag(move |s: &mut State, drag, tx| {
+            let point = super::chat_drop::pointer(s, drag);
+            match drag.phase {
+                Phase::Down => {
+                    drag.data = 0.0;
+                }
+                Phase::Move => {
+                    if drag.data >= 1.0 || drag.dx.hypot(drag.dy) > 6.0 {
+                        if drag.data < 1.0 {
+                            drag.data = 1.0;
+                            s.mail.dragging = Some(reference.clone());
+                        }
+                        if !tx
+                            .window_key()
+                            .is_some_and(|key| key.starts_with("widget-"))
+                        {
+                            super::chat_drop::track(s, point, drag, |s| {
+                                Some(super::chat_drop::Item::Letter(
+                                    reference.clone(),
+                                    s.mail.scope()?,
+                                ))
+                            });
+                        }
+                        s.mail.drag_chip = Some((point, chip_subject.clone()));
+                        tx.instant();
+                    } else {
+                        tx.live_only();
                     }
-                    // The chat shows its drop veil, and a letter chip follows the pointer.
-                    s.mail.drag_chip = at(s).map(|point| (point, chip_subject.clone()));
-                    tx.instant();
-                } else {
-                    tx.live_only();
+                }
+                Phase::Up => {
+                    s.mail.dragging = None;
+                    s.mail.drag_chip = None;
+                    if drag.data < 1.0 {
+                        return;
+                    }
+                    let cancelled = drag.cancelled()
+                        || tx
+                            .window_key()
+                            .is_some_and(|key| key.starts_with("widget-"));
+                    super::chat_drop::finish(s, (!cancelled).then_some(point), tx);
                 }
             }
-            Phase::Up => {
-                s.mail.dragging = None;
-                s.mail.drag_chip = None;
-                if drag.cancelled() || drag.data < 1.0 {
-                    return;
-                }
-                // The whole chat beside the dock takes the letter, as it takes a widget card.
-                if !tx
-                    .window_key()
-                    .is_some_and(|key| key.starts_with("widget-"))
-                    && let Some(point) = at(s)
-                    && super::island_dock::over_chat(s, point)
-                {
-                    to_chat(s, reference.clone());
-                }
-            }
-        }
-    }));
+        }));
     if b.pop() {
         return line;
     }
@@ -3084,6 +3082,7 @@ pub(crate) fn drag_chip(s: &State, k: &Kit, width: f32) -> Option<[El; 2]> {
             Some(((*at, name.clone()), plain(&super::icons::USER)))
         })?;
     Some(super::drag_preview(
+        s,
         k,
         "mail-drag-chip",
         point,
@@ -3579,14 +3578,14 @@ fn settings(s: &View<'_>, k: &Kit) -> El {
     let name_id = id.clone();
     let signature_id = id.clone();
     let blocked = s.mail.busy || !s.ready || s.mail.session.is_none();
-    let mut body = col().w_full().gap(8.0);
+    let mut rows = Vec::new();
     if let Some(name) = s
         .islands
         .iter()
         .find(|island| island["id"] == id)
         .and_then(super::connector_widget::name)
     {
-        body = body.child(super::field::field(
+        rows.push(super::field::field(
             k,
             tr("邮箱挂件名"),
             false,
@@ -3594,49 +3593,48 @@ fn settings(s: &View<'_>, k: &Kit) -> El {
         ));
     }
     // Each under its name: two empty boxes say nothing of what goes in them.
-    let mut body = body
-        .child(super::field::field(
+    rows.push(super::field::field(
+        k,
+        tr("发件人名称"),
+        false,
+        crate::theme::well(
             k,
-            tr("发件人名称"),
-            false,
-            crate::theme::well(
-                k,
-                TextInput::new(&b.name)
-                    .label(tr("发件人名称"))
-                    .width(None)
-                    .disabled(blocked)
-                    .on_edit(s.edit(move |s: &mut State| {
-                        &mut s.mail.boxes.entry(name_id.clone()).or_default().name
-                    }))
-                    .on_submit(s.tx(|s: &mut State, _| save_mail_settings(s)))
-                    .plain()
-                    .build(k),
-                b.name.focused,
-            )
-            .key("mail-sender-name"),
-        ))
-        .child(super::field::field(
-            k,
-            tr("签名"),
-            false,
-            crate::view::parts::Textarea::new(&b.signature)
-                .label(tr("签名"))
-                .rows(3)
+            TextInput::new(&b.name)
+                .label(tr("发件人名称"))
+                .width(None)
                 .disabled(blocked)
                 .on_edit(s.edit(move |s: &mut State| {
-                    &mut s
-                        .mail
-                        .boxes
-                        .entry(signature_id.clone())
-                        .or_default()
-                        .signature
+                    &mut s.mail.boxes.entry(name_id.clone()).or_default().name
                 }))
-                .build(k)
-                .key("mail-signature"),
-        ));
+                .on_submit(s.tx(|s: &mut State, _| save_mail_settings(s)))
+                .plain()
+                .build(k),
+            b.name.focused,
+        )
+        .key("mail-sender-name"),
+    ));
+    rows.push(super::field::field(
+        k,
+        tr("签名"),
+        false,
+        crate::view::parts::Textarea::new(&b.signature)
+            .label(tr("签名"))
+            .rows(3)
+            .disabled(blocked)
+            .on_edit(s.edit(move |s: &mut State| {
+                &mut s
+                    .mail
+                    .boxes
+                    .entry(signature_id.clone())
+                    .or_default()
+                    .signature
+            }))
+            .build(k)
+            .key("mail-signature"),
+    ));
     // Under the two fields it saves: the folder boxes and the switch below save themselves.
     let dirty = !mail_settings_changes(b).is_empty();
-    body = body.child(btn(
+    rows.push(btn(
         s,
         "mail-save-settings",
         "保存邮箱设置",
@@ -3678,7 +3676,14 @@ fn settings(s: &View<'_>, k: &Kit) -> El {
                     .key(key),
             );
         }
-        body = body.child(copy(tr("挂件里显示"), k)).child(roles).child(
+        rows.push(
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(copy(tr("挂件里显示"), k))
+                .child(roles),
+        );
+        rows.push(
             crate::theme::Toggle::new(b.unread_only)
                 .label(tr("只显示未读"))
                 .disabled(blocked)
@@ -3694,8 +3699,8 @@ fn settings(s: &View<'_>, k: &Kit) -> El {
                 .key("mail-unread-only"),
         );
     }
-    body = body.child(mailbox_grants(s, k, blocked));
-    body.child(
+    rows.push(mailbox_grants(s, k, blocked));
+    rows.push(
         row()
             .gap(6.0)
             .flex_wrap()
@@ -3712,7 +3717,8 @@ fn settings(s: &View<'_>, k: &Kit) -> El {
                     s.mail.confirmation = Some(Confirmation::Logout(scope));
                 }
             })),
-    )
+    );
+    super::divided(k, rows).gap(3.5)
 }
 
 fn mail_settings_changes(b: &Mailbox) -> serde_json::Map<String, serde_json::Value> {
@@ -4055,7 +4061,7 @@ fn reconcile_transfer(s: &View<'_>, k: &Kit, blocked: bool) -> El {
         )
 }
 
-fn to_chat(s: &mut State, reference: MailRef) {
+pub(super) fn to_chat(s: &mut State, reference: MailRef) {
     let Some(target) = chat_target(s) else {
         s.mail.error = Some(tr("请先选择聊天。"));
         return;

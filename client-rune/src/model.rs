@@ -538,6 +538,7 @@ pub struct UsageState {
     pub next_today: Option<Instant>,
     pub unit: UsageUnit,
     pub breakdown: UsageBreakdown,
+    pub today_open: bool,
     /// The page's token figures are unfolded.
     pub tokens_open: bool,
     pub active_bar: Option<usize>,
@@ -568,6 +569,7 @@ impl Default for UsageState {
             next_today: None,
             unit: UsageUnit::Auto,
             breakdown: UsageBreakdown::Models,
+            today_open: false,
             tokens_open: false,
             active_bar: None,
             peek: false,
@@ -1537,6 +1539,8 @@ pub struct State {
     /// The widget card being dragged toward the chat: where the pointer is, in window points,
     /// and the card's source line, title and hero for the small copy that rides there.
     pub card_carried: Option<([f32; 2], [String; 3])>,
+    pub(crate) chat_carry: Option<crate::view::chat_drop::Carry>,
+    pub(crate) pending_drop: Option<(AttachmentScope, crate::view::chat_drop::Item)>,
     /// The Bot row being dragged toward a group heading: where the pointer is, in window
     /// points, the Bot's id and its name for the chip.
     pub bot_carried: Option<([f32; 2], String, String)>,
@@ -1806,6 +1810,8 @@ impl Default for State {
             copied: None,
             files_over: false,
             card_carried: None,
+            chat_carry: None,
+            pending_drop: None,
             bot_carried: None,
             bot_groups_shown: Vec::new(),
             glass_mode: "flow".into(),
@@ -1949,6 +1955,7 @@ impl State {
         self.background.clear();
     }
     pub(crate) fn begin_chat_view(&mut self) -> u64 {
+        self.pending_drop = None;
         self.chat_view = self.chat_view.wrapping_add(1);
         self.reset_chat_read();
         if !self.composer.text.is_empty() {

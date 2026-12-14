@@ -2746,7 +2746,7 @@ fn vendor_quick_entry(k: &Kit, o: &Onboarding, busy: bool) -> Option<El> {
     let mut drawer = col()
         .key("onboarding-vendor-drawer")
         .w_full()
-        .gap(10.0)
+        .gap(4.5)
         .px(12.0)
         .py(12.0)
         .radius(crate::theme::radius::LG)
@@ -2773,7 +2773,7 @@ fn vendor_quick_entry(k: &Kit, o: &Onboarding, busy: bool) -> Option<El> {
             );
         }
     } else {
-        drawer = drawer.child(input_with(
+        drawer = drawer.child(crate::theme::hairline(k)).child(input_with(
             k,
             "onboarding-vendor-key",
             &tr("粘贴 API Key"),
@@ -2805,7 +2805,7 @@ fn vendor_quick_entry(k: &Kit, o: &Onboarding, busy: bool) -> Option<El> {
     } else {
         tr("保存并开始使用")
     };
-    drawer = drawer.child(primary(
+    drawer = drawer.child(crate::theme::hairline(k)).child(primary(
         k,
         "onboarding-vendor-save",
         &save_caption,
@@ -3004,35 +3004,29 @@ fn bot_view(s: &State, k: &Kit, frame: El, notes: Vec<El>) -> El {
             ))
             .border(1.0, crate::theme::separator(k))
     };
-    let form = panel
+    let mut form = panel
         .role("group")
         .label(tr("主 Bot"))
         .key("onboarding-bot-form")
         .child(identity)
         .child(crate::theme::hairline(k))
         .child(developer);
-    let mut card = col()
-        .w_full()
-        .gap(16.0)
-        .key("onboarding-shot-details")
-        .child(arrive(form, 0.04));
     if o.needs_file_consent() {
         let full_label = if o.local_only {
             "允许此 Bot 读写这台电脑上的文件"
         } else {
             "允许此 Bot 读写主服务器上的所有文件"
         };
-        card = card.child(arrive(
+        let mut consent = col().w_full().gap(4.0).padding(12.0).child(
             Checkbox::new(o.allow_full)
                 .label(genmubot_client_core::i18n::t(full_label, &[]))
                 .on_toggle(|s: &mut State| s.onboarding.allow_full = !s.onboarding.allow_full)
                 .build(k)
                 .key("onboarding-full"),
-            0.08,
-        ));
+        );
         // Done stays off until the box is ticked, so say why.
         if !o.allow_full {
-            card = card.child(
+            consent = consent.child(
                 label(
                     k,
                     &tr("在 Windows 上，Bot 需要这项权限才能工作。勾选后才能完成。"),
@@ -3040,17 +3034,23 @@ fn bot_view(s: &State, k: &Kit, frame: El, notes: Vec<El>) -> El {
                 .key("onboarding-full-hint"),
             );
         }
+        form = form.child(crate::theme::hairline(k)).child(consent);
     }
-    card = card.child(arrive(
-        primary(
-            k,
-            "onboarding-open",
-            &tr("完成"),
-            busy || !o.bot_ready(),
-            |s| s.onboarding.save_bot(),
-        ),
-        0.10,
-    ));
+    let mut card = col()
+        .w_full()
+        .gap(16.0)
+        .key("onboarding-shot-details")
+        .child(arrive(form, 0.04))
+        .child(arrive(
+            primary(
+                k,
+                "onboarding-open",
+                &tr("完成"),
+                busy || !o.bot_ready(),
+                |s| s.onboarding.save_bot(),
+            ),
+            0.10,
+        ));
     if o.needs_file_consent() && !o.customize {
         card = card.child(models_back(k, busy));
     }
@@ -3858,7 +3858,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
                 .child(actions(footer));
         }
         Phase::Models => {
-            let mut form = col().w_full().gap(2.0).role("group").label(tr("模型"));
+            let mut rows = Vec::new();
             // Chosen to use their own subscription, the owner is not shown the free one.
             let own = o.own_models == Some(false);
             for item in o
@@ -3867,8 +3867,12 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
                 .filter(|item| !(own && item["id"] == "opencode"))
             {
                 let selected = o.picked.iter().any(|id| item["id"] == *id);
-                form = form.children(model_row(k, item, &o.platform, selected, busy));
+                rows.extend(model_row(k, item, &o.platform, selected, busy));
             }
+            let form = crate::view::divided(k, rows)
+                .gap(0.5)
+                .role("group")
+                .label(tr("模型"));
             card = card.child(form).child(customize());
             if let Some(provider) = o.next_model() {
                 let installed = provider["installed"] == true;
@@ -4218,58 +4222,62 @@ fn team_page(k: &Kit, card: El, o: &Onboarding) -> El {
     let company = tr("团队 ID 或主账号 GenmuID");
     let user = tr("子账号");
     let password = tr("密码");
-    card.child(named(
-        &company,
-        input(
-            k,
-            "onboarding-team-company",
+    card.gap(5.5)
+        .child(named(
             &company,
-            &f.company,
-            |o| &mut o.team.company,
-            submit,
-        ),
-    ))
-    .children(
-        hooks
-            .session()
-            .team_company_invalid(&f.company.text)
-            .then(|| label(k, &tr("填管理员给你的团队 ID，或主账号的 GenmuID"))),
-    )
-    .child(named(
-        &user,
-        input(
-            k,
-            "onboarding-team-user",
+            input(
+                k,
+                "onboarding-team-company",
+                &company,
+                &f.company,
+                |o| &mut o.team.company,
+                submit,
+            ),
+        ))
+        .children(
+            hooks
+                .session()
+                .team_company_invalid(&f.company.text)
+                .then(|| label(k, &tr("填管理员给你的团队 ID，或主账号的 GenmuID"))),
+        )
+        .child(crate::theme::hairline(k))
+        .child(named(
             &user,
-            &f.user,
-            |o| &mut o.team.user,
-            submit,
-        ),
-    ))
-    .children(
-        hooks
-            .session()
-            .team_user_invalid(&f.user.text)
-            .then(|| label(k, &tr("子账号是 2 到 32 位字母或数字，或邮箱"))),
-    )
-    .child(named(
-        &password,
-        input(
-            k,
-            "onboarding-team-password",
+            input(
+                k,
+                "onboarding-team-user",
+                &user,
+                &f.user,
+                |o| &mut o.team.user,
+                submit,
+            ),
+        ))
+        .children(
+            hooks
+                .session()
+                .team_user_invalid(&f.user.text)
+                .then(|| label(k, &tr("子账号是 2 到 32 位字母或数字，或邮箱"))),
+        )
+        .child(crate::theme::hairline(k))
+        .child(named(
             &password,
-            &f.password,
-            |o| &mut o.team.password,
-            submit,
-        ),
-    ))
-    .child(primary(
-        k,
-        "onboarding-team-submit",
-        &tr("登录"),
-        busy || !ready,
-        |s| s.onboarding.team_submit(),
-    ))
+            input(
+                k,
+                "onboarding-team-password",
+                &password,
+                &f.password,
+                |o| &mut o.team.password,
+                submit,
+            ),
+        ))
+        .child(crate::theme::hairline(k))
+        .child(primary(
+            k,
+            "onboarding-team-submit",
+            &tr("登录"),
+            busy || !ready,
+            |s| s.onboarding.team_submit(),
+        ))
 }
 
 fn change_email(k: &Kit, busy: bool) -> El {
@@ -5009,6 +5017,11 @@ mod tests {
         runtime.frame(0.0);
         // The disabled Done button is explained until the box is ticked.
         assert!(runtime.find("onboarding-full-hint").is_some());
+        let [_, y, _, height] = runtime.presented("onboarding-bot-form").unwrap().0;
+        for key in ["onboarding-full", "onboarding-full-hint"] {
+            let [_, top, _, h] = runtime.presented(key).unwrap().0;
+            assert!(top >= y && top + h <= y + height, "{key} outside the form");
+        }
         press(&mut runtime, "onboarding-full");
         runtime.frame(0.0);
         assert!(runtime.find("onboarding-full-hint").is_none());

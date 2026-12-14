@@ -576,7 +576,10 @@ pub(super) fn form(s: &State, k: &Kit) -> Option<Sheet> {
                 },
             );
             body = body
+                .gap(5.5)
+                .child(crate::theme::hairline(k))
                 .child(verdicts.build(k))
+                .child(crate::theme::hairline(k))
                 .child(textarea(s, "评价内容", k));
         }
     }
@@ -631,14 +634,16 @@ pub(super) fn install_options(
         );
     col()
         .w_full()
-        .gap(12.0)
+        .gap(5.5)
         .child(advice(caution, k))
+        .child(crate::theme::hairline(k))
         .child(super::super::field::field(
             k,
             tr("运行引擎"),
             false,
             engines.build(k),
         ))
+        .child(crate::theme::hairline(k))
         .child(
             crate::theme::card(k)
                 .child(switch_row(

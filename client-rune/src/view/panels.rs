@@ -1737,18 +1737,15 @@ fn new_bot(s: &State, k: &Kit) -> El {
             (purpose.text.chars().count() > 4000)
                 .then(|| super::field::field_error(k, tr("内容不能超过 4000 字"))),
         );
-    let mut body = col()
-        .w_full()
-        .gap(10.0)
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(face)
-                .child(name_field),
-        )
-        .child(purpose_field);
+    let mut rows = vec![
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(face)
+            .child(name_field),
+        purpose_field,
+    ];
     let team = team_bot(s);
     if team {
         let private = !s.edits.contains_key(SHUT);
@@ -1780,7 +1777,7 @@ fn new_bot(s: &State, k: &Kit) -> El {
                 )
                 .child(trailing)
         };
-        let rows = vec![
+        let switches = vec![
             hinted_row(
                 "允许私密聊天",
                 TEAM_HINTS[0],
@@ -1814,7 +1811,8 @@ fn new_bot(s: &State, k: &Kit) -> El {
                 ),
             ),
         ];
-        body = body.child(team_scope(s, k, None)).child(list(k, rows));
+        rows.push(team_scope(s, k, None));
+        rows.push(list(k, switches));
     }
     let half = |label: &str, select: El| {
         col()
@@ -1824,55 +1822,55 @@ fn new_bot(s: &State, k: &Kit) -> El {
             .child(field_label(k, label))
             .child(select)
     };
-    body = body
-        .children((!team).then(|| {
-            col()
+    if !team {
+        rows.push(
+            row()
                 .w_full()
-                .gap(6.0)
-                .child(
-                    row()
-                        .w_full()
-                        .gap(10.0)
-                        .child(half("分组", new_bot_group(s, k, None)))
-                        .child(half("批准方式", new_bot_approval(s, k, None))),
-                )
-                .children((value(s, "new-bot-group-id", "") == NEW_GROUP).then(|| {
-                    let name = s
-                        .edits
-                        .get("new-bot-group-name")
-                        .cloned()
-                        .unwrap_or_else(|| TextEdit::new(""));
-                    crate::theme::well(
-                        k,
-                        TextInput::new(&name)
-                            .label(tr("新分组名称"))
-                            .placeholder(tr("新分组"))
-                            .width(None)
-                            .height(32.0)
-                            .disabled(locked)
-                            .on_edit(|s: &mut State| {
-                                s.edits
-                                    .entry("new-bot-group-name".to_owned())
-                                    .or_insert_with(|| TextEdit::new(""))
-                            })
-                            .plain()
-                            .build(k),
-                        name.focused,
-                    )
-                    .key("new-bot-group-name")
-                }))
-                .children((new_bot_provider_choices(s).len() > 1).then(|| {
-                    col()
-                        .w_full()
-                        .gap(4.0)
-                        .child(field_label(k, "引擎"))
-                        .child(new_bot_provider(s, k, None))
-                }))
-        }))
-        .children(
-            (!team && crate::capabilities::local_chat_import(s))
-                .then(|| super::local_chats::picker(s, k)),
+                .gap(10.0)
+                .child(half("分组", new_bot_group(s, k, None)))
+                .child(half("批准方式", new_bot_approval(s, k, None))),
         );
+        if value(s, "new-bot-group-id", "") == NEW_GROUP {
+            let name = s
+                .edits
+                .get("new-bot-group-name")
+                .cloned()
+                .unwrap_or_else(|| TextEdit::new(""));
+            rows.push(
+                crate::theme::well(
+                    k,
+                    TextInput::new(&name)
+                        .label(tr("新分组名称"))
+                        .placeholder(tr("新分组"))
+                        .width(None)
+                        .height(32.0)
+                        .disabled(locked)
+                        .on_edit(|s: &mut State| {
+                            s.edits
+                                .entry("new-bot-group-name".to_owned())
+                                .or_insert_with(|| TextEdit::new(""))
+                        })
+                        .plain()
+                        .build(k),
+                    name.focused,
+                )
+                .key("new-bot-group-name"),
+            );
+        }
+        if new_bot_provider_choices(s).len() > 1 {
+            rows.push(
+                col()
+                    .w_full()
+                    .gap(4.0)
+                    .child(field_label(k, "引擎"))
+                    .child(new_bot_provider(s, k, None)),
+            );
+        }
+        if crate::capabilities::local_chat_import(s) {
+            rows.push(super::local_chats::picker(s, k));
+        }
+    }
+    let body = super::divided(k, rows).gap(4.5);
     let create = submit(
         k,
         "create-bot",

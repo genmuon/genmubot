@@ -18,6 +18,7 @@ mod card_window;
 mod cat_actions;
 pub(crate) mod changes;
 pub(crate) use changes::{github_ci_read, github_preview_answered};
+pub(crate) mod chat_drop;
 mod chat_side;
 pub mod checkbox;
 pub mod choice_group;
@@ -104,19 +105,42 @@ fn side_top(dock_top: f32, caption: f32, zoom: f32) -> f32 {
     dock_top.max((caption + 2.0) / zoom)
 }
 
+/// Keep the sheet's close button below the unscaled Windows caption. A full-height
+/// sheet gives up space at the top, while a smaller dialog keeps its height.
+fn sheet_below_caption(
+    [left, top, w, h]: [f32; 4],
+    bottom: f32,
+    caption: f32,
+    zoom: f32,
+) -> [f32; 4] {
+    if caption == 0.0 {
+        return [left, top, w, h];
+    }
+    let top = side_top(top, caption, zoom);
+    [left, top, w, h.min((bottom - top).max(0.0))]
+}
+
 /// Floats a drag preview beside the pointer, using Rune's measured bounds to stay in view.
-fn drag_preview(k: &Kit, key: &str, [x, y]: [f32; 2], face: El) -> [El; 2] {
+fn drag_preview(s: &State, k: &Kit, key: &str, [x, y]: [f32; 2], face: El) -> [El; 2] {
     let anchor = format!("{key}-pointer");
+    let touch = island_dock::narrow(s) && s.chat_carry.is_some();
+    let (side, align, offset) = if touch {
+        (rune::Side::Top, rune::Align::Center, 0.0)
+    } else {
+        (rune::Side::Bottom, rune::Align::Start, 10.0)
+    };
     [
         el().key(anchor.clone())
             .size(0.0, 0.0)
-            .absolute(x + 10.0, y)
+            .absolute(x + offset, y)
             .a11y_hidden(),
-        crate::theme::raise(k, face.key(key).shadow(8.0, 20.0, Color::BLACK.alpha(0.18)))
-            .anchored(anchor, rune::Side::Bottom, rune::Align::Start, 12.0)
-            .raise()
-            .a11y_hidden()
-            .transition(rune::Transition::scale(0.8)),
+        chat_drop::preview(
+            s,
+            crate::theme::raise(k, face.key(key).shadow(8.0, 20.0, Color::BLACK.alpha(0.18)))
+                .anchored(anchor, side, align, 12.0)
+                .raise()
+                .a11y_hidden(),
+        ),
     ]
 }
 
@@ -599,6 +623,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
     let chrome_clearance = if titlebar_inset > 0.0 {
         (TRAFFIC_LIGHT_BOTTOM + 8.0) / zoom
+    } else if narrow && caption_height > 0.0 {
+        // A narrow window centres the chat header under the Windows account switcher.
+        side_top(0.0, caption_height, zoom)
     } else if titlebar_switcher.is_some() {
         34.0 / zoom
     } else {
@@ -799,6 +826,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         window = window.children(stage::card(s, &k, [width, height], zoom));
     }
     window = window.children(widget::overlays(s, &k));
+    let drop_target = chat_drop::phone_target(s, &k);
+    let showing_target = drop_target.is_some();
+    window = window.children(drop_target);
     let preview_width = (width - 16.0 / zoom).clamp(0.0, 220.0);
     window = window.children(widget::carried(s, &k, preview_width).into_iter().flatten());
     if s.bot_carried.is_none() || !island_dock::detached(s, island_dock::BOT) {
@@ -811,11 +841,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .w(island_dock::OWNER_WIDTH),
         );
     } else if s.selected.is_none() {
-        window = window.child(
-            tab_bar(s, &k)
-                .pin(Some(10.0), None, Some(10.0), Some(8.0))
-                .w(width - 20.0),
-        );
+        if !showing_target {
+            window = window.child(
+                tab_bar(s, &k)
+                    .pin(Some(10.0), None, Some(10.0), Some(8.0))
+                    .w(width - 20.0),
+            );
+        }
         if s.panel.is_none() && !on_bots_tab && !stage_alone {
             window = window.child(
                 island_dock::shelf(s, &k, true, 36.0)
@@ -980,10 +1012,18 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         let card = (!narrow)
             .then(|| card_window::frame(s, panel, [width, height], zoom))
             .flatten();
-        let (w, h, left, top) = match card {
-            Some([left, top, w, h]) => (w, h, left, top),
-            None => (w, h, left, top),
-        };
+        let bounds = sheet_below_caption(
+            card.unwrap_or([left, top, w, h]),
+            if card.is_some() {
+                height - card_window::MARGIN
+            } else {
+                height
+            },
+            caption_height,
+            zoom,
+        );
+        let [left, top, w, h] = bounds;
+        let card = card.map(|_| bounds);
         let pinned = matches!(panel, "content" | mail::CARD | space::CARD);
         let movable = !menu && !narrow && card.is_none();
         let centred = [left, top];
@@ -2100,7 +2140,7 @@ fn row_lines(
 }
 
 /// List divided: rows with a hairline between them, on no surface of their own.
-fn divided(k: &Kit, rows: Vec<El>) -> El {
+pub(crate) fn divided(k: &Kit, rows: Vec<El>) -> El {
     let mut list = col().w_full().role("list");
     for (index, line) in rows.into_iter().enumerate() {
         if index > 0 {

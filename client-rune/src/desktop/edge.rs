@@ -172,6 +172,7 @@ struct Shown {
     unit: crate::model::UsageUnit,
     breakdown: crate::model::UsageBreakdown,
     tokens_open: bool,
+    today_open: bool,
     active_bar: Option<usize>,
     wide: bool,
     export_busy: bool,
@@ -514,6 +515,7 @@ impl Bar {
                 unit: state.usage.unit,
                 breakdown: state.usage.breakdown,
                 tokens_open: state.usage.tokens_open,
+                today_open: state.usage.today_open,
                 active_bar: state.usage.active_bar,
                 wide: state.usage.wide,
                 export_busy: state.usage.export_busy,
@@ -538,7 +540,14 @@ impl Bar {
                 wanted.bots = state
                     .bots
                     .iter()
-                    .map(|bot| serde_json::json!({"id": bot["id"], "provider": bot["provider"]}))
+                    .map(|bot| {
+                        serde_json::json!({
+                            "id": bot["id"], "provider": bot["provider"],
+                            "avatar_shape": bot["avatar_shape"], "avatar_angle": bot["avatar_angle"],
+                            "avatar_material": bot["avatar_material"], "avatar_body": bot["avatar_body"],
+                            "avatar_face": bot["avatar_face"], "avatar_emoji": bot["avatar_emoji"],
+                        })
+                    })
                     .collect();
             }
             wanted
@@ -567,6 +576,12 @@ impl Bar {
                         tx.wake_after(Duration::ZERO);
                     }
                     let view = &mut edge.view;
+                    if edge.open && view.usage.today_open != shown.today_open {
+                        tx.animated();
+                        if shown.today_open {
+                            tx.scroll_into_view("usage-today");
+                        }
+                    }
                     shown.look.apply(view);
                     view.panel_cache
                         .insert(crate::model::USAGE_LIMITS.into(), shown.limits);
@@ -578,6 +593,7 @@ impl Bar {
                     view.usage.unit = shown.unit;
                     view.usage.breakdown = shown.breakdown;
                     view.usage.tokens_open = shown.tokens_open;
+                    view.usage.today_open = shown.today_open;
                     view.usage.active_bar = shown.active_bar;
                     view.usage.wide = shown.wide;
                     view.usage.export_busy = shown.export_busy;

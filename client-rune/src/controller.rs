@@ -3081,9 +3081,9 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
             state.backend_session == Some(session)
                 && (!path.starts_with("/providers")
                     || (value.is_ok() && !state.panel_cache.contains_key(&path)))
-                && apply_panel(state, path, value)
+                && apply_displayed_panel(state, path, value, tx)
         }
-        Event::Panel { path, value } => apply_panel(state, path, value),
+        Event::Panel { path, value } => apply_displayed_panel(state, path, value, tx),
         Event::Sent {
             key,
             sent,
@@ -4451,6 +4451,19 @@ fn apply_prepared_chat(
     state.task_heard = prepared.heard;
     state.replace_messages(prepared.messages);
     state.chat_ui_fingerprint = Some((view, prepared.ui_fingerprint));
+    // Queue edits land on the next server snapshot. Only a change of rows in
+    // this conversation should move the list, never a first load or a text edit.
+    if !first_load
+        && !state.motion.reduced_motion()
+        && let (Some(old), Some(new)) = (&state.queued_messages, &prepared.queued)
+        && old
+            .iter()
+            .map(|row| &row.task)
+            .ne(new.iter().map(|row| &row.task))
+    {
+        tx.animated();
+        tx.motion_curve(rune::Curve::tween(0.20, rune::Easing::EASE_OUT));
+    }
     state.queued_messages = prepared.queued;
     state.supplement_task = prepared.supplement;
     state.background = prepared.background;
@@ -4619,6 +4632,51 @@ fn apply_chat_models(
         }
     }
     true
+}
+
+fn apply_displayed_panel(
+    state: &mut State,
+    path: String,
+    value: Result<Value, String>,
+    tx: &mut Tx,
+) -> bool {
+    use crate::model::USAGE_LIMITS;
+    use crate::view::panels::{OWNED_TEAMS, OWNED_TEAMS_PAGE, active_page};
+
+    // Background reads normally snap. Animate a visible meter refresh or a
+    // node list arriving inside an open drawer, never a stale reply.
+    let animate = !state.motion.reduced_motion()
+        && value.as_ref().is_ok_and(|next| match path.as_str() {
+            USAGE_TODAY if state.usage_shown() => state
+                .panel_cache
+                .get(&path)
+                .and_then(|old| old["bots"].as_array())
+                .zip(next["bots"].as_array())
+                .is_some_and(|(old, new)| {
+                    old.iter()
+                        .map(|bot| (&bot["id"], &bot["tokens"]))
+                        .ne(new.iter().map(|bot| (&bot["id"], &bot["tokens"])))
+                }),
+            USAGE_LIMITS if state.usage_shown() => state
+                .panel_cache
+                .get(&path)
+                .is_some_and(|old| old["groups"] != next["groups"]),
+            OWNED_TEAMS if matches!(active_page(state), Some(OWNED_TEAMS_PAGE | "team")) => state
+                .panel_cache
+                .get(&path)
+                .is_some_and(|old| old["seats"] != next["seats"]),
+            _ => {
+                crate::view::panels::reads_owned_team_nodes(&path)
+                    && next["nodes"].is_array()
+                    && !state.panel_cache.contains_key(&path)
+            }
+        });
+    let changed = apply_panel(state, path, value);
+    if animate && changed {
+        tx.animated();
+        tx.motion_curve(rune::Curve::tween(0.22, rune::Easing::EASE_OUT));
+    }
+    changed
 }
 
 pub fn apply_panel(state: &mut State, path: String, value: Result<Value, String>) -> bool {
@@ -5068,6 +5126,7 @@ fn apply_drafts(
     {
         return false;
     }
+    let dropped = state.pending_drop.take_if(|(target, _)| *target == scope);
     match reply {
         Ok(files) => {
             if state
@@ -5083,6 +5142,11 @@ fn apply_drafts(
             }
             state.attachment_ready.insert(scope.key.clone());
             state.attachment_errors.remove(&scope.key);
+            if let Some((_, item)) = dropped
+                && state.attachment_scope().as_ref() == Some(&scope)
+            {
+                item.add(state);
+            }
         }
         Err(error) => {
             state.attachment_ready.remove(&scope.key);

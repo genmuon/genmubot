@@ -91,13 +91,35 @@ fn child_path(parent: &str, index: usize, child: &Value) -> String {
 }
 
 fn children(cx: &Cx, node: &Value, path: &str) -> Vec<El> {
-    node["c"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .enumerate()
-        .map(|(i, child)| part(cx, child, &child_path(path, i, child)))
-        .collect()
+    // A field beside its action counts as one row. Never put rules inside the columns.
+    let vertical = matches!(node["t"].as_str(), Some("card" | "stack"));
+    let control = |part: &Value| {
+        matches!(
+            part["t"].as_str(),
+            Some("input" | "select" | "toggle" | "check" | "slider")
+        )
+    };
+    let mut previous_field = false;
+    let mut items = Vec::new();
+    for (i, child) in node["c"].as_array().into_iter().flatten().enumerate() {
+        let field = vertical
+            && (control(child)
+                || (matches!(child["t"].as_str(), Some("columns" | "spread"))
+                    && child["c"]
+                        .as_array()
+                        .is_some_and(|cells| cells.iter().any(control))));
+        if field && previous_field {
+            // Centre the rule in the existing gap without moving either control.
+            items.push(
+                crate::theme::hairline(cx.k)
+                    .my(-(GAP + 1.0) * 0.5)
+                    .a11y_hidden(),
+            );
+        }
+        items.push(part(cx, child, &child_path(path, i, child)));
+        previous_field = field;
+    }
+    items
 }
 
 fn fire_on(cx: &Cx, h: u64, value: Value) -> impl Fn(&mut State) + Clone + 'static {
@@ -174,7 +196,7 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
             k,
         )),
         "icon" => row().child(icon(k, node)),
-        "stat" => stat(cx, node, path),
+        "stat" => stat(cx, node),
         "stack" => col().w_full().gap(GAP).children(children(cx, node, path)),
         // A button or an icon keeps its own width; the other parts share what is left. A drawing or a
         // picture sits in a column of its own, so it keeps its shape beside a taller part.
@@ -381,7 +403,7 @@ fn card(cx: &Cx, node: &Value, path: &str) -> El {
             .focus_halo(k, crate::theme::radius::MD)
             .hover(crate::theme::hover_fill(k));
     }
-    carry(cx, body, path, node, press)
+    carry(cx, body, node, press)
 }
 
 fn card_title(card: &Value) -> Option<&str> {
@@ -392,30 +414,27 @@ fn card_title(card: &Value) -> Option<&str> {
 /// title: one PR, one page, one event, not the whole card. Its own press still fires on a click;
 /// a part with none (`inert`) passes the click on to the card's press, as before it took the
 /// pointer.
-fn carry_card(cx: &Cx, e: El, path: &str, node: &Value, inert: bool) -> El {
+fn carry_card(cx: &Cx, e: El, node: &Value, inert: bool) -> El {
     match cx.card {
         Some(card) => {
             let source = card_title(card);
             let one = json!({"t": "card", "p": {"source": source}, "c": [node]});
             let press = handler(card, "press").filter(|_| inert);
-            carry(cx, e, path, &one, press)
+            carry(cx, e, &one, press)
         }
         None => e,
     }
 }
 
-/// The part at `path` carries `card` into the chat; a press without moving is `press`.
-fn carry(cx: &Cx, body: El, path: &str, card: &Value, press: Option<u64>) -> El {
+/// The part carries `card` into the chat; a press without moving is `press`.
+fn carry(cx: &Cx, body: El, card: &Value, press: Option<u64>) -> El {
     let s = cx.s;
     if cx.id.is_empty() || island(s, cx.id).is_some_and(crate::view::connector_widget::read_only) {
         return body;
     }
-    let card_key = format!("{}\n{path}", cx.id);
-    let measured = card_key.clone();
     let id = cx.id.to_owned();
     let run = run_scope(cx.s, cx.id);
     let quote = markdown(card);
-    let zoom = crate::theme::zoom(s);
     let name = island(s, &id)
         .and_then(|item| item["name"].as_str())
         .unwrap_or("")
@@ -433,47 +452,41 @@ fn carry(cx: &Cx, body: El, path: &str, card: &Value, press: Option<u64>) -> El 
         // A card that names nothing of its own rides under its widget's name.
         face[1] = name.clone();
     }
-    body.on_drawn_layout_tx(move |s: &mut State, rect, tx| {
-        // Where the drop lands is worked out from this rect; no view reads it.
-        s.widgets.cards.insert(measured.clone(), rect);
-        tx.live_only();
-    })
-    .on_drag(move |s: &mut State, d, tx| {
-        // The pointer in window points: the small copy rides there, and the drop lands there.
-        let at = s
-            .widgets
-            .cards
-            .get(&card_key)
-            .map(|rect| [rect[0] / zoom + d.x, rect[1] / zoom + d.y]);
-        match d.phase {
-            Phase::Down => {}
-            Phase::Move => {
-                if d.dx.hypot(d.dy) >= 6.0 || s.card_carried.is_some() {
-                    s.card_carried = at.map(|at| (at, face.clone()));
-                    tx.instant();
-                }
-            }
-            Phase::Up => {
-                let carried = s.card_carried.take().is_some();
-                if d.cancelled() {
-                    return;
-                }
-                if !carried {
-                    if let Some(h) = press {
-                        super::fire(s, run.as_ref(), &id, h, Value::Null);
+    body.touch_drag_axis(true)
+        .on_drag(move |s: &mut State, d, tx| {
+            let at = chat_drop::pointer(s, d);
+            match d.phase {
+                Phase::Down => {}
+                Phase::Move => {
+                    if d.dx.hypot(d.dy) >= 6.0 || s.card_carried.is_some() {
+                        if !island_dock::detached(s, &id) {
+                            chat_drop::track(s, at, d, |_| {
+                                Some(chat_drop::Item::Card {
+                                    island: id.clone(),
+                                    name: name.clone(),
+                                    quote: quote.clone(),
+                                })
+                            });
+                        }
+                        s.card_carried = Some((at, face.clone()));
+                        tx.instant();
                     }
-                    return;
                 }
-                if !super::super::island_dock::detached(s, &id)
-                    && at.is_some_and(|point| super::super::island_dock::over_chat(s, point))
-                    && island(s, &id)
-                        .is_some_and(|item| !crate::view::connector_widget::read_only(item))
-                {
-                    super::stage_quote(s, &name, &quote);
+                Phase::Up => {
+                    let carried = s.card_carried.take().is_some();
+                    if !carried {
+                        if !d.cancelled()
+                            && let Some(h) = press
+                        {
+                            super::fire(s, run.as_ref(), &id, h, Value::Null);
+                        }
+                        return;
+                    }
+                    let cancelled = d.cancelled() || island_dock::detached(s, &id);
+                    chat_drop::finish(s, (!cancelled).then_some(at), tx);
                 }
             }
-        }
-    })
+        })
 }
 
 /// A small copy of the carried card under the pointer, so it is plain what is being dragged.
@@ -492,6 +505,7 @@ pub(in crate::view) fn carried(s: &State, k: &Kit, width: f32) -> Option<[El; 2]
         })
     };
     Some(super::super::drag_preview(
+        s,
         k,
         "widget-card-carried",
         *point,
@@ -815,7 +829,7 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
         }
         _ => e,
     };
-    carry_card(cx, e, path, node, inert)
+    carry_card(cx, e, node, inert)
 }
 
 fn pairs(k: &Kit, node: &Value) -> El {
@@ -927,7 +941,7 @@ fn steps(k: &Kit, node: &Value) -> El {
 }
 
 /// A stat: a label in caption ink, the figure 20/600; selected stands on the accent.
-fn stat(cx: &Cx, node: &Value, path: &str) -> El {
+fn stat(cx: &Cx, node: &Value) -> El {
     let k = cx.k;
     let selected = props(node)["selected"] == true;
     let fill = if selected {
@@ -962,7 +976,6 @@ fn stat(cx: &Cx, node: &Value, path: &str) -> El {
             cx,
             super::super::list_row::states(k, e.role("button").focusable(true), false)
                 .on_press(fire_on(cx, h, Value::Null)),
-            path,
             node,
             false,
         ),
@@ -2269,6 +2282,44 @@ fn md(node: &Value, out: &mut Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn form_rules_use_the_existing_gap_and_leave_widget_paths_intact() {
+        let mut rt = rune::Runtime::new(
+            State::default(),
+            |s, _| {
+                let node = json!({"t":"card","c":[
+                    {"t":"text","p":{"value":"Settings"}},
+                    {"t":"check","p":{"label":"One"}},
+                    {"t":"check","p":{"label":"Two"}},
+                    {"t":"columns","c":[
+                        {"t":"input","p":{"label":"Name"}},
+                        {"t":"button","p":{"label":"Add"}}
+                    ]},
+                    {"t":"button","p":{"label":"Save"}}
+                ]});
+                col()
+                    .w_full()
+                    .child(tree(s, &crate::theme::kit(false), "w", &node))
+            },
+            (280.0, 320.0),
+            rune::Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let [_, y, _, height] = rt.presented("widget-check-r.1").unwrap().0;
+        let [_, next, _, _] = rt.presented("widget-check-r.2").unwrap().0;
+        let lines: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.rect[3] == 1.0 && e.rect[2] > 200.0 && e.fill.a > 0.0)
+            .collect();
+        assert_eq!(lines.len(), 2);
+        let [_, input_y, _, _] = rt.presented("widget-input-r.3.0").unwrap().0;
+        let [_, button_y, _, _] = rt.presented("widget-button-r.3.1").unwrap().0;
+        assert!(lines[1].rect[1] > next && lines[1].rect[1] < input_y.min(button_y));
+        assert!((next - y - height - GAP).abs() < 0.1);
+        assert!((lines[0].rect[1] + 0.5 - (next - GAP / 2.0)).abs() < 0.1);
+    }
 
     #[test]
     fn a_card_becomes_markdown_with_its_addresses() {

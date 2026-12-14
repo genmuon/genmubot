@@ -670,10 +670,11 @@ fn create_body(s: &State, k: &Kit, form: &CreateForm) -> El {
                 .unwrap_or(cid)
                 .to_owned()
         });
+    let has_target = target_calendar.is_some();
     let mut body = col()
         .key("calendar-create-body")
         .w_full()
-        .gap(10.0)
+        .gap(4.5)
         .children(target_calendar.map(|cal_name| {
             row()
                 .key("calendar-create-target")
@@ -690,6 +691,7 @@ fn create_body(s: &State, k: &Kit, form: &CreateForm) -> El {
                         .min_w(0.0),
                 )
         }))
+        .children(has_target.then(|| crate::theme::hairline(k)))
         .child(form_field(
             k,
             "calendar-create-title",
@@ -699,6 +701,7 @@ fn create_body(s: &State, k: &Kit, form: &CreateForm) -> El {
             blocked,
             |f| &mut f.title,
         ))
+        .child(crate::theme::hairline(k))
         .child(form_field(
             k,
             "calendar-create-date",
@@ -708,6 +711,7 @@ fn create_body(s: &State, k: &Kit, form: &CreateForm) -> El {
             blocked,
             |f| &mut f.date,
         ))
+        .child(crate::theme::hairline(k))
         .child(
             Checkbox::new(form.all_day)
                 .label(tr("全天"))
@@ -722,7 +726,7 @@ fn create_body(s: &State, k: &Kit, form: &CreateForm) -> El {
         );
 
     if !form.all_day {
-        body = body.child(
+        body = body.child(crate::theme::hairline(k)).child(
             row()
                 .w_full()
                 .gap(8.0)
@@ -756,6 +760,7 @@ fn create_body(s: &State, k: &Kit, form: &CreateForm) -> El {
     }
 
     body = body
+        .child(crate::theme::hairline(k))
         .child(form_field(
             k,
             "calendar-create-place",
@@ -765,6 +770,7 @@ fn create_body(s: &State, k: &Kit, form: &CreateForm) -> El {
             blocked,
             |f| &mut f.place,
         ))
+        .child(crate::theme::hairline(k))
         .child(
             col()
                 .w_full()
@@ -793,6 +799,7 @@ fn create_body(s: &State, k: &Kit, form: &CreateForm) -> El {
                         .w_full(),
                 ),
         )
+        .child(crate::theme::hairline(k))
         .child(
             row()
                 .w_full()

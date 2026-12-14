@@ -339,22 +339,28 @@ pub(crate) fn ranges<H: Host>(h: &H, k: &Kit) -> Option<El> {
     if storage {
         return (!h.is_main()).then_some(line);
     }
-    let mut controls = row().gap(8.0).center_y().flex_wrap().child(
-        crate::view::tabs::choices_in(k, "usage-ranges", "时间范围")
-            .min_w(0.0)
-            .scroll_x()
-            .children(USAGE_RANGES.iter().map(|&(days, label, _)| {
-                crate::view::tabs::choice_in(
-                    k,
-                    &format!("usage-range-{days}"),
-                    &tr(label),
-                    s.usage.days == days,
-                    false,
-                    move |h: &mut H| h.on_main(move |s| s.read_usage_report(days)),
-                )
-                .checked(s.usage.days == days)
-            })),
-    );
+    let mut controls = row()
+        .min_w(0.0)
+        .shrink()
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            crate::view::tabs::choices_in(k, "usage-ranges", "时间范围")
+                .min_w(0.0)
+                .scroll_x()
+                .children(USAGE_RANGES.iter().map(|&(days, label, _)| {
+                    crate::view::tabs::choice_in(
+                        k,
+                        &format!("usage-range-{days}"),
+                        &tr(label),
+                        s.usage.days == days,
+                        false,
+                        move |h: &mut H| h.on_main(move |s| s.read_usage_report(days)),
+                    )
+                    .checked(s.usage.days == days)
+                })),
+        );
     if s.usage.report["priced"] == true {
         let priced = effective_priced(s.usage.unit, &s.usage.report);
         controls = controls.child(
@@ -495,7 +501,7 @@ pub(crate) fn panel<H: Host>(h: &H, k: &Kit, width: f32) -> El {
         body = body.child(records(h, k, width));
     }
     if s.team().is_none() && !report.is_null() && (h.is_main() || has_budget_limits(s)) {
-        body = body.child(budget_card(h, k));
+        body = body.child(budget_card(h, k, width));
     }
     if let Some(computers) = computers(s, k) {
         body = body.child(bubble(computers.padding(BUBBLE), k));
@@ -503,7 +509,7 @@ pub(crate) fn panel<H: Host>(h: &H, k: &Kit, width: f32) -> El {
     if let Some(departments) = departments {
         body = body.child(bubble(departments.padding(BUBBLE), k));
     }
-    if let Some(today) = today(s, k) {
+    if let Some(today) = today::<H>(s, k) {
         body = body.child(bubble(today.padding(BUBBLE), k));
     }
     body
@@ -1175,7 +1181,15 @@ fn breakdown<H: Host>(h: &H, priced: bool, currency: &Currency<'_>, k: &Kit) -> 
                 } else {
                     &["Bot", "运行", "Token"]
                 };
-                table(headers, lines, k)
+                marked_table(headers, lines, k, |i| {
+                    let bot = &bots[i];
+                    Some(usage_face::<H>(
+                        s,
+                        k,
+                        bot["bot_id"].as_str()?,
+                        bot["bot_name"].as_str().unwrap_or("Bot"),
+                    ))
+                })
             }
         }
     };
@@ -1303,7 +1317,7 @@ fn has_budget_limits(s: &State) -> bool {
     })
 }
 
-fn budget_card<H: Host>(h: &H, k: &Kit) -> El {
+fn budget_card<H: Host>(h: &H, k: &Kit, width: f32) -> El {
     let s = h.usage_state();
     let budget = budget_data(s);
     let currency = Currency::new(s);
@@ -1479,31 +1493,28 @@ fn budget_card<H: Host>(h: &H, k: &Kit) -> El {
 
     if editing {
         let code = currency.code();
-        let fields = row()
-            .w_full()
-            .gap(10.0)
-            .flex_wrap()
-            .child(budget_input::<H>(
+        let fields = [
+            budget_input::<H>(
                 s,
                 k,
                 BUDGET_DAILY_KEY,
                 format!("{} ({code})", tr("每日预算")),
                 t("每日上限（{0}）", &[code]),
-            ))
-            .child(budget_input::<H>(
+            ),
+            budget_input::<H>(
                 s,
                 k,
                 BUDGET_MONTHLY_KEY,
                 format!("{} ({code})", tr("每月预算")),
                 t("每月上限（{0}）", &[code]),
-            ))
-            .child(budget_input::<H>(
-                s,
-                k,
-                BUDGET_WARN_KEY,
-                tr("预警阈值 (%)"),
-                "80".into(),
-            ));
+            ),
+            budget_input::<H>(s, k, BUDGET_WARN_KEY, tr("预警阈值 (%)"), "80".into()),
+        ];
+        let fields = if width - 2.0 * BUBBLE < 3.0 * 120.0 + 2.0 * 10.0 {
+            crate::view::divided(k, fields.into_iter().collect()).gap(4.5)
+        } else {
+            row().w_full().gap(10.0).children(fields)
+        };
         let save_label = if s.usage.budget_busy {
             tr("保存中…")
         } else {
@@ -1572,7 +1583,7 @@ fn budget_card<H: Host>(h: &H, k: &Kit) -> El {
         let mut form = col()
             .key("usage-budget-form")
             .w_full()
-            .gap(10.0)
+            .gap(4.5)
             .child(fields);
         if let Some(error) = &s.usage.budget_error {
             form = form.child(
@@ -1592,21 +1603,157 @@ fn budget_card<H: Host>(h: &H, k: &Kit) -> El {
                     ),
             );
         }
-        form = form.child(row().gap(8.0).child(save_btn).child(cancel_btn));
+        form = form
+            .child(crate::theme::hairline(k))
+            .child(row().gap(8.0).child(save_btn).child(cancel_btn));
         card = card.child(form);
     }
 
     bubble(card, k)
 }
 
-fn today(s: &State, k: &Kit) -> Option<El> {
+fn usage_face<H: Host>(s: &State, k: &Kit, id: &str, name: &str) -> El {
+    let size = 22.0;
+    let face = match s.bots.iter().find(|b| b["id"] == id) {
+        Some(bot) => crate::art::avatar_in::<H>(s, bot, size, k.dark),
+        None => row()
+            .size(size, size)
+            .center()
+            .radius(size * 0.5)
+            .fill(crate::theme::well_fill(k))
+            .child(
+                text(name.chars().next().unwrap_or('B').to_string())
+                    .font(font(k, 12.0, 500.0))
+                    .color(k.c.text_accent),
+            ),
+    };
+    face.a11y_hidden()
+}
+
+fn today<H: Host>(s: &State, k: &Kit) -> Option<El> {
     let rows = s.panel_cache.get(USAGE_TODAY)?["bots"].as_array()?;
     if rows.is_empty() {
         return None;
     }
+    // Never present a partial sum as the day's total. Keep the original detail
+    // visible if a provider cannot report its count, or if there is just one Bot.
+    let antigravity = |bot: &Value| {
+        bot["provider"] == "antigravity"
+            || s.bots
+                .iter()
+                .any(|b| b["id"] == bot["id"] && b["provider"] == "antigravity")
+    };
+    let measured = |bot: &Value| {
+        bot["id"].as_str()?;
+        let value = bot["tokens"].as_u64()?;
+        let unknown = value == 0 && bot["tokens_known"] != true && antigravity(bot);
+        (!unknown).then_some(value)
+    };
+    let total = rows
+        .iter()
+        .try_fold(0_u64, |sum, bot| sum.checked_add(measured(bot)?))
+        .filter(|_| rows.len() > 1);
+    let open = total.is_none() || s.usage.today_open;
+    // Keep the summary and the first three faces in the same order. The
+    // remaining Bots share one segment, even on a very large account.
+    let tone = |i: usize| k.c.bg_accent.alpha([1.0, 0.72, 0.50, 0.30][i.min(3)]);
+    let face = |bot: &Value| {
+        let id = bot["id"].as_str()?;
+        Some(
+            usage_face::<H>(s, k, id, bot["name"].as_str().unwrap_or("Bot"))
+                .key(format!("usage-today-avatar-{id}"))
+                .matched(format!("usage-today-face-{id}"))
+                .matched_motion(rune::Curve::tween(0.23, rune::Easing::EASE_OUT)),
+        )
+    };
+    let mut card = col().key("usage-today").w_full().min_w(0.0).gap(10.0);
+    if let Some(total) = total {
+        let count = format!("{} Token", count(total));
+        let reveal = if rows.len() <= 3 {
+            "usage-today".to_string()
+        } else {
+            format!("usage-today-{}", rows[2]["id"].as_str()?)
+        };
+        let button = row()
+            .key("usage-today-toggle")
+            .role("button")
+            .label(format!("{} · {count} · {}", tr("今天"), tr("按 Bot")))
+            .expanded(open)
+            .focusable(true)
+            .w_full()
+            .min_h(36.0)
+            .center_y()
+            .gap(8.0)
+            .radius(crate::theme::radius::SM)
+            .hover(crate::theme::hover_fill(k))
+            .focus_halo(k, crate::theme::radius::SM)
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(3.0)
+                    .child(
+                        text(tr("今天"))
+                            .font(font(k, 12.0, 500.0))
+                            .color(k.c.text_weak),
+                    )
+                    .child(
+                        text(count)
+                            .font(tnum(font(k, 15.0, 600.0)))
+                            .color(k.c.text_base)
+                            .wrap_anywhere(),
+                    ),
+            )
+            .children((!open).then(|| {
+                row().children(rows.iter().take(3).filter_map(face).map(|el| el.ml(-5.0)))
+            }))
+            .child(
+                text(tr("按 Bot"))
+                    .font(font(k, 12.0, 500.0))
+                    .color(k.c.text_weak),
+            )
+            .child(crate::view::disclosure_chevron(k, open))
+            .on_press(move |h: &mut H, tx: &mut rune::Tx| {
+                if !h.usage_state().usage.today_open {
+                    tx.scroll_into_view(reveal.clone());
+                }
+                h.on_main(|s| s.usage.today_open = !s.usage.today_open)
+            });
+        card = card.child(button);
+        if !open {
+            if total > 0 {
+                let mut parts = [0_u64; 4];
+                for (i, bot) in rows.iter().enumerate() {
+                    parts[i.min(3)] += number(bot, "tokens");
+                }
+                card = card.child(
+                    row()
+                        .key("usage-today-meter")
+                        .w_full()
+                        .h(5.0)
+                        .gap(2.0)
+                        .a11y_hidden()
+                        .children(parts.into_iter().enumerate().filter(|(_, n)| *n > 0).map(
+                            |(i, n)| {
+                                el().key(format!("usage-today-segment-{i}"))
+                                    .grow(n as f32)
+                                    .h_full()
+                                    .frame_motion(rune::Curve::tween(0.22, rune::Easing::EASE_OUT))
+                                    .radius(crate::theme::radius::PILL)
+                                    .fill(tone(i))
+                            },
+                        )),
+                );
+            }
+            return Some(card);
+        }
+    } else {
+        card = card.child(super::heading_with(k, "今天", None));
+    }
     let data = rows
         .iter()
-        .filter_map(|bot| {
+        .enumerate()
+        .filter_map(|(i, bot)| {
             let id = bot["id"].as_str()?;
             let doing = if number(bot, "waiting") > 0 {
                 tr("需要你")
@@ -1618,18 +1765,12 @@ fn today(s: &State, k: &Kit) -> Option<El> {
             } else {
                 tr("空闲")
             };
-            let antigravity = bot["provider"] == "antigravity"
-                || s.bots
-                    .iter()
-                    .any(|b| b["id"] == id && b["provider"] == "antigravity");
             let value = number(bot, "tokens");
             let tokens = compact(value as f64);
-            let tokens = if antigravity {
-                if bot["tokens_known"] == true || value > 0 {
-                    tokens
-                } else {
-                    "—".into()
-                }
+            let tokens = if measured(bot).is_none() {
+                "—".into()
+            } else if antigravity(bot) {
+                tokens
             } else if let Some(cap) = bot["cap"].as_u64().filter(|cap| *cap > 0) {
                 format!("{tokens} / {}", compact(cap as f64))
             } else {
@@ -1645,11 +1786,19 @@ fn today(s: &State, k: &Kit) -> Option<El> {
                     count(number(bot, "runs")),
                     tokens,
                 ],
-                bar: None,
+                bar: total
+                    .filter(|&sum| sum > 0)
+                    .map(|sum| (value as f32 / sum as f32, tone(i))),
             })
         })
         .collect();
-    Some(section("usage-today", "今天", k).child(table(&["Bot", "状态", "运行", "Token"], data, k)))
+    let mut faces = rows.iter().filter_map(face);
+    Some(card.child(marked_table(
+        &["Bot", "状态", "运行", "Token"],
+        data,
+        k,
+        |_| faces.next(),
+    )))
 }
 
 fn limits_board(s: &State) -> Option<&Value> {
@@ -2114,13 +2263,27 @@ struct Line {
 /// named and the rest right-aligned in tabular figures. A ranked table leads with each row's
 /// place.
 fn table(headers: &[&str], lines: Vec<Line>, k: &Kit) -> El {
+    marked_table(headers, lines, k, |_| None)
+}
+
+fn marked_table(
+    headers: &[&str],
+    lines: Vec<Line>,
+    k: &Kit,
+    mut face: impl FnMut(usize) -> Option<El>,
+) -> El {
     let ranked = lines.iter().any(|line| line.rank.is_some());
     let headers: Vec<String> = headers.iter().map(|header| tr(header)).collect();
     col()
         .role("table")
         .w_full()
         .child(table_row(&headers, true, ranked, None, None, None, k))
-        .children(lines.into_iter().map(|line| {
+        .children(lines.into_iter().enumerate().map(|(i, line)| {
+            let mark = face(i).or_else(|| {
+                line.provider
+                    .as_deref()
+                    .map(|provider| super::providers::provider_mark(provider, k).a11y_hidden())
+            });
             col()
                 .key(line.key)
                 .w_full()
@@ -2130,8 +2293,8 @@ fn table(headers: &[&str], lines: Vec<Line>, k: &Kit) -> El {
                     false,
                     ranked,
                     line.rank,
-                    line.provider.as_deref(),
-                    line.bar,
+                    mark,
+                    line.bar.map(|(value, color)| (value, color, i)),
                     k,
                 ))
         }))
@@ -2142,8 +2305,8 @@ fn table_row(
     header: bool,
     ranked: bool,
     rank: Option<usize>,
-    provider: Option<&str>,
-    bar: Option<(f32, Color)>,
+    mut mark: Option<El>,
+    bar: Option<(f32, Color, usize)>,
     k: &Kit,
 ) -> El {
     let mut line = row()
@@ -2208,8 +2371,8 @@ fn table_row(
                 .child(words);
         }
         let mut name = row().gap(6.0).center_y().min_w(0.0);
-        if let Some(provider) = provider {
-            name = name.child(super::providers::provider_mark(provider, k).a11y_hidden());
+        if let Some(mark) = mark.take() {
+            name = name.child(mark);
         }
         let mut cell = col()
             .role(role)
@@ -2219,10 +2382,21 @@ fn table_row(
             .gap(6.0)
             .justify_center()
             .child(name.child(words));
-        if let Some((share, color)) = bar {
+        if let Some((share, color, index)) = bar {
             cell = cell.child(
                 el().h(2.0)
-                    .w_frac(share.clamp(0.02, 1.0))
+                    .w_frac(share.clamp(0.0, 1.0))
+                    .key("usage-share")
+                    .frame_motion(rune::Curve::tween(0.22, rune::Easing::EASE_OUT))
+                    .transition(rune::Transition::asymmetric(
+                        rune::Transition::reveal(rune::Edge::Leading),
+                        rune::Transition::none(),
+                    ))
+                    .transition_motion(
+                        rune::Curve::tween(0.17, rune::Easing::EASE_OUT),
+                        rune::Anim::INSTANT,
+                    )
+                    .enter_delay(index.min(4) as f32 * 0.015)
                     .radius(crate::theme::radius::PILL)
                     .fill(color)
                     .a11y_hidden(),
@@ -3077,6 +3251,109 @@ mod tests {
     }
 
     #[test]
+    fn today_moves_each_face_to_its_own_row_and_keeps_incomplete_totals_open() {
+        for width in [320.0, 390.0, 860.0] {
+            for reduced in [false, true] {
+                let mut state = State {
+                    fixture: true,
+                    ready: true,
+                    ..State::default()
+                };
+                state.panel_cache.insert(
+                    USAGE_TODAY.into(),
+                    json!({"bots":[
+                        {"id":"a","name":"Alpha","tokens":1200,"runs":2},
+                        {"id":"b","name":"Beta","tokens":300,"runs":1},
+                        {"id":"c","name":"Charlie","tokens":0,"runs":0}
+                    ]}),
+                );
+                let mut rt = Runtime::new(
+                    state,
+                    |s, cx| {
+                        s.motion.observe(390.0, false, cx.is_reduced_motion());
+                        today::<State>(s, &crate::theme::kit(false)).unwrap()
+                    },
+                    (width, 500.0),
+                    Env::new(false, 1.0),
+                );
+                rt.set_system_reduced_motion(reduced);
+                rt.frame(0.0);
+                let start = rt.presented("usage-today-avatar-b").unwrap().0;
+                assert!(rt.find("usage-today-b").is_none());
+                let toggle = "usage-today-toggle";
+                tap(&mut rt, toggle);
+                rt.frame(0.06);
+                let during = rt.presented("usage-today-avatar-b").unwrap().0;
+                rt.settle_all();
+                rt.frame(0.0);
+                let end = rt.presented("usage-today-avatar-b").unwrap().0;
+                assert!(end[1] > start[1]);
+                if reduced {
+                    assert_eq!(during, end);
+                } else {
+                    assert!(
+                        start[1] < during[1] && during[1] < end[1],
+                        "{start:?} -> {during:?} -> {end:?}"
+                    );
+                }
+                for id in ["a", "b", "c"] {
+                    let [x, y, w, h] = rt.presented(&format!("usage-today-{id}")).unwrap().0;
+                    let [ax, ay, aw, ah] =
+                        rt.presented(&format!("usage-today-avatar-{id}")).unwrap().0;
+                    assert!(
+                        ax >= x
+                            && ax + aw <= x + w
+                            && ay >= y
+                            && ay + ah <= y + h
+                            && x + w <= width
+                    );
+                }
+                tap(&mut rt, toggle);
+                assert!(rt.find("usage-today-b").is_none());
+                rt.update(|s, _| {
+                    s.panel_cache.get_mut(USAGE_TODAY).unwrap()["bots"][1]["tokens"] = Value::Null;
+                });
+                rt.frame(0.0);
+                assert!(rt.find(toggle).is_none());
+                assert!(rt.find("usage-today-b").is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn opening_today_at_the_bottom_reveals_the_rows_without_another_swipe() {
+        for size in [(320.0, 640.0), (390.0, 844.0), (1180.0, 800.0)] {
+            let mut state = State::default();
+            crate::fixtures::usage(&mut state);
+            let mut rt = Runtime::new(state, crate::view::view, size, Env::new(false, 1.0));
+            rt.frame(0.0);
+            rt.update(|_, tx| tx.scroll_into_view("usage-today"));
+            rt.settle_all();
+            rt.frame(0.0);
+            assert!(rt.find("usage-today-meter").is_some());
+            tap(&mut rt, "usage-today-toggle");
+            rt.settle_all();
+            rt.frame(0.0);
+            for key in [
+                "usage-today-toggle",
+                "usage-today-review",
+                "usage-today-idle",
+            ] {
+                let [x, y, w, h] = rt.presented(key).unwrap().0;
+                assert!(
+                    x >= 0.0 && y > 0.0 && x + w <= size.0 + 0.5 && y + h <= size.1 + 0.5,
+                    "{size:?} {key} at {x},{y} {w}x{h}"
+                );
+            }
+            tap(&mut rt, "usage-today-toggle");
+            rt.settle_all();
+            rt.frame(0.0);
+            assert!(rt.find("usage-today-review").is_none());
+            assert!(rt.find("usage-today-meter").is_some());
+        }
+    }
+
+    #[test]
     fn usage_shows_ranges_today_limits_and_chart_from_the_native_owner_bar() {
         let day = Local::now().date_naive().to_string();
         let mut state = State {
@@ -3315,7 +3592,7 @@ mod tests {
         });
         let mut rt = Runtime::new(
             state,
-            |s, _| budget_card(s, &crate::theme::kit(false)),
+            |s, _| budget_card(s, &crate::theme::kit(false), 600.0),
             (600.0, 500.0),
             Env::new(false, 1.0),
         );
@@ -3473,7 +3750,7 @@ mod tests {
         });
         let mut rt = Runtime::new(
             cny_state,
-            |s, _| budget_card(s, &crate::theme::kit(false)),
+            |s, _| budget_card(s, &crate::theme::kit(false), 600.0),
             (600.0, 500.0),
             Env::new(false, 1.0),
         );
@@ -3553,7 +3830,7 @@ mod tests {
         });
         let mut jpy_rt = Runtime::new(
             jpy_state,
-            |s, _| budget_card(s, &crate::theme::kit(false)),
+            |s, _| budget_card(s, &crate::theme::kit(false), 600.0),
             (600.0, 500.0),
             Env::new(false, 1.0),
         );

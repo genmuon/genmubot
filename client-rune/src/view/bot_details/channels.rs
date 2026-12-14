@@ -839,7 +839,7 @@ fn setup(s: &State, k: &Kit, id: &str, channel: Channel, data: Option<&Value>) -
                 .child(start(s, k, id, channel));
         }
     }
-    let mut setup = col().gap(6.0).w_full();
+    let mut setup = col().gap(2.5).w_full();
     if telegram {
         setup = setup.child(muted(
             tr("在 Telegram 找 @BotFather 新建机器人，把令牌贴到这里"),
@@ -884,7 +884,9 @@ fn setup(s: &State, k: &Kit, id: &str, channel: Channel, data: Option<&Value>) -
     setup = setup.child(token(s, k, id, channel, false));
     let token_text = form.token.text.trim();
     let app_token = if has_app_token(channel) {
-        setup = setup.child(token(s, k, id, channel, true));
+        setup = setup
+            .child(crate::theme::hairline(k))
+            .child(token(s, k, id, channel, true));
         form.app_token.text.trim()
     } else {
         ""
@@ -909,7 +911,7 @@ fn setup(s: &State, k: &Kit, id: &str, channel: Channel, data: Option<&Value>) -
         || form.token.preedit().is_some()
         || (has_app_token(channel) && form.app_token.preedit().is_some())
         || !tokens_valid;
-    setup.child(
+    setup.child(crate::theme::hairline(k)).child(
         button(
             k,
             format!("{slug}-token-connect"),
