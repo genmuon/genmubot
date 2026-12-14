@@ -203,7 +203,10 @@ fn progress(s: &State) -> Option<(String, Vec<Step>)> {
         .iter()
         .find_map(|(task, _, _)| Some((task.clone(), s.plans.get(task)?.clone())))
         .or_else(|| {
-            let m = s.messages.iter().rev().find(|m| m["role"] == "plan")?;
+            let m = s.messages.iter().rev().find(|m| {
+                matches!(m["role"].as_str(), Some("plan" | "assistant"))
+                    && m["steps"].as_array().is_some_and(|steps| !steps.is_empty())
+            })?;
             let steps = serde_json::from_value(m["steps"].clone()).ok()?;
             Some((m["task_id"].as_str()?.to_owned(), steps))
         })
@@ -585,6 +588,7 @@ fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
                 k,
                 &format!("chat-side-plan-{task}"),
                 &steps,
+                s.plans.contains_key(&task),
             ));
         }
     }
@@ -1643,6 +1647,8 @@ mod tests {
             .push(json!({"role":"approval","action":{"status":"pending","expires_at":1}}));
         assert_eq!(waiting(&s).len(), 3);
         assert_eq!(waiting(&s)[0], tr("安全输入"));
+        s.messages.push(json!({"role":"assistant","task_id":"grouped","steps":[["Edit","completed",4,["edit"]]]}));
+        assert_eq!(progress(&s).unwrap().0, "grouped");
         // A list being worked on comes before the one finished.
         s.thinking = vec![("t2".into(), String::new(), String::new())];
         s.plans.insert(

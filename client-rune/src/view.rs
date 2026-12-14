@@ -60,6 +60,7 @@ pub(crate) mod selection_bar;
 pub mod sidebar;
 pub mod space;
 pub mod stage;
+pub(crate) mod steps;
 pub mod vault;
 pub(crate) use sidebar::ENTRIES as OWNER_ENTRIES;
 pub(crate) mod lens;
@@ -1310,6 +1311,18 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     if let Some(arrival) = crate::art::cat_arrival(s, width, height) {
         window = window.child(arrival);
+    }
+    if let Some(result) = crate::onboarding::completion(s, &k) {
+        let top = if narrow {
+            narrow_shelf_top + 80.0
+        } else {
+            80.0
+        };
+        window = window.child(
+            el().pin(Some(sidebar_width), Some(top), Some(0.0), None)
+                .center()
+                .child(result),
+        );
     }
     window = window.children(lens::glass(s, [canvas_left, canvas_top], zoom));
     window = window.children(context_menu::text_layer(
