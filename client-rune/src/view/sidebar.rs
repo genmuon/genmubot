@@ -647,7 +647,6 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
                 32.0,
                 k,
                 |s| {
-                    island_dock::show_workbench(s, BOT);
                     s.open_search();
                 },
             )
@@ -656,7 +655,6 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
     s.motion.mark_mounted_anchor("new-bot");
     let head = head.child(
         icon_button("new-bot", tr("新建"), &icons::PLUS, 32.0, k, |s| {
-            island_dock::show_workbench(s, BOT);
             s.menu_at = None;
             open_panel(s, "bot-add", None)
         })
@@ -666,7 +664,7 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
     let head = if narrow {
         head
     } else if desktop {
-        head.child(island_dock::shrink_key(k, "sidebar-minimize").size(32.0, 32.0))
+        head.child(island_dock::desktop_keys(k, "sidebar-minimize"))
     } else {
         head.child(
             icon_button(
@@ -716,7 +714,6 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
                 empty_state(s, k, &panels::icons::BOT, &tr("还没有 Bot"), true).child(
                     crate::theme::Button::new(tr("创建新 Bot"))
                         .on_press(|s: &mut State| {
-                            island_dock::show_workbench(s, BOT);
                             open_new_bot(s);
                         })
                         .build(k)
@@ -859,7 +856,6 @@ fn contact_row(s: &State, k: &Kit, narrow: bool, width: f32, contact: &Contact) 
             "沉睡",
             (super::quota::can_choose(s)).then(|| {
                 super::panels::small_action(k, "quota-choose", "选择保留", s.busy, |s| {
-                    island_dock::show_workbench(s, BOT);
                     super::quota::open_keep(s);
                 })
             }),
@@ -1601,8 +1597,7 @@ fn open_row(s: &mut State, id: &str) {
 fn row_menu(s: &mut State, id: &str, at: rune::PointerPress) {
     super::bot_menu::open(s, id);
     if s.panel.as_deref() == Some("bot-menu") && s.bot_menu.bot.as_deref() == Some(id) {
-        island_dock::show_workbench(s, BOT);
-        s.menu_at = (!island_dock::detached(s, BOT)).then_some([at.x, at.y]);
+        s.menu_at = Some([at.x, at.y]);
     }
 }
 
@@ -1749,7 +1744,6 @@ fn sleeping_row(s: &State, bot: &Value, k: &Kit) -> El {
                 ),
         )
         .on_press(|s: &mut State| {
-            island_dock::show_workbench(s, BOT);
             super::quota::open_upgrade(s);
         })
         .on_secondary_press(move |s: &mut State, p, _| row_menu(s, &id, p))

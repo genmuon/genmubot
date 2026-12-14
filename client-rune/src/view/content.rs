@@ -116,7 +116,7 @@ pub fn open(s: &mut State, request: Request) {
     s.image_region = image;
     s.content = Some(request);
     s.content_link = None;
-    s.panel = Some("content".into());
+    super::popout::show(s, "content");
 }
 
 pub fn close(s: &mut State) {
@@ -351,21 +351,26 @@ fn pane(s: &State, k: &Kit, widget: Option<&str>) -> El {
     )
     .children(widget.is_none().then(|| download(s, k)).flatten())
     .children(widget.is_none().then(|| super::full_key(s, k)))
-    .children(widget.filter(|_| !read_only).map(|id| {
-        let id = id.to_owned();
-        icon_button_off(
-            format!("island-delete-{id}"),
-            tr("删除"),
-            &icons::TRASH_2,
-            key_size,
-            k,
-            !s.ready || s.busy,
-            move |s| super::island_dock::open_delete(s, &id),
-        )
-    }))
+    // A floating header already has a return button. Keep delete in its More menu.
+    .children(
+        widget
+            .filter(|id| !read_only && (ice || !super::island_dock::detached(s, id)))
+            .map(|id| {
+                let id = id.to_owned();
+                icon_button_off(
+                    format!("island-delete-{id}"),
+                    tr("删除"),
+                    &icons::TRASH_2,
+                    key_size,
+                    k,
+                    !s.ready || s.busy,
+                    move |s| super::island_dock::open_delete(s, &id),
+                )
+            }),
+    )
     .child(
         if widget.is_some_and(|id| super::island_dock::detached(s, id)) {
-            super::island_dock::shrink_key(k, close_key)
+            super::island_dock::desktop_keys(k, close_key)
         } else {
             icon_button(
                 close_key,
@@ -558,7 +563,7 @@ pub(super) fn link_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
 pub(crate) fn mail_covered(s: &State) -> bool {
     let card = s.panel.as_deref() == Some(super::mail::CARD);
     (s.panel.is_some() && !card)
-        || s.stage.open.is_some()
+        || (s.stage.open.is_some() && !s.popouts.has_stage())
         || s.space.deleting.is_some()
         || s.connector_widgets.notion.deleting
         || super::island_dock::covers_content(s)

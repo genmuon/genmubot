@@ -1070,7 +1070,7 @@ pub(crate) fn receive(s: &mut State, request: Request, reply: Result<Reply, Stri
             space.recent = None;
             if matches!(item["kind"].as_str(), Some("page" | "table")) {
                 space.shown = Some(item);
-                s.panel = Some(CARD.into());
+                crate::view::popout::show(s, CARD);
             }
         }
         (Op::Upload { folder, cell, .. }, Ok(Reply::Json(item))) => {
@@ -1084,7 +1084,7 @@ pub(crate) fn receive(s: &mut State, request: Request, reply: Result<Reply, Stri
             space.remove_listing(&folder);
             space.recent = None;
             space.shown = Some(item);
-            s.panel = Some(CARD.into());
+            crate::view::popout::show(s, CARD);
         }
         (Op::Rename { path, .. }, Ok(Reply::Json(item))) => {
             space.remove_listing(parent(&path));
@@ -1555,7 +1555,7 @@ pub(crate) fn reveal(s: &mut State, path: &str) {
     s.space.shown =
         Some(serde_json::json!({"path": path, "name": name, "kind": "page", "fixed": true}));
     super::island_dock::show_space(s);
-    s.panel = Some(CARD.into());
+    crate::view::popout::show(s, CARD);
 }
 
 pub(crate) fn save(s: &mut State, text: &str) {
@@ -1762,7 +1762,6 @@ fn press(s: &mut State, item: &Value) {
             s.space.shown = Some(normalized)
         }
         _ => {
-            super::island_dock::show_workbench(s, BOOKMARK);
             super::content::open(
                 s,
                 crate::desktop::content::Request::SpaceFile {
@@ -1774,8 +1773,7 @@ fn press(s: &mut State, item: &Value) {
         }
     }
     if s.space.shown.as_ref().is_some_and(carded) {
-        super::island_dock::show_workbench(s, BOOKMARK);
-        s.panel = Some(CARD.into());
+        crate::view::popout::show(s, CARD);
     }
 }
 
@@ -1989,7 +1987,6 @@ pub(super) fn pane(s: &State, k: &Kit) -> El {
                 k,
                 !s.ready || space.busy(),
                 |s| {
-                    super::island_dock::show_workbench(s, BOOKMARK);
                     s.space.close_menus();
                     s.panel = Some(ADD.into());
                     s.menu_at = None;
@@ -1997,7 +1994,7 @@ pub(super) fn pane(s: &State, k: &Kit) -> El {
             )
         }))
         .child(if super::island_dock::detached(s, BOOKMARK) {
-            super::island_dock::shrink_key(k, "space-minimize")
+            super::island_dock::desktop_keys(k, "space-minimize")
         } else {
             icon_button(
                 "space-minimize",
@@ -2246,7 +2243,6 @@ fn crumbs(s: &State, k: &Kit, name: String) -> El {
         path = path.child(
             crumb(CRUMBS, tr("上一级"), rune::icon(&icons::DOTS, 16.0))
                 .on_press(|s: &mut State| {
-                    super::island_dock::show_workbench(s, BOOKMARK);
                     s.space.close_menus();
                     s.panel = Some(CRUMBS.into());
                     s.menu_at = None;
@@ -3135,19 +3131,13 @@ fn open_menu(s: &mut State, item: &Value, at: Option<rune::PointerPress>) {
     if !s.ready || s.space.busy() {
         return;
     }
-    super::island_dock::show_workbench(s, BOOKMARK);
     s.space.close_menus();
     s.space.menu = Some(item.clone());
     s.panel = Some(MENU.into());
-    s.menu_at = at
-        .filter(|_| !super::island_dock::detached(s, BOOKMARK))
-        .map(|p| [p.x, p.y]);
+    s.menu_at = at.map(|p| [p.x, p.y]);
 }
 
 pub(super) fn menu_anchor(s: &State, panel: &str) -> Option<String> {
-    if super::island_dock::detached(s, BOOKMARK) {
-        return None;
-    }
     if matches!(panel, ADD | CRUMBS) {
         return Some(panel.to_owned());
     }
@@ -3445,6 +3435,12 @@ fn file(k: &Kit, item: &Value) -> El {
         )))
 }
 
+pub(super) fn dismiss_delete(s: &mut State) {
+    if !s.space.busy() {
+        s.space.deleting = None;
+    }
+}
+
 pub(super) fn layer(s: &State, k: &Kit, [width, height]: [f32; 2]) -> Option<El> {
     let item = s.space.deleting.as_ref()?;
     let path = item["path"].as_str()?.to_owned();
@@ -3492,6 +3488,15 @@ pub(super) fn layer(s: &State, k: &Kit, [width, height]: [f32; 2]) -> Option<El>
             }
         },
     );
+    if super::popout::in_prompt(s) {
+        return Some(
+            dialog
+                .key("space-delete")
+                .role("alertdialog")
+                .label(title)
+                .window_drag(),
+        );
+    }
     let radius = crate::theme::glass_radius(s);
     let w = 400.0_f32.min(width - 32.0).max(1.0);
     let h = super::confirm_dialog::height(s, k, &title, &details, w)
@@ -3504,11 +3509,7 @@ pub(super) fn layer(s: &State, k: &Kit, [width, height]: [f32; 2]) -> Option<El>
         .label(title)
         .absolute((width - w) * 0.5, (height - h) * 0.5)
         .size(w, h)
-        .modal(true, |s: &mut State| {
-            if !s.space.busy() {
-                s.space.deleting = None;
-            }
-        });
+        .modal(true, dismiss_delete);
     // As every dialog: what is behind dims and blurs.
     Some(
         el().absolute(0.0, 0.0)
@@ -3709,7 +3710,6 @@ fn trash(s: &State, k: &Kit) -> El {
                             k,
                             off,
                             move |s| {
-                                super::island_dock::show_workbench(s, BOOKMARK);
                                 s.space.deleting = Some(gone.clone());
                             },
                         ));
@@ -5060,7 +5060,7 @@ mod tests {
     }
 
     #[test]
-    fn detached_space_menus_ignore_window_local_coordinates() {
+    fn detached_space_menus_use_window_local_coordinates() {
         let size = (1180.0, 800.0);
         let mut rt = rune::App::new(rune::AppSpec::new(
             "Workbench",
@@ -5072,6 +5072,7 @@ mod tests {
             },
             crate::view::view,
         ))
+        .turn_scope_with_key(|_, _| {}, crate::view::popout::leave)
         .headless_runtime(size, Env::new(false, 1.0));
         rt.frame(0.0);
         rt.update(|s, tx| {
@@ -5085,9 +5086,15 @@ mod tests {
             .unwrap();
         rt.frame(0.0);
         assert_eq!(rt.state.panel.as_deref(), Some(MENU));
-        assert!(rt.state.menu_at.is_none());
-        for panel in [MENU, ADD, CRUMBS] {
-            assert!(menu_anchor(&rt.state, panel).is_none());
+        assert!(rt.state.menu_at.is_some());
+        assert!(rt.find("menu-layer").is_none());
+        rt.with_window(&key, |w| {
+            w.frame(0.0);
+            assert!(w.find("menu-layer").is_some());
+        })
+        .unwrap();
+        for panel in [ADD, CRUMBS] {
+            assert_eq!(menu_anchor(&rt.state, panel).as_deref(), Some(panel));
         }
     }
 

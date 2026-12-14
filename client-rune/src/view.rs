@@ -17,6 +17,7 @@ pub mod bot_pulls;
 mod card_window;
 mod cat_actions;
 pub(crate) mod changes;
+pub(crate) mod popout;
 pub(crate) use changes::{github_ci_read, github_preview_answered};
 pub(crate) mod chat_drop;
 mod chat_side;
@@ -285,7 +286,7 @@ pub(crate) fn has_blocking_overlay(s: &State) -> bool {
 }
 
 /// Keys nothing on screen took: global chat shortcuts and Escape closing floating cards.
-pub fn window_key(s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx) -> bool {
+pub fn window_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
     s.composer_drag_scroll.note_key_or_edit();
     if event.key == rune::Key::Command('a') {
         s.selection_keys.0 = true;
@@ -332,6 +333,12 @@ pub fn window_key(s: &mut State, event: &rune::KeyEvent, _: &mut rune::Tx) -> bo
         }
     }
     if event.key != rune::Key::Escape {
+        return false;
+    }
+    if s.popouts
+        .top()
+        .is_some_and(|w| Some(w.key()) != tx.window_key())
+    {
         return false;
     }
     if panels::appearance::has_open_colour_card(s) {
@@ -658,7 +665,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else {
         0.0
     };
-    let stage_alone = narrow && stage::available(s) && s.stage.open.is_some();
+    let stage_alone =
+        narrow && stage::available(s) && s.stage.open.is_some() && !s.popouts.has_stage();
     let list_only = narrow && s.selected.is_none() && s.panel.is_none() && !stage_alone;
     let mut body = row()
         .key("workbench")
@@ -824,7 +832,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     // Company floats over the workbench as a card, under the chips a drag carries: the chat
     // behind it still takes words and drops.
-    if !narrow {
+    if !narrow && !s.popouts.has_stage() {
         window = window.children(stage::card(s, &k, [width, height], zoom));
     }
     window = window.children(widget::overlays(s, &k));
@@ -871,15 +879,19 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             ));
         }
     }
-    let layer = menu_layer(
-        s,
-        &k,
-        [width, height],
-        zoom,
-        [canvas_left, canvas_top],
-        cx.is_reduced_motion(),
-        narrow,
-    );
+    let layer = if popout::owns_menu(s, None) {
+        menu_layer(
+            s,
+            &k,
+            [width, height],
+            zoom,
+            [canvas_left, canvas_top],
+            cx.is_reduced_motion(),
+            narrow,
+        )
+    } else {
+        None
+    };
     // Menus belonging to a card leave it in place below the window-level glass.
     let panel = if layer.is_some()
         && !matches!(
@@ -907,108 +919,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             )
         })
     };
-    if let Some(panel) = panel {
+    if let Some(panel) = panel
+        .filter(|_| !s.popouts.has_panel() && (popout::has_sheet(s) || popout::owns_menu(s, None)))
+    {
         let bot_delete = panel == "bot-menu" && s.bot_menu.deleting;
         let menu = matches!(panel, "bot-menu" | "repository-picker") && !bot_delete;
-        let (w, h, left, top) = if panel == "repository-picker" {
-            let w = 280.0_f32.min(width - 24.0);
-            let h = 380.0_f32.min(height - 40.0);
-            (
-                w,
-                h,
-                (sidebar_width + 16.0).min(width - w - 12.0),
-                (height - 110.0 - h).max(10.0),
-            )
-        } else if panel == "emoji-picker" {
-            let w = 480.0_f32.min(width - 24.0);
-            let h = 390.0_f32.min(height - 24.0);
-            (w, h, (width - w) * 0.5, (height - h) * 0.5)
-        } else if panel == "room" || panel == quota::KEEP {
-            let w = 400.0_f32.min(width - 24.0);
-            let h = 436.0_f32.min(height - 24.0);
-            (w, h, (width - w) * 0.5, (height - h) * 0.5)
-        } else if bot_delete {
-            let w = 400.0_f32.min(width - 24.0);
-            let h = bot_menu::delete_height(s, &k, w).min(height - 24.0);
-            (w, h, (width - w) * 0.5, (height - h) * 0.5)
-        } else if menu {
-            let w = 260.0_f32.min(width - 24.0);
-            let h = if s.bot_menu.moving {
-                480.0_f32
-            } else {
-                360.0_f32
-            }
-            .min(height - 40.0);
-            (w, h, 12.0_f32.min(width - w - 12.0), (height - h) * 0.5)
-        } else if panel == conversation::CLOSE_THREAD_PANEL {
-            // ConfirmDialog is Dialog sm: 400 wide.
-            let w = 400.0_f32.min(width - 16.0);
-            let h = (confirm_dialog::height(
-                s,
-                &k,
-                &tr(conversation::CLOSE_THREAD_TITLE),
-                &conversation::close_thread_details(s),
-                w,
-            ) + if s.error.is_some() { 46.0 } else { 0.0 })
-            .min(height - 16.0);
-            (w, h, (width - w) * 0.5, (height - h) * 0.5)
-        } else if panel == "message-tools" {
-            let deleting = s.message_menu.as_ref().is_some_and(|m| m.confirm_delete);
-            let w = (if deleting { 400.0_f32 } else { 330.0 }).min(width - 16.0);
-            let h = if deleting {
-                confirm_dialog::height(
-                    s,
-                    &k,
-                    &tr(timeline::DELETE_TITLE),
-                    &tr(timeline::DELETE_DETAILS),
-                    w,
-                )
-            } else {
-                170.0_f32
-            }
-            .min(height - 16.0);
-            (w, h, (width - w) * 0.5, (height - h) * 0.5)
-        } else if panel == "search" {
-            let w = 480.0_f32.min(width - 16.0);
-            // The scrim is padded 16pt; the search sheet drops 8% of the height more.
-            let top = if narrow { 8.0 } else { 16.0 + height * 0.08 };
-            let h = panels::search_height(s, &k, w).min(height - top - 16.0);
-            (w, h, (width - w) * 0.5, top)
-        } else {
-            // Settings, a letter, a file and a remote screen are CardWindows: sized below.
-            let w = if narrow {
-                width
-            } else if panel == "new-bot" {
-                bot_avatar::SHEET_W.min(width - 40.0)
-            } else if panel == "usage" {
-                panels::usage::sheet(s).min(width - 40.0)
-            } else {
-                760.0_f32.min(width - 40.0)
-            };
-            let h = if narrow {
-                // A dialog on a phone: a sheet risen from the bottom, 8pt under the top.
-                height - 8.0
-            } else if panel == "usage" {
-                760.0_f32.min(height - 32.0)
-            } else if panel == panels::routines::PAGE {
-                680.0_f32.min(height - 48.0)
-            } else if panel == "new-bot" {
-                panels::new_bot_height(s, &k, w)
-                    .min(760.0)
-                    .min(height - 32.0)
-            } else if s.hooks.navigation().account_pay_open(s) {
-                // The ways to pay and the pay page under them: room for the page to fit whole.
-                760.0_f32.min(height - 64.0)
-            } else {
-                560.0_f32.min(height - 64.0)
-            };
-            (
-                w,
-                h,
-                (width - w) * 0.5,
-                if narrow { 8.0 } else { (height - h) * 0.5 },
-            )
-        };
+        let (w, h, left, top) = sheet_rect(s, &k, panel, [width, height], sidebar_width, narrow);
         // A dialog on a desktop goes where it is dragged, keeping 48pt of it in the window; a
         // CardWindow has its own rules (`view/card_window.rs`).
         let card = (!narrow)
@@ -1070,132 +986,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 [canvas_left, canvas_top],
             )
         };
-        let mut sheet = if panel == "content" {
-            content::panel(s, &k)
-        } else if panel == space::CARD {
-            space::card(s, &k)
-        } else if panel == mail::CARD {
-            mail::card(s, &k)
-        } else if panel == connector_widget::pull::CARD {
-            connector_widget::pull::card(s, &k)
-        } else if panel == connector_widget::notion::CARD {
-            connector_widget::notion::card(s, &k)
-        } else if panel == connector_widget::calendar::CARD {
-            connector_widget::calendar::card(s, &k)
-        } else {
-            panels::panel(s, &k, physical[0])
-        };
-        if panels::is_settings_page(panel)
-            && let Some(notice) = update::content(s, &k, (w - 24.0).max(0.0))
-        {
-            sheet = col()
-                .w_full()
-                .h_full()
-                .child(sheet.grow(1.0).min_h(0.0))
-                .child(notice.mx(12.0).mb(8.0));
-        }
-        let corner = if narrow
-            && !menu
-            && !matches!(
-                panel,
-                "content"
-                    | "search"
-                    | "message-tools"
-                    | "room"
-                    | quota::KEEP
-                    | "emoji-picker"
-                    | "bot-menu"
-                    | conversation::CLOSE_THREAD_PANEL
-            ) {
-            let r = crate::theme::glass_radius(s);
-            [r, r, 0.0, 0.0]
-        } else {
-            [crate::theme::corner(s, if menu { 10 } else { 5 }); 4]
-        };
-        let surface =
-            crate::theme::surface(clip_inside(sheet, corner), s, &k, if menu { 10 } else { 5 });
-        let surface = match card {
+        let surface = sheet_body(s, &k, panel, w, physical[0], narrow);
+        let sheet = match card {
             Some(rect) => card_window::drag(surface, panel, rect, [width, height], zoom),
             None => drag_sheet(surface, movable, panel, zoom, centred, [w, width, height]),
-        };
-        let sheet = surface
-            .corners(corner)
-            .key(if menu || bot_delete {
-                "workbench-menu"
-            } else if panel == "search" {
-                "search-modal"
-            } else if panel == "emoji-picker" {
-                "emoji-modal"
-            } else {
-                "settings-modal"
-            })
-            .role(if menu {
-                "menu"
-            } else if panel == conversation::CLOSE_THREAD_PANEL || bot_delete {
-                "alertdialog"
-            } else {
-                "dialog"
-            })
-            .label(if bot_delete {
-                bot_menu::delete_title(s)
-            } else {
-                tr(if panel == "repository-picker" {
-                    "GitHub 仓库"
-                } else if menu {
-                    "菜单"
-                } else if panel == "content" {
-                    "附件预览"
-                } else if panel == mail::CARD {
-                    "邮件"
-                } else if panel == connector_widget::pull::CARD {
-                    "PR"
-                } else if panel == connector_widget::notion::CARD {
-                    "Notion"
-                } else if panel == connector_widget::calendar::CARD {
-                    "Google 日历"
-                } else if panel == space::CARD {
-                    "资料空间"
-                } else if panel == "search" {
-                    "搜索"
-                } else if panel == "room" {
-                    room::title(s)
-                } else if panel == quota::KEEP {
-                    "选择保留的 Bot 和群聊"
-                } else if panel == "emoji-picker" {
-                    "Emoji 头像选择器"
-                } else if panel == conversation::CLOSE_THREAD_PANEL {
-                    conversation::CLOSE_THREAD_TITLE
-                } else if panel == "message-tools" {
-                    "消息操作"
-                } else if panel == "usage" {
-                    "用量"
-                } else if panel == panels::routines::PAGE {
-                    "自动化中心"
-                } else if panel == panels::screen::PAGE {
-                    "远程屏幕"
-                } else if panel == conversation::READINESS_PANEL {
-                    "检查开发环境"
-                } else if panel == conversation::COMPUTER_GRANTS_PANEL {
-                    conversation::COMPUTER_GRANTS_TITLE
-                } else {
-                    "设置"
-                })
-            });
-        let sheet = if matches!(
-            panel,
-            conversation::READINESS_PANEL | conversation::COMPUTER_GRANTS_PANEL
-        ) {
-            sheet.focus_return(conversation::MORE_MENU)
-        } else {
-            sheet
-        };
-        let sheet = if pinned
-            || panel == connector_widget::pull::CARD
-            || panel == connector_widget::notion::CARD
-        {
-            context_menu::on_card(sheet, panel)
-        } else {
-            sheet
         };
         // Read only while the bar shows: a drag moves the boxes every frame.
         let boxes: Vec<[f32; 4]> = match s.selection {
@@ -1236,50 +1030,21 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .on_key(|s: &mut State, event, _| {
                     event.key == rune::Key::Escape && has_active_preedit(s)
                 })
-                .modal(panel != panels::screen::PAGE, |s: &mut State| {
-                    if panels::step_back(s) {
-                        return;
-                    }
-                    if s.panel.as_deref() == Some("content") {
-                        content::close(s);
-                    } else if s.panel.as_deref() == Some(connector_widget::calendar::CARD) {
-                        connector_widget::calendar::close(s);
-                    } else if s.panel.as_deref() == Some("bot-menu") && s.bot_menu.deleting {
-                        bot_menu::cancel_delete(s);
-                    } else {
-                        panels::close(s);
-                    }
-                }),
+                .modal(panel != panels::screen::PAGE, dismiss_sheet),
         );
     }
-    window = window.children(update::news_layer(
-        s,
-        &k,
-        [width, height],
-        cx.is_reduced_motion(),
-    ));
-    window = window.children(layer);
-    if s.panel.as_deref() != Some("emoji-picker")
-        && let Some(popup) = island_dock::popup(s, &k, width, height)
-    {
-        window = window.child(popup);
+    if s.popouts.top().is_none() {
+        window = sheet_layers(
+            window,
+            s,
+            &k,
+            [width, height],
+            layer,
+            cx.is_reduced_motion(),
+        );
+    } else {
+        window = window.children(layer);
     }
-    window = window.children(space::layer(s, &k, [width, height]));
-    window = window.children(connector_widget::notion::layer(s, &k, [width, height]));
-    window = window.children(panels::overlays(s, &k, [width, height]));
-    window = window.children(mail::confirm_layer(
-        s,
-        &k,
-        [width, height],
-        cx.is_reduced_motion(),
-    ));
-    window = window.children(content::link_layer(
-        s,
-        &k,
-        [width, height],
-        cx.is_reduced_motion(),
-    ));
-    window = window.children(icon_key::name_layer(s, &k, [width, height]));
     if let Some(notice) = s.edits.get(COMPANY_LINK_NOTICE) {
         window = window.child(
             parts::toast(&k, COMPANY_LINK_NOTICE, &notice.text, |s| {
@@ -1299,7 +1064,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     // When a modal sheet is open, the floating selection bar rides inside that modal so Rune's
     // modal hit-isolation keeps its buttons clickable without dismissing the sheet.
-    if s.panel.is_none() {
+    if s.panel.is_none() && s.popouts.top().is_none() {
         let boxes: Vec<[f32; 4]> = match s.selection {
             Some(_) => cx
                 .selection_rects()
@@ -1326,13 +1091,15 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         );
     }
     window = window.children(lens::glass(s, [canvas_left, canvas_top], zoom));
-    window = window.children(context_menu::text_layer(
-        s,
-        &k,
-        [width, height],
-        zoom,
-        [canvas_left, canvas_top],
-    ));
+    if popout::owns_text(s, None) {
+        window = window.children(context_menu::text_layer(
+            s,
+            &k,
+            [width, height],
+            zoom,
+            [canvas_left, canvas_top],
+        ));
+    }
     let frame = el()
         .key("window")
         .role("window")
@@ -2165,6 +1932,290 @@ pub(crate) fn divided(k: &Kit, rows: Vec<El>) -> El {
     list
 }
 
+/// The same preferred content size drives inline sheets and independent desktop windows.
+fn sheet_rect(
+    s: &State,
+    k: &Kit,
+    panel: &str,
+    [width, height]: [f32; 2],
+    sidebar_width: f32,
+    narrow: bool,
+) -> (f32, f32, f32, f32) {
+    let bot_delete = panel == "bot-menu" && s.bot_menu.deleting;
+    let menu = matches!(panel, "bot-menu" | "repository-picker") && !bot_delete;
+    if panel == "repository-picker" {
+        let w = 280.0_f32.min(width - 24.0);
+        let h = 380.0_f32.min(height - 40.0);
+        (
+            w,
+            h,
+            (sidebar_width + 16.0).min(width - w - 12.0),
+            (height - 110.0 - h).max(10.0),
+        )
+    } else if panel == "emoji-picker" {
+        let w = 480.0_f32.min(width - 24.0);
+        let h = 390.0_f32.min(height - 24.0);
+        (w, h, (width - w) * 0.5, (height - h) * 0.5)
+    } else if panel == "room" || panel == quota::KEEP {
+        let w = 400.0_f32.min(width - 24.0);
+        let h = 436.0_f32.min(height - 24.0);
+        (w, h, (width - w) * 0.5, (height - h) * 0.5)
+    } else if bot_delete {
+        let w = 400.0_f32.min(width - 24.0);
+        let h = bot_menu::delete_height(s, k, w).min(height - 24.0);
+        (w, h, (width - w) * 0.5, (height - h) * 0.5)
+    } else if menu {
+        let w = 260.0_f32.min(width - 24.0);
+        let h = if s.bot_menu.moving {
+            480.0_f32
+        } else {
+            360.0_f32
+        }
+        .min(height - 40.0);
+        (w, h, 12.0_f32.min(width - w - 12.0), (height - h) * 0.5)
+    } else if panel == conversation::CLOSE_THREAD_PANEL {
+        // ConfirmDialog is Dialog sm: 400 wide.
+        let w = 400.0_f32.min(width - 16.0);
+        let h = (confirm_dialog::height(
+            s,
+            k,
+            &tr(conversation::CLOSE_THREAD_TITLE),
+            &conversation::close_thread_details(s),
+            w,
+        ) + if s.error.is_some() { 46.0 } else { 0.0 })
+        .min(height - 16.0);
+        (w, h, (width - w) * 0.5, (height - h) * 0.5)
+    } else if panel == "message-tools" {
+        let deleting = s.message_menu.as_ref().is_some_and(|m| m.confirm_delete);
+        let w = (if deleting { 400.0_f32 } else { 330.0 }).min(width - 16.0);
+        let h = if deleting {
+            confirm_dialog::height(
+                s,
+                k,
+                &tr(timeline::DELETE_TITLE),
+                &tr(timeline::DELETE_DETAILS),
+                w,
+            )
+        } else {
+            170.0_f32
+        }
+        .min(height - 16.0);
+        (w, h, (width - w) * 0.5, (height - h) * 0.5)
+    } else if panel == "search" {
+        let w = 480.0_f32.min(width - 16.0);
+        // The scrim is padded 16pt; the search sheet drops 8% of the height more.
+        let top = if narrow { 8.0 } else { 16.0 + height * 0.08 };
+        let h = panels::search_height(s, k, w).min(height - top - 16.0);
+        (w, h, (width - w) * 0.5, top)
+    } else {
+        // Settings, a letter, a file and a remote screen are CardWindows: sized below.
+        let w = if narrow {
+            width
+        } else if panel == "new-bot" {
+            bot_avatar::SHEET_W.min(width - 40.0)
+        } else if panel == "usage" {
+            panels::usage::sheet(s).min(width - 40.0)
+        } else {
+            760.0_f32.min(width - 40.0)
+        };
+        let h = if narrow {
+            // A dialog on a phone: a sheet risen from the bottom, 8pt under the top.
+            height - 8.0
+        } else if panel == "usage" {
+            760.0_f32.min(height - 32.0)
+        } else if panel == panels::routines::PAGE {
+            680.0_f32.min(height - 48.0)
+        } else if panel == "new-bot" {
+            panels::new_bot_height(s, k, w)
+                .min(760.0)
+                .min(height - 32.0)
+        } else if s.hooks.navigation().account_pay_open(s) {
+            // The ways to pay and the pay page under them: room for the page to fit whole.
+            760.0_f32.min(height - 64.0)
+        } else {
+            560.0_f32.min(height - 64.0)
+        };
+        (
+            w,
+            h,
+            (width - w) * 0.5,
+            if narrow { 8.0 } else { (height - h) * 0.5 },
+        )
+    }
+}
+
+/// Build a single copy of the actual panel, with its existing data, actions and accessibility.
+fn sheet_title(s: &State, panel: &str) -> String {
+    let bot_delete = panel == "bot-menu" && s.bot_menu.deleting;
+    let menu = matches!(panel, "bot-menu" | "repository-picker") && !bot_delete;
+    if bot_delete {
+        bot_menu::delete_title(s)
+    } else {
+        tr(if panel == "repository-picker" {
+            "GitHub 仓库"
+        } else if menu {
+            "菜单"
+        } else if panel == "content" {
+            "附件预览"
+        } else if panel == mail::CARD {
+            "邮件"
+        } else if panel == connector_widget::pull::CARD {
+            "PR"
+        } else if panel == connector_widget::notion::CARD {
+            "Notion"
+        } else if panel == connector_widget::calendar::CARD {
+            "Google 日历"
+        } else if panel == space::CARD {
+            "资料空间"
+        } else if panel == "search" {
+            "搜索"
+        } else if panel == "room" {
+            room::title(s)
+        } else if panel == quota::KEEP {
+            "选择保留的 Bot 和群聊"
+        } else if panel == "emoji-picker" {
+            "Emoji 头像选择器"
+        } else if panel == conversation::CLOSE_THREAD_PANEL {
+            conversation::CLOSE_THREAD_TITLE
+        } else if panel == "message-tools" {
+            "消息操作"
+        } else if panel == "usage" {
+            "用量"
+        } else if panel == panels::routines::PAGE {
+            "自动化中心"
+        } else if panel == panels::screen::PAGE {
+            "远程屏幕"
+        } else if panel == conversation::READINESS_PANEL {
+            "检查开发环境"
+        } else if panel == conversation::COMPUTER_GRANTS_PANEL {
+            conversation::COMPUTER_GRANTS_TITLE
+        } else {
+            "设置"
+        })
+    }
+}
+
+fn sheet_body(s: &State, k: &Kit, panel: &str, w: f32, viewport: f32, narrow: bool) -> El {
+    let bot_delete = panel == "bot-menu" && s.bot_menu.deleting;
+    let menu = matches!(panel, "bot-menu" | "repository-picker") && !bot_delete;
+    let pinned = matches!(panel, "content" | mail::CARD | space::CARD);
+    let mut sheet = if panel == "content" {
+        content::panel(s, k)
+    } else if panel == space::CARD {
+        space::card(s, k)
+    } else if panel == mail::CARD {
+        mail::card(s, k)
+    } else if panel == connector_widget::pull::CARD {
+        connector_widget::pull::card(s, k)
+    } else if panel == connector_widget::notion::CARD {
+        connector_widget::notion::card(s, k)
+    } else if panel == connector_widget::calendar::CARD {
+        connector_widget::calendar::card(s, k)
+    } else {
+        panels::panel(s, k, viewport)
+    };
+    if panels::is_settings_page(panel)
+        && let Some(notice) = update::content(s, k, (w - 24.0).max(0.0))
+    {
+        sheet = col()
+            .w_full()
+            .h_full()
+            .child(sheet.grow(1.0).min_h(0.0))
+            .child(notice.mx(12.0).mb(8.0));
+    }
+    let corner = if narrow
+        && !menu
+        && !matches!(
+            panel,
+            "content"
+                | "search"
+                | "message-tools"
+                | "room"
+                | quota::KEEP
+                | "emoji-picker"
+                | "bot-menu"
+                | conversation::CLOSE_THREAD_PANEL
+        ) {
+        let r = crate::theme::glass_radius(s);
+        [r, r, 0.0, 0.0]
+    } else {
+        [crate::theme::corner(s, if menu { 10 } else { 5 }); 4]
+    };
+    let surface =
+        crate::theme::surface(clip_inside(sheet, corner), s, k, if menu { 10 } else { 5 });
+    let sheet = surface
+        .corners(corner)
+        .key(if menu || bot_delete {
+            "workbench-menu"
+        } else if panel == "search" {
+            "search-modal"
+        } else if panel == "emoji-picker" {
+            "emoji-modal"
+        } else {
+            "settings-modal"
+        })
+        .role(if menu {
+            "menu"
+        } else if panel == conversation::CLOSE_THREAD_PANEL || bot_delete {
+            "alertdialog"
+        } else {
+            "dialog"
+        })
+        .label(sheet_title(s, panel));
+    let sheet = if matches!(
+        panel,
+        conversation::READINESS_PANEL | conversation::COMPUTER_GRANTS_PANEL
+    ) {
+        sheet.focus_return(conversation::MORE_MENU)
+    } else {
+        sheet
+    };
+    if pinned || panel == connector_widget::pull::CARD || panel == connector_widget::notion::CARD {
+        context_menu::on_card(sheet, panel)
+    } else {
+        sheet
+    }
+}
+
+fn dismiss_sheet(s: &mut State) {
+    if panels::step_back(s) {
+        return;
+    }
+    if s.panel.as_deref() == Some("content") {
+        content::close(s);
+    } else if s.panel.as_deref() == Some(connector_widget::calendar::CARD) {
+        connector_widget::calendar::close(s);
+    } else if s.panel.as_deref() == Some("bot-menu") && s.bot_menu.deleting {
+        bot_menu::cancel_delete(s);
+    } else {
+        panels::close(s);
+    }
+}
+
+fn sheet_layers(
+    mut window: El,
+    s: &State,
+    k: &Kit,
+    [width, height]: [f32; 2],
+    layer: Option<El>,
+    reduced: bool,
+) -> El {
+    window = window.children(update::news_layer(s, k, [width, height], reduced));
+    window = window.children(layer);
+    if s.panel.as_deref() != Some("emoji-picker")
+        && let Some(popup) = island_dock::popup(s, k, width, height)
+    {
+        window = window.child(popup);
+    }
+    window = window.children(space::layer(s, k, [width, height]));
+    window = window.children(connector_widget::notion::layer(s, k, [width, height]));
+    window = window.children(panels::overlays(s, k, [width, height]));
+    window = window.children(mail::confirm_layer(s, k, [width, height], reduced));
+    window = window.children(content::link_layer(s, k, [width, height], reduced));
+    window = window.children(icon_key::name_layer(s, k, [width, height]));
+    window
+}
+
 fn full_key(s: &State, k: &Kit) -> El {
     let (label, glyph) = if s.card_full {
         ("还原", &icons::MINIMIZE2)
@@ -2266,8 +2317,6 @@ fn menu_layer(
         .or(vault_menu)
         .or(team_card_menu)
         .or(s.panel.as_deref())?;
-    let desktop_bots =
-        matches!(panel, "bot-add" | "bot-menu") && island_dock::detached(s, island_dock::BOT);
     let thread_drawer = panel == conversation::THREAD_MENU && (narrow || !s.chat_side);
     let thread_select = panel == conversation::THREAD_MENU && !thread_drawer;
     let (list, anchor, label) = match panel {
@@ -2387,18 +2436,8 @@ fn menu_layer(
         ),
         _ => return None,
     };
-    // Window-local row and header positions have no meaning in the workbench.
-    let anchor = if desktop_bots { None } else { anchor };
-    // The control that opened it, which takes focus back when it closes.
+    // The control that opened it takes focus back when it closes.
     let trigger = match panel {
-        _ if desktop_bots => Some(
-            if narrow {
-                "tab-bots"
-            } else {
-                "sidebar-restore"
-            }
-            .to_owned(),
-        ),
         "bot-add" => Some("new-bot".to_owned()),
         sidebar::OWNER_MENU => Some("settings-entry".to_owned()),
         "composer-tools" => Some("composer-plus".to_owned()),

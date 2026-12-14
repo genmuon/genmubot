@@ -998,7 +998,7 @@ pub fn open(s: &mut State, panel: &str, path: Option<&str>) {
     }
     choose_owned_team_settings(s, None);
     super::bot_pulls::dismiss(s);
-    s.panel = Some(panel.to_string());
+    super::popout::show(s, panel);
     s.panel_data = Value::Null;
     // What went wrong on the last page is not this one's to show.
     s.error = None;
@@ -2057,6 +2057,9 @@ pub(in crate::view) fn stacked_w(
     view: [f32; 2],
     close: fn(&mut State),
 ) -> El {
+    if super::popout::in_prompt(s) {
+        return sheet.role("dialog").w_full().h_full().window_drag();
+    }
     let w = width.min(view[0] - 40.0);
     let h = height.min(760.0).min(view[1] - 32.0);
     crate::theme::shade(

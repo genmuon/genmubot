@@ -12,15 +12,17 @@ use rune::{App, Chrome, Tx};
 fn poll(state: &mut State, time: f64, tx: &mut Tx) -> bool {
     let motion = view::poll_motion(state, time, tx);
     let data = controller::poll(state, time, tx);
-    let pay = {
+    let cards = view::popout::poll(state, time, tx);
+    let content = if desktop::content::bind(state, tx) {
         let hooks = std::sync::Arc::clone(&state.hooks);
-        hooks.runtime().poll_pay(state, tx)
+        hooks.runtime().poll_pay(state, tx) | desktop::content::poll(state, tx)
+    } else {
+        false
     };
-    let content = desktop::content::poll(state, tx) | pay;
     let widgets = !state.fixture && view::widget::pump(state, tx);
     let downloads =
         desktop::downloads::poll(state, tx) | desktop::downloads::poll_thumbnails(state, tx);
-    desktop::poll(state, tx) || motion || downloads || content || widgets || data
+    desktop::poll(state, tx) || cards || motion || downloads || content || widgets || data
 }
 
 fn release_window_caches(state: &mut State) {
@@ -32,11 +34,19 @@ fn release_window_caches(state: &mut State) {
         artwork.shrink_to_fit();
     }
     desktop::downloads::clear_thumbs();
-    view::connector_widget::trim_for_background(state);
+    // An independent reader or settings page still needs its live model.
+    if state.popouts.top().is_none() {
+        view::connector_widget::trim_for_background(state);
+    }
 }
 
 fn close(state: &mut State, tx: &mut Tx) {
-    if !state.island_dock.has_mail_window(&state.islands) {
+    if !state.island_dock.has_mail_window(&state.islands)
+        && !(state.popouts.has_panel()
+            && (state.mail.card.is_some()
+                || state.panel.as_deref() == Some("mail")
+                || state.mail.confirming()))
+    {
         mail_operations::invalidate();
         state.mail.clear_transient();
     }
@@ -46,7 +56,9 @@ fn close(state: &mut State, tx: &mut Tx) {
     release_window_caches(state);
     // Without a tray the last visible window is the way back into the workbench.
     #[cfg(target_os = "linux")]
-    if state.island_dock.has_live_window() && state.bridge.is_some() {
+    if (state.island_dock.has_live_window() || state.popouts.top().is_some())
+        && state.bridge.is_some()
+    {
         return;
     }
     if state.bridge.is_none() || cfg!(target_os = "linux") {
@@ -149,6 +161,7 @@ fn run_with_hooks(hooks: std::sync::Arc<dyn crate::hooks::ClientHooks>) -> Resul
     rune::orderly_exit();
     let mut app = App::new(spec)
         .args(rune_args)
+        .turn_scope_with_key(|_, _| {}, view::popout::leave)
         .chrome(Chrome {
             full_size_content: true,
             traffic_lights: Some((22.0, view::TRAFFIC_LIGHT_TOP)),
@@ -364,7 +377,6 @@ fn run_with_hooks(hooks: std::sync::Arc<dyn crate::hooks::ClientHooks>) -> Resul
             }
             if !fixture {
                 desktop::on_window(window);
-                desktop::content::on_window(window);
             }
         })
         .on_ready(move |_window| {

@@ -324,20 +324,13 @@ fn begin_relogin(s: &mut State) {
     }
 }
 
-fn show_workbench(s: &State) {
-    if let Some(id) = s.mail.current.as_deref() {
-        super::island_dock::show_workbench(s, id);
-    }
-}
-
 /// The sheet a letter or a draft opens in, over the window: the docked widget keeps the list.
 pub const CARD: &str = "mail-card";
 
 pub(crate) fn open_card(s: &mut State) {
-    show_workbench(s);
     s.mail.sync_compose_format();
     s.mail.card = s.mail.current.clone();
-    s.panel = Some(CARD.into());
+    crate::view::popout::show(s, CARD);
 }
 
 /// The card stays while its letter or draft is on its way or open; sent, deleted or gone, it
@@ -899,8 +892,10 @@ fn head(s: &View<'_>, k: &Kit, id: &str) -> El {
                 k,
                 move |s| {
                     if let Some(scope) = s.mail.scope() {
-                        show_workbench(s);
                         if has_bot {
+                            if let Some(id) = s.mail.current.as_deref() {
+                                super::island_dock::show_workbench(s, id);
+                            }
                             s.mail.enqueue(MailAction::ReadAssistant(scope));
                         } else {
                             s.mail.confirmation = Some(Confirmation::MakeBot(scope));
@@ -944,7 +939,6 @@ fn head(s: &View<'_>, k: &Kit, id: &str) -> El {
                 super::icon_key::Look::default().disabled(blocked),
                 s.action(|s: &mut State| {
                     if let Some(scope) = s.mail.scope() {
-                        show_workbench(s);
                         s.mail.confirmation = Some(Confirmation::DeleteMailbox(scope));
                     }
                 }),
@@ -952,7 +946,7 @@ fn head(s: &View<'_>, k: &Kit, id: &str) -> El {
         }
     }
     if super::island_dock::detached(s, id) {
-        return head.child(super::island_dock::shrink_key(k, "mail-minimize"));
+        return head.child(super::island_dock::desktop_keys(k, "mail-minimize"));
     }
     let minimize = id.to_owned();
     head.child(tool(
@@ -1990,7 +1984,7 @@ const FILE_MARK: f32 = 30.0;
 
 pub(super) fn folders_anchor(s: &State) -> Option<String> {
     let id = s.mail.current.as_deref()?;
-    (!super::island_dock::detached(s, id)).then(|| format!("mail-folders-more-{id}"))
+    Some(format!("mail-folders-more-{id}"))
 }
 
 /// Other folders: every folder that is not a tab. A press opens one; carried up into the row of
@@ -2148,7 +2142,7 @@ fn list(s: &View<'_>, k: &Kit) -> El {
                     name: folder.name.clone(),
                 };
                 tab = tab.on_secondary_press(s.secondary(move |s: &mut State, at, _| {
-                    open_context_menu(s, target.clone(), at)
+                    super::context_menu::open(s, target.clone(), at)
                 }));
             }
             folders = folders.child(tab);
@@ -2186,7 +2180,6 @@ fn list(s: &View<'_>, k: &Kit) -> El {
                 }),
                 open.is_some(),
                 |s| {
-                    show_workbench(s);
                     s.menu_at = None;
                     s.panel = Some(FOLDERS_MENU.into());
                 },
@@ -2410,9 +2403,6 @@ fn list(s: &View<'_>, k: &Kit) -> El {
                     k,
                     |s| {
                         let result = s.mail.request_delete(ids(s));
-                        if result.is_ok() && s.mail.confirmation.is_some() {
-                            show_workbench(s);
-                        }
                         action_result(s, result);
                     },
                 ))
@@ -2905,17 +2895,6 @@ fn quote_mails_to_chat(s: &mut State, island: &str, ids: &[String]) {
     super::widget::stage_quote(s, &name, &blocks.join("\n\n"));
 }
 
-fn open_context_menu(s: &mut State, target: super::context_menu::Target, at: rune::PointerPress) {
-    super::context_menu::open(s, target, at);
-    if let Some(id) = s.mail.current.as_deref()
-        && super::island_dock::detached(s, id)
-    {
-        // A pointer location in another window cannot anchor the workbench menu.
-        s.menu_at = None;
-        super::island_dock::show_workbench(s, id);
-    }
-}
-
 fn mail_row(s: &View<'_>, k: &Kit, item: &Summary) -> El {
     let b = s.mail.mailbox().unwrap();
     let id = item.id.clone();
@@ -2989,9 +2968,9 @@ fn mail_row(s: &View<'_>, k: &Kit, item: &Summary) -> El {
                 open_card(s);
             }
         }))
-        .on_secondary_press(
-            s.secondary(move |s: &mut State, at, _| open_context_menu(s, menu_target.clone(), at)),
-        );
+        .on_secondary_press(s.secondary(move |s: &mut State, at, _| {
+            super::context_menu::open(s, menu_target.clone(), at)
+        }));
     if b.selecting {
         return line;
     }
@@ -3837,8 +3816,7 @@ fn mailbox_grants(s: &View<'_>, k: &Kit, blocked: bool) -> El {
         )))
 }
 
-/// The confirmation a mailbox is waiting on, as ConfirmDialog over the whole window.
-pub(super) fn confirm_layer(state: &State, k: &Kit, view: [f32; 2], reduced: bool) -> Vec<El> {
+fn confirmation<'a>(state: &'a State, fallback: &'a MailUi) -> Option<View<'a>> {
     let id = if state.mail.ui.confirmation.is_some() {
         state.mail.current.clone()
     } else {
@@ -3848,13 +3826,25 @@ pub(super) fn confirm_layer(state: &State, k: &Kit, view: [f32; 2], reduced: boo
             .iter()
             .find(|(_, ui)| ui.confirmation.is_some())
             .map(|(id, _)| id.clone())
-    };
-    let Some(id) = id else {
+    }?;
+    let settings = state.mail.ui_for(&id)?.settings_page;
+    Some(View::new(state, Some(id), settings, fallback))
+}
+
+pub(super) fn dismiss_confirm(state: &mut State) {
+    if let Some(view) = confirmation(state, &MailUi::default())
+        && !view.mail.busy
+    {
+        view.action(|s| s.mail.confirmation = None)(state);
+    }
+}
+
+/// The confirmation a mailbox is waiting on, as ConfirmDialog over the whole window.
+pub(super) fn confirm_layer(state: &State, k: &Kit, view: [f32; 2], reduced: bool) -> Vec<El> {
+    let fallback = MailUi::default();
+    let Some(s) = confirmation(state, &fallback) else {
         return Vec::new();
     };
-    let fallback = MailUi::default();
-    let settings = state.mail.ui_for(&id).is_some_and(|ui| ui.settings_page);
-    let s = View::new(state, Some(id), settings, &fallback);
     let Some(confirm) = s.mail.confirmation.as_ref() else {
         return Vec::new();
     };
@@ -3917,16 +3907,7 @@ pub(super) fn confirm_layer(state: &State, k: &Kit, view: [f32; 2], reduced: boo
         super::confirm_dialog::consequence(k, details.clone())
     };
     let cancel = s.action(|s: &mut State| s.mail.confirmation = None);
-    let close = std::rc::Rc::new(s.action(move |s: &mut State| {
-        let busy = if settings {
-            s.mail.busy
-        } else {
-            s.mail.owner_busy()
-        };
-        if !busy {
-            s.mail.confirmation = None;
-        }
-    }));
+    let close = std::rc::Rc::new(dismiss_confirm);
     let dialog = super::confirm_dialog::Confirm {
         title: &title,
         body,
@@ -3946,6 +3927,15 @@ pub(super) fn confirm_layer(state: &State, k: &Kit, view: [f32; 2], reduced: boo
             action_result(s, result);
         }),
     );
+    if super::popout::in_prompt(state) {
+        return vec![
+            dialog
+                .key("mail-confirmation")
+                .role("alertdialog")
+                .label(title)
+                .window_drag(),
+        ];
+    }
     let radius = crate::theme::glass_radius(&s);
     let w = 400.0_f32.min(view[0] - 32.0);
     let h = super::confirm_dialog::height(&s, k, &title, &details, w).min(view[1] - 32.0);
@@ -5007,7 +4997,7 @@ mod tests {
         assert!(folders_anchor(&rt.state).is_some());
         rt.update(|s, tx| crate::view::island_dock::fixture_detach(s, "mail-1", tx));
         rt.frame(0.0);
-        assert!(folders_anchor(&rt.state).is_none());
+        assert!(folders_anchor(&rt.state).is_some());
         rt
     }
 
@@ -5030,14 +5020,21 @@ mod tests {
     }
 
     #[test]
-    fn detached_mail_opens_workbench_cards_without_reusing_local_anchors() {
+    fn detached_mail_opens_a_separate_card() {
         let mut rt = detached_inbox();
         let key = rt.shared_window_keys()[0].to_owned();
         rt.with_window(&key, |w| click(w, "mail-write")).unwrap();
         rt.frame(0.0);
         assert_eq!(rt.state.mail.card.as_deref(), Some("mail-1"));
-        assert!(rt.find("mail-card").is_some());
+        assert!(rt.find("mail-card").is_none());
         assert!(rt.find("mail-widget-mail-1").is_none());
+        let card = rt.state.popouts.panel().unwrap().key().to_owned();
+        assert_ne!(key, card);
+        rt.with_window(&card, |w| {
+            w.frame(0.0);
+            assert!(w.find("mail-card").is_some());
+        })
+        .unwrap();
     }
 
     #[test]

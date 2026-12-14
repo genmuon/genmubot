@@ -556,6 +556,7 @@ pub fn poll(state: &mut State, tx: &mut Tx) -> bool {
             if desktop._handle.is_visible() {
                 desktop.hidden_since = None;
             } else if !state.island_dock.has_live_window()
+                && state.popouts.top().is_none()
                 && (state.bots_loaded && state.ready && !state.snapshot_preview
                     || state.fatal.is_some()
                     || state.onboarding.active() && !state.onboarding.is_quiet_startup()
@@ -977,14 +978,16 @@ pub fn on_close(state: &mut State, tx: &mut Tx) {
         FOCUSED.store(false, Ordering::Release);
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         MAIN_FOCUSED.store(false, Ordering::Release);
-        {
+        if state.popouts.top().is_none() {
             let hooks = std::sync::Arc::clone(&state.hooks);
             if hooks.session().account_active(state) {
                 hooks.session().account_reset(state);
             }
         }
         // Nobody is at the remote screen of a closed window: its page closes and hands back.
-        if state.panel.as_deref() == Some(crate::view::panels::screen::PAGE) {
+        if !state.popouts.has_panel()
+            && state.panel.as_deref() == Some(crate::view::panels::screen::PAGE)
+        {
             crate::view::panels::close(state);
         }
         if crate::view::panels::screen::browser_active(state) {
@@ -994,7 +997,9 @@ pub fn on_close(state: &mut State, tx: &mut Tx) {
             state.chat_side_tab = crate::model::ChatSideTab::Overview;
         }
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
-        content::close_window();
+        if state.popouts.top().is_none() {
+            content::close_window();
+        }
         #[cfg(target_os = "linux")]
         DESKTOP.with(|slot| {
             if let Some(desktop) = slot.borrow_mut().as_mut() {
@@ -1211,11 +1216,14 @@ pub(crate) fn on_window(window: &rune::WindowHandle) {
     window_size::on_window(window);
 }
 
+pub(crate) fn main_window() -> Option<rune::WindowHandle> {
+    window_open()
+        .then(|| NATIVE_WINDOW.with_borrow(Clone::clone))
+        .flatten()
+}
+
 pub(crate) fn main_placement() -> Option<rune::WindowPlacement> {
-    if !window_open() {
-        return None;
-    }
-    NATIVE_WINDOW.with(|slot| slot.borrow().as_ref()?.placement())
+    main_window()?.placement()
 }
 
 fn window_on_screen(window: &rune::WindowHandle) -> bool {

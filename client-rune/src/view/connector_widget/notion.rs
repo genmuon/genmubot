@@ -94,7 +94,7 @@ pub(crate) fn open(s: &mut State, id: &str, url: &str) -> bool {
         url: Some(url.to_owned()),
         ..Card::default()
     };
-    s.panel = Some(CARD.into());
+    crate::view::popout::show(s, CARD);
     super::read(s);
     true
 }
@@ -106,7 +106,7 @@ pub(crate) fn create(s: &mut State, kind: &'static str) {
         editing: Some(vec![paragraph("")]),
         ..Card::default()
     };
-    s.panel = Some(CARD.into());
+    crate::view::popout::show(s, CARD);
 }
 
 fn display_title(raw: Option<&str>) -> String {

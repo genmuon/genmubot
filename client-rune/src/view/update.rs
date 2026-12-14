@@ -758,6 +758,14 @@ pub(super) fn news_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
         });
 
     let radius = crate::theme::glass_radius(s);
+    if super::popout::in_prompt(s) {
+        return vec![
+            card.key("release-notes")
+                .role("dialog")
+                .label(title)
+                .window_drag(),
+        ];
+    }
     let w = NEWS_CARD_MAX_WIDTH.min((view[0] - 32.0).max(0.0));
     let h = news_card_height(
         s,
