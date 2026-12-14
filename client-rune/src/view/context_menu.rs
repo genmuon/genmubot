@@ -226,10 +226,7 @@ impl TextMenu {
         if index == 0 {
             return None;
         }
-        let anchor = super::menu::Anchor::Point(at);
-        let size = menu.size(k);
-        let size = [size[0].min(view[0]), super::menu::room(anchor, size, view)];
-        let [left, top] = super::menu::place(anchor, size, view, false);
+        let [left, top, width, height] = super::menu::pointer_frame(at, menu.size(k), view);
         let radius = [crate::theme::corner(look, 10); 4];
         let cancel = move |s: &mut S, tx: &mut Tx| {
             dismiss(s);
@@ -247,7 +244,7 @@ impl TextMenu {
                         .role("menu")
                         .label(tr("菜单"))
                         .absolute(left, top)
-                        .size(size[0], size[1]),
+                        .size(width, height),
                 ),
         )
     }

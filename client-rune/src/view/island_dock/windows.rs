@@ -444,7 +444,6 @@ fn change_mode(s: &mut State, id: &str, mode: Mode, tx: &mut Tx) {
 }
 
 pub(in crate::view) fn desktop_keys(
-    s: &State,
     k: &Kit,
     id: &str,
     key: impl Into<String>,
@@ -452,7 +451,7 @@ pub(in crate::view) fn desktop_keys(
 ) -> [El; 2] {
     use super::super::icon_key::icon_key_tx;
     [
-        more_key(s, k, id, size, false),
+        more_key(k, id, size, false),
         icon_key_tx(
             key,
             tr("最小化"),
@@ -1724,6 +1723,52 @@ mod tests {
         rt.frame(0.0);
         assert_eq!(rt.shared_window_keys(), [widget.as_str()]);
         assert!(rt.state.panel.is_none());
+    }
+
+    #[test]
+    fn a_narrow_bot_widget_fits_the_entire_move_submenu() {
+        for zoom in [100., 130.] {
+            let (mut rt, key) = opened(
+                |s| {
+                    crate::fixtures::bot_list(s);
+                    s.ui_size = zoom;
+                },
+                BOT,
+            );
+            rt.with_window(&key, |w| {
+                w.set_viewport((280., 695.), 1.);
+                w.frame(0.);
+                w.settle_all();
+                let (x, y) = w.find("bot-fixture-coder").unwrap();
+                w.secondary_down(x, y);
+                w.secondary_up(x, y);
+                press(w, "bot-menu-move");
+                w.settle_all();
+                w.frame(0.);
+                for key in ["workbench-submenu", "bot-group-name", "bot-group-create"] {
+                    let [x, y, width, height] = w.presented(key).unwrap().0;
+                    assert!(
+                        x >= 0.
+                            && y >= 0.
+                            && width > 0.
+                            && height > 0.
+                            && x + width <= w.viewport().0
+                            && y + height <= w.viewport().1,
+                        "{key} zoom {zoom}: {x} {y} {width} {height}"
+                    );
+                }
+                press(w, "bot-group-name");
+                w.paste("Design");
+                w.frame(0.);
+                assert_eq!(w.state.bot_menu.group_name.text, "Design");
+                press(w, "bot-group-create");
+                assert_eq!(
+                    w.state.bot_menu.pending_group.as_ref().unwrap().bot,
+                    "fixture-coder"
+                );
+            })
+            .unwrap();
+        }
     }
 
     #[test]

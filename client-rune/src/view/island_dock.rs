@@ -876,12 +876,10 @@ fn open_menu(s: &mut State, id: &str, at: Option<rune::PointerPress>) {
     }
 }
 
-pub(super) fn more_key(s: &State, k: &Kit, id: &str, size: f32, disabled: bool) -> El {
-    let anchor = format!("island-more-{id}");
-    s.motion.mark_mounted_anchor(&anchor);
+pub(super) fn more_key(k: &Kit, id: &str, size: f32, disabled: bool) -> El {
     let id = id.to_owned();
     icon_button_off(
-        anchor.clone(),
+        format!("island-more-{id}"),
         tr("更多操作"),
         &icons::DOTS,
         size,
@@ -889,10 +887,6 @@ pub(super) fn more_key(s: &State, k: &Kit, id: &str, size: f32, disabled: bool) 
         disabled,
         move |s| open_header_menu(s, &id),
     )
-    .on_drawn_layout_tx(move |s: &mut State, rect, tx| {
-        s.motion.record_anchor(&anchor, rect);
-        tx.live_only();
-    })
 }
 
 /// The detached Bot list and Space use the same header menu as other widgets.
@@ -3365,7 +3359,7 @@ mod tests {
         manage(&mut s, ID);
         let menu = bookmark_menu(&s).unwrap();
         for allowed in ["island-earlier", "island-later"] {
-            assert!(menu.row_top(allowed).is_some());
+            assert!(menu.contains(allowed));
         }
         for hidden in [
             "island-rename",
@@ -3374,7 +3368,7 @@ mod tests {
             "island-delete",
             "island-ask",
         ] {
-            assert!(menu.row_top(hidden).is_none());
+            assert!(!menu.contains(hidden));
         }
         s.actions.clear();
         mutate(
@@ -3970,10 +3964,10 @@ mod tests {
             "island-clear",
             "island-delete",
         ] {
-            assert!(menu.row_top(expected).is_some(), "missing {expected}");
+            assert!(menu.contains(expected), "missing {expected}");
         }
-        assert!(menu.row_top("island-earlier").is_none());
-        assert!(menu.row_top("island-later").is_none());
+        assert!(!menu.contains("island-earlier"));
+        assert!(!menu.contains("island-later"));
 
         fn unwrapped(a: &Action) -> &Action {
             match a {

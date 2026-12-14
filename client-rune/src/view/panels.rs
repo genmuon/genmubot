@@ -594,7 +594,7 @@ pub fn close(s: &mut State) {
     match s.panel.as_deref() {
         Some("emoji-picker") => return super::emoji_picker::close(s),
         Some("room") => return super::room::close(s),
-        Some("repository-picker") => return super::repositories::reset(s),
+        Some(super::repositories::PICKER) => return super::repositories::reset(s),
         Some("composer-model") => s.model_menu = Default::default(),
         Some("mail") => s.mail.hide(),
         Some(super::mail::CARD) => return super::mail::close_card(s),
@@ -1114,9 +1114,6 @@ pub fn panel(s: &State, k: &Kit, width: f32) -> El {
     }
     if page == super::quota::KEEP {
         return super::quota::keep_panel(s, k);
-    }
-    if page == "repository-picker" {
-        return super::repositories::panel(s, k);
     }
     if page == "new-bot" {
         return new_bot(s, k);

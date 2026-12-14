@@ -670,7 +670,6 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
         head
     } else if desktop {
         head.children(island_dock::desktop_keys(
-            s,
             k,
             BOT,
             "sidebar-minimize",

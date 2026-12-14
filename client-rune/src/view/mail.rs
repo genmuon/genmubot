@@ -997,7 +997,6 @@ fn head(s: &View<'_>, k: &Kit, id: &str) -> El {
     }
     if desktop {
         return head.children(super::island_dock::desktop_keys(
-            s,
             k,
             id,
             "mail-minimize",
@@ -4018,7 +4017,6 @@ pub(super) fn confirm_layer(state: &State, k: &Kit, view: [f32; 2], reduced: boo
             "mail-confirm",
             [left, top, w, h],
             reduced,
-            false,
             [0.0, 0.0],
         ))
         .modal(true, move |s: &mut State| close(s));

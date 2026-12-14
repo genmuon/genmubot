@@ -329,7 +329,7 @@ fn pane(s: &State, k: &Kit, widget: Option<&str>) -> El {
     .children(
         inline
             .filter(|_| !ice && !read_only)
-            .map(|id| super::island_dock::more_key(s, k, id, key_size, !s.ready || s.busy)),
+            .map(|id| super::island_dock::more_key(k, id, key_size, !s.ready || s.busy)),
     )
     .children(
         widget
@@ -353,9 +353,7 @@ fn pane(s: &State, k: &Kit, widget: Option<&str>) -> El {
         )
     }));
     let header = if let Some(id) = desktop {
-        header.children(super::island_dock::desktop_keys(
-            s, k, id, close_key, key_size,
-        ))
+        header.children(super::island_dock::desktop_keys(k, id, close_key, key_size))
     } else {
         header.child(icon_button(
             close_key,
@@ -548,7 +546,6 @@ pub(super) fn link_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
             "content-link",
             [left, top, w, h],
             reduced,
-            false,
             [0.0, 0.0],
         ))
         .modal(true, move |s: &mut State| {

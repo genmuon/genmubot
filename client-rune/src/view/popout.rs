@@ -349,21 +349,9 @@ fn observe(s: &mut State, key: Option<&str>) {
     }
 }
 
-pub(super) fn owns_menu(s: &State, key: Option<&str>) -> bool {
-    let nav = s.hooks.navigation();
-    if nav.team_switcher_active_menu(s).is_some() {
-        return key.is_none();
-    }
-    if nav.company_active_menu(s).is_some() || nav.team_cards_active_menu(s).is_some() {
-        return s.popouts.top().map(WindowHandle::key) == key;
-    }
-    // Two different widgets can open the same menu in successive input turns.
-    // Its control is authoritative even when the panel name has not changed.
-    let id = match s.panel.as_deref() {
-        Some(island_dock::MENU) => {
-            return island_dock::menu_widget(s).and_then(|id| island_dock::menu_window(s, id))
-                == key;
-        }
+pub(super) fn menu_pane(s: &State) -> Option<&str> {
+    match s.panel.as_deref() {
+        Some(island_dock::MENU) => island_dock::menu_widget(s),
         Some(connector_widget::MENU | connector_widget::TEAM_MENU) => {
             connector_widget::menu_widget(s)
         }
@@ -378,8 +366,23 @@ pub(super) fn owns_menu(s: &State, key: Option<&str>) -> bool {
             _ => None,
         },
         _ => None,
-    };
-    if let Some(id) = id {
+    }
+}
+
+pub(super) fn owns_menu(s: &State, key: Option<&str>) -> bool {
+    let nav = s.hooks.navigation();
+    if nav.team_switcher_active_menu(s).is_some() {
+        return key.is_none();
+    }
+    if nav.company_active_menu(s).is_some() || nav.team_cards_active_menu(s).is_some() {
+        return s.popouts.top().map(WindowHandle::key) == key;
+    }
+    // Two different widgets can open the same menu in successive input turns.
+    // Its control is authoritative even when the panel name has not changed.
+    if s.panel.as_deref() == Some(island_dock::MENU) && island_dock::menu_widget(s).is_none() {
+        return key.is_none();
+    }
+    if let Some(id) = menu_pane(s) {
         return island_dock::menu_window(s, id) == key;
     }
     if s.menu_over.is_some()
@@ -451,12 +454,15 @@ pub(super) fn has_sheet(s: &State) -> bool {
     panel(s).is_some()
 }
 
-/// Menus stay with their control. A menu opened from a PR or content card keeps
-/// the underlying window alive and the reader at the same scroll position.
 fn panel(s: &State) -> Option<&str> {
-    if let Some(dialog) = prompt(s) {
-        return Some(dialog.name);
-    }
+    prompt(s)
+        .map(|dialog| dialog.name)
+        .or_else(|| sheet_panel(s))
+}
+
+/// Both inline and native cards keep the reader beneath its menu. A missing
+/// menu trigger must never turn the menu into a freestanding dialog.
+pub(super) fn sheet_panel(s: &State) -> Option<&str> {
     match s.panel.as_deref()? {
         context_menu::PANEL | connector_widget::pull::BOT_MENU => s.menu_over.as_deref(),
         "bot-menu" if !s.bot_menu.deleting => None,
@@ -464,6 +470,7 @@ fn panel(s: &State) -> Option<&str> {
         "bot-add"
         | sidebar::OWNER_MENU
         | "composer-tools"
+        | super::repositories::PICKER
         | "composer-model"
         | super::bot_details::APPROVAL_MENU
         | "composer-speed"
@@ -560,7 +567,7 @@ fn open(s: &State, stage_slot: bool, page: &str, tx: &mut Tx) -> Host {
         .or_else(|| prompt(s).map(|d| d.size))
         .unwrap_or_else(|| {
             let k = crate::theme::with_system(s, false);
-            let (w, h, _, _) = super::sheet_rect(s, &k, page, [1180., 800.], 0., false);
+            let (w, h, _, _) = super::sheet_rect(s, &k, page, [1180., 800.], false);
             [w, if page == "search" { h.max(500.) } else { h }]
         });
     let [mw, mh] = if base.is_some() {

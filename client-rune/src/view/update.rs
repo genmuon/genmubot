@@ -804,7 +804,6 @@ pub(super) fn news_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
             "release-notes",
             [left, top, w, h],
             reduced,
-            false,
             [0.0, 0.0],
         ))
         .modal(true, |s: &mut State| {

@@ -894,39 +894,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else {
         None
     };
-    // Menus belonging to a card leave it in place below the window-level glass.
-    let panel = if layer.is_some()
-        && !matches!(
-            s.panel.as_deref(),
-            Some(vault::PERSONAL_PAGE | panels::OWNED_TEAMS_PAGE)
-        ) {
-        s.panel
-            .as_deref()
-            .filter(|panel| {
-                matches!(
-                    *panel,
-                    context_menu::PANEL | connector_widget::pull::BOT_MENU
-                )
-            })
-            .and(s.menu_over.as_deref())
-    } else {
-        s.panel.as_deref().filter(|panel| {
-            !matches!(
-                *panel,
-                conversation::ROOM_MODE_MENU
-                    | conversation::ROOM_SUMMARIZE_MENU
-                    | connector_widget::MENU
-                    | connector_widget::TEAM_MENU
-                    | connector_widget::pull::BOT_MENU
-            )
-        })
-    };
-    if let Some(panel) = panel
-        .filter(|_| !s.popouts.has_panel() && (popout::has_sheet(s) || popout::owns_menu(s, None)))
-    {
-        let bot_delete = panel == "bot-menu" && s.bot_menu.deleting;
-        let menu = matches!(panel, "bot-menu" | "repository-picker") && !bot_delete;
-        let (w, h, left, top) = sheet_rect(s, &k, panel, [width, height], sidebar_width, narrow);
+    if let Some(panel) = popout::sheet_panel(s).filter(|_| !s.popouts.has_panel()) {
+        let (w, h, left, top) = sheet_rect(s, &k, panel, [width, height], narrow);
         // A dialog on a desktop goes where it is dragged, keeping 48pt of it in the window; a
         // CardWindow has its own rules (`view/card_window.rs`).
         let card = (!narrow)
@@ -945,7 +914,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         let [left, top, w, h] = bounds;
         let card = card.map(|_| bounds);
         let pinned = matches!(panel, "content" | mail::CARD | space::CARD);
-        let movable = !menu && !narrow && card.is_none();
+        let movable = !narrow && card.is_none();
         let centred = [left, top];
         let [left, top] = if movable {
             moved(
@@ -957,24 +926,22 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             centred
         };
         let reduced = cx.is_reduced_motion();
-        if !menu {
-            window = window.child(
-                crate::theme::shade(
-                    el().key("modal-shade")
-                        .absolute(0.0, 0.0)
-                        .size(width, height),
-                    s,
-                    &k,
-                )
-                .a11y_hidden()
-                .transition(motion::overlay_transition(
-                    rune::Transition::opacity(),
-                    false,
-                    reduced,
-                )),
-            );
-            window = window.child(crate::theme::page_probe(s));
-        }
+        window = window.child(
+            crate::theme::shade(
+                el().key("modal-shade")
+                    .absolute(0.0, 0.0)
+                    .size(width, height),
+                s,
+                &k,
+            )
+            .a11y_hidden()
+            .transition(motion::overlay_transition(
+                rune::Transition::opacity(),
+                false,
+                reduced,
+            )),
+        );
+        window = window.child(crate::theme::page_probe(s));
         let sheet_motion = if pinned && !reduced {
             // Native WebView and PDF previews keep their final host rectangle.
             rune::Transition::opacity()
@@ -984,7 +951,6 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 panel,
                 [left, top, w, h],
                 reduced,
-                menu,
                 [canvas_left, canvas_top],
             )
         };
@@ -1941,21 +1907,10 @@ fn sheet_rect(
     k: &Kit,
     panel: &str,
     [width, height]: [f32; 2],
-    sidebar_width: f32,
     narrow: bool,
 ) -> (f32, f32, f32, f32) {
     let bot_delete = panel == "bot-menu" && s.bot_menu.deleting;
-    let menu = matches!(panel, "bot-menu" | "repository-picker") && !bot_delete;
-    if panel == "repository-picker" {
-        let w = 280.0_f32.min(width - 24.0);
-        let h = 380.0_f32.min(height - 40.0);
-        (
-            w,
-            h,
-            (sidebar_width + 16.0).min(width - w - 12.0),
-            (height - 110.0 - h).max(10.0),
-        )
-    } else if panel == "emoji-picker" {
+    if panel == "emoji-picker" {
         let w = 480.0_f32.min(width - 24.0);
         let h = 390.0_f32.min(height - 24.0);
         (w, h, (width - w) * 0.5, (height - h) * 0.5)
@@ -1967,15 +1922,6 @@ fn sheet_rect(
         let w = 400.0_f32.min(width - 24.0);
         let h = bot_menu::delete_height(s, k, w).min(height - 24.0);
         (w, h, (width - w) * 0.5, (height - h) * 0.5)
-    } else if menu {
-        let w = 260.0_f32.min(width - 24.0);
-        let h = if s.bot_menu.moving {
-            480.0_f32
-        } else {
-            360.0_f32
-        }
-        .min(height - 40.0);
-        (w, h, 12.0_f32.min(width - w - 12.0), (height - h) * 0.5)
     } else if panel == conversation::CLOSE_THREAD_PANEL {
         // ConfirmDialog is Dialog sm: 400 wide.
         let w = 400.0_f32.min(width - 16.0);
@@ -2050,15 +1996,10 @@ fn sheet_rect(
 /// Build a single copy of the actual panel, with its existing data, actions and accessibility.
 fn sheet_title(s: &State, panel: &str) -> String {
     let bot_delete = panel == "bot-menu" && s.bot_menu.deleting;
-    let menu = matches!(panel, "bot-menu" | "repository-picker") && !bot_delete;
     if bot_delete {
         bot_menu::delete_title(s)
     } else {
-        tr(if panel == "repository-picker" {
-            "GitHub 仓库"
-        } else if menu {
-            "菜单"
-        } else if panel == "content" {
+        tr(if panel == "content" {
             "附件预览"
         } else if panel == mail::CARD {
             "邮件"
@@ -2100,7 +2041,6 @@ fn sheet_title(s: &State, panel: &str) -> String {
 
 fn sheet_body(s: &State, k: &Kit, panel: &str, w: f32, viewport: f32, narrow: bool) -> El {
     let bot_delete = panel == "bot-menu" && s.bot_menu.deleting;
-    let menu = matches!(panel, "bot-menu" | "repository-picker") && !bot_delete;
     let pinned = matches!(panel, "content" | mail::CARD | space::CARD);
     let mut sheet = if panel == "content" {
         content::panel(s, k)
@@ -2127,7 +2067,6 @@ fn sheet_body(s: &State, k: &Kit, panel: &str, w: f32, viewport: f32, narrow: bo
             .child(notice.mx(12.0).mb(8.0));
     }
     let corner = if narrow
-        && !menu
         && !matches!(
             panel,
             "content"
@@ -2142,13 +2081,12 @@ fn sheet_body(s: &State, k: &Kit, panel: &str, w: f32, viewport: f32, narrow: bo
         let r = crate::theme::glass_radius(s);
         [r, r, 0.0, 0.0]
     } else {
-        [crate::theme::corner(s, if menu { 10 } else { 5 }); 4]
+        [crate::theme::corner(s, 5); 4]
     };
-    let surface =
-        crate::theme::surface(clip_inside(sheet, corner), s, k, if menu { 10 } else { 5 });
+    let surface = crate::theme::surface(clip_inside(sheet, corner), s, k, 5);
     let sheet = surface
         .corners(corner)
-        .key(if menu || bot_delete {
+        .key(if bot_delete {
             "workbench-menu"
         } else if panel == "search" {
             "search-modal"
@@ -2157,9 +2095,7 @@ fn sheet_body(s: &State, k: &Kit, panel: &str, w: f32, viewport: f32, narrow: bo
         } else {
             "settings-modal"
         })
-        .role(if menu {
-            "menu"
-        } else if panel == conversation::CLOSE_THREAD_PANEL || bot_delete {
+        .role(if panel == conversation::CLOSE_THREAD_PANEL || bot_delete {
             "alertdialog"
         } else {
             "dialog"
@@ -2365,6 +2301,11 @@ fn menu_layer(
             Some("composer".to_owned()),
             "消息选项",
         ),
+        repositories::PICKER => (
+            repositories::picker(s, k),
+            Some("composer".to_owned()),
+            "GitHub 仓库",
+        ),
         "bot-menu" => (
             bot_menu::menu(s, k)?,
             s.menu_at
@@ -2432,7 +2373,9 @@ fn menu_layer(
         context_menu::PANEL => (context_menu::menu(s, k)?, None, "菜单"),
         island_dock::MENU => (
             island_dock::bookmark_menu(s)?,
-            island_dock::menu_widget(s).and_then(|_| island_dock::menu_trigger(s)),
+            (s.menu_at.is_none() && (!narrow || island_dock::menu_widget(s).is_some()))
+                .then(|| island_dock::menu_trigger(s))
+                .flatten(),
             "挂件菜单",
         ),
         space::MENU => (space::item_menu(s)?, space::menu_anchor(s, panel), "菜单"),
@@ -2461,16 +2404,7 @@ fn menu_layer(
     };
     // The control that opened it takes focus back when it closes.
     let trigger = match panel {
-        "bot-add" => Some("new-bot".to_owned()),
-        sidebar::OWNER_MENU => Some("settings-entry".to_owned()),
-        "composer-tools" => Some("composer-plus".to_owned()),
-        bot_details::APPROVAL_MENU
-        | "composer-speed"
-        | conversation::MORE_MENU
-        | conversation::CONTEXT_MENU => Some(panel.to_owned()),
-        conversation::THREAD_MENU => anchor.clone(),
-        conversation::ROOM_MODE_MENU => Some(conversation::ROOM_MODE_PILL.to_owned()),
-        conversation::ROOM_SUMMARIZE_MENU => Some(conversation::ROOM_SUMMARIZE_BTN.to_owned()),
+        "composer-tools" | repositories::PICKER => Some("composer-plus".to_owned()),
         conversation::SEND_MENU => Some(
             if s.composer.text.trim().is_empty()
                 && s.selected_attachments().is_empty()
@@ -2484,34 +2418,8 @@ fn menu_layer(
             },
         ),
         "bot-menu" => s.bot_menu.bot.as_ref().map(|id| format!("bot-{id}")),
-        "message-tools" => timeline::tools_anchor(s),
         island_dock::MENU => island_dock::menu_trigger(s),
-        space::MENU | space::ADD | space::CRUMBS => space::menu_anchor(s, panel),
-        mail::FOLDERS_MENU => mail::folders_anchor(s),
-        connector_widget::MENU | connector_widget::TEAM_MENU => connector_widget::menu_anchor(s),
-        connector_widget::pull::BOT_MENU => connector_widget::pull::bot_menu_anchor(s),
-        _ if switcher_menu == Some(panel) => s.hooks.navigation().team_switcher_menu_trigger(s),
-        _ if team_card_menu == Some(panel) => s.hooks.navigation().team_cards_menu_trigger(s),
-        _ => s.hooks.navigation().company_menu_trigger(s, panel),
-    };
-    let canvas = |[x, y]: [f32; 2]| [(x - origin[0]) / zoom, (y - origin[1]) / zoom];
-    // Shared-window layout is local to its own unscaled canvas. The workbench's
-    // drawn rect cache can still hold a previous position after tearing off.
-    let rect = anchor.and_then(|key| {
-        if cx.window_key().is_some_and(|window| window != "main") {
-            return cx.window_layout(&key);
-        }
-        let [x, y, w, h] = s.motion.anchor(&key)?;
-        let [x, y] = canvas([x, y]);
-        Some([x, y, w / zoom, h / zoom])
-    });
-    let hang = match rect {
-        Some(rect) => menu::Anchor::Rect(rect),
-        None => menu::Anchor::Point(
-            s.menu_at
-                .map(canvas)
-                .unwrap_or([view[0] * 0.5, view[1] * 0.4]),
-        ),
+        _ => anchor.clone(),
     };
     let sheet = narrow
         && (matches!(
@@ -2521,47 +2429,11 @@ fn menu_layer(
                 | conversation::MORE_MENU
                 | conversation::ROOM_MODE_MENU
                 | conversation::ROOM_SUMMARIZE_MENU
-        ) || matches!(hang, menu::Anchor::Point(_)));
+                | repositories::PICKER
+        ) || anchor.is_none()
+            || popout::menu_pane(s).is_some_and(|id| !island_dock::is_shown(s, id)));
     let list = list.sheet(sheet);
     let size = list.size(k);
-    let [left, top, w, h] = if thread_drawer {
-        let w = chat_side::WIDTH.min((view[0] - 16.0).max(0.0));
-        let top = match hang {
-            menu::Anchor::Rect([_, y, _, h]) => y + h + 6.0,
-            menu::Anchor::Point(_) => 8.0,
-        };
-        let h = (size[1] + chat_side::THREAD_HEADER).min((view[1] - top - 8.0).max(0.0));
-        [view[0] - w - 8.0, top, w, h]
-    } else if thread_select {
-        // Match the field inside the panel and its scroll margins. Rune fits a long list to
-        // the space above or below the field, even while the sidebar is still sliding in.
-        [0.0, 0.0, chat_side::width(s) - 32.0, size[1]]
-    } else if sheet {
-        menu::sheet_frame(size, view)
-    } else {
-        let size = [size[0], menu::room(hang, size, view)];
-        // Menus at the end of a toolbar share their trigger's right edge.
-        let aligned = (switcher_menu.is_some() && cfg!(windows))
-            || vault_menu.is_some()
-            || team_card_menu.is_some()
-            || matches!(
-                panel,
-                "composer-model"
-                    | "composer-speed"
-                    | bot_details::APPROVAL_MENU
-                    | conversation::MORE_MENU
-                    | conversation::CONTEXT_MENU
-                    | conversation::ROOM_MODE_MENU
-                    | conversation::ROOM_SUMMARIZE_MENU
-            );
-        let [left, top] = menu::place(hang, size, view, aligned);
-        [left, top, size[0], size[1]]
-    };
-    let moving = if panel == "bot-menu" {
-        list.row_top(bot_menu::aside_row(s).0)
-    } else {
-        None
-    };
     let scrolled = |list: menu::Menu| {
         parts::bare_scrollbar(
             k,
@@ -2601,22 +2473,78 @@ fn menu_layer(
     .key("workbench-menu")
     .role("menu")
     .label(tr(label))
-    .w(w)
-    .transition(if thread_drawer {
-        motion::overlay_transition(
-            rune::Transition::offset(24.0, 0.0).combined(rune::Transition::opacity()),
-            true,
-            reduced,
-        )
+    .w(size[0]);
+    // Resolve the button in the window and frame that draw it, including a moving or
+    // scrolling panel. Only a true pointer menu has window coordinates to convert.
+    let named = anchor.as_deref().filter(|_| !thread_drawer && !sheet);
+    surface = if thread_drawer {
+        let w = chat_side::WIDTH.min((view[0] - 16.0).max(0.0));
+        let top = anchor
+            .as_deref()
+            .and_then(|key| cx.window_layout(key))
+            .map_or(8.0, |[_, y, _, h]| y + h + 6.0);
+        let h = (size[1] + chat_side::THREAD_HEADER).min((view[1] - top - 8.0).max(0.0));
+        surface
+            .absolute(view[0] - w - 8.0, top)
+            .size(w, h)
+            .transition(motion::overlay_transition(
+                rune::Transition::offset(24.0, 0.0).combined(rune::Transition::opacity()),
+                true,
+                reduced,
+            ))
     } else if sheet {
-        sheet_motion()
+        let [x, y, w, h] = menu::sheet_frame(size, view);
+        surface.absolute(x, y).size(w, h).transition(sheet_motion())
+    } else if let Some(key) = named {
+        let end = (switcher_menu.is_some() && cfg!(windows))
+            || vault_menu.is_some()
+            || team_card_menu.is_some()
+            || matches!(
+                panel,
+                "composer-model"
+                    | "composer-speed"
+                    | bot_details::APPROVAL_MENU
+                    | conversation::MORE_MENU
+                    | conversation::CONTEXT_MENU
+                    | conversation::ROOM_MODE_MENU
+                    | conversation::ROOM_SUMMARIZE_MENU
+            );
+        let align = if end {
+            rune::Align::End
+        } else {
+            rune::Align::Start
+        };
+        let (side, edge) = cx
+            .anchor_placement("workbench-menu")
+            .unwrap_or((rune::Side::Bottom, align));
+        let surface = surface.transition(motion::menu_transition(
+            [
+                if edge == rune::Align::End { 1. } else { 0. },
+                if side == rune::Side::Top { 1. } else { 0. },
+            ],
+            reduced,
+        ));
+        if thread_select {
+            fit_select(surface.w(chat_side::width(s) - 32.0), key, size[1])
+        } else {
+            surface
+                .h(size[1])
+                .anchored_fit(key, rune::Side::Bottom, align, 6.0)
+        }
     } else {
-        motion::anchored_overlay(s, panel, [left, top, w, h], reduced, true, origin)
-    });
-    surface = if thread_select {
-        fit_select(surface, conversation::THREAD_MENU, h)
-    } else {
-        surface.h(h).absolute(left, top)
+        let [x, y] = s.menu_at?;
+        let point = [(x - origin[0]) / zoom, (y - origin[1]) / zoom];
+        let [x, y, w, h] = menu::pointer_frame(point, size, view);
+        surface
+            .absolute(x, y)
+            .size(w, h)
+            .transition(motion::menu_transition(
+                [
+                    ((point[0] - x) / w.max(1.)).clamp(0., 1.),
+                    if y < point[1] { 1. } else { 0. },
+                ],
+                reduced,
+            ))
     };
     if let Some(trigger) = trigger {
         surface = surface.focus_return(trigger);
@@ -2652,36 +2580,51 @@ fn menu_layer(
         .on_key(|s: &mut State, event, _| event.key == rune::Key::Escape && has_active_preedit(s))
         .modal(true, close)
         .child(surface);
-    if let (Some(row), Some(groups)) = (moving, bot_menu::submenu(s, k)) {
+    if let Some(key) = named {
+        let (width, height) = cx.window_size();
+        layer = layer.size(width, height).anchored_backdrop(key);
+    }
+    if panel == "bot-menu"
+        && let Some(groups) = bot_menu::submenu(s, k)
+    {
         let groups = groups.sheet(sheet);
         let sub = groups.size(k);
-        let [x, y, sw, sh] = if sheet {
-            menu::sheet_frame(sub, view)
+        let (key, title) = bot_menu::aside_row(s);
+        let submenu = crate::theme::surface(
+            clip_inside(scrolled(groups), [crate::theme::corner(s, 12); 4]),
+            s,
+            k,
+            12,
+        )
+        .key("workbench-submenu")
+        .role("menu")
+        .label(tr(title));
+        let submenu = if sheet {
+            let [x, y, w, h] = menu::sheet_frame(sub, view);
+            submenu.absolute(x, y).size(w, h)
         } else {
-            let [x, y] = menu::place_beside([left + 4.0, top + row, w - 8.0, 28.0], sub, view);
-            [x, y, sub[0], sub[1].min(view[1] - y - 8.0)]
+            // On a narrow widget neither side may fit. Open vertically so the
+            // group field and its action remain usable at their natural width.
+            let side = if view[0] >= size[0] + 2. * (sub[0] + 10.) {
+                rune::Side::Right
+            } else {
+                rune::Side::Bottom
+            };
+            submenu
+                .size(sub[0], sub[1])
+                .anchored_fit(key, side, rune::Align::Start, 2.0)
         };
         layer = layer.child(
-            crate::theme::surface(
-                clip_inside(scrolled(groups), [crate::theme::corner(s, 12); 4]),
-                s,
-                k,
-                12,
-            )
-            .key("workbench-submenu")
-            .role("menu")
-            .label(tr(bot_menu::aside_row(s).1))
-            .absolute(x, y)
-            .size(sw, sh)
-            // ← closes only the submenu.
-            .on_key(|s: &mut State, event, _| {
-                if event.key != rune::Key::Left {
-                    return false;
-                }
-                s.bot_menu.moving = false;
-                s.bot_menu.confirm_delete_group = None;
-                true
-            }),
+            submenu
+                // ← closes only the submenu.
+                .on_key(|s: &mut State, event, _| {
+                    if event.key != rune::Key::Left {
+                        return false;
+                    }
+                    s.bot_menu.moving = false;
+                    s.bot_menu.confirm_delete_group = None;
+                    true
+                }),
         );
     }
     Some(layer)

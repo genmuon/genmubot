@@ -2029,7 +2029,6 @@ pub(super) fn pane(s: &State, k: &Kit) -> El {
         }));
     let header = if desktop {
         header.children(super::island_dock::desktop_keys(
-            s,
             k,
             BOOKMARK,
             "space-minimize",
