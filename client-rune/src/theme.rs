@@ -64,12 +64,12 @@ pub mod palette {
     pub const GRAPHITE_400: &str = "#A2A19F";
     pub const GRAPHITE_300: &str = "#BEBDBB";
     /// Default controls and labels on the neutral Flow background.
-    pub const ORANGE_200: &str = "#FFDDBC";
-    pub const ORANGE_400: &str = "#F5A367";
-    pub const ORANGE_500: &str = "#D67B34";
-    pub const ORANGE_600: &str = "#B55314";
-    pub const ORANGE_650: &str = "#9D4100";
-    pub const ORANGE_700: &str = "#7C390C";
+    pub const TEAL_200: &str = "#B6ECE2";
+    pub const TEAL_400: &str = "#75C5B8";
+    pub const TEAL_500: &str = "#30A094";
+    pub const TEAL_600: &str = "#07766E";
+    pub const TEAL_650: &str = "#00645E";
+    pub const TEAL_700: &str = "#00524D";
     /// Indigo preset and chart colours.
     pub const INDIGO_300: &str = "#A4BBFF";
     pub const INDIGO_400: &str = "#7E9AFE";
@@ -862,10 +862,10 @@ pub fn primary_fill(k: &Kit) -> Color {
     mix_oklab(base, shade, 0.2)
 }
 
-/// A white glint over the warm light action would wash out its label on hover.
+/// Tint the glint to keep the label legible when hover and highlight overlap.
 pub(crate) fn action_highlight(k: &Kit) -> Color {
     let tint = if !k.dark && k.c.bg_icon_button_contrast != k.c.bg_accent {
-        c(ORANGE_400)
+        c(TEAL_400)
     } else {
         Color::WHITE
     };
@@ -1020,11 +1020,11 @@ pub fn kit(dark: bool) -> Kit {
     k.c.icon_faint = k.c.text_faint;
     if dark {
         // The track needs contrast against a white thumb, the button against dark text.
-        accent(&mut k, c(ORANGE_500), c(ORANGE_200), c(GRAPHITE_900));
-        k.c.bg_icon_button_contrast = c(ORANGE_400);
+        accent(&mut k, c(TEAL_500), c(TEAL_200), c(GRAPHITE_900));
+        k.c.bg_icon_button_contrast = c(TEAL_400);
     } else {
-        accent(&mut k, c(ORANGE_600), c(ORANGE_700), Color::WHITE);
-        k.c.bg_icon_button_contrast = c(ORANGE_650);
+        accent(&mut k, c(TEAL_600), c(TEAL_700), Color::WHITE);
+        k.c.bg_icon_button_contrast = c(TEAL_650);
     }
     for (kind, slot) in [
         (Kind::Success, &mut k.c.success),
