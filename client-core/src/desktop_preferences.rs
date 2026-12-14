@@ -11,6 +11,7 @@ const WORKBENCH_PREFERENCE_KEYS: &[&str] = &[
     "avatarsOwner",
     "avatarsBot",
     "glassMode",
+    "flowPalette",
     "glassColors",
     "glassSolid",
     "glassClay",
@@ -105,7 +106,11 @@ fn decode(response: Value) -> Reply {
         .get("preferences")
         .ok_or("无法读取主服务器的工作台设置。")?;
     checked_preferences(preferences)?;
-    Ok(preferences.clone())
+    let mut result = preferences.clone();
+    if let Some(id) = response.get("flowPalette") {
+        result["flowPalette"] = id.clone();
+    }
+    Ok(result)
 }
 
 impl Api {
@@ -160,8 +165,19 @@ mod tests {
     }
 
     #[test]
+    fn palettes_do_not_require_older_primaries_to_accept_a_new_key() {
+        let old = decode(json!({"preferences":{"glassColors":["#3a4fd1"]}})).unwrap();
+        assert!(!old.as_object().unwrap().contains_key("flowPalette"));
+        let current = decode(json!({"preferences":old,"flowPalette":"teal"})).unwrap();
+        assert_eq!(
+            workbench_preference_delta(Some(&old), &current),
+            json!({"flowPalette":"teal"})
+        );
+    }
+
+    #[test]
     fn composer_height_is_a_primary_layout_delta_including_reset_to_default() {
-        assert_eq!(WORKBENCH_PREFERENCE_KEYS.len(), 25);
+        assert_eq!(WORKBENCH_PREFERENCE_KEYS.len(), 26);
         assert_eq!(
             workbench_preferences(&json!({"composerHeight":240,"drafts":{}})),
             json!({"composerHeight":240})

@@ -35,6 +35,7 @@ const LOOK_KEYS: &[&str] = &[
     "theme",
     "themeMode",
     "glassMode",
+    "flowPalette",
     "glassColors",
     "glassSolid",
     "glassClay",
@@ -201,13 +202,27 @@ impl Preferences {
             .unwrap_or_else(|| Value::Object(Map::new()))
     }
 
+    /// An older primary cannot store a preset. Only reuse the local choice for its own workbench.
+    pub fn local_flow_palette(&self, scope: &PreferenceScope) -> Option<&str> {
+        if !scope.valid() || self.values.get("navigationScope") != Some(&scope.value()) {
+            return None;
+        }
+        self.values.get("look")?.get("flowPalette")?.as_str()
+    }
+
     /// Replace the active device navigation snapshot, keeping the saved look.
     pub fn save_navigation(
         &mut self,
         scope: &PreferenceScope,
         navigation: &Value,
     ) -> io::Result<()> {
-        self.write(scope, navigation, self.look())
+        let mut look = self.look();
+        if self.values.get("navigationScope") != Some(&scope.value()) {
+            if let Some(object) = look.as_object_mut() {
+                object.remove("flowPalette");
+            }
+        }
+        self.write(scope, navigation, look)
     }
 
     /// Save a whole UI snapshot: its navigation for `scope`, and its look for this device.
@@ -683,6 +698,35 @@ mod tests {
             .save_navigation(&scope, &serde_json::json!({"selected":"after"}))
             .is_err());
         assert_eq!(profile.navigation(&scope)["selected"], "before");
+    }
+
+    #[test]
+    fn a_palette_cached_for_an_older_primary_is_scoped_on_restart() {
+        let home = tempfile::tempdir().unwrap();
+        let a = PreferenceScope {
+            owner: "a".into(),
+            primary: "desktop".into(),
+        };
+        let b = PreferenceScope {
+            owner: "b".into(),
+            primary: "desktop".into(),
+        };
+        Preferences::load(Some(home.path()))
+            .unwrap()
+            .save_snapshot(
+                &a,
+                &serde_json::json!({"flowPalette":"mulberry","glassColors":["#3a4fd1"]}),
+            )
+            .unwrap();
+        let mut profile = Preferences::load(Some(home.path())).unwrap();
+        assert_eq!(profile.local_flow_palette(&a), Some("mulberry"));
+        assert_eq!(profile.local_flow_palette(&b), None);
+        assert_eq!(
+            profile.look()["glassColors"],
+            serde_json::json!(["#3a4fd1"])
+        );
+        profile.save_navigation(&b, &serde_json::json!({})).unwrap();
+        assert_eq!(profile.local_flow_palette(&b), None);
     }
 
     #[test]

@@ -3756,7 +3756,10 @@ fn composer(s: &State, k: &Kit, narrow: bool, width: f32, height: f32, sidebar_w
                 .fill(crate::theme::mix_oklab(fill, Color::WHITE, 0.08))
                 .group_opacity(0.0, 1.0)
         }))
-        .children((!stopping && active).then(|| crate::theme::flow_band(diameter)))
+        .children(
+            (!stopping && active)
+                .then(|| crate::theme::flow_band(diameter, crate::theme::action_highlight(k))),
+        )
         .child(rune::icon(glyph, glyph_size).color(if stopping || active {
             k.c.submit_icon
         } else {

@@ -567,8 +567,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .child(crate::theme::surface(card, s, &k, 15)),
             );
     }
-    if let Some(mut view) = crate::onboarding::view(s, &k, cx.is_reduced_motion()) {
-        let [width, height] = cx.layout_size("window").unwrap_or([1180.0, 800.0]);
+    let size = cx.window_size();
+    if let Some(mut view) = crate::onboarding::view(s, &k, cx.is_reduced_motion(), size) {
+        let (width, height) = size;
         let notice_width = (width - 24.0).clamp(0.0, 520.0);
         if let Some(notice) = update::notice(s, &k, notice_width, cx.is_reduced_motion()) {
             view = view.pb(96.0).child(notice.pin(

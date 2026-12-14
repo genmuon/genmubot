@@ -1548,6 +1548,11 @@ pub struct State {
     pub bot_groups_shown: Vec<String>,
     /// The chat tab last scrolled into view.
     pub glass_mode: String,
+    pub flow_palette: String,
+    /// A second tap on Follow theme restores the last fixed swatch in this workbench.
+    pub(crate) previous_button_palette: Option<&'static str>,
+    /// Hue and saturation are lost when the open picker passes through grey or black.
+    pub(crate) picker_hs: [f32; 2],
     pub glass_colors: Vec<String>,
     pub glass_solid: String,
     pub glass_clay: String,
@@ -1815,6 +1820,9 @@ impl Default for State {
             bot_carried: None,
             bot_groups_shown: Vec::new(),
             glass_mode: "flow".into(),
+            flow_palette: "auto".into(),
+            previous_button_palette: None,
+            picker_hs: [0.0; 2],
             glass_colors: vec![],
             glass_solid: "#ffffff".into(),
             glass_clay: "sky".into(),

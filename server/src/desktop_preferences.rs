@@ -89,6 +89,12 @@ fn valid(key: &str, value: &Value) -> bool {
         "send" => choice(value, &["enter", "mod"]),
         "avatarsOwner" | "avatarsBot" | "notificationPreview" => value.is_boolean(),
         "glassMode" => choice(value, &["flow", "solid", "clay"]),
+        "flowPalette" => choice(
+            value,
+            &[
+                "auto", "teal", "mulberry", "olive", "ocean", "theme", "custom",
+            ],
+        ),
         "glassColors" => value
             .as_array()
             .is_some_and(|colors| colors.len() <= 2 && colors.iter().all(color)),
@@ -231,7 +237,16 @@ fn snapshot(db: &Connection) -> ApiResult {
     let mut preferences = stored(db)?;
     // This is the existing Bot-language setting, not a second copy in our JSON.
     preferences["language"] = json!(settings::language(db).map_or("zh", |(code, _)| code));
-    Ok(Json(json!({"preferences": preferences})))
+    // Older clients reject the entire record if it contains an unknown key. Keep the
+    // preset beside their preferences and advertise support even on the first read.
+    let palette = preferences
+        .as_object_mut()
+        .unwrap()
+        .remove("flowPalette")
+        .unwrap_or(json!("auto"));
+    Ok(Json(
+        json!({"preferences": preferences, "flowPalette": palette}),
+    ))
 }
 
 pub async fn read(State(a): State<App>, headers: HeaderMap) -> ApiResult {
@@ -293,7 +308,7 @@ mod tests {
         let a = fixture();
         assert_eq!(
             read(State(a.clone()), HeaderMap::new()).await.unwrap().0,
-            json!({"preferences":{"language":"zh"}})
+            json!({"flowPalette":"auto","preferences":{"language":"zh"}})
         );
         assert_eq!(
             a.db.lock()
@@ -319,7 +334,7 @@ mod tests {
         assert_eq!(
             changed,
             json!({
-                "preferences":{"themeMode":"dark","notify":"on","language":"ja"}
+                "flowPalette":"auto","preferences":{"themeMode":"dark","notify":"on","language":"ja"}
             })
         );
         {
@@ -328,6 +343,38 @@ mod tests {
             assert!(stored(&db).unwrap().get("language").is_none());
         }
         assert_eq!(read(State(a), HeaderMap::new()).await.unwrap().0, changed);
+    }
+
+    #[tokio::test]
+    async fn glass_only_and_button_only_patches_preserve_each_other() {
+        let a = fixture();
+        let mut glass = Value::Null;
+        for id in ["theme", "teal", "mulberry", "olive", "ocean"] {
+            let buttons = patch(State(a.clone()), Json(json!({"flowPalette":id})))
+                .await
+                .unwrap()
+                .0;
+            assert_eq!(buttons["flowPalette"], id);
+            assert!(buttons["preferences"].get("flowPalette").is_none());
+            assert_eq!(buttons["preferences"]["glassColors"], glass);
+            for colours in [json!(["#609090"]), json!([]), json!(["#abcd01", "#234567"])] {
+                let reply = patch(State(a.clone()), Json(json!({"glassColors":colours})))
+                    .await
+                    .unwrap()
+                    .0;
+                assert_eq!(reply["flowPalette"], id);
+                assert_eq!(reply["preferences"]["glassColors"], colours);
+                glass = colours;
+            }
+        }
+        assert!(
+            patch(State(a.clone()), Json(json!({"flowPalette":"invalid"})))
+                .await
+                .is_err()
+        );
+        let saved = read(State(a), HeaderMap::new()).await.unwrap().0;
+        assert_eq!(saved["flowPalette"], "ocean");
+        assert_eq!(saved["preferences"]["glassColors"], glass);
     }
 
     #[tokio::test]
@@ -362,7 +409,7 @@ mod tests {
             );
             assert_eq!(
                 read(State(a.clone()), HeaderMap::new()).await.unwrap().0,
-                json!({"preferences":{"language":"zh","fontSize":16}})
+                json!({"flowPalette":"auto","preferences":{"language":"zh","fontSize":16}})
             );
         }
     }
@@ -407,7 +454,7 @@ mod tests {
     fn all_current_workbench_settings_are_bounded_and_accepted_without_navigation() {
         let preferences = json!({
             "theme":"light","themeMode":"system","language":"zh","developerMode":"off","send":"mod",
-            "avatarsOwner":true,"avatarsBot":false,"glassMode":"flow","glassColors":["#aabbcc","#123456"],
+            "avatarsOwner":true,"avatarsBot":false,"glassMode":"flow","flowPalette":"olive","glassColors":["#aabbcc","#123456"],
             "glassSolid":"#ffffff","glassClay":"sakura","glassTint":30,
             "fontSize":14,"uiSize":100,"composerHeight":240,"notify":"on","notificationPreview":true,
             "islandOrder":["bots","market","a-b"],"dockColumns":[["bots"],["a-b"]],
@@ -415,7 +462,7 @@ mod tests {
             "dockHeights":{"bots":320},"projectUpdateRepos":["owner/repo"],"projectUpdateCount":30
         });
         validate(&preferences).unwrap();
-        assert_eq!(preferences.as_object().unwrap().len(), 24);
+        assert_eq!(preferences.as_object().unwrap().len(), 25);
         validate(&json!({"projectUpdateCount":null})).unwrap();
         assert!(validate(&json!({"clearSidebar":false})).is_err());
         // A hue a redeem code gave is kept like the four everyone has; one nobody drew is not.
@@ -507,7 +554,7 @@ mod tests {
         assert_eq!(
             read(State(a), HeaderMap::new()).await.unwrap().0,
             json!({
-                "preferences":{"language":"zh","notify":"on","fontSize":16}
+                "flowPalette":"auto","preferences":{"language":"zh","notify":"on","fontSize":16}
             })
         );
     }
@@ -554,7 +601,7 @@ mod tests {
         .is_err());
         assert_eq!(
             read(State(a), HeaderMap::new()).await.unwrap().0,
-            json!({"preferences":{"language":"en"}})
+            json!({"flowPalette":"auto","preferences":{"language":"en"}})
         );
     }
 }

@@ -995,7 +995,7 @@ fn saved(state: &State) -> Value {
             && v.chars().count() <= 24_000
             && !crate::composition::protected_chat_text(v)
     });
-    json!({"selected":state.selected,"selectionCleared":state.selection_explicitly_cleared,"threadOf":state.thread_of,"drafts":drafts,"composerHeight":state.composer_height,"pending":state.pending,"islandOrder":state.island_dock.order,"foldedGroups":state.folded_groups,"dockColumns":state.island_dock.layout.columns,"dockLayouts":state.island_dock.layouts,"desktopWidgets":state.island_dock.windows,"dockPanel":state.island_dock.panel,"dockSecondWidth":state.island_dock.layout.second,"dockHeights":state.island_dock.layout.heights,"projectUpdateRepos":state.repositories.chosen,"projectUpdateCount":state.repositories.pr_count,"theme":if state.dark {"dark"}else{"light"},"language":state.language,"developerMode":if state.developer {"on"}else{"off"},"glassMode":state.glass_mode,"glassColors":state.glass_colors,"glassSolid":state.glass_solid,"glassClay":state.glass_clay,"glassTint":state.glass_tint,"fontSize":state.font_size,"uiSize":state.ui_size,"avatarsOwner":state.avatars_owner,"ownerBar":state.owner_bar,"usageEdgeHidden":state.usage_edge_hidden,"selectionBar":state.selection_bar,"usageNarrow":!state.usage.wide,"avatarsBot":state.avatars_bot,"notify":if state.notify {"on"}else{"off"},"notificationPreview":state.notification_preview,"send":state.send_key,"themeMode":state.theme_mode,"downloadFolder":state.download_folder})
+    json!({"selected":state.selected,"selectionCleared":state.selection_explicitly_cleared,"threadOf":state.thread_of,"drafts":drafts,"composerHeight":state.composer_height,"pending":state.pending,"islandOrder":state.island_dock.order,"foldedGroups":state.folded_groups,"dockColumns":state.island_dock.layout.columns,"dockLayouts":state.island_dock.layouts,"desktopWidgets":state.island_dock.windows,"dockPanel":state.island_dock.panel,"dockSecondWidth":state.island_dock.layout.second,"dockHeights":state.island_dock.layout.heights,"projectUpdateRepos":state.repositories.chosen,"projectUpdateCount":state.repositories.pr_count,"theme":if state.dark {"dark"}else{"light"},"language":state.language,"developerMode":if state.developer {"on"}else{"off"},"glassMode":state.glass_mode,"flowPalette":state.flow_palette,"glassColors":state.glass_colors,"glassSolid":state.glass_solid,"glassClay":state.glass_clay,"glassTint":state.glass_tint,"fontSize":state.font_size,"uiSize":state.ui_size,"avatarsOwner":state.avatars_owner,"ownerBar":state.owner_bar,"usageEdgeHidden":state.usage_edge_hidden,"selectionBar":state.selection_bar,"usageNarrow":!state.usage.wide,"avatarsBot":state.avatars_bot,"notify":if state.notify {"on"}else{"off"},"notificationPreview":state.notification_preview,"send":state.send_key,"themeMode":state.theme_mode,"downloadFolder":state.download_folder})
 }
 
 /// The look this device last drew, for screens shown before the primary answers (the startup
@@ -1196,6 +1196,7 @@ fn preferences_fingerprint(state: &State) -> (u64, u64) {
     state.language.hash(&mut h);
     state.developer.hash(&mut h);
     state.glass_mode.hash(&mut h);
+    state.flow_palette.hash(&mut h);
     state.glass_colors.hash(&mut h);
     state.glass_solid.hash(&mut h);
     state.glass_clay.hash(&mut h);
@@ -1500,6 +1501,7 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                 connection: connection.clone(),
             };
             if bridge.workbench.as_ref() != Some(&workbench) {
+                state.previous_button_palette = None;
                 let adopt_preview = bridge.workbench.is_none()
                     && state.snapshot_preview
                     && state.snapshot_scope.as_ref() == Some(&workbench.scope);
@@ -1526,24 +1528,14 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             }
             bridge.workbench = Some(workbench);
             bridge.preferences_loaded = true;
+            let mut edited = std::mem::take(&mut state.onboarding.look_edits);
             if std::mem::take(&mut bridge.carry_setup_preferences) {
+                edited.extend(["developerMode", "language"]);
+            }
+            if !edited.is_empty() {
                 let current = saved(state);
-                if let Some(target) = value.as_object_mut() {
-                    for key in [
-                        "theme",
-                        "themeMode",
-                        "glassMode",
-                        "glassColors",
-                        "glassSolid",
-                        "glassClay",
-                        "glassTint",
-                        "developerMode",
-                        "language",
-                    ] {
-                        if let Some(v) = current.get(key) {
-                            target.insert(key.to_owned(), v.clone());
-                        }
-                    }
+                for key in edited {
+                    value[key] = current[key].clone();
                 }
             }
         }
@@ -5935,6 +5927,9 @@ pub(crate) fn apply_shared_preferences(state: &mut State, value: &Value) {
     }
     if let Some(value) = value.get("glassMode") {
         state.glass_mode = value.as_str().unwrap_or("flow").into();
+    }
+    if let Some(value) = value.get("flowPalette") {
+        state.flow_palette = value.as_str().unwrap_or("auto").into();
     }
     if let Some(value) = value.get("glassColors") {
         state.glass_colors = value

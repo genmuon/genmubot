@@ -399,18 +399,9 @@ impl Compositor<State> for Liquid {
             tint,
             dark,
             colors: can_backdrop
-                .then(|| {
-                    let colors = &f.rt.state.glass_colors;
-                    let first = colors.first().and_then(|v| crate::theme::parse(v))?;
-                    Some((
-                        first,
-                        colors
-                            .get(1)
-                            .and_then(|v| crate::theme::parse(v))
-                            .unwrap_or(first),
-                    ))
-                })
-                .flatten(),
+                .then(|| crate::theme::flow_light(&f.rt.state))
+                .flatten()
+                .map(|[a, b, _]| (a, b)),
             accent: kit.c.bg_accent,
         };
         let mut instances = Vec::with_capacity(raw_instances.len() + mounted.len() * 12);

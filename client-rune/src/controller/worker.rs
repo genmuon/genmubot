@@ -2011,6 +2011,7 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                     stage_preferences(
                         &mut self.pending_preferences,
                         &mut self.shared_snapshot,
+                        &self.shared_values,
                         session,
                         value,
                         Instant::now(),
@@ -2282,6 +2283,11 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
             let mut restored = self.prefs.navigation(&current.scope);
             if let (Some(restored), Some(shared)) = (restored.as_object_mut(), shared.as_object()) {
                 restored.extend(shared.clone());
+                if !shared.contains_key("flowPalette")
+                    && let Some(palette) = self.prefs.local_flow_palette(&current.scope)
+                {
+                    restored.insert("flowPalette".into(), json!(palette));
+                }
             }
             if let Some(owner_bar) = self.prefs.look().get("ownerBar").cloned()
                 && let Some(restored) = restored.as_object_mut()
@@ -4197,6 +4203,7 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                 stage_preferences(
                     &mut self.pending_preferences,
                     &mut self.shared_snapshot,
+                    &self.shared_values,
                     session,
                     value,
                     Instant::now(),
@@ -4892,12 +4899,29 @@ fn backoff(base_ms: u64, failures: u32) -> Duration {
 fn stage_preferences(
     pending: &mut Option<(u32, Value, Instant)>,
     baseline: &mut Option<Value>,
+    shared: &Value,
     session: u32,
     value: Value,
     now: Instant,
 ) {
     if baseline.is_none() {
-        *baseline = Some(genmubot_client_core::workbench_preferences(&value));
+        let mut initial = genmubot_client_core::workbench_preferences(&value);
+        // The first frame already includes setup edits. Compare each appearance
+        // row with the same defaults used to hydrate a sparse primary response.
+        let defaults = super::saved(&crate::model::State::default());
+        for key in [
+            "theme",
+            "themeMode",
+            "glassMode",
+            "flowPalette",
+            "glassColors",
+            "glassSolid",
+            "glassClay",
+            "glassTint",
+        ] {
+            initial[key] = shared.get(key).unwrap_or(&defaults[key]).clone();
+        }
+        *baseline = Some(initial);
     }
     *pending = Some((session, value, now));
 }
@@ -4996,6 +5020,9 @@ fn save_preferences(
                 !genmubot_client_core::workbench_preference_equal(shared, value)
             })
         });
+        if shared.get("flowPalette").is_none() {
+            changes.remove("flowPalette");
+        }
     }
     if delta.as_object().is_some_and(|delta| !delta.is_empty()) {
         *shared = api.patch_desktop_preferences(&delta)?;

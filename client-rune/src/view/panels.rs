@@ -1258,10 +1258,16 @@ pub fn panel(s: &State, k: &Kit, width: f32) -> El {
         k,
         close,
     ));
+    let body_inset = if mobile { 12.0 } else { 20.0 };
     let content = match page {
         "account" => s.hooks.navigation().account_page(s, k),
         OWNED_TEAMS_PAGE => s.hooks.navigation().team_cards_page(s, k, mobile),
-        "appearance" => appearance(s, k, width <= 1040.0, !mobile),
+        "appearance" => appearance(
+            s,
+            k,
+            (width <= 1040.0).then_some(pane_width - 2.0 * body_inset),
+            !mobile,
+        ),
         "providers" => providers(s, k, mobile),
         vault::PERSONAL_PAGE => vault::personal_page(s, k),
         // Less .panel-body's padding on both sides.
@@ -1320,7 +1326,7 @@ pub fn panel(s: &State, k: &Kit, width: f32) -> El {
             .key("panel-body")
             .w_full()
             .pt(if mobile { 4.0 } else { 2.0 })
-            .px(if mobile { 12.0 } else { 20.0 })
+            .px(body_inset)
             .pb(if mobile { 16.0 } else { 20.0 })
             .gap(16.0)
             .child(content);
