@@ -55,9 +55,9 @@ fn close(state: &mut State, tx: &mut Tx) {
     desktop::on_close(state, tx);
     release_window_caches(state);
     // Without a tray the last visible window is the way back into the workbench.
-    #[cfg(target_os = "linux")]
-    if (state.island_dock.has_live_window() || state.popouts.top().is_some())
-        && state.bridge.is_some()
+    #[cfg(any(target_os = "linux", feature = "fixtures"))]
+    if (state.fixture || (cfg!(target_os = "linux") && state.bridge.is_some()))
+        && (state.island_dock.has_live_window() || state.popouts.top().is_some())
     {
         return;
     }
@@ -253,6 +253,17 @@ fn run_with_hooks(hooks: std::sync::Arc<dyn crate::hooks::ClientHooks>) -> Resul
             .on_focus(desktop::on_focus)
             .on_quit(|s, _| controller::flush_preferences(s))
             .on_close(close);
+    }
+    // Let native scene tests exercise the real close path with no live profile.
+    #[cfg(feature = "fixtures")]
+    if tooling.scene.is_some()
+        && !tooling.headless()
+        && arguments
+            .rune_args()
+            .iter()
+            .any(|arg| arg == "--inspect-socket")
+    {
+        app = app.keep_running().release_gpu_when_closed().on_close(close);
     }
     hooks.register_locales();
     let startup_update = hooks.session().startup_updates_enabled()

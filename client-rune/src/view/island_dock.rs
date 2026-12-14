@@ -503,7 +503,7 @@ pub(super) fn open_new_widget(s: &mut State) {
 }
 
 pub(super) fn minimize(s: &mut State, id: &str) {
-    s.island_dock.remove_window(id);
+    windows::remove(s, id);
     if s.mail.current.as_deref() == Some(id) {
         s.mail.cancel_assistant();
     }
@@ -904,9 +904,25 @@ pub(super) fn open_header_menu(s: &mut State, id: &str) {
             from_header: true,
         });
         s.panel = Some(MENU.into());
-        let anchor = format!("island-more-{id}");
-        s.menu_at = s.motion.anchor(&anchor).map(|[x, y, w, h]| [x + w, y + h]);
+        s.menu_at = None;
     }
+}
+
+/// Header buttons move with their pane. The workbench bookmark stays on the workbench.
+pub(super) fn menu_widget(s: &State) -> Option<&str> {
+    match &s.island_dock.popup {
+        Some(Popup::Bookmark {
+            id,
+            from_header: true,
+            ..
+        }) => Some(id),
+        _ => None,
+    }
+}
+
+pub(super) fn menu_window<'a>(s: &'a State, id: &str) -> Option<&'a str> {
+    // Keep the anchor until removal dismisses its menu, even on a native close.
+    s.island_dock.window(id).map(rune::WindowHandle::key)
 }
 
 /// The control whose Menu is open, which takes focus back when it closes.

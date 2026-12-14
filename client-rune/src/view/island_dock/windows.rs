@@ -2,7 +2,7 @@
 use super::super::popout::{self, fit};
 use super::*;
 use crate::theme::{ISLAND, island_surface};
-use rune::{SharedWindowSpec, Tx, WindowPlacement};
+use rune::{Tx, WindowPlacement};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -123,7 +123,7 @@ impl DockState {
         self.windows.get(id)?.handle.as_ref()
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", feature = "fixtures"))]
     pub(crate) fn has_live_window(&self) -> bool {
         self.windows
             .values()
@@ -155,12 +155,6 @@ impl DockState {
         self.restore_pending = !self.windows.is_empty();
     }
 
-    pub(super) fn remove_window(&mut self, id: &str) {
-        if self.windows.remove(id).is_some() {
-            self.layouts_revision = self.layouts_revision.wrapping_add(1);
-        }
-    }
-
     pub(super) fn close_windows(&mut self) {
         self.restore_pending = false;
         self.expand_pending = None;
@@ -181,6 +175,16 @@ impl Drop for WidgetWindow {
     }
 }
 
+pub(super) fn remove(s: &mut State, id: &str) {
+    if let Some(window) = s.island_dock.window(id).cloned() {
+        popout::dismiss_widget_menu(s, window.key());
+    }
+    let dock = &mut s.island_dock;
+    if dock.windows.remove(id).is_some() {
+        dock.layouts_revision = dock.layouts_revision.wrapping_add(1);
+    }
+}
+
 pub(super) fn sync(s: &mut State) {
     let gone = s
         .island_dock
@@ -195,7 +199,7 @@ pub(super) fn sync(s: &mut State) {
         .map(|(id, _)| id.clone())
         .collect::<Vec<_>>();
     for id in gone {
-        s.island_dock.remove_window(&id);
+        remove(s, &id);
     }
 }
 
@@ -223,7 +227,7 @@ pub(crate) fn poll_windows(s: &mut State, tx: &mut Tx) -> bool {
         if allowed(s, &id) {
             spawn(s, &id, tx);
         } else {
-            s.island_dock.remove_window(&id);
+            remove(s, &id);
         }
     }
     s.island_dock.restore_pending = false;
@@ -400,9 +404,9 @@ fn create(
     let key = format!("widget-{}", NEXT.fetch_add(1, Ordering::Relaxed));
     let size = entry.mode.size();
     let options = window_options(entry.mode, preview);
-    let mut spec = SharedWindowSpec::new(key, title, size, view)
+    let mut spec = popout::shared_window(key, title, size, view)
         .on_placement(placed)
-        .poll(popout::poll)
+        .on_close_request(popout::close_widget)
         .on_close(|s: &mut State, tx| {
             if !rune::quitting()
                 && let Some(id) = current(s, tx.window_key()).cloned()
@@ -522,7 +526,7 @@ fn dock(s: &mut State, id: &str) {
     if id == BOT {
         super::super::bot_pulls::dismiss(s);
     }
-    s.island_dock.remove_window(id);
+    remove(s, id);
     if allowed(s, id) {
         s.island_dock.collapsed = false;
         reveal(s, id);
@@ -550,6 +554,15 @@ fn inside(p: WindowPlacement, point: (f32, f32)) -> bool {
         p.scale as f32,
     );
     (x..x + w).contains(&point.0) && (y..y + h).contains(&point.1)
+}
+
+// Overlap is ordinary window placement. Dock only for an explicit Shift-drag.
+fn dock_requested(
+    shift: bool,
+    point: (f32, f32),
+    main: impl FnOnce() -> Option<WindowPlacement>,
+) -> bool {
+    shift && main().is_some_and(|p| inside(p, point))
 }
 
 fn relative_point(p: WindowPlacement, point: (f32, f32), zoom: f32) -> Option<[f32; 2]> {
@@ -593,7 +606,7 @@ fn move_window(w: &rune::WindowHandle, x: f32, y: f32) {
     w.set_position((x as i32, y as i32));
 }
 
-/// Dragging the widget's own header back onto the workbench docks it.
+/// Moving a detached widget is independent of the windows under it.
 pub(super) fn drag_header(header: El, id: &str) -> El {
     movable(
         header.on_double_press(|s: &mut State, tx: &mut Tx| {
@@ -659,8 +672,11 @@ fn movable(header: El, id: &str) -> El {
                 drag.data = 2.0;
             }
             if drag.phase == Phase::Up
-                && !drag.press_mods().shift
-                && crate::desktop::main_placement().is_some_and(|p| inside(p, (x, y)))
+                && dock_requested(
+                    drag.press_mods().shift,
+                    (x, y),
+                    crate::desktop::main_placement,
+                )
             {
                 tx.animated();
                 dock(s, &id);
@@ -691,11 +707,12 @@ fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
     let zoom = crate::theme::zoom(s);
     let size = [width / zoom, height / zoom];
     crate::art::sharpness(s, cx.env().scale * zoom);
-    let mut canvas = col()
+    let canvas = col()
         .absolute(0., 0.)
         .size(size[0], size[1])
         .origin(0., 0.)
         .scale(zoom);
+    let mut canvas = crate::theme::desktop_canvas(canvas, s, &k, size);
     if id == BOT {
         s.characters.begin_view();
         canvas = canvas
@@ -715,9 +732,12 @@ fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
                     .w_full()
                     .grow(1.)
                     .min_h(0.)
-                    .child(widget_pane(s, &k, id)),
+                    .child(crate::theme::surface(widget_pane(s, &k, id), s, &k, 64)),
             )
             .children(super::super::widget::overlays_for(s, &k, Some(id)));
+    }
+    if popout::blocks_widget(s, cx.window_key()) {
+        return window.child(canvas.inert());
     }
     if popout::owns_menu(s, cx.window_key()) {
         canvas = canvas.children(super::super::menu_layer(
@@ -726,19 +746,25 @@ fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
             size,
             zoom,
             [0., 0.],
-            cx.is_reduced_motion(),
+            cx,
             false,
         ));
     }
-    if popout::owns_text(s, cx.window_key()) {
-        canvas = canvas.children(super::super::context_menu::text_layer(
-            s,
-            &k,
-            size,
-            zoom,
-            [0., 0.],
-        ));
-    }
+    canvas = canvas.children(popout::retry_layer(s, &k, cx.window_key()));
+    canvas = canvas.children(super::super::context_menu::text_layer(
+        s,
+        &k,
+        size,
+        zoom,
+        [0., 0.],
+        cx.window_key(),
+    ));
+    canvas = canvas.children(super::super::icon_key::name_layer(
+        s,
+        &k,
+        size,
+        cx.window_key(),
+    ));
     popout::resizable(window.child(canvas))
 }
 
@@ -841,10 +867,22 @@ mod tests {
     fn runtime() -> rune::Runtime<State> {
         let size = (1180.0, 800.0);
         let mut rt = App::new(AppSpec::new("Workbench", size, state, crate::view::view))
+            .in_window_popup_menus(true)
             .turn_scope_with_key(|_, _| {}, popout::leave)
             .headless_runtime(size, Env::new(false, 1.0));
         rt.frame(0.0);
         rt
+    }
+
+    fn opened(setup: fn(&mut State), id: &str) -> (rune::Runtime<State>, String) {
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            setup(s);
+            open(s, id, tx);
+        });
+        rt.frame(0.);
+        let key = rt.state.island_dock.window(id).unwrap().key().to_owned();
+        (rt, key)
     }
 
     #[test]
@@ -1160,20 +1198,245 @@ mod tests {
     }
 
     #[test]
-    fn github_press_opens_one_independent_reader_without_a_workbench_frame() {
+    fn one_pull_reader_follows_the_widget_that_selected_the_next_pull() {
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            crate::fixtures::member_team_github_coexists(s);
+            open(s, "fixture-github", tx);
+            open(s, "team-github-shared", tx);
+        });
+        rt.frame(0.);
+        for (id, repo) in [
+            ("fixture-github", "org/genmubot"),
+            ("team-github-shared", "team/wiki"),
+            ("fixture-github", "org/genmubot"),
+        ] {
+            let widget = rt.state.island_dock.window(id).unwrap().key().to_owned();
+            rt.with_window(&widget, |w| {
+                w.update(|s, _| {
+                    crate::view::connector_widget::pull::open(
+                        s,
+                        id,
+                        &json!({"repo":repo, "number":21}),
+                    );
+                });
+                w.frame(0.);
+            })
+            .unwrap();
+            rt.frame(0.);
+            let reader = rt.state.popouts.panel().expect("reader");
+            assert_eq!(
+                rt.state.popouts.child(Some(&widget)).unwrap().key(),
+                reader.key()
+            );
+            assert_eq!(rt.shared_window_keys().len(), 3);
+            assert!(rt.find("pull-card").is_none());
+        }
+    }
+
+    #[test]
+    fn detached_panes_share_the_background_and_keep_menus_beside_their_controls() {
         let mut rt = runtime();
         rt.update(|s, tx| {
             crate::fixtures::github_widget(s);
+            s.glass_colors = vec!["#8494FF".into(), "#FF8484".into()];
             open(s, "fixture-github", tx);
+            open(s, BOT, tx);
         });
-        rt.frame(0.0);
-        let widget = rt
+        rt.frame(0.);
+        for (mode, zoom) in [
+            ("flow", 100.),
+            ("solid", 100.),
+            ("clay", 130.),
+            ("flow", 130.),
+        ] {
+            rt.update(|s, _| {
+                s.glass_mode = mode.to_owned();
+                s.ui_size = zoom;
+            });
+            rt.frame(0.);
+            for id in [BOT, "fixture-github"] {
+                let widget = rt.state.island_dock.window(id).unwrap().key().to_owned();
+                rt.with_window(&widget, |w| {
+                    w.frame(0.);
+                    w.settle_all();
+                    w.frame(0.);
+                    let has = |key| w.elements().iter().any(|e| e.key.as_deref() == Some(key));
+                    assert_eq!(has("aurora-0"), mode == "flow", "{id} {mode}");
+                    assert!(has("page"));
+                })
+                .unwrap();
+            }
+            let widget = rt
+                .state
+                .island_dock
+                .window("fixture-github")
+                .unwrap()
+                .key()
+                .to_owned();
+            for button in [
+                "island-more-fixture-github",
+                "island-repositories-fixture-github",
+            ] {
+                rt.with_window(&widget, |w| press(w, button)).unwrap();
+                rt.frame(0.);
+                assert!(rt.find("menu-layer").is_none());
+                rt.with_window(&widget, |w| {
+                    w.settle_all();
+                    w.frame(0.);
+                    let rect = |key| {
+                        w.elements()
+                            .into_iter()
+                            .find(|e| e.key.as_deref() == Some(key))
+                            .unwrap()
+                            .rect
+                    };
+                    let [x, y, width, _] = rect("workbench-menu");
+                    let [bx, by, bw, bh] = rect(button);
+                    assert!(x >= 0. && x + width <= w.viewport().0 + 1.);
+                    assert!(
+                        x < bx + bw && x + width > bx && (y - by - bh).abs() < 14.,
+                        "{button}: {x} {y} vs {bx} {by}"
+                    );
+                    w.key(rune::KeyEvent {
+                        key: rune::Key::Escape,
+                        mods: Default::default(),
+                    });
+                    w.frame(0.);
+                    assert!(w.state.panel.is_none());
+                })
+                .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn native_close_cannot_redock_a_widget_under_a_menu_or_a_rename_dialog() {
+        let id = "fixture-github";
+        let (mut rt, widget) = opened(crate::fixtures::github_widget, id);
+        rt.with_window(&widget, |w| {
+            w.frame(0.);
+            press(w, "island-more-fixture-github");
+            w.settle_all();
+            w.frame(0.);
+            assert!(w.find("workbench-menu").is_some());
+        })
+        .unwrap();
+        rt.request_close_window(&widget);
+        rt.with_window(&widget, |w| {
+            w.frame(0.);
+            assert!(w.find("workbench-menu").is_none());
+            press(w, "island-more-fixture-github");
+            w.settle_all();
+            w.frame(0.);
+            press(w, "island-rename");
+        })
+        .unwrap();
+        rt.frame(0.);
+        let dialog = rt
             .state
-            .island_dock
-            .window("fixture-github")
-            .unwrap()
+            .popouts
+            .child(Some(&widget))
+            .expect("rename window")
             .key()
             .to_owned();
+        rt.with_window(&dialog, |w| {
+            w.frame(0.);
+            assert!(w.find("island-popup").is_some());
+        })
+        .unwrap();
+        rt.request_close_window(&widget);
+        rt.frame(0.);
+        assert!(detached(&rt.state, id));
+        assert_eq!(rt.state.popouts.top().unwrap().key(), dialog);
+        assert!(rt.find("island-popup").is_none());
+        assert!(rt.find("workbench-menu").is_none());
+    }
+
+    #[test]
+    fn right_clicking_a_widget_field_keeps_its_menu_in_that_window() {
+        let (mut rt, widget) = opened(crate::fixtures::mail_inbox, "fixture-mail");
+        rt.with_window(&widget, |w| {
+            w.window_focus(true);
+            w.frame(0.);
+            let (x, y) = w.find("mail-search").unwrap();
+            w.secondary_down(x, y);
+            w.secondary_up(x, y);
+            w.frame(0.);
+            assert!(w.find("standard-text-menu").is_some());
+        })
+        .unwrap();
+        rt.frame(0.);
+        assert!(rt.find("standard-text-menu").is_none());
+        assert!(rt.state.popouts.top().is_none());
+        rt.request_close_window(&widget);
+        rt.with_window(&widget, |w| {
+            w.frame(0.);
+            assert!(w.find("standard-text-menu").is_none());
+            assert!(w.find("mail-search").is_some());
+        })
+        .unwrap();
+        assert!(rt.state.island_dock.window("fixture-mail").is_some());
+    }
+
+    #[test]
+    fn switching_between_a_bookmark_and_its_detached_header_moves_the_same_menu() {
+        let id = "fixture-github";
+        let (mut rt, widget) = opened(crate::fixtures::github_widget, id);
+        rt.with_window(&widget, |w| w.frame(0.)).unwrap();
+        rt.update(|s, _| super::super::open_menu(s, id, None));
+        rt.frame(0.);
+        assert!(rt.find("workbench-menu").is_some());
+        rt.with_window(&widget, |w| {
+            w.frame(0.);
+            assert!(w.find("workbench-menu").is_none());
+            w.update(|s, _| {
+                super::super::open_header_menu(s, id);
+                s.motion
+                    .record_anchor("island-more-fixture-github", [800., 600., 28., 28.]);
+            });
+            w.settle_all();
+            w.frame(0.);
+            let [x, y, _, _] = w
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("workbench-menu"))
+                .unwrap()
+                .rect;
+            assert!(x < w.viewport().0 && y < 60.);
+            assert!(w.find("island-popout").is_none());
+        })
+        .unwrap();
+        rt.frame(0.);
+        assert!(rt.find("menu-layer").is_none());
+        rt.update(|s, _| super::super::open_menu(s, id, None));
+        rt.frame(0.);
+        assert!(rt.find("workbench-menu").is_some());
+    }
+
+    #[test]
+    fn losing_a_widget_never_moves_its_open_menu_to_the_main_window() {
+        let id = "fixture-github";
+        let (mut rt, widget) = opened(crate::fixtures::github_widget, id);
+        rt.with_window(&widget, |w| {
+            w.frame(0.);
+            press(w, "island-more-fixture-github");
+            w.settle_all();
+            w.frame(0.);
+            assert!(w.find("workbench-menu").is_some());
+        })
+        .unwrap();
+        rt.state.island_dock.window(id).unwrap().close();
+        rt.frame(0.);
+        sync(&mut rt.state);
+        rt.frame(0.);
+        assert!(rt.state.panel.is_none());
+        assert!(rt.find("workbench-menu").is_none());
+    }
+
+    #[test]
+    fn github_press_opens_one_independent_reader_without_a_workbench_frame() {
+        let (mut rt, widget) = opened(crate::fixtures::github_widget, "fixture-github");
         rt.with_window(&widget, |w| {
             w.frame(0.0);
             w.settle_all();
@@ -1206,6 +1469,13 @@ mod tests {
             .expect("reader window")
             .key()
             .to_owned();
+        assert_eq!(
+            rt.state
+                .popouts
+                .child(Some(&widget))
+                .map(rune::WindowHandle::key),
+            Some(reader.as_str())
+        );
         rt.with_window(&reader, |w| {
             w.frame(0.0);
             assert!(w.find("pull-card").is_some());
@@ -1503,6 +1773,25 @@ mod tests {
             assert!(rt.state.island_dock.windows.is_empty());
             assert!(rt.find("widget-item").is_some());
         }
+    }
+
+    #[test]
+    fn overlapping_the_workbench_never_docks_an_ordinary_drag() {
+        let main = || {
+            Some(WindowPlacement {
+                content_position: (-360, 100),
+                content_size: (1180, 800),
+                scale: 1.,
+                ..Default::default()
+            })
+        };
+        let point = (-220., 184.);
+        assert!(!dock_requested(false, point, || panic!(
+            "ordinary drag queried the workbench"
+        )));
+        assert!(!dock_requested(true, point, || None));
+        assert!(!dock_requested(true, (850., 184.), main));
+        assert!(dock_requested(true, point, main));
     }
 
     #[test]

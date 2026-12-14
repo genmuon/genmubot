@@ -19,6 +19,8 @@ mod cat_actions;
 pub(crate) mod changes;
 pub(crate) mod popout;
 pub(crate) use changes::{github_ci_read, github_preview_answered};
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub use popout::file_dialog;
 pub(crate) mod chat_drop;
 mod chat_side;
 pub mod checkbox;
@@ -348,7 +350,8 @@ pub fn window_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> b
     if s.selection.take().is_some() {
         return true;
     }
-    if context_menu::dismiss_standard(s) {
+    if context_menu::standard_open_in(s, tx.window_key().filter(|key| *key != "main")) {
+        context_menu::dismiss_standard(s);
         return true;
     }
     if update::close_news(s) {
@@ -536,6 +539,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             [width, height],
             1.0,
             [0.0, 0.0],
+            None,
         ));
     }
     if let Some(message) = &s.fatal {
@@ -607,6 +611,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             [width, height],
             1.0,
             [0.0, 0.0],
+            None,
         ));
     }
     crate::usage::look(s);
@@ -786,10 +791,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .min_w(0.0);
     // A phone's backdrop runs under the system bars too; see the end of this function.
     if caption_height == 0.0 && !cfg!(any(target_os = "android", target_os = "ios")) {
-        window = window
-            .fill(k.c.page)
-            .child(crate::theme::aurora(s, &k, width, height))
-            .child(crate::theme::page_probe(s).key("page"));
+        window = crate::theme::desktop_canvas(window, s, &k, [width, height]);
     }
     if caption_height == 0.0 {
         window = window.child(
@@ -886,7 +888,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             [width, height],
             zoom,
             [canvas_left, canvas_top],
-            cx.is_reduced_motion(),
+            cx,
             narrow,
         )
     } else {
@@ -1033,7 +1035,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .modal(panel != panels::screen::PAGE, dismiss_sheet),
         );
     }
-    if s.popouts.top().is_none() {
+    if !s.popouts.has_stage() && !s.popouts.has_panel() {
         window = sheet_layers(
             window,
             s,
@@ -1053,6 +1055,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .pin(Some(16.0), Some(16.0), None, Some(60.0)),
         );
     }
+    window = window.children(icon_key::name_layer(s, &k, [width, height], None));
     #[cfg(any(target_os = "ios", target_os = "android"))]
     {
         window = window.children(composer_attachments::kind_layer(
@@ -1091,15 +1094,14 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         );
     }
     window = window.children(lens::glass(s, [canvas_left, canvas_top], zoom));
-    if popout::owns_text(s, None) {
-        window = window.children(context_menu::text_layer(
-            s,
-            &k,
-            [width, height],
-            zoom,
-            [canvas_left, canvas_top],
-        ));
-    }
+    window = window.children(context_menu::text_layer(
+        s,
+        &k,
+        [width, height],
+        zoom,
+        [canvas_left, canvas_top],
+        None,
+    ));
     let frame = el()
         .key("window")
         .role("window")
@@ -2212,7 +2214,6 @@ fn sheet_layers(
     window = window.children(panels::overlays(s, k, [width, height]));
     window = window.children(mail::confirm_layer(s, k, [width, height], reduced));
     window = window.children(content::link_layer(s, k, [width, height], reduced));
-    window = window.children(icon_key::name_layer(s, k, [width, height]));
     window
 }
 
@@ -2307,9 +2308,10 @@ fn menu_layer(
     view: [f32; 2],
     zoom: f32,
     origin: [f32; 2],
-    reduced: bool,
+    cx: &rune::Cx<State>,
     narrow: bool,
 ) -> Option<El> {
+    let reduced = cx.is_reduced_motion();
     let switcher_menu = s.hooks.navigation().team_switcher_active_menu(s);
     let vault_menu = s.hooks.navigation().company_active_menu(s);
     let team_card_menu = s.hooks.navigation().team_cards_active_menu(s);
@@ -2411,7 +2413,11 @@ fn menu_layer(
         ),
         conversation::SEND_MENU => (conversation::send_menu(s), None, "发送选项"),
         context_menu::PANEL => (context_menu::menu(s, k)?, None, "菜单"),
-        island_dock::MENU => (island_dock::bookmark_menu(s)?, None, "挂件菜单"),
+        island_dock::MENU => (
+            island_dock::bookmark_menu(s)?,
+            island_dock::menu_widget(s).and_then(|_| island_dock::menu_trigger(s)),
+            "挂件菜单",
+        ),
         space::MENU => (space::item_menu(s)?, space::menu_anchor(s, panel), "菜单"),
         space::ADD => (space::add_menu(s), space::menu_anchor(s, panel), "新建"),
         space::CRUMBS => (
@@ -2472,11 +2478,18 @@ fn menu_layer(
         _ => s.hooks.navigation().company_menu_trigger(s, panel),
     };
     let canvas = |[x, y]: [f32; 2]| [(x - origin[0]) / zoom, (y - origin[1]) / zoom];
-    let hang = match anchor.and_then(|key| s.motion.anchor(&key)) {
-        Some([x, y, w, h]) => {
-            let [x, y] = canvas([x, y]);
-            menu::Anchor::Rect([x, y, w / zoom, h / zoom])
+    // Shared-window layout is local to its own unscaled canvas. The workbench's
+    // drawn rect cache can still hold a previous position after tearing off.
+    let rect = anchor.and_then(|key| {
+        if cx.window_key().is_some_and(|window| window != "main") {
+            return cx.window_layout(&key);
         }
+        let [x, y, w, h] = s.motion.anchor(&key)?;
+        let [x, y] = canvas([x, y]);
+        Some([x, y, w / zoom, h / zoom])
+    });
+    let hang = match rect {
+        Some(rect) => menu::Anchor::Rect(rect),
         None => menu::Anchor::Point(
             s.menu_at
                 .map(canvas)

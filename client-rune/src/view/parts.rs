@@ -316,7 +316,7 @@ pub(crate) fn toast_plain(
     toast_toned(k, key, message, false, None, close)
 }
 
-fn toast_toned(
+pub(super) fn toast_toned(
     k: &Kit,
     key: &str,
     message: &str,

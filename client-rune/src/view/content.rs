@@ -472,6 +472,13 @@ pub(super) fn pending_link(s: &State) -> Option<(Option<&str>, &str)> {
         .map(|(id, url)| (Some(id), url))
 }
 
+pub(super) fn dismiss_link(s: &mut State) {
+    if let Some((id, _)) = pending_link(s) {
+        let id = id.map(str::to_owned);
+        take_link(s, id.as_deref());
+    }
+}
+
 /// Where a link leads, without the rest of it: the site, or who a mailto writes to. Cut at 253
 /// characters, the longest a name that resolves can be, so the card keeps its keys in view.
 fn destination(url: &str) -> String {
@@ -518,6 +525,15 @@ pub(super) fn link_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
             }
         },
     );
+    if super::popout::in_prompt(s) {
+        return vec![
+            dialog
+                .key("content-link-confirmation")
+                .role("alertdialog")
+                .label(title)
+                .window_drag(),
+        ];
+    }
     // As mail's own confirmations: a blurred scrim, then the solid sheet risen into place.
     let radius = crate::theme::glass_radius(s);
     let w = 400.0_f32.min(view[0] - 32.0);

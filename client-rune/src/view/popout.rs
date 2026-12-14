@@ -8,12 +8,65 @@ use rune::{Cx, El, SharedWindowSpec, Tx, WindowHandle, WindowOptions, col, el};
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Start the native picker on the calling window, even with no workbench.
+/// rfd needs both borrowed handles when it creates the sheet on the UI thread.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub fn file_dialog<T>(s: &State, tx: &Tx, start: impl Fn(rfd::AsyncFileDialog) -> T) -> T {
+    use rune::raw_window_handle as raw;
+    struct Parent<'a>(raw::WindowHandle<'a>, raw::DisplayHandle<'a>);
+    impl raw::HasWindowHandle for Parent<'_> {
+        fn window_handle(&self) -> Result<raw::WindowHandle<'_>, raw::HandleError> {
+            Ok(self.0)
+        }
+    }
+    impl raw::HasDisplayHandle for Parent<'_> {
+        fn display_handle(&self) -> Result<raw::DisplayHandle<'_>, raw::HandleError> {
+            Ok(self.1)
+        }
+    }
+
+    let owner = match tx.window_key() {
+        None | Some("main") => crate::desktop::main_window(),
+        Some(key) => s
+            .popouts
+            .window(key)
+            .or_else(|| s.island_dock.by_key(key))
+            .cloned(),
+    };
+    if let Some(owner) = owner
+        && let Ok(Ok(result)) = owner.with_raw_handle(|window| {
+            owner.with_raw_display_handle(|display| {
+                start(rfd::AsyncFileDialog::new().set_parent(&Parent(window, display)))
+            })
+        })
+    {
+        return result;
+    }
+    start(rfd::AsyncFileDialog::new())
+}
+
 pub(super) fn frameless() -> WindowOptions {
     WindowOptions::default()
         .borderless(true)
         .transparent(true)
         .macos(|options| options.accepts_first_mouse(true).shadow(true))
         .windows(|options| options.undecorated_shadow(true))
+}
+
+/// A shared window inherits the app's pop-up policy, but handlers belong to
+/// the individual window. Text editing must resolve on the originating runtime.
+pub(super) fn shared_window(
+    key: String,
+    title: String,
+    size: (f32, f32),
+    view: fn(&State, &mut Cx<State>) -> El,
+) -> SharedWindowSpec<State> {
+    let spec = SharedWindowSpec::new(key, title, size, view)
+        .poll(poll)
+        .on_focus(focused);
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    let spec = spec.on_popup_menu(context_menu::open_popup);
+    spec
 }
 
 /// AppKit resizes borderless windows. Windows and Linux need explicit hit regions.
@@ -72,9 +125,9 @@ pub(crate) struct Cards {
     stage: Option<Host>,
     panel: Option<Host>,
     observed: Option<String>,
+    observed_stage: Option<&'static str>,
+    observed_prompt: Option<&'static str>,
     source: Option<String>,
-    text_source: Option<String>,
-    text_open: bool,
     /// Only fixed card kinds are remembered. Like inline card sizes these expire on reset.
     frames: std::collections::BTreeMap<&'static str, rune::WindowPlacement>,
     pub(super) width: std::cell::Cell<Option<f32>>,
@@ -83,6 +136,7 @@ pub(crate) struct Cards {
 struct Host {
     name: Cow<'static, str>,
     window: WindowHandle,
+    owner: Option<WindowHandle>,
     full: bool,
 }
 
@@ -98,15 +152,21 @@ fn live(slot: &Option<Host>) -> Option<&WindowHandle> {
     slot.as_ref().map(|h| &h.window).filter(|w| !w.is_closed())
 }
 
+fn hosted(slot: &Option<Host>) -> bool {
+    // An opener showing the retry action still owns this page.
+    slot.as_ref()
+        .is_some_and(|h| !h.window.is_closed() || h.owner.as_ref().is_some_and(|w| !w.is_closed()))
+}
+
 impl Cards {
     pub(crate) fn panel(&self) -> Option<&WindowHandle> {
         live(&self.panel)
     }
     pub(crate) fn has_panel(&self) -> bool {
-        self.panel().is_some()
+        hosted(&self.panel)
     }
     pub(super) fn has_stage(&self) -> bool {
-        live(&self.stage).is_some()
+        hosted(&self.stage)
     }
     pub(crate) fn top(&self) -> Option<&WindowHandle> {
         self.panel().or_else(|| live(&self.stage))
@@ -120,6 +180,65 @@ impl Cards {
             .flatten()
             .find(|h| Some(h.window.key()) == key)
     }
+    pub(super) fn child(&self, key: Option<&str>) -> Option<&WindowHandle> {
+        let host = self.child_host(key)?;
+        (!host.window.is_closed()).then_some(&host.window)
+    }
+    fn child_host(&self, key: Option<&str>) -> Option<&Host> {
+        let key = key?;
+        [self.panel.as_ref(), self.stage.as_ref()]
+            .into_iter()
+            .flatten()
+            .find(|h| h.owner.as_ref().is_some_and(|p| p.key() == key))
+    }
+}
+
+/// Keep a child in front of its own parent without pinning it above unrelated apps.
+fn focused(s: &mut State, active: bool, tx: &mut Tx) {
+    if active && let Some(child) = s.popouts.child(tx.window_key()) {
+        if prompt(s).is_some() {
+            child.focus();
+        } else {
+            child.raise();
+        }
+        if let Some(dialog) = s.popouts.child(Some(child.key())) {
+            dialog.raise();
+        }
+    }
+}
+
+pub(super) fn blocks_widget(s: &State, key: Option<&str>) -> bool {
+    s.popouts.child(key).is_some() && prompt(s).is_some()
+}
+
+fn widget_menu_open(s: &State, key: Option<&str>) -> bool {
+    s.panel.is_some() && panel(s).is_none() && owns_menu(s, key)
+}
+
+pub(super) fn dismiss_widget_menu(s: &mut State, key: &str) {
+    if context_menu::standard_open_in(s, Some(key)) {
+        context_menu::dismiss_standard(s);
+    }
+    if widget_menu_open(s, Some(key)) {
+        panels::close(s);
+    }
+}
+
+/// A native close first goes to the nested card or menu, before a widget
+/// can return to the workbench.
+pub(super) fn close_widget(s: &mut State, tx: &mut Tx) -> rune::CloseResponse {
+    if !rune::quitting() {
+        let key = tx.window_key();
+        if let Some(child) = s.popouts.child(key) {
+            child.focus();
+            return rune::CloseResponse::Defer;
+        }
+        if context_menu::standard_open_in(s, key) || widget_menu_open(s, key) {
+            send_escape(tx);
+            return rune::CloseResponse::Defer;
+        }
+    }
+    rune::CloseResponse::Close
 }
 
 /// Selecting another item in the same reader should bring that reader forward again.
@@ -131,6 +250,9 @@ pub(super) fn show(s: &mut State, page: &str) {
     if let Some(host) = &s.popouts.panel
         && host.name == host_name(s, page)
     {
+        // The next PR or letter can come from a different widget, even if
+        // the reader kind (and therefore s.panel) did not change.
+        s.popouts.observed = None;
         host.window.focus();
     }
     s.panel = Some(page.to_owned());
@@ -149,48 +271,67 @@ fn placed(s: &mut State, frame: rune::WindowPlacement, tx: &mut Tx) -> bool {
     false
 }
 
-/// A menu uses coordinates in the window that opened it, including controls that do
-/// not receive a Tx. Rune calls this hook once after an input turn in that window.
+/// Remember the origin of a navigation change, including controls that do not
+/// receive a Tx. Rune can poll within an input turn, before its leave hook.
 pub(crate) fn leave(s: &mut State, key: Option<&str>) {
     let key = key.filter(|key| *key != "main");
-    if s.popouts.observed != s.panel {
+    let dialog = prompt(s).map(|p| p.name);
+    if s.popouts.observed != s.panel
+        || s.popouts.observed_stage != s.stage.open
+        || s.popouts.observed_prompt != dialog
+    {
         s.popouts.observed.clone_from(&s.panel);
+        s.popouts.observed_stage = s.stage.open;
+        s.popouts.observed_prompt = dialog;
         s.popouts.source = key.map(String::from);
-    }
-    let text = context_menu::is_standard_open(s);
-    if s.popouts.text_open != text {
-        s.popouts.text_open = text;
-        s.popouts.text_source = key.filter(|_| text).map(String::from);
     }
 }
 
 pub(super) fn owns_menu(s: &State, key: Option<&str>) -> bool {
-    // A right click may cause layout in the same turn, before the leave hook runs.
-    if s.popouts.observed != s.panel {
-        return true;
-    }
     let nav = s.hooks.navigation();
+    if nav.team_switcher_active_menu(s).is_some() {
+        return key.is_none();
+    }
     if nav.company_active_menu(s).is_some() || nav.team_cards_active_menu(s).is_some() {
         return s.popouts.top().map(WindowHandle::key) == key;
     }
-    if nav.team_switcher_active_menu(s).is_some() {
-        return key.is_none();
+    // Two different widgets can open the same menu in successive input turns.
+    // Its control is authoritative even when the panel name has not changed.
+    let id = match s.panel.as_deref() {
+        Some(island_dock::MENU) => {
+            return island_dock::menu_widget(s).and_then(|id| island_dock::menu_window(s, id))
+                == key;
+        }
+        Some(connector_widget::MENU | connector_widget::TEAM_MENU) => {
+            connector_widget::menu_widget(s)
+        }
+        Some("bot-add" | "bot-menu") => Some(island_dock::BOT),
+        Some(space::ADD | space::CRUMBS | space::MENU) => Some(space::BOOKMARK),
+        Some(mail::FOLDERS_MENU) => s.mail.current.as_deref(),
+        Some(context_menu::PANEL) => match &s.context_menu {
+            Some(
+                context_menu::Target::Mail { island, .. }
+                | context_menu::Target::MailFolder { island, .. },
+            ) => Some(island.as_str()),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(id) = id {
+        return island_dock::menu_window(s, id) == key;
     }
     if s.menu_over.is_some()
         && let Some(card) = s.popouts.panel()
     {
         return key == Some(card.key());
     }
-    if let Some(source) = s.popouts.source.as_deref()
+    if s.popouts.observed == s.panel
+        && let Some(source) = s.popouts.source.as_deref()
         && (s.popouts.by_key(Some(source)).is_some() || s.island_dock.by_key(source).is_some())
     {
         return Some(source) == key;
     }
     key.is_none()
-}
-
-pub(super) fn owns_text(s: &State, key: Option<&str>) -> bool {
-    s.popouts.text_source.as_deref() == key
 }
 
 /// Some dialogs (including those launched directly by a widget) have no panel.
@@ -216,21 +357,23 @@ fn prompt(s: &State) -> Option<Prompt> {
     if s.panel.is_some() {
         return None;
     }
-    let ((name, size), dismiss): (_, fn(&mut State)) =
-        if let Some(dialog) = island_dock::dialog_size(s) {
-            (dialog, island_dock::dismiss)
-        } else if s
-            .space
-            .deleting
-            .as_ref()
-            .is_some_and(|item| item["path"].is_string())
-        {
-            (("space-delete", [400., 220.]), space::dismiss_delete)
-        } else if s.mail.confirming() {
-            (("mail-confirm", [400., 220.]), mail::dismiss_confirm)
-        } else {
-            (bot_details::side_dialog(s)?, bot_details::dismiss_dialog)
-        };
+    let ((name, size), dismiss): (_, fn(&mut State)) = if super::content::pending_link(s).is_some()
+    {
+        (("content-link", [400., 220.]), super::content::dismiss_link)
+    } else if let Some(dialog) = island_dock::dialog_size(s) {
+        (dialog, island_dock::dismiss)
+    } else if s
+        .space
+        .deleting
+        .as_ref()
+        .is_some_and(|item| item["path"].is_string())
+    {
+        (("space-delete", [400., 220.]), space::dismiss_delete)
+    } else if s.mail.confirming() {
+        (("mail-confirm", [400., 220.]), mail::dismiss_confirm)
+    } else {
+        (bot_details::side_dialog(s)?, bot_details::dismiss_dialog)
+    };
     Some(Prompt {
         name,
         size,
@@ -303,6 +446,7 @@ pub(crate) fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
         s.popouts = Cards::default();
         return had;
     }
+    leave(s, tx.window_key());
     let mut changed = false;
     let stage = stage_name(s);
     if needs_window(s, &s.popouts.stage, stage) {
@@ -310,7 +454,16 @@ pub(crate) fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     let page = panel(s);
-    if needs_window(s, &s.popouts.panel, page) {
+    let new_opener = s.popouts.panel.as_ref().is_some_and(|host| {
+        s.popouts.source.as_deref().is_some_and(|source| {
+            s.island_dock.by_key(source).is_some()
+                && host
+                    .owner
+                    .as_ref()
+                    .is_none_or(|owner| owner.key() != source)
+        })
+    });
+    if new_opener || needs_window(s, &s.popouts.panel, page) {
         s.popouts.panel = page.map(|page| open(s, false, page, tx));
         changed = true;
     }
@@ -358,17 +511,20 @@ fn open(s: &State, stage_slot: bool, page: &str, tx: &mut Tx) -> Host {
         super::sheet_title(s, page)
     };
     let primary = crate::desktop::main_window();
-    let source = tx
-        .window_key()
-        .and_then(|key| s.island_dock.by_key(key))
-        .or_else(|| {
-            s.popouts
-                .source
-                .as_deref()
-                .and_then(|key| s.island_dock.by_key(key))
-        })
-        .or_else(|| live(&s.popouts.panel))
-        .or_else(|| live(&s.popouts.stage))
+    // Any window can poll first. Prefer the input origin over the polling window.
+    let origin = s.popouts.source.as_deref();
+    let widget = origin.and_then(|k| s.island_dock.by_key(k));
+    let previous = s.popouts.by_key(origin);
+    let owner = widget.or_else(|| {
+        let host = previous?;
+        if !stage_slot && live(&s.popouts.stage).is_some_and(|w| Some(w.key()) == origin) {
+            Some(&host.window)
+        } else {
+            host.owner.as_ref().filter(|w| !w.is_closed())
+        }
+    });
+    let source = widget
+        .or_else(|| previous.map(|h| &h.window))
         .or(primary.as_ref());
     let anchor = source.and_then(WindowHandle::placement);
     let area = source
@@ -389,19 +545,25 @@ fn open(s: &State, stage_slot: bool, page: &str, tx: &mut Tx) -> Host {
             (width * zoom, h * zoom)
         });
     let size = (w.min(xmax), h.min(ymax));
-    let options = frameless().min_size(((mw * zoom).min(size.0), (mh * zoom).min(size.1)));
-    let mut spec = SharedWindowSpec::new(key, title, size, view)
+    let mut options = frameless().min_size(((mw * zoom).min(size.0), (mh * zoom).min(size.1)));
+    if let Some(owner) = owner {
+        options = options.transient_for(owner.clone());
+    }
+    let mut spec = shared_window(key, title, size, view)
         .options(options)
         .compositor(crate::liquid::Liquid::default())
         .centered()
-        .poll(poll)
         .on_placement(placed)
-        .on_key(key_event)
         .on_close_request(close_request)
-        .on_open_failed(|s, _, _| {
-            // Leave navigation intact so inline rendering takes over if the OS refused a host.
-            if !s.fixture {
-                crate::desktop::return_to_window();
+        .on_open_failed(|s, _, tx| {
+            // Keep the workbench hidden. The origin offers a retry without
+            // resubmitting the action or discarding a draft.
+            if let Some(owner) = s
+                .popouts
+                .by_key(tx.window_key())
+                .and_then(|h| h.owner.as_ref())
+            {
+                owner.focus();
             }
         });
     if let Some(anchor) = anchor {
@@ -417,7 +579,8 @@ fn open(s: &State, stage_slot: bool, page: &str, tx: &mut Tx) -> Host {
         );
         let position = area.map_or(pos, |(origin, bounds)| {
             let saved = saved.filter(|f| {
-                (f.scale - scale).abs() < 0.001
+                widget.is_none()
+                    && (f.scale - scale).abs() < 0.001
                     && fit(f.position, (1, 1), origin, bounds) == f.position
             });
             fit(
@@ -441,15 +604,91 @@ fn open(s: &State, stage_slot: bool, page: &str, tx: &mut Tx) -> Host {
             |(key, _)| Cow::Borrowed(key),
         ),
         window: tx.open_shared_window(spec),
+        owner: owner.cloned(),
         full: false,
     }
+}
+
+/// A failed OS window has a closed handle but still owns its navigation slot.
+/// Only the opener can retry it. Primary-window failures render inline as usual.
+pub(super) fn retry_layer(s: &State, k: &rune_kit::Kit, key: Option<&str>) -> Option<El> {
+    use crate::theme::{Button, tr};
+    let host = s.popouts.child_host(key).filter(|h| h.window.is_closed())?;
+    let stage_slot = s
+        .popouts
+        .stage
+        .as_ref()
+        .is_some_and(|h| h.window.key() == host.window.key());
+    let retry = Button::new(tr("重试"))
+        .control_size(rune_kit::ControlSize::Small)
+        .on_press(move |s: &mut State| {
+            let slot = if stage_slot {
+                &mut s.popouts.stage
+            } else {
+                &mut s.popouts.panel
+            };
+            if slot.as_ref().is_some_and(|h| h.window.is_closed()) {
+                s.popouts.source = slot
+                    .take()
+                    .and_then(|h| h.owner.as_ref().map(|w| w.key().to_owned()));
+            }
+        })
+        .build(k)
+        .key("card-retry");
+    Some(
+        super::parts::toast_toned(
+            k,
+            "card-load-error",
+            &tr("加载失败"),
+            true,
+            Some(retry),
+            move |s| {
+                if stage_slot {
+                    stage::close(s);
+                } else {
+                    dismiss_panel(s);
+                }
+            },
+        )
+        .pin(Some(8.), None, Some(8.), Some(10.)),
+    )
+}
+
+fn send_escape(tx: &mut Tx) {
+    tx.send_key(rune::KeyEvent {
+        key: rune::Key::Escape,
+        mods: Default::default(),
+    });
 }
 
 fn close_request(s: &mut State, tx: &mut Tx) -> rune::CloseResponse {
     if rune::quitting() || s.popouts.by_key(tx.window_key()).is_none() {
         return rune::CloseResponse::Close;
     }
-    dismiss(s, tx);
+    if let Some(child) = s.popouts.child(tx.window_key()) {
+        child.focus();
+    } else if !s.popouts.has_panel()
+        && stage::shows(s, stage::MARKET)
+        && s.panel.is_none()
+        && !context_menu::standard_open_in(s, tx.window_key())
+        && super::panels::connections::has_detail(s)
+    {
+        // An app detail is a page, not a dialog. Native close leaves the
+        // market; a pending confirmation still takes precedence.
+        if !panels::step_back(s) {
+            stage::close(s);
+        }
+    } else if s
+        .popouts
+        .top()
+        .is_some_and(|w| Some(w.key()) == tx.window_key())
+    {
+        // Let Rune's modal scope and the focused control dismiss the innermost
+        // question first, including a busy dialog which may veto dismissal.
+        send_escape(tx);
+    } else {
+        dismiss(s, tx);
+    }
     rune::CloseResponse::Defer
 }
 
@@ -461,34 +700,40 @@ fn dismiss(s: &mut State, tx: &mut Tx) {
         .panel()
         .is_some_and(|w| Some(w.key()) == tx.window_key())
     {
-        if let Some(dialog) = prompt(s) {
-            (dialog.dismiss)(s);
-        } else {
-            super::dismiss_sheet(s);
-        }
+        dismiss_panel(s);
     }
 }
 
-fn key_event(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
-    if event.key != rune::Key::Escape || super::has_active_preedit(s) {
-        return false;
+fn dismiss_panel(s: &mut State) {
+    if let Some(dialog) = prompt(s) {
+        (dialog.dismiss)(s);
+    } else {
+        super::dismiss_sheet(s);
+    }
+}
+
+fn escape(s: &mut State, tx: &mut Tx) {
+    if super::has_active_preedit(s) {
+        return;
+    }
+    if let Some(child) = s.popouts.child(tx.window_key()) {
+        child.focus();
+        return;
     }
     if !s
         .popouts
         .top()
         .is_some_and(|w| Some(w.key()) == tx.window_key())
     {
-        return false;
+        return;
     }
-    if s.popouts.has_panel() && s.panel.is_none() {
+    let event = rune::KeyEvent {
+        key: rune::Key::Escape,
+        mods: Default::default(),
+    };
+    if (s.popouts.has_panel() && s.panel.is_none()) || !super::window_key(s, &event, tx) {
         dismiss(s, tx);
-        return true;
     }
-    if super::window_key(s, event, tx) {
-        return true;
-    }
-    dismiss(s, tx);
-    true
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -520,17 +765,25 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else {
         super::sheet_body(s, &k, page, w, w, false)
     };
-    let mut canvas = col()
+    let body = if s.popouts.child(key).is_some() {
+        body.inert()
+    } else {
+        body
+    };
+    let canvas = col()
         .key("card-canvas")
         .absolute(0., 0.)
         .size(w, h)
         .origin(0., 0.)
-        .scale(zoom)
+        .scale(zoom);
+    let mut canvas = crate::theme::desktop_canvas(canvas, s, &k, size)
         .child(body.w_full().h_full().window_drag());
     let menu = owns_menu(s, key)
-        .then(|| super::menu_layer(s, &k, size, zoom, [0., 0.], cx.is_reduced_motion(), false))
+        .then(|| super::menu_layer(s, &k, size, zoom, [0., 0.], cx, false))
         .flatten();
-    if s.popouts.top().is_some_and(|win| Some(win.key()) == key) {
+    if s.popouts.top().is_some_and(|win| Some(win.key()) == key)
+        && s.popouts.child_host(key).is_none()
+    {
         canvas = super::sheet_layers(canvas, s, &k, size, menu, cx.is_reduced_motion());
         if s.selection.is_some() {
             canvas = canvas.children(super::selection_bar::layer(
@@ -543,12 +796,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else {
         canvas = canvas.children(menu);
     }
-    if owns_text(s, key) {
-        canvas = canvas.children(context_menu::text_layer(s, &k, size, zoom, [0., 0.]));
-    }
+    canvas = canvas.children(retry_layer(s, &k, key));
+    canvas = canvas.children(context_menu::text_layer(s, &k, size, zoom, [0., 0.], key));
+    canvas = canvas.children(super::icon_key::name_layer(s, &k, size, key));
     s.popouts.width.set(None);
     resizable(
         el().key("card-window")
+            .on_escape(escape)
             .w_full()
             .h_full()
             .clip_rounded(crate::theme::corner(s, 5))
@@ -583,12 +837,18 @@ mod tests {
         );
         spec.poll = Some(poll);
         let mut rt = App::new(spec)
+            .in_window_popup_menus(true)
             .turn_scope_with_key(|_, _| {}, leave)
             .headless_runtime(size, Env::new(false, 1.));
         rt.frame(0.);
         rt.update(|s, _| setup(s));
         rt.frame(0.);
         rt
+    }
+
+    fn native_close(rt: &mut Runtime<State>, key: &str) {
+        rt.request_close_window(key);
+        rt.with_window(key, |w| w.frame(0.)).unwrap();
     }
 
     fn escape(rt: &mut Runtime<State>) {
@@ -600,7 +860,13 @@ mod tests {
     }
 
     fn check(rt: &mut Runtime<State>, element: &str) -> String {
-        let key = rt.state.popouts.top().expect("card host").key().to_owned();
+        let key = rt
+            .state
+            .popouts
+            .top()
+            .unwrap_or_else(|| panic!("no card host for {element}"))
+            .key()
+            .to_owned();
         assert!(rt.find(element).is_none(), "duplicate {element}");
         rt.with_window(&key, |w| {
             w.frame(0.);
@@ -654,14 +920,223 @@ mod tests {
         rt.frame(0.);
         let search = check(&mut rt, "search-modal");
         assert_ne!(search, market);
-        rt.request_close_window(&search);
+        native_close(&mut rt, &search);
         rt.frame(0.);
         assert_eq!(check(&mut rt, "market-sheet"), market);
         assert_eq!(rt.shared_window_keys(), [market.as_str()]);
-        rt.request_close_window(&market);
+        native_close(&mut rt, &market);
         rt.frame(0.);
         assert!(rt.state.stage.open.is_none());
         assert!(rt.shared_window_keys().is_empty());
+    }
+
+    #[test]
+    fn native_close_leaves_the_connector_open_after_dismissing_a_menu_or_confirmation() {
+        for (fixture, control, overlay) in [
+            (
+                fixtures::apple_connector as fn(&mut State),
+                "connection-field-issuer_id",
+                "standard-text-menu",
+            ),
+            (
+                fixtures::github_connector,
+                "connection-disconnect",
+                "connection-disconnect-cancel",
+            ),
+        ] {
+            let mut rt = runtime(fixture);
+            rt.update(|s, _| {
+                s.fixture = false;
+                s.backend_session = Some(7);
+            });
+            let market = check(&mut rt, control);
+            rt.with_window(&market, |w| {
+                w.window_focus(true);
+                let (x, y) = w.find(control).unwrap();
+                if overlay == "standard-text-menu" {
+                    w.secondary_down(x, y);
+                    w.secondary_up(x, y);
+                } else {
+                    w.pointer_down(x, y);
+                    w.pointer_up(x, y);
+                }
+                w.frame(0.);
+            })
+            .unwrap();
+            rt.frame(0.);
+            assert_eq!(check(&mut rt, overlay), market);
+            native_close(&mut rt, &market);
+            rt.frame(0.);
+            assert_eq!(check(&mut rt, control), market);
+            rt.with_window(&market, |w| assert!(w.find(overlay).is_none()))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn text_menu_in_a_shared_editor_closes_before_the_draft() {
+        let mut rt = runtime(fixtures::mail_compose);
+        let card = check(&mut rt, "mail-card");
+        rt.with_window(&card, |w| {
+            w.window_focus(true);
+            let (x, y) = w.find("mail-draft-subject-fixture-mail").unwrap();
+            w.secondary_down(x, y);
+            w.secondary_up(x, y);
+            w.frame(0.);
+        })
+        .unwrap();
+        rt.frame(0.);
+        assert_eq!(check(&mut rt, "standard-text-menu"), card);
+        native_close(&mut rt, &card);
+        rt.frame(0.);
+        assert!(!context_menu::is_standard_open(&rt.state));
+        assert_eq!(check(&mut rt, "mail-draft-subject-fixture-mail"), card);
+    }
+
+    #[test]
+    fn closing_a_window_dismisses_its_innermost_dialog_first() {
+        for native in [true, false] {
+            for (setup, reader, dialog) in [
+                (
+                    fixtures::notion_page_delete as fn(&mut State),
+                    "notion-card",
+                    "notion-delete",
+                ),
+                (
+                    |s| {
+                        fixtures::mail_letter(s);
+                        let scope = s.mail.scope().unwrap();
+                        s.mail.confirmation =
+                            Some(crate::mail_operations::Confirmation::MakeBot(scope));
+                    },
+                    "mail-card",
+                    "mail-confirmation",
+                ),
+                (
+                    |s| {
+                        fixtures::space_page(s, false);
+                        s.space.deleting = Some(serde_json::json!({"path": "docs"}));
+                    },
+                    "space-card-body",
+                    "space-delete",
+                ),
+            ] {
+                let mut rt = runtime(setup);
+                let parent = check(&mut rt, reader);
+                assert_eq!(check(&mut rt, dialog), parent);
+                if native {
+                    native_close(&mut rt, &parent);
+                } else {
+                    rt.with_window(&parent, escape).unwrap();
+                }
+                rt.frame(0.);
+                assert_eq!(check(&mut rt, reader), parent, "{dialog}, native={native}");
+                rt.with_window(&parent, |w| assert!(w.find(dialog).is_none()))
+                    .unwrap();
+                native_close(&mut rt, &parent);
+                rt.frame(0.);
+                assert!(rt.shared_window_keys().is_empty(), "{reader}");
+            }
+        }
+    }
+
+    #[test]
+    fn closing_an_obscured_parent_cannot_orphan_its_child() {
+        let mut rt = runtime(fixtures::github_connector);
+        let market = check(&mut rt, "market-sheet");
+        rt.with_window(&market, |w| {
+            w.update(|s, _| s.open_search());
+            w.frame(0.);
+        })
+        .unwrap();
+        rt.frame(0.);
+        let child = check(&mut rt, "search-modal");
+        rt.with_window(&market, |w| {
+            w.frame(0.);
+            let (x, y) = w.find("stage-close").expect("parent close control");
+            w.pointer_down(x, y);
+            w.pointer_up(x, y);
+            w.frame(0.);
+            assert!(w.state.stage.open.is_some());
+        })
+        .unwrap();
+        native_close(&mut rt, &market);
+        rt.frame(0.);
+        assert_eq!(check(&mut rt, "search-modal"), child);
+        assert!(rt.state.popouts.has_stage());
+        native_close(&mut rt, &child);
+        rt.frame(0.);
+        assert_eq!(check(&mut rt, "market-sheet"), market);
+    }
+
+    #[test]
+    fn a_failed_card_retries_from_its_widget_without_resetting_the_editor() {
+        let mut rt = runtime(fixtures::mail_inbox);
+        let id = "fixture-mail";
+        rt.update(|s, tx| island_dock::fixture_detach(s, id, tx));
+        rt.frame(0.);
+        let widget = island_dock::menu_window(&rt.state, id).unwrap().to_owned();
+        let click = |rt: &mut Runtime<State>, button: &str| {
+            rt.with_window(&widget, |w| {
+                w.frame(0.);
+                w.settle_all();
+                w.frame(0.);
+                let (x, y) = w.find(button).expect(button);
+                w.pointer_down(x, y);
+                w.pointer_up(x, y);
+                w.frame(0.);
+            })
+            .unwrap();
+            rt.frame(0.);
+        };
+        click(&mut rt, "mail-write");
+        rt.state.mail.compose_mut().unwrap().subject.text = "Keep this draft".into();
+        // Ask a retired host to open the editor. This returns a real failed handle;
+        // closing a headless window normally only removes it from the window list.
+        let size = (400., 500.);
+        let app = App::new(AppSpec::new("Retired", size, State::default, view));
+        let retired = app.handle();
+        drop(app.headless_runtime(size, Env::new(false, 1.)));
+        let host = rt.state.popouts.panel.as_mut().unwrap();
+        let key = host.window.key().to_owned();
+        host.window.close();
+        host.window =
+            retired.open_shared_window(shared_window(key.clone(), "Editor".into(), size, view));
+        assert!(host.window.is_closed() && host.window.failure().is_some());
+        rt.frame(0.);
+        assert!(rt.find("mail-card").is_none());
+        assert!(rt.state.popouts.panel().is_none());
+        click(&mut rt, "card-retry");
+        let next = check(&mut rt, "mail-draft-subject-fixture-mail");
+        assert_ne!(next, key);
+        assert_eq!(rt.state.popouts.child(Some(&widget)).unwrap().key(), next);
+        assert_eq!(
+            rt.state.mail.compose().unwrap().subject.text,
+            "Keep this draft"
+        );
+    }
+
+    #[test]
+    fn a_widget_link_has_a_visible_cancel_path_without_a_main_window() {
+        let mut rt = runtime(fixtures::github_widget);
+        let id = "fixture-github";
+        rt.update(|s, tx| island_dock::fixture_detach(s, id, tx));
+        rt.frame(0.);
+        let widget = island_dock::menu_window(&rt.state, id).unwrap().to_owned();
+        rt.with_window(&widget, |w| {
+            w.update(|s, _| {
+                s.island_dock.feedback.entry(id.into()).or_default().link =
+                    Some("https://example.org/".into());
+            });
+            w.frame(0.);
+        })
+        .unwrap();
+        let window = check(&mut rt, "content-link-cancel");
+        assert_eq!(rt.state.popouts.child(Some(&widget)).unwrap().key(), window);
+        native_close(&mut rt, &window);
+        rt.with_window(&widget, |w| w.frame(0.)).unwrap();
+        assert_eq!(rt.shared_window_keys(), [widget.as_str()]);
+        assert!(super::super::content::pending_link(&rt.state).is_none());
     }
 
     #[test]
@@ -679,7 +1154,7 @@ mod tests {
         ] {
             let mut rt = runtime(setup);
             let key = check(&mut rt, element);
-            rt.request_close_window(&key);
+            native_close(&mut rt, &key);
             rt.frame(0.);
             assert!(rt.shared_window_keys().is_empty(), "{element}");
             assert!(prompt(&rt.state).is_none());

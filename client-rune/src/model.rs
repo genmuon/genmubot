@@ -1486,7 +1486,7 @@ pub struct State {
     pub tab_hover: Option<(String, String)>,
     /// An icon key's name, said at the finger that rested on it: the words, where in window
     /// points, and until when (`view::key_name`). A phone has no hover to read it from.
-    pub(crate) key_name: Option<(String, [f32; 2], std::time::Instant)>,
+    pub(crate) key_name: Option<(String, [f32; 2], std::time::Instant, Option<String>)>,
     pub(crate) message_menu: Option<MessageMenu>,
     pub panel_data: Value,
     pub panel_cache: PanelCache,

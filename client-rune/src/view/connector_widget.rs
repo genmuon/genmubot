@@ -1239,11 +1239,14 @@ fn menu_kind(s: &State) -> &'static str {
 }
 
 /// The GitHub widget's key: the island it belongs to, where the repository menu hangs.
-pub(super) fn menu_anchor(s: &State) -> Option<String> {
+pub(super) fn menu_widget(s: &State) -> Option<&str> {
     let kind = menu_kind(s);
     let widget = s.islands.iter().find(|item| item["kind"] == kind)?;
-    let id = widget["id"].as_str()?;
-    Some(format!("island-repositories-{id}"))
+    widget["id"].as_str()
+}
+
+pub(super) fn menu_anchor(s: &State) -> Option<String> {
+    menu_widget(s).map(|id| format!("island-repositories-{id}"))
 }
 
 /// The header key that opens the repository choices.

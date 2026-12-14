@@ -535,9 +535,7 @@ pub fn pick_folder(
 ) {
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     if !s.fixture && s.file_picker.is_none() {
-        let future = rfd::AsyncFileDialog::new()
-            .set_title(tr(title))
-            .pick_folder();
+        let future = super::file_dialog(s, tx, |picker| picker.set_title(tr(title)).pick_folder());
         crate::view::composer_attachments::native_picker(
             s,
             tx,

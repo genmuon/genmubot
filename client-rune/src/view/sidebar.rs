@@ -696,7 +696,7 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
         );
     }
     let bot_panel = bot_panel.children(guest_banner(s, k)).child(contacts);
-    let bot_panel = if narrow || desktop {
+    let bot_panel = if narrow {
         bot_panel
     } else {
         crate::theme::surface(bot_panel, s, k, 1)

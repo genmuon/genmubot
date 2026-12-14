@@ -124,14 +124,24 @@ const NAME_SECONDS: f64 = 1.6;
 pub(super) fn say_name(e: El, name: String) -> El {
     e.on_secondary_press(move |s: &mut State, at, tx| {
         let wait = std::time::Duration::from_secs_f64(NAME_SECONDS);
-        s.key_name = Some((name.clone(), [at.x, at.y], std::time::Instant::now() + wait));
+        s.key_name = Some((
+            name.clone(),
+            [at.x, at.y],
+            std::time::Instant::now() + wait,
+            tx.window_key()
+                .filter(|key| *key != "main")
+                .map(str::to_owned),
+        ));
         tx.wake_after(wait);
     })
 }
 
 /// The bubble [`say_name`] asked for, above the finger and inside the window.
-pub(super) fn name_layer(s: &State, k: &Kit, window: [f32; 2]) -> Option<El> {
-    let (name, at, _) = s.key_name.as_ref()?;
+pub(super) fn name_layer(s: &State, k: &Kit, window: [f32; 2], key: Option<&str>) -> Option<El> {
+    let (name, at, _, owner) = s.key_name.as_ref()?;
+    if owner.as_deref() != key {
+        return None;
+    }
     let words = rune::text(name.clone())
         .font(crate::theme::font(k, 12.0, 500.0))
         .color(k.c.text_base);
@@ -332,7 +342,7 @@ mod tests {
                 .w_full()
                 .h_full()
                 .child(keys(s, cx))
-                .children(name_layer(s, &k, [400.0, 300.0]))
+                .children(name_layer(s, &k, [400.0, 300.0], None))
         }
         let mut rt = Runtime::new(
             State::default(),

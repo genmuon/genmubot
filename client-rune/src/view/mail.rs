@@ -1565,9 +1565,9 @@ fn pick_files(s: &mut State, tx: &mut rune::Tx) {
             return;
         }
         // rfd starts its sheet when the future is made: make it here, on the UI thread.
-        let future = rfd::AsyncFileDialog::new()
-            .set_title(tr("添加附件"))
-            .pick_files();
+        let future = super::file_dialog(s, tx, |picker| {
+            picker.set_title(tr("添加附件")).pick_files()
+        });
         let owner = s.mail.current.clone();
         super::composer_attachments::native_picker(
             s,
