@@ -379,11 +379,11 @@ fn swatches(s: &State, k: &Kit, slot: &'static str, compact: bool) -> El {
         choices = choices.child(swatch_state(swatch, k, side, current == colour, disabled));
     }
     let custom_key = format!("custom-{slot}");
-    let custom_colour =
-        hex(current).filter(|_| !palette.iter().any(|(colour, _)| *colour == current));
+    let selected = hex(current);
+    let custom_colour = selected.filter(|_| !palette.iter().any(|(colour, _)| *colour == current));
     if custom {
         let key = custom_key.clone();
-        let initial = if custom_colour.is_some() {
+        let initial = if selected.is_some() {
             current
         } else {
             FLOW_PALETTE[0].0
@@ -922,7 +922,12 @@ mod tests {
         rt.frame(0.0);
         tap(&mut rt, "swatch-flow-0-#4c93c9");
         tap(&mut rt, "swatch-flow-1-#c23b3b");
-        assert_eq!(rt.state.glass_colors, ["#4c93c9", "#c23b3b"]);
+        for (slot, colour) in [("flow-0", "#4c93c9"), ("flow-1", "#c23b3b")] {
+            tap(&mut rt, &format!("colour-picker-{slot}"));
+            assert_eq!(rt.state.edits[&format!("custom-{slot}")].text, colour);
+            tap(&mut rt, &format!("apply-custom-{slot}"));
+            assert_eq!(rt.state.glass_colors, ["#4c93c9", "#c23b3b"]);
+        }
         tap(&mut rt, "swatch-flow-0-#6e8a6a");
         assert_eq!(rt.state.glass_colors, ["#6e8a6a", "#c23b3b"]);
         tap(&mut rt, "swatch-flow-0-blank");
