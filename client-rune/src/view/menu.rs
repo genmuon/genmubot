@@ -83,6 +83,17 @@ impl<S: 'static> Menu<S> {
         self
     }
 
+    pub(super) fn compact(mut self) -> Self {
+        self.row = 24.0;
+        self.gap = 0.0;
+        self
+    }
+
+    /// A virtual set of choices uses the same height and gap as individual items.
+    pub(super) fn row_metrics(&self) -> (f32, f32) {
+        (self.row, self.gap)
+    }
+
     /// The last item is a SubMenu's row: the pointer arriving on it opens the submenu with
     /// `open`, and resting on any other row for 200ms closes it with `close`, so a diagonal
     /// stroke across the rows to the submenu does not lose it (as on a Mac).
@@ -352,11 +363,7 @@ impl<S: 'static> Menu<S> {
                     );
                     let line = line.min_h(height);
                     if disabled {
-                        // Menu.css: no hover and no press on a disabled row.
-                        line.disabled(true)
-                            .hover(Color::TRANSPARENT)
-                            .press(Color::TRANSPARENT)
-                            .opacity(0.45)
+                        disabled_line(line)
                     } else {
                         let line = match (opens, &linger) {
                             (Some(open), _) => line.on_hover_change(move |s: &mut S, inside, _| {
@@ -389,6 +396,13 @@ impl<S: 'static> Menu<S> {
         }
         list
     }
+}
+
+pub(super) fn disabled_line(line: El) -> El {
+    line.disabled(true)
+        .hover(Color::TRANSPARENT)
+        .press(Color::TRANSPARENT)
+        .opacity(0.45)
 }
 
 fn item_height(row: f32, detail: &Option<String>) -> f32 {

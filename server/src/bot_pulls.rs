@@ -119,19 +119,30 @@ pub fn tracked_for_pull(
     repo: &str,
     number: u64,
 ) -> rusqlite::Result<Vec<TrackedPull>> {
-    if !crate::schema::table_exists(c, "bot_tracked_pulls")? {
+    tracked_for_pulls(c, repo, &[number])
+}
+
+pub(crate) fn tracked_for_pulls(
+    c: &Connection,
+    repo: &str,
+    numbers: &[u64],
+) -> rusqlite::Result<Vec<TrackedPull>> {
+    if numbers.is_empty() || !crate::schema::table_exists(c, "bot_tracked_pulls")? {
         return Ok(Vec::new());
     }
-    let mut stmt = c.prepare(&format!(
+    let mut stmt = c.prepare_cached(&format!(
         "{TRACKED_PULL_SELECT}
          WHERE p.repo = ?1 COLLATE NOCASE
-           AND p.number = ?2
+           AND p.number IN (SELECT value FROM json_each(?2))
            AND m.deleted_at IS NULL
            AND (p.thread_id = '' OR NOT EXISTS(SELECT 1 FROM closed_bot_threads cb WHERE cb.thread_id = p.thread_id))
          ORDER BY p.updated_at DESC, p.bot_id ASC"
     ))?;
     let rows = stmt
-        .query_map(params![repo, number as i64], tracked_row)?
+        .query_map(
+            params![repo, serde_json::to_string(numbers).expect("PR numbers")],
+            tracked_row,
+        )?
         .collect();
     rows
 }

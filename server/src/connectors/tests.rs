@@ -2042,7 +2042,7 @@ async fn a_changed_personal_github_grant_cannot_mix_installation_lists() {
     signed_in(&hub, "github");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     *hub.test_base.lock().unwrap() = Some(format!("http://{}", listener.local_addr().unwrap()));
-    let directory = hub.github_project_repositories(&a);
+    let directory = hub.github_widget_directory(&a);
     let switch = async {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut bytes = [0; 8192];
@@ -2053,6 +2053,25 @@ async fn a_changed_personal_github_grant_cannot_mix_installation_lists() {
                 e.fields.insert("access_token".into(), "replacement".into());
             })
             .unwrap();
+        // The new connection must finish independently while the first is still pending.
+        let mut requests = mock(
+            &hub,
+            vec![("200 OK", r#"{"total_count":0,"installations":[]}"#.into())],
+        )
+        .await;
+        let fresh = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            hub.github_widget_directory(&a),
+        )
+        .await
+        .expect("the new connection waited on the old one")
+        .unwrap();
+        assert!(fresh.names.is_empty());
+        assert!(requests
+            .recv()
+            .await
+            .unwrap()
+            .starts_with("GET /user/installations?"));
         let body = r#"{"total_count":1,"installations":[{"id":19}]}"#;
         let response = format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -2061,7 +2080,7 @@ async fn a_changed_personal_github_grant_cannot_mix_installation_lists() {
         stream.write_all(response.as_bytes()).await.unwrap();
     };
     let (result, ()) = tokio::join!(directory, switch);
-    assert_eq!(result.unwrap_err(), "授权会话已经改变。");
+    assert_eq!(result.err().as_deref(), Some("授权会话已经改变。"));
 }
 
 #[tokio::test]

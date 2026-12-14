@@ -7,6 +7,7 @@ use super::*;
 use genmubot_client_core::i18n::t_server;
 use serde_json::json;
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(crate) mod calendar;
@@ -138,6 +139,7 @@ pub(crate) struct WidgetState {
     /// Live PR filter search box per scope (personal = 0, team = 1).
     pr_query: [rune::TextEdit; 2],
     pr_cards: [std::cell::RefCell<Option<PrCards>>; 2],
+    repo_names: [std::cell::RefCell<Option<RepoNames>>; 2],
     /// Live filter inside the GitHub repository picker menu.
     pub(super) repo_query: rune::TextEdit,
     /// The kind just asked for, shown once its widget is in the list.
@@ -168,6 +170,11 @@ pub(crate) struct WidgetState {
     synced_at: [[Option<String>; 2]; 3],
     /// Error from the latest background poll while cached data stays visible, per `(app, slot)`.
     stale_error: [[Option<Value>; 2]; 3],
+}
+
+struct RepoNames {
+    revision: u64,
+    sorted: Arc<[String]>,
 }
 
 struct PrCards {
@@ -370,7 +377,7 @@ pub(super) fn add(s: &mut State, kind: &str) {
 }
 
 /// The authorized choices in the order they were saved.
-fn chosen(s: &State, kind: &str, names: &[&str]) -> Vec<String> {
+fn chosen(s: &State, kind: &str, names: &[String]) -> Vec<String> {
     if team(kind) {
         return s
             .panel_cache
@@ -379,36 +386,45 @@ fn chosen(s: &State, kind: &str, names: &[&str]) -> Vec<String> {
             .unwrap_or_default()
             .iter()
             .filter_map(|repo| names.iter().find(|name| name.eq_ignore_ascii_case(repo)))
-            .map(|name| (*name).to_owned())
+            .cloned()
             .collect();
     }
     s.repositories
         .chosen
         .iter()
-        .filter(|repo| names.iter().any(|name| name == *repo))
+        .filter(|repo| names.binary_search(repo).is_ok())
         .cloned()
         .collect()
 }
 
-fn repository_names(list: &Value) -> impl Iterator<Item = &str> {
-    list.as_array()
-        .into_iter()
-        .flatten()
+// Read and validate the directory once per reply, not once per frame, picker and feed.
+fn repositories(s: &State, kind: &str) -> Arc<[String]> {
+    let path = at(kind, REPOS);
+    let mut cache = s.connector_widgets.repo_names[slot(kind)].borrow_mut();
+    let Some(list) = s.panel_cache.get(&path).and_then(Value::as_array) else {
+        *cache = None;
+        return Arc::default();
+    };
+    let revision = s.panel_cache.revision(&path);
+    if let Some(names) = &*cache
+        && names.revision == revision
+    {
+        return names.sorted.clone();
+    }
+    let mut names: Vec<_> = list
+        .iter()
         .filter_map(|row| row["name"].as_str())
         .filter(|name| super::repositories::valid_repo(name))
-}
-
-// Only the picker and Bot settings need a sorted list.
-fn repositories<'a>(s: &'a State, kind: &str) -> Vec<&'a str> {
-    let mut names: Vec<_> = s
-        .panel_cache
-        .get(&at(kind, REPOS))
-        .into_iter()
-        .flat_map(repository_names)
+        .map(str::to_owned)
         .collect();
     names.sort_unstable();
     names.dedup();
-    names
+    let sorted = Arc::from(names);
+    *cache = Some(RepoNames {
+        revision,
+        sorted: Arc::clone(&sorted),
+    });
+    sorted
 }
 
 /// The repositories the owner's GitHub (or the team's) reaches, for a Bot's Repositories list;
@@ -418,27 +434,15 @@ pub(crate) fn bot_repositories(s: &State, team: bool) -> Option<Result<Vec<Strin
     let reply = s.panel_cache.get(&at(kind, REPOS))?;
     Some(match reply["error"].as_str() {
         Some(error) => Err(error.to_owned()),
-        None => Ok(repositories(s, kind)
-            .into_iter()
-            .map(str::to_owned)
-            .collect()),
+        None => Ok(repositories(s, kind).to_vec()),
     })
 }
 
 /// Asks for that list unless it is here or on its way; a failed one is asked for again.
 pub(crate) fn read_bot_repositories(s: &mut State, team: bool) {
     let path = at(if team { "team-github" } else { "github" }, REPOS);
-    if s.panel_cache
-        .get(&path)
-        .is_some_and(|reply| reply["error"].is_string())
-    {
-        s.panel_cache.remove(&path);
-    }
-    if s.ready
-        && !s.panel_cache.contains_key(&path)
-        && s.connector_widgets.reading.insert(path.clone())
-    {
-        s.dispatch(Action::ReadPanel(path));
+    if s.panel_cache.get(&path).is_none_or(|list| !list.is_array()) {
+        reload(s, path);
     }
 }
 
@@ -448,8 +452,8 @@ pub(super) fn updates_path(s: &State, kind: &str) -> Option<String> {
     }
     // Before the repository list is back the PRs are asked for the last choice at once, not
     // after it: the server checks the grant either way.
-    if let Some(list) = s.panel_cache.get(REPOS) {
-        let picked = chosen(s, kind, &repository_names(list).collect::<Vec<_>>());
+    if s.panel_cache.contains_key(REPOS) {
+        let picked = chosen(s, kind, &repositories(s, kind));
         personal_updates_path(s, &picked)
     } else {
         personal_updates_path(s, &s.repositories.chosen)
@@ -500,7 +504,17 @@ fn notion_path(s: &State, kind: &str) -> String {
 
 fn paths(s: &State, kind: &str) -> Vec<String> {
     if kind == "team-github" {
-        return vec![TEAM_FEED.into()];
+        let mut paths = vec![TEAM_FEED.into()];
+        // Only administrators have a picker. Start its directory with the feed so both
+        // can use the same live lookup, even when the menu is opened later.
+        if s.hooks.session().is_team_admin(s)
+            && s.islands
+                .iter()
+                .any(|item| item["kind"] == kind && !read_only(item))
+        {
+            paths.push(at(kind, REPOS));
+        }
+        return paths;
     }
     match app(kind) {
         "github" => std::iter::once(at(kind, REPOS))
@@ -538,6 +552,11 @@ pub(crate) fn trim_for_background(s: &mut State) {
         .flat_map(|kind| paths(s, kind))
         .collect();
     s.panel_cache.trim_for_background(&keep);
+    for (idx, kind) in ["github", "team-github"].into_iter().enumerate() {
+        if !s.panel_cache.contains_key(&at(kind, REPOS)) {
+            s.connector_widgets.repo_names[idx].take();
+        }
+    }
     for cards in &mut s.connector_widgets.pr_cards {
         cards.get_mut().take_if(|c| !keep.contains(&c.path));
     }
@@ -657,9 +676,12 @@ pub(crate) fn answer(s: &mut State, path: String, reply: Result<Value, String>) 
         }
         obj
     });
-    // A read again in the background keeps what is shown when it fails; the refresh key does not.
+    // A failed background read can keep its rows. A directory or a denied GitHub
+    // read must supersede the old result even if the refresh started in place.
     if !is_ok
         && !cache_path.starts_with(TEAM_FEED)
+        && base != REPOS
+        && !(app_i == Some(APP_GITHUB) && matches!(error_status, Some(401 | 403)))
         && s.panel_cache
             .get(&cache_path)
             .is_some_and(|old| old["error"].is_null())
@@ -703,8 +725,16 @@ pub(crate) fn answer(s: &mut State, path: String, reply: Result<Value, String>) 
         });
     }
     let is_pull_detail = pull::reads(&cache_path);
+    let new_directory = cache_path == REPOS && value.is_array();
     s.panel_cache.insert(cache_path, value);
-    if is_pull_detail && s.panel.as_deref() == Some(pull::CARD) {
+    if new_directory {
+        // A selection may have lost access while the previous PR request was in flight.
+        let current = updates_path(s, "github");
+        discard_paths(s, |path| {
+            path.starts_with("/project-updates?") && Some(path) != current.as_deref()
+        });
+        read(s);
+    } else if is_pull_detail && s.panel.as_deref() == Some(pull::CARD) {
         read(s);
     }
 }
@@ -749,6 +779,7 @@ pub(crate) fn replace_islands(s: &mut State, islands: Vec<Value>) {
     if team_item(&s.islands) != team_item(&islands) {
         close_team_pull(s);
         s.connector_widgets.pr_cards[slot("team-github")].take();
+        s.connector_widgets.repo_names[slot("team-github")].take();
         if s.panel.as_deref() == Some(TEAM_MENU) {
             s.panel = None;
         }
@@ -912,8 +943,30 @@ fn refresh(s: &mut State, kind: &str) {
     read(s);
 }
 
-/// Explicit user refresh: for Notion, sets `&fresh=1` once to bypass the server's 60s cache.
+/// One in-place reload per path. Keep successful content usable while waiting.
+fn reload(s: &mut State, path: String) {
+    if s.panel_cache
+        .get(&path)
+        .is_some_and(|v| v["error"].is_string())
+    {
+        s.panel_cache.remove(&path);
+    }
+    if s.ready && s.connector_widgets.reading.insert(path.clone()) {
+        s.dispatch(Action::ReadPanel(path));
+    }
+}
+
 fn manual_refresh(s: &mut State, kind: &str) {
+    if app(kind) == "github" {
+        let idx = slot(kind);
+        s.dev_overview[idx].fetched_at = None;
+        s.connector_widgets.stale_error[APP_GITHUB][idx] = None;
+        for path in paths(s, kind) {
+            reload(s, path);
+        }
+        read(s);
+        return;
+    }
     if app(kind) == "notion" {
         s.connector_widgets.notion_fresh[slot(kind)] = true;
     }
@@ -1228,11 +1281,7 @@ pub(super) fn repositories_key(s: &State, k: &Kit, id: &str, kind: &'static str)
         &icons::LIST_CHECKS,
         super::widget::header_key_size(s),
         k,
-        !s.ready
-            || (!team(kind)
-                && s.panel_cache
-                    .get(REPOS)
-                    .is_none_or(|list| repository_names(list).next().is_none())),
+        !s.ready,
         move |s: &mut State| open_menu(s, kind),
     )
 }
@@ -1247,33 +1296,38 @@ fn open_menu(s: &mut State, kind: &str) {
     s.connector_widgets.repo_query = rune::TextEdit::new("");
     s.panel = Some(if team(kind) { TEAM_MENU } else { MENU }.into());
     if team(kind) {
-        // Refresh in place without evicting valid cached repos/settings so the menu stays populated.
-        for path in [TEAM_SETTINGS.to_owned(), at(kind, REPOS)] {
-            if s.panel_cache
-                .get(&path)
-                .is_some_and(|v| v["error"].is_string())
-            {
-                s.panel_cache.remove(&path);
-            }
-            if s.ready && s.connector_widgets.reading.insert(path.clone()) {
-                s.dispatch(Action::ReadPanel(path));
-            }
-        }
+        reload(s, TEAM_SETTINGS.to_owned());
+        reload(s, at(kind, REPOS));
+    } else {
+        read_bot_repositories(s, false);
     }
 }
 
-/// Every authorized repository, the chosen ones ticked. It stays open while the owner ticks, up
-/// to four; a press outside closes it.
+/// Every authorized repository, the chosen ones ticked. A press outside closes the picker.
 pub(super) fn menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
     let kind = menu_kind(s);
     if team(kind) && !s.hooks.session().is_team_admin(s) {
         return None;
     }
     let names = repositories(s, kind);
+    // Keep the picker steady while filtering or selecting. Reserve room for the checkmark
+    // and measure one candidate, even for a directory with thousands of entries.
+    let narrow = super::island_dock::narrow(s);
+    let width = if narrow {
+        (super::island_dock::window_width(s) - 16.0).max(156.0)
+    } else {
+        let longest = names.iter().max_by_key(|name| name.len());
+        let label = longest.map_or(0.0, |name| {
+            rune::text::measure(name, &[], font(k, 13.0, 500.0), None).0
+        });
+        (label + 48.0).ceil().clamp(208.0, 320.0)
+    };
+    let row_width = width - 8.0;
+    let inner = row_width - 16.0;
+    let mut list = super::menu::Menu::new(width).compact().sheet(narrow);
     if names.is_empty() {
         let repos_path = at(kind, REPOS);
         let face = font(k, 12.0, 400.0);
-        let mut list = super::menu::Menu::new(320.0);
         if let Some(error) = s
             .panel_cache
             .get(&repos_path)
@@ -1289,9 +1343,10 @@ pub(super) fn menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
             })
         {
             let msg = t_server(error);
-            let (_, h) = rune::text::measure(&msg, &[], face, Some(296.0));
+            let (_, h) = rune::text::measure(&msg, &[], face, Some(inner));
             list = list.raw(
                 col()
+                    .key("github-repos-failed")
                     .w_full()
                     .px(8.0)
                     .py(6.0)
@@ -1309,7 +1364,7 @@ pub(super) fn menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
                         !s.ready,
                         move |s| open_menu(s, kind),
                     ))),
-                312.0,
+                row_width,
                 h + 44.0,
             );
         } else if s.panel_cache.contains_key(&repos_path) {
@@ -1318,20 +1373,22 @@ pub(super) fn menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
             } else {
                 tr("无法读取仓库。")
             };
-            let (_, h) = rune::text::measure(&msg, &[], face, Some(296.0));
+            let (_, h) = rune::text::measure(&msg, &[], face, Some(inner));
             list = list.raw(
                 row()
+                    .key("github-repos-empty")
                     .w_full()
                     .px(8.0)
                     .py(6.0)
                     .center_y()
                     .child(text(msg).font(face).color(k.c.text_muted).wrap_anywhere()),
-                312.0,
+                row_width,
                 h + 12.0,
             );
         } else {
             list = list.raw(
                 row()
+                    .key("github-repos-loading")
                     .w_full()
                     .px(8.0)
                     .py(6.0)
@@ -1339,7 +1396,7 @@ pub(super) fn menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
                     .center_y()
                     .child(super::parts::spinner(k, 14.0))
                     .child(text(tr("正在读取")).font(face).color(k.c.text_muted)),
-                312.0,
+                row_width,
                 32.0,
             );
         }
@@ -1351,7 +1408,6 @@ pub(super) fn menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
         &[&picked.len().to_string(), &LIMIT.to_string()],
     );
     let face = font(k, 12.0, 500.0);
-    let (width, _) = rune::text::measure(&count, &[], face, None);
     let shown = s
         .repositories
         .pr_preview
@@ -1374,7 +1430,7 @@ pub(super) fn menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
         min: 1.0,
         max: f32::from(PULLS),
         step: 1.0,
-        width: 296.0,
+        width: inner,
         value_text: shown.to_string(),
         ticks: Some(10.0),
         disabled: !s.ready || s.busy || (team(kind) && !team_settings_ready(s)),
@@ -1393,49 +1449,59 @@ pub(super) fn menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
             }
         },
     );
-    let mut list = super::menu::Menu::new(320.0)
+    list = list
         .raw(
             col()
+                .key("github-repos-settings")
                 .w_full()
                 .px(8.0)
-                .pt(4.0)
-                .gap(4.0)
                 .child(super::panels::heading(
                     k,
                     "每个仓库的 PR",
                     Some(shown.to_string()),
                 ))
                 .child(slider),
-            312.0,
-            60.0,
+            row_width,
+            48.0,
         )
-        .sep()
         .raw(
             row()
+                .key("github-repos-count")
+                .w_full()
                 .px(8.0)
                 .center_y()
-                .child(text(count).font(face).color(k.c.text_muted).max_lines(1)),
-            width + 16.0,
-            24.0,
+                .gap(8.0)
+                .child(text(count).font(face).color(k.c.text_muted).max_lines(1))
+                .child(el().grow(1.0).h(1.0).fill(crate::theme::separator(k))),
+            row_width,
+            20.0,
         );
     if names.len() > 6 {
         list = list.raw(
-            row().w_full().px(4.0).py(2.0).child(
-                crate::theme::search(
-                    k,
-                    TextInput::new(&s.connector_widgets.repo_query)
-                        .label(tr("搜索仓库"))
-                        .placeholder(tr("搜索仓库"))
-                        .on_edit(|s: &mut State| &mut s.connector_widgets.repo_query)
-                        .on_key(|s: &mut State, event, _| {
-                            crate::theme::escape_clears(&mut s.connector_widgets.repo_query, event)
-                        }),
-                    s.connector_widgets.repo_query.focused,
-                )
-                .key("github-repo-menu-search")
-                .w_full(),
-            ),
-            312.0,
+            row()
+                .key("github-repos-filter")
+                .w_full()
+                .px(4.0)
+                .py(2.0)
+                .child(
+                    crate::theme::search(
+                        k,
+                        TextInput::new(&s.connector_widgets.repo_query)
+                            .label(tr("搜索仓库"))
+                            .placeholder(tr("搜索仓库"))
+                            .on_edit(|s: &mut State| &mut s.connector_widgets.repo_query)
+                            .on_key(|s: &mut State, event, _| {
+                                crate::theme::escape_clears(
+                                    &mut s.connector_widgets.repo_query,
+                                    event,
+                                )
+                            }),
+                        s.connector_widgets.repo_query.focused,
+                    )
+                    .key("github-repo-menu-search")
+                    .w_full(),
+                ),
+            row_width,
             36.0,
         );
     }
@@ -1445,33 +1511,78 @@ pub(super) fn menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
         .text
         .trim()
         .to_ascii_lowercase();
-    let mut matched = 0;
-    for name in names {
-        if !query.is_empty() && !name.to_ascii_lowercase().contains(&query) {
-            continue;
-        }
-        matched += 1;
-        let checked = picked.iter().any(|repo| repo == name);
-        let repo = name.to_owned();
-        list = list
-            .item(format!("repository-{name}"), name, move |s| {
-                toggle(s, kind, &repo)
-            })
-            .checked(checked)
-            .disabled(
-                (!checked && picked.len() >= LIMIT)
-                    || (team(kind) && (s.busy || !team_settings_ready(s))),
-            );
-    }
-    if matched == 0 {
+    let names = if query.is_empty() {
+        names
+    } else {
+        names
+            .iter()
+            .filter(|name| name.to_ascii_lowercase().contains(&query))
+            .cloned()
+            .collect()
+    };
+    let pending = team(kind) && (s.busy || !team_settings_ready(s));
+    let selection = move |name: &String| {
+        let checked = picked.contains(name);
+        (checked, pending || (!checked && picked.len() >= LIMIT))
+    };
+    if names.len() > 32 {
+        let (row_height, gap) = list.row_metrics();
+        let kit = k.clone();
+        let keys = names.clone();
+        let height = (row_height + gap) * names.len() as f32 - gap;
+        let rows = super::virtual_column()
+            .key("github-repository-list")
+            .w_full()
+            .gap(gap)
+            .virtual_rows(
+                names.len(),
+                row_height,
+                move |_: &State, i| format!("repository-{}", keys[i]).into(),
+                move |_: &State, i| {
+                    let name = &names[i];
+                    let (checked, disabled) = selection(name);
+                    let line = super::menu::line(
+                        &kit,
+                        format!("repository-{name}"),
+                        name.clone(),
+                        None,
+                        None,
+                        false,
+                        Some(checked),
+                        false,
+                    )
+                    .min_h(row_height);
+                    if disabled {
+                        super::menu::disabled_line(line)
+                    } else {
+                        let repo = name.clone();
+                        line.on_press(move |s: &mut State| toggle(s, kind, &repo))
+                    }
+                },
+            )
+            .virtual_rows_version((kind, s.panel_cache.revision(&at(kind, REPOS)), &query));
+        list = list.raw(rows, row_width, height);
+    } else if names.is_empty() {
         list = list.raw(
             row()
+                .key("github-repos-no-match")
                 .px(8.0)
                 .center_y()
                 .child(text(tr("没有找到")).font(face).color(k.c.text_muted)),
-            312.0,
-            28.0,
+            row_width,
+            24.0,
         );
+    } else {
+        for name in names.iter() {
+            let (checked, disabled) = selection(name);
+            let repo = name.clone();
+            list = list
+                .item(format!("repository-{name}"), name, move |s| {
+                    toggle(s, kind, &repo)
+                })
+                .checked(checked)
+                .disabled(disabled);
+        }
     }
     Some(list)
 }
@@ -1547,7 +1658,10 @@ fn pr_filter_chips(s: &State, k: &Kit, id: &str, kind: &'static str) -> El {
             move |s: &mut State| s.connector_widgets.pr_filter[slot] = filter,
         ));
     }
-    row().w_full().child(strip.shrink().min_w(0.0).scroll_x())
+    row()
+        .key("github-pr-filter-row")
+        .w_full()
+        .child(strip.shrink().min_w(0.0).scroll_x())
 }
 
 fn dev_overview_status_dot(k: &Kit, status: &str) -> Color {
@@ -1819,22 +1933,27 @@ fn pr_search_box(s: &State, k: &Kit, kind: &'static str) -> El {
     let tail = if team(kind) { "-team" } else { "" };
     let edit = &s.connector_widgets.pr_query[idx];
     let has_text = !edit.text.is_empty();
-    let mut bar = row().w_full().gap(4.0).center_y().child(
-        crate::theme::search(
-            k,
-            TextInput::new(edit)
-                .label(tr("搜索 PR"))
-                .placeholder(tr("搜索 PR 标题、编号或作者"))
-                .on_edit(move |s: &mut State| &mut s.connector_widgets.pr_query[idx])
-                .on_key(move |s: &mut State, event, _| {
-                    crate::theme::escape_clears(&mut s.connector_widgets.pr_query[idx], event)
-                }),
-            edit.focused,
-        )
-        .key(format!("github-pr-search{tail}"))
-        .grow(1.0)
-        .min_w(0.0),
-    );
+    let mut bar = row()
+        .key("github-pr-search-row")
+        .w_full()
+        .gap(4.0)
+        .center_y()
+        .child(
+            crate::theme::search(
+                k,
+                TextInput::new(edit)
+                    .label(tr("搜索 PR"))
+                    .placeholder(tr("搜索 PR 标题、编号或作者"))
+                    .on_edit(move |s: &mut State| &mut s.connector_widgets.pr_query[idx])
+                    .on_key(move |s: &mut State, event, _| {
+                        crate::theme::escape_clears(&mut s.connector_widgets.pr_query[idx], event)
+                    }),
+                edit.focused,
+            )
+            .key(format!("github-pr-search{tail}"))
+            .grow(1.0)
+            .min_w(0.0),
+        );
     if has_text {
         bar = bar.child(icon_button(
             format!("github-pr-search-clear{tail}"),
@@ -1906,7 +2025,7 @@ fn github(s: &State, k: &Kit, id: &str, kind: &'static str) -> El {
         if !list.is_array() {
             return page.child(notice::danger(k, tr("无法读取仓库。")));
         }
-        let names = repository_names(list).collect::<Vec<_>>();
+        let names = repositories(s, kind);
         if names.is_empty() {
             return page.child(parts(s, k, id, Vec::new(), "还没有已授权的 GitHub 仓库。"));
         }
@@ -2706,6 +2825,47 @@ mod tests {
             }
             render(&s, "Bulk edit");
         }
+    }
+
+    #[test]
+    fn a_new_directory_drops_revoked_feeds_and_their_late_replies() {
+        let mut s = State::default();
+        s.repositories.chosen = vec!["org/a".into(), "org/b".into()];
+        s.panel_cache
+            .insert(REPOS.into(), json!([{"name":"org/a"}, {"name":"org/b"}]));
+        let old = updates_path(&s, "github").unwrap();
+        s.panel_cache.insert(old.clone(), json!({"projects":[]}));
+        s.panel_cache
+            .insert(TEAM_FEED.into(), json!({"projects":[]}));
+        s.connector_widgets
+            .reading
+            .extend([old.clone(), REPOS.into()]);
+        answer(
+            &mut s,
+            REPOS.into(),
+            Ok(json!([{"name":"org/b"}, {"name":"org/c"}])),
+        );
+        assert_eq!(
+            updates_path(&s, "github").as_deref(),
+            Some("/project-updates?repos=org%2Fb")
+        );
+        assert!(!s.panel_cache.contains_key(&old));
+        answer(
+            &mut s,
+            old.clone(),
+            Ok(json!({"projects":[{"repo":"org/a"}]})),
+        );
+        assert!(!s.panel_cache.contains_key(&old));
+        assert!(s.panel_cache.contains_key(TEAM_FEED));
+        let path = updates_path(&s, "github").unwrap();
+        s.panel_cache.insert(path.clone(), json!({"projects":[]}));
+        s.connector_widgets.reading.insert(path.clone());
+        answer(
+            &mut s,
+            path.clone(),
+            Ok(json!({"_connector_error":true, "error":"Forbidden", "status":403})),
+        );
+        assert_eq!(s.panel_cache.get(&path).unwrap()["status"], 403);
     }
 
     #[test]

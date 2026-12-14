@@ -6,6 +6,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 pub(super) const RESPONSE_LIMIT: usize = 256 * 1024;
 pub(super) const MCP_LIMIT: usize = 4 * RESPONSE_LIMIT;
+const GITHUB_PAGE_SIZE: usize = 100;
 const TOOLS_SECONDS: u64 = 600;
 /// About 8k tokens of tool list; past it a Bot gets the short list.
 const TOOLS_FOR_BOT: usize = 32 * 1024;
@@ -689,6 +690,16 @@ impl Hub {
         repositories: &[&str],
         body: Value,
     ) -> Result<Value, String> {
+        self.github_graphql(a, repositories, body, None).await
+    }
+
+    pub(crate) async fn github_graphql(
+        &self,
+        a: &crate::App,
+        repositories: &[&str],
+        body: Value,
+        directory: Option<&GitHubDirectory>,
+    ) -> Result<Value, String> {
         self.request_scoped(
             a,
             &Request {
@@ -699,7 +710,10 @@ impl Hub {
                 body: Some(body),
             },
             Some(PROJECT_UPDATES_TIMEOUT),
-            Some(repositories),
+            Some(GitHubQuery {
+                repositories,
+                directory,
+            }),
         )
         .await
     }
@@ -709,7 +723,7 @@ impl Hub {
         a: &crate::App,
         request: &Request,
         timeout: Option<Duration>,
-        github_repositories: Option<&[&str]>,
+        github_query: Option<GitHubQuery<'_>>,
     ) -> Result<Value, String> {
         let c = self.connector(&request.connector)?;
         if c.auth == Auth::Mcp {
@@ -728,7 +742,7 @@ impl Hub {
             return self.onepassword(a, request).await;
         }
         let reply = self
-            .rest(a, c, request, timeout, github_repositories, RESPONSE_LIMIT)
+            .rest(a, c, request, timeout, github_query, RESPONSE_LIMIT)
             .await?;
         reply.view(request)
     }
@@ -827,7 +841,7 @@ impl Hub {
         c: &'static Connector,
         request: &Request,
         timeout: Option<Duration>,
-        github_repositories: Option<&[&str]>,
+        github_query: Option<GitHubQuery<'_>>,
         limit: usize,
     ) -> Result<Reply, String> {
         let team_github = c.auth == Auth::GitHub && a.hooks.policy().shared(a);
@@ -835,43 +849,37 @@ impl Hub {
         let installation = team_github
             .then(|| self.team_github_installation(&token))
             .transpose()?;
+        let directory = github_query.and_then(|query| query.directory);
+        if directory.is_some_and(|d| d.grant.token != token || d.grant.installation != installation)
+        {
+            return Err("GitHub 连接已切换，请重试。".into());
+        }
         let mut response = self
-            .rest_scoped(
-                c,
-                request,
-                &token,
-                timeout,
-                installation,
-                github_repositories,
-            )
+            .rest_scoped(c, request, &token, timeout, installation, github_query)
             .await?;
         // A 401 from the selected installation list or the actual request gets one refresh.
+        let expected_token = (team_github || directory.is_some()).then_some(token.as_str());
         if response
             .as_ref()
             .is_none_or(|response| response.status() == 401)
-            && self.expire(c, team_github.then_some(token.as_str()))
+            && self.expire(c, expected_token)
         {
-            token = self
-                .token_from(a, c, team_github.then_some(token.as_str()))
-                .await?;
+            token = self.token_from(a, c, expected_token).await?;
             response = self
-                .rest_scoped(
-                    c,
-                    request,
-                    &token,
-                    timeout,
-                    installation,
-                    github_repositories,
-                )
+                .rest_scoped(c, request, &token, timeout, installation, github_query)
                 .await?;
         }
         if response
             .as_ref()
             .is_none_or(|response| response.status() == 401)
         {
-            let expected = installation
-                .map(|id| self.team_github_entry(&token, id))
-                .transpose()?;
+            let expected = if let Some(id) = installation {
+                Some(self.team_github_entry(&token, id)?)
+            } else if directory.is_some() {
+                Some(self.github_grant(&token).ok_or("授权会话已经改变。")?)
+            } else {
+                None
+            };
             self.lost(
                 c,
                 &unauthorized(c),
@@ -882,6 +890,9 @@ impl Hub {
         let reply = Reply::read(response, limit, token, installation).await?;
         if let Some(id) = installation {
             self.team_github_entry(&reply.token, id)?;
+        } else if directory.is_some() {
+            self.github_grant(&reply.token)
+                .ok_or("授权会话已经改变。")?;
         }
         Ok(reply)
     }
@@ -893,7 +904,7 @@ impl Hub {
         token: &str,
         timeout: Option<Duration>,
         installation: Option<u64>,
-        github_repositories: Option<&[&str]>,
+        github_query: Option<GitHubQuery<'_>>,
     ) -> Result<Option<reqwest::Response>, String> {
         let Some(installation) = installation else {
             return self.rest_once(c, request, token, timeout).await.map(Some);
@@ -916,17 +927,34 @@ impl Hub {
         }
         let repo;
         let needed = if request.path == "/graphql" {
-            github_repositories.filter(|repos| !repos.is_empty())
+            github_query
+                .map(|query| query.repositories)
+                .filter(|repos| !repos.is_empty())
         } else {
             repo = [github_rest_repository(request).unwrap_or_default()];
             (!repo[0].is_empty()).then_some(repo.as_slice())
         }
         .ok_or("团队 GitHub 仅能访问已绑定组织安装中的仓库")?;
-        let Some((allowed, _)) = self
-            .team_github_repositories(c, token, installation, timeout)
-            .await?
-        else {
-            return Ok(None);
+        // A widget feed already fetched this installation. A token refresh, other
+        // GraphQL queries and all REST operations still require a fresh lookup.
+        let fresh;
+        let allowed = match github_query.and_then(|query| query.directory) {
+            Some(directory)
+                if directory.grant.token == token
+                    && directory.grant.installation == Some(installation) =>
+            {
+                &directory.names
+            }
+            _ => {
+                let Some((names, _)) = self
+                    .team_github_repositories(c, token, installation, timeout)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                fresh = names;
+                &fresh
+            }
         };
         if needed
             .iter()
@@ -979,39 +1007,31 @@ impl Hub {
         installation: u64,
         timeout: Option<Duration>,
     ) -> Result<Option<(Vec<String>, bool)>, String> {
-        const PER_PAGE: usize = 100;
         let mut names = Vec::new();
         let mut incomplete = false;
         let started = Instant::now();
         for page in 1..=10 {
-            let request = Request {
-                connector: c.id.into(),
-                method: "GET".into(),
-                path: format!("/user/installations/{installation}/repositories"),
-                query: BTreeMap::from([
-                    ("per_page".into(), json!(PER_PAGE)),
-                    ("page".into(), json!(page)),
-                ]),
-                body: None,
-            };
             let remaining = timeout.map(|limit| limit.saturating_sub(started.elapsed()));
-            let response = self.rest_once(c, &request, token, remaining).await?;
-            if response.status() == 401 {
+            let Some(data) = self
+                .github_repository_page(
+                    c,
+                    token,
+                    format!("/user/installations/{installation}/repositories"),
+                    Some(page),
+                    remaining,
+                    MCP_LIMIT,
+                )
+                .await?
+            else {
                 return Ok(None);
-            }
-            if !response.status().is_success() {
-                return Err("GitHub 安装已不可用，请重新连接团队 GitHub。".into());
-            }
-            let (bytes, truncated) = capped(response, MCP_LIMIT).await?;
-            let data: Value = serde_json::from_slice(&bytes)
-                .map_err(|_| "GitHub returned an unreadable installation repository list")?;
+            };
             let (Some(repos), Some(total)) = (
                 data["repositories"].as_array(),
                 data["total_count"].as_u64(),
             ) else {
                 return Err("GitHub returned an unreadable installation repository list".into());
             };
-            if truncated || repos.len() > PER_PAGE {
+            if repos.len() > GITHUB_PAGE_SIZE {
                 return Err("GitHub returned an unreadable installation repository list".into());
             }
             for repo in repos {
@@ -1024,7 +1044,7 @@ impl Hub {
                     incomplete = true;
                 }
             }
-            if total <= ((page - 1) * PER_PAGE + repos.len()) as u64 {
+            if total <= ((page - 1) * GITHUB_PAGE_SIZE + repos.len()) as u64 {
                 return Ok(Some((names, incomplete)));
             }
             if repos.is_empty() {
@@ -1041,6 +1061,19 @@ impl Hub {
         token: &str,
         timeout: Option<Duration>,
     ) -> Result<reqwest::Response, String> {
+        self.rest_request(c, request, token, timeout)?
+            .send()
+            .await
+            .map_err(|_| "Connector request failed (network, TLS or timeout)".into())
+    }
+
+    fn rest_request(
+        &self,
+        c: &Connector,
+        request: &Request,
+        token: &str,
+        timeout: Option<Duration>,
+    ) -> Result<reqwest::RequestBuilder, String> {
         let method = reqwest::Method::from_bytes(request.method.as_bytes())
             .map_err(|_| "Unsupported HTTP method")?;
         let mut pairs = request.pairs()?;
@@ -1077,10 +1110,7 @@ impl Hub {
         if let Some(timeout) = timeout {
             builder = builder.timeout(timeout);
         }
-        Ok(builder
-            .send()
-            .await
-            .map_err(|_| "Connector request failed (network, TLS or timeout)")?)
+        Ok(builder)
     }
     async fn onepassword(&self, a: &crate::App, request: &Request) -> Result<Value, String> {
         let token = self
@@ -1128,33 +1158,55 @@ impl Hub {
         }
         Ok(json!({"status": 200, "data": data, "truncated": false}))
     }
+    /// GitHub returns full repository metadata even when the picker only needs names.
+    /// Request compression just for these pages and cap both the wire and decoded bytes.
+    /// Only a 401 returns None so callers can refresh the grant once.
     async fn github_repository_page(
         &self,
         c: &Connector,
         token: &str,
         path: String,
+        page: Option<usize>,
         timeout: Option<Duration>,
-    ) -> Result<Value, String> {
+        limit: usize,
+    ) -> Result<Option<Value>, String> {
         self.github_grant(token).ok_or("授权会话已经改变。")?;
+        let mut query = BTreeMap::from([("per_page".into(), json!(GITHUB_PAGE_SIZE))]);
+        if let Some(page) = page {
+            query.insert("page".into(), json!(page));
+        }
+        let request = Request {
+            connector: c.id.into(),
+            method: "GET".into(),
+            path,
+            query,
+            body: None,
+        };
         let response = self
-            .rest_once(
-                c,
-                &Request {
-                    connector: "github".into(),
-                    method: "GET".into(),
-                    path,
-                    query: BTreeMap::from([("per_page".to_string(), json!(100))]),
-                    body: None,
-                },
-                token,
-                timeout,
-            )
-            .await?;
-        let status = response.status().as_u16();
-        let (body, truncated) = capped(response, RESPONSE_LIMIT).await?;
-        Ok(
-            json!({"status":status,"data":serde_json::from_slice::<Value>(&body).ok(),"truncated":truncated}),
-        )
+            .rest_request(c, &request, token, timeout)?
+            .header(reqwest::header::ACCEPT_ENCODING, "gzip")
+            .send()
+            .await
+            .map_err(|_| "Connector request failed (network, TLS or timeout)")?;
+        if response.status() == 401 {
+            return Ok(None);
+        }
+        if response.status() != 200 {
+            return Err(if page.is_some() {
+                "GitHub 安装已不可用，请重新连接团队 GitHub。".into()
+            } else {
+                "GitHub installation list is unavailable".into()
+            });
+        }
+        let gzip = response
+            .headers()
+            .get(reqwest::header::CONTENT_ENCODING)
+            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"gzip"));
+        let (body, truncated) = capped(response, limit).await?;
+        if truncated {
+            return Err("GitHub returned an unreadable installation repository list".into());
+        }
+        github_page_json(&body, gzip, limit).map(Some)
     }
 
     /// Verified names and whether any installation or repository entries could not be checked.
@@ -1162,42 +1214,115 @@ impl Hub {
         &self,
         a: &crate::App,
     ) -> Result<(Vec<String>, bool), String> {
+        let mut grant = self.github_directory_grant(a).await?;
+        self.read_github_directory(a, &mut grant).await
+    }
+
+    async fn github_directory_grant(&self, a: &crate::App) -> Result<GitHubGrant, String> {
+        let token = self.token(a, self.connector("github")?).await?;
+        let installation = a
+            .hooks
+            .policy()
+            .shared(a)
+            .then(|| self.team_github_installation(&token))
+            .transpose()?;
+        Ok(GitHubGrant {
+            token,
+            installation,
+        })
+    }
+
+    /// Share only an in-flight read from the same workbench, connection and installation.
+    /// A later refresh must see changes made on GitHub, even with an unchanged token.
+    pub(crate) async fn github_widget_directory(
+        &self,
+        a: &crate::App,
+    ) -> Result<Arc<GitHubDirectory>, String> {
+        let grant = self.github_directory_grant(a).await?;
+        let listing = {
+            let mut current = self.github_listing.lock().unwrap();
+            match current.upgrade() {
+                Some(read) if read.grant == grant && !read.result.initialized() => read,
+                _ => {
+                    let read = Arc::new(GitHubListing {
+                        grant,
+                        result: Default::default(),
+                    });
+                    *current = Arc::downgrade(&read);
+                    read
+                }
+            }
+        };
+        let directory = listing
+            .result
+            .get_or_init(|| async {
+                let mut grant = listing.grant.clone();
+                let (names, incomplete) = self.read_github_directory(a, &mut grant).await?;
+                Ok(Arc::new(GitHubDirectory {
+                    grant,
+                    names,
+                    incomplete,
+                }))
+            })
+            .await
+            .clone()?;
+        self.github_token_for_git(&directory.grant)?;
+        Ok(directory)
+    }
+
+    async fn read_github_directory(
+        &self,
+        a: &crate::App,
+        grant: &mut GitHubGrant,
+    ) -> Result<(Vec<String>, bool), String> {
         let timeout = Some(PROJECT_UPDATES_TIMEOUT);
-        if a.hooks.policy().shared(a) {
-            let c = self.connector("github")?;
-            let mut token = self.token(a, c).await?;
-            let installation = self.team_github_installation(&token)?;
+        let c = self.connector("github")?;
+        let token = &mut grant.token;
+        if let Some(installation) = grant.installation {
             let mut answer = self
-                .team_github_repositories(c, &token, installation, timeout)
+                .team_github_repositories(c, token, installation, timeout)
                 .await?;
-            if answer.is_none() && self.expire(c, Some(&token)) {
-                token = self.token_from(a, c, Some(&token)).await?;
-                self.team_github_entry(&token, installation)?;
+            if answer.is_none() && self.expire(c, Some(token)) {
+                *token = self.token_from(a, c, Some(token)).await?;
+                self.team_github_entry(token, installation)?;
                 answer = self
-                    .team_github_repositories(c, &token, installation, timeout)
+                    .team_github_repositories(c, token, installation, timeout)
                     .await?;
             }
-            let expected = self.team_github_entry(&token, installation)?;
+            let expected = self.team_github_entry(token, installation)?;
             if answer.is_none() {
                 self.lost(c, &unauthorized(c), Some(&expected.fields));
             }
             return answer.ok_or_else(|| "GitHub 安装已不可用，请重新连接团队 GitHub。".into());
         }
-        let c = self.connector("github")?;
-        let mut token = self.token(a, c).await?;
         let mut found = self
-            .github_repository_page(c, &token, "/user/installations".into(), timeout)
+            .github_repository_page(
+                c,
+                token,
+                "/user/installations".into(),
+                None,
+                timeout,
+                RESPONSE_LIMIT,
+            )
             .await?;
-        if found["status"] == 401 && self.expire(c, Some(&token)) {
-            token = self.token_from(a, c, Some(&token)).await?;
+        if found.is_none() && self.expire(c, Some(token)) {
+            *token = self.token_from(a, c, Some(token)).await?;
             found = self
-                .github_repository_page(c, &token, "/user/installations".into(), timeout)
+                .github_repository_page(
+                    c,
+                    token,
+                    "/user/installations".into(),
+                    None,
+                    timeout,
+                    RESPONSE_LIMIT,
+                )
                 .await?;
         }
-        if found["status"] == 401 {
-            let grant = self.github_grant(&token).ok_or("授权会话已经改变。")?;
+        let Some(found) = found else {
+            let grant = self.github_grant(token).ok_or("授权会话已经改变。")?;
             self.lost(c, &unauthorized(c), Some(&grant.fields));
-        }
+            return Err("GitHub installation list is unavailable".into());
+        };
         let token = token.as_str();
         let (installs, mut incomplete) = github_page_items(&found, "installations")
             .ok_or("GitHub installation list is unavailable")?;
@@ -1207,10 +1332,12 @@ impl Hub {
                 c,
                 token,
                 format!("/user/installations/{id}/repositories"),
+                None,
                 timeout,
+                RESPONSE_LIMIT,
             )
             .await
-            .ok()
+            .ok()?
         }))
         .await;
         let mut names = Vec::new();
@@ -1373,13 +1500,29 @@ fn github_rest_repository(request: &Request) -> Option<&str> {
     Some(name)
 }
 
-fn github_page_items<'a>(reply: &'a Value, key: &str) -> Option<(&'a [Value], bool)> {
-    if reply["status"] != 200 || reply["truncated"] != false {
-        return None;
+fn github_page_json(body: &[u8], gzip: bool, limit: usize) -> Result<Value, String> {
+    use std::io::Read;
+    const INVALID: &str = "GitHub returned an unreadable installation repository list";
+    let mut decoded = Vec::new();
+    let bytes = if gzip {
+        flate2::read::MultiGzDecoder::new(body)
+            .take(limit as u64 + 1)
+            .read_to_end(&mut decoded)
+            .map_err(|_| INVALID)?;
+        decoded.as_slice()
+    } else {
+        body
+    };
+    if bytes.len() > limit {
+        return Err(INVALID.into());
     }
-    let items = reply["data"][key].as_array()?;
+    serde_json::from_slice(bytes).map_err(|_| INVALID.into())
+}
+
+fn github_page_items<'a>(reply: &'a Value, key: &str) -> Option<(&'a [Value], bool)> {
+    let items = reply[key].as_array()?;
     // Keep the existing first-page limit. An unseen page cannot prove a name is unauthorized.
-    let more = reply["data"]["total_count"]
+    let more = reply["total_count"]
         .as_u64()
         .is_some_and(|count| count > items.len() as u64);
     Some((items, more))
@@ -1440,13 +1583,51 @@ impl Reply {
                 .ok_or("GitHub returned an unreadable installation repository list")?;
         }
         redact(&mut data, token);
-        Ok(json!({"status": status, "data": data, "truncated": truncated}))
+        let mut view = json!({"status": status, "truncated": truncated});
+        view["data"] = data;
+        Ok(view)
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub struct GitHubGrant {
     token: String,
     installation: Option<u64>,
+}
+
+pub(crate) struct GitHubDirectory {
+    grant: GitHubGrant,
+    pub(crate) names: Vec<String>,
+    pub(crate) incomplete: bool,
+}
+
+pub(super) struct GitHubListing {
+    grant: GitHubGrant,
+    result: tokio::sync::OnceCell<Result<Arc<GitHubDirectory>, String>>,
+}
+
+#[derive(Clone, Copy)]
+struct GitHubQuery<'a> {
+    repositories: &'a [&'a str],
+    directory: Option<&'a GitHubDirectory>,
+}
+
+#[cfg(test)]
+#[test]
+fn github_directory_bytes_are_bounded_before_json_parsing() {
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut page = br#"{"repositories":[{"full_name":"org/repo"}]}"#.to_vec();
+    page.resize(4096, b' ');
+    encoder.write_all(&page).unwrap();
+    let compressed = encoder.finish().unwrap();
+    assert_eq!(
+        github_page_json(&compressed, true, page.len()).unwrap(),
+        github_page_json(&page, false, page.len()).unwrap()
+    );
+    assert!(github_page_json(&compressed, true, page.len() - 1).is_err());
+    assert!(github_page_json(&compressed[..compressed.len() - 1], true, page.len()).is_err());
+    assert!(github_page_json(&page, true, page.len()).is_err());
 }
 
 #[cfg(test)]
