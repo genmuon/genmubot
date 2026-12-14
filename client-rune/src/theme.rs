@@ -68,7 +68,7 @@ pub mod palette {
     pub const ORANGE_400: &str = "#F5A367";
     pub const ORANGE_500: &str = "#D67B34";
     pub const ORANGE_600: &str = "#B55314";
-    pub const ORANGE_650: &str = "#AC4C0F";
+    pub const ORANGE_650: &str = "#9D4100";
     pub const ORANGE_700: &str = "#7C390C";
     /// Indigo preset and chart colours.
     pub const INDIGO_300: &str = "#A4BBFF";
@@ -788,10 +788,11 @@ impl Button {
             _ => (32.0, 12.0, 13.0),
         };
         let style = font(k, size, 600.0);
-        let flows = matches!(
-            self.variant,
-            V::Submit | V::Contrast | V::Danger | V::Warning
-        );
+        let highlight = match self.variant {
+            V::Submit | V::Contrast => Some(action_highlight(k)),
+            V::Danger | V::Warning => Some(Color::WHITE.alpha(0.1)),
+            _ => None,
+        };
         let label = match self.look {
             Some(look) => look(style, color),
             None => rune::text(self.label.clone())
@@ -811,8 +812,10 @@ impl Button {
             .radius(h / 2.0)
             .fill(fill)
             .focus_halo(k, h / 2.0);
-        if flows && !self.disabled {
-            e = e.child(flow_band(h));
+        if !self.disabled
+            && let Some(highlight) = highlight
+        {
+            e = e.child(flow_band(h, highlight));
         }
         if clay && !self.disabled && matches!(self.variant, V::Submit | V::Contrast) {
             // clay.css: the primary key stands on a 3pt base in the deep ink.
@@ -859,14 +862,24 @@ pub fn primary_fill(k: &Kit) -> Color {
     mix_oklab(base, shade, 0.2)
 }
 
-/// flow.css: a faint white band drifts across a primary key, one tile a loop (9s).
-pub(crate) fn flow_band(h: f32) -> El {
+/// A white glint over the warm light action would wash out its label on hover.
+pub(crate) fn action_highlight(k: &Kit) -> Color {
+    let tint = if !k.dark && k.c.bg_icon_button_contrast != k.c.bg_accent {
+        c(ORANGE_400)
+    } else {
+        Color::WHITE
+    };
+    tint.alpha(0.1)
+}
+
+/// A faint band drifts across a primary key, one tile a loop (9s).
+pub(crate) fn flow_band(h: f32, highlight: Color) -> El {
     use crate::view::motion::{BAND_TILE, band};
-    let clear = Color::WHITE.alpha(0.0);
+    let clear = highlight.alpha(0.0);
     let tile = |_| {
         rune::el().w(BAND_TILE).h(h).linear_gradient(
             std::f32::consts::FRAC_PI_2,
-            [(0.25, clear), (0.5, Color::WHITE.alpha(0.1)), (0.75, clear)],
+            [(0.25, clear), (0.5, highlight), (0.75, clear)],
         )
     };
     rune::el()
@@ -1966,13 +1979,17 @@ mod tests {
                 check("accent", c.submit_fg, c.bg_accent, 4.5);
                 check("switch thumb", Color::WHITE, c.bg_accent, 3.0);
                 check("slider mark", c.knob_on, c.bg_accent, 3.0);
-                check("submit", c.submit_fg, button, 4.5);
-                check(
-                    "submit hover",
-                    c.submit_fg,
-                    mix_oklab(button, Color::WHITE, 0.08),
-                    4.5,
-                );
+                let shine = action_highlight(&k);
+                for fill in [button, mix_oklab(button, Color::WHITE, 0.08)] {
+                    check("submit", c.submit_fg, fill, 4.5);
+                    // Even the brightest part of the moving band can cross the label on hover.
+                    for peak in [
+                        mix_srgb(fill, shine.alpha(1.0), shine.a),
+                        fill.mix(shine.alpha(1.0), shine.a),
+                    ] {
+                        check("submit highlight", c.submit_fg, peak, 4.5);
+                    }
+                }
                 let amount = chosen_fill(&k).a;
                 for bg in [c.page, sheet(&s, &k)] {
                     check("body", c.text_base, bg, 4.5);
