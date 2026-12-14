@@ -3,6 +3,7 @@ use crate::model::{State, segment};
 use crate::theme::FocusHalo as _;
 use crate::theme::tr;
 use crate::view::checkbox::Checkbox;
+use crate::view::steps;
 use genmubot_client_core::{Api, Reply};
 use rune::{Color, El, TextEdit, col, el, icon, row, text};
 use rune_kit::{ButtonVariant, ControlSize, Kit, TextInput};
@@ -377,7 +378,7 @@ impl Call {
     }
 }
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     #[default]
     Inactive,
@@ -410,6 +411,10 @@ const OFFLINE_POLL: Duration = Duration::from_secs(5);
 #[derive(Default)]
 pub struct Onboarding {
     phase: Phase,
+    showed_servers: bool,
+    skipped_models: bool,
+    completing_setup: bool,
+    completed: Option<CompletedSetup>,
     viewport: [f32; 2],
     session: Option<u32>,
     queued: Option<Request>,
@@ -654,6 +659,8 @@ impl Onboarding {
             session: None,
             account: Some("fixture-owner".into()),
             platform: "macos".into(),
+            showed_servers: true,
+            customize: step == "look" || step.starts_with("bot"),
             main: json!({"id":"fixture-main","name":"Genmubot","provider":"codex","main":true}),
             ..Self::default()
         };
@@ -792,6 +799,15 @@ impl Onboarding {
 
     /// Moves the greeting on once it has been read; true when the screen changed.
     pub(crate) fn tick(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
+        if let Some(result) = &self.completed {
+            if now < result.until {
+                tx.wake_at(result.until);
+                return false;
+            }
+            self.completed = None;
+            tx.animated();
+            return true;
+        }
         if self.phase != Phase::Bot || self.stage != BotStage::Hello {
             return false;
         }
@@ -877,6 +893,7 @@ impl Onboarding {
 
     fn show_servers_page(&mut self) {
         self.phase = Phase::Servers;
+        self.showed_servers = true;
         self.vendor_open = false;
         self.clear_vendor_draft();
     }
@@ -900,6 +917,7 @@ impl Onboarding {
         if let (Some(session), Some(bot)) = (self.session, self.main["id"].as_str())
             && self.account.is_some()
         {
+            self.completing_setup = !preserve_navigation;
             self.queue(Request::Complete {
                 session,
                 bot: bot.to_owned(),
@@ -908,10 +926,29 @@ impl Onboarding {
         }
     }
 
-    pub(crate) fn finished(&mut self, result: Result<(), String>) {
+    pub(crate) fn finished(&mut self, result: Result<(), String>, tx: &mut rune::Tx) {
         self.busy = false;
         match result {
-            Ok(()) => *self = Self::default(),
+            Ok(()) => {
+                let mut progress = self.setup_steps();
+                if self.skipped_models {
+                    progress.retain(|step| *step != Phase::Models);
+                }
+                let completed = (self.completing_setup && !progress.is_empty()).then(|| {
+                    let until = tx.clock() + 0.82;
+                    tx.wake_at(until);
+                    tx.animated();
+                    CompletedSetup {
+                        progress,
+                        avatar: self.step_avatar(),
+                        until,
+                    }
+                });
+                *self = Self {
+                    completed,
+                    ..Self::default()
+                };
+            }
             Err(error) => {
                 self.quiet = false;
                 self.error = Some(error);
@@ -1383,7 +1420,13 @@ impl Onboarding {
         self.requires_full && self.main["access"] != "full"
     }
 
+    fn skip_models(&mut self) {
+        self.models_done();
+        self.skipped_models = true;
+    }
+
     fn models_done(&mut self) {
+        self.skipped_models = false;
         if self.customize {
             self.look_step();
         } else if self.needs_file_consent() {
@@ -1736,6 +1779,7 @@ impl Onboarding {
                 self.requires_full = value["requires_full"] == true;
                 self.platform = value["platform"].as_str().unwrap_or("").into();
                 self.phase = Phase::Models;
+                self.skipped_models = false;
                 self.setup_finished = false;
                 self.customize = false;
                 self.provider = None;
@@ -2057,61 +2101,167 @@ fn safe_area() -> [f32; 4] {
     [0.0; 4]
 }
 
-fn header(s: &State, k: &Kit, phase: &Phase) -> El {
-    let o = &s.onboarding;
-    let model_step = if o.local_only { 0 } else { 2 };
-    let extra = if o.customize || *phase == Phase::Look {
-        2
-    } else {
-        usize::from(o.needs_file_consent())
-    };
-    let total = model_step + 1 + extra;
-    let step = match phase {
-        Phase::Servers => 1,
-        Phase::Models => model_step,
-        Phase::Look => model_step + 1,
-        Phase::Bot => total - 1,
-        _ => 0,
-    };
-    let dots = row()
-        .gap(5.0)
-        .center_y()
-        .a11y_hidden()
-        .children((0..total).map(|i| {
-            el().h(6.0)
-                .w(if i == step { 18.0 } else { 6.0 })
-                .radius(crate::theme::radius::PILL)
-                .fill(if i <= step {
-                    k.c.bg_accent
-                } else {
-                    k.c.text_muted.alpha(0.25)
-                })
-        }));
-    row()
-        .w_full()
-        .gap(10.0)
-        .center_y()
-        .child(
-            picture(
-                s,
-                "onboarding-icon",
-                include_bytes!("../assets/icon-192.png"),
-                28.0,
+// The progress follows the path the user actually takes, including a return
+// to Models. A resumed session or an automatic local server adds no fake step.
+struct CompletedSetup {
+    progress: Vec<Phase>,
+    avatar: Value,
+    until: f64,
+}
+
+impl Onboarding {
+    pub(crate) fn setup_index(&self) -> Option<u8> {
+        if self.quiet {
+            return None;
+        }
+        match self.phase {
+            Phase::Servers => Some(1),
+            Phase::Models => Some(2),
+            Phase::Look => Some(3),
+            Phase::Bot => Some(4),
+            _ => None,
+        }
+    }
+
+    fn setup_steps(&self) -> Vec<Phase> {
+        let mut path = Vec::with_capacity(5);
+        if !self.local_only {
+            path.push(Phase::Login);
+        }
+        if self.phase == Phase::Servers || self.showed_servers && !self.local_only {
+            path.push(Phase::Servers);
+        }
+        let joining = self.phase == Phase::Servers && self.primary.is_some();
+        if self.phase == Phase::Models || !self.skipped_models && !joining {
+            path.push(Phase::Models);
+        }
+        if self.phase != Phase::Servers {
+            if self.customize || self.phase == Phase::Look {
+                path.push(Phase::Look);
+            }
+            if self.customize || self.phase == Phase::Bot || self.needs_file_consent() {
+                path.push(Phase::Bot);
+            }
+        }
+        path
+    }
+
+    fn step_avatar(&self) -> Value {
+        if self.phase == Phase::Bot {
+            self.look.preview("🤖")
+        } else {
+            crate::view::bot_avatar::Look::from_bot(&self.main).preview("🤖")
+        }
+    }
+}
+
+fn setup_counter(k: &Kit, path: &[Phase], done: usize) -> El {
+    use crate::view::{icons, panels::icons as panel};
+    let slots = path.iter().enumerate().map(|(i, phase)| {
+        if i > done {
+            return steps::dot(k, false);
+        }
+        let (id, glyph) = match phase {
+            Phase::Servers => ("server", &panel::SERVER),
+            Phase::Models => ("models", &panel::BOXES),
+            Phase::Look => ("look", &panel::PALETTE),
+            Phase::Bot => ("bot", &panel::BOT),
+            _ => ("login", &icons::USER),
+        };
+        // The active dot becomes the completed icon within the same progress strip.
+        if i == done {
+            steps::dot(k, true)
+                .key(format!("setup-{id}-active"))
+                .matched(format!("setup-{id}"))
+        } else {
+            steps::token(
+                k,
+                (i + 1 == done).then(|| format!("setup-{id}")),
+                glyph,
+                true,
+                true,
             )
-            .radius(crate::theme::radius::MD),
-        )
+        }
+    });
+    steps::counter(k, done, path.len(), slots)
+        .key("setup-progress")
+        .role("progressbar")
+        .range_value(done as f64, 0.0, path.len() as f64)
+        .label(format!("{done}/{}", path.len()))
+}
+
+fn header(s: &State, k: &Kit, heading: El) -> El {
+    let o = &s.onboarding;
+    let path = o.setup_steps();
+    let done = path.iter().position(|phase| *phase == o.phase).unwrap_or(0);
+    let editable = o.phase == Phase::Bot && o.stage == BotStage::Details;
+    let mut avatar = o.step_avatar();
+    if editable {
+        avatar["name"] = json!(o.bot_name.text);
+    }
+    let face = crate::art::picker_avatar(s, &avatar, 36.0, k.dark, false);
+    let face = if editable {
+        let button = el()
+            .key("onboarding-avatar")
+            .role("button")
+            .label(tr("换个头像"))
+            .size(48.0, 48.0)
+            .center()
+            .radius(crate::theme::radius::PILL)
+            .focusable(!o.busy)
+            .disabled(o.busy)
+            .focus_halo(k, crate::theme::radius::PILL)
+            .press_on_return()
+            .on_press(|s: &mut State| s.onboarding.look.begin_edit())
+            .child(face);
+        if o.busy {
+            button
+        } else {
+            button.hover(crate::theme::hover_fill(k))
+        }
+    } else {
+        face.opacity(0.55 + 0.45 * done as f32 / path.len() as f32)
+    };
+    row()
+        .key("setup-header")
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .child(steps::face(k, face, 48.0, done, path.len()).key("setup-avatar"))
         .child(
-            text("Genmubot")
-                .font(crate::theme::font(k, 15.0, 700.0))
-                .color(k.c.text_base)
-                .grow(1.0),
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(4.0)
+                .child(heading)
+                .child(setup_counter(k, &path, done).self_start()),
         )
-        .child(dots.label(format!("{} / {total}", step + 1)))
+}
+
+pub(crate) fn completion(s: &State, k: &Kit) -> Option<El> {
+    let result = s.onboarding.completed.as_ref()?;
+    let done = result.progress.len();
+    let avatar = crate::art::picker_avatar(s, &result.avatar, 32.0, k.dark, true);
+    Some(
+        row()
+            .key("setup-completed")
+            .role("status")
+            .label(tr("已完成"))
+            .gap(12.0)
+            .center_y()
+            .py(8.0)
+            .px(14.0)
+            .radius(crate::theme::radius::PILL)
+            .fill(k.c.bg_base)
+            .border(1.0, crate::theme::separator(k))
+            .child(steps::face(k, avatar, 42.0, done, done))
+            .child(setup_counter(k, &result.progress, done)),
+    )
 }
 
 fn title(k: &Kit, value: &str) -> El {
     text(value.to_owned())
-        .font(crate::theme::font(k, 22.0, 700.0).lh(30.0))
+        .font(crate::theme::font(k, 20.0, 600.0).lh(crate::theme::line(k, 26.0)))
         .color(k.c.text_base)
         .role("heading")
         .wrap_anywhere()
@@ -2912,77 +3062,44 @@ fn bot_view(s: &State, k: &Kit, frame: El, notes: Vec<El>) -> El {
     let o = &s.onboarding;
     let busy = o.busy;
     let save_bot = when(!busy && o.bot_ready(), |s| s.onboarding.save_bot());
-    let hello = tr("一起设置你的主 Bot 吧！");
     if o.stage != BotStage::Details {
-        return col().w_full().center().min_h(320.0).child(arrive(
-            text(hello)
-                .font(crate::theme::font(k, 34.0, 800.0).lh(44.0))
-                .color(k.c.text_base)
-                .role("heading")
-                .wrap_anywhere()
-                .align(rune::Align::Center)
-                .key("onboarding-hello")
-                .matched("onboarding-hello")
-                .focusable(o.stage == BotStage::Hello)
-                .focus_ring(1.5, 1.0, k.c.border_focus)
-                .on_press(|s: &mut State| s.onboarding.stage = BotStage::Look),
-            0.0,
-        ));
+        let hello = title(k, &tr("一起设置你的主 Bot 吧！"))
+            .key("onboarding-hello")
+            .focusable(o.stage == BotStage::Hello)
+            .focus_ring(1.5, 1.0, k.c.border_focus)
+            .on_press(|s: &mut State| s.onboarding.stage = BotStage::Look);
+        return col()
+            .w_full()
+            .center()
+            .min_h(320.0)
+            .child(arrive(header(s, k, hello).max_w(300.0), 0.0));
     }
-    let mut avatar = o.look.preview("🤖");
-    avatar["name"] = json!(o.bot_name.text);
-    let avatar_button = el()
-        .size(48.0, 48.0)
-        .radius(crate::theme::radius::LG)
-        .fill(crate::theme::tint(k))
-        .center()
-        .child(crate::art::picker_avatar(s, &avatar, 42.0, k.dark, false))
-        .matched("onboarding-face")
-        .key("onboarding-avatar")
-        .role("button")
-        .label(tr("换个头像"))
-        .focusable(!busy)
-        .disabled(busy)
-        .focus_halo(k, crate::theme::radius::LG)
-        .on_press(|s: &mut State| s.onboarding.look.begin_edit());
     let identity = row()
         .w_full()
         .padding(12.0)
-        .gap(10.0)
+        .gap(8.0)
         .center_y()
-        .child(if busy {
-            avatar_button
-        } else {
-            avatar_button.hover(crate::theme::hover_fill(k))
-        })
-        .child(
-            row()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(8.0)
-                .center_y()
-                .child(el().grow(1.0).min_w(0.0).child(input(
-                    k,
-                    "onboarding-bot-name",
-                    &tr("名字"),
-                    &o.bot_name,
-                    |o| &mut o.bot_name,
-                    save_bot,
-                )))
-                .child(crate::view::icon_button_off(
-                    "onboarding-random-name",
-                    tr("随机名字"),
-                    &crate::view::icons::REFRESH,
-                    28.0,
-                    k,
-                    busy,
-                    |s: &mut State| {
-                        if let Some(i) = random_index(NAMES.len()) {
-                            s.onboarding.bot_name = TextEdit::new(NAMES[i]);
-                        }
-                    },
-                )),
-        );
+        .child(el().grow(1.0).min_w(0.0).child(input(
+            k,
+            "onboarding-bot-name",
+            &tr("名字"),
+            &o.bot_name,
+            |o| &mut o.bot_name,
+            save_bot,
+        )))
+        .child(crate::view::icon_button_off(
+            "onboarding-random-name",
+            tr("随机名字"),
+            &crate::view::icons::REFRESH,
+            28.0,
+            k,
+            busy,
+            |s: &mut State| {
+                if let Some(i) = random_index(NAMES.len()) {
+                    s.onboarding.bot_name = TextEdit::new(NAMES[i]);
+                }
+            },
+        ));
     let developer = crate::theme::Toggle::new(s.developer)
         .label(tr("开发者模式"))
         .disabled(busy)
@@ -3008,6 +3125,8 @@ fn bot_view(s: &State, k: &Kit, frame: El, notes: Vec<El>) -> El {
         .role("group")
         .label(tr("主 Bot"))
         .key("onboarding-bot-form")
+        .child(header(s, k, title(k, &tr("主 Bot"))).padding(12.0))
+        .child(crate::theme::hairline(k))
         .child(identity)
         .child(crate::theme::hairline(k))
         .child(developer);
@@ -3054,10 +3173,7 @@ fn bot_view(s: &State, k: &Kit, frame: El, notes: Vec<El>) -> El {
     if o.needs_file_consent() && !o.customize {
         card = card.child(models_back(k, busy));
     }
-    frame
-        .child(sub_heading(k, tr("主 Bot")).key("onboarding-hello-top"))
-        .child(card)
-        .children(notes)
+    frame.child(card).children(notes)
 }
 
 fn models_back(k: &Kit, busy: bool) -> El {
@@ -3076,6 +3192,7 @@ fn back_to_models(s: &mut State) {
     if !o.busy {
         o.look.cancel_edit();
         o.phase = Phase::Models;
+        o.skipped_models = false;
         o.call(Call::Providers);
     }
 }
@@ -3298,9 +3415,9 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
             card.child(sub_heading(k, heading.clone()).wrap_anywhere())
         }
     } else {
-        let heading = title(k, &heading).grow(1.0).min_w(0.0);
+        let heading = header(s, k, title(k, &heading));
         let heading = if o.phase == Phase::Servers && !o.server_lookup_failed {
-            row().w_full().center_y().gap(8.0).child(heading).child(
+            heading.child(
                 crate::view::icon_key::icon_key_in(
                     "onboarding-refresh",
                     tr("刷新"),
@@ -3320,15 +3437,12 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
         } else {
             heading
         };
-        base()
-            .child(header(s, k, &o.phase))
-            .child(el().h(4.0))
-            .child(heading)
+        base().child(heading)
     };
     let back = || {
         if o.local_only {
             button(k, "onboarding-skip-models", &tr("跳过"), busy, |s| {
-                s.onboarding.models_done();
+                s.onboarding.skip_models();
             })
         } else {
             button(
@@ -3829,7 +3943,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
                     "onboarding-skip-models",
                     &tr("稍后配置"),
                     busy,
-                    |s| s.onboarding.models_done(),
+                    |s| s.onboarding.skip_models(),
                 ));
             }
             card = card
@@ -3919,7 +4033,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
                     "onboarding-skip-models",
                     &tr("稍后配置"),
                     busy,
-                    |s| s.onboarding.models_done(),
+                    |s| s.onboarding.skip_models(),
                 ));
             }
             card = card.child(actions(footer));
@@ -4019,6 +4133,8 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
     let mut language_layer = Vec::new();
     let card = if o.language_first && o.phase == Phase::Login {
         base().child(language_card(s, k, &mut language_layer))
+    } else if quiet && let Some(result) = completion(s, k) {
+        result
     } else if quiet {
         col()
             .w_full()
@@ -4045,8 +4161,27 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
     } else {
         col().w_full().max_w(card_width).child(card)
     };
+    let page = col()
+        .w_full()
+        .min_h(window_height)
+        .center()
+        .px(CARD_MARGIN)
+        .py(32.0)
+        .child(card_stack);
+    // Only the incoming page fades. The advancing icon flies independently.
+    let page = if let Some(step) = o.setup_index() {
+        page.key(format!("setup-page-{step}"))
+            .transition(rune::Transition::opacity())
+            .transition_motion(
+                rune::Curve::tween(0.16, rune::Easing::EASE_OUT),
+                rune::Anim::INSTANT,
+            )
+    } else {
+        page
+    };
     let mut root = col()
         .key("onboarding-viewport")
+        .transition(rune::Transition::none())
         .w_full()
         .h_full()
         .min_h(0.0)
@@ -4076,15 +4211,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool) -> Option<El> {
             .scroll(rune::ScrollSpec {
                 stick_bottom: false,
             })
-            .child(
-                col()
-                    .w_full()
-                    .min_h(window_height)
-                    .center()
-                    .px(CARD_MARGIN)
-                    .py(32.0)
-                    .child(card_stack),
-            ),
+            .child(page),
     ));
     if o.phase == Phase::Bot && (o.stage == BotStage::Look || o.look.editing()) {
         let [top, right, bottom, left] = safe_area();
@@ -4332,6 +4459,8 @@ mod tests {
             Ok(json!({"bots":[{"id":"main","main":true}]})),
         );
         assert!(matches!(o.take_request(), Some(Request::Complete { .. })));
+        o.finished(Ok(()), &mut rune::Tx::default());
+        assert!(o.completed.is_none(), "a restored session is not setup");
     }
 
     #[test]
@@ -5081,6 +5210,122 @@ mod tests {
     }
 
     #[test]
+    fn setup_progress_counts_only_visible_choices_and_accepted_changes() {
+        use Phase::*;
+        let mut o = Onboarding::fixture("models");
+        o.session = Some(7);
+        o.customize = true;
+        assert!(o.setup_steps() == [Login, Servers, Models, Look, Bot]);
+        o.skip_models();
+        assert!(o.setup_steps() == [Login, Servers, Look, Bot]);
+        let mut state = State {
+            onboarding: o,
+            ..Default::default()
+        };
+        back_to_models(&mut state);
+        let o = &mut state.onboarding;
+        assert!(o.setup_steps() == [Login, Servers, Models, Look, Bot]);
+        o.take_request();
+        o.reply(Kind::Providers, Ok(json!({"providers": []})));
+        o.customize = false;
+        o.skip_models();
+        assert!(matches!(o.take_request(), Some(Request::Complete { .. })));
+        let mut tx = rune::Tx::default();
+        o.finished(Err("retry".into()), &mut tx);
+        assert!(o.completed.is_none() && o.phase == Models);
+        o.models_done();
+        assert!(matches!(o.take_request(), Some(Request::Complete { .. })));
+        o.finished(Ok(()), &mut tx);
+        assert!(!o.active() && o.account.is_none() && o.main.is_null());
+        let result = o.completed.as_ref().unwrap();
+        assert!(result.progress == [Login, Servers, Models]);
+        let end = result.until;
+        assert!(!o.tick(end - 0.1, &mut tx));
+        assert!(o.tick(end, &mut tx) && o.completed.is_none());
+    }
+
+    #[test]
+    fn setup_titles_sit_beside_the_avatar_above_the_counter() {
+        for (w, font_size) in [(320.0, 14.0), (320.0, 18.0), (390.0, 14.0), (1180.0, 14.0)] {
+            for (step, caption) in [
+                ("servers", "选择服务器"),
+                ("servers-offline", "选择服务器"),
+                ("models-choice", "连接模型"),
+                ("models", "连接模型"),
+                ("look", "外观"),
+                ("bot", "一起设置你的主 Bot 吧！"),
+                ("bot-details", "主 Bot"),
+            ] {
+                let mut rt = rune::Runtime::new(
+                    State {
+                        onboarding: Onboarding::fixture(step),
+                        font_size,
+                        ..Default::default()
+                    },
+                    |s, _| view(s, &crate::theme::for_state(s), true).unwrap(),
+                    (w, 844.0),
+                    rune::Env::new(false, 1.0),
+                );
+                redraw(&mut rt);
+                let caption = tr(caption);
+                let elements = rt.elements();
+                let mut titles = elements
+                    .iter()
+                    .filter(|e| e.text.as_deref() == Some(caption.as_str()));
+                let [x, y, tw, th] = titles.next().unwrap().rect;
+                assert!(titles.next().is_none(), "{step}: duplicate title");
+                let [px, py, pw, _] = rt.presented("setup-progress").unwrap().0;
+                assert!(y + th <= py + 0.5 && (x - px).abs() < 1.0, "{step}: {w}");
+                let [ax, ay, aw, ah] = rt.presented("setup-avatar").unwrap().0;
+                assert!(ax >= 0.0 && x >= ax + aw && y < ay + ah && y + th > ay);
+                let [hx, _, hw, _] = rt.presented("setup-header").unwrap().0;
+                assert!(x + tw.max(pw) <= hx + hw + 0.5 && hx + hw <= w + 0.5);
+                if step.starts_with("servers") {
+                    let [rx, _, rw, _] = rt.presented("onboarding-refresh").unwrap().0;
+                    assert!(rx >= x + tw.max(pw) && rx + rw <= w);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn setup_docks_the_selected_model_on_the_way_to_appearance() {
+        for (w, reduced) in [(390.0, false), (1180.0, false), (320.0, true)] {
+            let mut onboarding = Onboarding::fixture("models");
+            onboarding.session = Some(7);
+            onboarding.customize = true;
+            let mut rt = state_runtime(
+                State {
+                    onboarding,
+                    ..Default::default()
+                },
+                (w, 880.0),
+            );
+            rt.set_system_reduced_motion(reduced);
+            redraw(&mut rt);
+            let from = rt.presented("setup-models-active").unwrap().0;
+            let (x, y) = rt.find("onboarding-model-action").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+            rt.frame(0.12);
+            assert!(rt.state.onboarding.phase == Phase::Look);
+            let moving = rt.presented("setup-models-slot").unwrap().0;
+            redraw(&mut rt);
+            let to = rt.presented("setup-models-slot").unwrap().0;
+            if reduced {
+                assert_eq!(moving, to);
+            } else {
+                assert!(
+                    from[2] < moving[2] && moving[2] < to[2],
+                    "{from:?} {moving:?} {to:?}"
+                );
+            }
+            assert!(rt.find("setup-look-active").is_some());
+        }
+    }
+
+    #[test]
     fn ready_models_skip_optional_steps_but_never_file_consent() {
         for (requires_full, granted, customize) in [
             (false, false, false),
@@ -5099,6 +5344,9 @@ mod tests {
                 assert!(flow.take_request().is_none());
             } else if requires_full && !granted {
                 assert!(flow.phase == Phase::Bot && flow.stage == BotStage::Details);
+                assert!(
+                    flow.setup_steps() == [Phase::Login, Phase::Servers, Phase::Models, Phase::Bot]
+                );
                 assert!(!flow.allow_full && !flow.bot_ready());
                 flow.save_bot();
                 assert!(flow.take_request().is_none());
@@ -5244,6 +5492,7 @@ mod tests {
             })
         ));
         o.reply(Kind::Hosts, Ok(json!({"hosts":[],"primary":null})));
+        assert!(!o.showed_servers);
         assert!(matches!(
             o.take_request(),
             Some(Request::Call {
@@ -5496,6 +5745,10 @@ mod tests {
             press(&mut bot, "onboarding-developer");
             assert_ne!(bot.state.developer, before);
             assert_eq!(bot.presented("onboarding-bot-form").unwrap().0, form);
+            bot.focus_by_role("button", &tr("换个头像"));
+            bot.key(rune::KeyEvent::from(rune::Key::Enter));
+            redraw(&mut bot);
+            assert!(bot.find("bot-avatar-dialog").is_some());
         }
     }
 
@@ -5592,7 +5845,7 @@ mod tests {
             rt.state.onboarding.take_request(),
             Some(Request::Complete { .. })
         ));
-        rt.update(|s, _| s.onboarding.finished(Err("offline".into())));
+        rt.update(|s, tx| s.onboarding.finished(Err("offline".into()), tx));
         assert!(!quiet(&mut rt), "a failure shows its card");
         rt.update(|s, _| {
             s.onboarding = Onboarding::desktop();
@@ -6607,7 +6860,8 @@ mod tests {
         onboarding.reply(Kind::Providers, Ok(json!({"providers": [], "presets": []})));
 
         // Skipping models on OSS still completes cleanly into the workbench.
-        onboarding.models_done();
+        assert!(onboarding.setup_steps() == [Phase::Models]);
+        onboarding.skip_models();
         assert!(matches!(
             onboarding.take_request(),
             Some(Request::Complete {
@@ -6616,6 +6870,8 @@ mod tests {
                 ..
             }) if bot == "main"
         ));
+        onboarding.finished(Ok(()), &mut rune::Tx::default());
+        assert!(onboarding.completed.is_none());
     }
 
     #[test]
@@ -6675,7 +6931,7 @@ mod tests {
                 ..
             })
         ));
-        onboarding.finished(Ok(()));
+        onboarding.finished(Ok(()), &mut rune::Tx::default());
         assert!(!onboarding.active());
     }
 
@@ -6998,7 +7254,6 @@ mod tests {
                                     | "onboarding-look-preview"
                                     | "onboarding-look-preview-icon"
                                     | "onboarding-hello"
-                                    | "onboarding-hello-top"
                                     | "page"
                                     | "aurora"
                                     | "scroll-bar"

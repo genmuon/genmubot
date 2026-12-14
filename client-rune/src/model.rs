@@ -1956,6 +1956,8 @@ impl State {
     }
     pub(crate) fn begin_chat_view(&mut self) -> u64 {
         self.pending_drop = None;
+        self.motion.landing.clear();
+        self.edits.retain(|key, _| !key.starts_with("checklist-"));
         self.chat_view = self.chat_view.wrapping_add(1);
         self.reset_chat_read();
         if !self.composer.text.is_empty() {
@@ -1974,6 +1976,7 @@ impl State {
         self.search.clear_location();
         self.thinking.clear();
         self.plans.clear();
+        self.motion.landing.clear();
         self.chat_ui_fingerprint = None;
         if !self.messages.is_empty() {
             self.message_keys_revision = self.message_keys_revision.wrapping_add(1);

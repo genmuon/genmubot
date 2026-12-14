@@ -682,7 +682,21 @@ pub(super) fn message_row_indexed(
         let (head, files) = super::changes::line(s, &m, k);
         return entry.child(head.self_start()).children(files);
     }
+    let checklist = matches!(role, "plan" | "assistant")
+        .then(|| steps::Checklist::read(s, m))
+        .flatten();
     if role == "plan" {
+        if let Some(list) = checklist {
+            entry = entry.child(
+                list.render(
+                    s,
+                    k,
+                    text(tr("任务清单"))
+                        .font(font(k, 13.0, 600.0))
+                        .color(k.c.text_base),
+                ),
+            );
+        }
         return entry.children(super::conversation::task_summary_indexed(s, m, k, index));
     }
     if role == "approval" {
@@ -763,6 +777,7 @@ pub(super) fn message_row_indexed(
     let live = m["task_id"]
         .as_str()
         .filter(|_| role == "assistant" && m["streaming"] == true);
+    let has_steps = checklist.is_some();
     let summary = (role == "assistant")
         .then(|| super::conversation::task_summary_indexed(s, m, k, index))
         .flatten();
@@ -772,24 +787,33 @@ pub(super) fn message_row_indexed(
         let working = live
             .filter(|_| m["activity"]["finished"] != true)
             .and_then(|task| super::conversation::working(s, k, task));
-        content = content.child(reply_head(
+        let (beside, below) = if has_steps {
+            (None, working)
+        } else {
+            (working, None)
+        };
+        let head = reply_head(
             s,
-            who,
+            (who, speaker_name.unwrap_or(bot_name)),
             s.avatars_bot.then(|| {
-                face_for(
-                    s,
-                    who,
-                    i,
-                    crate::theme::line(k, HEAD_FACE),
-                    settings_width,
-                    k,
-                )
+                let size = crate::theme::line(k, HEAD_FACE);
+                let face = face_for(s, who, i, size, settings_width, k);
+                match &checklist {
+                    Some(list) => list.avatar(k, face, size),
+                    None => face,
+                }
             }),
-            speaker_name.unwrap_or(bot_name),
-            working,
+            checklist.is_some() && island_dock::narrow(s),
+            beside,
             m.get("run"),
             k,
-        ));
+        );
+        content = content
+            .child(match checklist {
+                Some(list) => list.render(s, k, head),
+                None => head,
+            })
+            .children(below);
     }
     content = content.children(summary);
     if let Ok(quote) = MessageReply::from_value(&m["reply"]) {
@@ -1002,6 +1026,9 @@ pub(super) fn message_row_indexed(
                 .color(k.c.text_muted)
                 .self_end(),
         );
+    }
+    if has_steps {
+        bubble = bubble.w_full();
     }
     bubble = bubble.child(content);
     let mut tools = None;
@@ -1450,49 +1477,57 @@ const HEAD_MARK: f32 = 16.0;
 /// it works, the dots and what it is doing.
 pub(super) fn reply_head(
     s: &State,
-    who: Option<&Value>,
+    (who, name): (Option<&Value>, &str),
     face: Option<El>,
-    name: &str,
+    stacked: bool,
     working: Option<El>,
     run: Option<&Value>,
     k: &Kit,
 ) -> El {
     let model = who.and_then(|b| super::panels::reply_model(s, b, run));
+    let identity = if stacked {
+        col().gap(1.0)
+    } else {
+        row().gap(6.0).center_y()
+    }
+    .min_w(0.0)
+    .shrink()
+    .child(
+        text(name)
+            .font(font(k, 12.0, 600.0))
+            .color(k.c.text_base)
+            .max_lines(1)
+            .shrink(),
+    )
+    .children(model.map(|(source, name)| {
+        row()
+            .key("message-model")
+            .gap(4.0)
+            .center_y()
+            .min_w(0.0)
+            .child(
+                super::panels::providers::provider_mark_at(
+                    &source,
+                    k,
+                    crate::theme::line(k, HEAD_MARK),
+                )
+                .a11y_hidden(),
+            )
+            .child(
+                text(name)
+                    .font(font(k, 12.0, 400.0))
+                    .color(k.c.text_muted)
+                    .max_lines(1)
+                    .shrink(),
+            )
+    }));
     row()
         .key("message-head")
         .gap(6.0)
         .center_y()
         .min_w(0.0)
         .children(face)
-        .child(
-            text(name)
-                .font(font(k, 12.0, 600.0))
-                .color(k.c.text_base)
-                .max_lines(1)
-                .shrink(),
-        )
-        .children(model.map(|(source, name)| {
-            row()
-                .key("message-model")
-                .gap(4.0)
-                .center_y()
-                .min_w(0.0)
-                .child(
-                    super::panels::providers::provider_mark_at(
-                        &source,
-                        k,
-                        crate::theme::line(k, HEAD_MARK),
-                    )
-                    .a11y_hidden(),
-                )
-                .child(
-                    text(name)
-                        .font(font(k, 12.0, 400.0))
-                        .color(k.c.text_muted)
-                        .max_lines(1)
-                        .shrink(),
-                )
-        }))
+        .child(identity)
         .children(working.map(|working| working.ml(4.0)))
 }
 
