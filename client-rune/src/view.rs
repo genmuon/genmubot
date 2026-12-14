@@ -1126,6 +1126,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             if !focused {
                 s.selection = None;
                 composer_drag_scroll::reset(s);
+                popout::dismiss_window_menu(s, None);
             }
         });
     #[cfg(windows)]
@@ -2299,6 +2300,22 @@ pub fn icon_button_off(
     icon_key::icon_key(key, label, glyph, size, k, look, action)
 }
 
+/// Use the same menu priority on focus loss, outside press and Escape.
+fn close_team_menu(s: &mut State) -> bool {
+    let hooks = std::sync::Arc::clone(&s.hooks);
+    let nav = hooks.navigation();
+    if nav.team_switcher_active_menu(s).is_some() {
+        nav.team_switcher_close_menu(s);
+    } else if nav.company_active_menu(s).is_some() {
+        nav.company_close_menu(s);
+    } else if nav.team_cards_active_menu(s).is_some() {
+        nav.team_cards_close_menu(s);
+    } else {
+        return false;
+    }
+    true
+}
+
 /// Menu.tsx: a dismiss layer over the whole window, the menu (and a submenu) on it. A menu taller
 /// than the room it hangs in scrolls inside; on a phone, one opened at a point (a right-click or
 /// a long press) is an action sheet along the bottom edge, its submenu a sheet over it.
@@ -2564,23 +2581,10 @@ fn menu_layer(
             reduced,
         )
     };
-    let close: fn(&mut State) = if switcher_menu.is_some() {
-        |s: &mut State| {
-            let hooks = std::sync::Arc::clone(&s.hooks);
-            hooks.navigation().team_switcher_close_menu(s);
+    let close: fn(&mut State) = |s| {
+        if !close_team_menu(s) {
+            panels::close(s);
         }
-    } else if vault_menu.is_some() {
-        |s: &mut State| {
-            let hooks = std::sync::Arc::clone(&s.hooks);
-            hooks.navigation().company_close_menu(s);
-        }
-    } else if team_card_menu.is_some() {
-        |s: &mut State| {
-            let hooks = std::sync::Arc::clone(&s.hooks);
-            hooks.navigation().team_cards_close_menu(s);
-        }
-    } else {
-        panels::close
     };
     let content = scrolled(list);
     let content = if thread_drawer {

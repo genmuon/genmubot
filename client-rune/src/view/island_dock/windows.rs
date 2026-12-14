@@ -177,7 +177,7 @@ impl Drop for WidgetWindow {
 
 pub(super) fn remove(s: &mut State, id: &str) {
     if let Some(window) = s.island_dock.window(id).cloned() {
-        popout::dismiss_widget_menu(s, window.key());
+        popout::dismiss_window_menu(s, Some(window.key()));
     }
     let dock = &mut s.island_dock;
     if dock.windows.remove(id).is_some() {
@@ -1531,6 +1531,11 @@ mod tests {
         rt.update(|s, _| super::super::open_menu(s, id, None));
         rt.frame(0.);
         assert!(rt.find("workbench-menu").is_some());
+        rt.window_focus(true);
+        rt.window_focus(false);
+        rt.frame(0.);
+        assert!(rt.find("workbench-menu").is_none());
+        assert!(rt.state.island_dock.window(id).is_some());
     }
 
     #[test]
@@ -1613,6 +1618,15 @@ mod tests {
                 mods: Default::default(),
             });
             w.frame(0.0);
+            assert!(w.find("menu-layer").is_none());
+            assert!(w.find("pull-card").is_some());
+            w.window_focus(true);
+            w.secondary_down(230., 21.);
+            w.secondary_up(230., 21.);
+            w.frame(0.);
+            assert!(w.find("menu-layer").is_some());
+            w.window_focus(false);
+            w.frame(0.);
             assert!(w.find("menu-layer").is_none());
             assert!(w.find("pull-card").is_some());
         })

@@ -204,11 +204,8 @@ impl Cards {
 
 /// Keep a child in front of its own parent without pinning it above unrelated apps.
 fn focused(s: &mut State, active: bool, tx: &mut Tx) {
-    if !active
-        && let Some(key) = tx.window_key()
-        && s.island_dock.by_key(key).is_some()
-    {
-        dismiss_widget_menu(s, key);
+    if !active {
+        dismiss_window_menu(s, tx.window_key());
     }
     if active && let Some(child) = s.popouts.child(tx.window_key()) {
         if prompt(s).is_some() {
@@ -230,16 +227,21 @@ fn widget_menu_open(s: &State, key: Option<&str>) -> bool {
     s.panel.is_some() && panel(s).is_none() && owns_menu(s, key)
 }
 
-pub(super) fn dismiss_widget_menu(s: &mut State, key: &str) {
-    if context_menu::standard_open_in(s, Some(key)) {
+pub(super) fn dismiss_window_menu(s: &mut State, key: Option<&str>) {
+    if context_menu::standard_open_in(s, key) {
         context_menu::dismiss_standard(s);
     }
-    if s.popouts.menu_owner(key) && s.panel == s.popouts.observed {
+    if key.is_some_and(|id| s.popouts.menu_owner(id)) && s.panel == s.popouts.observed {
         // Removal can run from another window, outside the menu owner's turn.
-        enter(s, Some(key));
+        enter(s, key);
         panels::close(s);
-        leave(s, Some(key));
-    } else if widget_menu_open(s, Some(key)) {
+        leave(s, key);
+    } else if owns_menu(s, key)
+        && !super::close_team_menu(s)
+        && s.panel.is_some()
+        && (panel(s).is_none() || s.menu_over.is_some())
+    {
+        // A reader's menu keeps its page in menu_over. Close only the menu.
         panels::close(s);
     }
 }
