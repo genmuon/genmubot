@@ -93,7 +93,8 @@ fn remote_codex_setup_follows_initial_and_mid_login_read_errors_until_done() {
         &Ok(json!({"cli_jobs":[{"provider":"codex","id":"fixture","stage":"signing_in"}]})),
         later,
     );
-    assert!(watch.due(later));
+    assert!(!watch.due(later));
+    assert!(watch.due(later + Duration::from_secs(2)));
 
     // The background refresh uses the same observer, not "no response means done".
     watch.observed(&offline, later);
@@ -107,6 +108,29 @@ fn remote_codex_setup_follows_initial_and_mid_login_read_errors_until_done() {
         done,
     );
     assert!(!watch.due(done));
+}
+
+#[test]
+fn quiet_desktop_checks_remote_login_independently_without_spinning() {
+    let now = Instant::now();
+    for provider in ["claude", "antigravity", "codex", "cursor", "opencode"] {
+        for stage in ["installing", "upgrading", "signing_in"] {
+            let mut watch = CliStatusWatch::default();
+            let node = "/providers?computer=demo";
+            watch.select(node);
+            watch.started(node, &json!({"job":"fixture"}), now);
+            let accepting = stage == "signing_in";
+            watch.observed(
+                &Ok(json!({"cli_jobs":[{"provider":provider,"id":"fixture","stage":stage,"confirming":accepting}]})),
+                now,
+            );
+            assert!(!watch.due(now), "repeated request without a delay");
+            let bound = if accepting { 500 } else { 3000 };
+            assert!(watch.due(now + Duration::from_millis(bound)));
+            watch.observed(&Ok(json!({"cli_jobs":[]})), now);
+            assert!(!watch.due(now + SYNC_FALLBACK_RESYNC));
+        }
+    }
 }
 
 #[test]

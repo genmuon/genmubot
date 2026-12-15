@@ -2873,6 +2873,24 @@ pub fn read_once(state: &mut State, path: &str) {
     }
 }
 
+/// A code belongs to exactly one prompt on the selected device. The primary's
+/// bootstrap says nothing about a sign-in running on a work computer.
+fn retain_login_input(edits: &mut HashMap<String, TextEdit>, before: &Value, after: &Value) {
+    fn waiting<'a>(data: &'a Value, provider: &str) -> Option<&'a str> {
+        data["cli_jobs"].as_array()?.iter().find(|job| {
+            job["provider"] == provider && job["stage"] == "signing_in" && job["confirming"] != true
+        })?["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+    }
+    edits.retain(|key, _| {
+        let Some(provider) = key.strip_prefix("provider-code-") else {
+            return true;
+        };
+        waiting(before, provider).is_some_and(|id| waiting(after, provider) == Some(id))
+    });
+}
+
 fn refresh_provider_catalogues(state: &mut State, computer: Option<&str>, settings: &str) {
     state.chat_model_reads.remove(settings);
     let paths: Vec<_> = state
@@ -3779,19 +3797,9 @@ fn apply_snapshot(
         });
         (!counts[1].is_empty(), counts[0] != counts[1])
     };
-    state.edits.retain(|key, _| {
-        let Some(provider) = key.strip_prefix("provider-code-") else {
-            return true;
-        };
-        let active = |snapshot: &Value| {
-            snapshot["cli_jobs"].as_array()?.iter().find_map(|job| {
-                (job["provider"] == provider && job["stage"] == "signing_in")
-                    .then(|| job["id"].as_str().map(str::to_owned))
-                    .flatten()
-            })
-        };
-        active(&state.boot).is_some_and(|id| active(&boot) == Some(id))
-    });
+    if state.providers_computer.is_none() {
+        retain_login_input(&mut state.edits, &state.boot, &boot);
+    }
     let team_identity_changed = ["company", "user", "me"]
         .iter()
         .any(|key| state.boot["team"][*key] != boot["team"][*key]);
@@ -4858,10 +4866,18 @@ fn apply_panel_ok(
     active: bool,
     token: Box<dyn std::any::Any>,
 ) {
-    if crate::model::machine_cli_subscriptions(&value)
-        && let Some(computer) = path.strip_prefix("/providers?computer=")
-    {
-        refresh_provider_catalogues(state, Some(computer), &path);
+    if crate::model::is_providers_read(&path) {
+        let old = state.panel_cache.get(&path).unwrap_or(&Value::Null);
+        let node = path.strip_prefix("/providers?computer=");
+        if node.is_some() && path == state.providers_page() {
+            retain_login_input(&mut state.edits, old, &value);
+        }
+        if old["providers"] != value["providers"]
+            || old["choices"] != value["choices"]
+            || old["machine_cli_subscriptions"] != value["machine_cli_subscriptions"]
+        {
+            refresh_provider_catalogues(state, node, &path);
+        }
     }
     if active && !state.hooks.runtime().panel_skips_panel_data(&path) {
         state.panel_data = value.clone();

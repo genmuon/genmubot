@@ -53,6 +53,7 @@ struct Job {
     code: Option<String>,
     error: Option<String>,
     stdin: Option<ChildStdin>,
+    exchange: Option<tokio::sync::oneshot::Sender<bool>>,
     abort: Option<AbortHandle>,
     /// A browser callback only works when the browser and Codex are on this computer.
     codex_browser: bool,
@@ -65,9 +66,9 @@ impl Job {
     fn active(&self) -> bool {
         !matches!(self.stage, "done" | "failed")
     }
-    /// True the first time a link shows up.
+    /// A link and its device code may arrive in different reads.
     fn absorb(&mut self, provider: &str, bytes: &[u8]) -> bool {
-        if self.sent && provider == "antigravity" {
+        if (self.confirming || self.sent) && takes_code(provider) {
             return false;
         }
         self.raw.extend_from_slice(bytes);
@@ -81,18 +82,19 @@ impl Job {
         let Some((lines, _)) = text.rsplit_once('\n') else {
             return false;
         };
-        if !self.codex_browser {
-            self.code = self.code.take().or_else(|| one_time_code(lines));
-        }
+        let new_code = !self.codex_browser && self.code.is_none() && {
+            self.code = one_time_code(lines);
+            self.code.is_some()
+        };
         if self.url.is_some() {
-            return false;
+            return new_code;
         }
         self.url = if self.codex_browser {
             codex_browser_link(lines)
         } else {
             link(lines)
         };
-        self.url.is_some()
+        new_code || self.url.is_some()
     }
 }
 /// The CLI's own output as text: no colours or other terminal controls, and a line it redraws
@@ -259,8 +261,12 @@ async fn read<R: AsyncRead + Unpin>(a: App, provider: String, job: String, strea
     let mut chunk = [0u8; 4096];
     while let Ok(n @ 1..) = stream.read(&mut chunk).await {
         // The sign-in shows in settings only, never in a bot's chat.
-        a.cli
-            .with(&provider, &job, |j| j.absorb(&provider, &chunk[..n]));
+        if a.cli
+            .with(&provider, &job, |j| j.absorb(&provider, &chunk[..n]))
+            == Some(true)
+        {
+            a.sync.bump_boot();
+        }
     }
 }
 async fn run(
@@ -325,16 +331,37 @@ async fn confirm_sign_in<F: std::future::Future<Output = Option<bool>>>(
     interval: Duration,
 ) -> Result<(), String> {
     timeout(limit, async {
+        let mut interval = interval;
         loop {
             if probe().await == Some(true) {
                 return;
             }
             tokio::time::sleep(interval).await;
+            interval = (interval * 2).min(Duration::from_secs(2));
         }
     })
     .await
     .map_err(|_| "登录没有完成：CLI 没有报告有效登录。".into())
 }
+/// Leave time for the person to sign in, but bound the CLI's work after submission.
+async fn exchange(
+    login: impl std::future::Future<Output = Result<(), String>>,
+    received: tokio::sync::oneshot::Receiver<bool>,
+    limit: Duration,
+) -> Result<(), String> {
+    tokio::pin!(login);
+    tokio::select! {
+        biased;
+        result = &mut login => result,
+        sent = received => {
+            if !matches!(sent, Ok(true)) {
+                return Err("这次登录已经结束".into());
+            }
+            timeout(limit, login).await.map_err(|_| "等太久了".to_owned())?
+        }
+    }
+}
+
 /// Some CLIs stay open after the browser finished. A fresh probe saying signed in ends the wait
 /// (`true`); dropping `login` ends the CLI's process group.
 async fn signed_in_early<F: std::future::Future<Output = Option<bool>>>(
@@ -481,6 +508,9 @@ mv -f -- "$binary" "$dir/opencode"
         j.stage = "signing_in";
         j.raw.clear();
     });
+    if install {
+        a.sync.bump_boot();
+    }
     #[cfg(windows)]
     let command = {
         let browser = a
@@ -511,6 +541,16 @@ mv -f -- "$binary" "$dir/opencode"
         LOGIN_LIMIT,
         provider == "antigravity",
     );
+    let login = async {
+        if !takes_code(provider) {
+            return login.await;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        a.cli
+            .with(provider, job, |j| j.exchange = Some(tx))
+            .ok_or_else(|| "这次登录已经结束".to_owned())?;
+        exchange(login, rx, Duration::from_secs(35)).await
+    };
     let early = if matches!(provider, "claude" | "codex" | "cursor") {
         signed_in_early(login, || signed_in(a, provider), Duration::from_secs(2)).await
     } else {
@@ -525,22 +565,18 @@ mv -f -- "$binary" "$dir/opencode"
         // can use other credentials and does not confirm the exchange.
         return Ok(());
     }
-    if matches!(provider, "claude" | "cursor") {
+    if matches!(provider, "claude" | "cursor" | "codex") {
         a.cli.with(provider, job, |job| {
             job.confirming = true;
             job.stdin = None;
         });
+        a.sync.bump_boot();
         confirm_sign_in(
             || signed_in(a, provider),
             Duration::from_secs(35),
-            Duration::from_secs(2),
+            Duration::from_millis(400),
         )
         .await?;
-    } else if cfg!(windows) || provider == "codex" {
-        let signed_in = signed_in(a, provider).await;
-        if signed_in == Some(false) || (cfg!(windows) && signed_in.is_none()) {
-            return Err("登录没有完成：CLI 没有报告有效登录。".into());
-        }
     }
     Ok(())
 }
@@ -549,7 +585,10 @@ async fn set_up(a: App, provider: String, job: String, install: bool) {
     settle(&a, &provider, &job, outcome);
 }
 fn clear_provider_state(a: &App, provider: &str) {
-    a.probes.forget();
+    a.probes.forget_cli(provider);
+    notify_provider_change(a, provider);
+}
+fn notify_provider_change(a: &App, provider: &str) {
     a.limits.forget();
     runner::local_vault::clear_native_check_cache();
     runner::command::clear_cursor_plugin_cache();
@@ -558,39 +597,46 @@ fn clear_provider_state(a: &App, provider: &str) {
     a.sync.bump_boot();
 }
 fn settle(a: &App, provider: &str, job: &str, outcome: Result<(), String>) {
-    clear_provider_state(a, provider);
-    a.cli.with(provider, job, |j| {
-        j.stdin = None;
-        j.confirming = false;
-        let url = j.url.take();
-        let code = j.code.take();
-        match outcome {
-            Ok(()) => {
-                j.stage = "done";
-                j.raw.clear();
-            }
-            Err(error) => {
-                j.sign_in_failed = j.stage == "signing_in";
-                if j.sign_in_failed {
-                    j.raw = plain(&j.raw)
-                        .lines()
-                        .filter(|line| {
-                            !line.contains("https://auth.openai.com/")
-                                && !url.as_ref().is_some_and(|url| line.contains(url))
-                                && !code.as_ref().is_some_and(|code| line.contains(code))
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                        .into_bytes();
+    if a.cli
+        .with(provider, job, |j| {
+            // Invalidate before a remote reader can see the terminal job.
+            a.probes.forget_cli(provider);
+            j.stdin = None;
+            j.exchange = None;
+            j.confirming = false;
+            let url = j.url.take();
+            let code = j.code.take();
+            match outcome {
+                Ok(()) => {
+                    j.stage = "done";
+                    j.raw.clear();
                 }
-                j.stage = "failed";
-                j.error = Some(match &code {
-                    Some(code) => error.replace(code, "[redacted]"),
-                    None => error,
-                });
+                Err(error) => {
+                    j.sign_in_failed = j.stage == "signing_in";
+                    if j.sign_in_failed {
+                        j.raw = plain(&j.raw)
+                            .lines()
+                            .filter(|line| {
+                                !line.contains("https://auth.openai.com/")
+                                    && !url.as_ref().is_some_and(|url| line.contains(url))
+                                    && !code.as_ref().is_some_and(|code| line.contains(code))
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                            .into_bytes();
+                    }
+                    j.stage = "failed";
+                    j.error = Some(match &code {
+                        Some(code) => error.replace(code, "[redacted]"),
+                        None => error,
+                    });
+                }
             }
-        }
-    });
+        })
+        .is_some()
+    {
+        notify_provider_change(a, provider);
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -695,6 +741,7 @@ pub fn start(a: &App, provider: &str, install: bool, remote: bool) -> ApiResult 
             );
         })
         .ok_or_else(|| conflict("这个请求已经结束"))?;
+    a.sync.bump_boot();
     Ok(Json(json!({ "job": job })))
 }
 
@@ -784,7 +831,7 @@ pub async fn save_opencode_key_for(
         Ok(Err(error)) => return Err(error),
         Ok(Ok(None)) | Err(_) => return Err(conflict("OpenCode 未能保存密钥，请重试")),
     }
-    a.probes.forget();
+    a.probes.forget_cli("opencode");
     a.limits.forget();
     still_allowed()?;
     Ok(Json(json!({"saved":true})))
@@ -873,32 +920,43 @@ pub async fn submit_code_for(
     if code.is_empty() || code.len() > 2048 || code.chars().any(char::is_control) {
         return Err(bad("登录码无效"));
     }
+    if !takes_code(id) {
+        return Err(conflict("没有等待登录码的登录"));
+    }
     let job_filter = form.job.as_deref();
     let waiting = guard(Box::new(move || {
         let mut state = a.cli.0.lock().unwrap();
         let job = state.jobs.get_mut(id).filter(|j| {
             j.stage == "signing_in" && !j.confirming && job_filter.is_none_or(|job| job == j.id)
         });
-        Ok(job.and_then(|j| Some((j.id.clone(), j.stdin.take()?))))
+        Ok(job.and_then(|j| {
+            let input = j.stdin.take()?;
+            // Reserve this single submission before the CLI can echo anything.
+            j.confirming = true;
+            Some((j.id.clone(), input))
+        }))
     }))?;
     let (job, mut stdin) = waiting.ok_or_else(|| conflict("没有等待登录码的登录"))?;
     if let Err(error) = still_allowed() {
-        a.cli.with(id, &job, |j| j.stdin = Some(stdin));
+        a.cli.with(id, &job, |j| {
+            j.confirming = false;
+            j.stdin = Some(stdin);
+        });
         return Err(error);
     }
     let sent = stdin.write_all(format!("{code}\n").as_bytes()).await;
     a.cli.with(id, &job, |j| {
-        j.stdin = Some(stdin);
-        if sent.is_ok() {
-            j.sent = true;
-            if id == "antigravity" {
-                j.confirming = true;
-            }
+        j.sent = sent.is_ok();
+        if let Some(notify) = j.exchange.take() {
+            let _ = notify.send(j.sent);
         }
     });
+    // A pipe reader can wait for EOF after the line. Never keep a second prompt open.
+    drop(stdin);
+    a.sync.bump_boot();
     sent.map_err(|_| conflict("这次登录已经结束"))?;
     still_allowed()?;
-    Ok(Json(json!({"sent":true})))
+    Ok(Json(json!({"sent":true, "job":job})))
 }
 
 pub fn cancel_now(a: &App, id: &str) -> ApiResult {
@@ -917,6 +975,7 @@ pub fn cancel_now(a: &App, id: &str) -> ApiResult {
     if let Some(abort) = abort {
         abort.abort();
     }
+    a.sync.bump_boot();
     Ok(Json(json!({"cancelled":true})))
 }
 
@@ -1631,6 +1690,38 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn only_the_exchange_has_a_short_deadline_and_a_broken_pipe_is_terminal() {
+        let limit = Duration::from_millis(35);
+        for sent in [true, false] {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let login = exchange(std::future::pending(), rx, limit);
+            tokio::pin!(login);
+            assert!(
+                timeout(limit * 2, &mut login).await.is_err(),
+                "still waiting for a person"
+            );
+            tx.send(sent).unwrap();
+            let err = timeout(Duration::from_secs(1), login)
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(
+                err,
+                if sent {
+                    "等太久了"
+                } else {
+                    "这次登录已经结束"
+                }
+            );
+        }
+        // A browser callback may finish first, without any manual submission.
+        let (_tx, rx) = tokio::sync::oneshot::channel();
+        assert!(exchange(std::future::ready(Ok(())), rx, limit)
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
     async fn login_confirmation_waits_for_a_positive_probe() {
         let mut status = [Some(false), None, Some(true)].into_iter();
         confirm_sign_in(
@@ -1721,6 +1812,75 @@ mod tests {
             let expected = if code == "accepted" { "done" } else { "failed" };
             assert_eq!(a.cli.snapshot()[0]["stage"], expected);
         }
+    }
+
+    #[test]
+    fn finishing_setup_refreshes_only_the_affected_cli() {
+        for (target, _, _) in runner::ENGINES {
+            let a = crate::solo_app();
+            let other = if target == "claude" {
+                "codex"
+            } else {
+                "claude"
+            };
+            for provider in [target, other] {
+                a.probes
+                    .remember_models(provider, vec![json!({"id": "model"})]);
+            }
+            let job = a.cli.begin(target, "signing_in").unwrap();
+            settle(&a, target, &job, Err("cancelled".into()));
+            let mut choice = crate::bot_config::ModelChoice {
+                model: Some("model".into()),
+                effort: Some("invalid".into()),
+                ..Default::default()
+            };
+            providers::fit_choice(&a, &a.db.lock().unwrap(), other, &mut choice);
+            assert_eq!(choice.effort, None, "unrelated {other} lost its model list");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_submission_is_one_shot_and_closes_the_input_before_confirmation() {
+        let (a, _dir) = crate::tests::with_bot();
+        let id = "claude";
+        let job = a.cli.begin(id, "signing_in").unwrap();
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf 'Open https://example.invalid/start\\n'; read -r answer && [ \"$answer\" = fixture ] || exit 1; cat >/dev/null; echo \"$answer\""])
+            .stdin(Stdio::piped()).stdout(Stdio::piped());
+        let login = run(&a, id, &job, command, Duration::from_secs(3), false);
+        tokio::pin!(login);
+        tokio::select! {
+            result = &mut login => panic!("login exited before input: {result:?}"),
+            _ = async {
+                while a.cli.snapshot()[0]["url"].is_null() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            } => {}
+        }
+        let submit = || {
+            submit_code(
+                State(a.clone()),
+                Path(id.into()),
+                Json(SignInCode {
+                    code: "fixture".into(),
+                    job: Some(job.clone()),
+                }),
+            )
+        };
+        let Json(reply) = submit().await.unwrap();
+        assert_eq!(reply["sent"], true);
+        let waiting = &a.cli.snapshot()[0];
+        assert_eq!(waiting["confirming"], true);
+        assert_eq!(waiting["takes_code"], false);
+        assert!(waiting["url"].is_null());
+        assert_eq!(waiting["stage"], "signing_in");
+        assert!(submit().await.is_err());
+        timeout(Duration::from_secs(1), login)
+            .await
+            .expect("stdin still open")
+            .unwrap();
+        assert!(!a.cli.snapshot()[0].to_string().contains("fixture"));
     }
 
     #[cfg(unix)]
@@ -1833,7 +1993,6 @@ mod tests {
             .route("/providers/{id}/login/code", post(submit_code))
             .with_state(a.clone());
         for (provider, form, expected) in [
-            ("claude", json!({"code":"legacy"}), StatusCode::OK),
             (
                 "claude",
                 json!({"code":"stale","job":stale}),
@@ -1880,11 +2039,7 @@ mod tests {
                 json!({"code":" desktop ","job":current}),
                 StatusCode::OK,
             ),
-            (
-                "claude",
-                json!({"code":"null job","job":null}),
-                StatusCode::OK,
-            ),
+            ("claude", json!({"code":"repeat"}), StatusCode::CONFLICT),
         ] {
             let request = Request::post(format!("/providers/{provider}/login/code"))
                 .header("content-type", "application/json")
@@ -1952,7 +2107,35 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(result.stdout, b"legacy\ndesktop\nnull job\n");
+        assert_eq!(result.stdout, b"desktop\n");
+        // Each successful submission consumes its own prompt, even for older clients.
+        for form in [
+            json!({"code":"legacy"}),
+            json!({"code":"legacy","job":null}),
+        ] {
+            let _ = cancel_now(&a, "claude").unwrap();
+            let job = a.cli.begin("claude", "signing_in").unwrap();
+            let mut child = Command::new("cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            a.cli.with("claude", &job, |j| j.stdin = child.stdin.take());
+            let request = Request::post("/providers/claude/login/code")
+                .header("content-type", "application/json")
+                .body(Body::from(form.to_string()))
+                .unwrap();
+            assert_eq!(
+                router.clone().oneshot(request).await.unwrap().status(),
+                StatusCode::OK
+            );
+            let reply = timeout(Duration::from_secs(3), child.wait_with_output())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(reply.stdout, b"legacy\n");
+        }
     }
 
     #[test]
@@ -2043,14 +2226,14 @@ mod tests {
             "\u{1b}[4;1H4\u{1b}[5;1Hfunc main() {}\r\n".as_bytes(),
         );
         assert_eq!(job.raw, before);
-        // Claude answers in plain lines, which do show.
+        // A line-based CLI can echo the code too. Show status, never that output.
         let mut claude = Job {
             stage: "signing_in",
             sent: true,
             ..Default::default()
         };
-        claude.absorb("claude", b"Login successful.\n");
-        assert_eq!(plain(&claude.raw), "Login successful.\n");
+        claude.absorb("claude", b"echoed-code\nLogin successful.\n");
+        assert!(claude.raw.is_empty());
     }
     #[test]
     fn a_job_keeps_only_the_tail_and_reports_its_link_once() {
@@ -2198,7 +2381,10 @@ mod tests {
             ..Default::default()
         };
         assert!(device.absorb("codex", b"Open https://auth.openai.com/codex/device\n"));
-        assert!(!device.absorb("codex", b"AAAA-3333\n"));
+        // A split device code wakes the page once, just like the link.
+        assert!(!device.absorb("codex", b"AAAA-"));
+        assert!(device.absorb("codex", b"3333\n"));
+        assert!(!device.absorb("codex", b"waiting...\n"));
         assert_eq!(
             device.url.as_deref(),
             Some("https://auth.openai.com/codex/device")

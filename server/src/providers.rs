@@ -99,8 +99,23 @@ fn with_default_effort(mut row: Value, default: Option<&str>) -> Value {
     }
     row
 }
-/// Whether it is signed in, as whom, and its models.
-type Found = (Option<bool>, Option<String>, Vec<Value>);
+/// One result for both the computer's own page and its owner's remote view.
+#[derive(Clone, Default)]
+struct Found {
+    signed_in: Option<bool>,
+    subscription: Option<bool>,
+    account: Option<String>,
+    models: Vec<Value>,
+}
+impl Found {
+    fn status(&self, id: &str, machine: bool) -> Option<bool> {
+        if machine && matches!(id, "codex" | "claude") {
+            Some(self.signed_in == Some(true) && self.subscription == Some(true))
+        } else {
+            self.signed_in
+        }
+    }
+}
 /// What the CLIs said last. The page shows it at once instead of waiting for the slowest CLI,
 /// which takes seconds on Windows and up to its time limit when it cannot answer.
 #[derive(Default)]
@@ -154,6 +169,13 @@ impl Probes {
         let entry = map.entry(id.to_owned()).or_insert(0);
         *entry = entry.saturating_add(1);
     }
+    /// A change to one CLI must not make sign-in wait for every other program again.
+    pub(crate) fn forget_cli(&self, provider: &str) {
+        let mut heard = self.heard.lock().unwrap();
+        heard.era += 1;
+        heard.found.remove(provider);
+        heard.models.remove(provider);
+    }
     pub fn forget(&self) {
         let mut heard = self.heard.lock().unwrap();
         heard.era += 1;
@@ -181,7 +203,18 @@ fn usable(a: &App, provider: &Value) -> Option<String> {
 }
 async fn ask(a: &App, id: &str) -> Found {
     let p = &*a.probes;
-    match id {
+    if a.desktop_primary.is_some() && matches!(id, "codex" | "claude") {
+        let models = async {
+            if id == "claude" {
+                remembered(p, "claude", claude_models(a)).await
+            } else {
+                codex_models_now(a).await
+            }
+        };
+        let (login, models) = tokio::join!(desktop_login(a, id), models);
+        return Found { models, ..login };
+    }
+    let (signed_in, account, models) = match id {
         "claude" => {
             let (account, models) =
                 tokio::join!(claude_account(a), remembered(p, "claude", claude_models(a)));
@@ -206,24 +239,37 @@ async fn ask(a: &App, id: &str) -> Found {
             (Some(!cfg!(windows) || !models.is_empty()), account, models)
         }
         _ => (None, None, Vec::new()),
+    };
+    Found {
+        signed_in,
+        account,
+        models,
+        subscription: None,
     }
 }
-/// Each CLI is asked at once, and the answers are kept unless they were forgotten meanwhile.
-/// Called holding `round`.
-async fn ask_all(a: &App, ids: &[String]) -> Option<BTreeMap<String, Found>> {
-    let era = a.probes.heard.lock().unwrap().era;
-    let found: BTreeMap<String, Found> = futures_util::future::join_all(
+/// A foreground read fills only gaps. The background pass refreshes every enabled CLI.
+/// Called holding `round`. An intervening sign-in invalidates either kind of pass.
+async fn ask_all(a: &App, ids: &[String], refresh: bool) -> Option<BTreeMap<String, Found>> {
+    let (era, mut found, previous) = {
+        let heard = a.probes.heard.lock().unwrap();
+        if refresh || heard.at.is_none() {
+            (heard.era, BTreeMap::new(), None)
+        } else {
+            (heard.era, heard.found.clone(), heard.at)
+        }
+    };
+    let fresh = futures_util::future::join_all(
         ids.iter()
+            .filter(|id| !found.contains_key(*id))
             .map(|id| async move { (id.clone(), ask(a, id).await) }),
     )
-    .await
-    .into_iter()
-    .collect();
+    .await;
+    found.extend(fresh);
     keep(
         &mut a.probes.heard.lock().unwrap(),
         era,
         &found,
-        Instant::now(),
+        previous.unwrap_or_else(Instant::now),
     )
     .then_some(found)
 }
@@ -250,7 +296,7 @@ fn recheck(a: &App, ids: Vec<String>) {
     let a = a.clone();
     tokio::spawn(async move {
         let _round = a.probes.round.lock().await;
-        let _ = ask_all(&a, &ids).await;
+        let _ = ask_all(&a, &ids, true).await;
         a.probes.asking.store(false, Ordering::SeqCst);
     });
 }
@@ -270,10 +316,10 @@ async fn answers(a: &App, ids: &[String]) -> BTreeMap<String, Found> {
     let reused = reuse(&p.heard.lock().unwrap(), ids, Instant::now());
     match reused {
         Some((found, _)) => found,
-        None => match ask_all(a, ids).await {
+        None => match ask_all(a, ids, false).await {
             Some(found) => found,
             // Sign-in or installation finished while the first round was still asking.
-            None => ask_all(a, ids).await.unwrap_or_default(),
+            None => ask_all(a, ids, false).await.unwrap_or_default(),
         },
     }
 }
@@ -284,7 +330,7 @@ pub fn signed_in_lately(p: &Probes, id: &str) -> Option<bool> {
         .unwrap()
         .found
         .get(id)
-        .and_then(|found| found.0)
+        .and_then(|found| found.signed_in)
 }
 /// At startup, so the first time the page opens it does not wait either.
 pub fn warm(a: &App) {
@@ -959,7 +1005,7 @@ pub fn company_catalogue(a: &App, c: &Connection) -> rusqlite::Result<CompanyCat
 }
 /// The CLIs on this computer, whether each is signed in and what it can run: all of the providers
 /// page that is the computer's own. Another desktop answers it for work computers.
-async fn engines(a: &App) -> Value {
+async fn engines(a: &App, machine: bool) -> Value {
     let mut providers = runner::catalog(a);
     let ids: Vec<String> = providers
         .as_array()
@@ -969,11 +1015,16 @@ async fn engines(a: &App) -> Value {
         .collect();
     let mut found = answers(a, &ids).await;
     for provider in providers.as_array_mut().into_iter().flatten() {
-        let (signed_in, account, models) = provider["id"]
-            .as_str()
-            .filter(|id| ids.iter().any(|usable| usable == id))
-            .and_then(|id| found.remove(id))
-            .unwrap_or((None, None, Vec::new()));
+        let id = provider["id"].as_str().unwrap_or_default();
+        let answer = found
+            .remove(id)
+            .filter(|_| ids.iter().any(|usable| usable == id))
+            .unwrap_or_default();
+        let signed_in = answer.status(id, machine);
+        let Found {
+            account, models, ..
+        } = answer;
+        let account = account.filter(|_| !machine || signed_in == Some(true));
         // Running on its free models with no account: usable, and still offered a sign-in.
         provider["free"] =
             json!(provider["id"] == "opencode" && signed_in == Some(true) && account.is_none());
@@ -982,6 +1033,17 @@ async fn engines(a: &App) -> Value {
         provider["models"] = Value::Array(models);
     }
     providers
+}
+/// The final job snapshot stops remote polling. If setup invalidated the first
+/// read, use the refreshed answers with that snapshot, never the old sign-in.
+async fn engines_with_jobs(a: &App, machine: bool) -> (Value, Vec<Value>) {
+    let era = a.probes.heard.lock().unwrap().era;
+    let mut providers = engines(a, machine).await;
+    let jobs = a.cli.snapshot();
+    if a.probes.heard.lock().unwrap().era != era {
+        providers = engines(a, machine).await;
+    }
+    (providers, jobs)
 }
 /// The preset API vendors a providers page offers.
 pub fn preset_catalogue(company: bool) -> Vec<Value> {
@@ -1126,12 +1188,12 @@ pub async fn engines_here(
         // Its owner sees this Mac's CLIs as its own providers page has them; other admins only
         // which there are, with no sign-in or account of the owner's.
         let owner = current_machine_owner(&a, &node.0);
-        let mut providers = if owner {
-            engines(&a).await
+        let (mut providers, cli_jobs) = if owner {
+            engines_with_jobs(&a, true).await
         } else {
-            runner::catalog(&a)
+            (runner::catalog(&a), Vec::new())
         };
-        let (choices, cli_jobs, cli_updates) = if owner {
+        let (choices, cli_updates) = if owner {
             a.hooks
                 .lifecycle()
                 .with_current_target(&a, &node.0, || {
@@ -1140,15 +1202,16 @@ pub async fn engines_here(
                     }
                     Ok((
                         json!(saved_choices(&a.db.lock().unwrap())?),
-                        a.cli.snapshot(),
                         cli_setup::updates(&a),
                     ))
                 })
                 .ok_or_else(|| ApiError(StatusCode::FORBIDDEN, "团队服务器已切换".into()))??
         } else {
-            (json!({}), Vec::new(), Vec::new())
+            (json!({}), Vec::new())
         };
         for row in providers.as_array_mut().into_iter().flatten() {
+            row["machine_cli"] =
+                (owner && row["id"].as_str().is_some_and(runner::machine_provider)).into();
             if !owner {
                 row["installable"] = false.into();
                 row["models"] = json!([]);
@@ -1170,9 +1233,10 @@ pub async fn engines_here(
         })));
     }
     let choices = saved_choices(&a.db.lock().unwrap())?;
+    let (providers, cli_jobs) = engines_with_jobs(&a, false).await;
     Ok(Json(json!({
-        "providers": engines(&a).await,
-        "cli_jobs": a.cli.snapshot(),
+        "providers": providers,
+        "cli_jobs": cli_jobs,
         "cli_updates": cli_setup::updates(&a),
         // What the owner chose for this computer's CLIs, as the primary last sent it.
         "choices": choices,
@@ -1228,7 +1292,7 @@ async fn listed(a: &App, on: On, owner: Option<String>, own_cli: bool) -> ApiRes
         })));
     }
     let (mut providers, mut jobs) = match &on.computer {
-        None => (engines(a).await, None),
+        None => (engines(a, false).await, None),
         Some(computer) => {
             let (status, mut there) = a
                 .hooks
@@ -1684,7 +1748,7 @@ pub fn fit_choice(a: &App, c: &Connection, provider: &str, choice: &mut bot_conf
         .models
         .get(provider)
         .map(|(_, models)| models)
-        .or_else(|| heard.found.get(provider).map(|found| &found.2));
+        .or_else(|| heard.found.get(provider).map(|found| &found.models));
     if let Some(models) = listed.filter(|models| !models.is_empty()) {
         fit_listed(models, grouped, choice);
     } else if provider == "codex" {

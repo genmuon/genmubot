@@ -2894,6 +2894,43 @@ fn a_panel_opened_outside_mail_cancels_queued_and_dispatched_assistant_intent() 
 }
 
 #[test]
+fn remote_login_input_survives_primary_updates_but_never_follows_another_job() {
+    let mut state = State {
+        ready: true,
+        providers_computer: Some("studio".into()),
+        panel: Some("providers".into()),
+        ..State::default()
+    };
+    let path = state.providers_page();
+    let login = |id: &str| {
+        json!({
+            "cli_jobs":[{"provider":"claude","id":id,"stage":"signing_in","takes_code":true}]
+        })
+    };
+    apply_ev(&mut state, panel_ev(&path, Ok(login("first"))));
+    let key = "provider-code-claude";
+    state
+        .edits
+        .insert(key.into(), rune::TextEdit::new("typing"));
+    apply_ev(&mut state, snap_ev(json!({"cli_jobs":[]}), vec![], vec![]));
+    apply_ev(
+        &mut state,
+        panel_ev("/providers?computer=elsewhere", Ok(login("other"))),
+    );
+    apply_ev(&mut state, panel_ev(&path, Ok(login("first"))));
+    assert!(state.edits.contains_key(key));
+    apply_ev(&mut state, panel_ev(&path, Ok(login("second"))));
+    assert!(!state.edits.contains_key(key));
+    state
+        .edits
+        .insert(key.into(), rune::TextEdit::new("typing"));
+    let mut confirmed = login("second");
+    confirmed["cli_jobs"][0]["confirming"] = true.into();
+    apply_ev(&mut state, panel_ev(&path, Ok(confirmed)));
+    assert!(!state.edits.contains_key(key));
+}
+
+#[test]
 fn refreshing_a_machine_cli_reloads_only_its_bots_model_catalogues() {
     let mut state = State {
         boot: json!({"team":{"admin":true}}),
@@ -2921,6 +2958,18 @@ fn refreshing_a_machine_cli_reloads_only_its_bots_model_catalogues() {
         panel_ev(settings, Ok(refreshed.clone()))
     ));
     assert_eq!(state.panel_cache[settings], refreshed);
+    assert!(!state.panel_cache.contains_key(&studio));
+    assert!(state.panel_cache.contains_key(&other));
+    state.panel_cache.insert(studio.clone(), refreshed.clone());
+    let mut same_models = refreshed;
+    same_models["cli_jobs"] = json!([{"id":"j","stage":"signing_in"}]);
+    apply_ev(&mut state, panel_ev(settings, Ok(same_models.clone())));
+    assert!(
+        state.panel_cache.contains_key(&studio),
+        "an unchanged poll must keep the catalogue"
+    );
+    same_models["providers"][0]["signed_in"] = false.into();
+    apply_ev(&mut state, panel_ev(settings, Ok(same_models)));
     assert!(!state.panel_cache.contains_key(&studio));
     assert!(state.panel_cache.contains_key(&other));
 }

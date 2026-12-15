@@ -490,7 +490,14 @@ pub(crate) fn machine_cli_subscriptions(data: &Value) -> bool {
 }
 
 pub(crate) fn machine_cli_ready(provider: &Value) -> bool {
-    matches!(provider["id"].as_str(), Some("codex" | "claude"))
+    // Older work computers only accept Codex and Claude. Require a positive
+    // capability from the target before offering Antigravity on a shared Mac.
+    let offered = match provider["id"].as_str() {
+        Some("codex" | "claude") => provider["machine_cli"] != false,
+        Some("antigravity") => provider["machine_cli"] == true,
+        _ => false,
+    };
+    offered
         && provider["installed"] == true
         && provider["enabled"] == true
         && provider["signed_in"] == true

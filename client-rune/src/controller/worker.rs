@@ -1588,13 +1588,16 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                 Duration::from_millis(500)
             };
         }
-        if self.refresh_providers {
+        if self.refresh_providers && self.cli_watch.pending.is_none() {
             return Duration::ZERO;
         }
         let mut timeout = Duration::from_millis(1000);
         let clamp = |timeout: &mut Duration, deadline: Instant| {
             *timeout = (*timeout).min(deadline.saturating_duration_since(now));
         };
+        if let Some(at) = self.cli_watch.next(now) {
+            clamp(&mut timeout, at);
+        }
         if let Some((_, _, at)) = &self.pending_preferences {
             clamp(&mut timeout, *at + Duration::from_millis(500));
         }
@@ -1723,6 +1726,7 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
         self.chat_failures = 0;
         self.preference_failures = 0;
         self.last_cli_stages = None;
+        self.cli_watch.clear();
         self.refresh_providers = self.providers_watched;
         self.emit(Event::SessionReset);
         #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -3478,11 +3482,14 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                 LoopStep::SkipPoll
             };
         }
-        let is_providers = crate::model::is_providers_read(&path);
-        if is_providers {
-            self.providers_watched = true;
-            self.refresh_providers = false;
-            self.cli_watch.select(&path);
+        if crate::model::is_providers_read(&path) && plain_read(&path) {
+            if mutation_api(&self.api, session).is_ok() {
+                self.providers_watched = true;
+                self.cli_watch.select(&path);
+                self.refresh_providers = self.cli_watch.pending.is_none();
+                self.poll_providers_refresh();
+            }
+            return LoopStep::Poll;
         }
         let value = if plain_read(&path) {
             self.api
@@ -3508,10 +3515,6 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
         {
             self.restart_session();
             return LoopStep::SkipPoll;
-        }
-        // A job already running on another computer is followed from here on.
-        if is_providers {
-            self.cli_watch.observed(&value, Instant::now());
         }
         let path = if crate::view::panels::routines::reads_runs(&path) {
             crate::view::panels::routines::runs_cache_path(&path).to_owned()
@@ -3815,17 +3818,15 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                         .boot,
                 );
                 let now = Instant::now();
-                if self.providers_watched {
-                    if self
+                if self.providers_watched
+                    && !self.cli_watch.remote()
+                    && self
                         .last_cli_stages
                         .as_ref()
                         .is_some_and(|old| *old != stages)
-                    {
-                        self.cli_watch.bootstrap_changed(now);
-                        self.refresh_providers = true;
-                    } else if self.cli_watch.due(now) {
-                        self.refresh_providers = true;
-                    }
+                {
+                    self.cli_watch.bootstrap_changed(now);
+                    self.refresh_providers = true;
                 }
                 self.last_cli_stages = Some(stages);
                 self.list_failures = 0;
@@ -4153,21 +4154,37 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
     }
 
     fn poll_providers_refresh(&mut self) {
-        if !self.refresh_providers {
-            return;
-        }
-        let Some(client) = self.api.as_ref() else {
+        let Some(client) = self.api.as_ref().filter(|api| api.is_current()) else {
             return;
         };
-        let value = client.for_poll().get_slow(&self.cli_watch.page, 30);
-        if self.backend.resume_pending() {
+        if let Some(pending) = &self.cli_watch.pending {
+            let value = match pending.try_recv() {
+                Ok(value) => value,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => Err("后台读取没有完成。".to_owned()),
+            };
+            self.cli_watch.pending = None;
+            if !self.refresh_providers {
+                self.cli_watch.observed(&value, Instant::now());
+                self.emit(Event::Panel {
+                    path: self.cli_watch.page.clone(),
+                    value,
+                });
+            }
+        }
+        if !self.refresh_providers && !self.cli_watch.due(Instant::now()) {
             return;
         }
+        // A slow work computer must not hold the chat worker or a cancellation behind it.
+        let api = client.for_poll();
+        let path = self.cli_watch.page.clone();
+        let wake = self.wake.clone();
+        let (tx, rx) = mpsc::channel();
+        self.cli_watch.pending = Some(rx);
         self.refresh_providers = false;
-        self.cli_watch.observed(&value, Instant::now());
-        self.emit(Event::Panel {
-            path: self.cli_watch.page.clone(),
-            value,
+        std::thread::spawn(move || {
+            let _ = tx.send(api.get_slow(&path, 30));
+            wake_worker(&wake);
         });
     }
 
@@ -4781,6 +4798,7 @@ fn array(value: Value, key: &str) -> Vec<Value> {
 /// reports a stage change only once. A timeout on either path must not lose the refresh.
 struct CliStatusWatch {
     page: String,
+    pending: Option<mpsc::Receiver<genmubot_client_core::Reply>>,
     until: Option<Instant>,
     retry_at: Option<Instant>,
 }
@@ -4788,6 +4806,7 @@ impl Default for CliStatusWatch {
     fn default() -> Self {
         Self {
             page: "/providers".into(),
+            pending: None,
             until: None,
             retry_at: None,
         }
@@ -4811,12 +4830,18 @@ impl CliStatusWatch {
     }
 
     fn clear(&mut self) {
+        self.pending = None;
         self.until = None;
         self.retry_at = None;
     }
 
     fn started(&mut self, page: &str, reply: &Value, now: Instant) {
-        if self.page == page && reply["job"].as_str().is_some_and(|id| !id.is_empty()) {
+        if self.page != page {
+            return;
+        }
+        // A pre-mutation read must not put an old login prompt back on screen.
+        self.pending = None;
+        if reply["sent"] == true || reply["job"].as_str().is_some_and(|id| !id.is_empty()) {
             self.until = Some(
                 now + if self.remote() {
                     Self::REMOTE_LIMIT
@@ -4839,7 +4864,18 @@ impl CliStatusWatch {
         match reply {
             Ok(value) if self.remote() && cli_busy(value) => {
                 self.until.get_or_insert(now + Self::REMOTE_LIMIT);
-                self.retry_at = None;
+                let confirming = value["cli_jobs"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|job| job["confirming"] == true);
+                self.retry_at = Some(
+                    now + if confirming {
+                        Duration::from_millis(400)
+                    } else {
+                        Duration::from_secs(2)
+                    },
+                );
             }
             Err(_) if self.until.is_some_and(|until| now < until) => {
                 self.retry_at = Some(now + Self::RETRY);
@@ -4848,9 +4884,12 @@ impl CliStatusWatch {
         }
     }
 
+    fn next(&self, now: Instant) -> Option<Instant> {
+        (self.pending.is_none() && now < self.until?).then(|| self.retry_at.unwrap_or(now))
+    }
+
     fn due(&self, now: Instant) -> bool {
-        self.until.is_some_and(|until| now < until)
-            && self.retry_at.is_none_or(|after| now >= after)
+        self.next(now).is_some_and(|after| now >= after)
     }
 }
 
@@ -6277,6 +6316,50 @@ mod etag_tests {
         let (server, session) = crate::controller::tests::ready_backend(port, home.path());
         let api = Api::new(port, server.clone(), Some(session));
         (home, server, session, api)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn idle_remote_code_confirmation_completes_without_a_chat_or_list_update() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (_home, server, session, api) = ready_test_api(listener.local_addr().unwrap().port());
+        let path = "/providers?computer=studio";
+        let thread = std::thread::spawn(move || {
+            for stage in ["signing_in", "done"] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let request = BufReader::new(&socket).lines().next().unwrap().unwrap();
+                assert!(request.starts_with("GET /api/providers?computer=studio "));
+                let body = json!({"cli_jobs":[{"id":"j","provider":"claude","stage":stage,"confirming":stage=="signing_in"}]}).to_string();
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            }
+        });
+        let (mut worker, events) = test_worker();
+        worker.backend = server.clone();
+        worker.api = Some(api);
+        worker.next_lists = Instant::now() + SYNC_FALLBACK_RESYNC;
+        worker.next_chat = worker.next_lists;
+        worker.handle_read_panel(session, path.into());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for expected in ["signing_in", "done"] {
+            let reply = loop {
+                worker.poll_providers_refresh();
+                if let Ok(Event::Panel { path: page, value }) = events.try_recv() {
+                    assert_eq!(page, path);
+                    break value.unwrap();
+                }
+                assert!(Instant::now() < deadline, "no reply for {expected}");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert_eq!(reply["cli_jobs"][0]["stage"], expected);
+            if expected == "signing_in" {
+                assert!(worker.idle_wait_timeout() <= Duration::from_millis(400));
+                assert!(worker.cli_watch.pending.is_none());
+            }
+        }
+        assert!(worker.cli_watch.next(Instant::now()).is_none());
+        server.quit();
+        thread.join().unwrap();
     }
 
     #[cfg(unix)]
