@@ -951,6 +951,8 @@ fn selection_action_sends_only_its_quote_even_while_the_target_chat_loads() {
         })
         .expect("one independent ask");
     assert_eq!(scope.conversation.bot, "beta");
+    assert_eq!(body["request_id"], key);
+    assert!(!key.starts_with("action:"));
     assert_eq!(body["queue"], true);
     assert_eq!(body["content"], "解释一下");
     assert_eq!(body["attachment_ids"], json!([]));

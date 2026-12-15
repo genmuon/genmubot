@@ -3131,7 +3131,7 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
             if state.backend_session != Some(scope.session) {
                 return false;
             }
-            if key.starts_with("action:") {
+            if key.starts_with(quick_action::REQUEST_PREFIX) {
                 if quick_action::sending(state, &key)
                     && state.composition_scope().as_ref() == Some(&scope)
                 {

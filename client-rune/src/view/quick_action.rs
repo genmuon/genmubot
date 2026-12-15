@@ -6,6 +6,9 @@ use crate::theme::tr;
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
+// "action:" is reserved for server-created approvals.
+pub(crate) const REQUEST_PREFIX: &str = "quick-";
+
 #[derive(PartialEq)]
 enum Trigger {
     Starter(String),
@@ -150,7 +153,10 @@ fn send(
     if s.plan_mode.get(&target.key()).copied().unwrap_or(false) {
         snapshot.mode = Some("plan".into());
     }
-    let key = format!("action:{}", genmubot_client_core::Api::request_id());
+    let key = format!(
+        "{REQUEST_PREFIX}{}",
+        genmubot_client_core::Api::request_id()
+    );
     s.error = None;
     s.actions.push(Action::Send {
         origin: SendOrigin::Widget,
