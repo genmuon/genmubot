@@ -1101,6 +1101,27 @@ fn a_fresh_codex_lists_models_from_its_app_server_answer() {
     assert!(parse_codex(&codex_listed(&json!({"error":{}})), "").is_empty());
 }
 #[test]
+fn a_local_key_login_never_becomes_a_machine_subscription() {
+    for provider in ["claude", "codex"] {
+        for signed_in in [None, Some(false), Some(true)] {
+            for subscription in [None, Some(false), Some(true)] {
+                let found = Found {
+                    signed_in,
+                    subscription,
+                    ..Default::default()
+                };
+                assert_eq!(found.status(provider, false), signed_in);
+                assert_eq!(
+                    found.status(provider, true),
+                    Some(signed_in == Some(true) && subscription == Some(true))
+                );
+                assert_eq!(found.status("cursor", true), signed_in);
+            }
+        }
+    }
+}
+
+#[test]
 fn the_page_shows_the_last_answers_and_asks_again_only_when_due() {
     let start = Instant::now();
     let mut heard = Heard {
@@ -1113,21 +1134,39 @@ fn the_page_shows_the_last_answers_and_asks_again_only_when_due() {
     // Nothing heard yet: the first listing waits for the CLIs.
     assert!(reuse(&heard, &ids, start).is_none());
     let answers = BTreeMap::from([
-        ("claude".to_owned(), (Some(true), None, Vec::new())),
-        ("codex".to_owned(), (Some(false), None, Vec::new())),
+        (
+            "claude".to_owned(),
+            Found {
+                signed_in: Some(true),
+                ..Default::default()
+            },
+        ),
+        (
+            "codex".to_owned(),
+            Found {
+                signed_in: Some(false),
+                ..Default::default()
+            },
+        ),
     ]);
     assert!(keep(&mut heard, 3, &answers, start));
     let (found, due) = reuse(&heard, &ids, start + RECHECK / 2).unwrap();
-    assert_eq!(found["claude"].0, Some(true));
+    assert_eq!(found["claude"].signed_in, Some(true));
     assert!(!due);
     assert!(reuse(&heard, &ids, start + RECHECK).unwrap().1);
     // A CLI that can answer now and was never asked is asked, not shown as nothing.
     assert!(reuse(&heard, &["cursor".to_owned()], start).is_none());
     // Answers asked for before a sign-in moved the era on are dropped.
     heard.era = 4;
-    let stale = BTreeMap::from([("claude".to_owned(), (Some(false), None, Vec::new()))]);
+    let stale = BTreeMap::from([(
+        "claude".to_owned(),
+        Found {
+            signed_in: Some(false),
+            ..Default::default()
+        },
+    )]);
     assert!(!keep(&mut heard, 3, &stale, start + RECHECK));
-    assert_eq!(heard.found["claude"].0, Some(true));
+    assert_eq!(heard.found["claude"].signed_in, Some(true));
 }
 #[tokio::test]
 async fn a_model_lookup_discarded_by_sign_in_cannot_populate_the_new_cache() {

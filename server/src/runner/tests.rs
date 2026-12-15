@@ -2194,6 +2194,73 @@ fn account_launch<'a>(
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn machine_launch_scope_and_state_directories_match_the_selected_cli_home() {
+    let mut a = crate::solo_app();
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("account");
+    a.profile = std::sync::Arc::new(crate::service::Profile {
+        home: tmp.path().join("app"),
+        codex: home.join(".codex"),
+        claude: home.join(".claude"),
+        history: Some(home.clone()),
+    });
+    let profile = a.profile.computer_cli();
+    let choice = ModelChoice::default();
+    for provider in [
+        "codex",
+        "claude",
+        "antigravity",
+        "opencode",
+        "cursor",
+        "gemini",
+        "unknown",
+    ] {
+        for access in TIERS {
+            let mut launch = account_launch(&a, &choice, provider, None, None);
+            launch.access = access;
+            launch.scoped_desktop_profile = Some(ScopedDesktopProfile::Machine {
+                profile: &profile,
+                codex_auth_store: (provider == "codex").then_some("file"),
+            });
+            assert!(check_scope(&launch, false).is_err());
+            launch.team_desktop = true;
+            assert_eq!(
+                check_scope(&launch, false).is_ok(),
+                matches!(provider, "codex" | "claude" | "antigravity"),
+                "{provider} {access:?}"
+            );
+            if provider != "antigravity" || access == Access::Full {
+                continue;
+            }
+            let walls = Walls::default();
+            let boundary = local_vault::boundary(true, provider, access, false).unwrap();
+            assert_eq!(boundary, Some(local_vault::Boundary::Seatbelt));
+            let writes = os_sandbox_writes(
+                &launch,
+                provider,
+                boundary,
+                tmp.path(),
+                &walls,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(writes.write_project, access == Access::Workspace);
+            assert_eq!(
+                writes.state_dirs,
+                [
+                    home.join(".gemini/antigravity-cli"),
+                    home.join("Library/Caches")
+                ]
+            );
+        }
+    }
+}
+
 #[cfg(not(windows))]
 #[test]
 fn every_account_runs_the_computers_own_cli_and_sign_in() {

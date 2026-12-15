@@ -995,6 +995,38 @@ fn a_run_cut_off_by_a_restart_says_so_and_can_be_retried() {
 }
 
 #[test]
+fn a_failed_reply_remembers_its_execution_node_through_model_fallback() {
+    for node in ["server", "studio"] {
+        let rows = bubbles(
+            &[
+                prompt(1, "t", "translate"),
+                event(
+                    2,
+                    "t",
+                    "running",
+                    json!({
+                        "provider":"codex", "execution_node":node, "execution_owner":"private-owner"
+                    }),
+                ),
+                event(3, "t", "fallback", json!({"from":"codex","to":"claude"})),
+                output(4, "t", json!({"type":"error","message":"401 Unauthorized"})),
+                event(
+                    5,
+                    "t",
+                    "failed",
+                    json!({"message":"CLI exited unsuccessfully"}),
+                ),
+            ],
+            &[],
+        );
+        let row = rows.iter().find(|row| row["failed"] == true).unwrap();
+        assert_eq!(row["run"]["provider"], "claude");
+        assert_eq!(row["run"]["execution_node"], node);
+        assert!(!row.to_string().contains("private-owner"));
+    }
+}
+
+#[test]
 fn failures_stay_on_their_turn_and_only_the_latest_can_be_retried() {
     let rows = dialogue(&[
         json!({"id":1,"task_id":"old","kind":"user_message","content":"旧请求"}),
@@ -2145,12 +2177,18 @@ fn the_queue_place_is_the_newest_queued_event_until_the_run_starts() {
 }
 
 #[test]
-fn a_rejected_or_missing_model_sign_in_says_to_sign_in_again() {
-    let expired = t("模型登录已失效，到设置的模型页重新登录", &[]);
+fn cli_authentication_errors_point_to_the_device_without_printing_the_response() {
+    let expired = t(
+        "执行设备上的 CLI 未通过身份验证，请在「模型供应商」检查该设备的登录状态",
+        &[],
+    );
     for reason in [
         // Codex's last word after its reconnects, as the owner saw it.
         json!({"type":"error","message":"unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, url: https://api.openai.com/v1/responses"}),
         json!({"type":"error","message":"Missing bearer token"}),
+        json!({"type":"error","error":{"type":"authentication_error","message":"fixture-private-body"}}),
+        json!({"type":"error","error":{"code":"invalid_api_key","message":"fixture-private-body"}}),
+        json!({"type":"error","error":"authentication_error: fixture-private-body"}),
     ] {
         let records = [
             output(1, "t", reason),
@@ -2164,6 +2202,58 @@ fn a_rejected_or_missing_model_sign_in_says_to_sign_in_again() {
         let records = records.iter().collect::<Vec<_>>();
         let reasons = web_rules::ending(&records).unwrap().reasons;
         assert!(reasons.contains(&expired), "{reasons:?}");
+        assert!(!reasons.join(" ").contains("fixture-private-body"));
+    }
+}
+
+#[test]
+fn cli_access_denial_takes_precedence_over_a_generic_authentication_error() {
+    for provider in ["codex", "claude"] {
+        for kind in ["stderr", "output"] {
+            let denial = if provider == "codex" {
+                "unexpected status 403 Forbidden: fixture-private-body"
+            } else {
+                "API error: 403: not logged in fixture-private-body"
+            };
+            let entries = [
+                event(1, "t", "running", json!({"provider":provider})),
+                output(
+                    2,
+                    "t",
+                    json!({"type":"assistant","error":"authentication_failed"}),
+                ),
+                if kind == "stderr" {
+                    event(3, "t", kind, json!({"text":denial}))
+                } else {
+                    output(
+                        3,
+                        "t",
+                        json!({"type":"result","is_error":true,"result":denial}),
+                    )
+                },
+                event(
+                    4,
+                    "t",
+                    "failed",
+                    json!({"message":"CLI exited unsuccessfully"}),
+                ),
+            ];
+            let records = entries.iter().collect::<Vec<_>>();
+            let reasons = web_rules::ending(&records).unwrap().reasons;
+            assert!(
+                reasons.contains(&t(
+                    "模型供应商拒绝了访问，请确认账号有权使用这个模型，或切换模型",
+                    &[]
+                )),
+                "{reasons:?}"
+            );
+            assert!(reasons.contains(&"HTTP 403".to_owned()), "{reasons:?}");
+            assert!(!reasons.contains(&t(
+                "执行设备上的 CLI 未通过身份验证，请在「模型供应商」检查该设备的登录状态",
+                &[]
+            )));
+            assert!(!reasons.join(" ").contains("fixture-private-body"));
+        }
     }
 }
 
@@ -2198,7 +2288,10 @@ fn a_vendor_refusal_guides_the_user_without_showing_the_raw_error() {
     let reasons = web_rules::ending(&records).unwrap().reasons;
     let said = reasons.join("\n");
     assert!(
-        !said.contains(&t("模型登录已失效，到设置的模型页重新登录", &[])),
+        !said.contains(&t(
+            "执行设备上的 CLI 未通过身份验证，请在「模型供应商」检查该设备的登录状态",
+            &[]
+        )),
         "{reasons:?}"
     );
     assert!(
@@ -2259,7 +2352,10 @@ fn a_vendor_refusal_guides_the_user_without_showing_the_raw_error() {
     let records = records.iter().collect::<Vec<_>>();
     let reasons = web_rules::ending(&records).unwrap().reasons;
     assert!(
-        reasons.contains(&t("模型登录已失效，到设置的模型页重新登录", &[])),
+        reasons.contains(&t(
+            "执行设备上的 CLI 未通过身份验证，请在「模型供应商」检查该设备的登录状态",
+            &[]
+        )),
         "{reasons:?}"
     );
 }
@@ -2606,7 +2702,10 @@ mod http_error_properties {
     fn non_vendor_unclassified_4xx_preserves_localized_text_while_505_and_401_suppress_secrets() {
         let rate_limit_msg = t("模型的额度用完了或请求太频繁，过一会儿再试", &[]);
         let outage_msg = t("模型服务暂时异常，请稍后重试", &[]);
-        let login_msg = t("模型登录已失效，到设置的模型页重新登录", &[]);
+        let login_msg = t(
+            "执行设备上的 CLI 未通过身份验证，请在「模型供应商」检查该设备的登录状态",
+            &[],
+        );
 
         for via_stderr in [false, true] {
             let run_non_vendor = |raw: &str| {
@@ -2814,13 +2913,17 @@ mod http_error_properties {
                             "expected vendor rejection for HTTP {status}: {note}"
                         );
                         prop_assert!(
-                            !note.contains(&t("模型登录已失效，到设置的模型页重新登录", &[])),
+                            !note.contains(&t("执行设备上的 CLI 未通过身份验证，请在「模型供应商」检查该设备的登录状态", &[])),
                             "vendor 401/403 must not say CLI login expired: {note}"
                         );
                     } else {
                         prop_assert!(
-                            note.contains(&t("模型登录已失效，到设置的模型页重新登录", &[])),
-                            "expected CLI login expired for HTTP {status}: {note}"
+                            note.contains(&t("执行设备上的 CLI 未通过身份验证，请在「模型供应商」检查该设备的登录状态", &[])) == (status == 401),
+                            "only CLI 401 should suggest checking the sign-in: {note}"
+                        );
+                        prop_assert!(
+                            note.contains(&t("模型供应商拒绝了访问，请确认账号有权使用这个模型，或切换模型", &[])) == (status == 403),
+                            "CLI 403 must distinguish denied access: {note}"
                         );
                         prop_assert!(
                             !note.contains(&t("模型供应商拒绝了这次请求，到设置的模型供应商页检查 API Key 和模型", &[])),

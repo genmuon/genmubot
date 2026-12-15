@@ -9,6 +9,7 @@ pub(super) struct RunModel<'a> {
     provider: Option<&'a Value>,
     vendor: Option<&'a Value>,
     model: Option<&'a Value>,
+    execution_node: Option<&'a Value>,
 }
 
 impl<'a> RunModel<'a> {
@@ -32,6 +33,8 @@ impl<'a> RunModel<'a> {
             provider,
             vendor: field("vendor"),
             model: field("model"),
+            // A model handoff stays on the computer selected when this turn started.
+            execution_node: field("execution_node").or(self.execution_node),
         };
         let changed = [
             (self.provider, next.provider),
@@ -55,6 +58,7 @@ impl<'a> RunModel<'a> {
             self.provider = next.provider.or(self.provider);
             self.vendor = next.vendor.or(self.vendor);
             self.model = next.model.or(self.model);
+            self.execution_node = next.execution_node;
         }
     }
 
@@ -63,6 +67,7 @@ impl<'a> RunModel<'a> {
             ("provider", self.provider),
             ("vendor", self.vendor),
             ("model", self.model),
+            ("execution_node", self.execution_node),
         ]
         .into_iter()
         .filter_map(|(key, value)| Some((key.to_owned(), super::safe_value(value?, secrets, 0))))

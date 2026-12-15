@@ -177,8 +177,16 @@ pub async fn computer_codex_auth_store(a: &App) -> Option<&'static str> {
     codex_auth_store(&codex_control_command(cli(a, "codex"), CODEX_CONFIG).await?)
 }
 
-async fn computer_cli_output(a: &App, binary: &str, args: &[&str]) -> Option<std::process::Output> {
+/// Probe through the same clean environment as the owner's scoped turn. In particular
+/// an inherited API-key override or a named default profile must not decide this check.
+pub(crate) fn machine_command(a: &App, binary: &str) -> Command {
     let mut command = cli(a, binary);
+    machine_cli_environment(&mut command, &a.profile.computer_cli());
+    command
+}
+
+async fn computer_cli_output(a: &App, binary: &str, args: &[&str]) -> Option<std::process::Output> {
+    let mut command = machine_command(a, binary);
     command.args(args).stderr(Stdio::piped());
     timeout(Duration::from_secs(8), command.output())
         .await
@@ -204,15 +212,39 @@ fn claude_subscription(output: &std::process::Output) -> bool {
     status["loggedIn"] == true && status["authMethod"] == "claude.ai"
 }
 
-/// Whether a team's run here can use this computer's own subscription sign-in of Codex or
-/// Claude Code: the same CLI and sign-in as the owner's terminal and Bots.
-pub async fn machine_subscription(a: &App, provider: &str) -> MachineSubscription {
-    let installed = matches!(provider, "codex" | "claude")
-        && crate::readiness::executable_on_path(
-            provider,
-            crate::service::resolved_path().as_deref(),
+/// Reuse one clean status invocation on a Mac with both roles. A successful key login
+/// may serve a personal turn without ever satisfying the subscription requirement.
+pub(super) async fn desktop_login(a: &App, id: &str) -> Found {
+    let args: &[&str] = match id {
+        "codex" => &["login", "status"],
+        "claude" => &["auth", "status", "--json"],
+        _ => return Found::default(),
+    };
+    let Some(status) = computer_cli_output(a, id, args).await else {
+        return Found::default();
+    };
+    let (signed_in, account, subscription) = if id == "codex" {
+        (
+            Some(status.status.success()),
+            None,
+            codex_subscription(&status),
         )
-        .is_some();
+    } else {
+        let (signed_in, account) = claude_status(status.status.code(), &status.stdout);
+        (signed_in, account, claude_subscription(&status))
+    };
+    Found {
+        signed_in,
+        account,
+        subscription: Some(subscription),
+        ..Default::default()
+    }
+}
+
+/// Checks the local CLI immediately before a machine-scoped turn. A model list is
+/// readiness for Antigravity only; a pending OAuth exchange must still finish separately.
+pub async fn machine_subscription(a: &App, provider: &str) -> MachineSubscription {
+    let installed = runner::machine_provider(provider) && runner::cli_installed(a, provider);
     if !installed {
         return MachineSubscription {
             installed: false,
@@ -223,18 +255,27 @@ pub async fn machine_subscription(a: &App, provider: &str) -> MachineSubscriptio
     }
     let mut reason = None;
     let (ready, codex_auth_store) = if provider == "codex" {
+        let _one = a.probes.codex.lock().await;
         let (status, store) = tokio::join!(
-            computer_cli_output(a, "codex", &["login", "status"]),
-            computer_codex_auth_store(a),
+            desktop_login(a, "codex"),
+            codex_control_command(machine_command(a, "codex"), CODEX_CONFIG),
         );
-        let signed_in = status.as_ref().is_some_and(codex_subscription);
+        let store = store.as_ref().and_then(codex_auth_store);
+        let signed_in = status.status(provider, true) == Some(true);
         if signed_in && store.is_none() {
             reason = Some("无法确认这台 Mac 的 Codex 订阅登录。");
         }
         (signed_in && store.is_some(), store)
+    } else if provider == "antigravity" {
+        (
+            !antigravity_listing(machine_command(a, "agy"))
+                .await
+                .is_empty(),
+            None,
+        )
     } else {
-        let status = computer_cli_output(a, "claude", &["auth", "status", "--json"]).await;
-        (status.as_ref().is_some_and(claude_subscription), None)
+        let status = desktop_login(a, "claude").await;
+        (status.status(provider, true) == Some(true), None)
     };
     MachineSubscription {
         installed: true,
@@ -707,7 +748,15 @@ pub(super) fn parse_antigravity(text: &str) -> Vec<Value> {
     with_default(models)
 }
 pub async fn antigravity_models(a: &crate::App) -> Vec<Value> {
-    let listing = cli(a, "agy").arg("models").output();
+    let command = if a.desktop_primary.is_some() {
+        machine_command(a, "agy")
+    } else {
+        cli(a, "agy")
+    };
+    antigravity_listing(command).await
+}
+async fn antigravity_listing(mut command: Command) -> Vec<Value> {
+    let listing = command.arg("models").output();
     match timeout(Duration::from_secs(15), listing).await {
         Ok(Ok(output)) => antigravity_model_output(output.status.success(), &output.stdout),
         _ => Vec::new(),
@@ -920,21 +969,6 @@ pub fn codex_config(a: &crate::App, profile: &Profile) -> std::io::Result<String
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
-#[cfg(not(windows))]
-fn codex_auth_available(a: &crate::App, profile: &Profile) -> bool {
-    let path = codex_profile(a, profile).join("auth.json");
-    #[cfg(unix)]
-    if a.hooks.execution().cli_home(a).is_some() {
-        // A sandbox writes its credential as 0600 under its own UID. The shared entry
-        // intentionally cannot read it, but may report that a Codex login was saved.
-        return crate::attachments::workspace_files::has_nonempty_bounded_regular_file(
-            &path,
-            CODEX_CONFIG_LIMIT,
-        );
-    }
-    path.exists()
-}
-
 #[cfg(all(test, unix))]
 #[test]
 fn worker_codex_files_accept_regular_data_and_reject_links_and_special_files() {
@@ -1122,9 +1156,16 @@ pub async fn signed_in(a: &App, provider: &str) -> Option<bool> {
         "claude" => claude_account(a).await.0,
         "cursor" => cursor_account(a).await.0,
         "codex" => {
-            #[cfg(not(windows))]
-            if a.hooks.execution().cli_home(a).is_some() {
-                return Some(codex_auth_available(a, &a.profile));
+            // A sandbox saves its own 0600 file. The shared entry can reject a missing
+            // or unsafe path, but only a status check in that sandbox can confirm login.
+            #[cfg(unix)]
+            if a.hooks.execution().cli_home(a).is_some_and(|home| {
+                !crate::attachments::workspace_files::has_nonempty_bounded_regular_file(
+                    &home.join(".codex/auth.json"),
+                    CODEX_CONFIG_LIMIT,
+                )
+            }) {
+                return Some(false);
             }
             // Desktop Codex can use an OS credential store without writing auth.json.
             #[cfg(windows)]

@@ -509,19 +509,25 @@ fn plain_cause(text: &str, vendor: bool, http_status: Option<u16>) -> String {
         let word = |ch: Option<char>| ch.is_some_and(|ch| ch.is_alphanumeric() || ch == '_');
         !word(lower[..at].chars().last()) && !word(lower[at + 3..].chars().next())
     });
-    let cause = if matches!(http_status, Some(401 | 403))
+    let cause = if !vendor && http_status == Some(403) {
+        "模型供应商拒绝了访问，请确认账号有权使用这个模型，或切换模型"
+    } else if matches!(http_status, Some(401 | 403))
         || any(&[
             "authentication_failed",
+            "authentication_error",
+            "invalid_api_key",
+            "invalid x-api-key",
             "failed to authenticate",
             "not logged in",
             "401 unauthorized",
             "api error: 401 ",
             "missing bearer",
-        ]) {
+        ])
+    {
         if vendor {
             "模型供应商拒绝了这次请求，到设置的模型供应商页检查 API Key 和模型"
         } else {
-            "模型登录已失效，到设置的模型页重新登录"
+            "执行设备上的 CLI 未通过身份验证，请在「模型供应商」检查该设备的登录状态"
         }
     } else if text.starts_with("Cannot launch ") {
         "这个模型的程序还没装好，到设置的模型页安装"
@@ -583,7 +589,10 @@ fn http_status_from_prefix(text: &str) -> Option<u16> {
     let text = text.trim_start();
     let status = ["unexpected status ", "API Error: ", "HTTP "]
         .into_iter()
-        .find_map(|prefix| text.strip_prefix(prefix))?
+        .find_map(|prefix| {
+            let (head, rest) = text.split_at_checked(prefix.len())?;
+            head.eq_ignore_ascii_case(prefix).then_some(rest)
+        })?
         .split(|ch: char| !ch.is_ascii_digit())
         .next()?;
     if status.len() != 3 {
@@ -625,25 +634,37 @@ fn failure_reason(entry: &Value, vendor: bool) -> (String, Option<u16>) {
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join(&t("；", &[]));
-    let error_message = envelope(error)
-        .map(|value| string(&value, "message").to_owned())
-        .unwrap_or_default();
+    // Providers can send an authentication type alongside an arbitrary response body.
+    // Match only known codes and keep explicit HTTP statuses authoritative.
+    let detail = envelope(error).unwrap_or_default();
+    let auth = ["type", "code"]
+        .into_iter()
+        .map(|key| string(&detail, key))
+        .find(|code| {
+            matches!(
+                *code,
+                "authentication_failed" | "authentication_error" | "invalid_api_key"
+            )
+        });
     let alternatives = [
         errors,
         error.as_str().unwrap_or("").to_owned(),
-        error_message,
+        string(&detail, "message").to_owned(),
         string(&value, "message").to_owned(),
         string(&value, "result").to_owned(),
     ];
-    let reason = alternatives
-        .iter()
-        .map(String::as_str)
-        .find(|text| !text.is_empty())
+    let reason = auth
+        .or_else(|| {
+            alternatives
+                .iter()
+                .map(String::as_str)
+                .find(|text| !text.is_empty())
+        })
         .unwrap_or("");
     let parsed_status = alternatives
         .iter()
         .find_map(|text| http_status_from_prefix(text));
-    let status = vendor.then_some(parsed_status).flatten();
+    let status = parsed_status.filter(|&code| vendor || matches!(code, 401 | 403));
     if reason.starts_with("CLI exited unsuccessfully") || reason.starts_with("CLI did not emit") {
         return (String::new(), status);
     }
@@ -728,8 +749,20 @@ pub fn ending(records: &[&Value]) -> Option<Ending> {
         .iter()
         .filter(|entry| kind(entry) == "stderr")
         .map(|entry| string(&entry["event"]["data"], "text"));
-    if ended_failed && vendor && http_status.is_none() {
-        http_status = stderr.clone().rev().find_map(http_status_from_prefix);
+    if ended_failed && http_status.is_none() {
+        http_status = stderr
+            .clone()
+            .rev()
+            .find_map(http_status_from_prefix)
+            .filter(|&code| vendor || matches!(code, 401 | 403));
+    }
+    // A CLI may emit a generic authentication_failed before the actual denial.
+    if !vendor && http_status == Some(403) {
+        let login = t(
+            "执行设备上的 CLI 未通过身份验证，请在「模型供应商」检查该设备的登录状态",
+            &[],
+        );
+        reasons.retain(|reason| reason != &login);
     }
     if ended_failed
         && !reasons.iter().any(|reason| !reason.is_empty())

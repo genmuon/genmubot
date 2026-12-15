@@ -148,6 +148,11 @@ pub fn known(provider: &str) -> bool {
 pub fn walled(provider: &str) -> bool {
     matches!(provider, "codex" | "claude")
 }
+/// CLIs supported by an owner-authored turn on a Mac that doubles as a personal primary.
+/// Shared team workspaces have their own narrower policy.
+pub fn machine_provider(provider: &str) -> bool {
+    matches!(provider, "codex" | "claude" | "antigravity")
+}
 pub fn cli_installed(a: &crate::App, provider: &str) -> bool {
     if provider == "gemini" {
         return true;
@@ -514,8 +519,8 @@ fn os_sandbox_writes<'a>(
             "antigravity" => (
                 vec![
                     // Not the rest of `.gemini`: its config holds the owner's own permission rules.
-                    launch.profile.home.join(".gemini/antigravity-cli"),
-                    launch.profile.home.join("Library/Caches"),
+                    launch.profile.cli_home().join(".gemini/antigravity-cli"),
+                    launch.profile.cli_home().join("Library/Caches"),
                 ],
                 Vec::new(),
             ),
@@ -821,7 +826,7 @@ fn check_scope(launch: &Launch<'_>, read_only_mode: bool) -> Result<(), &'static
                     && effective_access(launch.access, read_only_mode) != Access::Full
             }
             ScopedDesktopProfile::Machine { .. } => {
-                matches!(launch.provider, "codex" | "claude") && launch.vendor.is_none()
+                machine_provider(launch.provider) && launch.vendor.is_none()
             }
         };
         if !cfg!(target_os = "macos") || !launch.team_desktop || !supported {
@@ -921,7 +926,8 @@ impl Walls {
         asks: bool,
         use_api_bridge: bool,
     ) -> Result<(), String> {
-        if launch.scoped_desktop_profile.is_none() {
+        // Antigravity uses the normal per-project OS boundary on both kinds of Mac.
+        if launch.scoped_desktop_profile.is_none() || launch.provider == "antigravity" {
             self.paths = protected_paths(launch.data, launch.workspaces, project)?;
             (self.hosts, self.deployment_hosts) = tokio::join!(
                 owner_hosts(
@@ -1800,11 +1806,13 @@ pub async fn run(
             }
             Some(ScopedDesktopProfile::Machine {
                 codex_auth_store, ..
-            }) => {
+            }) if provider == "codex" => {
                 let store = codex_auth_store.ok_or("无法确认这台 Mac 的 Codex 订阅登录。")?;
                 codex_machine_args(launch.access, &project, &mut args, store, &walls)?
             }
-            None => wall_args_for_mode(launch.app, provider, capped_access, read_only_mode, &walls),
+            Some(ScopedDesktopProfile::Machine { .. }) | None => {
+                wall_args_for_mode(launch.app, provider, capped_access, read_only_mode, &walls)
+            }
         };
         args.splice(0..0, sandbox);
         if asks {

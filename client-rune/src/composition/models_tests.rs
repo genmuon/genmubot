@@ -1,5 +1,27 @@
 use super::*;
 
+#[test]
+fn a_machine_requires_explicit_antigravity_support_and_a_ready_cli() {
+    for id in ["claude", "codex", "antigravity", "opencode", "cursor"] {
+        for offered in [None, Some(false), Some(true)] {
+            for ready in [false, true] {
+                let mut row = json!({"id":id,"name":"Fixture","installed":true,"enabled":true,"signed_in":ready,"models":[model(Some("one"))]});
+                if let Some(flag) = offered {
+                    row["machine_cli"] = flag.into();
+                }
+                let visible = machine_groups(&json!({}), &[row], &[]);
+                let supported = matches!(id, "codex" | "claude" | "antigravity")
+                    && offered.unwrap_or(matches!(id, "codex" | "claude"));
+                assert_eq!(
+                    !visible.is_empty(),
+                    ready && supported,
+                    "{id} {offered:?} {ready}"
+                );
+            }
+        }
+    }
+}
+
 fn model(id: Option<&str>) -> Value {
     json!({"id":id,"name":id.unwrap_or("CLI default"),"description":"A model","efforts":["low","high"],"speeds":[{"id":"fast","name":"Fast"}]})
 }

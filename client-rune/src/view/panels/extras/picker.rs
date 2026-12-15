@@ -1,25 +1,23 @@
 //! One model per row. Resolve history against this Bot's current catalogue only.
-use super::{MODEL_SEARCH, Menu, State, models, select_model, tr};
+use super::{MODEL_SEARCH, Menu, State, models, tr};
 use crate::{
     theme::{self, FocusHalo as _, font},
     view::{
-        icon_key::{Look, icon_key},
+        icon_key::{Look, icon_key_tx},
         icons,
         menu::line,
         panels::{self, providers::brands},
-        parts::scrollbar,
     },
 };
 use rune::{El, col, icon, row, text};
 use rune_kit::Kit;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 pub(super) const ROW: f32 = 36.0;
 
 pub(super) struct Choice<'a> {
     pub group: &'a Value,
     pub item: &'a Value,
-    pub alternative: Option<&'a Value>,
     pub recent: Option<&'a models::RecentModel>,
     pub active: bool,
 }
@@ -45,16 +43,29 @@ impl Choice<'_> {
         self.item["name"].as_str().unwrap_or_default()
     }
 
+    fn follows(&self) -> bool {
+        self.item["id"].is_null() && self.item["preferred_id"].is_string()
+    }
+
+    pub fn label(&self) -> String {
+        if self.follows() {
+            format!("{} · {}", tr("使用首选"), self.name())
+        } else {
+            self.name().to_owned()
+        }
+    }
+
     fn matches(&self, query: &str) -> bool {
         query.is_empty()
-            || [
-                self.name(),
-                models::resolved_id(self.item).unwrap_or_default(),
-                source(self.group),
-                source_name(self.group),
-            ]
-            .iter()
-            .any(|text| text.to_lowercase().contains(query))
+            || source(self.group).to_lowercase().contains(query)
+            || source_name(self.group).to_lowercase().contains(query)
+            || if self.follows() {
+                tr("使用首选").to_lowercase().contains(query)
+            } else {
+                self.name().to_lowercase().contains(query)
+                    || models::resolved_id(self.item)
+                        .is_some_and(|id| id.to_lowercase().contains(query))
+            }
     }
 
     pub fn row(
@@ -63,34 +74,34 @@ impl Choice<'_> {
         checked: bool,
         header: Option<(&str, Option<&str>)>,
         disabled: bool,
+        recent: bool,
     ) -> El {
         let mid = self.item["id"].as_str().unwrap_or("default");
         let key = format!("model-{}-{mid}", source_key(self.group));
         let provider = source_name(self.group);
-        let fallback = tr("默认");
-        let (name, vendor) = if self.item["id"].is_null() && self.name() == fallback {
-            (provider, fallback.as_str())
-        } else {
-            (self.name(), provider)
-        };
-        let label = format!("{name} · {vendor}");
-        let logo = brands::mark_at(
-            source(self.group),
-            k,
-            if header.is_some() { 20.0 } else { 16.0 },
-        );
         let Some((computer, mode)) = header else {
-            let detail = text(vendor.to_owned())
-                .font(font(k, 12.0, 400.0))
-                .color(k.c.text_muted)
-                .truncate()
-                .max_w(88.0);
+            let label = format!("{} · {provider}", self.label());
+            // Keep the action distinct from the concrete model directly below it.
+            let (name, detail) = if recent {
+                (self.label(), Some(provider))
+            } else if self.follows() {
+                (tr("使用首选"), Some(self.name()))
+            } else {
+                (self.name().to_owned(), None)
+            };
+            let detail = detail.map(|value| {
+                text(value.to_owned())
+                    .font(font(k, 12.0, 400.0))
+                    .color(k.c.text_muted)
+                    .truncate()
+                    .max_w(if recent { 88.0 } else { 145.0 })
+            });
             return line(
                 k,
                 key,
-                name.to_owned(),
-                Some(logo),
-                Some(detail),
+                name,
+                recent.then(|| brands::mark_at(source(self.group), k, 16.0)),
+                detail,
                 false,
                 Some(checked),
                 false,
@@ -100,17 +111,22 @@ impl Choice<'_> {
             .role("radio")
             .h(ROW);
         };
-        let detail = if computer.is_empty() {
-            vendor.to_owned()
-        } else {
-            format!("{vendor} · {computer}")
-        };
+        let logo = brands::mark_at(source(self.group), k, 20.0);
+        let name = self.name();
+        let mut detail = provider.to_owned();
+        if self.follows() {
+            detail.push_str(&format!(" · {}", tr("使用首选")));
+        }
+        if !computer.is_empty() {
+            detail.push_str(&format!(" · {computer}"));
+        }
         let mut header = row()
             .key(key)
             .role("radio")
             .label(format!("{name} · {detail}"))
             .checked(checked)
             .focusable(true)
+            .focus_halo(k, theme::radius::MD)
             .w_full()
             .h(48.0)
             .center_y()
@@ -173,7 +189,7 @@ impl Choice<'_> {
         if checked {
             header = theme::chosen(k, header);
         }
-        theme::focus_ring(k, header, theme::radius::MD)
+        header
     }
 }
 
@@ -237,10 +253,16 @@ pub(super) fn scope(k: &Kit, shared: bool, computer: String, save: Option<El>) -
         .child(scope.child(detail))
 }
 
+// Following the preferred model is an action, not another model in the count.
+fn model_count(rows: &[Value]) -> usize {
+    let concrete = rows.iter().filter(|row| row["id"].is_string()).count();
+    concrete.max(usize::from(!rows.is_empty()))
+}
+
 pub(super) struct Choices<'a> {
     items: Vec<Choice<'a>>,
     recent: Vec<usize>,
-    pub count: usize,
+    count: usize,
 }
 
 impl<'a> Choices<'a> {
@@ -252,49 +274,31 @@ impl<'a> Choices<'a> {
     ) -> Self {
         let mut items = Vec::new();
         let mut recent = Vec::new();
+        let mut count = 0;
         for group in groups.iter().filter(|g| g["unavailable"].is_null()) {
             let Some(rows) = group["rows"].as_array() else {
                 continue;
             };
             let same = models::same_source(bot, group) && current["unavailable"] != true;
-            let lead = rows
-                .first()
-                .filter(|item| item["id"].is_null() && item["preferred_id"].is_string());
-            let pinned =
-                lead.and_then(|lead| rows.iter().find(|row| row["id"] == lead["preferred_id"]));
+            count += model_count(rows);
             for item in rows {
-                if lead.is_some_and(|lead| item["id"] == lead["preferred_id"]) {
-                    continue;
-                }
-                let mut alternative = if item["id"].is_null() { pinned } else { None };
-                let active = same
-                    && (item["id"] == current["id"]
-                        || alternative.is_some_and(|pin| pin["id"] == current["id"]));
-                let rank = history.iter().position(|entry| entry.matches(group, item));
+                let active = same && item["id"] == current["id"];
+                let rank = history.iter().position(|entry| {
+                    entry.matches(group, item) && entry.follow == item["id"].is_null()
+                });
                 let last = rank.map(|i| history[i]);
-                let mut item = item;
-                let use_pin = if active {
-                    current["id"].is_string()
-                } else {
-                    last.is_some_and(|entry| !entry.follow)
-                };
-                if use_pin && let Some(pin) = alternative.as_mut() {
-                    std::mem::swap(&mut item, pin);
-                }
                 if let Some(rank) = rank.filter(|_| !active) {
                     recent.push((rank, items.len()));
                 }
                 items.push(Choice {
                     group,
                     item,
-                    alternative,
                     recent: last,
                     active,
                 });
             }
         }
         recent.sort_unstable();
-        let count = items.len();
         Self {
             items,
             count,
@@ -324,6 +328,13 @@ impl<'a> Choices<'a> {
         })
     }
 
+    fn multiple(&self) -> bool {
+        self.items
+            .first()
+            .zip(self.items.last())
+            .is_some_and(|(a, b)| !std::ptr::eq(a.group, b.group))
+    }
+
     pub fn list(
         &self,
         s: &State,
@@ -339,21 +350,101 @@ impl<'a> Choices<'a> {
             .label(tr("模型"))
             .w_full()
             .instant_changes();
-        if self.quick() && !s.model_menu.all {
-            for at in &self.recent {
-                list = list.child(option(&self.items[*at]));
-            }
-            return (list, self.recent.len());
-        }
         let filter = self.filter(s);
         let mut rows = 0;
-        for item in self.items.iter().filter(|choice| {
-            !(header && choice.active)
-                && filter.is_none_or(|key| source_key(choice.group) == key)
-                && choice.matches(query)
-        }) {
-            list = list.child(option(item));
+        let quick = self.quick() && !s.model_menu.all;
+        let directory = self.long() && self.multiple() && !s.model_menu.all && query.is_empty();
+        if quick {
+            list = list.child(super::heading(k, "最近使用", None).px(8.0).h(ROW));
             rows += 1;
+            for at in &self.recent {
+                list = list.child(option(&self.items[*at]));
+                rows += 1;
+            }
+            if !directory {
+                return (list, rows);
+            }
+            list = list.child(super::heading(k, "模型供应商", None).px(8.0).h(ROW));
+            rows += 1;
+        }
+        // Groups are already contiguous in the catalogue. Avoid rebuilding a
+        // second index (or a menu row for every model) on large installations.
+        for items in self.items.chunk_by(|a, b| std::ptr::eq(a.group, b.group)) {
+            let group = items[0].group;
+            let key = source_key(group);
+            if filter.is_some_and(|id| key != id) {
+                continue;
+            }
+            let group_key = format!("model-group-{key}");
+            let logo = brands::mark(source(group), k);
+            let name = source_name(group).to_owned();
+            if directory {
+                let count = group["rows"].as_array().map_or(0, |rows| model_count(rows));
+                let detail = row()
+                    .center_y()
+                    .gap(6.0)
+                    .child(
+                        text(count.to_string())
+                            .color(k.c.text_muted)
+                            .font(font(k, 12.0, 400.0)),
+                    )
+                    .child(icon(&icons::CHEVRON_RIGHT, 14.0).color(k.c.text_muted));
+                list = list.child(
+                    line(
+                        k,
+                        group_key,
+                        name,
+                        Some(logo),
+                        Some(detail),
+                        false,
+                        None,
+                        false,
+                    )
+                    .role("button")
+                    .h(ROW)
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                        s.model_menu.filter = Some(key.clone());
+                        s.model_menu.all = true;
+                        tx.scroll_to_instant("model-list", 0.0, 0.0);
+                    }),
+                );
+                rows += 1;
+                continue;
+            }
+            let mut visible = items
+                .iter()
+                .filter(|item| !(header && item.active) && item.matches(query))
+                .peekable();
+            if visible.peek().is_none() {
+                continue;
+            }
+            if self.multiple() || !header {
+                list = list.child(
+                    row()
+                        .key(group_key)
+                        .role("heading")
+                        .label(name.clone())
+                        .center_y()
+                        .gap(8.0)
+                        .px(8.0)
+                        .w_full()
+                        .h(ROW)
+                        .child(logo)
+                        .child(
+                            text(name)
+                                .font(font(k, 13.0, 600.0))
+                                .color(k.c.text_muted)
+                                .truncate()
+                                .grow(1.0)
+                                .min_w(0.0),
+                        ),
+                );
+                rows += 1;
+            }
+            for item in visible {
+                list = list.child(option(item));
+                rows += 1;
+            }
         }
         if query.is_empty() && filter.is_none() {
             for group in groups {
@@ -411,16 +502,20 @@ impl<'a> Choices<'a> {
                     .role("button")
                     .min_w(0.0)
                     .shrink()
-                    .on_press(|s: &mut State| s.model_menu.all = true),
+                    .on_press(|s: &mut State, tx: &mut rune::Tx| {
+                        s.model_menu.all = true;
+                        tx.scroll_to_instant("model-list", 0.0, 0.0);
+                    }),
                 )
-                .child(icon_key(
+                .child(icon_key_tx(
                     "model-search",
                     tr("搜索"),
                     &icons::SEARCH,
                     28.0,
                     k,
                     Look::secondary(),
-                    |s| {
+                    |s, tx| {
+                        tx.scroll_to_instant("model-list", 0.0, 0.0);
                         s.model_menu.all = true;
                         s.edits
                             .entry(MODEL_SEARCH.to_owned())
@@ -429,15 +524,16 @@ impl<'a> Choices<'a> {
                     },
                 ));
         } else {
-            if self.quick() || filter.is_some() {
-                bar = bar.child(icon_key(
+            if self.quick() || filter.is_some() || (self.multiple() && s.model_menu.all) {
+                bar = bar.child(icon_key_tx(
                     "model-back",
                     tr("返回"),
                     &icons::ARROW_LEFT,
                     28.0,
                     k,
                     Look::secondary(),
-                    |s| {
+                    |s, tx| {
+                        tx.scroll_to_instant("model-list", 0.0, 0.0);
                         s.edits.remove(MODEL_SEARCH);
                         s.model_menu.filter = None;
                         s.model_menu.all = false;
@@ -458,108 +554,22 @@ impl<'a> Choices<'a> {
                 });
             bar = bar.child(search.grow(1.0).min_w(0.0));
         }
-        if self.items.first().is_some_and(|first| {
-            self.items
-                .iter()
-                .any(|item| !std::ptr::eq(item.group, first.group))
-        }) {
-            let look = if filter.is_some() {
-                Look::accent()
-            } else {
-                Look::secondary()
-            };
-            bar = bar.child(icon_key(
-                "model-filters",
-                tr("模型供应商"),
-                &icons::FILTER,
+        if self.multiple() && !self.quick() && !s.model_menu.all {
+            bar = bar.child(icon_key_tx(
+                "model-all",
+                tr("全部模型"),
+                &icons::GRID2_X2,
                 28.0,
                 k,
-                look,
-                |s| s.model_menu.sources = true,
+                Look::secondary(),
+                |s, tx| {
+                    tx.scroll_to_instant("model-list", 0.0, 0.0);
+                    s.model_menu.all = true;
+                },
             ));
         }
         Some(bar)
     }
-}
-
-pub(super) fn sources(
-    s: &State,
-    k: &Kit,
-    groups: &[Value],
-    count: usize,
-    menu: Menu,
-    room: f32,
-) -> Menu {
-    let filter = s.model_menu.filter.as_deref();
-    let back = line(
-        k,
-        "model-filters-back",
-        tr("模型供应商"),
-        Some(icon(&icons::ARROW_LEFT, 16.0).color(k.c.text_muted)),
-        None,
-        false,
-        None,
-        false,
-    )
-    .role("button")
-    .h(ROW)
-    .on_press(|s: &mut State| s.model_menu.sources = false);
-    let change = |s: &mut State, source: Option<String>| {
-        s.model_menu.sources = false;
-        s.model_menu.all = true;
-        s.model_menu.filter = source;
-    };
-    let mut list = col().key("model-source-list").w_full().child(
-        line(
-            k,
-            "model-source-all",
-            format!("{}  {count}", tr("全部模型")),
-            Some(icon(&icons::GRID2_X2, 16.0).color(k.c.text_muted)),
-            None,
-            false,
-            Some(filter.is_none()),
-            false,
-        )
-        .h(ROW)
-        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-            change(s, None);
-            tx.scroll_to_instant("model-list", 0.0, 0.0);
-        }),
-    );
-    let mut rows = 1;
-    for g in groups.iter().filter(|g| {
-        g["unavailable"].is_null() && g["rows"].as_array().is_some_and(|items| !items.is_empty())
-    }) {
-        let key = source_key(g);
-        list = list.child(
-            line(
-                k,
-                format!("model-source-{key}"),
-                source_name(g).to_owned(),
-                Some(brands::mark(source(g), k)),
-                None,
-                false,
-                Some(filter == Some(&key)),
-                false,
-            )
-            .h(ROW)
-            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                change(s, Some(key.clone()));
-                tx.scroll_to_instant("model-list", 0.0, 0.0);
-            }),
-        );
-        rows += 1;
-    }
-    menu.raw(back, 288.0, ROW).raw(
-        scrollbar(
-            k,
-            list.min_h(0.0).scroll(rune::ScrollSpec {
-                stick_bottom: false,
-            }),
-        ),
-        288.0,
-        (rows as f32 * ROW).min((room - 48.0).max(ROW)),
-    )
 }
 
 pub(super) fn mode_header(k: &Kit, choice: &Choice) -> Menu {
@@ -580,53 +590,4 @@ pub(super) fn mode_header(k: &Kit, choice: &Choice) -> Menu {
         288.0,
         ROW,
     )
-}
-
-pub(super) fn mode(s: &State, k: &Kit, bot: &Value, choice: &Choice, blocked: bool) -> Menu {
-    let mut menu = mode_header(k, choice);
-    let id = bot["id"].as_str().unwrap_or_default();
-    let mut options = [choice.item, choice.alternative.unwrap_or(choice.item)];
-    options.sort_by_key(|row| row["id"].is_string());
-    for item in options {
-        let follow = item["id"].is_null();
-        let selected = choice.item["id"] == item["id"];
-        let key = if follow {
-            "model-mode-follow"
-        } else {
-            "model-mode-pin"
-        };
-        let label = if follow {
-            "跟随首选"
-        } else {
-            "固定模型"
-        };
-        let mut patch = models::pick(bot, choice.group, item).ok();
-        if let Some(body) = &mut patch {
-            body["effort"] = json!(
-                bot["effort"]
-                    .as_str()
-                    .filter(|level| models::supports(item, level))
-            );
-            if super::tab_of(s, bot).is_some() {
-                body.as_object_mut().unwrap().remove("speed");
-            }
-        }
-        let off = blocked || selected || patch.is_none();
-        let ask = bot["team"].is_object().then(|| tr(label));
-        let id = id.to_owned();
-        menu = menu.raw(
-            line(k, key, tr(label), None, None, false, Some(selected), false)
-                .h(ROW)
-                .disabled(off)
-                .on_press(move |s: &mut State| {
-                    if !off && let Some(body) = &patch {
-                        s.model_menu.mode = false;
-                        select_model(s, &id, body, ask.as_deref());
-                    }
-                }),
-            288.0,
-            ROW,
-        );
-    }
-    menu
 }

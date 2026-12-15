@@ -472,6 +472,22 @@ fn the_three_most_used_vendors_stay_in_the_list_and_the_rest_wait_behind_the_plu
 }
 
 #[test]
+fn a_missing_cli_status_keeps_subscription_login_available() {
+    for id in ["codex", "claude", "cursor", "antigravity"] {
+        let mut s = provider_state();
+        s.panel_cache.get_mut("/providers").unwrap()["providers"] = json!([
+            {"id":id,"name":id,"installed":true,"enabled":true,"signed_in":null,"models":[]}
+        ]);
+        s.ed("settings-mobile-reading", "on");
+        s.ed("providers-open", id);
+        let mut rt = runtime(s, (420.0, 720.0));
+        rt.tap_key(&format!("provider-login-{id}"));
+        assert_eq!(last_provider_op(&rt).0, id);
+        assert_eq!(last_provider_op(&rt).1, "login");
+    }
+}
+
+#[test]
 fn a_cli_with_nothing_to_set_shows_its_button_and_no_words_under_the_title() {
     let mut s = provider_state();
     s.panel_cache.get_mut("/providers").unwrap()["providers"] = json!([
