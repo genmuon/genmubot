@@ -138,7 +138,6 @@ const MODEL_SEARCH: &str = "chat-model-search";
 pub(crate) struct ModelMenuState {
     pub(crate) target: Option<String>,
     all: bool,
-    sources: bool,
     filter: Option<String>,
     mode: bool,
     effort_preview: Option<f32>,
@@ -1277,15 +1276,6 @@ pub(in crate::view) fn model_menu(s: &State, k: &Kit, height: f32) -> Menu {
     };
     let height = (height - 88.0).clamp(180.0, 480.0);
     let filtered = !query.is_empty() || choices.filter(s).is_some();
-    if s.model_menu.sources && choices.long() {
-        return picker::sources(s, k, &groups, choices.count, menu, height - fixed);
-    }
-    if s.model_menu.mode
-        && let Some(choice) = choices.active()
-        && choice.alternative.is_some()
-    {
-        return picker::mode(s, k, &bot, choice, blocked);
-    }
     // No thread row means inheritance. An explicit null follows the team directly
     // even if the Bot's own default is later changed.
     let scoped = company && company_thread(s, &bot).is_some();
@@ -1362,13 +1352,7 @@ pub(in crate::view) fn model_menu(s: &State, k: &Kit, height: f32) -> Menu {
             "固定模型"
         })
     } else {
-        active.filter(|c| c.alternative.is_some()).map(|c| {
-            if c.item["id"].is_null() {
-                "跟随首选"
-            } else {
-                "固定模型"
-            }
-        })
+        None
     };
     let choice_base = if recover {
         s.bots.iter().find(|row| row["id"] == id).unwrap_or(&bot)
@@ -1382,7 +1366,10 @@ pub(in crate::view) fn model_menu(s: &State, k: &Kit, height: f32) -> Menu {
             && !inherited
             && current["id"] == item["id"]
             && (!company || (chosen["follows_team"] != true && chosen["available"] != false));
-        let level = if choice.active {
+        let same_model = here
+            && models::resolved_id(&current)
+                .is_some_and(|id| Some(id) == models::resolved_id(item));
+        let level = if choice.active || same_model {
             bot["effort"]
                 .as_str()
                 .filter(|level| models::supports(item, level))
@@ -1410,10 +1397,9 @@ pub(in crate::view) fn model_menu(s: &State, k: &Kit, height: f32) -> Menu {
         let off =
             blocked || body.is_none() || (!company && !here && bot["can_change_provider"] == false);
         let id = id.to_owned();
-        let ask = (recover || (shared && (!picked || status.is_some())))
-            .then(|| choice.name().to_owned());
+        let ask = (recover || (shared && (!picked || status.is_some()))).then(|| choice.label());
         let detail = header.then_some((if show_scope { "" } else { computer.as_str() }, mode));
-        let option = choice.row(k, picked || header, detail, off);
+        let option = choice.row(k, picked || header, detail, off, !browse);
         if off {
             option.disabled(true).focusable(false).opacity(0.45)
         } else if header && status.is_none() && mode.is_some() {
@@ -1432,10 +1418,6 @@ pub(in crate::view) fn model_menu(s: &State, k: &Kit, height: f32) -> Menu {
     if let Some(active) = active {
         menu = menu.raw(pick(active, true), 288.0, 48.0);
         fixed += 52.0;
-    }
-    if !browse {
-        menu = menu.raw(heading(k, "最近使用", None).px(8.0), 288.0, 24.0);
-        fixed += 28.0;
     }
     let (list, rows) = choices.list(s, k, &groups, header, &query, |choice| pick(choice, false));
     let tail = (header && !filtered)

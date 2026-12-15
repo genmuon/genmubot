@@ -879,6 +879,11 @@ fn the_model_picker_remembers_only_visible_models_and_their_own_levels() {
             "model-vendor-openai-gpt-5.5",
             "model-effort-max",
         ]);
+        rt.shown(&[
+            "model-group-codex",
+            "model-group-claude",
+            "model-group-vendor-openai",
+        ]);
         rt.tap_key("model-vendor-deepseek-deepseek-v4-pro");
         assert!(
             matches!(last_act(&rt), Some(Action::ChooseModel{body,..}) if body["vendor"]=="deepseek" && body["effort"]=="max")
@@ -898,7 +903,15 @@ fn the_model_picker_remembers_only_visible_models_and_their_own_levels() {
         assert!(
             matches!(last_act(&rt),Some(Action::ChooseModel{body,..}) if body["provider"]=="codex" && body["model"].is_null() && body["effort"]=="high")
         );
-        rt.clicks(&["model-all", "model-vendor-openai-gpt-5.5"]);
+        rt.tap_key("model-all");
+        set_ed(&mut rt, "chat-model-search", "GPT-5.5");
+        rt.shown(&[
+            "model-group-codex",
+            "model-group-vendor-openai",
+            "model-codex-gpt-5.5",
+        ]);
+        rt.hidden(&["model-codex-default", "model-claude-default"]);
+        rt.tap_key("model-vendor-openai-gpt-5.5");
         assert!(
             matches!(last_act(&rt), Some(Action::ChooseModel{body,..}) if body["vendor"]=="openai" && body["effort"].is_null())
         );
@@ -1062,35 +1075,37 @@ fn the_model_picker_search_shortcut_focuses_but_browsing_does_not() {
 }
 
 #[test]
-fn the_model_picker_distinguishes_following_a_preference_from_pinning_it() {
+fn the_model_picker_selects_a_preference_or_exact_model_directly_and_keeps_effort() {
     let mut rt = open_rt((1120.0, 780.0), |s| {
         s.bots[0]["provider"] = json!("codex");
         s.bots[0]["model"] = json!("pinned");
+        s.bots[0]["effort"] = json!("high");
         s.put(
             "/providers",
             json!({"providers":[{
                 "id":"codex", "installed":true, "enabled":true, "preferred":"pinned",
-                "models":[{"id":"pinned","name":"Selected"}]
+                "models":[{"id":"pinned","name":"Selected","efforts":["low","high"]}]
             }]}),
         );
     });
     rt.tap_key("composer-model");
-    rt.shown(&["model-mode", "model-codex-pinned"]);
-    assert!(rt.has_text("固定模型"));
-    rt.hidden(&["model-codex-default", "field-chat-model-search"]);
-    rt.clicks(&["model-mode", "model-mode-follow"]);
+    rt.shown(&["model-codex-default", "model-codex-pinned"]);
+    assert!(rt.has_text("使用首选") && rt.has_text("Selected"));
+    rt.hidden(&["model-mode", "field-chat-model-search"]);
+    rt.tap_key("model-codex-default");
     assert!(has_action(
         &rt,
         |a| matches!(a, Action::ChooseModel {body, ..}
-        if body.get("model").is_some_and(Value::is_null))
+        if body.get("model").is_some_and(Value::is_null) && body["effort"]=="high")
     ));
     rt.upd(|s| s.bots[0]["model"] = Value::Null);
-    assert!(rt.has_text("跟随首选") && rt.no("model-codex-pinned"));
-    rt.clicks(&["model-mode", "model-mode-pin"]);
+    rt.shown(&["model-codex-default", "model-codex-pinned"]);
+    assert!(rt.no("model-mode"));
+    rt.tap_key("model-codex-pinned");
     assert!(has_action(
         &rt,
         |a| matches!(a, Action::ChooseModel {body, ..}
-        if body["model"] == "pinned")
+        if body["model"] == "pinned" && body["effort"]=="high")
     ));
 }
 
@@ -1128,7 +1143,12 @@ fn long_model_picker_reveals_the_current_row_and_filters_across_sources() {
             selected[1] >= menu[1] && selected[1] + selected[3] <= menu[1] + menu[3] + 0.5,
             "selected {selected:?} outside {menu:?}"
         );
-        rt.clicks(&["model-filters", "model-source-vendor-anthropic"]);
+        rt.shown(&[
+            "model-group-vendor-openrouter",
+            "model-group-vendor-anthropic",
+        ]);
+        rt.hidden(&["model-filters", "model-vendor-openrouter-m-1"]);
+        rt.tap_key("model-group-vendor-anthropic");
         rt.shown(&["model-vendor-anthropic-other", "model-back"]);
         rt.hidden(&[
             "model-vendor-openrouter-m-36",
@@ -1144,7 +1164,10 @@ fn long_model_picker_reveals_the_current_row_and_filters_across_sources() {
             "model-vendor-openrouter-m-1",
         ]);
         set_ed(&mut rt, "chat-model-search", "model 27");
-        rt.shown(&["model-vendor-openrouter-m-27"]);
+        rt.shown(&[
+            "model-vendor-openrouter-m-27",
+            "model-group-vendor-openrouter",
+        ]);
         rt.hidden(&[
             "model-vendor-openrouter-m-26",
             "model-vendor-anthropic-other",
@@ -1502,6 +1525,10 @@ fn an_engine_a_bot_cannot_run_is_greyed_out_with_the_reason_on_hover() {
     let mut rt = runtime(s, (1260.0, 820.0));
     rt.tap_key("composer-model");
     assert!(rt.has("model-source-antigravity") && rt.no("model-antigravity-default"));
+    // Provider headings can put the unavailable group below the fold.
+    let (x, y) = rt.find("model-list").unwrap();
+    rt.wheel(x, y, -1200.0);
+    settle_rt(&mut rt);
     hover(&mut rt, "model-source-antigravity");
     rt.frame(0.7);
     assert_eq!(
