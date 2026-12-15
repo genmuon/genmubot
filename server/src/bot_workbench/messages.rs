@@ -662,6 +662,8 @@ pub async fn send(
 pub struct Receipt {
     request_id: String,
     #[serde(default)]
+    status: bool,
+    #[serde(default)]
     thread: String,
 }
 
@@ -675,18 +677,26 @@ pub async fn receipt(
 ) -> ApiResult {
     let author = a.hooks.policy().author(&a, &headers).map(|(user, _)| user);
     let c = a.read_db();
-    let task: Option<String> = c
+    let task: Option<(String, String)> = c
         .prepare_cached(&format!(
-            "SELECT m.task_id FROM bot_messages m WHERE m.bot_id=?1 AND m.request_id=?2
+            "SELECT m.task_id, t.status FROM bot_messages m JOIN tasks t ON t.id=m.task_id
+         WHERE m.bot_id=?1 AND m.request_id=?2
          AND m.author IS ?3 AND m.origin='user' AND {}=?4",
             threads::of("m.task_id")
         ))?
-        .query_row(params![bot, q.request_id, author, q.thread], |r| r.get(0))
+        .query_row(params![bot, q.request_id, author, q.thread], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
         .optional()?;
-    if let Some(task) = task.as_deref() {
+    if let Some((task, _)) = task.as_ref() {
         a.hooks.policy().central_same_bot(&c, &headers, task)?;
     }
-    Ok(Json(json!({"request_id":q.request_id, "task_id":task})))
+    let (task, status) = task.unzip();
+    let mut receipt = json!({"request_id":q.request_id, "task_id":task});
+    if q.status {
+        receipt["status"] = json!(status);
+    }
+    Ok(Json(receipt))
 }
 
 /// `POST /api/bots/{id}/messages`: for a team Bot, as the person the entry names.

@@ -218,13 +218,8 @@ fn named(bot: &Value) -> (String, String) {
     )
 }
 
-/// Files or repositories waiting in the composer, which a send would take along.
-fn carries(s: &State) -> bool {
-    !s.selected_attachments().is_empty() || !s.selected_repositories().is_empty()
-}
-
-/// The words go to `bot`'s chat as a quote. With `ask`, it is sent at once when that chat had
-/// no draft yet; otherwise it waits under the draft, for the owner to send.
+/// Only an open-ended "Ask Bot" goes into the draft. A named action takes its
+/// own selection and no other parts of the conversation's current draft.
 pub(crate) fn quote(
     s: &mut State,
     bot: &str,
@@ -255,77 +250,17 @@ pub(crate) fn quote(
         text: words.to_owned(),
         name: from,
     };
-    if let Err(error) = s
-        .composition
-        .set_reply(scope.conversation.clone(), Some(reply))
-    {
-        s.error = Some(error);
+    if let Some(ask) = ask {
+        super::quick_action::ask(s, &ask, Some(reply));
         return;
     }
-    match ask {
-        Some(ask) if s.composer.text.trim().is_empty() && !carries(s) => {
-            s.composer = rune::TextEdit::new(&ask);
-            s.queue_send();
-            // Still there: the chat switched to is loading, and sends once it has.
-            if !s.composer.text.is_empty() {
-                s.send_when_loaded = waiting(s);
-            }
-        }
-        Some(ask) => s.ask_in_composer(&ask),
-        None => {}
+    if let Err(error) = s.composition.set_reply(scope.conversation, Some(reply)) {
+        s.error = Some(error);
+        return;
     }
     let end = s.composer.text.len();
     s.composer.set_selection(end, end);
     s.composer.focused = true;
-}
-
-/// An ask waiting for its chat: where it is, what it says and what it quotes.
-pub(crate) type Waiting = (
-    crate::composition::Scope,
-    String,
-    crate::composition::References,
-);
-
-/// The composer as it stands, to be sent unchanged once loaded.
-pub(crate) fn waiting(s: &State) -> Option<Waiting> {
-    Some((
-        s.composition_scope()?,
-        s.composer.text.clone(),
-        s.selected_references(),
-    ))
-}
-
-/// An ask waiting for its chat: sent once the chat and its drafts have loaded and sending is
-/// free, dropped once the owner went to another conversation or touched the ask, which is then
-/// theirs to send.
-pub(crate) fn poll(s: &mut State) -> bool {
-    if s.send_when_loaded.is_none() {
-        return false;
-    }
-    if waiting(s) != s.send_when_loaded {
-        s.send_when_loaded = None;
-        return false;
-    }
-    if s.chat_loading || !s.attachments_ready() {
-        return false;
-    }
-    // Its drafts held files after all: the ask stays in the composer, sent by hand.
-    if carries(s) {
-        s.send_when_loaded = None;
-        return true;
-    }
-    let failed = s.error.is_some();
-    s.queue_send();
-    let sent = s
-        .actions
-        .iter()
-        .any(|action| matches!(action, Action::Send { .. }));
-    // Held up for now (another change still saving): kept, and tried again next turn.
-    if !sent && (failed || s.error.is_none()) {
-        return false;
-    }
-    s.send_when_loaded = None;
-    true
 }
 
 fn language() -> &'static str {
@@ -366,13 +301,16 @@ pub(crate) struct Aside {
     pub(crate) outcome: Option<Result<(), String>>,
 }
 
-/// Sends an error question from the selection popup to the cat's composer.
+/// Hands the selection popup's error to the cat without touching its draft.
 pub(crate) fn ask_cat(s: &mut State, question: String) {
     super::sidebar::ask_cat(s, Some(question));
 }
 
 /// The backend's answer to a send keyed `key`: kept for the small window when it is its.
 pub(crate) fn outcome(s: &mut State, key: &str, result: Result<(), String>) {
+    if let Err(error) = &result {
+        super::quick_action::failed(s, key, error);
+    }
     outcome_with_task(s, key, result, None);
 }
 

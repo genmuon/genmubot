@@ -209,29 +209,98 @@ fn compaction_bot(s: &State, scope: &MemoryScope) -> Option<String> {
         .and_then(|b| b["id"].as_str().map(str::to_owned))
 }
 
-fn compact_memory(s: &mut State, scope: &MemoryScope) {
-    let Some(bot) = compaction_bot(s, scope) else {
-        return;
-    };
-    super::close_card(s);
-    super::super::island_dock::minimize(s, super::BOOKMARK);
-    s.select_main(bot.clone());
-    if s.selected.as_deref() != Some(bot.as_str()) {
+fn compacting(s: &State, path: &str) -> bool {
+    s.pages.get(path).is_some_and(|ed| ed.compact_base.is_some())
+        || s.space.pending.iter().any(|req| matches!(&req.op, super::Op::CompactMemory { path: target, .. } if target == path))
+}
+
+fn compact_memory(s: &mut State, path: &str) {
+    if !s.ready
+        || compacting(s, path)
+        || s.space
+            .shown
+            .as_ref()
+            .is_none_or(|item| item["path"] != path)
+    {
         return;
     }
-    let prompt = if scope.shared {
-        tr(
-            "请帮我整理精简共享记忆（shared_memory）：合并重复项、删掉过时或冗余信息，保留关键偏好、事实和长期约定，控制在 6 KB 以内。",
-        )
-    } else {
-        tr(
-            "请帮我整理精简你的 MEMORY.md：合并重复项、删掉过时或冗余信息，保留关键偏好、事实和长期约定，控制在 6 KB 以内。",
-        )
+    let Some(scope) = memory_scope(path).filter(|scope| !scope.persona) else {
+        return;
     };
-    s.ask_in_composer(&prompt);
-    let end = s.composer.text.len();
-    s.composer.set_selection(end, end);
-    s.composer.focused = true;
+    let Some(bot) = compaction_bot(s, &scope) else {
+        return;
+    };
+    let Some(link) = s.documents.get(path) else {
+        return;
+    };
+    let mut shared = link.shared.lock().unwrap();
+    if shared.error.is_some() || shared.writable_replica().is_none() {
+        return;
+    }
+    drop(shared);
+    with(s, path, sync);
+    let Some(ed) = s.pages.get(path) else { return };
+    if ed.restoring.is_some() || ed.edit.text.trim().is_empty() || ed.block.preedit().is_some() {
+        return;
+    }
+    let op = super::Op::CompactMemory {
+        path: path.to_owned(),
+        bot,
+        base: std::sync::Arc::from(ed.edit.text.as_str()),
+    };
+    if let Some(action) = s.space.queue(op) {
+        s.space.error = None;
+        s.dispatch(action);
+    }
+}
+
+fn compact_button(s: &State, k: &Kit, path: &str, key: &'static str, offline: bool) -> El {
+    let loading = compacting(s, path);
+    let disabled =
+        offline || !s.ready || s.pages.get(path).is_some_and(|ed| ed.restoring.is_some());
+    let path = path.to_owned();
+    crate::view::quick_action::button(k, tr("让 AI 整理去重"), loading, disabled, move |s| {
+        compact_memory(s, &path);
+    })
+    .key(key)
+}
+
+pub(super) fn compaction_answered(
+    s: &mut State,
+    path: &str,
+    base: std::sync::Arc<str>,
+    reply: Result<bool, String>,
+) {
+    let Some(scope) = memory_scope(path) else {
+        return;
+    };
+    let shown = s
+        .space
+        .shown
+        .as_ref()
+        .is_some_and(|item| item["path"] == path);
+    match reply {
+        Ok(false) => return,
+        Ok(true) => {}
+        Err(message) => {
+            if shown {
+                s.space.error = Some(message);
+            }
+            return;
+        }
+    };
+    // The server broadcasts the saved edit over the live document. Keep the control busy
+    // until that change arrives, without replacing the replica or losing local keystrokes.
+    if let Some(ed) = s.pages.get_mut(path)
+        && ed.base.as_deref() == Some(base.as_ref())
+    {
+        ed.compact_base = Some(base);
+    }
+    let history = memory_history_path(&scope.scope);
+    s.panel_cache.remove(&history);
+    if shown && s.pages.get(path).is_some_and(|ed| ed.history_open) {
+        s.dispatch(Action::ReadPanel(history));
+    }
 }
 
 fn snapshot_time(raw: &str) -> String {
@@ -307,7 +376,8 @@ fn memory_history_drawer(
             .unwrap_or("");
         let restore_path = path.to_owned();
         let restore_scope = scope.scope.clone();
-        let disabled = !writable || !s.ready || s.busy || restoring.is_some();
+        let disabled =
+            !writable || !s.ready || s.busy || restoring.is_some() || compacting(s, path);
         let head = row()
             .w_full()
             .gap(6.0)
@@ -412,6 +482,7 @@ pub(crate) struct Editor {
     pub(crate) history_open: bool,
     /// Snapshot ID currently being restored via `POST /memory/restore`.
     pub(crate) restoring: Option<i64>,
+    pub(super) compact_base: Option<std::sync::Arc<str>>,
     /// Block index last jumped to from the widescreen document outline (TOC).
     active_toc: Option<usize>,
 }
@@ -676,6 +747,14 @@ fn settle(ed: &mut Editor, r: &Replica, text: String) {
 fn sync(ed: &mut Editor, r: &mut Replica) -> Synced {
     let mut out = Synced::default();
     let theirs = r.text();
+    if ed
+        .compact_base
+        .as_deref()
+        .is_some_and(|before| before != theirs)
+    {
+        ed.compact_base = None;
+        out.redraw = true;
+    }
     let Some(base) = ed.base.clone() else {
         put(&mut ed.edit, theirs.clone(), 0, 0);
         settle(ed, r, theirs);
@@ -837,10 +916,14 @@ fn with(s: &mut State, path: &str, f: impl FnOnce(&mut Editor, &mut Replica) -> 
         return false;
     };
     let mut shared = link.shared.lock().unwrap();
+    let interrupted = shared.gone || shared.error.is_some();
     let Some(replica) = shared.replica.as_mut().filter(|r| r.kind == Kind::Page) else {
         return false;
     };
     let ed = s.pages.entry(path.to_owned()).or_default();
+    // The live page already surfaces the connection error. Don't leave a saved
+    // edit spinning indefinitely if its document update cannot be delivered.
+    let stopped = interrupted && ed.compact_base.take().is_some();
     mirror(ed);
     let before = ed.span;
     if let Some((up, at)) = ed.nudge.take()
@@ -857,7 +940,7 @@ fn with(s: &mut State, path: &str, f: impl FnOnce(&mut Editor, &mut Replica) -> 
     if out.dirty || out.caret.is_some() {
         link.changed(out.caret);
     }
-    out.redraw || stepped || reblocked
+    out.redraw || stepped || reblocked || stopped
 }
 
 /// Every frame: each open page's field and document brought together, a caret that only moved
@@ -1842,6 +1925,8 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
     let copy_key = format!("page-copy:{path}");
     let copied = s.copied(&copy_key);
     let show_copy = !words_now.trim().is_empty();
+    let pane_width = rune::memo::layout_size("space-page").map_or(0.0, |size| size[0]);
+    let narrow = mem_scope.is_some() && pane_width < 640.0;
     let mut top = row()
         .key("page-toolbar")
         .w_full()
@@ -1879,7 +1964,7 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
         } else {
             k.c.text_muted
         };
-        let track_w = 72.0;
+        let track_w = if narrow { 48.0 } else { 72.0 };
         let bar = el()
             .key("memory-capacity-bar")
             .w(track_w)
@@ -1894,16 +1979,35 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
                     .fill(bar_fill),
             );
         top = top.child(
-            row().gap(8.0).center_y().child(bar).child(
-                text(meter)
-                    .key("memory-capacity-meter")
-                    .font(crate::theme::tnum(font(k, 12.0, 500.0)))
-                    .color(ink)
-                    .max_lines(1),
-            ),
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(bar)
+                .child(
+                    text(meter)
+                        .key("memory-capacity-meter")
+                        .font(crate::theme::tnum(font(k, 12.0, 500.0)))
+                        .color(ink)
+                        .min_w(0.0)
+                        .shrink()
+                        .max_lines(1),
+                ),
         );
+    } else {
+        top = top.child(el().grow(1.0));
     }
-    top = top.child(el().grow(1.0));
+    if narrow {
+        page = page.child(top.min_h(0.0).pb(0.0));
+        top = row()
+            .w_full()
+            .flex_wrap()
+            .center_y()
+            .px(16.0)
+            .py(6.0)
+            .gap(8.0);
+    }
     let show_compact_banner = mem_scope.as_ref().is_some_and(|scope| !scope.persona)
         && mem_cap.is_some_and(|cap| cap.near_limit);
     if let Some(scope) = &mem_scope {
@@ -1913,19 +2017,42 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
             && !words_now.trim().is_empty()
             && compaction_bot(s, scope).is_some()
         {
-            let compact_scope = scope.clone();
-            top = top.child(
-                crate::theme::Button::new(tr("让 AI 整理去重"))
-                    .control_size(rune_kit::ControlSize::Small)
-                    .variant(rune_kit::ButtonVariant::Neutral)
-                    .on_press(move |s: &mut State| compact_memory(s, &compact_scope))
-                    .build(k)
-                    .key("memory-compact"),
-            );
+            top = top.child(compact_button(
+                s,
+                k,
+                path,
+                "memory-compact",
+                shared.error.is_some(),
+            ));
+        }
+        if narrow {
+            top = top.child(el().grow(1.0));
         }
         let history_path = path.to_owned();
         let history_scope = scope.scope.clone();
-        top = top.child(
+        let toggle = move |s: &mut State| {
+            let ed = s.pages.entry(history_path.clone()).or_default();
+            ed.history_open = !ed.history_open;
+            if ed.history_open {
+                s.dispatch(Action::ReadPanel(memory_history_path(&history_scope)));
+            }
+        };
+        let history = if narrow {
+            use crate::view::icon_key::{Look, icon_key};
+            icon_key(
+                "memory-history-toggle",
+                tr("历史版本"),
+                &super::HISTORY,
+                32.0,
+                k,
+                if history_open {
+                    Look::accent()
+                } else {
+                    Look::default()
+                },
+                toggle,
+            )
+        } else {
             crate::theme::Button::new(tr("历史版本"))
                 .control_size(rune_kit::ControlSize::Small)
                 .variant(if history_open {
@@ -1933,39 +2060,45 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
                 } else {
                     rune_kit::ButtonVariant::Ghost
                 })
-                .on_press(move |s: &mut State| {
-                    let open = {
-                        let ed = s.pages.entry(history_path.clone()).or_default();
-                        ed.history_open = !ed.history_open;
-                        ed.history_open
-                    };
-                    if open {
-                        s.dispatch(Action::ReadPanel(memory_history_path(&history_scope)));
-                    }
-                })
+                .on_press(toggle)
                 .build(k)
-                .key("memory-history-toggle"),
-        );
+                .key("memory-history-toggle")
+        };
+        top = top.child(history);
     }
     if show_copy {
         let content_copy = words_now.as_ref().to_owned();
-        let copy_id = copy_key.clone();
-        top = top.child(
-            crate::theme::Button::new(if copied {
-                tr("已复制")
-            } else {
-                tr("复制")
-            })
-            .control_size(rune_kit::ControlSize::Small)
-            .variant(rune_kit::ButtonVariant::Ghost)
-            .on_press_tx(move |s: &mut State, tx| {
-                tx.copy(content_copy.clone());
-                s.mark_copied(&copy_id);
-                tx.wake_after(std::time::Duration::from_secs(2));
-            })
-            .build(k)
-            .key("page-copy"),
-        );
+        let label = if copied {
+            tr("已复制")
+        } else {
+            tr("复制")
+        };
+        let copy = move |s: &mut State, tx: &mut rune::Tx| {
+            tx.copy(content_copy.clone());
+            s.mark_copied(&copy_key);
+            tx.wake_after(std::time::Duration::from_secs(2));
+        };
+        let button = if narrow {
+            use crate::view::{icon_key, icons};
+            let glyph = if copied { &icons::CHECK } else { &icons::COPY };
+            icon_key::icon_key_tx(
+                "page-copy",
+                label,
+                glyph,
+                32.0,
+                k,
+                icon_key::Look::default(),
+                copy,
+            )
+        } else {
+            crate::theme::Button::new(label)
+                .control_size(rune_kit::ControlSize::Small)
+                .variant(rune_kit::ButtonVariant::Ghost)
+                .on_press_tx(copy)
+                .build(k)
+                .key("page-copy")
+        };
+        top = top.child(button);
     }
     if let Some(ed) = editor {
         top = top.children(notes::toggle(k, path, ed, writable));
@@ -1982,7 +2115,6 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
         } else {
             tr("记忆接近 8 KB 新对话可见上限，建议让 AI 整理去重。")
         };
-        let compact_scope = scope.clone();
         let can_compact = writable && compaction_bot(s, scope).is_some();
         let mut banner = row()
             .key("memory-capacity-warning")
@@ -2008,14 +2140,13 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
                     .min_w(0.0),
             );
         if can_compact {
-            banner = banner.child(
-                crate::theme::Button::new(tr("让 AI 整理去重"))
-                    .control_size(rune_kit::ControlSize::Small)
-                    .variant(rune_kit::ButtonVariant::Neutral)
-                    .on_press(move |s: &mut State| compact_memory(s, &compact_scope))
-                    .build(k)
-                    .key("memory-compact-banner"),
-            );
+            banner = banner.child(compact_button(
+                s,
+                k,
+                path,
+                "memory-compact-banner",
+                shared.error.is_some(),
+            ));
         }
         page = page.child(col().w_full().px(16.0).pt(8.0).child(banner));
     }
@@ -2072,7 +2203,6 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
         all.to_mut().insert(at, ed.span);
     }
     let toc_entries = collect_toc(&words_now, &all, mem_scope.is_some());
-    let pane_width = rune::memo::layout_size("space-page").map_or(0.0, |size| size[0]);
     let show_toc = toc_entries.len() >= 2 && pane_width >= TOC_MIN_WIDTH;
     let render_block = |i: usize, (from, to): (usize, usize)| -> El {
         let words = &words_now[from..to];

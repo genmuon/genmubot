@@ -565,7 +565,7 @@ fn the_owner_bar_asks_the_cat_opening_it_or_bringing_it_once() {
                 matches!(
                     action,
                     Action::Scoped { session: 7, action } if matches!(
-                        action.as_ref(), Action::ClaimCat { name } if name == &tr("小猫")
+                        action.as_ref(), Action::ClaimCat { name, .. } if name == &tr("小猫")
                     )
                 )
             })
@@ -610,13 +610,25 @@ fn the_owner_bar_asks_the_cat_opening_it_or_bringing_it_once() {
         rt.update(|s, _| super::sidebar::ask_cat(s, Some("遇到这个报错".into())));
         assert_eq!(rt.state.selected.as_deref(), Some("cat"));
         assert!(rt.state.panel.is_none());
-        assert_eq!(rt.state.composer.text, "遇到这个报错");
+        assert!(rt.state.composer.text.is_empty());
+        assert!(has_action(
+            &rt,
+            |a| matches!(a, Action::Send { bot, sent, .. } if bot == "cat" && sent == "遇到这个报错")
+        ));
         assert_eq!(claims(&rt), 0);
 
-        // Asking again keeps what the owner had typed to the cat and puts the question under it.
-        rt.update(|s, _| s.composer = TextEdit::new("还没发的话"));
+        // A later report never sends or overwrites an unfinished draft.
+        rt.update(|s, _| {
+            s.actions.clear();
+            s.quick_actions.clear();
+            s.composer = TextEdit::new("还没发的话");
+        });
         rt.update(|s, _| super::sidebar::ask_cat(s, Some("又一个报错".into())));
-        assert_eq!(rt.state.composer.text, "还没发的话\n\n又一个报错");
+        assert_eq!(rt.state.composer.text, "还没发的话");
+        assert!(has_action(
+            &rt,
+            |a| matches!(a, Action::Send { bot, sent, .. } if bot == "cat" && sent == "又一个报错")
+        ));
     }
 }
 
@@ -634,7 +646,11 @@ fn a_danger_notice_offers_to_ask_the_cat_about_its_words() {
     let (x, y) = rt.find("notice-ask-cat").unwrap();
     tap(&mut rt, x, y);
     assert_eq!(rt.state.selected.as_deref(), Some("cat"));
-    assert!(rt.state.composer.text.ends_with("连不上服务器"));
+    assert!(rt.state.composer.text.is_empty());
+    assert!(has_action(
+        &rt,
+        |a| matches!(a, Action::Send { bot, sent, .. } if bot == "cat" && sent.ends_with("连不上服务器"))
+    ));
 }
 
 #[test]

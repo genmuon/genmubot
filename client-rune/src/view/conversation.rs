@@ -2927,29 +2927,14 @@ pub(super) fn chat(
                 .flex_wrap()
                 .children(model_setup_link(s, k, bot))
                 .children(prompts.iter().enumerate().map(|(index, prompt)| {
-                    let label = tr(prompt);
-                    let fill_text = label.clone();
-                    crate::theme::raise_on(k, row(), crate::theme::face_fill(k))
-                        .key(format!("empty-starter-{index}"))
-                        .role("button")
-                        .label(label.clone())
-                        .focusable(!s.busy)
-                        .disabled(s.busy)
-                        .min_h(28.0)
-                        .px(12.0)
-                        .py(4.0)
-                        .center()
-                        .radius(crate::theme::radius::PILL)
-                        .hover(crate::theme::key_hover(k))
-                        .press(k.c.pressed)
-                        .focus_halo(k, crate::theme::radius::PILL)
-                        .child(text(label).font(font(k, 13.0, 400.0)).color(k.c.text_base))
-                        .on_press(move |s: &mut State| {
-                            if s.ready && !s.busy {
-                                s.ask_in_composer(&fill_text);
-                                s.composer.focused = true;
-                            }
-                        })
+                    starter(
+                        s,
+                        k,
+                        format!("empty-starter-{index}"),
+                        tr(prompt),
+                        None,
+                        true,
+                    )
                 }));
             empty = empty.child(chips);
             if !narrow && !cfg!(any(target_os = "ios", target_os = "android")) {
@@ -3768,7 +3753,8 @@ fn composer(s: &State, k: &Kit, narrow: bool, width: f32, height: f32, sidebar_w
     // While the Bot works and nothing is typed or attached, the send key is the stop key (as in
     // Codex and Claude); a word or a file turns it back, so the next message can still go.
     let stopping = s.running && s.may_stop() && !draft;
-    let allowed = if stopping { s.ready } else { active };
+    let asking = !stopping && super::quick_action::asking(s);
+    let allowed = if stopping { s.ready } else { active && !asking };
     let follow = options && s.follow_up_target().is_some();
     let (id, label, glyph, glyph_size) = if stopping {
         ("stop", "停止", &icons::SQUARE_BOLD, STOP_MARK)
@@ -3843,16 +3829,20 @@ fn composer(s: &State, k: &Kit, narrow: bool, width: f32, height: f32, sidebar_w
             (!stopping && active)
                 .then(|| crate::theme::flow_band(diameter, crate::theme::action_highlight(k))),
         )
-        .child(rune::icon(glyph, glyph_size).color(if stopping || active {
-            k.c.submit_icon
+        .child(if asking {
+            super::parts::spinner(k, 16.0).key("quick-action-sending")
         } else {
-            k.c.text_faint
-        }))
+            rune::icon(glyph, glyph_size).color(if stopping || active {
+                k.c.submit_icon
+            } else {
+                k.c.text_faint
+            })
+        })
         .a11y_hidden();
     let primary = row()
         .key(id)
         .role("button")
-        .label(tr(label))
+        .label(tr(if asking { "正在发送" } else { label }))
         .size(key, key)
         .center()
         .radius(crate::theme::radius::PILL)
@@ -4087,6 +4077,86 @@ fn composer(s: &State, k: &Kit, narrow: bool, width: f32, height: f32, sidebar_w
     zone
 }
 
+fn starter(
+    s: &State,
+    k: &Kit,
+    key: String,
+    prompt: String,
+    icon: Option<&'static rune::Icon>,
+    empty: bool,
+) -> El {
+    let loading = super::quick_action::starting(s, &key);
+    let disabled = loading || s.busy;
+    let pill = if empty {
+        crate::theme::raise_on(k, row(), crate::theme::face_fill(k))
+            .min_h(28.0)
+            .px(12.0)
+            .py(4.0)
+            .center()
+    } else {
+        row()
+            .h(28.0)
+            .px(10.0)
+            .shrink()
+            .min_w(0.0)
+            .gap(5.0)
+            .center_y()
+            .fill(crate::theme::face_fill(k))
+            .border(0.5, k.c.border_base)
+            .press_scale(0.96)
+    };
+    let style = if empty {
+        font(k, 13.0, 400.0)
+    } else {
+        font(k, 12.0, 500.0)
+    };
+    let mut pill = pill
+        .key(key.clone())
+        .role("button")
+        .label(if loading {
+            tr("正在处理")
+        } else {
+            prompt.clone()
+        })
+        .focusable(!disabled)
+        .disabled(disabled)
+        .radius(crate::theme::radius::PILL)
+        .focus_halo(k, crate::theme::radius::PILL)
+        .hover(crate::theme::key_hover(k))
+        .press(k.c.pressed)
+        .children(icon.map(|glyph| {
+            rune::icon(glyph, 13.0)
+                .color(k.c.text_weak)
+                .a11y_hidden()
+                .opacity(if loading { 0.0 } else { 1.0 })
+        }));
+    let title = text(prompt.clone()).font(style).color(k.c.text_base);
+    let title = if empty {
+        title
+    } else {
+        title.min_w(0.0).max_lines(1).truncate().shrink()
+    };
+    if loading {
+        // Keep the exact hit box as the chip hands off to the conversation.
+        pill = pill.child(title.opacity(0.0)).child(
+            row()
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .center()
+                .a11y_hidden()
+                .child(super::parts::spinner(k, 14.0).key(format!("{key}-progress"))),
+        );
+    } else {
+        pill = pill.child(title);
+    }
+    if disabled {
+        pill
+    } else {
+        pill.on_press(move |s: &mut State| super::quick_action::start(s, &key, &prompt))
+    }
+}
+
 fn cat_starters(s: &State, k: &Kit, bot: Option<&Value>) -> Option<El> {
     if !s.ready
         || s.running
@@ -4117,50 +4187,14 @@ fn cat_starters(s: &State, k: &Kit, bot: Option<&Value>) -> Option<El> {
         .px(4.0)
         .pb(8.0);
     for (i, (glyph, prompt)) in prompts.into_iter().enumerate() {
-        let send = prompt.clone();
-        strip = strip.child(
-            row()
-                .key(format!("cat-starter-{i}"))
-                .role("button")
-                .label(prompt.clone())
-                .focusable(true)
-                .focus_halo(k, crate::theme::radius::PILL)
-                .h(28.0)
-                .shrink()
-                .min_w(0.0)
-                .px(10.0)
-                .gap(5.0)
-                .center_y()
-                .radius(crate::theme::radius::PILL)
-                .fill(crate::theme::face_fill(k))
-                .border(0.5, k.c.border_base)
-                .hover(crate::theme::key_hover(k))
-                .press(k.c.pressed)
-                .press_scale(0.96)
-                .child(rune::icon(glyph, 13.0).color(k.c.text_weak).a11y_hidden())
-                .child(
-                    text(prompt)
-                        .font(font(k, 12.0, 500.0))
-                        .color(k.c.text_base)
-                        .min_w(0.0)
-                        .max_lines(1)
-                        .truncate()
-                        .shrink(),
-                )
-                .on_press(move |s: &mut State| {
-                    if s.composer.text.trim().is_empty()
-                        && s.selected_attachments().is_empty()
-                        && s.selected_repositories().is_empty()
-                    {
-                        s.composer = rune::TextEdit::new(&send);
-                        s.composer_edited();
-                        s.queue_send();
-                    } else {
-                        s.ask_in_composer(&send);
-                        s.composer.focused = true;
-                    }
-                }),
-        );
+        strip = strip.child(starter(
+            s,
+            k,
+            format!("cat-starter-{i}"),
+            prompt,
+            Some(glyph),
+            false,
+        ));
     }
     Some(strip)
 }
@@ -4223,43 +4257,14 @@ fn main_bot_starters(s: &State, k: &Kit, bot: Option<&Value>) -> Option<El> {
         .pb(8.0)
         .children(model_setup_link(s, k, bot));
     for (i, prompt) in BOT_STARTERS.into_iter().enumerate() {
-        let label = tr(prompt);
-        let fill_text = label.clone();
-        strip = strip.child(
-            row()
-                .key(format!("main-bot-starter-{i}"))
-                .role("button")
-                .label(label.clone())
-                .focusable(!s.busy)
-                .disabled(s.busy)
-                .focus_halo(k, crate::theme::radius::PILL)
-                .h(28.0)
-                .shrink()
-                .min_w(0.0)
-                .px(10.0)
-                .center_y()
-                .radius(crate::theme::radius::PILL)
-                .fill(crate::theme::face_fill(k))
-                .border(0.5, k.c.border_base)
-                .hover(crate::theme::key_hover(k))
-                .press(k.c.pressed)
-                .press_scale(0.96)
-                .child(
-                    text(label)
-                        .font(font(k, 12.0, 500.0))
-                        .color(k.c.text_base)
-                        .min_w(0.0)
-                        .max_lines(1)
-                        .truncate()
-                        .shrink(),
-                )
-                .on_press(move |s: &mut State| {
-                    if s.ready && !s.busy {
-                        s.ask_in_composer(&fill_text);
-                        s.composer.focused = true;
-                    }
-                }),
-        );
+        strip = strip.child(starter(
+            s,
+            k,
+            format!("main-bot-starter-{i}"),
+            tr(prompt),
+            None,
+            false,
+        ));
     }
     Some(strip)
 }
@@ -5189,7 +5194,7 @@ mod tests {
             .collect();
         assert!(team_texts.iter().any(|t| t == &tr("团队版怎么协作")));
 
-        // Staged attachments or repositories must prefill instead of auto-sending.
+        // A separate starter must never send or clear files staged for a draft.
         let mut staged = State {
             ready: true,
             backend_session: Some(1),
@@ -5217,15 +5222,13 @@ mod tests {
         staged_rt.pointer_down(sx, sy);
         staged_rt.pointer_up(sx, sy);
         staged_rt.frame(0.0);
-        assert_eq!(staged_rt.state.composer.text, tr("教我做个实用挂件"));
-        assert!(
-            !staged_rt.state.actions.iter().any(|action| match action {
-                Action::Scoped { action, .. } => matches!(action.as_ref(), Action::Send { .. }),
-                Action::Send { .. } => true,
-                _ => false,
-            }),
-            "starter chip must not auto-send when attachments are staged"
-        );
+        assert!(staged_rt.state.composer.text.is_empty());
+        assert_eq!(staged_rt.state.selected_attachments()[0]["id"], "att-1");
+        assert!(staged_rt.state.actions.iter().any(
+            |action| matches!(action, Action::Send {sent, attachment_ids, ..}
+            if sent == &tr("教我做个实用挂件") && attachment_ids.is_empty())
+        ));
+        assert!(staged_rt.find("cat-starter-0-progress").is_some());
     }
 
     mod conversation_properties {
@@ -5434,9 +5437,10 @@ mod tests {
         rt.frame(0.0);
         assert_eq!(rt.state.edits["providers-open"].text, "codex");
 
-        // 1:1 Bot shows 4 starter chips + shortcut hint, clicking stages into composer.
+        // A starter is a complete, independent request.
         let mut bot_rt = render(State {
             ready: true,
+            backend_session: Some(1),
             bots: vec![json!({"id": "b1", "name": "小助手"})],
             selected: Some("b1".into()),
             ..State::default()
@@ -5450,7 +5454,10 @@ mod tests {
         bot_rt.pointer_down(x, y);
         bot_rt.pointer_up(x, y);
         bot_rt.frame(0.0);
-        assert_eq!(bot_rt.state.composer.text, tr("梳理今天的待办和日程"));
+        assert!(bot_rt.state.composer.text.is_empty());
+        assert!(bot_rt.state.actions.iter().any(
+            |a| matches!(a, Action::Send { sent, .. } if sent == &tr("梳理今天的待办和日程"))
+        ));
 
         // Room shows 3 room-specific starter chips.
         let room_rt = render(State {
@@ -5522,6 +5529,7 @@ mod tests {
     fn unconfigured_main_bot() -> State {
         State {
             ready: true,
+            backend_session: Some(1),
             bots: vec![
                 json!({"id": "main", "name": "Genmubot", "main": true, "provider": "codex"}),
             ],
@@ -5594,7 +5602,10 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.0);
-        assert_eq!(rt.state.composer.text, tr("梳理今天的待办和日程"));
+        assert!(rt.state.composer.text.is_empty());
+        assert!(rt.state.actions.iter().any(
+            |a| matches!(a, Action::Send { sent, .. } if sent == &tr("梳理今天的待办和日程"))
+        ));
 
         rt.update(|s, _| {
             s.messages

@@ -4414,6 +4414,7 @@ pub fn business_router(a: &App, extra: Router<App>) -> Router<App> {
         .route("/api/routines/{id}/runs", get(routines::runs))
         .route("/api/search", get(search::search))
         .route("/api/bots/{id}/memory", get(memory::get_bot))
+        .route("/api/bots/{id}/memory/compact", post(memory::compact))
         .route(
             "/api/bots/{id}/soul",
             get(memory::get_soul).post(memory::set_soul_route),

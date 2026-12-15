@@ -130,6 +130,11 @@ pub(crate) enum Op {
         id: String,
         undo: bool,
     },
+    CompactMemory {
+        path: String,
+        bot: String,
+        base: Arc<str>,
+    },
     Rewrite {
         request_id: String,
         path: String,
@@ -438,6 +443,7 @@ impl SpaceState {
                     | Op::History(_)
                     | Op::HistoryVersion { .. }
                     | Op::ReadBaseline { .. }
+                    | Op::CompactMemory { .. }
                     | Op::Rewrite { .. }
                     | Op::Comments(_)
                     | Op::Comment { .. }
@@ -670,6 +676,15 @@ pub(crate) fn run(api: &genmubot_client_core::Api, op: &Op) -> Result<Reply, Str
                 body["name"] = caret_name().into();
             }
             post(path, "history/restore", body)
+        }
+        Op::CompactMemory { path, bot, base } => {
+            let hash = ring::digest::digest(&ring::digest::SHA256, base.as_bytes());
+            let response = api.post_slow(
+                &format!("/bots/{}/memory/compact", query(bot)),
+                serde_json::json!({"shared": path == "shared", "base_sha256": hash.as_ref()}),
+                90,
+            )?;
+            Ok(Reply::Json(response))
         }
         Op::Rewrite {
             request_id,
@@ -921,7 +936,8 @@ pub(crate) fn receive(s: &mut State, request: Request, reply: Result<Reply, Stri
     let space = &mut s.space;
     if space.session != Some(request.session)
         || space.generation != request.generation
-        || (matches!(request.op, Op::Rewrite { .. }) && s.backend_session != Some(request.session))
+        || (matches!(request.op, Op::Rewrite { .. } | Op::CompactMemory { .. })
+            && s.backend_session != Some(request.session))
     {
         return false;
     }
@@ -1246,6 +1262,15 @@ pub(crate) fn receive(s: &mut State, request: Request, reply: Result<Reply, Stri
             }
             editor.earlier = Some((baseline, said(reply)));
         }
+        (Op::CompactMemory { path, base, .. }, reply) => {
+            let changed = reply.and_then(|reply| match reply {
+                Reply::Json(v) if v["ok"] == true && v["changed"].is_boolean() => {
+                    Ok(v["changed"] == true)
+                }
+                _ => Err(tr("未能整理记忆，请重试")),
+            });
+            page::compaction_answered(s, &path, base, changed);
+        }
         (
             Op::Rewrite {
                 path, request_id, ..
@@ -1376,6 +1401,7 @@ fn read(s: &mut State, tx: &mut Tx) -> bool {
         for editor in s.pages.values_mut() {
             editor.ask = None;
             editor.restoring = None;
+            editor.compact_base = None;
         }
     }
     if session.is_none() || !shown(s) {

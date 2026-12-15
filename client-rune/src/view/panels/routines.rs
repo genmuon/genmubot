@@ -543,32 +543,41 @@ pub(in crate::view) fn jump_to_bot(s: &mut State, bot_id: &str, thread: Option<&
     s.selected.as_deref() == Some(bot_id)
 }
 
-pub(in crate::view) fn handoff_ai_fix(
-    s: &mut State,
+pub(in crate::view) fn fix_button(
+    s: &State,
+    k: &Kit,
+    key: String,
     bot_id: &str,
-    name: &str,
-    schedule_text: &str,
-    prompt: &str,
-    last_error: &str,
-) {
-    if !jump_to_bot(s, bot_id, None) {
-        return;
-    }
-    let mut lines = vec![t("请帮我排查并修复定时任务「{0}」的报错。", &[name])];
-    if !schedule_text.trim().is_empty() {
-        lines.push(t("执行计划：{0}", &[schedule_text.trim()]));
+    routine: &Value,
+) -> El {
+    let bot = bot_id.to_owned();
+    let rid = routine["id"].as_str().unwrap_or("").to_owned();
+    let loading = crate::view::quick_action::repairing(s, &bot, &rid);
+    let name = routine["name"].as_str().unwrap_or_default();
+    let schedule = shared::schedule_summary(routine);
+    let prompt = routine["prompt"].as_str().unwrap_or_default();
+    let error = routine["last_error"].as_str().unwrap_or_default();
+    let message = t("请帮我排查并修复定时任务「{0}」的报错。", &[name]);
+    let mut lines = vec![format!("ID {rid}")];
+    if !schedule.trim().is_empty() {
+        lines.push(t("执行计划：{0}", &[schedule.trim()]));
     }
     if !prompt.trim().is_empty() {
         lines.push(t("任务内容：{0}", &[prompt.trim()]));
     }
-    if !last_error.trim().is_empty() {
-        lines.push(t("最近报错：{0}", &[last_error.trim()]));
+    if !error.trim().is_empty() {
+        lines.push(t("最近报错：{0}", &[error.trim()]));
     }
-    let message = lines.join("\n");
-    s.ask_in_composer(&message);
-    let end = s.composer.text.len();
-    s.composer.set_selection(end, end);
-    s.composer.focused = true;
+    let details = lines.join("\n");
+    let disabled = !s.ready || (s.busy && !loading) || rid.is_empty();
+    crate::view::quick_action::button(k, tr("让 AI 修复"), loading, disabled, move |s| {
+        if !eligible_bots(s).iter().any(|b| b["id"] == bot) {
+            s.error = Some(tr("找不到这个 Bot，请刷新后再试。"));
+            return;
+        }
+        crate::view::quick_action::repair(s, &bot, &rid, &message, &details);
+    })
+    .key(key)
 }
 
 pub(crate) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
@@ -983,11 +992,6 @@ fn routine_card(s: &State, k: &Kit, routine: &Value) -> El {
         } else {
             t("已连续失败 {0} 次。", &[&failures.to_string()])
         };
-        let fix_bot = bot_id.clone();
-        let fix_name = name.clone();
-        let fix_schedule = base_schedule.clone();
-        let fix_prompt = prompt.clone();
-        let fix_error = last_error.clone();
         let retry_bot = bot_id.clone();
         let retry_rid = rid.clone();
         let retry_label = if auto_paused {
@@ -1037,21 +1041,12 @@ fn routine_card(s: &State, k: &Kit, routine: &Value) -> El {
                                 });
                             },
                         ))
-                        .child(super::small_action(
+                        .child(fix_button(
+                            s,
                             k,
-                            &format!("routines-ai-fix-{rid}"),
-                            "让 AI 修复",
-                            !s.ready,
-                            move |s| {
-                                handoff_ai_fix(
-                                    s,
-                                    &fix_bot,
-                                    &fix_name,
-                                    &fix_schedule,
-                                    &fix_prompt,
-                                    &fix_error,
-                                );
-                            },
+                            format!("routines-ai-fix-{rid}"),
+                            &bot_id,
+                            routine,
                         )),
                 ),
         );
@@ -2189,14 +2184,23 @@ mod tests {
         rt.frame(0.0);
         rt.settle_all();
         rt.frame(0.0);
+        rt.update(|s, _| {
+            s.actions.clear();
+            s.composer = TextEdit::new("未发的消息");
+        });
         tap(&mut rt, "routines-ai-fix-r-fail");
-        assert_eq!(rt.state.panel, None);
-        assert_eq!(rt.state.selected.as_deref(), Some("bot-b"));
-        assert!(rt.state.composer.text.contains("周报同步"));
-        assert!(rt.state.composer.text.contains("permission denied"));
-        assert!(rt.state.composer.text.contains("同步本周进度到周报"));
-        assert!(rt.state.composer.focused);
-
+        assert_eq!(rt.state.panel.as_deref(), Some(PAGE));
+        assert_eq!(rt.state.selected.as_deref(), Some("bot-a"));
+        assert_eq!(rt.state.composer.text, "未发的消息");
+        assert!(
+            rt.state
+                .actions
+                .iter()
+                .any(|a| matches!(a, Action::Send {bot, sent, snapshot, ..}
+            if bot == "bot-b" && sent.contains("周报同步") && !sent.contains("permission denied")
+                && !sent.contains("未发的消息") && snapshot.references.reply.as_ref().is_some_and(|r|
+                    r.text.contains("r-fail") && r.text.contains("permission denied") && r.text.contains("同步本周进度到周报"))))
+        );
         // Reopen and edit an existing routine
         rt.update(|s, _| s.panel = Some(PAGE.into()));
         rt.frame(0.0);

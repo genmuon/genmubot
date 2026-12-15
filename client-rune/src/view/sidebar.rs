@@ -2160,7 +2160,7 @@ pub(super) fn can_ask_cat(s: &State) -> bool {
 }
 
 /// Opens the cat's chat, bringing the cat first when there is none or it was hidden. With a
-/// question, it waits in the composer for the owner to send.
+/// question, only the requested error is sent, never the cat's existing draft.
 pub(super) fn ask_cat(s: &mut State, question: Option<String>) {
     if !can_ask_cat(s) {
         return;
@@ -2170,18 +2170,21 @@ pub(super) fn ask_cat(s: &mut State, question: Option<String>) {
     }
     super::island_dock::close_popup(s);
     super::stage::close(s);
+    let question = question.map(|q| crate::presentation::redact_text(&q, &[]));
     match visible_cat(s) {
         Some(id) => {
-            if s.selected.as_deref() != Some(&id) {
-                s.select_bot(id);
-            }
-            if let Some(question) = question {
-                s.ask_in_composer(&question);
+            s.select_bot(id.clone());
+            if let Some(question) = question
+                && s.selected.as_ref() == Some(&id)
+            {
+                super::quick_action::ask(s, &question, None);
             }
         }
         None => {
-            s.cat_question = question;
-            s.dispatch(Action::ClaimCat { name: tr("小猫") });
+            s.dispatch(Action::ClaimCat {
+                name: tr("小猫"),
+                question,
+            });
         }
     }
 }

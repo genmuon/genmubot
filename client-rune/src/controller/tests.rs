@@ -763,7 +763,8 @@ fn successful_cat_claim_keeps_its_visible_entry_scene_through_the_bot_switch() {
             s,
             Event::CatClaimed {
                 session: 3,
-                bot: cat.clone()
+                bot: cat.clone(),
+                question: None,
             },
             tx
         ));
@@ -772,7 +773,8 @@ fn successful_cat_claim_keeps_its_visible_entry_scene_through_the_bot_switch() {
             s,
             Event::CatClaimed {
                 session: 4,
-                bot: cat.clone()
+                bot: cat.clone(),
+                question: None,
             },
             tx
         ));
@@ -1618,9 +1620,9 @@ fn cat_claim_applies_only_in_its_session_and_restores_the_existing_bot() {
     hidden["hidden"] = true.into();
     state.bots = vec![json!({"id":"alpha"}), hidden.clone()];
     state.composer = TextEdit::new("保留另一只 Bot 的草稿");
-    state.cat_question = Some("报错：连不上".into());
     state.dispatch(Action::ClaimCat {
         name: "小猫".into(),
+        question: Some("报错：连不上".into()),
     });
     poll_once(&mut state);
     let operation = receive
@@ -1629,8 +1631,12 @@ fn cat_claim_applies_only_in_its_session_and_restores_the_existing_bot() {
             Command::Mutation {
                 session: 0,
                 operation,
-                action: Action::ClaimCat { name },
-            } if name == "小猫" => Some(operation),
+                action:
+                    Action::ClaimCat {
+                        name,
+                        question: Some(q),
+                    },
+            } if name == "小猫" && q == "报错：连不上" => Some(operation),
             _ => None,
         })
         .unwrap();
@@ -1639,6 +1645,7 @@ fn cat_claim_applies_only_in_its_session_and_restores_the_existing_bot() {
         .send(Event::CatClaimed {
             session: 1,
             bot: visible.clone(),
+            question: Some("stale".into()),
         })
         .unwrap();
     events
@@ -1657,15 +1664,17 @@ fn cat_claim_applies_only_in_its_session_and_restores_the_existing_bot() {
         .send(Event::CatClaimed {
             session: 0,
             bot: visible.clone(),
+            question: Some("报错：连不上".into()),
         })
         .unwrap();
     poll_once(&mut state);
     assert_eq!(state.selected.as_deref(), Some("cat"));
     assert_eq!(state.bots, vec![json!({"id":"alpha"}), visible]);
     assert_eq!(state.drafts["alpha"], "保留另一只 Bot 的草稿");
-    // The error the owner asked about waits in the cat's composer.
-    assert_eq!(state.composer.text, "报错：连不上");
-    assert!(state.cat_question.is_none());
+    assert!(state.composer.text.is_empty());
+    assert!(receive.try_iter().any(
+        |c| matches!(c, Command::Send { body, bot, .. } if bot == "cat" && body["content"] == "报错：连不上")
+    ));
 
     events.send(Event::SessionReset).unwrap();
     poll_once(&mut state);

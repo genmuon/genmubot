@@ -955,6 +955,33 @@ fn reopening_a_team_bot_after_a_privacy_change_reads_latest_without_old_history(
 }
 
 #[test]
+fn memory_compaction_sends_only_the_scope_and_a_digest_of_the_visible_version() {
+    use crate::view::space::{Op, Reply, run};
+
+    let owner = Owner::new();
+    let ok = json!({"ok":true,"changed":true});
+    let requests = scripted(&owner, vec![(200, ok.clone()), (200, ok.clone())]);
+    let text = "synthetic memory";
+    for path in ["shared", "bots/b/memory"] {
+        let op = Op::CompactMemory {
+            path: path.into(),
+            bot: "b".into(),
+            base: text.into(),
+        };
+        assert!(matches!(run(&owner.api, &op), Ok(Reply::Json(value)) if value == ok));
+    }
+    let hash = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
+    for (index, req) in requests.join().unwrap().iter().enumerate() {
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.path, "/api/bots/b/memory/compact");
+        assert_eq!(
+            req.body,
+            json!({"shared":index==0,"base_sha256":hash.as_ref()})
+        );
+    }
+}
+
+#[test]
 fn a_space_rewrite_requires_its_own_request_id_on_the_wire() {
     use crate::view::space::{Op, Reply, run};
 

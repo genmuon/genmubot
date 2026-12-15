@@ -172,15 +172,24 @@ async fn glance(
 }
 /// Rewrites only get the supplied text, with the same isolated Claude runner used for reviews.
 pub async fn rewrite(a: &App, bot: &str, prompt: &str) -> Result<String, String> {
-    quick(a, bot, prompt, true).await
+    quick(a, bot, prompt, Quick::Rewrite).await
 }
 
-/// One small question on the cheapest model this bot has, outside its conversation.
-async fn quick(a: &App, bot: &str, prompt: &str, isolated: bool) -> Result<String, String> {
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Quick {
+    Reaction,
+    Rewrite,
+    Memory,
+}
+
+/// One small question outside the conversation, with no session, connectors or vault keys.
+pub(crate) async fn quick(a: &App, bot: &str, prompt: &str, kind: Quick) -> Result<String, String> {
+    let isolated = kind == Quick::Rewrite;
+    let compact = kind == Quick::Memory;
     if crate::chat_secrets::contains(prompt.as_bytes()) {
         return Err(crate::chat_secrets::REJECTED.into());
     }
-    if !runner::ENABLED {
+    if !runner::ENABLED && !compact {
         return Err(runner::UNAVAILABLE.into());
     }
     a.hooks
@@ -188,7 +197,7 @@ async fn quick(a: &App, bot: &str, prompt: &str, isolated: bool) -> Result<Strin
         .admit_unqueued(a)
         .map_err(|error| error.1)?;
     let fail = |e: rusqlite::Error| e.to_string();
-    let (provider, project, choice, traded, managed, company) = {
+    let (provider, project, choice, traded, managed, company, access) = {
         let c = a.db.lock().unwrap();
         let (provider, project) = c
             .query_row(
@@ -205,16 +214,30 @@ async fn quick(a: &App, bot: &str, prompt: &str, isolated: bool) -> Result<Strin
         } else {
             (provider, bot_config::model_choice(&c, bot))
         };
-        let traded = if isolated {
-            if provider != "claude" || !market::summary(&c, bot).map_err(fail)?.is_null() {
-                return Err("请使用自己的 Claude Code Bot 改写".into());
+        let traded = if isolated || compact {
+            if (isolated && provider != "claude")
+                || !market::summary(&c, bot).map_err(fail)?.is_null()
+            {
+                return Err(if isolated {
+                    "请使用自己的 Claude Code Bot 改写"
+                } else {
+                    "找不到这个 Bot"
+                }
+                .into());
             }
             None
         } else {
             market::traded(&c, bot)
         };
         let managed = traded.and_then(|_| bot_config::managed_project(a, &c, bot, &project));
-        (provider, project, choice, traded, managed, company)
+        // Like context compaction, Windows checks the Bot's actual grant before
+        // compact_mode reduces the effective permission to read-only.
+        let access = if compact && cfg!(windows) {
+            bot_config::run_settings(&c, bot).map_err(fail)?.0
+        } else {
+            Access::ReadOnly
+        };
+        (provider, project, choice, traded, managed, company, access)
     };
     // After the lock: Codex's model list is read from its cache file, which can be megabytes.
     let choice = providers::quick_choice(a, &provider, choice);
@@ -259,7 +282,7 @@ async fn quick(a: &App, bot: &str, prompt: &str, isolated: bool) -> Result<Strin
             prompt,
             connector_directory: None,
             resume_id: None,
-            access: Access::ReadOnly,
+            access,
             choice: &choice,
             vendor: vendor.as_ref(),
             lease: lease.file(),
@@ -269,7 +292,7 @@ async fn quick(a: &App, bot: &str, prompt: &str, isolated: bool) -> Result<Strin
             managed_project: None,
             review: isolated,
             plan_mode: false,
-            compact_mode: false,
+            compact_mode: compact,
             traded: traded.map(|t| t.network),
             keep_awake: false,
             workspaces: &a.workspace_root,
@@ -338,7 +361,7 @@ async fn look(
         (name, said)
     };
     let prompt = ask(&name, &said.unwrap_or_default(), text, emoji);
-    let reply = quick(a, bot, &prompt, false).await?;
+    let reply = quick(a, bot, &prompt, Quick::Reaction).await?;
     let (back, words) = parse(&reply);
     let mut c = a.db.lock().unwrap();
     // They may have taken it back, or started talking, while this was out.
@@ -468,7 +491,7 @@ INSERT INTO message_reactions(entry_id,who,bot_id,emoji,quoted) VALUES
         let mut a = app(c);
         a.workspace_root = Arc::new(root);
         assert_eq!(
-            quick(&a, "b", "hello", false).await.unwrap_err(),
+            quick(&a, "b", "hello", Quick::Reaction).await.unwrap_err(),
             "The traded bot's workspace is unavailable"
         );
         assert!(project.join(".claude/settings.json").exists());
@@ -480,7 +503,7 @@ INSERT INTO message_reactions(entry_id,who,bot_id,emoji,quoted) VALUES
             )
             .unwrap();
         assert_eq!(
-            quick(&a, "b", "hello", false).await.unwrap_err(),
+            quick(&a, "b", "hello", Quick::Reaction).await.unwrap_err(),
             "Engines never start in unit tests"
         );
         assert!(!project.join(".claude").exists());
@@ -489,7 +512,7 @@ INSERT INTO message_reactions(entry_id,who,bot_id,emoji,quoted) VALUES
             .execute("UPDATE market_bots SET paused=1 WHERE bot_id='b'", [])
             .unwrap();
         assert_eq!(
-            quick(&a, "b", "hello", false).await.unwrap_err(),
+            quick(&a, "b", "hello", Quick::Reaction).await.unwrap_err(),
             "The traded bot is unavailable"
         );
     }
