@@ -6,7 +6,7 @@
 
 **开源多引擎原生 AI Bot 工作台 — Rust + [Rune](https://github.com/anomalyco/rune) 打造，本地优先，常驻桌面待命**
 
-[官网](https://genmubot.com) · [下载](https://github.com/genmuon/genmubot/releases/latest) · [English](README.md) · [日本語](README.ja.md) · [开源架构](docs/open-core-architecture.md) · [挂件开发](docs/widgets.md) · [连接器](docs/connectors.md) · [参与贡献](CONTRIBUTING.md) · [安全策略](SECURITY.md)
+[官网](https://genmubot.com) · [下载](https://github.com/genmuon/genmubot/releases/latest) · [快速上手](#快速上手) · [文档](#文档) · [讨论区](https://github.com/genmuon/genmubot/discussions) · [参与贡献](CONTRIBUTING.md) · [English](README.md) · [日本語](README.ja.md)
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
 [![Built with Rune](https://img.shields.io/badge/UI-Rune%20(Rust)-orange.svg)](https://github.com/anomalyco/rune)
@@ -36,31 +36,76 @@ Genmubot 把你已有的 AI 订阅或 API Key（**Claude Code**、**Codex**、**
 
 如需免安装，Windows 可完整解压 `Genmubot-Personal-windows-x64.zip` 后打开 `GenmubotRune.exe`。Linux 可按架构解压 `Genmubot-Personal-linux-x64.tar.gz` 或 `Genmubot-Personal-linux-arm64.tar.gz`，进入解压目录运行 `./GenmubotRune`。请保留同目录下的 `bin` 文件夹。
 
-请用同一版本的 `SHA256SUMS` 核对下载文件的 SHA-256。macOS 应用仅有临时签名，未经 Apple 公证。Windows 和 Linux 安装包未签名。系统可能弹出警告或阻止启动。
+请用同一版本的 `SHA256SUMS` 核对下载文件的 SHA-256。macOS 应用仅有临时签名，未经 Apple 公证。Windows 和 Linux 安装包未签名。系统可能弹出警告或阻止启动：
+
+- **macOS**：如果提示无法打开，到「系统设置 → 隐私与安全性」，在 Genmubot Personal 旁点「仍要打开」。
+- **Windows**：如果出现 SmartScreen 提示，点「更多信息」，再点「仍要运行」。
 
 请先退出其他版本。各版本默认共用 `~/.genmubot-rune` 和端口 4438。需要隔离数据时，用 `--rune-home` 指定独立目录的绝对路径，用 `--rune-port` 指定空闲端口。
+
+## 快速上手
+
+1. **打开 Genmubot Personal**。它会自己启动本地服务，不用注册。
+2. **选择模型供应商**。可以沿用已有的 Claude、ChatGPT、Grok Build 或 Google 订阅（通过官方 CLI 登录），也可以填 API Key，或者直接用 OpenCode 的免费模型。之后可在「设置 → 模型供应商」里修改。
+3. **跟主 Bot 聊天**（带星标的那个）。试试：“帮我做一个每日待办挂件，支持勾选完成和记录截止时间。”
+4. **多建几个 Bot**：点「新建 → 创建新 Bot」，一件事一个 Bot。想带上在其他 AI 里的背景，选「从其他 AI 迁移」。
+
+写代码的话，在「设置 → 通用」打开**开发者模式**，可以用 GitHub 挂件、PR 卡片以及代码和终端停靠栏。
 
 ## 产品一览
 
 <table>
   <tr>
-    <td width="33%" align="center">
+    <td width="50%" align="center">
       <img src="docs/assets/readme/card-widgets-zh.webp" alt="QuickJS 原生沙箱挂件与内置 IMAP/POP3 邮件客户端" width="100%" />
     </td>
-    <td width="33%" align="center">
+    <td width="50%" align="center">
+      <img src="docs/assets/readme/card-island-en.webp" alt="灵动岛：在屏幕顶部直接选选项、批准请求" width="100%" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
       <img src="docs/assets/readme/card-space-zh.webp" alt="人机协同资料空间 — 本地 CRDT 文档与多维表格" width="100%" />
     </td>
-    <td width="33%" align="center">
+    <td width="50%" align="center">
       <img src="docs/assets/readme/card-connectors-zh.webp" alt="连接器、MCP 与零门槛三步迁移" width="100%" />
     </td>
   </tr>
 </table>
+
+<details>
+<summary><b>更多截图</b>：Bot 头像、开发者模式、用量</summary>
+<br />
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/assets/readme/shot-avatars-en.webp" alt="Bot 头像选择：帽子、风格、身体和脸部颜色" width="100%" /><br />
+      <sub>给每个 Bot 换上自己的样子</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/assets/readme/shot-context-en.webp" alt="聊天右侧的上下文面板，显示上下文窗口用了多少" width="100%" /><br />
+      <sub>看清上下文被什么占满</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/assets/readme/shot-pr-card-en.webp" alt="应用内 PR 卡片，含讨论、改动文件、检查标签页和交给 Bot 处理按钮" width="100%" /><br />
+      <sub>在应用里审 PR，一键交给 Bot（开发者模式）</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/assets/readme/shot-usage-en.webp" alt="用量页：Codex 和 Claude 剩余额度与每日花费" width="100%" /><br />
+      <sub>剩余额度、按模型和按天的花费</sub>
+    </td>
+  </tr>
+</table>
+</details>
 
 ## 核心特性
 
 - **Rust + [Rune](https://github.com/anomalyco/rune) 原生桌面端（`client-rune/`）** — 基于 [Rune](https://github.com/anomalyco/rune) 的 GPU 加速 macOS / Windows / Linux 原生界面，零 Electron 内存膨胀，具备液态毛玻璃渲染与物理弹簧动效。（仅在 macOS / Windows 预览富文本邮件或文档时按需拉起系统 WebView；Linux 端预览由系统默认应用打开。）
 - **多引擎 Bot 工作台** — 支持 Codex、Claude Code、OpenCode、Antigravity、Grok Build 以及内置直连 HTTP API Bridge（OpenAI / Anthropic / Google Gemini）。支持原生会话恢复、运行中随时接管纠偏、独立私有工作区、`MEMORY.md`、`skills/`、定时任务（按时间或监听文件变化运行）与全局搜索。
 - **Bot 权限与审批** — 每个 Bot 可独立设置为`只读`、`工作区`或`完全权限`。在 macOS 和 Linux 上，自己新建的 Bot 默认拥有完全权限，可以随时调低。从市场安装的 Bot 默认只能访问工作区，且未启用连接器。在 Bot 侧栏的「需要你」里查看待回答的问题和待审批的操作。点问题回到原对话回复。SSH 部署、发邮件、操控电脑和高风险 GitHub 写入等操作在主窗口核对详情。完整信任边界见 [docs/security.md](docs/security.md)。
+- **灵动岛与桌面挂件** — Bot 列表和任意挂件都能拖出主窗口放到桌面，还能缩成圆形图标或灵动岛。Bot 做完、出错或需要你时，灵动岛会展开，不用切换应用就能选选项、批准请求。
 - **零门槛「从其他 AI 迁移」** — 在「创建新 Bot → 从其他 AI 迁移」内提供三层迁移：
   1. **粘贴记忆**：内置一键复制导出提示词，轻松从 ChatGPT / Claude / Gemini / DeepSeek 迁入长期背景与偏好；
   2. **导入文件**：原生解析 ChatGPT / Claude 官方 `.zip`、`conversations.json`、`memories.json`、`CLAUDE.md`、`AGENTS.md`、`.cursorrules` 及开放社区迁移 JSON；
@@ -71,6 +116,9 @@ Genmubot 把你已有的 AI 订阅或 API Key（**Claude Code**、**Codex**、**
 - **独立原生邮件客户端** — 完整支持 IMAP、SMTP、**POP3** 以及 Gmail / Microsoft OAuth。
 - **个人消息通道** — 一键接入 Telegram、Discord、Slack，无需公网端口即可远程与 Bot 对话。
 - **本地电脑操控与虚拟浏览器** — 按应用授权 Bot 操控本地桌面应用或隔离的虚拟浏览器。
+- **开发者模式** — 在「设置 → 通用」打开，变成写代码的驾驶舱：每个对话的仓库、分支和 PR 一眼可见，代码和终端停靠栏，能看到所有 Bot PR 的 GitHub 挂件，以及带讨论、改动文件、检查标签页的应用内 PR 卡片，可以交给任意 Bot 处理。
+- **用量一目了然** — 屏幕边上的侧边用量栏显示 Claude Code、Codex 等订阅额度还剩多少。用量页按模型、按天、按 Bot 拆分 Token 和花费，并把 API 实际花费和订阅折算分开。
+- **个性外观** — 每个 Bot 都能换头像（27 款帽子和装扮、多种颜色，以及简约、玻璃、毛绒、梗图、肖像等风格）；整个应用可选流光玻璃、纯色或柔和黏土主题，支持浅色和深色。
 - **免费助手市场** — 在「市场 › 助手」里免费发布和安装 Bot。助手包只带 Bot 的指令、技能、定时任务和挂件，不带主人的凭据和 CLI 设置，安装前校验签名。从源码编译的版本用的是本机自带的市场，设置 `GENMUBOT_MARKET_URL` 可以改用共享的市场。
 
 ## 开源与商业版本（Open-Core）
@@ -134,18 +182,27 @@ CI 跑的格式、lint 和测试命令列在 [CONTRIBUTING.md](CONTRIBUTING.md#l
 
 ## 文档
 
-- [开源架构](docs/open-core-architecture.md)
-- [Bot 工作台](docs/bot-workbench.md) · [运行引擎](docs/runners.md)
-- [从其他 AI 迁移与本机 CLI 记录](docs/history.md)
-- [资料空间（文档与表格）](docs/space.md) · [附件](docs/attachments.md)
-- [挂件](docs/widgets.md) · [挂件示例](examples/widgets/README.md)
-- [连接器](docs/connectors.md) · [MCP](docs/mcp.md)
-- [电脑操控](docs/computer-use.md) · [安全](docs/security.md) · [API](docs/api.md)
+*以下文档为英文。界面内置 15 种语言，见 `shared/locales/`。*
+
+**使用 Genmubot**
+- [Bot](docs/bot-workbench.md) · [运行引擎（Codex、Claude Code 等）](docs/runners.md) · [从其他 AI 迁移与本机 CLI 记录](docs/history.md)
+- [资料空间（文档、表格与文件）](docs/space.md) · [附件](docs/attachments.md) · [市场](docs/market.md)
+- [连接器](docs/connectors.md) · [电脑操控](docs/computer-use.md) · [安全模型](docs/security.md)
+
+**在 Genmubot 上开发**
+- [挂件](docs/widgets.md) · [挂件示例](examples/widgets/README.md) · [MCP](docs/mcp.md) · [API](docs/api.md)
+
+**参与 Genmubot 开发**
+- [开源架构](docs/open-core-architecture.md) · [产品术语（界面用词）](docs/product-terms.md) · [动效](docs/motion.md) · [已修 Bug 的不变量](docs/properties.md)
 
 ## 参与贡献、安全与许可
 
-- **参与贡献**：欢迎提交新连接器、挂件示例、AI 迁移解析器、Bug 修复与多语言翻译，详见 [CONTRIBUTING.md](CONTRIBUTING.md)（含 CLA 说明）。
+- **参与贡献**：欢迎提交新连接器、挂件示例、AI 迁移解析器、Bug 修复与多语言翻译，详见 [CONTRIBUTING.md](CONTRIBUTING.md)（含 CLA 说明）。使用问题和想法欢迎发到[讨论区](https://github.com/genmuon/genmubot/discussions)。
 - **安全反馈**：请按 [SECURITY.md](SECURITY.md) 通过私密通道报告漏洞。
 - **开源协议**：Copyright © 2026 GenmuTechnology Co., Ltd.，以 GNU Affero General Public License v3.0 开源（[LICENSE](LICENSE)）。
 - **行为准则**：参与本项目的每个人都遵守 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)。
 - **商标声明**：「Genmubot」及相关标识受商标保护，详见 [TRADEMARKS.md](TRADEMARKS.md)。
+
+## 致谢
+
+Genmubot 建立在开源社区的成果之上，特别感谢 [Rune](https://github.com/anomalyco/rune) 及其团队提供原生界面框架，[y-crdt / yrs](https://github.com/y-crdt/y-crdt) 提供实时协同编辑，以及 [QuickJS](https://bellard.org/quickjs/)（通过 [rquickjs](https://github.com/DelSkayn/rquickjs)）提供挂件沙箱。内置的第三方数据和素材在各自目录里注明来源（例如[模型供应商图标](client-rune/assets/provider-logos/README.md)和 [Emoji 数据](shared/emoji/README.md)）。
