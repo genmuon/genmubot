@@ -89,17 +89,24 @@ pub(super) fn repair(s: &mut State, bot: &str, routine: &str, text: &str, detail
     let Some(session) = s.backend_session.or(s.fixture.then_some(0)) else {
         return;
     };
+    let details = MessageReply::from_value(&serde_json::json!({
+        "entry": 0, "from": crate::composition::ReplyFrom::Selection,
+        "name": tr("定时任务"),
+        "text": crate::presentation::redact_text(details, &[]),
+    }));
+    let reply = match details {
+        Ok(reply) => reply,
+        Err(error) => {
+            s.error = Some(error);
+            return;
+        }
+    };
     send(
         s,
         Scope::new(session, bot, None),
         Trigger::Repair(routine.into()),
         &crate::presentation::redact_text(text, &[]),
-        Some(MessageReply {
-            entry: 0,
-            from: crate::composition::ReplyFrom::Selection,
-            name: Some(tr("定时任务")),
-            text: crate::presentation::redact_text(details, &[]),
-        }),
+        Some(reply),
     );
 }
 
