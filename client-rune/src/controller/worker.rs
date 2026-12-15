@@ -778,7 +778,12 @@ impl SendPoll {
             Ok(reply) => Some(reply),
             Err(mpsc::TryRecvError::Empty) => None,
             Err(mpsc::TryRecvError::Disconnected) => {
-                Some(Err("后台连接已结束，消息仍保留在草稿中。".into()))
+                let message = if matches!(self.sent, Some(Event::WidgetSent { .. })) {
+                    "后台连接已结束。"
+                } else {
+                    "后台连接已结束，消息仍保留在草稿中。"
+                };
+                Some(Err(message.into()))
             }
         }
     }
@@ -1073,7 +1078,7 @@ enum MutationFollowup {
     ForkThread(crate::composition::Scope),
     BatchActions,
     CreateBot,
-    ClaimCat,
+    ClaimCat(Option<String>),
     SaveRoom,
     RoomModeSaved {
         id: String,
@@ -1133,7 +1138,7 @@ impl MutationFollowup {
             Action::ForkThread { scope, .. } => Self::ForkThread(scope.clone()),
             Action::BatchActions { .. } => Self::BatchActions,
             Action::CreateBot { .. } => Self::CreateBot,
-            Action::ClaimCat { .. } => Self::ClaimCat,
+            Action::ClaimCat { question, .. } => Self::ClaimCat(question.clone()),
             Action::SaveRoom { .. } => Self::SaveRoom,
             Action::SetRoomMode { id, mode } => Self::RoomModeSaved {
                 id: id.clone(),
@@ -2845,6 +2850,8 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
             &followup,
             MutationFollowup::UsageBudget | MutationFollowup::Backup { .. }
         );
+        // Release the blocking claim before its follow-up can submit the user's question.
+        let mut claimed = None;
         match followup {
             MutationFollowup::ForgetTurn(action) if result.is_ok() => {
                 self.emit(Event::TurnForgot {
@@ -2886,11 +2893,12 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                     self.emit(Event::Created(bot.clone()));
                 }
             }
-            MutationFollowup::ClaimCat => {
+            MutationFollowup::ClaimCat(question) => {
                 if let Ok(bot) = &result {
-                    self.emit(Event::CatClaimed {
+                    claimed = Some(Event::CatClaimed {
                         session,
                         bot: bot.clone(),
+                        question,
                     });
                 }
             }
@@ -3114,6 +3122,9 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                 result.map(|_| ())
             },
         });
+        if let Some(event) = claimed {
+            self.emit(event);
+        }
         self.pending_list_domains = ListDomains::all();
         self.next_lists = Instant::now();
         self.next_chat = Instant::now();
@@ -5307,7 +5318,7 @@ fn mutate(
             *create_attempt = None;
             Ok(result)
         }
-        Action::ClaimCat { name } => {
+        Action::ClaimCat { name, .. } => {
             let cat = api.post("/cat", json!({"name":name}))?;
             if cat["special"] != "cat"
                 || cat["hidden"] != false
@@ -5828,7 +5839,8 @@ fn retry_request(
 
 /// Panel reads that run off the main worker loop via `Uploads::read_panel`.
 fn async_panel_read(path: &str) -> bool {
-    crate::model::team_connectors_read(path)
+    crate::view::quick_action::reads(path)
+        || crate::model::team_connectors_read(path)
         || crate::hooks::default_hooks()
             .runtime()
             .is_async_panel_read(path)

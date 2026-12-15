@@ -331,11 +331,6 @@ pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
                 genmubot_client_core::i18n::t("已连续失败 {0} 次。", &[&failures.to_string()])
             };
             let last_error = routine["last_error"].as_str().unwrap_or("").to_owned();
-            let fix_bot = id.clone();
-            let fix_name = name.to_owned();
-            let fix_schedule = base_schedule.clone();
-            let fix_prompt = routine["prompt"].as_str().unwrap_or("").to_owned();
-            let fix_error = last_error.clone();
             let retry_bot = id.clone();
             let retry_rid = rid.to_owned();
             let retry_label = if paused {
@@ -381,21 +376,12 @@ pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
                                 );
                             },
                         ))
-                        .child(super::super::panels::small_action(
+                        .child(super::super::panels::routines::fix_button(
+                            s,
                             k,
-                            &format!("bot-routine-ai-fix-{rid}"),
-                            "让 AI 修复",
-                            !s.ready,
-                            move |s| {
-                                super::super::panels::routines::handoff_ai_fix(
-                                    s,
-                                    &fix_bot,
-                                    &fix_name,
-                                    &fix_schedule,
-                                    &fix_prompt,
-                                    &fix_error,
-                                );
-                            },
+                            format!("bot-routine-ai-fix-{rid}"),
+                            &id,
+                            routine,
                         )),
                 ),
             );

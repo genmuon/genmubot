@@ -931,6 +931,7 @@ pub enum Action {
     },
     ClaimCat {
         name: String,
+        question: Option<String>,
     },
     SaveRoom {
         id: Option<String>,
@@ -1464,8 +1465,6 @@ pub struct State {
     pub pending: HashMap<String, Vec<String>>,
     pub ready: bool,
     pub busy: bool,
-    /// What to put in the cat's composer once a claim brings it: an error the owner asked about.
-    pub cat_question: Option<String>,
     pub running: bool,
     /// Tasks replying in this chat as (task, bot, step), one "thinking" row each. The step is
     /// the tool the task is waiting on, empty while it thinks.
@@ -1588,7 +1587,7 @@ pub struct State {
     pub selection_bar: Vec<String>,
     pub(crate) selection: Option<String>,
     pub(crate) selection_keys: (bool, Option<String>),
-    pub(crate) send_when_loaded: Option<crate::view::selection_bar::Waiting>,
+    pub(crate) quick_actions: Vec<crate::view::quick_action::Pending>,
     pub(crate) aside: Option<crate::view::selection_bar::Aside>,
     pub avatars_bot: bool,
     pub send_key: String,
@@ -1779,7 +1778,6 @@ impl Default for State {
             pending: HashMap::new(),
             ready: false,
             busy: false,
-            cat_question: None,
             running: false,
             thinking: Vec::new(),
             task_clock_ms: 0,
@@ -1857,7 +1855,7 @@ impl Default for State {
             selection_bar: crate::view::selection_bar::defaults(),
             selection: None,
             selection_keys: (false, None),
-            send_when_loaded: None,
+            quick_actions: Vec::new(),
             aside: None,
             avatars_bot: true,
             send_key: "enter".into(),
@@ -2860,8 +2858,7 @@ impl State {
         }
     }
 
-    /// Puts a question for the cat under whatever the owner had already typed there, so an
-    /// unsent draft is never lost to it.
+    /// Appends an unfinished reference or a user-written note, never a preset request.
     pub fn ask_in_composer(&mut self, question: &str) {
         if crate::composition::protected_chat_text(question) {
             self.error = Some(crate::composition::protected_chat_notice());
@@ -2888,16 +2885,15 @@ impl State {
         true
     }
 
-    /// Stages a selection-quote reply and either auto-sends `prompt` (when the composer has no
-    /// unsent draft, attachments, repositories, or active turn edit) or appends it into the
-    /// composer so nothing is clobbered.
+    /// Connector summaries send a separate request. A handwritten diff note stays editable
+    /// alongside an existing draft.
     pub(crate) fn handoff_selection_note(
         &mut self,
         quote_name: String,
         quote_text: &str,
         max_quote_bytes: usize,
         prompt: &str,
-        send_when_loaded: bool,
+        preset: bool,
     ) -> bool {
         if !self.allow_chat_texts(&[prompt, quote_text, &quote_name]) {
             return false;
@@ -2913,6 +2909,9 @@ impl State {
             text: clipped,
             name: Some(quote_name),
         };
+        if preset {
+            return crate::view::quick_action::ask(self, prompt, Some(reply));
+        }
         if let Err(error) = self.composition.set_reply(scope.conversation, Some(reply)) {
             self.error = Some(error);
             return false;
@@ -2924,13 +2923,10 @@ impl State {
             self.composer = TextEdit::new(prompt);
             self.composer_edited();
             self.queue_send();
-            if send_when_loaded && !self.composer.text.is_empty() {
-                self.send_when_loaded = crate::view::selection_bar::waiting(self);
-            }
         } else {
             self.ask_in_composer(prompt);
         }
-        if send_when_loaded || !self.composer.text.is_empty() {
+        if !self.composer.text.is_empty() {
             let end = self.composer.text.len();
             self.composer.set_selection(end, end);
             self.composer.focused = true;

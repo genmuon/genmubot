@@ -914,14 +914,17 @@ fn references_never_enter_preferences_and_other_thread_quotes_survive() {
 }
 
 #[test]
-fn the_selection_bar_quotes_words_to_the_bot_used_most_and_sends_its_ask_once_loaded() {
+fn selection_action_sends_only_its_quote_even_while_the_target_chat_loads() {
     let (mut state, receive, events) = connected();
     state.bots = vec![
         json!({"id": "alpha", "name": "Alpha", "used": 1}),
         json!({"id": "beta", "name": "Beta", "used": 5}),
         json!({"id": "room", "name": "Room", "provider": "room", "used": 9}),
     ];
-    state.attachment_ready.insert("beta".into());
+    state.drafts.insert("beta".into(), "unfinished".into());
+    state
+        .draft_attachments
+        .insert("beta".into(), vec![json!({"id":"file"})]);
     let (bot, _) = crate::view::selection_bar::favourite(&state).unwrap();
     assert_eq!(bot, "beta");
     crate::view::selection_bar::quote(
@@ -932,89 +935,47 @@ fn the_selection_bar_quotes_words_to_the_bot_used_most_and_sends_its_ask_once_lo
         Some("解释一下".into()),
     );
     assert_eq!(state.selected.as_deref(), Some("beta"));
-    // The chat switched to is still loading: the ask waits for it.
-    assert_eq!(
-        state
-            .send_when_loaded
-            .as_ref()
-            .map(|waiting| waiting.0.conversation.key()),
-        Some("beta".into())
-    );
+    assert_eq!(state.composer.text, "unfinished");
+    assert!(state.selected_references().reply.is_none());
     poll(&mut state, 0.0, &mut Tx::default());
-    {
-        events
-            .send(Event::Chat {
-                view: state.chat_view,
-                bot: "beta".into(),
-                thread: None,
-                body: json!({"entries": []}),
-            })
-            .unwrap();
-    }
-    poll(&mut state, 0.0, &mut Tx::default());
-    // Then its drafts.
-    assert_eq!(
-        state
-            .send_when_loaded
-            .as_ref()
-            .map(|waiting| waiting.0.conversation.key()),
-        Some("beta".into())
-    );
-    state.attachment_ready.insert("beta".into());
-    poll(&mut state, 0.0, &mut Tx::default());
-    let sent = std::iter::from_fn(|| receive.try_recv().ok()).find_map(|command| match command {
-        Command::Send { bot, body, .. } => Some((bot, body)),
-        _ => None,
-    });
-    let (to, body) = sent.expect("the ask is sent");
-    assert_eq!(to, "beta");
+    let (key, body, scope) = receive
+        .try_iter()
+        .find_map(|command| match command {
+            Command::Send {
+                key,
+                body,
+                snapshot,
+                ..
+            } => Some((key, body, snapshot.scope)),
+            _ => None,
+        })
+        .expect("one independent ask");
+    assert_eq!(scope.conversation.bot, "beta");
+    assert_eq!(body["request_id"], key);
+    assert!(!key.starts_with("action:"));
+    assert_eq!(body["queue"], true);
     assert_eq!(body["content"], "解释一下");
+    assert_eq!(body["attachment_ids"], json!([]));
     assert_eq!(body["reply"]["from"], "selection");
-    // An ask still waiting is dropped once the owner opens another thread, whose own draft
-    // the composer then holds.
-    // Nor is one sent along with files already waiting in the draft it lands in.
-    state.composer = rune::TextEdit::new("翻译成English");
-    state.send_when_loaded = crate::view::selection_bar::waiting(&state);
-    let key = state.draft_key();
-    state
-        .draft_attachments
-        .insert(key, vec![json!({"id": "f1", "name": "a.png"})]);
-    assert!(crate::view::selection_bar::poll(&mut state));
-    assert_eq!(state.send_when_loaded, None);
-    assert_eq!(state.composer.text, "翻译成English");
-    assert!(
-        std::iter::from_fn(|| receive.try_recv().ok())
-            .all(|command| !matches!(command, Command::Send { .. }))
-    );
-    // One held up while another change saves is kept, and sent once sending is free.
-    state.draft_attachments.clear();
-    state.composer = rune::TextEdit::new("总结一下");
-    state.send_when_loaded = crate::view::selection_bar::waiting(&state);
-    state.busy = true;
-    assert!(!crate::view::selection_bar::poll(&mut state));
-    assert!(state.send_when_loaded.is_some());
-    state.busy = false;
-    assert!(crate::view::selection_bar::poll(&mut state));
-    assert_eq!(state.send_when_loaded, None);
-    assert!(
-        state
-            .actions
-            .iter()
-            .any(|action| matches!(action, crate::model::Action::Send { .. }))
-    );
-    state.actions.clear();
-    // Nor once the owner rewrote the ask while it waited.
-    state.send_when_loaded = crate::view::selection_bar::waiting(&state);
-    state.composer = rune::TextEdit::new("翻译成日语");
-    assert!(!crate::view::selection_bar::poll(&mut state));
-    assert_eq!(state.send_when_loaded, None);
-    assert_eq!(state.composer.text, "翻译成日语");
-    state.send_when_loaded = crate::view::selection_bar::waiting(&state);
-    state.select_thread(Some("later".into()));
-    assert!(!crate::view::selection_bar::poll(&mut state));
-    assert_eq!(state.send_when_loaded, None);
     assert_eq!(body["reply"]["text"], "季度目标");
     assert_eq!(body["reply"]["name"], "计划.md");
+    state.select_thread(Some("later".into()));
+    events
+        .send(Event::WidgetSent {
+            key,
+            scope,
+            task_id: Some("t".into()),
+        })
+        .unwrap();
+    poll(&mut state, 0.0, &mut Tx::default());
+    assert_eq!(state.thread.as_deref(), Some("later"));
+    assert_eq!(state.drafts["beta"], "unfinished");
+    assert!(state.quick_actions.is_empty());
+    assert!(
+        !receive
+            .try_iter()
+            .any(|cmd| matches!(cmd, Command::Send { .. }))
+    );
 }
 #[test]
 fn a_long_message_upload_lost_with_its_session_unlocks_the_composer() {

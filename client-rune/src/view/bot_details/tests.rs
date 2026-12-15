@@ -1561,13 +1561,17 @@ fn bot_routines_formats_company_watch_offers_ai_fix_and_jumps_to_thread() {
     assert_eq!(rt.state.thread.as_deref(), Some("thread-legal"));
 
     rt.state.panel = Some("bot-settings".into());
-    rt.state.composer = TextEdit::new("");
+    rt.state.composer = TextEdit::new("unfinished");
     rt.frame(0.0);
     tap(&mut rt, "bot-routine-ai-fix-watch-co");
-    assert_eq!(rt.state.panel, None);
-    assert!(rt.state.composer.text.contains("合同检查"));
-    assert!(rt.state.composer.text.contains("disk timeout"));
-    assert!(rt.state.composer.text.contains("核对合同条款"));
+    assert_eq!(rt.state.panel.as_deref(), Some("bot-settings"));
+    assert_eq!(rt.state.thread.as_deref(), Some("thread-legal"));
+    assert_eq!(rt.state.composer.text, "unfinished");
+    assert!(rt.state.actions.iter().any(|a| matches!(a,
+        Action::Send{bot, thread:None, sent, snapshot, ..} if bot == "bot" && sent.contains("合同检查") &&
+        !sent.contains("disk timeout") && !sent.contains("unfinished") && snapshot.references.reply.as_ref().is_some_and(|r|
+            r.text.contains("watch-co") && r.text.contains("disk timeout") && r.text.contains("核对合同条款"))
+    )));
 
     rt.state.panel = Some("bot-settings".into());
     rt.frame(0.0);

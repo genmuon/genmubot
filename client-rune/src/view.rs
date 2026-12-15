@@ -53,6 +53,7 @@ pub(crate) mod old_data;
 pub mod panels;
 pub mod parts;
 mod progress;
+pub(crate) mod quick_action;
 pub mod quota;
 mod reader;
 pub mod repositories;

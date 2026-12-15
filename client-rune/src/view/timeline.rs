@@ -3512,12 +3512,13 @@ mod tests {
     }
 
     #[test]
-    fn failed_non_cat_turn_shows_ask_cat_button_and_prefills_error_prompt() {
+    fn failed_non_cat_turn_sends_its_error_to_the_cat_only_on_press() {
         use serde_json::json;
 
         let s = State {
             ready: true,
             bots_loaded: true,
+            backend_session: Some(1),
             bots: vec![
                 json!({"id": "main", "name": "主助手", "main": true}),
                 json!({"id": "cat", "name": "小猫", "special": "cat", "hidden": false}),
@@ -3545,7 +3546,11 @@ mod tests {
         rt.frame(0.0);
 
         assert_eq!(rt.state.selected.as_deref(), Some("cat"));
-        assert!(rt.state.composer.text.contains("连接模型超时，请检查网络"));
+        assert!(rt.state.composer.text.is_empty());
+        assert!(rt.state.actions.iter().any(|a| matches!(
+            a, Action::Send { bot, sent, .. }
+                if bot == "cat" && sent.contains("连接模型超时，请检查网络")
+        )));
 
         // Failed cat turn must NOT show the ask-cat button.
         let cat_state = State {

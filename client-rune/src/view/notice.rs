@@ -260,7 +260,7 @@ pub(super) fn validation(k: &Kit, msg: impl Into<String>) -> El {
 
 /// `danger` news: a failure to read or save, in the reader's language. Read out at once
 /// (`role="alert"`). When the cat can be opened, it ends with a way to ask the cat about it,
-/// the words waiting in the cat's composer.
+/// sending just this report on press.
 pub fn danger(k: &Kit, words: impl Into<String>) -> El {
     if ASK_CAT.with(Cell::get) {
         danger_in(k, words, |s: &mut crate::model::State, question| {

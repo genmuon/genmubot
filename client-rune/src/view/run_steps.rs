@@ -1,7 +1,7 @@
 //! What a run did, under its reply: each file it read or changed, command it ran, connector it
 //! called, question it asked, approval it waited on, Bot it handed work to and file it sent, one
 //! short line each (presentation::web_rules::run_steps). They open under the run's time and
-//! step count (conversation::task_summary): open while it goes, folded once it is done.
+//! step count (conversation::task_summary_indexed). Only the latest step is previewed while live.
 use super::*;
 use genmubot_client_core::i18n::t;
 
@@ -21,10 +21,25 @@ fn friendly_connector(raw: &str) -> Option<&str> {
     (!token.is_empty() && !token.starts_with('/')).then_some(token)
 }
 
-fn said_for(step: &Value, developer: bool) -> String {
-    let raw = step["text"].as_str().unwrap_or("");
+#[derive(Clone, Copy)]
+enum StepView {
+    Plain,
+    Preview,
+    // Steps without a correlation ID do not have a details disclosure.
+    Developer(Option<bool>),
+}
+
+fn said_for(step: &Value, view: StepView) -> String {
+    let mut raw = step["text"].as_str().unwrap_or("");
+    if matches!(view, StepView::Preview) {
+        raw = raw
+            .rsplit(['\n', '\r'])
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("");
+    }
     let what = [raw];
-    if !developer {
+    if matches!(view, StepView::Plain) {
         return match step["kind"].as_str().unwrap_or("") {
             "read" => match friendly_basename(raw) {
                 Some(name) => t("查看 {0}", &[name]),
@@ -92,7 +107,7 @@ pub(super) fn live_activity(steps: &[Value]) -> Option<String> {
         .rev()
         .find(|step| step["status"] != "done" && step["status"] != "failed")
         .or_else(|| steps.last())?;
-    let label = said_for(current, false);
+    let label = said_for(current, StepView::Plain);
     (!label.is_empty()).then_some(label)
 }
 
@@ -112,18 +127,7 @@ fn why_for(step: &Value, developer: bool) -> Option<String> {
     })
 }
 
-fn step_row(k: &Kit, key: String, step: &Value, live: bool, developer: bool) -> El {
-    step_row_body(k, key, step, live, None, developer)
-}
-
-fn step_row_body(
-    k: &Kit,
-    key: String,
-    step: &Value,
-    live: bool,
-    opened: Option<bool>,
-    developer: bool,
-) -> El {
+fn step_row(k: &Kit, key: String, step: &Value, live: bool, view: StepView) -> El {
     let failed = step["status"] == "failed";
     let mark = match step["status"].as_str() {
         Some("done") => rune::icon(&icons::CHECK, 14.0)
@@ -136,16 +140,20 @@ fn step_row_body(
         // A run that ended without hearing back from the call.
         _ => super::check_mark(k, false),
     };
-    let line = said_for(step, developer);
-    let mut words = col().min_w(0.0).grow(1.0).gap(2.0).child(
-        text(line.clone())
-            .font(font(k, 13.0, 400.0))
-            .color(if failed { k.c.text_base } else { k.c.text_weak })
-            .max_lines(2)
-            .min_w(0.0)
-            .wrap_anywhere(),
-    );
-    let error = failed.then(|| why_for(step, developer)).flatten();
+    let line = said_for(step, view);
+    let title = text(line.clone())
+        .font(font(k, 13.0, 400.0))
+        .color(if failed { k.c.text_base } else { k.c.text_weak })
+        .min_w(0.0);
+    let preview = matches!(view, StepView::Preview);
+    let mut words = col().min_w(0.0).grow(1.0).gap(2.0).child(if preview {
+        title.max_lines(1).truncate()
+    } else {
+        title.max_lines(2).wrap_anywhere()
+    });
+    let error = (failed && !preview)
+        .then(|| why_for(step, !matches!(view, StepView::Plain)))
+        .flatten();
     if let Some(error) = &error {
         words = words.child(
             text(error.clone())
@@ -158,6 +166,7 @@ fn step_row_body(
     }
     let label = match &error {
         Some(error) => format!("{line} · {} · {error}", tr("失败")),
+        None if preview && failed => format!("{line} · {}", tr("失败")),
         None => line,
     };
     let mut item = row()
@@ -167,7 +176,7 @@ fn step_row_body(
         .min_w(0.0)
         .child(el().size(16.0, 18.0).center().child(mark))
         .child(words);
-    if let Some(opened) = opened {
+    if let StepView::Developer(Some(opened)) = view {
         item = item
             .role("button")
             .expanded(opened)
@@ -182,10 +191,31 @@ fn step_row_body(
                     .center()
                     .child(disclosure_chevron(k, opened)),
             );
-    } else {
+    } else if !preview {
         item = item.role("listitem");
     }
     item
+}
+
+/// The index changes only when another step arrives. Status and clock ticks update in place.
+pub(super) fn latest(s: &State, k: &Kit, task: &str, steps: &[Value]) -> Option<El> {
+    let step = steps.last()?;
+    let key = format!("run-steps-{task}-{}", steps.len() - 1);
+    let line = step_row(k, key, step, true, StepView::Preview).grow(1.0);
+    if s.motion.reduced_motion() {
+        // An implicit transition would fade old steps over the new one during bursts.
+        return Some(line.transition(rune::Transition::none()));
+    }
+    Some(
+        line.transition(rune::Transition::asymmetric(
+            rune::Transition::offset(0.0, 8.0).combined(rune::Transition::opacity()),
+            rune::Transition::none(),
+        ))
+        .transition_motion(
+            rune::Curve::tween(0.14, rune::Easing::EASE_OUT),
+            rune::Anim::INSTANT,
+        ),
+    )
 }
 
 fn steps_endpoint(bot: &str, task: &str) -> String {
@@ -560,7 +590,12 @@ pub(super) fn list_in(s: &State, k: &Kit, task: &str, steps: &[Value], live: boo
         };
         let step_id = step["id"].as_str().filter(|id| !id.is_empty());
         let (Some(steps_path), Some(step_id)) = (&steps_path, step_id) else {
-            let item = step_row(k, row_key, step, live, s.developer);
+            let view = if s.developer {
+                StepView::Developer(None)
+            } else {
+                StepView::Plain
+            };
+            let item = step_row(k, row_key, step, live, view);
             if let Some(link) = browser_link {
                 shown = shown.child(
                     row()
@@ -585,8 +620,9 @@ pub(super) fn list_in(s: &State, k: &Kit, task: &str, steps: &[Value], live: boo
         let press_toggle = toggle_key.clone();
         let press_path = steps_path.clone();
         let press_step_id = step_id.to_owned();
-        let head = step_row_body(k, row_key.clone(), step, live, Some(opened), s.developer)
-            .on_press(move |s: &mut State| {
+        let disclosure = StepView::Developer(Some(opened));
+        let head =
+            step_row(k, row_key.clone(), step, live, disclosure).on_press(move |s: &mut State| {
                 let was_open = s.edits.remove(&press_toggle).is_some();
                 if !was_open {
                     s.edits
@@ -635,7 +671,6 @@ pub(super) fn list_in(s: &State, k: &Kit, task: &str, steps: &[Value], live: boo
             .iter()
             .any(|step| matches!(step["kind"].as_str(), Some("command" | "edit")))
     {
-        let fold_key = format!("plan-fold-{task}");
         shown = shown.child(
             row()
                 .key(format!("run-steps-dev-nudge-{task}"))
@@ -652,11 +687,7 @@ pub(super) fn list_in(s: &State, k: &Kit, task: &str, steps: &[Value], live: boo
                     k,
                     &format!("run-steps-enable-dev-{task}"),
                     &tr("开启开发者模式"),
-                    move |s: &mut State| {
-                        s.developer = true;
-                        // Keep live steps expanded after flipping default_open from false -> true.
-                        s.edits.remove(&fold_key);
-                    },
+                    |s: &mut State| s.developer = true,
                 )),
         );
     }

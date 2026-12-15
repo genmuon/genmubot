@@ -3,13 +3,16 @@
 use rune::{El, Icon, Tx, WindowHandle, el, icon, raw_window_handle::RawWindowHandle, row};
 use rune_kit::Kit;
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Graphics::Gdi::{
+        COMPLEXREGION, CreateRoundRectRgn, DeleteObject, GetWindowRgnBox, HRGN, SetWindowRgn,
+    },
     UI::{
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
-            EnableMenuItem, GetCursorPos, GetSystemMenu, IsZoomed, MF_BYCOMMAND, MF_ENABLED,
-            MF_GRAYED, PostMessageW, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE,
-            SIZE_MAXIMIZED, SIZE_RESTORED, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+            EnableMenuItem, GetCursorPos, GetSystemMenu, GetWindowRect, IsZoomed, MF_BYCOMMAND,
+            MF_ENABLED, MF_GRAYED, PostMessageW, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE,
+            SC_SIZE, SIZE_MAXIMIZED, SIZE_RESTORED, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
             WM_NCDESTROY, WM_SIZE, WM_SYSCOMMAND,
         },
     },
@@ -33,6 +36,52 @@ pub(super) fn with_hwnd<T>(window: &WindowHandle, action: impl FnOnce(HWND) -> T
         })
         .ok()
         .flatten()
+}
+
+/// Transfers a fresh GDI region to Windows, releasing it ourselves if the call fails.
+///
+/// # Safety
+/// `hwnd` must be live and `region` must be owned by the caller (or null).
+pub(super) unsafe fn set_region(hwnd: HWND, region: HRGN) -> bool {
+    if region.is_null() {
+        return false;
+    }
+    // SAFETY: the caller provided both handles. Only a successful call takes ownership.
+    unsafe {
+        if SetWindowRgn(hwnd, region, 1) == 0 {
+            DeleteObject(region);
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn round_widget(window: &WindowHandle) {
+    let _ = with_hwnd(window, clip_widget);
+}
+
+fn clip_widget(hwnd: HWND) -> bool {
+    // SAFETY: the UI thread supplies a live HWND. Only the region we create is
+    // transferred. The window owns it for the lifetime of this compact form.
+    unsafe {
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return false;
+        }
+        // Regions use physical coordinates relative to the outer window.
+        let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+        if w <= 0 || h <= 0 {
+            return false;
+        }
+        // Creation and the first settled placement can report the same bounds.
+        if GetWindowRgnBox(hwnd, &mut rect) == COMPLEXREGION && (rect.right, rect.bottom) == (w, h)
+        {
+            return true;
+        }
+        // GDI excludes the bottom and right edges. A diameter of h gives a
+        // circle for icons and a capsule for the wider island.
+        set_region(hwnd, CreateRoundRectRgn(0, 0, w + 1, h + 1, h, h))
+    }
 }
 
 pub(crate) fn install(window: &WindowHandle) {
@@ -219,4 +268,56 @@ fn system_menu(s: &State) {
             }
         }
     });
+}
+
+#[test]
+fn compact_regions_keep_the_whole_diameter_and_drop_all_four_corners() {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::{
+        Graphics::Gdi::{CreateRectRgn, GetWindowRgn, PtInRegion},
+        UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, MoveWindow, WS_POPUP},
+    };
+
+    // SAFETY: the test owns this hidden window and the copy of its region.
+    unsafe {
+        let hwnd = CreateWindowExW(
+            0,
+            windows_sys::w!("STATIC"),
+            null(),
+            WS_POPUP,
+            0,
+            0,
+            44,
+            44,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null(),
+        );
+        assert!(!hwnd.is_null());
+        let region = CreateRectRgn(0, 0, 0, 0);
+        assert!(!region.is_null());
+        // Reuse the window across size changes, including odd pixel diameters.
+        for dpi in [96, 120, 144, 168, 192] {
+            let h = 44 * dpi / 96;
+            for w in [h, 224 * dpi / 96] {
+                assert_ne!(MoveWindow(hwnd, 20, 30, w, h, 0), 0);
+                assert!(clip_widget(hwnd));
+                assert_eq!(GetWindowRgn(hwnd, region), COMPLEXREGION);
+                assert_eq!(PtInRegion(region, h / 10, h / 10), 0);
+                assert_ne!(PtInRegion(region, h / 4, h / 4), 0);
+                for x in [0, w - 1] {
+                    for y in [0, h - 1] {
+                        assert_eq!(PtInRegion(region, x, y), 0);
+                    }
+                    assert_ne!(PtInRegion(region, x, h / 2), 0);
+                }
+                for y in [0, h - 1] {
+                    assert_ne!(PtInRegion(region, w / 2, y), 0);
+                }
+            }
+        }
+        DeleteObject(region);
+        DestroyWindow(hwnd);
+    }
 }

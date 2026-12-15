@@ -1154,7 +1154,7 @@ fn a_turn_waiting_for_a_sandbox_says_how_many_are_ahead() {
 }
 
 #[test]
-fn a_run_s_time_and_steps_are_one_line_open_while_it_runs_and_folded_once_done() {
+fn live_developer_steps_follow_the_latest_line_until_expanded_and_fold_when_done() {
     for size in [(1180.0, 800.0), (375.0, 812.0)] {
         let mut s = state();
         s.developer = true;
@@ -1172,31 +1172,173 @@ fn a_run_s_time_and_steps_are_one_line_open_while_it_runs_and_folded_once_done()
         let mut rt = runtime(s, size);
         let step = |rt: &Runtime<State>, i: usize| rt.find(&format!("run-steps-task-1-{i}"));
         assert!(rt.shows("正在处理 · 用时 1 分 12 秒 · 3 步 · 1 步失败"));
-        // The dots and step stand by the model; the steps are open while it runs.
         assert!(has_key_in(&rt, "message-working", "message-head/"));
+        assert_eq!((0..3).filter(|&i| step(&rt, i).is_some()).count(), 1);
+        assert!(step(&rt, 2).is_some() && rt.shows("调用 github GET /repos/a/b"));
+        assert!(!rt.shows("cargo test") && !rt.shows("1 failed"));
+
+        rt.tap_key("plan-task-1");
         let rows: Vec<f32> = (0..3).map(|i| step(&rt, i).expect("a step").1).collect();
         assert!(rows[0] < rows[1] && rows[1] < rows[2]);
         assert!(rt.shows("1 failed"));
+        rt.upd(|s| {
+            s.messages[0]["run_steps"].as_array_mut().unwrap().push(
+                json!({"kind":"command","text":"cargo check","status":"running","id":"check"}),
+            );
+        });
+        assert!(step(&rt, 0).is_some() && step(&rt, 3).is_some());
         rt.tap_key("plan-task-1");
-        assert!(step(&rt, 0).is_none());
-        assert!(rt.shows("正在处理 · 调用 github · 用时 1 分 12 秒 · 3 步 · 1 步失败"));
+        assert!(step(&rt, 0).is_none() && step(&rt, 2).is_none());
+        assert!(step(&rt, 3).is_some() && rt.shows("运行 cargo check"));
+        let height = rect(&rt, "run-steps-task-1-3")[3];
+        rt.upd(|s| {
+            s.messages[0]["run_steps"].as_array_mut().unwrap().push(json!({
+                "kind":"command","text":format!("first line\nlast line {}\n", "long ".repeat(90)),
+                "status":"failed","error":"multi\nline error"
+            }));
+        });
+        // An earlier tool may still be running. Follow the newest entry, even on failure.
+        assert!(step(&rt, 3).is_none() && step(&rt, 4).is_some());
+        assert!(rt.shows("运行 last line") && !rt.shows("first line") && !rt.shows("line error"));
+        assert_eq!(rect(&rt, "run-steps-task-1-4")[3], height);
         rt.upd(|s| s.messages[0]["activity"]["bots"] = json!([{"status":"waiting"}]));
-        assert!(rt.shows("等待用户处理 · 用时 1 分 12 秒 · 3 步 · 1 步失败"));
+        assert!(rt.shows("等待用户处理 · 用时 1 分 12 秒 · 5 步 · 2 步失败"));
         rt.tap_key("plan-task-1");
-        assert!(step(&rt, 0).is_some());
-        // Done: the line folds by itself and opens again on a press.
+        assert!(step(&rt, 0).is_some() && rt.shows("first line") && rt.shows("line error"));
+        // Completion folds even an explicitly expanded list. History remains available.
         rt.upd(|s| {
             s.thinking.clear();
             s.messages[0]["streaming"] = false.into();
             s.messages[0]["activity"] = json!({"elapsed_secs":72,"finished":true});
         });
-        assert!(rt.shows("用时 1 分 12 秒 · 3 步 · 1 步失败"));
-        assert!(step(&rt, 0).is_none());
+        assert!(rt.shows("用时 1 分 12 秒 · 5 步 · 2 步失败"));
+        assert!(step(&rt, 0).is_none() && step(&rt, 4).is_none());
         rt.tap_key("plan-done-task-1");
-        assert!(step(&rt, 0).is_some() && step(&rt, 2).is_some());
+        assert!((0..5).all(|i| step(&rt, i).is_some()));
         assert!(rt.has("plan-done-task-1-card"));
         rt.tap_key("plan-done-task-1");
-        assert!(step(&rt, 0).is_none());
+        assert!(step(&rt, 0).is_none() && step(&rt, 4).is_none());
+    }
+}
+
+#[test]
+fn live_developer_steps_hide_the_preview_as_soon_as_activity_finishes() {
+    let mut s = state();
+    s.developer = true;
+    s.messages = vec![json!({
+        "id":"reply","role":"assistant","task_id":"t","streaming":true,
+        "text":"The reply remains visible.","activity":{"started_ms":1000},"run_steps":[]
+    })];
+    let mut rt = runtime(s, (1180.0, 800.0));
+    assert!(rt.no("plan-t-card"));
+    rt.upd(|s| {
+        s.messages[0]["run_steps"] =
+            json!([{"kind":"read","text":"src/lib.rs","status":"running"}]);
+    });
+    assert!(rt.shows("读取 src/lib.rs"));
+    rt.upd(|s| s.messages[0]["activity"]["finished"] = true.into());
+    settle_rt(&mut rt);
+    assert!(!rt.shows("读取 src/lib.rs"));
+    assert!(rt.shows("The reply remains visible."));
+    rt.tap_key("plan-done-t");
+    assert!(rt.shows("读取 src/lib.rs"));
+    rt.upd(|s| s.messages[0]["streaming"] = false.into());
+    assert!(rt.shows("读取 src/lib.rs"));
+}
+
+#[test]
+fn live_developer_steps_keep_one_row_for_long_runs_with_reduced_motion() {
+    let mut s = state();
+    crate::fixtures::chat_gallery_page(&mut s, Some("12"));
+    let mut rt = runtime(s, (375.0, 812.0));
+    rt.set_system_reduced_motion(true);
+    let height = rect(&rt, "plan-t2-card")[3];
+    rt.upd(|s| {
+        let steps = s.messages[1]["run_steps"].as_array_mut().unwrap();
+        steps.resize(
+            511,
+            json!({"kind":"read","text":"previous.rs","status":"done"}),
+        );
+        steps.push(json!({"kind":"command","text":"cargo check","status":"running"}));
+    });
+    let visible = rt
+        .elements()
+        .into_iter()
+        .filter_map(|e| e.key)
+        .filter(|key| key.starts_with("run-steps-t2-"))
+        .collect::<Vec<_>>();
+    assert_eq!(visible, ["run-steps-t2-511"]);
+    rt.frame(0.016);
+    let (position, opacity) = rt.presented("run-steps-t2-511").unwrap();
+    assert_eq!(
+        opacity, 1.0,
+        "reduced motion must not fade in the next step"
+    );
+    assert_eq!(position[1], rect(&rt, "plan-t2-card")[1]);
+    assert_eq!(rect(&rt, "plan-t2-card")[3], height);
+    assert!(rt.shows("运行 cargo check") && !rt.shows("previous.rs"));
+}
+
+#[test]
+fn live_developer_steps_keep_the_arrow_in_reach_when_opening_a_long_list() {
+    for (size, reduced) in [
+        ((1180.0, 800.0), false),
+        ((375.0, 812.0), false),
+        ((375.0, 812.0), true),
+    ] {
+        let mut s = state();
+        crate::fixtures::chat_gallery_page(&mut s, Some("12"));
+        s.messages[1]["run_steps"].as_array_mut().unwrap().resize(
+            48,
+            json!({"kind":"read","text":"src/lib.rs","status":"done"}),
+        );
+        let mut rt = runtime(s, size);
+        rt.set_system_reduced_motion(reduced);
+        settle_rt(&mut rt);
+        let (x, y) = rt.find("plan-t2").unwrap();
+        // tap_key calls settle_all, which forces the chat back to its end.
+        // Advance ordinary frames to exercise the reader's actual scroll position.
+        let advance = |rt: &mut Runtime<State>| {
+            for _ in 0..60 {
+                rt.frame(1.0 / 60.0);
+            }
+        };
+        let toggle = |rt: &mut Runtime<State>| {
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            advance(rt);
+        };
+        toggle(&mut rt);
+        assert!(rt.has("run-steps-t2-0"));
+        assert!((rt.find("plan-t2").unwrap().1 - y).abs() < 1.0);
+        rt.upd(|s| {
+            s.messages[1]["run_steps"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"kind":"command","text":"cargo test","status":"running"}));
+        });
+        advance(&mut rt);
+        assert!(rt.has("run-steps-t2-0") && rt.has("run-steps-t2-48"));
+        assert!((rt.find("plan-t2").unwrap().1 - y).abs() < 1.0);
+        toggle(&mut rt);
+        assert!(rt.no("run-steps-t2-0") && rt.has("run-steps-t2-48"));
+        rt.upd(|s| s.messages[1]["text"] = "More output.\n\n".repeat(50).into());
+        advance(&mut rt);
+        assert!(
+            !rt.state.chat_away,
+            "the collapsed chat should follow new output"
+        );
+
+        // Folding while reading further up must not send the reader to the end.
+        let (cx, cy) = rt.find("chat-scroll").unwrap();
+        rt.wheel(cx, cy, 100_000.0);
+        advance(&mut rt);
+        assert!(rt.state.chat_away);
+        toggle(&mut rt);
+        assert!(rt.has("run-steps-t2-0"));
+        toggle(&mut rt);
+        assert!(rt.no("run-steps-t2-0") && rt.state.chat_away);
+        assert!((rt.find("plan-t2").unwrap().1 - y).abs() < 1.0);
     }
 }
 

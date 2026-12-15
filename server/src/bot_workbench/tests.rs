@@ -642,6 +642,20 @@ async fn lost_message_receipt_is_read_only_and_scoped_to_the_original_sender() {
                 let result = lookup(bot, key, tab).await.unwrap();
                 let expected = (bot == "b" && key == "lost" && tab.is_empty()).then_some(id);
                 assert_eq!(result.0, json!({"request_id":key,"task_id":expected}));
+                let Json(checked) = receipt(
+                    State(a.clone()),
+                    Path(bot.into()),
+                    Query(
+                        serde_json::from_value(
+                            json!({"request_id":key,"thread":tab,"status":true}),
+                        )
+                        .unwrap(),
+                    ),
+                    HeaderMap::new(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(checked["status"], json!(expected.map(|_| "queued")));
             }
         }
     }

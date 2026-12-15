@@ -1,4 +1,5 @@
 //! One serialized worker owns blocking IO. UI frames only exchange messages with it.
+use crate::view::quick_action;
 use crate::{
     model::{
         Action, AttachmentScope, CatalogueRead, ChatReadPoint, ModelChangeStatus, ModelTarget,
@@ -522,6 +523,7 @@ pub(crate) enum Event {
     CatClaimed {
         session: u32,
         bot: Value,
+        question: Option<String>,
     },
     RoomSaved {
         session: u32,
@@ -1643,6 +1645,7 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             bridge.mail_draft_revision = None;
             *bridge.cached_mail_drafts.borrow_mut() = None;
             *bridge.cached_mail_cache.borrow_mut() = None;
+            state.quick_actions.clear();
             crate::view::selection_bar::fail_pending(
                 state,
                 "后台已经重启，请检查当前状态后手动重试。",
@@ -1804,7 +1807,7 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed |= crate::view::market::poll(state, now, tx);
     changed |= crate::view::space::poll(state, tx);
     changed |= crate::view::space::page::poll(state);
-    changed |= crate::view::selection_bar::poll(state);
+    quick_action::poll(state, tx);
     changed |= crate::view::panels::connections::poll(state, Instant::now(), tx);
     {
         let hooks = Arc::clone(&state.hooks);
@@ -2027,7 +2030,12 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                 snapshot,
             } => {
                 if bridge.session != Some(session) {
-                    let message = "后台已经重启，消息仍保留在草稿中；请检查后手动重试。".to_owned();
+                    let message = if origin == SendOrigin::Widget {
+                        "后台已经重启，请检查当前状态后手动重试。"
+                    } else {
+                        "后台已经重启，消息仍保留在草稿中；请检查后手动重试。"
+                    }
+                    .to_owned();
                     if matches!(origin, crate::model::SendOrigin::Widget) {
                         crate::view::selection_bar::outcome(state, &key, Err(message.clone()));
                     }
@@ -2074,11 +2082,23 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                     }
                     _ => snapshot.signature(),
                 };
-                let attempt = bridge.attempts.entry(key.clone()).or_default();
-                if attempt.0 != signature {
-                    *attempt = (signature, genmubot_client_core::Api::request_id());
+                if origin == SendOrigin::Widget && quick_action::sending(state, &key) {
+                    // An independent action must never steer, stop or answer a running turn.
+                    if !state
+                        .bots
+                        .iter()
+                        .any(|b| b["id"] == bot && b["members"].is_array())
+                    {
+                        body["queue"] = true.into();
+                    }
+                    body["request_id"] = key.clone().into();
+                } else {
+                    let attempt = bridge.attempts.entry(key.clone()).or_default();
+                    if attempt.0 != signature {
+                        *attempt = (signature, genmubot_client_core::Api::request_id());
+                    }
+                    body["request_id"] = attempt.1.clone().into();
                 }
-                body["request_id"] = attempt.1.clone().into();
                 state.busy = true;
                 state.error = None;
                 if state.selected.as_deref() == Some(bot.as_str()) && state.thread == thread {
@@ -2108,7 +2128,12 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                     bridge.pending_operations.remove(&operation);
                     state.ready = false;
                     state.busy = false;
-                    let message = "后台连接已结束，消息仍保留在草稿中。".to_owned();
+                    let message = if origin == SendOrigin::Widget {
+                        "后台连接已结束。"
+                    } else {
+                        "后台连接已结束，消息仍保留在草稿中。"
+                    }
+                    .to_owned();
                     if matches!(origin, crate::model::SendOrigin::Widget) {
                         crate::view::selection_bar::outcome(state, &key, Err(message.clone()));
                     }
@@ -3106,6 +3131,14 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
             if state.backend_session != Some(scope.session) {
                 return false;
             }
+            if key.starts_with(quick_action::REQUEST_PREFIX) {
+                if quick_action::sending(state, &key)
+                    && state.composition_scope().as_ref() == Some(&scope)
+                {
+                    tx.scroll_to_bottom("chat-scroll");
+                }
+                return quick_action::accepted(state, &key, task_id);
+            }
             let bot = scope.conversation.bot;
             crate::view::island_dock::prompt_sent(state, &key);
             crate::view::selection_bar::outcome_with_task(state, &key, Ok(()), task_id);
@@ -3284,7 +3317,11 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
             }
             true
         }
-        Event::CatClaimed { session, bot } => apply_cat_claimed(state, session, bot),
+        Event::CatClaimed {
+            session,
+            bot,
+            question,
+        } => apply_cat_claimed(state, session, bot, question),
         Event::RoomSaved { session, room } => apply_room_saved(state, session, room),
         Event::RoomModeSaved { session, id, mode } => {
             apply_room_mode_saved(state, session, id, mode)
@@ -4708,6 +4745,9 @@ fn apply_displayed_panel(
 pub fn apply_panel(state: &mut State, path: String, value: Result<Value, String>) -> bool {
     use crate::view::panels::{OWNED_TEAMS_PAGE, active_page, owned_team_nodes_path};
 
+    if quick_action::reads(&path) {
+        return quick_action::received(state, &path, value);
+    }
     if crate::view::panels::reads_owned_team_nodes(&path) {
         if !matches!(active_page(state), Some(OWNED_TEAMS_PAGE | "team"))
             || state
@@ -5281,8 +5321,13 @@ fn apply_attachment_removed(
     true
 }
 
-fn apply_cat_claimed(state: &mut State, session: u32, bot: Value) -> bool {
-    if state.backend_session != Some(session) {
+fn apply_cat_claimed(
+    state: &mut State,
+    session: u32,
+    bot: Value,
+    question: Option<String>,
+) -> bool {
+    if state.backend_session != Some(session) || bot["special"] != "cat" || bot["hidden"] == true {
         return false;
     }
     let Some(id) = bot["id"].as_str().map(str::to_owned) else {
@@ -5294,11 +5339,11 @@ fn apply_cat_claimed(state: &mut State, session: u32, bot: Value) -> bool {
     } else {
         state.bots.push(bot);
     }
-    if state.selected.as_deref() != Some(&id) {
-        state.select_bot(id);
-    }
-    if let Some(question) = state.cat_question.take() {
-        state.ask_in_composer(&question);
+    state.select_bot(id.clone());
+    if let Some(question) = question
+        && state.selected.as_ref() == Some(&id)
+    {
+        quick_action::ask(state, &question, None);
     }
     true
 }
