@@ -419,8 +419,7 @@ pub(super) fn panels(s: &State, k: &Kit, narrow: bool, width: f32) -> Option<El>
             } else {
                 cell.grow(1.0)
             };
-            let bounds = sizes.as_ref().map(|lanes| lanes[index][at].box_);
-            lane = lane.child(gesture::lift(s, id, bounds, cell));
+            lane = lane.child(gesture::lift(s, id, cell));
         }
         dock = dock.child(lane);
     }
@@ -570,21 +569,21 @@ pub(super) fn shown_ids(s: &State) -> Vec<String> {
 
 /// The chat beside the dock (in layout points), where a carried card or pane goes in as a
 /// quote.
-fn chat_rect(s: &State) -> [f32; 4] {
+fn chat_target(s: &State, point: [f32; 2], right: f32) -> Option<[f32; 4]> {
     let space = s.island_dock.space.get();
-    let right = space.panel.left + width(s);
-    [
+    let rect = [
         right + PANEL_GAP,
         10.0,
         space.width - right - PANEL_GAP - 10.0,
         space.height - 20.0,
-    ]
+    ];
+    (gesture::contains(rect, point) && !super::stage::covers(s, point)).then_some(rect)
 }
 
 /// Whether a window point (in layout points) is over that chat, and not over the Company card
 /// floating on it.
 pub fn over_chat(s: &State, point: [f32; 2]) -> bool {
-    gesture::contains(chat_rect(s), point) && !super::stage::covers(s, point)
+    chat_target(s, point, s.island_dock.space.get().panel.left + width(s)).is_some()
 }
 
 /// The compact workbench has room for either a pane or chat, never both.
@@ -1316,7 +1315,6 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                 gesture::lift(
                     s,
                     &id,
-                    None,
                     tab.scale(1.06).rotate(-2f32.to_radians()).shadow(
                         10.0,
                         24.0,

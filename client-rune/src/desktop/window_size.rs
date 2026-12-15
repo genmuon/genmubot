@@ -163,6 +163,9 @@ pub(crate) fn save() -> Option<(f32, f32)> {
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) use mac::prepare_widget;
+
+#[cfg(target_os = "macos")]
 mod mac {
     use super::*;
     use objc2::{MainThreadMarker, rc::Retained, runtime::ProtocolObject};
@@ -198,6 +201,14 @@ mod mac {
             if let Some(native) = view.window() {
                 action(&native);
             }
+        });
+    }
+
+    // A widget can change native windows under the pointer. An AppKit closing
+    // animation would leave the previous size visible behind the new surface.
+    pub(crate) fn prepare_widget(window: rune::WindowHandle) {
+        with_window(&window, |native| {
+            native.setAnimationBehavior(objc2_app_kit::NSWindowAnimationBehavior::None);
         });
     }
 

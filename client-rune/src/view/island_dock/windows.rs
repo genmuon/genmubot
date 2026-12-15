@@ -260,31 +260,41 @@ pub(super) fn tear_off(s: &mut State, id: &str, preview: Option<Preview>, tx: &m
     let entry = s.island_dock.windows.entry(id.to_owned()).or_default();
     if let Some(preview) = preview {
         *entry = preview.window;
+    }
+    activate(s, id, tx);
+    s.island_dock.layouts_revision = s.island_dock.layouts_revision.wrapping_add(1);
+    super::sync(s);
+}
+
+fn activate(s: &mut State, id: &str, tx: &mut Tx) {
+    let Some(entry) = s.island_dock.windows.get_mut(id) else {
+        return;
+    };
+    if let Some(w) = entry.handle.as_ref().filter(|w| !w.is_closed()) {
+        // A quick release can precede the native window. Its first mount
+        // will finish the same handoff once hit testing is available.
+        if w.scale().is_none() {
+            return;
+        }
         if let Some(frame) = &mut entry.frame
-            && let Some(display) = entry.handle.as_ref().and_then(|w| w.display())
+            && let Some(display) = w.display()
         {
             let (origin, area) = display.work_area();
             let bounded = fit(frame.position, frame.size, origin, area);
             if frame.position != bounded {
                 frame.position = bounded;
                 let (x, y) = desktop_point(bounded, frame.scale as f32);
-                if let Some(handle) = &entry.handle {
-                    move_window(handle, x, y);
-                }
+                move_window(w, x, y);
             }
         }
+        if w.set_click_through(false).is_ok() {
+            w.set_always_on_top(false);
+            tx.focus_window(w.key());
+            return;
+        }
     }
-    if let Some(w) = entry.handle.as_ref().filter(|w| !w.is_closed())
-        && w.set_click_through(false).is_ok()
-    {
-        w.set_always_on_top(false);
-        tx.focus_window(w.key());
-    } else {
-        // A release can beat native creation. Never leave a click-through widget behind.
-        spawn(s, id, tx);
-    }
-    s.island_dock.layouts_revision = s.island_dock.layouts_revision.wrapping_add(1);
-    super::sync(s);
+    // A direct drop or a platform that cannot restore hit testing needs a regular window.
+    spawn(s, id, tx);
 }
 
 /// A press stays captured by its original header. The separate surface follows the
@@ -297,17 +307,13 @@ pub(super) struct Preview {
 impl Preview {
     pub(super) fn begin(
         s: &State,
-        id: &str,
+        pane: Option<&Pane<'_>>,
         start: [f32; 2],
         point: (i32, i32),
-        tx: &mut Tx,
+        scale: f32,
     ) -> Self {
         let zoom = crate::theme::zoom(s);
-        let panes = columns(s);
-        let (size, grab) = positioned(s, &panes)
-            .into_iter()
-            .flatten()
-            .find(|p| p.id == id)
+        let (size, grab) = pane
             .map(|p| {
                 let size = (
                     (p.box_.width() * zoom).max(280.),
@@ -317,7 +323,6 @@ impl Preview {
                 (size, grab)
             })
             .unwrap_or((Mode::Full.size(), [24., 24.]));
-        let scale = tx.scale();
         let frame = Frame {
             position: grabbed_origin(point, grab, scale),
             size: (
@@ -326,14 +331,27 @@ impl Preview {
             ),
             scale: f64::from(scale),
         };
-        let mut window = WidgetWindow {
+        let window = WidgetWindow {
             frame: Some(frame),
             handle: None,
             mode: Mode::Full,
             compact: None,
         };
-        window.handle = Some(create(s, id, &window, true, tx));
         Self { window, grab }
+    }
+
+    pub(super) fn reaches_edge(&self, [x, y]: [f32; 2], [width, height]: [f32; 2]) -> bool {
+        let left = x - self.grab[0];
+        let top = y - self.grab[1];
+        let (w, h) = self
+            .window
+            .placement()
+            .map_or_else(|| Mode::Full.size(), |p| p.logical_content_size());
+        left <= 0. || top <= 0. || left + w >= width || top + h >= height
+    }
+
+    pub(super) fn show(&mut self, s: &State, id: &str, tx: &mut Tx) {
+        self.window.handle = Some(create(s, id, &self.window, true, tx));
     }
 
     pub(super) fn follows(&self, key: &str) -> bool {
@@ -345,10 +363,15 @@ impl Preview {
     }
 
     pub(super) fn follow(&mut self, point: (i32, i32), scale: f32) {
-        if let (Some(w), Some(frame)) = (&self.window.handle, &mut self.window.frame) {
-            frame.position = grabbed_origin(point, self.grab, scale);
-            let (x, y) = desktop_point(frame.position, scale);
-            move_window(w, x, y);
+        let position = grabbed_origin(point, self.grab, scale);
+        if let Some(frame) = &mut self.window.frame
+            && frame.position != position
+        {
+            frame.position = position;
+            if let Some(w) = &self.window.handle {
+                let (x, y) = desktop_point(position, scale);
+                move_window(w, x, y);
+            }
         }
     }
 }
@@ -416,7 +439,8 @@ fn create(
         .filter(|_| !entry.compact())
         .map_or_else(|| entry.mode.size(), WindowPlacement::logical_content_size);
     let options = window_options(entry.mode, preview);
-    let mut spec = popout::shared_window(key, title, size, view)
+    let render = if preview { preview_view } else { view };
+    let mut spec = popout::shared_window(key, title, size, render)
         .on_placement(placed)
         .on_close_request(popout::close_widget)
         .on_close(|s: &mut State, tx| {
@@ -432,6 +456,10 @@ fn create(
     #[cfg(windows)]
     if entry.compact() {
         spec = spec.on_created(|w| crate::desktop::windows_chrome::round_widget(&w));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        spec = spec.on_created(crate::desktop::window_size::prepare_widget);
     }
     if preview || s.island_dock.restore_pending {
         spec = spec.open_inactive();
@@ -702,8 +730,19 @@ fn movable(header: El, id: &str) -> El {
                 dock(s, &id);
             } else {
                 move_window(w, ox + dx, oy + dy);
+                tx.live_only();
             }
         })
+}
+
+fn preview_view(s: &State, cx: &mut rune::Cx<State>) -> El {
+    view(s, cx).on_mount(|s: &mut State, tx| {
+        if let Some(id) = current(s, tx.window_key()).cloned() {
+            activate(s, &id, tx);
+        } else {
+            tx.live_only();
+        }
+    })
 }
 
 fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
@@ -964,8 +1003,114 @@ mod tests {
     }
 
     #[test]
+    fn a_fast_drop_keeps_the_first_window_even_before_its_native_mount() {
+        for first_move in [false, true] {
+            let mut rt = runtime();
+            rt.set_window_pixels(Some((20, 30)));
+            rt.settle_all();
+            rt.frame(0.);
+            let ([x, y, _, h], _) = rt
+                .presented("island-pane-item/content-dialog/content-header")
+                .unwrap();
+            let y = y + h * 0.5;
+            rt.pointer_down(x + 24., y);
+            if first_move {
+                rt.pointer_move(1160., y);
+                rt.frame(0.);
+                assert_eq!(rt.shared_window_keys().len(), 1);
+            }
+            let first = rt.shared_window_keys().first().map(|key| key.to_string());
+            rt.pointer_up(1210., y);
+            rt.frame(0.);
+            let dock = &rt.state.island_dock;
+            let key = dock.window("item").unwrap().key().to_owned();
+            assert_eq!(rt.shared_window_keys(), [key.as_str()]);
+            if let Some(first) = first {
+                assert_eq!(key, first);
+            }
+            assert_eq!(
+                dock.windows["item"].frame.unwrap().position.0,
+                20 + 1210 - 24
+            );
+            assert!(dock.carry.is_none());
+        }
+    }
+
+    #[test]
+    fn moving_inside_the_workbench_does_not_create_a_desktop_window() {
+        for zoom in [100., 130.] {
+            let mut rt = runtime();
+            rt.state.ui_size = zoom;
+            rt.set_window_pixels(Some((-1400, 40)));
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            let source = "island-pane-item/content-dialog/content-header";
+            let ([x, y, _, h], _) = rt.presented(source).unwrap();
+            let (x, y) = (x + 24., y + h * 0.5);
+            let ([left, ..], _) = rt.presented("island-pane-item").unwrap();
+            rt.check_live_only(false);
+            rt.pointer_down(x, y);
+            rt.frame(0.);
+            let before = rt.stats.commits;
+            for distance in [10., 30., 60., 24.] {
+                rt.pointer_move(x + distance, y);
+                rt.frame(0.);
+                let ([moved, ..], _) = rt.presented("island-pane-item").unwrap();
+                assert!(
+                    (moved - left - distance).abs() < 1.,
+                    "{left} {moved} {distance}"
+                );
+                assert!(rt.shared_window_keys().is_empty());
+            }
+            assert_eq!(
+                rt.stats.commits - before,
+                0,
+                "the original surface should follow the pointer without another layout"
+            );
+            rt.pointer_up(x, y);
+            rt.frame(0.);
+            assert!(rt.shared_window_keys().is_empty());
+            assert!(rt.state.island_dock.windows.is_empty());
+        }
+    }
+
+    #[test]
+    fn moving_drop_markers_does_not_rebuild_other_desktop_widgets() {
+        let (mut rt, key) = opened(|_| {}, BOT);
+        rt.set_window_pixels(Some((0, 0)));
+        rt.settle_all();
+        rt.frame(0.);
+        let (x, y) = rt
+            .find("island-pane-item/content-dialog/content-header")
+            .unwrap();
+        rt.pointer_down(x, y);
+        rt.frame(0.);
+        let commits = |w: &mut rune::Runtime<State>| {
+            w.frame(0.);
+            w.stats.commits
+        };
+        let before = rt.with_window(&key, commits).unwrap();
+        for dx in [24., 500., 24.] {
+            rt.pointer_move(x + dx, y);
+            rt.frame(0.);
+            assert_eq!(rt.with_window(&key, commits), Some(before));
+        }
+        rt.pointer_up(x, y);
+        rt.frame(0.);
+        assert_eq!(rt.shared_window_keys(), [key.as_str()]);
+    }
+
+    #[test]
     fn the_whole_pane_crosses_the_edge_before_release_without_committing_a_detach() {
-        for (drop_outside, zoom) in [(false, 100.0), (true, 130.0)] {
+        use super::super::layout::Placement::*;
+        for (edge, drop_outside, zoom) in [
+            (Left, false, 100.0),
+            (Top, false, 130.0),
+            (Bottom, false, 100.0),
+            (Right, false, 100.0),
+            (Right, true, 130.0),
+        ] {
             let mut rt = runtime();
             rt.state.ui_size = zoom;
             rt.set_window_pixels(Some((-1250, 40)));
@@ -975,10 +1120,18 @@ mod tests {
             let source = "island-pane-item/content-dialog/content-header";
             let ([x, y, _, h], _) = rt.presented(source).unwrap();
             let (x, y) = (x + 45.0, y + h / 2.0);
+            let ([left, top, width, height], _) = rt.presented("island-pane-item").unwrap();
+            // Cross with the pane, while the pointer is still inside the workbench.
+            let (dx, dy) = match edge {
+                Left => (-left - 1., 0.),
+                Top => (0., -top - 1.),
+                Bottom => (0., 800. - top - height + 1.),
+                Right => (1180. - left - width + 1., 0.),
+            };
             rt.pointer_down(x, y);
-            rt.pointer_move(1150.0, y);
+            rt.pointer_move(x + dx, y + dy);
             rt.frame(0.0);
-            assert_eq!(rt.shared_window_keys().len(), 1, "crossing the right edge");
+            assert_eq!(rt.shared_window_keys().len(), 1, "dragged by {dx}, {dy}");
             let key = rt.shared_window_keys()[0].to_owned();
             assert!(!detached(&rt.state, "item"));
             assert!(rt.state.island_dock.windows.is_empty());
@@ -993,18 +1146,10 @@ mod tests {
             rt.frame(0.0);
             assert_eq!(detached(&rt.state, "item"), drop_outside);
             if drop_outside {
-                // Headless Rune has no native hit-test handle, so this also exercises
-                // the fast-release fallback. There must still be only one live surface.
-                let live = rt
-                    .state
-                    .island_dock
-                    .window("item")
-                    .unwrap()
-                    .key()
-                    .to_owned();
-                assert_eq!(rt.shared_window_keys(), [live.as_str()]);
+                assert_eq!(rt.state.island_dock.window("item").unwrap().key(), key);
+                assert_eq!(rt.shared_window_keys(), [key.as_str()]);
                 assert!(rt.find("widget-item").is_none());
-                rt.with_window(&live, |w| {
+                rt.with_window(&key, |w| {
                     w.frame(0.0);
                     assert!(w.find("widget-item").is_some());
                 })
