@@ -4717,7 +4717,13 @@ pub(super) fn task_summary_indexed(
             .hover(crate::theme::hover_fill(k))
             .focus_halo(k, crate::theme::radius::SM)
             .child(super::disclosure_chevron(k, open))
-            .on_press(move |s: &mut State| {
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                if s.developer {
+                    // A long trace must not grow or shrink at the streaming text rate.
+                    // Holding its header preserves reading position and restores end follow.
+                    tx.instant();
+                    tx.keep_on_screen(flag.clone());
+                }
                 if s.edits.remove(&flag).is_none() {
                     s.edits.insert(flag.clone(), rune::TextEdit::default());
                 }

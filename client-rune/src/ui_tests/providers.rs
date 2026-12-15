@@ -1280,6 +1280,69 @@ fn live_developer_steps_keep_one_row_for_long_runs_with_reduced_motion() {
 }
 
 #[test]
+fn live_developer_steps_keep_the_arrow_in_reach_when_opening_a_long_list() {
+    for (size, reduced) in [
+        ((1180.0, 800.0), false),
+        ((375.0, 812.0), false),
+        ((375.0, 812.0), true),
+    ] {
+        let mut s = state();
+        crate::fixtures::chat_gallery_page(&mut s, Some("12"));
+        s.messages[1]["run_steps"].as_array_mut().unwrap().resize(
+            48,
+            json!({"kind":"read","text":"src/lib.rs","status":"done"}),
+        );
+        let mut rt = runtime(s, size);
+        rt.set_system_reduced_motion(reduced);
+        settle_rt(&mut rt);
+        let (x, y) = rt.find("plan-t2").unwrap();
+        // tap_key calls settle_all, which forces the chat back to its end.
+        // Advance ordinary frames to exercise the reader's actual scroll position.
+        let advance = |rt: &mut Runtime<State>| {
+            for _ in 0..60 {
+                rt.frame(1.0 / 60.0);
+            }
+        };
+        let toggle = |rt: &mut Runtime<State>| {
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            advance(rt);
+        };
+        toggle(&mut rt);
+        assert!(rt.has("run-steps-t2-0"));
+        assert!((rt.find("plan-t2").unwrap().1 - y).abs() < 1.0);
+        rt.upd(|s| {
+            s.messages[1]["run_steps"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"kind":"command","text":"cargo test","status":"running"}));
+        });
+        advance(&mut rt);
+        assert!(rt.has("run-steps-t2-0") && rt.has("run-steps-t2-48"));
+        assert!((rt.find("plan-t2").unwrap().1 - y).abs() < 1.0);
+        toggle(&mut rt);
+        assert!(rt.no("run-steps-t2-0") && rt.has("run-steps-t2-48"));
+        rt.upd(|s| s.messages[1]["text"] = "More output.\n\n".repeat(50).into());
+        advance(&mut rt);
+        assert!(
+            !rt.state.chat_away,
+            "the collapsed chat should follow new output"
+        );
+
+        // Folding while reading further up must not send the reader to the end.
+        let (cx, cy) = rt.find("chat-scroll").unwrap();
+        rt.wheel(cx, cy, 100_000.0);
+        advance(&mut rt);
+        assert!(rt.state.chat_away);
+        toggle(&mut rt);
+        assert!(rt.has("run-steps-t2-0"));
+        toggle(&mut rt);
+        assert!(rt.no("run-steps-t2-0") && rt.state.chat_away);
+        assert!((rt.find("plan-t2").unwrap().1 - y).abs() < 1.0);
+    }
+}
+
+#[test]
 fn non_developer_mode_folds_live_steps_and_humanizes_progress_with_dev_nudge() {
     let mut s = state();
     s.developer = false;
