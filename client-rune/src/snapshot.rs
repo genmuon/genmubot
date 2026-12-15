@@ -9,11 +9,12 @@
 //!   the serialized buffer before returning.
 
 use std::{
-    collections::hash_map::DefaultHasher,
+    collections::{HashMap, hash_map::DefaultHasher},
     fs,
     hash::{Hash, Hasher},
     io::Write,
     path::{Path, PathBuf},
+    sync::{Condvar, Mutex, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -182,9 +183,134 @@ pub(crate) fn snapshot_path(profile: &Path) -> PathBuf {
     profile.join(SNAPSHOT_FILE)
 }
 
+#[derive(Default)]
+struct SaverState {
+    pending: Vec<(PathBuf, StartupSnapshot, u64)>,
+    in_flight: Option<(PathBuf, u64)>,
+    generations: HashMap<PathBuf, u64>,
+    started: bool,
+}
+
+struct SnapshotSaver {
+    state: Mutex<SaverState>,
+    cvar: Condvar,
+}
+
+fn snapshot_saver() -> &'static SnapshotSaver {
+    static SAVER: OnceLock<SnapshotSaver> = OnceLock::new();
+    SAVER.get_or_init(|| SnapshotSaver {
+        state: Mutex::new(SaverState::default()),
+        cvar: Condvar::new(),
+    })
+}
+
+fn ensure_saver_started(saver: &'static SnapshotSaver, state: &mut SaverState) {
+    if state.started {
+        return;
+    }
+    state.started = true;
+    let _ = std::thread::Builder::new()
+        .name("rune-snapshot-saver".into())
+        .spawn(move || {
+            loop {
+                let next = {
+                    let mut guard = saver
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    while guard.pending.is_empty() {
+                        guard = saver
+                            .cvar
+                            .wait(guard)
+                            .unwrap_or_else(|poison| poison.into_inner());
+                    }
+                    let (profile, snapshot, generation) = guard.pending.remove(0);
+                    guard.in_flight = Some((profile.clone(), generation));
+                    (profile, snapshot, generation)
+                };
+                let (profile, mut snapshot, generation) = next;
+                let still_current = {
+                    let guard = saver
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    guard.generations.get(&profile).copied().unwrap_or(0) == generation
+                };
+                if still_current
+                    && !profile.as_os_str().is_empty()
+                    && !has_account_left(&profile)
+                    && valid_scope(&snapshot.scope)
+                    && let Some(bytes) = encode_bounded(&mut snapshot)
+                {
+                    drop(snapshot);
+                    let _ = write_snapshot_bytes(&profile, &bytes);
+                }
+                let mut guard = saver
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                guard.in_flight = None;
+                saver.cvar.notify_all();
+            }
+        });
+}
+
+fn bump_generation(state: &mut SaverState, profile: &Path) -> u64 {
+    state.pending.retain(|(p, _, _)| p != profile);
+    let next = state.generations.get(profile).copied().unwrap_or(0) + 1;
+    state.generations.insert(profile.to_path_buf(), next);
+    next
+}
+
+pub(crate) fn flush_profile(profile: &Path) {
+    if profile.as_os_str().is_empty() {
+        return;
+    }
+    let saver = snapshot_saver();
+    let mut guard = saver
+        .state
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    while guard.pending.iter().any(|(p, _, _)| p == profile)
+        || guard.in_flight.as_ref().is_some_and(|(p, _)| p == profile)
+    {
+        guard = saver
+            .cvar
+            .wait(guard)
+            .unwrap_or_else(|poison| poison.into_inner());
+    }
+}
+
+#[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
+pub(crate) fn flush_all() {
+    let saver = snapshot_saver();
+    let mut guard = saver
+        .state
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    while !guard.pending.is_empty() || guard.in_flight.is_some() {
+        guard = saver
+            .cvar
+            .wait(guard)
+            .unwrap_or_else(|poison| poison.into_inner());
+    }
+}
+
 pub(crate) fn clear(profile: &Path) {
     if profile.as_os_str().is_empty() {
         return;
+    }
+    let saver = snapshot_saver();
+    let mut guard = saver
+        .state
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    bump_generation(&mut guard, profile);
+    while guard.in_flight.as_ref().is_some_and(|(p, _)| p == profile) {
+        guard = saver
+            .cvar
+            .wait(guard)
+            .unwrap_or_else(|poison| poison.into_inner());
     }
     let _ = fs::remove_file(snapshot_path(profile));
 }
@@ -610,21 +736,7 @@ pub(crate) fn fingerprint(state: &State, scope: &PreferenceScope) -> u64 {
     h.finish()
 }
 
-/// Build, sanitize, cap, and atomically write `<profile>/.genmubot/app/snapshot.json`.
-/// Drops the snapshot struct and serialized bytes immediately before returning.
-pub(crate) fn save(profile: &Path, state: &State, scope: &PreferenceScope) -> bool {
-    if profile.as_os_str().is_empty() || has_account_left(profile) || !valid_scope(scope) {
-        return false;
-    }
-    let now = unix_now_secs();
-    if now == 0 {
-        return false;
-    }
-    let mut snapshot = build_snapshot(state, scope, now);
-    let Some(bytes) = encode_bounded(&mut snapshot) else {
-        return false;
-    };
-    drop(snapshot);
+fn write_snapshot_bytes(profile: &Path, bytes: &[u8]) -> bool {
     let target = snapshot_path(profile);
     let Some(parent) = target.parent() else {
         return false;
@@ -646,11 +758,70 @@ pub(crate) fn save(profile: &Path, state: &State, scope: &PreferenceScope) -> bo
             return false;
         }
     }
-    if temp.write_all(&bytes).is_err() || temp.flush().is_err() {
+    if temp.write_all(bytes).is_err() || temp.flush().is_err() {
         return false;
     }
-    drop(bytes);
     temp.persist(&target).is_ok()
+}
+
+/// Build, sanitize, cap, and atomically write `<profile>/.genmubot/app/snapshot.json`.
+/// Drops the snapshot struct and serialized bytes immediately before returning.
+pub(crate) fn save(profile: &Path, state: &State, scope: &PreferenceScope) -> bool {
+    if profile.as_os_str().is_empty() || has_account_left(profile) || !valid_scope(scope) {
+        return false;
+    }
+    let now = unix_now_secs();
+    if now == 0 {
+        return false;
+    }
+    let mut snapshot = build_snapshot(state, scope, now);
+    let saver = snapshot_saver();
+    {
+        let mut guard = saver
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        bump_generation(&mut guard, profile);
+        while guard.in_flight.as_ref().is_some_and(|(p, _)| p == profile) {
+            guard = saver
+                .cvar
+                .wait(guard)
+                .unwrap_or_else(|poison| poison.into_inner());
+        }
+    }
+    let Some(bytes) = encode_bounded(&mut snapshot) else {
+        return false;
+    };
+    drop(snapshot);
+    let ok = write_snapshot_bytes(profile, &bytes);
+    drop(bytes);
+    ok
+}
+
+/// Build the sanitized snapshot on the caller thread and offload JSON serialization,
+/// size-bounding, and atomic disk write to the coalescing background saver thread.
+#[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
+pub(crate) fn save_async(profile: &Path, state: &State, scope: &PreferenceScope) -> bool {
+    if profile.as_os_str().is_empty() || has_account_left(profile) || !valid_scope(scope) {
+        return false;
+    }
+    let now = unix_now_secs();
+    if now == 0 {
+        return false;
+    }
+    let snapshot = build_snapshot(state, scope, now);
+    let saver = snapshot_saver();
+    let mut guard = saver
+        .state
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let generation = bump_generation(&mut guard, profile);
+    guard
+        .pending
+        .push((profile.to_path_buf(), snapshot, generation));
+    ensure_saver_started(saver, &mut guard);
+    saver.cvar.notify_all();
+    true
 }
 
 /// Read and validate `<profile>/.genmubot/app/snapshot.json` directly from disk.
@@ -1040,6 +1211,31 @@ mod tests {
         assert!(
             load(dir.path(), &DenySnapshotHooks).is_none(),
             "when session hook denies startup snapshot, load must return None"
+        );
+    }
+
+    #[test]
+    fn save_async_coalesces_writes_and_flush_completes_before_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        prepare_profile(dir.path(), true);
+        let mut state = sample_state();
+        let scope = test_scope();
+
+        assert!(save_async(dir.path(), &state, &scope));
+        state.selected = Some("bot-2".into());
+        assert!(save_async(dir.path(), &state, &scope));
+        flush_profile(dir.path());
+
+        let loaded = load(dir.path(), &crate::hooks::NoopClientHooks)
+            .expect("flushed async snapshot must load");
+        assert_eq!(loaded.selected.as_deref(), Some("bot-2"));
+
+        assert!(save_async(dir.path(), &state, &scope));
+        clear(dir.path());
+        flush_profile(dir.path());
+        assert!(
+            !snapshot_path(dir.path()).exists(),
+            "clear must wait for/cancel in-flight async save without resurrecting file"
         );
     }
 }

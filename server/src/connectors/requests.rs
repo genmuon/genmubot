@@ -261,13 +261,18 @@ impl Hub {
     /// One message to the vendor's MCP server, over plain JSON or a one-shot event stream.
     async fn mcp_send(
         &self,
+        test_mode: bool,
         c: &Connector,
         token: &str,
         session: Option<&str>,
         message: Value,
     ) -> Result<(Value, Option<String>), String> {
         let mut builder = self
-            .http_post(self.base(c))
+            .http_for(
+                test_mode,
+                reqwest::Method::POST,
+                self.base_for(c, test_mode),
+            )
             .header("Accept", "application/json, text/event-stream")
             .json(&message);
         if !token.is_empty() {
@@ -367,10 +372,12 @@ impl Hub {
         params: Value,
     ) -> Result<Value, String> {
         let token = self.token(a, c).await?;
-        self.mcp_with_token(c, method, params, &token).await
+        self.mcp_with_token(self.allow_test(a), c, method, params, &token)
+            .await
     }
     async fn mcp_with_token(
         &self,
+        test_mode: bool,
         c: &Connector,
         method: &str,
         params: Value,
@@ -379,6 +386,7 @@ impl Hub {
         let hello = json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"genmubot","version":env!("CARGO_PKG_VERSION")}});
         let (_, session) = self
             .mcp_send(
+                test_mode,
                 c,
                 token,
                 None,
@@ -387,6 +395,7 @@ impl Hub {
             .await?;
         let session = session.as_deref();
         self.mcp_send(
+            test_mode,
             c,
             token,
             session,
@@ -395,6 +404,7 @@ impl Hub {
         .await?;
         let (mut reply, _) = self
             .mcp_send(
+                test_mode,
                 c,
                 token,
                 session,
@@ -439,7 +449,8 @@ impl Hub {
         let mut cursors = std::collections::HashSet::new();
         for page_index in 0..10 {
             let mut page = if bare {
-                self.mcp_with_token(c, "tools/list", params, "").await?
+                self.mcp_with_token(self.allow_test(a), c, "tools/list", params, "")
+                    .await?
             } else {
                 self.mcp(a, c, "tools/list", params).await?
             };
@@ -790,7 +801,15 @@ impl Hub {
         self.classify(request)?;
         let token = self.github_token_for_git(grant)?;
         let response = self
-            .rest_scoped(github, request, token, None, grant.installation, None)
+            .rest_scoped(
+                self.test_mode,
+                github,
+                request,
+                token,
+                None,
+                grant.installation,
+                None,
+            )
             .await?
             .ok_or("GitHub 安装已不可用，请重新连接团队 GitHub。")?;
         let reply = Reply::read(
@@ -854,8 +873,17 @@ impl Hub {
         {
             return Err("GitHub 连接已切换，请重试。".into());
         }
+        let test_mode = self.allow_test(a);
         let mut response = self
-            .rest_scoped(c, request, &token, timeout, installation, github_query)
+            .rest_scoped(
+                test_mode,
+                c,
+                request,
+                &token,
+                timeout,
+                installation,
+                github_query,
+            )
             .await?;
         // A 401 from the selected installation list or the actual request gets one refresh.
         let expected_token = (team_github || directory.is_some()).then_some(token.as_str());
@@ -866,7 +894,15 @@ impl Hub {
         {
             token = self.token_from(a, c, expected_token).await?;
             response = self
-                .rest_scoped(c, request, &token, timeout, installation, github_query)
+                .rest_scoped(
+                    test_mode,
+                    c,
+                    request,
+                    &token,
+                    timeout,
+                    installation,
+                    github_query,
+                )
                 .await?;
         }
         if response
@@ -897,8 +933,10 @@ impl Hub {
         Ok(reply)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn rest_scoped(
         &self,
+        test_mode: bool,
         c: &Connector,
         request: &Request,
         token: &str,
@@ -907,12 +945,18 @@ impl Hub {
         github_query: Option<GitHubQuery<'_>>,
     ) -> Result<Option<reqwest::Response>, String> {
         let Some(installation) = installation else {
-            return self.rest_once(c, request, token, timeout).await.map(Some);
+            return self
+                .rest_once(test_mode, c, request, token, timeout)
+                .await
+                .map(Some);
         };
         self.team_github_entry(token, installation)?;
         match (request.method.as_str(), request.path.as_str()) {
             ("GET" | "HEAD", "/user") => {
-                return self.rest_once(c, request, token, timeout).await.map(Some)
+                return self
+                    .rest_once(test_mode, c, request, token, timeout)
+                    .await
+                    .map(Some)
             }
             ("GET", "/user/repos") => {
                 let mut request = request.clone();
@@ -921,7 +965,10 @@ impl Hub {
                     .query
                     .retain(|key, _| matches!(key.as_str(), "page" | "per_page"));
                 request.body = None;
-                return self.rest_once(c, &request, token, timeout).await.map(Some);
+                return self
+                    .rest_once(test_mode, c, &request, token, timeout)
+                    .await
+                    .map(Some);
             }
             _ => {}
         }
@@ -947,7 +994,7 @@ impl Hub {
             }
             _ => {
                 let Some((names, _)) = self
-                    .team_github_repositories(c, token, installation, timeout)
+                    .team_github_repositories(test_mode, c, token, installation, timeout)
                     .await?
                 else {
                     return Ok(None);
@@ -963,7 +1010,9 @@ impl Hub {
             return Err("此仓库不在 GitHub 授权范围内。".into());
         }
         self.team_github_entry(token, installation)?;
-        self.rest_once(c, request, token, timeout).await.map(Some)
+        self.rest_once(test_mode, c, request, token, timeout)
+            .await
+            .map(Some)
     }
 
     fn team_github_entry(
@@ -1002,6 +1051,7 @@ impl Hub {
 
     async fn team_github_repositories(
         &self,
+        test_mode: bool,
         c: &Connector,
         token: &str,
         installation: u64,
@@ -1014,6 +1064,7 @@ impl Hub {
             let remaining = timeout.map(|limit| limit.saturating_sub(started.elapsed()));
             let Some(data) = self
                 .github_repository_page(
+                    test_mode,
                     c,
                     token,
                     format!("/user/installations/{installation}/repositories"),
@@ -1056,12 +1107,13 @@ impl Hub {
 
     async fn rest_once(
         &self,
+        test_mode: bool,
         c: &Connector,
         request: &Request,
         token: &str,
         timeout: Option<Duration>,
     ) -> Result<reqwest::Response, String> {
-        self.rest_request(c, request, token, timeout)?
+        self.rest_request(test_mode, c, request, token, timeout)?
             .send()
             .await
             .map_err(|_| "Connector request failed (network, TLS or timeout)".into())
@@ -1069,6 +1121,7 @@ impl Hub {
 
     fn rest_request(
         &self,
+        test_mode: bool,
         c: &Connector,
         request: &Request,
         token: &str,
@@ -1078,7 +1131,11 @@ impl Hub {
             .map_err(|_| "Unsupported HTTP method")?;
         let mut pairs = request.pairs()?;
         let mut builder = self
-            .http(method, format!("{}{}", self.base(c), request.path))
+            .http_for(
+                test_mode,
+                method,
+                format!("{}{}", self.base_for(c, test_mode), request.path),
+            )
             .header("Accept", "application/json");
         if c.id == "google_ads" && request.query.contains_key("login_customer_id") {
             let id = request.query["login_customer_id"]
@@ -1161,8 +1218,10 @@ impl Hub {
     /// GitHub returns full repository metadata even when the picker only needs names.
     /// Request compression just for these pages and cap both the wire and decoded bytes.
     /// Only a 401 returns None so callers can refresh the grant once.
+    #[allow(clippy::too_many_arguments)]
     async fn github_repository_page(
         &self,
+        test_mode: bool,
         c: &Connector,
         token: &str,
         path: String,
@@ -1183,7 +1242,7 @@ impl Hub {
             body: None,
         };
         let response = self
-            .rest_request(c, &request, token, timeout)?
+            .rest_request(test_mode, c, &request, token, timeout)?
             .header(reqwest::header::ACCEPT_ENCODING, "gzip")
             .send()
             .await
@@ -1275,18 +1334,19 @@ impl Hub {
         a: &crate::App,
         grant: &mut GitHubGrant,
     ) -> Result<(Vec<String>, bool), String> {
+        let test_mode = self.allow_test(a);
         let timeout = Some(PROJECT_UPDATES_TIMEOUT);
         let c = self.connector("github")?;
         let token = &mut grant.token;
         if let Some(installation) = grant.installation {
             let mut answer = self
-                .team_github_repositories(c, token, installation, timeout)
+                .team_github_repositories(test_mode, c, token, installation, timeout)
                 .await?;
             if answer.is_none() && self.expire(c, Some(token)) {
                 *token = self.token_from(a, c, Some(token)).await?;
                 self.team_github_entry(token, installation)?;
                 answer = self
-                    .team_github_repositories(c, token, installation, timeout)
+                    .team_github_repositories(test_mode, c, token, installation, timeout)
                     .await?;
             }
             let expected = self.team_github_entry(token, installation)?;
@@ -1297,6 +1357,7 @@ impl Hub {
         }
         let mut found = self
             .github_repository_page(
+                test_mode,
                 c,
                 token,
                 "/user/installations".into(),
@@ -1309,6 +1370,7 @@ impl Hub {
             *token = self.token_from(a, c, Some(token)).await?;
             found = self
                 .github_repository_page(
+                    test_mode,
                     c,
                     token,
                     "/user/installations".into(),
@@ -1329,6 +1391,7 @@ impl Hub {
         let pages = futures_util::future::join_all(installs.iter().map(|install| async move {
             let id = install["id"].as_u64().filter(|&id| id > 0)?;
             self.github_repository_page(
+                test_mode,
                 c,
                 token,
                 format!("/user/installations/{id}/repositories"),

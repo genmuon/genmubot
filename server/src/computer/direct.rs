@@ -993,7 +993,7 @@ async fn socket() -> Result<(tokio::net::UdpSocket, Vec<SocketAddr>), String> {
     let (socket, dual_stack) = bind_udp_socket().await?;
     let port = socket.local_addr().map_err(failed)?.port();
     let local = local_candidates(port, dual_stack.then_some(port));
-    let extra = if cfg!(any(test, feature = "test-support")) {
+    let extra = if cfg!(test) {
         vec![SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port)]
     } else {
         stun(&socket, dual_stack).await

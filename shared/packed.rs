@@ -6,21 +6,56 @@ use std::{
     path::Path,
 };
 
-/// For build.rs: `file` deflated into OUT_DIR under its own name, again whenever it changes.
-pub fn pack(file: impl AsRef<Path>) {
-    let file = file.as_ref();
-    println!("cargo:rerun-if-changed={}", file.display());
-    let out = Path::new(&env::var_os("OUT_DIR").unwrap()).join(file.file_name().unwrap());
-    let level = if matches!(env::var("PROFILE").as_deref(), Ok("release" | "setup")) {
+/// For build.rs: `raw` deflated into `OUT_DIR/<name>` whenever it changes.
+pub fn pack_bytes(name: &str, raw: &[u8]) {
+    let out = Path::new(&env::var_os("OUT_DIR").unwrap()).join(name);
+    let level = if matches!(
+        env::var("PROFILE").as_deref(),
+        Ok("release" | "setup" | "dist")
+    ) {
         flate2::Compression::best()
     } else {
         flate2::Compression::fast()
     };
     let mut packed = flate2::write::DeflateEncoder::new(Vec::new(), level);
-    packed.write_all(&fs::read(file).unwrap()).unwrap();
+    packed.write_all(raw).unwrap();
     let bytes = packed.finish().unwrap();
     if fs::read(&out).ok().as_deref() != Some(bytes.as_slice()) {
         fs::write(out, bytes).unwrap();
+    }
+}
+
+/// For build.rs: `file` deflated into OUT_DIR under its own name, again whenever it changes.
+pub fn pack(file: impl AsRef<Path>) {
+    let file = file.as_ref();
+    println!("cargo:rerun-if-changed={}", file.display());
+    let name = file.file_name().unwrap().to_str().unwrap();
+    pack_bytes(name, &fs::read(file).unwrap());
+}
+
+/// For build.rs: deflates `file` into `OUT_DIR`, skipping re-compression when the cached output
+/// is already newer than both the source file and `build.rs` for the same build profile.
+pub fn pack_cached(file: impl AsRef<Path>) {
+    let src = file.as_ref();
+    println!("cargo:rerun-if-changed={}", src.display());
+    let out_dir = Path::new(&env::var_os("OUT_DIR").unwrap()).to_path_buf();
+    let name = src.file_name().unwrap().to_string_lossy();
+    let out = out_dir.join(name.as_ref());
+    let stamp = out_dir.join(format!("{name}.profile"));
+    let profile = env::var("PROFILE").unwrap_or_default();
+    let fresh = fs::read_to_string(&stamp).ok().as_deref() == Some(profile.as_str())
+        && (|| -> Option<bool> {
+            let out_mtime = fs::metadata(&out).ok()?.modified().ok()?;
+            let src_mtime = fs::metadata(src).ok()?.modified().ok()?;
+            let build_mtime = fs::metadata("build.rs").ok()?.modified().ok()?;
+            Some(out_mtime >= src_mtime && out_mtime >= build_mtime)
+        })()
+        .unwrap_or(false);
+    if !fresh {
+        pack(src);
+        if fs::read(&stamp).ok().as_deref() != Some(profile.as_bytes()) {
+            fs::write(&stamp, profile.as_bytes()).unwrap();
+        }
     }
 }
 

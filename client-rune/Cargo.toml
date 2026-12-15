@@ -144,6 +144,30 @@ debug = false
 strip = true
 lto = "thin"
 
+[profile.dist]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+strip = true
+
+[profile.dist.package.rquickjs-sys]
+opt-level = 3
+
+[profile.dist.package.flate2]
+opt-level = 3
+
+[profile.dist.package.zune-jpeg]
+opt-level = 3
+
+[profile.dist.package.png]
+opt-level = 3
+
+[profile.dist.package.tiny-skia]
+opt-level = 3
+
+[profile.dist.package.resvg]
+opt-level = 3
+
 # GenmubotSetup ships uncompressed in front of the NSIS installer, so it is built for size.
 [profile.setup]
 inherits = "release"

@@ -112,6 +112,9 @@ impl Material {
 
     fn tint(self, image: &mut image::RgbaImage, color: [f32; 3]) {
         for pixel in image.pixels_mut() {
+            if pixel.0 == [0, 0, 0, 0] {
+                continue;
+            }
             let [r, g, b, a] = pixel.0.map(|v| f32::from(v) / 255.0);
             let c = [r, g, b];
             let (rgb, a): ([f32; 3], f32) = match self {
@@ -149,6 +152,12 @@ fn smooth(from: f32, to: f32, value: f32) -> f32 {
 
 /// `top` laid over `below`, both straight alpha.
 fn over(below: [u8; 4], top: [u8; 4]) -> [u8; 4] {
+    if top[3] == 0 {
+        return below;
+    }
+    if top[3] == 255 || below[3] == 0 {
+        return top;
+    }
     let ta = f32::from(top[3]) / 255.0;
     let ba = f32::from(below[3]) / 255.0;
     let a = ta + ba * (1.0 - ta);

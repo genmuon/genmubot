@@ -967,14 +967,10 @@ pub fn replying(c: &Connection, bot: &str, from: &str) -> rusqlite::Result<bool>
     )
 }
 /// The first wait for a chat that takes no more just now; each one after is twice as long.
-pub const BUSY: Duration = Duration::from_millis(if cfg!(any(test, feature = "test-support")) {
-    10
-} else {
-    1000
-});
+pub const BUSY: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 1000 });
 const RETRY_MIN: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(60);
-#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 pub const RETRY_TEST_CAP: Duration = Duration::from_millis(10);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1048,7 +1044,7 @@ where
             Ok(sent) => return Ok(sent),
             Err(err) if err.status == 429 && retries < 4 => {
                 let delay = retry_delay(wait, err.retry_after);
-                #[cfg(any(test, feature = "test-support"))]
+                #[cfg(test)]
                 let delay = delay.min(RETRY_TEST_CAP);
                 tokio::time::sleep(delay).await;
                 wait *= 2;

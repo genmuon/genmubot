@@ -5,9 +5,6 @@ edition = "2021"
 rust-version = "1.98"
 license = "AGPL-3.0-only"
 
-[features]
-test-support = []
-
 [lib]
 name = "genmubot_server"
 path = "src/lib.rs"

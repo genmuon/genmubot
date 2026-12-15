@@ -157,37 +157,91 @@ fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
     })
 }
 
+fn store_lock(store: &Path) -> Option<std::fs::File> {
+    std::fs::create_dir_all(store).ok()?;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(store.join(".lock"))
+        .ok()
+        .and_then(|file| file.lock().ok().map(|()| file))
+}
+
+fn write_object_atomic(
+    store: &Path,
+    hash: &str,
+    bytes: &[u8],
+    created_shards: &mut std::collections::HashSet<String>,
+) -> std::io::Result<()> {
+    let shard = &hash[..2];
+    let shard_dir = store.join("objects").join(shard);
+    if !created_shards.contains(shard) {
+        std::fs::create_dir_all(&shard_dir)?;
+        created_shards.insert(shard.to_owned());
+    }
+    let path = shard_dir.join(hash);
+    if path.exists() {
+        let _ = std::fs::File::options()
+            .append(true)
+            .open(&path)
+            .and_then(|file| file.set_modified(SystemTime::now()));
+        return Ok(());
+    }
+    let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, &path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
 /// The workspace now. `None` when it is past the limits or cannot be read.
 /// An oversized workspace keeps its previous snapshot under the usual retention policy.
 pub fn take(store: &Path, root: &Path) -> Option<Snapshot> {
-    take_with_read_dir(store, root, |dir| std::fs::read_dir(dir))
+    take_with_read_dir(store, root, true, |dir| std::fs::read_dir(dir))
+}
+
+/// Captures a workspace snapshot without running synchronous retention [`sweep`] inline.
+pub fn take_without_sweep(store: &Path, root: &Path) -> Option<Snapshot> {
+    take_with_read_dir(store, root, false, |dir| std::fs::read_dir(dir))
 }
 
 fn take_with_read_dir<I>(
     store: &Path,
     root: &Path,
+    run_sweep: bool,
     read_dir: impl Fn(&Path) -> std::io::Result<I>,
 ) -> Option<Snapshot>
 where
     I: IntoIterator<Item = std::io::Result<std::fs::DirEntry>>,
 {
+    let _guard = store_lock(store);
     let manifest = store.join("manifest.json");
-    let last: Snapshot = std::fs::read(&manifest)
-        .ok()
+    let manifest_bytes = std::fs::read(&manifest).ok();
+    let has_manifest = manifest_bytes.is_some();
+    let last: Snapshot = manifest_bytes
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
-    let snapshot = scan_workspace(store, root, &last, read_dir, None)?;
-    write_atomic(&manifest, &serde_json::to_vec(&snapshot).ok()?, 0).ok()?;
-    sweep(store, &snapshot);
+    let snapshot = scan_workspace(store, root, &last, run_sweep, read_dir, None)?;
+    if !has_manifest
+        || snapshot.files != last.files
+        || snapshot.skipped != last.skipped
+        || snapshot.closed != last.closed
+    {
+        write_atomic(&manifest, &serde_json::to_vec(&snapshot).ok()?, 0).ok()?;
+    }
+    if run_sweep {
+        sweep_locked(store, &snapshot);
+    }
     Some(snapshot)
 }
 
 /// A live comparison keeps changed bytes in memory and never writes or sweeps the store.
-/// Saved checkpoints also need to replace missing objects even when mtimes match.
 fn scan_workspace<I>(
     store: &Path,
     root: &Path,
     last: &Snapshot,
+    run_sweep: bool,
     read_dir: impl Fn(&Path) -> std::io::Result<I>,
     mut changed_bytes: Option<&mut BTreeMap<String, Vec<u8>>>,
 ) -> Option<Snapshot>
@@ -260,13 +314,15 @@ where
             total += meta.len();
             found.push((key, path, meta));
             if total > MAX_TOTAL || found.len() > MAX_FILES {
-                if changed_bytes.is_none() {
-                    sweep(store, last);
+                if changed_bytes.is_none() && run_sweep {
+                    sweep_locked(store, last);
                 }
                 return None;
             }
         }
     }
+    let mut created_shards = std::collections::HashSet::new();
+    let mut written_hashes = std::collections::HashSet::new();
     let mut files = BTreeMap::new();
     for (key, path, meta) in found {
         let modified = meta
@@ -292,11 +348,8 @@ where
                     if last.files.get(&key).is_none_or(|kept| kept.hash != hash) {
                         changes.insert(key.clone(), bytes);
                     }
-                } else {
-                    let path = object(store, &hash);
-                    if !path.exists() {
-                        write_atomic(&path, &bytes, 0).ok()?;
-                    }
+                } else if written_hashes.insert(hash.clone()) {
+                    write_object_atomic(store, &hash, &bytes, &mut created_shards).ok()?;
                 }
                 hash
             }
@@ -331,6 +384,11 @@ fn relative(root: &Path, path: &Path) -> Option<String> {
 
 /// Once a day: drop contents older than [`KEEP`] that no current file has.
 fn sweep(store: &Path, now: &Snapshot) {
+    let _guard = store_lock(store);
+    sweep_locked(store, now);
+}
+
+fn sweep_locked(store: &Path, now: &Snapshot) {
     let marker = store.join("swept");
     let fresh = |path: &Path, age: Duration| {
         std::fs::metadata(path)
@@ -341,7 +399,16 @@ fn sweep(store: &Path, now: &Snapshot) {
         return;
     }
     let _ = std::fs::write(&marker, b"");
-    let live: BTreeSet<&str> = now.files.values().map(|kept| kept.hash.as_str()).collect();
+    let latest: Snapshot = std::fs::read(store.join("manifest.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    let live: BTreeSet<&str> = now
+        .files
+        .values()
+        .chain(latest.files.values())
+        .map(|kept| kept.hash.as_str())
+        .collect();
     let Ok(shards) = std::fs::read_dir(store.join("objects")) else {
         return;
     };
@@ -1497,25 +1564,42 @@ async fn reapply_inner(
     }))
 }
 
-/// [`take`] off the async runtime.
+/// [`take_without_sweep`] off the async runtime, deferring retention [`sweep`] to a background task.
 pub async fn take_async(store: PathBuf, root: PathBuf) -> Option<Snapshot> {
-    tokio::task::spawn_blocking(move || take(&store, &root))
+    let sweep_store = store.clone();
+    let snapshot = tokio::task::spawn_blocking(move || take_without_sweep(&store, &root))
         .await
         .ok()
-        .flatten()
+        .flatten();
+    if let Some(ref snap) = snapshot {
+        sweep_async(sweep_store, snap.clone());
+    }
+    snapshot
+}
+
+/// Runs retention [`sweep`] in the background if the 24h marker is missing or stale.
+pub fn sweep_async(store: PathBuf, now: Snapshot) {
+    tokio::task::spawn_blocking(move || sweep(&store, &now));
 }
 
 /// A private team workspace can be created by the sandbox after the first baseline is taken.
 /// Only an absent directory has an empty baseline. An inaccessible one has no report.
 pub async fn team_baseline(store: PathBuf, root: PathBuf) -> Option<Snapshot> {
-    tokio::task::spawn_blocking(move || match root.symlink_metadata() {
+    let sweep_store = store.clone();
+    let snapshot = tokio::task::spawn_blocking(move || match root.symlink_metadata() {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(Snapshot::default()),
-        Ok(metadata) if metadata.is_dir() => take(&store, &root),
+        Ok(metadata) if metadata.is_dir() => take_without_sweep(&store, &root),
         _ => None,
     })
     .await
     .ok()
-    .flatten()
+    .flatten();
+    if let Some(ref snap) = snapshot {
+        if !snap.files.is_empty() {
+            sweep_async(sweep_store, snap.clone());
+        }
+    }
+    snapshot
 }
 
 /// The original task can show changes on either node. A report is evidence only and carries no
@@ -1526,14 +1610,17 @@ pub async fn team_report(
     before: Snapshot,
     redact: Vec<String>,
 ) -> Option<Value> {
-    tokio::task::spawn_blocking(move || {
-        let after = take(&store, &root)?;
+    let sweep_store = store.clone();
+    let (report, after) = tokio::task::spawn_blocking(move || {
+        let after = take_without_sweep(&store, &root)?;
         let report = changes(&store, &root, &before, &after, &redact)?;
-        team_evidence(&report)
+        Some((team_evidence(&report)?, after))
     })
     .await
     .ok()
-    .flatten()
+    .flatten()?;
+    sweep_async(sweep_store, after);
+    Some(report)
 }
 
 /// Use the same projection on the server when it receives the report from a Mac.
@@ -1617,6 +1704,7 @@ fn live_changes(store: &Path, root: &Path, before: &Snapshot) -> Option<Option<V
         store,
         root,
         before,
+        false,
         |dir| std::fs::read_dir(dir),
         Some(&mut changed_bytes),
     )?;
@@ -1712,6 +1800,91 @@ impl Drop for Watch {
     }
 }
 
+/// Captures the turn baseline concurrently with turn launch, then watches live changes until
+/// [`PendingWatch::finish`] is awaited.
+pub struct PendingWatch {
+    task: String,
+    active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    looking: Option<tokio::task::JoinHandle<Option<Snapshot>>>,
+}
+
+pub fn watch_after_baseline(
+    task: &str,
+    store: PathBuf,
+    root: PathBuf,
+    every: Duration,
+) -> PendingWatch {
+    let (stop, mut stopped) = tokio::sync::oneshot::channel();
+    let id = task.to_owned();
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let still_active = active.clone();
+    let looking = tokio::spawn(async move {
+        let before = take_async(store.clone(), root.clone()).await?;
+        let before_arc = std::sync::Arc::new(before.clone());
+        let mut wait = every;
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut stopped => break,
+                _ = tokio::time::sleep(wait) => {}
+            }
+            if !still_active.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            let (store, root, before_ref) = (store.clone(), root.clone(), before_arc.clone());
+            let started = Instant::now();
+            let found =
+                tokio::task::spawn_blocking(move || live_changes(&store, &root, &before_ref)).await;
+            wait = every.max(started.elapsed() * 10);
+            let Ok(Some(found)) = found else { continue };
+            let mut live = LIVE.lock().unwrap();
+            if !still_active.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            match found {
+                Some(files) => {
+                    live.insert(id.clone(), files);
+                }
+                None => {
+                    live.remove(&id);
+                }
+            }
+        }
+        Some(before)
+    });
+    PendingWatch {
+        task: task.to_owned(),
+        active,
+        stop: Some(stop),
+        looking: Some(looking),
+    }
+}
+
+impl PendingWatch {
+    /// Signals watch loop to stop and awaits the baseline snapshot (without aborting baseline I/O).
+    pub async fn finish(&mut self) -> Option<Snapshot> {
+        self.stop.take();
+        if let Some(looking) = self.looking.take() {
+            looking.await.ok().flatten()
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for PendingWatch {
+    fn drop(&mut self) {
+        if let Some(looking) = &self.looking {
+            looking.abort();
+        }
+        let mut live = LIVE.lock().unwrap();
+        self.active
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        live.remove(&self.task);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(target_os = "linux")]
@@ -1727,7 +1900,7 @@ mod tests {
         std::fs::write(subdir.join("a.txt"), "inside").unwrap();
         std::fs::write(outside.join("a.txt"), "outside").unwrap();
         workspace_fs::with_shared_fs(|| {
-            let snapshot = take_with_read_dir(&store, &root, |opened| {
+            let snapshot = take_with_read_dir(&store, &root, true, |opened| {
                 let entries = std::fs::read_dir(opened)?.collect::<Vec<_>>();
                 if entries
                     .iter()
@@ -2148,9 +2321,10 @@ mod tests {
         std::fs::write(&first, "first\n").unwrap();
         std::fs::write(&failed, "already here\n").unwrap();
 
-        let before =
-            take_with_read_dir(&store, root, |dir| read_dir_with_failed_entry(dir, &failed))
-                .unwrap();
+        let before = take_with_read_dir(&store, root, true, |dir| {
+            read_dir_with_failed_entry(dir, &failed)
+        })
+        .unwrap();
         assert_eq!(before.closed, BTreeSet::from(["inside/".to_owned()]));
         assert!(before.files.is_empty());
 
@@ -2181,14 +2355,15 @@ mod tests {
         let previous = std::fs::read(&manifest).unwrap();
         std::fs::write(&first, "different content\n").unwrap();
 
-        let snapshot =
-            take_with_read_dir(&store, root, |dir| read_dir_with_failed_entry(dir, &failed));
+        let snapshot = take_with_read_dir(&store, root, true, |dir| {
+            read_dir_with_failed_entry(dir, &failed)
+        });
         assert_eq!(snapshot, None);
         assert_eq!(std::fs::read(manifest).unwrap(), previous);
     }
 
     fn take_with_unreadable_directory(store: &Path, root: &Path, unreadable: &Path) -> Snapshot {
-        take_with_read_dir(store, root, |dir| {
+        take_with_read_dir(store, root, true, |dir| {
             if dir == unreadable {
                 Err(std::io::ErrorKind::PermissionDenied.into())
             } else {
@@ -2796,5 +2971,168 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         assert_eq!(std::fs::read_to_string(root.join("a.rs")).unwrap(), "v1\n");
         assert!(a.projects.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn concurrent_baseline_watch_completes_before_finish_and_preserves_revert() {
+        let data = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let root = work.path().to_path_buf();
+        for i in 0..20 {
+            std::fs::write(root.join(format!("f{i}.txt")), format!("base-{i}\n")).unwrap();
+        }
+        let store = store(data.path(), &root);
+
+        // Start baseline + watch concurrently without blocking on initial take_async.
+        let mut watching = watch_after_baseline(
+            "concurrent-task",
+            store.clone(),
+            root.clone(),
+            Duration::from_millis(5),
+        );
+
+        // Wait until the baseline manifest exists, then edit a file to exercise live watch + finish.
+        let manifest = store.join("manifest.json");
+        let until = Instant::now() + Duration::from_secs(5);
+        while !manifest.exists() {
+            assert!(Instant::now() < until, "baseline did not materialize");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        std::fs::write(root.join("f0.txt"), "edited-0\n").unwrap();
+        while live("concurrent-task").is_none() {
+            assert!(Instant::now() < until, "live watch did not detect edit");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let before = watching.finish().await.expect("baseline snapshot returned");
+        drop(watching);
+        assert!(live("concurrent-task").is_none());
+
+        let after = take_without_sweep(&store, &root).unwrap();
+        let shown = changes(&store, &root, &before, &after, &[]).unwrap();
+        let files = shown["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0]["path"], "f0.txt");
+        let (done, left) = revert(&store, &root, &shown);
+        assert_eq!(done, ["f0.txt"]);
+        assert!(left.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(root.join("f0.txt")).unwrap(),
+            "base-0\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn watch_after_baseline_immediate_finish_does_not_drop_baseline() {
+        let data = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let root = work.path().to_path_buf();
+        std::fs::write(root.join("one.txt"), "hello\n").unwrap();
+        let store = store(data.path(), &root);
+
+        let mut watching = watch_after_baseline(
+            "fast-turn",
+            store.clone(),
+            root.clone(),
+            Duration::from_secs(3),
+        );
+        // Immediately finish before the watch interval fires: baseline must still complete cleanly.
+        let before = watching
+            .finish()
+            .await
+            .expect("baseline must finish cleanly even when stopped immediately");
+        assert!(before.files.contains_key("one.txt"));
+        assert!(store.join("manifest.json").exists());
+    }
+
+    #[test]
+    fn take_replaces_missing_object_blob_even_when_size_and_mtime_match() {
+        let data = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let root = work.path();
+        std::fs::write(root.join("a.txt"), "original-a\n").unwrap();
+        std::fs::write(root.join("b.txt"), "original-b\n").unwrap();
+        let store = store(data.path(), root);
+
+        let first = take(&store, root).unwrap();
+        let obj_a = object(&store, &first.files["a.txt"].hash);
+        assert!(obj_a.exists());
+
+        // Delete a single object blob while keeping store/objects/ and b.txt's object intact.
+        std::fs::remove_file(&obj_a).unwrap();
+        assert!(!obj_a.exists());
+
+        // Taking a checkpoint with unchanged (size, mtime) must detect and restore the missing blob.
+        let before = take(&store, root).unwrap();
+        assert!(
+            obj_a.exists(),
+            "checkpoints::take must restore a missing object blob even when (size, mtime) match"
+        );
+
+        std::fs::write(root.join("a.txt"), "edited-a\n").unwrap();
+        let after = take(&store, root).unwrap();
+        let shown = changes(&store, root, &before, &after, &[]).unwrap();
+        let (done, left) = revert(&store, root, &shown);
+        assert_eq!(done, ["a.txt"]);
+        assert!(left.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "original-a\n"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sweep_async_refreshes_and_preserves_reused_expired_objects_with_concurrent_take() {
+        let data = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let root = work.path();
+        let store = store(data.path(), root);
+
+        std::fs::write(root.join("file.txt"), "base-v0\n").unwrap();
+        let snap_v0 = take_without_sweep(&store, root).unwrap();
+
+        let reused_bytes = b"reused-old-content\n";
+        let reused_hash = hex(&Sha256::digest(reused_bytes));
+        let reused_obj = object(&store, &reused_hash);
+        write_atomic(&reused_obj, reused_bytes, 0).unwrap();
+        let long_ago = SystemTime::now() - KEEP - Duration::from_secs(3600);
+        std::fs::File::options()
+            .append(true)
+            .open(&reused_obj)
+            .unwrap()
+            .set_modified(long_ago)
+            .unwrap();
+
+        // Write reused content into workspace and take_without_sweep concurrently with sweep(snap_v0)
+        // as sweep_async does.
+        std::fs::write(root.join("file.txt"), reused_bytes).unwrap();
+        let take_store = store.clone();
+        let take_root = root.to_path_buf();
+        let sweep_store = store.clone();
+        let (take_res, sweep_res) = tokio::join!(
+            tokio::task::spawn_blocking(move || take_without_sweep(&take_store, &take_root)),
+            tokio::task::spawn_blocking(move || sweep(&sweep_store, &snap_v0)),
+        );
+        sweep_res.unwrap();
+        let after = take_res.unwrap().expect("take_without_sweep");
+
+        // Even a subsequent sweep against an empty snapshot cannot drop manifest.json live blobs.
+        let _ = std::fs::remove_file(store.join("swept"));
+        sweep(&store, &Snapshot::default());
+
+        assert_eq!(after.files["file.txt"].hash, reused_hash);
+        assert!(
+            reused_obj.exists(),
+            "reused >30d object blob must not be swept away when referenced by manifest or concurrent take"
+        );
+        let obj_mtime = std::fs::metadata(&reused_obj).unwrap().modified().unwrap();
+        assert!(
+            SystemTime::now()
+                .duration_since(obj_mtime)
+                .unwrap_or_default()
+                < KEEP,
+            "write_object_atomic hit must refresh object mtime"
+        );
     }
 }

@@ -103,7 +103,7 @@ type SshAccessByTarget = BTreeMap<Uuid, BTreeMap<String, SshGrant>>;
 
 #[cfg(unix)]
 pub struct SshKeyTarget<'a> {
-    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
     pub key_id: &'a str,
     pub key_title: &'a str,
     pub id: Uuid,
@@ -507,7 +507,67 @@ pub fn path_is_personal(path: &str) -> bool {
 
 type Items = BTreeMap<String, BTreeMap<String, Item>>;
 
-/// Open and modify the store while holding its workbench or entry database lock.
+fn vault_lock(base: &FsPath) -> Option<fs::File> {
+    let lock_path = base.with_extension("lock");
+    if let Some(parent) = lock_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .ok()
+        .and_then(|file| file.lock().ok().map(|()| file))
+}
+
+struct CardCandidate {
+    key: String,
+    bot: String,
+    project: String,
+    name: String,
+}
+
+fn query_card_candidates(
+    db: &rusqlite::Connection,
+    bots: &std::collections::BTreeSet<String>,
+    only_bot: Option<&str>,
+) -> Result<Vec<CardCandidate>, ApiError> {
+    if bots.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut query = db.prepare(
+        "SELECT action.id,action.bot_id,context.project,
+                json_extract(action.request,'$.body.questions[0].secret')
+         FROM connector_actions action JOIN task_context context ON context.task_id=action.task_id
+         WHERE action.connector=?1 AND action.status='answered'
+           AND json_type(action.request,'$.body.questions[0].secret')='text'
+           AND (?2 IS NULL OR action.bot_id=?2) ORDER BY action.rowid DESC",
+    )?;
+    let mut rows = query.query(rusqlite::params![crate::approvals::QUESTION, only_bot])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let Ok(key) = id(&row.get::<_, String>(0)?) else {
+            continue;
+        };
+        let bot: String = row.get(1)?;
+        let project: String = row.get(2)?;
+        let name: String = row.get(3)?;
+        if project.is_empty() || !bots.contains(&bot) || !valid_key_name(&name) {
+            continue;
+        }
+        out.push(CardCandidate {
+            key,
+            bot,
+            project,
+            name,
+        });
+    }
+    Ok(out)
+}
+
+/// Open and modify the store while holding its vault lock (never holding `a.db()` across disk I/O
+/// except when called from an existing DB write transaction such as `save_key_for_bot`).
 pub struct Vault {
     base: PathBuf,
     domain: &'static str,
@@ -735,16 +795,11 @@ impl Vault {
     #[cfg(unix)]
     pub fn ssh_targets<'a>(&'a self, bot: &'a str) -> impl Iterator<Item = SshKeyTarget<'a>> + 'a {
         self.items.get(bot).into_iter().flat_map(move |items| {
-            #[cfg(any(test, feature = "test-support"))]
-            let entries = items.iter();
-            #[cfg(not(any(test, feature = "test-support")))]
-            let entries = items.values().map(|item| ((), item));
-            entries.flat_map(move |(_key_id, item)| {
+            items.iter().flat_map(move |(key_id, item)| {
                 item.deployments().iter().filter_map(move |deployment| {
                     let id = *item.ssh_grants.get(&deployment.name)?;
                     Some(SshKeyTarget {
-                        #[cfg(any(test, feature = "test-support"))]
-                        key_id: _key_id,
+                        key_id,
                         key_title: &item.title,
                         id,
                         deployment,
@@ -941,6 +996,17 @@ impl Vault {
         Ok(())
     }
 
+    fn has_pending_card_candidates(&self, account: &str, candidates: &[CardCandidate]) -> bool {
+        candidates.iter().any(|candidate| {
+            let scope = bot_scope(account, &candidate.bot);
+            self.item(&scope, &candidate.key)
+                .or_else(|| self.item(account, &candidate.key))
+                .is_some_and(|item| {
+                    item.kind == Kind::Key && item.title == candidate.name && item.value.is_some()
+                })
+        })
+    }
+
     /// Only a historical answered card can link an account item to a specific workspace copy.
     fn consolidate_card_keys(
         &mut self,
@@ -960,33 +1026,25 @@ impl Vault {
         {
             return Ok(());
         }
-        let mut query = db.prepare(
-            "SELECT action.id,action.bot_id,context.project,
-                    json_extract(action.request,'$.body.questions[0].secret')
-             FROM connector_actions action JOIN task_context context ON context.task_id=action.task_id
-             WHERE action.connector=?1 AND action.status='answered'
-               AND json_type(action.request,'$.body.questions[0].secret')='text'
-               AND (?2 IS NULL OR action.bot_id=?2) ORDER BY action.rowid DESC",
-        )?;
-        let mut rows = query.query(rusqlite::params![crate::approvals::QUESTION, only_bot])?;
+        let candidates = query_card_candidates(db, &bots, only_bot)?;
+        self.consolidate_card_candidates(a, account, &candidates)
+    }
+
+    fn consolidate_card_candidates(
+        &mut self,
+        a: &App,
+        account: &str,
+        candidates: &[CardCandidate],
+    ) -> Result<(), ApiError> {
         let mut changed = false;
         let mut copies = Vec::new();
-        while let Some(row) = rows.next()? {
-            let Ok(key) = id(&row.get::<_, String>(0)?) else {
-                continue;
-            };
-            let bot: String = row.get(1)?;
-            let project: String = row.get(2)?;
-            let name: String = row.get(3)?;
-            if project.is_empty() || !bots.contains(&bot) || !valid_key_name(&name) {
-                continue;
-            }
-            let scope = bot_scope(account, &bot);
-            let already_bound = self.item(&scope, &key).is_some();
+        for candidate in candidates {
+            let scope = bot_scope(account, &candidate.bot);
+            let already_bound = self.item(&scope, &candidate.key).is_some();
             let Some(item) = self
-                .item(&scope, &key)
-                .or_else(|| self.item(account, &key))
-                .filter(|item| item.kind == Kind::Key && item.title == name)
+                .item(&scope, &candidate.key)
+                .or_else(|| self.item(account, &candidate.key))
+                .filter(|item| item.kind == Kind::Key && item.title == candidate.name)
                 .cloned()
             else {
                 continue;
@@ -995,33 +1053,37 @@ impl Vault {
                 continue;
             };
             if a.hooks.policy().in_team(a)
-                && FsPath::new(&project).try_exists().unwrap_or(true)
+                && FsPath::new(&candidate.project).try_exists().unwrap_or(true)
                 && a.hooks
                     .execution()
-                    .bot_of(a, FsPath::new(&project))
+                    .bot_of(a, FsPath::new(&candidate.project))
                     .ok()
                     .as_ref()
-                    != Some(&bot)
+                    != Some(&candidate.bot)
             {
                 return Err(bad("无法核对工作目录里的旧密钥"));
             }
-            if !crate::upgrade::has_matching_value(&project, &name, value)
+            if !crate::upgrade::has_matching_value(&candidate.project, &candidate.name, value)
                 .map_err(|_| bad("无法核对工作目录里的旧密钥"))?
             {
                 continue;
             }
             if !already_bound {
-                if self.check_key_name(&scope, &key, &item).is_err() {
+                if self.check_key_name(&scope, &candidate.key, &item).is_err() {
                     continue;
                 }
-                self.items.get_mut(account).unwrap().remove(&key);
+                self.items.get_mut(account).unwrap().remove(&candidate.key);
                 self.items
                     .entry(scope)
                     .or_default()
-                    .insert(key, item.clone());
+                    .insert(candidate.key.clone(), item.clone());
                 changed = true;
             }
-            copies.push((project, name, value.to_owned()));
+            copies.push((
+                candidate.project.clone(),
+                candidate.name.clone(),
+                value.to_owned(),
+            ));
         }
         // If interrupted, the same card and its now-bound value still identify the copy.
         if changed {
@@ -1119,17 +1181,20 @@ pub fn save_key_for_bot(
     }
     require_personal_bot(c, bot)?;
     let scope = bot_scope(owner, bot);
+    let _guard = vault_lock(&personal_path(&a.data_dir()));
     let mut vault = store(a)?;
     vault.consolidate_card_keys(a, c, owner, Some(bot))?;
     let id = id(raw_id)?;
     let item = Item::secret(title, value);
     vault.check_key_name(&scope, &id, &item)?;
     let inserted = vault.insert_card_key(&scope, &id, item, |_| Ok(()))?;
+    drop(_guard);
     a.warm_pool.evict_all();
     Ok(inserted)
 }
 
 pub fn remove_saved_key(a: &App, owner: &str, bot: &str, raw_id: &str) -> Result<(), ApiError> {
+    let _guard = vault_lock(&personal_path(&a.data_dir()));
     store(a)?.remove(&bot_scope(owner, bot), &id(raw_id)?)
 }
 
@@ -1153,16 +1218,28 @@ pub fn bot_keys(a: &App, bot: &str, task: &str) -> Result<BTreeMap<String, Strin
     if !a.hooks.policy().in_team(a) && owner.starts_with("team:") {
         return Ok(BTreeMap::new());
     }
-    let db = a.db();
-    if crate::task_bot(&db, task)?.as_deref() != Some(bot)
-        || personal_bots(&db, Some(bot))?.is_empty()
-    {
-        return Ok(BTreeMap::new());
-    }
+    let candidates = {
+        let db = a.read_db();
+        if crate::task_bot(&db, task)?.as_deref() != Some(bot) {
+            return Ok(BTreeMap::new());
+        }
+        let bots: std::collections::BTreeSet<String> = personal_bots(&db, Some(bot))?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        if bots.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        if a.hooks.policy().in_team(a) && !personal_task_authorized(&db, task)? {
+            return Ok(BTreeMap::new());
+        }
+        query_card_candidates(&db, &bots, Some(bot))?
+    };
     let mut vault = store(a)?;
-    vault.consolidate_card_keys(a, &db, &owner, Some(bot))?;
-    if a.hooks.policy().in_team(a) && !personal_task_authorized(&db, task)? {
-        return Ok(BTreeMap::new());
+    if !candidates.is_empty() && vault.has_pending_card_candidates(&owner, &candidates) {
+        let _guard = vault_lock(&vault.base);
+        vault = store(a)?;
+        vault.consolidate_card_candidates(a, &owner, &candidates)?;
     }
     // Older scoped vaults allowed duplicate titles. Never choose between ambiguous filenames.
     let mut names = BTreeMap::new();
@@ -1296,23 +1373,38 @@ fn bot_owner(
 }
 
 pub async fn list(State(a): State<App>, headers: HeaderMap) -> ApiResult {
-    let c = a.db();
     let owner = owner(&a, &headers)?;
-    let mut vault = store(&a)?;
-    if a.hooks.policy().in_team(&a) || !owner.starts_with("team:") {
-        vault.consolidate_card_keys(&a, &c, &owner, None)?;
-    }
-    let bots: Vec<_> = if !a.hooks.policy().in_team(&a) && owner.starts_with("team:") {
-        Vec::new()
+    let need_bots = a.hooks.policy().in_team(&a) || !owner.starts_with("team:");
+    let (bots, candidates) = if need_bots {
+        let c = a.read_db();
+        let bots = personal_bots(&c, None)?;
+        let bot_set: std::collections::BTreeSet<String> =
+            bots.iter().map(|(id, _)| id.clone()).collect();
+        let candidates = query_card_candidates(&c, &bot_set, None)?;
+        (bots, candidates)
     } else {
-        personal_bots(&c, None)?
-        .into_iter()
-        .map(|(bot, name)| {
-            json!({"id":bot,"name":name,"items":vault.list(&bot_scope(&owner, &bot))})
-        })
-        .collect()
+        (Vec::new(), Vec::new())
     };
-    Ok(Json(json!({"items":vault.list(&owner),"bots":bots})))
+    tokio::task::spawn_blocking(move || {
+        let mut vault = store(&a)?;
+        if need_bots
+            && !candidates.is_empty()
+            && vault.has_pending_card_candidates(&owner, &candidates)
+        {
+            let _guard = vault_lock(&vault.base);
+            vault = store(&a)?;
+            vault.consolidate_card_candidates(&a, &owner, &candidates)?;
+        }
+        let bots: Vec<_> = bots
+            .into_iter()
+            .map(|(bot, name)| {
+                json!({"id":bot,"name":name,"items":vault.list(&bot_scope(&owner, &bot))})
+            })
+            .collect();
+        Ok(Json(json!({"items":vault.list(&owner),"bots":bots})))
+    })
+    .await
+    .map_err(|_| unavailable())?
 }
 
 async fn bot_item_detail(
@@ -1320,9 +1412,14 @@ async fn bot_item_detail(
     headers: HeaderMap,
     Path((bot, raw_id)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
-    let c = a.db();
-    let owner = bot_owner(&a, &c, &headers, &bot)?;
-    store(&a)?.detail(&owner, &id(&raw_id)?)
+    let owner = {
+        let c = a.read_db();
+        bot_owner(&a, &c, &headers, &bot)?
+    };
+    let item_id = id(&raw_id)?;
+    tokio::task::spawn_blocking(move || store(&a)?.detail(&owner, &item_id))
+        .await
+        .map_err(|_| unavailable())?
 }
 
 async fn save_bot_item(
@@ -1331,15 +1428,29 @@ async fn save_bot_item(
     Path((bot, raw_id)): Path<(String, String)>,
     body: Bytes,
 ) -> ApiResult {
-    let c = a.db();
-    let owner = bot_owner(&a, &c, &headers, &bot)?;
+    let (owner, account, candidates) = {
+        let c = a.read_db();
+        let owner = bot_owner(&a, &c, &headers, &bot)?;
+        let account = personal(&a)?;
+        let bots = std::collections::BTreeSet::from([bot]);
+        let candidates = query_card_candidates(&c, &bots, Some(bots.iter().next().unwrap()))?;
+        (owner, account, candidates)
+    };
     let item = Item::parse_ordinary(&body)?;
     let id = id(&raw_id)?;
-    let mut vault = store(&a)?;
-    vault.consolidate_card_keys(&a, &c, &personal(&a)?, Some(&bot))?;
-    vault.check_key_name(&owner, &id, &item)?;
-    vault.put(&owner, &id, item, |_, _| Ok(()))?;
-    drop(c);
+    let app = a.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
+        let _guard = vault_lock(&personal_path(&app.data_dir()));
+        let mut vault = store(&app)?;
+        if !candidates.is_empty() {
+            vault.consolidate_card_candidates(&app, &account, &candidates)?;
+        }
+        vault.check_key_name(&owner, &id, &item)?;
+        vault.put(&owner, &id, item, |_, _| Ok(()))?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| unavailable())??;
     a.warm_pool.evict_all();
     Ok(Json(json!({"ok":true})))
 }
@@ -1349,11 +1460,26 @@ async fn remove_bot_item(
     headers: HeaderMap,
     Path((bot, raw_id)): Path<(String, String)>,
 ) -> ApiResult {
-    let c = a.db();
-    let owner = bot_owner(&a, &c, &headers, &bot)?;
-    let mut vault = store(&a)?;
-    vault.consolidate_card_keys(&a, &c, &personal(&a)?, Some(&bot))?;
-    vault.remove(&owner, &id(&raw_id)?)?;
+    let (owner, account, candidates) = {
+        let c = a.read_db();
+        let owner = bot_owner(&a, &c, &headers, &bot)?;
+        let account = personal(&a)?;
+        let bots = std::collections::BTreeSet::from([bot]);
+        let candidates = query_card_candidates(&c, &bots, Some(bots.iter().next().unwrap()))?;
+        (owner, account, candidates)
+    };
+    let id = id(&raw_id)?;
+    tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
+        let _guard = vault_lock(&personal_path(&a.data_dir()));
+        let mut vault = store(&a)?;
+        if !candidates.is_empty() {
+            vault.consolidate_card_candidates(&a, &account, &candidates)?;
+        }
+        vault.remove(&owner, &id)?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| unavailable())??;
     Ok(Json(json!({"ok":true})))
 }
 
@@ -1362,9 +1488,11 @@ async fn detail(
     headers: HeaderMap,
     Path(raw_id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let _guard = a.db();
     let owner = owner(&a, &headers)?;
-    store(&a)?.detail(&owner, &id(&raw_id)?)
+    let item_id = id(&raw_id)?;
+    tokio::task::spawn_blocking(move || store(&a)?.detail(&owner, &item_id))
+        .await
+        .map_err(|_| unavailable())?
 }
 
 async fn save(
@@ -1373,23 +1501,55 @@ async fn save(
     Path(raw_id): Path<String>,
     body: Bytes,
 ) -> ApiResult {
-    let c = a.db();
     let owner = owner(&a, &headers)?;
+    let candidates = {
+        let c = a.read_db();
+        let bots: std::collections::BTreeSet<String> = personal_bots(&c, None)?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        query_card_candidates(&c, &bots, None)?
+    };
     let item = Item::parse_ordinary(&body)?;
-    let mut vault = store(&a)?;
-    vault.consolidate_card_keys(&a, &c, &owner, None)?;
-    vault.put(&owner, &id(&raw_id)?, item, |_, _| Ok(()))?;
-    drop(c);
+    let id = id(&raw_id)?;
+    let app = a.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
+        let _guard = vault_lock(&personal_path(&app.data_dir()));
+        let mut vault = store(&app)?;
+        if !candidates.is_empty() {
+            vault.consolidate_card_candidates(&app, &owner, &candidates)?;
+        }
+        vault.put(&owner, &id, item, |_, _| Ok(()))?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| unavailable())??;
     a.warm_pool.evict_all();
     Ok(Json(json!({"ok":true})))
 }
 
 async fn remove(State(a): State<App>, headers: HeaderMap, Path(raw_id): Path<String>) -> ApiResult {
-    let c = a.db();
     let owner = owner(&a, &headers)?;
-    let mut vault = store(&a)?;
-    vault.consolidate_card_keys(&a, &c, &owner, None)?;
-    vault.remove(&owner, &id(&raw_id)?)?;
+    let candidates = {
+        let c = a.read_db();
+        let bots: std::collections::BTreeSet<String> = personal_bots(&c, None)?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        query_card_candidates(&c, &bots, None)?
+    };
+    let id = id(&raw_id)?;
+    tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
+        let _guard = vault_lock(&personal_path(&a.data_dir()));
+        let mut vault = store(&a)?;
+        if !candidates.is_empty() {
+            vault.consolidate_card_candidates(&a, &owner, &candidates)?;
+        }
+        vault.remove(&owner, &id)?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| unavailable())??;
     Ok(Json(json!({"ok":true})))
 }
 
@@ -1773,5 +1933,68 @@ mod tests {
         assert_eq!(vault.ssh_targets("bot-a").count(), 0);
         assert_eq!(vault.ssh_targets("bot-b").count(), 0);
         assert!(vault.list("bot-b").is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn vault_reads_complete_while_writer_db_lock_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("wal-vault.sqlite3");
+        let conn = crate::Connection::open(&db_path).unwrap();
+        crate::init_db(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO bots(id,name,provider,project) VALUES('alpha','First Bot','codex','/fixture');
+             INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t1','alpha','','done','k1');",
+        )
+        .unwrap();
+        let mut a = crate::app(conn);
+        a.data = std::sync::Arc::new(dir.path().to_path_buf());
+        login(&a, "gen11111111");
+
+        let item = json!({"kind":"key","title":"API_KEY","value":VALUE});
+        assert_eq!(
+            request(&a, Method::PUT, ROUTE_ID, item.clone(), None)
+                .await
+                .0,
+            StatusCode::OK
+        );
+        let alpha = format!("/api/vault/bots/alpha/items/{ID}");
+        assert_eq!(
+            request(&a, Method::PUT, &alpha, item, None).await.0,
+            StatusCode::OK
+        );
+
+        // Hold the writer Mutex on a background OS thread while running concurrent reads across
+        // list, detail, bot_item_detail, and bot_keys.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let a_writer = a.clone();
+        let writer_thread = std::thread::spawn(move || {
+            let _writer = a_writer.db();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+
+        let (list_res, detail_res, bot_detail_res, keys_res) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                let a_keys = a.clone();
+                let keys_fut =
+                    tokio::task::spawn_blocking(move || bot_keys(&a_keys, "alpha", "t1"));
+                tokio::join!(
+                    request(&a, Method::GET, ROUTE, Value::Null, None),
+                    request(&a, Method::GET, ROUTE_ID, Value::Null, None),
+                    request(&a, Method::GET, &alpha, Value::Null, None),
+                    keys_fut,
+                )
+            })
+            .await
+            .expect("vault reads must not deadlock or block on writer a.db()");
+        release_tx.send(()).unwrap();
+        writer_thread.join().unwrap();
+
+        assert_eq!(list_res.0, StatusCode::OK);
+        assert_eq!(detail_res.0, StatusCode::OK);
+        assert_eq!(bot_detail_res.0, StatusCode::OK);
+        assert_eq!(keys_res.unwrap().unwrap()["API_KEY"], VALUE);
     }
 }

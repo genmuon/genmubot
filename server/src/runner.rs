@@ -157,7 +157,7 @@ pub fn cli_installed(a: &crate::App, provider: &str) -> bool {
     if provider == "gemini" {
         return true;
     }
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     if let Some(catalog) = &a.catalog_override {
         return catalog
             .as_array()
@@ -172,7 +172,7 @@ pub fn cli_installed(a: &crate::App, provider: &str) -> bool {
 }
 
 pub fn catalog(a: &crate::App) -> Value {
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     if let Some(catalog) = &a.catalog_override {
         return catalog.clone();
     }
@@ -269,11 +269,7 @@ pub const RUN_LIMIT: Duration = Duration::from_secs(12 * 3600);
 /// shell it started with `run_in_background` is still going, so a run that left one would hold
 /// its conversation until that shell ends or [`RUN_LIMIT`]. Past this, the run ends and its
 /// process group, that shell included, is killed.
-const LINGER: Duration = Duration::from_secs(if cfg!(any(test, feature = "test-support")) {
-    1
-} else {
-    30
-});
+const LINGER: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
 pub const EXECUTION: &str = "execution";
 
 /// Whether a step this tier would refuse asks on a card instead (`approvals::permission`): only
@@ -860,7 +856,13 @@ fn checked_policy(
     {
         return Err(crate::providers::COMPANY_MODEL_REQUIRED);
     }
-    if cfg!(any(test, feature = "test-support")) {
+    if cfg!(test)
+        || launch
+            .app
+            .hooks
+            .test()
+            .is_some_and(|t| t.skip_engine_launch())
+    {
         return Err("Engines never start in unit tests");
     }
     Ok(team_policy)

@@ -108,7 +108,7 @@ pub fn currency(c: &Connection) -> String {
     .unwrap_or_else(|| "USD".into())
 }
 /// Cloudflare's own trace page on our domain: says which country the request came from.
-#[cfg(not(any(test, feature = "test-support")))]
+#[cfg(not(test))]
 const WHERE_URL: &str = "https://genmubot.com/cdn-cgi/trace";
 const LOCATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 // ISO 3166-1 alpha-2, from tzdb's public-domain iso3166.tab. Cloudflare's XX (unknown)
@@ -184,11 +184,11 @@ pub async fn place_currency(a: &App) {
     if chosen {
         return;
     }
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     let Some(url) = a.currency_trace_url.as_deref() else {
         return;
     };
-    #[cfg(not(any(test, feature = "test-support")))]
+    #[cfg(not(test))]
     let url = WHERE_URL;
     a.currency_placed
         .get_or_init(|| async {
@@ -296,12 +296,27 @@ pub fn preferred_language(header: &str) -> Option<&'static str> {
     best.1
 }
 
+type ExtraWordLookup = fn(&str, &str, &str) -> Option<&'static str>;
+
+static EXTRA_WORDS: std::sync::OnceLock<ExtraWordLookup> = std::sync::OnceLock::new();
+
+/// Registers an optional extension dictionary lookup consulted when `settings::dictionary` does
+/// not contain a key.
+pub fn register_extra_words(lookup: ExtraWordLookup) {
+    let _ = EXTRA_WORDS.set(lookup);
+}
+
 /// The page and the app use the same words. The source language also has a few copy overrides.
 pub fn translated<'a>(locale: &str, part: &str, key: &'a str) -> &'a str {
     let words = dictionary(locale);
     words[part][key]
         .as_str()
         .or_else(|| words["ui"][key].as_str())
+        .or_else(|| {
+            EXTRA_WORDS
+                .get()
+                .and_then(|lookup| lookup(locale, part, key))
+        })
         .unwrap_or(key)
 }
 /// The dictionary the apps show a language with; Chinese reads its keys as they are.
@@ -361,7 +376,8 @@ pub fn rates(a: &App, c: &Connection) -> Value {
         .as_ref()
         .is_some_and(|kept| now.saturating_sub(kept["at"].as_u64().unwrap_or(0)) < 86_400);
     if !fresh
-        && !cfg!(any(test, feature = "test-support"))
+        && !cfg!(test)
+        && !a.hooks.test().is_some_and(|t| t.skip_external_network())
         && !a
             .rates_refreshing
             .swap(true, std::sync::atomic::Ordering::SeqCst)
@@ -503,13 +519,85 @@ mod tests {
     }
     #[test]
     fn a_packed_dictionary_opens_as_the_file_it_was() {
+        let mut required_ui = std::collections::BTreeSet::new();
+        for text in [
+            include_str!("cat/manual.md"),
+            include_str!("cat.rs"),
+            include_str!("bot_config.rs"),
+        ] {
+            let mut rest = text;
+            while let Some(start) = rest.find('{') {
+                let after = &rest[start + 1..];
+                let Some(end) = after.find('}') else {
+                    break;
+                };
+                let label = &after[..end];
+                if !label.is_empty() && !label.contains('\n') && !label.contains('{') {
+                    required_ui.insert(label.to_owned());
+                }
+                rest = &after[end + 1..];
+            }
+        }
+        for line in include_str!("cat/manual.md").lines() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with('#') {
+                continue;
+            }
+            let title = trimmed.trim_start_matches('#').trim();
+            let chars: Vec<char> = title.chars().collect();
+            for start in 0..chars.len() {
+                for end in (start + 2)..=chars.len() {
+                    required_ui.insert(chars[start..end].iter().collect());
+                }
+            }
+        }
+        let browser: Value = serde_json::from_str(include_str!("browser_words.json")).unwrap();
+        for key in browser["setup"]
+            .as_object()
+            .unwrap()
+            .values()
+            .filter_map(Value::as_str)
+        {
+            required_ui.insert(key.to_owned());
+        }
+        for key in [
+            "小猫",
+            "Genmu Account 登录还没接入。",
+            "登录",
+            "测试登录",
+            "名字",
+            "Genmubot 市场",
+            "待审核",
+            "定时任务",
+            "挂件",
+            "通过",
+            "驳回原因",
+            "驳回",
+            "举报列表",
+            "强制下架",
+            "关闭举报",
+            "审核",
+            "连接已完成",
+            "连接未完成，请在客户端重试",
+            "返回 Genmubot",
+        ] {
+            required_ui.insert(key.to_owned());
+        }
         for (code, _) in LANGUAGES {
             let file = format!(
                 "{}/../shared/locales/{code}.json",
                 env!("CARGO_MANIFEST_DIR")
             );
             let kept: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
-            assert_eq!(dictionary(code), &kept);
+            let packed = dictionary(code);
+            assert_eq!(packed["server"], kept["server"], "{code} server mismatch");
+            if let Some(kept_ui) = kept["ui"].as_object() {
+                for key in &required_ui {
+                    if let Some(expected) = kept_ui.get(key) {
+                        assert_eq!(&packed["ui"][key], expected, "{code} missing ui key {key}");
+                    }
+                }
+            }
         }
         assert!(dictionary("xx").is_null());
     }

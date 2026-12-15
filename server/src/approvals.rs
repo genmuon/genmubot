@@ -6,11 +6,13 @@ use sha2::{Digest, Sha256};
 
 mod decisions;
 pub mod permission;
+#[doc(hidden)]
+pub use decisions::approve;
 pub(crate) use decisions::read_grants;
 #[cfg(unix)]
 pub use decisions::submit_deployment;
-#[cfg(any(test, feature = "test-support"))]
-pub use decisions::{answer, approve, edit, reject};
+#[cfg(test)]
+pub use decisions::{answer, edit, reject};
 pub use decisions::{granted, grants, thread_grants};
 pub use decisions::{grants_all, thread_grants_all};
 pub use decisions::{revoke_connector_writes, submit_company_space, submit_prepared};

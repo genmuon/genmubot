@@ -755,8 +755,18 @@ fn main() -> ExitCode {
     }
     let copy = uninstall.is_some();
     i18n::init(None);
+    static ALLO_FONTS: std::sync::OnceLock<[&'static [u8]; 1]> = std::sync::OnceLock::new();
+    let fonts = ALLO_FONTS.get_or_init(|| {
+        [Box::leak(
+            genmubot_client_core::packed::bytes(include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/Allo.ttf"
+            )))
+            .into_boxed_slice(),
+        )]
+    });
     let spec = AppSpec {
-        fonts: &[include_bytes!("../../assets/fonts/Allo.ttf")],
+        fonts,
         families: (
             match i18n::current() {
                 "ja" => "Allo, Yu Gothic UI, Hiragino Sans, sans-serif",

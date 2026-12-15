@@ -1,4 +1,5 @@
 //! Blocking IO stays off Rune's rendering thread. Mutations are submitted once.
+use super::uploads::WorkerPool;
 use super::{Action, Command, Event, SendOrigin, WorkbenchConnection, provider_actions};
 use crate::{
     composition::{HttpAction, Method, Scope, encode},
@@ -645,6 +646,7 @@ impl ChatPoll {
     }
 
     fn start(
+        pool: &WorkerPool,
         api: &Api,
         path: String,
         etag: Option<String>,
@@ -654,7 +656,7 @@ impl ChatPoll {
         let api = api.for_poll();
         let conditional = matches!(read, ChatRead::Live { .. });
         let (send, reply) = mpsc::channel();
-        std::thread::spawn(move || {
+        pool.spawn(move || {
             let result = if conditional {
                 api.get_if_none_match(&path, etag.as_deref())
             } else {
@@ -750,6 +752,7 @@ fn send_message(api: &Api, request: HttpAction) -> Result<String, String> {
 
 impl SendPoll {
     fn start(
+        pool: &WorkerPool,
         api: &Api,
         operation: u64,
         request: HttpAction,
@@ -760,7 +763,7 @@ impl SendPoll {
         let scope = request.scope.clone();
         let api = api.clone();
         let (send, reply) = mpsc::channel();
-        std::thread::spawn(move || {
+        pool.spawn(move || {
             let _ = send.send(send_message(&api, request));
             wake_worker(&wake);
         });
@@ -1045,6 +1048,8 @@ fn run_with_backend_profile_and_hooks(
         refresh_providers: false,
         cli_watch: CliStatusWatch::default(),
         last_cli_stages: None,
+        poll_pool: WorkerPool::with_limit("rune-poll-", 6),
+        fanout_pool: Arc::new(WorkerPool::with_limit("rune-fanout-", 4)),
         uploads: super::uploads::Uploads::new(),
         uploads_active_until: None,
         next_command: None,
@@ -1344,6 +1349,8 @@ struct Worker<F> {
     // another desktop's are not in the bootstrap, so its list is read again until done.
     cli_watch: CliStatusWatch,
     last_cli_stages: Option<String>,
+    poll_pool: WorkerPool,
+    fanout_pool: Arc<WorkerPool>,
     uploads: super::uploads::Uploads,
     uploads_active_until: Option<Instant>,
     next_command: Option<Command>,
@@ -2487,6 +2494,7 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                 body: Some(body),
             };
             Ok(SendPoll::start(
+                &self.poll_pool,
                 client,
                 operation,
                 request,
@@ -2533,6 +2541,7 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
             }
             let request = retry_request(&snapshot, &mut self.retries)?;
             Ok(SendPoll::start(
+                &self.poll_pool,
                 client,
                 operation,
                 request,
@@ -3263,6 +3272,7 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                     && let Some(path) = Chat::default().path(&bot, None, false)
                 {
                     self.chat_poll = Some(ChatPoll::start(
+                        &self.poll_pool,
                         client,
                         path,
                         None,
@@ -3399,6 +3409,7 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                             .path(&conversation.bot, self.thread.as_deref(), true)
                     {
                         self.chat_poll = Some(ChatPoll::start(
+                            &self.poll_pool,
                             client,
                             path,
                             None,
@@ -3427,6 +3438,7 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                     && let Some(path) = self.chat.path(bot, self.thread.as_deref(), true)
                 {
                     self.chat_poll = Some(ChatPoll::start(
+                        &self.poll_pool,
                         client,
                         path,
                         None,
@@ -3623,6 +3635,8 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
             };
             self.pending_list_domains = ListDomains::none();
             self.list_poll = Some(ListPoll::start_selective(
+                &self.poll_pool,
+                &self.fanout_pool,
                 client,
                 self.next_lists,
                 mention_path,
@@ -4150,6 +4164,7 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                 })
                 .flatten();
             self.chat_poll = Some(ChatPoll::start(
+                &self.poll_pool,
                 client,
                 path.clone(),
                 etag,
@@ -4198,6 +4213,8 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
     }
 
     fn shutdown(&mut self) {
+        self.poll_pool.cancel();
+        self.fanout_pool.cancel();
         self.stop_sync_waiter();
         // Quit skips queued actions but keeps the latest layout and drafts, including
         // a command prefetched while checking for an update.
@@ -4252,6 +4269,8 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
             self.backend.restart();
         }
         if !self.control.is_released() {
+            self.poll_pool.wait_idle(Duration::from_millis(25));
+            self.fanout_pool.wait_idle(Duration::from_millis(25));
             self.control.stop();
         }
     }
@@ -4375,7 +4394,11 @@ impl ListPoll {
         workbench_open: bool,
         pending_reads: HashMap<(String, String), i64>,
     ) -> TestListPoll {
+        let poll_pool = WorkerPool::with_limit("rune-test-poll-", 2);
+        let fanout_pool = Arc::new(WorkerPool::with_limit("rune-test-fanout-", 4));
         let poll = Self::start_selective(
+            &poll_pool,
+            &fanout_pool,
             api,
             deadline,
             mention_path,
@@ -4388,7 +4411,8 @@ impl ListPoll {
             Weak::new(),
         );
         let (send, reply) = mpsc::channel();
-        std::thread::spawn(move || {
+        poll_pool.spawn(move || {
+            let _keep_fanout = fanout_pool;
             if let Ok(inner) = poll.reply.recv() {
                 let lists = inner.lists.map(|delta| {
                     (
@@ -4419,6 +4443,8 @@ impl ListPoll {
 
     #[allow(clippy::too_many_arguments)]
     fn start_selective(
+        pool: &WorkerPool,
+        fanout: &Arc<WorkerPool>,
         api: &Api,
         deadline: Instant,
         mention_path: Option<String>,
@@ -4431,8 +4457,9 @@ impl ListPoll {
         wake: Weak<mpsc::Sender<Command>>,
     ) -> Self {
         let mut poll = api.for_poll();
+        let fanout = Arc::clone(fanout);
         let (send, reply) = mpsc::channel();
-        std::thread::spawn(move || {
+        pool.spawn(move || {
             // Write before fetching the list so a successful receipt and its sidebar dot
             // agree. A transient failure can be retried by the next normal poll.
             let csrf_before = poll.csrf.clone();
@@ -4460,7 +4487,7 @@ impl ListPoll {
                     Err(error) => matches!(error.status, 400 | 404),
                 }
             });
-            let lists = read_lists_selective(&mut poll, domains, &etags);
+            let lists = read_lists_selective(&mut poll, domains, &etags, &fanout);
             // Reconnecting to a restarted primary can refresh the token after the POST.
             if lists.is_err() || poll.csrf != csrf_before {
                 for key in forbidden {
@@ -4469,19 +4496,13 @@ impl ListPoll {
             }
             let (preferences, mentions, signed_out) = match &lists {
                 Ok(_) => {
-                    if domains.prefs && mention_path.is_some() {
-                        std::thread::scope(|scope| {
-                            let mentions = mention_path.map(|path| {
-                                let poll = &poll;
-                                scope.spawn(move || poll.get(&path))
-                            });
-                            let preferences = poll.desktop_preferences();
-                            (
-                                Some(preferences),
-                                mentions.and_then(|read| read.join().ok()),
-                                false,
-                            )
-                        })
+                    if domains.prefs
+                        && let Some(path) = mention_path
+                    {
+                        let poll_mentions = poll.clone();
+                        let mentions_rx = fanout.spawn_result(move || poll_mentions.get(&path));
+                        let preferences = poll.desktop_preferences();
+                        (Some(preferences), mentions_rx.recv().ok(), false)
                     } else {
                         let preferences = domains.prefs.then(|| poll.desktop_preferences());
                         let mentions = mention_path.map(|path| poll.get(&path));
@@ -4549,28 +4570,97 @@ fn signed_out(api: &Api) -> bool {
     })
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct ChatScope {
     session: u32,
     workbench: PreferenceScope,
     team: Value,
+    team_key: Option<String>,
 }
 
-#[derive(PartialEq, Eq)]
+impl ChatScope {
+    fn valid_team(&self) -> bool {
+        if self.team.is_null() {
+            return !self.workbench.owner.starts_with("team:");
+        }
+        self.team.is_object()
+            && self.team["company"]
+                .as_str()
+                .is_some_and(|company| !company.is_empty())
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 struct ChatBot {
     room: bool,
     team: Value,
+    team_key: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ParkedChatKey {
+    session: u32,
+    owner: String,
+    primary: String,
+    team_scope: Option<String>,
+    bot_team: Option<String>,
+    bot: String,
+    thread: Option<String>,
+}
+
+fn canonical_json_key(value: &Value) -> Option<String> {
+    (!value.is_null())
+        .then(|| serde_json::to_string(value).ok())
+        .flatten()
 }
 
 #[derive(Default)]
 struct ChatCache {
     scope: Option<ChatScope>,
     bots: HashMap<String, ChatBot>,
-    parked: HashMap<(String, Option<String>), Chat>,
-    parked_order: VecDeque<(String, Option<String>)>,
+    parked: HashMap<ParkedChatKey, Chat>,
+    parked_order: VecDeque<ParkedChatKey>,
 }
 
 impl ChatCache {
+    fn parked_key(
+        &self,
+        session: u32,
+        bot: &str,
+        thread: &Option<String>,
+    ) -> Option<ParkedChatKey> {
+        if !self.cacheable(session, bot) {
+            return None;
+        }
+        let scope = self.scope.as_ref()?;
+        let bot_meta = self.bots.get(bot)?;
+        Some(ParkedChatKey {
+            session,
+            owner: scope.workbench.owner.clone(),
+            primary: scope.workbench.primary.clone(),
+            team_scope: scope.team_key.clone(),
+            bot_team: bot_meta.team_key.clone(),
+            bot: bot.to_owned(),
+            thread: thread.clone(),
+        })
+    }
+
+    #[cfg(test)]
+    fn parked_for(&self, bot: &str, thread: Option<&str>) -> Option<&Chat> {
+        self.parked
+            .iter()
+            .find(|(key, _)| key.bot == bot && key.thread.as_deref() == thread)
+            .map(|(_, chat)| chat)
+    }
+
+    #[cfg(test)]
+    fn parked_for_mut(&mut self, bot: &str, thread: Option<&str>) -> Option<&mut Chat> {
+        self.parked
+            .iter_mut()
+            .find(|(key, _)| key.bot == bot && key.thread.as_deref() == thread)
+            .map(|(_, chat)| chat)
+    }
+
     /// Returns whether the current conversation needs a fresh first page.
     fn update(
         &mut self,
@@ -4582,37 +4672,46 @@ impl ChatCache {
         let scope = session.and_then(|session| {
             let owner = boot["owner"].as_str().filter(|value| !value.is_empty())?;
             let primary = boot["primary"].as_str().filter(|value| !value.is_empty())?;
+            let team = boot["team"].clone();
+            let team_key = canonical_json_key(&team);
             Some(ChatScope {
                 session,
                 workbench: PreferenceScope {
                     owner: owner.into(),
                     primary: primary.into(),
                 },
-                team: boot["team"].clone(),
+                team,
+                team_key,
             })
         });
         let bots: HashMap<_, _> = bots
             .iter()
             .filter_map(|bot| {
+                let team = bot["team"].clone();
+                let team_key = canonical_json_key(&team);
                 Some((
                     bot["id"].as_str()?.to_owned(),
                     ChatBot {
                         room: bot["members"].is_array(),
-                        team: bot["team"].clone(),
+                        team,
+                        team_key,
                     },
                 ))
             })
             .collect();
         let scope_changed = scope.is_none() || self.scope != scope;
         let bot_changed = selected.is_some_and(|id| self.bots.get(id) != bots.get(id));
+        let old_bots = std::mem::replace(&mut self.bots, bots);
         self.scope = scope;
-        self.bots = bots;
-        if scope_changed {
+        if scope_changed || self.scope.as_ref().is_none_or(|s| !s.valid_team()) {
             self.parked.clear();
             self.parked_order.clear();
         } else {
-            self.parked
-                .retain(|(id, _), _| self.bots.get(id).is_some_and(|bot| bot.team.is_null()));
+            self.parked.retain(|key, _| {
+                self.bots
+                    .get(&key.bot)
+                    .is_some_and(|bot| old_bots.get(&key.bot) == Some(bot))
+            });
             self.parked_order
                 .retain(|key| self.parked.contains_key(key));
         }
@@ -4624,23 +4723,21 @@ impl ChatCache {
     }
 
     fn cacheable(&self, session: u32, bot: &str) -> bool {
-        // A team gateway can change the default conversation behind the same Bot and tab.
-        // Its list is a snapshot. Only known Bots on a personal workbench can be replayed.
-        self.scope.as_ref().is_some_and(|scope| {
-            scope.session == session
-                && scope.team.is_null()
-                && !scope.workbench.owner.starts_with("team:")
-        }) && self.bots.get(bot).is_some_and(|bot| bot.team.is_null())
+        self.scope
+            .as_ref()
+            .is_some_and(|scope| scope.session == session && scope.valid_team())
+            && self.bots.contains_key(bot)
     }
 
     fn park(&mut self, session: u32, chat: &mut Chat, bot: Option<&str>, thread: &Option<String>) {
         let mut chat = std::mem::take(chat);
-        let Some(bot) = bot.filter(|bot| chat.body.is_object() && self.cacheable(session, bot))
+        let Some(key) = bot
+            .filter(|_| chat.body.is_object())
+            .and_then(|bot| self.parked_key(session, bot, thread))
         else {
             return;
         };
         chat.trim_for_park();
-        let key = (bot.to_owned(), thread.clone());
         self.parked_order.retain(|k| k != &key);
         self.parked_order.push_back(key.clone());
         self.parked.insert(key, chat);
@@ -4660,10 +4757,9 @@ impl ChatCache {
         view: u64,
         emit: &impl Fn(Event),
     ) -> Chat {
-        if !self.cacheable(session, bot) {
+        let Some(key) = self.parked_key(session, bot, thread) else {
             return Chat::default();
-        }
-        let key = (bot.to_owned(), thread.clone());
+        };
         self.parked_order.retain(|k| k != &key);
         let Some(chat) = self.parked.remove(&key) else {
             return Chat::default();
@@ -4684,11 +4780,12 @@ impl ChatCache {
     }
 
     fn evict_thread(&mut self, bot: &str, thread: &str) {
-        let key = (bot.to_owned(), Some(thread.to_owned()));
-        self.parked.remove(&key);
-        self.parked_order.retain(|k| k != &key);
-        for ((cached_bot, _), chat) in &mut self.parked {
-            if cached_bot == bot
+        self.parked
+            .retain(|key, _| !(key.bot == bot && key.thread.as_deref() == Some(thread)));
+        self.parked_order
+            .retain(|key| !(key.bot == bot && key.thread.as_deref() == Some(thread)));
+        for (key, chat) in &mut self.parked {
+            if key.bot == bot
                 && let Some(threads) = chat.body["threads"].as_array_mut()
             {
                 threads.retain(|tab| tab["id"] != thread);
@@ -4713,6 +4810,7 @@ fn read_lists_selective(
     api: &mut Api,
     domains: ListDomains,
     etags: &ListEtags,
+    fanout: &WorkerPool,
 ) -> Result<ListsDelta, Refusal> {
     let need_boot = domains.boot;
     let need_bots = domains.bots;
@@ -4745,58 +4843,61 @@ fn read_lists_selective(
     }
     // Read in parallel: independent read deadlines overlap rather than holding a queued
     // user action behind four sequential 15-second timeouts.
-    let read = poll.clone();
-    let bots_etag = etags.bots.as_deref();
-    let groups_etag = etags.groups.as_deref();
-    let islands_etag = etags.islands.as_deref();
-    std::thread::scope(|scope| {
-        let bots = need_bots
-            .then(|| scope.spawn(|| read_conditional_array(&read, "/bots", "bots", bots_etag)));
-        let groups = need_groups.then(|| {
-            scope.spawn(|| read_conditional_array(&read, "/bot-groups", "groups", groups_etag))
-        });
-        let islands = need_islands.then(|| {
-            scope.spawn(|| read_conditional_array(&read, "/islands", "islands", islands_etag))
-        });
-        let boot = if need_boot {
-            let result = poll.connect();
-            api.csrf = poll.csrf;
-            Some(result)
-        } else {
-            None
-        };
-        let join =
-            |value: std::thread::ScopedJoinHandle<'_, Result<ListField<Vec<Value>>, Refusal>>| {
-                value
-                    .join()
-                    .map_err(|_| Refusal::from("后台读取没有完成。".to_owned()))?
-            };
-        // Join all siblings even when one fails; no detached read outlives the generation.
-        let bots = bots.map(join);
-        let groups = groups.map(join);
-        let islands = islands.map(join);
-        let boot = match boot {
-            Some(result) => Some(result?),
-            None => None,
-        };
-        let bots = match bots {
-            Some(result) => result?,
-            None => ListField::Unchanged,
-        };
-        let groups = match groups {
-            Some(result) => result?,
-            None => ListField::Unchanged,
-        };
-        let islands = match islands {
-            Some(result) => result?,
-            None => ListField::Unchanged,
-        };
-        Ok(ListsDelta {
-            boot,
-            bots,
-            groups,
-            islands,
+    let bots_rx = need_bots.then(|| {
+        let read = poll.clone();
+        let etag = etags.bots.clone();
+        fanout.spawn_result(move || read_conditional_array(&read, "/bots", "bots", etag.as_deref()))
+    });
+    let groups_rx = need_groups.then(|| {
+        let read = poll.clone();
+        let etag = etags.groups.clone();
+        fanout.spawn_result(move || {
+            read_conditional_array(&read, "/bot-groups", "groups", etag.as_deref())
         })
+    });
+    let islands_rx = need_islands.then(|| {
+        let read = poll.clone();
+        let etag = etags.islands.clone();
+        fanout.spawn_result(move || {
+            read_conditional_array(&read, "/islands", "islands", etag.as_deref())
+        })
+    });
+    let boot = if need_boot {
+        let result = poll.connect();
+        api.csrf = poll.csrf;
+        Some(result)
+    } else {
+        None
+    };
+    let join = |rx: mpsc::Receiver<Result<ListField<Vec<Value>>, Refusal>>| {
+        rx.recv()
+            .map_err(|_| Refusal::from("后台读取没有完成。".to_owned()))?
+    };
+    // Join all siblings even when one fails; no detached read outlives the generation.
+    let bots = bots_rx.map(join);
+    let groups = groups_rx.map(join);
+    let islands = islands_rx.map(join);
+    let boot = match boot {
+        Some(result) => Some(result?),
+        None => None,
+    };
+    let bots = match bots {
+        Some(result) => result?,
+        None => ListField::Unchanged,
+    };
+    let groups = match groups {
+        Some(result) => result?,
+        None => ListField::Unchanged,
+    };
+    let islands = match islands {
+        Some(result) => result?,
+        None => ListField::Unchanged,
+    };
+    Ok(ListsDelta {
+        boot,
+        bots,
+        groups,
+        islands,
     })
 }
 fn array(value: Value, key: &str) -> Vec<Value> {
@@ -6105,6 +6206,8 @@ mod etag_tests {
             refresh_providers: false,
             cli_watch: CliStatusWatch::default(),
             last_cli_stages: None,
+            poll_pool: WorkerPool::with_limit("rune-test-poll-", 2),
+            fanout_pool: Arc::new(WorkerPool::with_limit("rune-test-fanout-", 4)),
             uploads: super::super::uploads::Uploads::new(),
             uploads_active_until: None,
             next_command: None,
@@ -6210,8 +6313,7 @@ mod etag_tests {
         assert!(
             worker
                 .cache
-                .parked
-                .get(&("beta".into(), None))
+                .parked_for("beta", None)
                 .unwrap()
                 .live_etag
                 .is_some()
@@ -6245,12 +6347,7 @@ mod etag_tests {
         assert_eq!(cached.islands_etag, None);
         assert_eq!(worker.chat.live_etag, None);
         assert_eq!(
-            worker
-                .cache
-                .parked
-                .get(&("beta".into(), None))
-                .unwrap()
-                .live_etag,
+            worker.cache.parked_for("beta", None).unwrap().live_etag,
             None
         );
         assert!(!worker.list_poll.as_ref().unwrap().lists_current);
@@ -6261,22 +6358,13 @@ mod etag_tests {
 
         // Resetting sync state also clears active and parked chat ETags.
         worker.chat.live_etag = Some(("/bots/alpha/chat?after=10".into(), "W/\"alpha-11\"".into()));
-        worker
-            .cache
-            .parked
-            .get_mut(&("beta".into(), None))
-            .unwrap()
-            .live_etag = Some(("/bots/beta/chat?after=5".into(), "W/\"beta-6\"".into()));
+        worker.cache.parked_for_mut("beta", None).unwrap().live_etag =
+            Some(("/bots/beta/chat?after=5".into(), "W/\"beta-6\"".into()));
         worker.reset_sync_state();
         assert!(worker.cached_lists.is_none());
         assert_eq!(worker.chat.live_etag, None);
         assert_eq!(
-            worker
-                .cache
-                .parked
-                .get(&("beta".into(), None))
-                .unwrap()
-                .live_etag,
+            worker.cache.parked_for("beta", None).unwrap().live_etag,
             None
         );
 
@@ -6428,6 +6516,7 @@ mod etag_tests {
             groups: Some(r#"W/"g1""#.into()),
             islands: Some(r#"W/"i1""#.into()),
         };
+        let fanout = WorkerPool::with_limit("rune-test-fanout-", 4);
         let delta = read_lists_selective(
             &mut api,
             ListDomains {
@@ -6438,6 +6527,7 @@ mod etag_tests {
                 prefs: false,
             },
             &etags,
+            &fanout,
         )
         .unwrap();
         server.quit();

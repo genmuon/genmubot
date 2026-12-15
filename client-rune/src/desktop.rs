@@ -4,8 +4,6 @@
 use crate::model::State;
 use rune::{AppHandle, Tx};
 use serde_json::Value;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-use std::time::Instant;
 use std::{
     cell::RefCell,
     path::Path,
@@ -13,7 +11,7 @@ use std::{
         Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -771,7 +769,9 @@ pub fn poll(state: &mut State, tx: &mut Tx) -> bool {
             }
         }
     });
-    tx.wake_after(Duration::from_millis(500));
+    if let Some(delay) = next_wake_delay_inner(state, Instant::now()) {
+        tx.wake_after(delay);
+    }
     if let Some(error) = notification_error()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -781,6 +781,116 @@ pub fn poll(state: &mut State, tx: &mut Tx) -> bool {
         changed = true;
     }
     changed
+}
+
+struct WakeInputs {
+    now: Instant,
+    ready: bool,
+    settings_open: bool,
+    arriving: bool,
+    hidden_since: Option<Instant>,
+    next_usage: Option<Instant>,
+    next_update: Option<Instant>,
+    auto_install_active: bool,
+}
+
+fn earliest_deadline(inputs: WakeInputs) -> Option<Instant> {
+    let mut earliest: Option<Instant> = None;
+    let mut push = |at: Instant| {
+        earliest = Some(earliest.map_or(at, |curr| curr.min(at)));
+    };
+    if inputs.arriving {
+        push(inputs.now + Duration::from_millis(50));
+    }
+    if let Some(since) = inputs.hidden_since {
+        push(since + Duration::from_secs(15));
+    }
+    if inputs.ready
+        && let Some(usage) = inputs.next_usage
+    {
+        push(usage);
+    }
+    if inputs.settings_open {
+        push(inputs.now + Duration::from_secs(1));
+    }
+    if inputs.auto_install_active {
+        push(inputs.now + Duration::from_millis(500));
+    }
+    if let Some(update) = inputs.next_update {
+        push(update);
+    }
+    earliest
+}
+
+#[cfg_attr(any(target_os = "ios", target_os = "android"), allow(unused_variables))]
+fn next_wake_delay_inner(state: &State, now: Instant) -> Option<Duration> {
+    if state.fixture || !LIVE.load(Ordering::Acquire) {
+        return None;
+    }
+    DESKTOP.with(|slot| {
+        let borrow = slot.borrow();
+        let desktop = borrow.as_ref()?;
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        let arriving = desktop.arriving;
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        let arriving = false;
+
+        #[cfg(target_os = "linux")]
+        let hidden_since = desktop.hidden_since;
+        #[cfg(not(target_os = "linux"))]
+        let hidden_since = None;
+
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let (next_usage, settings_open) = (
+            Some(desktop.next_usage),
+            state.panel.as_deref() == Some("settings"),
+        );
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let (next_usage, settings_open) = (None, false);
+
+        #[cfg(updates)]
+        let (next_update, auto_install_active) = {
+            let phase = desktop.updater.phase();
+            let client_waiting = cfg!(target_os = "macos") && desktop.updater.client_waiting();
+            let auto_install = desktop.auto_install.is_some()
+                || matches!(
+                    phase,
+                    updater::Phase::Ready(_) | updater::Phase::Installing(_)
+                )
+                || client_waiting;
+            let schedule_update = (updates_expected()
+                || !matches!(phase, updater::Phase::Disabled))
+                && (!state.startup_update || matches!(phase, updater::Phase::Error(_)))
+                && !matches!(
+                    phase,
+                    updater::Phase::Checking
+                        | updater::Phase::Downloading(_)
+                        | updater::Phase::Installing(_)
+                        | updater::Phase::Ready(_)
+                );
+            (schedule_update.then_some(desktop.next_update), auto_install)
+        };
+        #[cfg(not(updates))]
+        let (next_update, auto_install_active) = (None, false);
+
+        earliest_deadline(WakeInputs {
+            now,
+            ready: state.ready,
+            settings_open,
+            arriving,
+            hidden_since,
+            next_usage,
+            next_update,
+            auto_install_active,
+        })
+        .map(|deadline| deadline.saturating_duration_since(now))
+    })
+}
+
+/// Exact delay until `desktop::poll` next needs to run, or `None` when truly idle (0 Hz).
+#[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
+pub(crate) fn next_wake_delay(state: &State) -> Option<Duration> {
+    next_wake_delay_inner(state, Instant::now())
 }
 
 /// The ids of CLI installs, sign-ins and upgrades that have finished.
@@ -1899,6 +2009,95 @@ mod tests {
             a.body
         );
         assert_eq!(a.body, "確認お願いします\n次行");
+    }
+
+    #[test]
+    fn idle_wake_deadline_is_none_when_idle_and_picks_earliest_active_deadline() {
+        let now = Instant::now();
+        // Truly idle (not ready / no updates / no transition / no hidden timer): 0 Hz (None).
+        assert_eq!(
+            earliest_deadline(WakeInputs {
+                now,
+                ready: false,
+                settings_open: false,
+                arriving: false,
+                hidden_since: None,
+                next_usage: Some(now + Duration::from_secs(60)),
+                next_update: None,
+                auto_install_active: false,
+            }),
+            None
+        );
+        // Ready personal workbench without updates wakes only on next_usage (60s), never 500ms.
+        let usage_at = now + Duration::from_secs(60);
+        assert_eq!(
+            earliest_deadline(WakeInputs {
+                now,
+                ready: true,
+                settings_open: false,
+                arriving: false,
+                hidden_since: None,
+                next_usage: Some(usage_at),
+                next_update: None,
+                auto_install_active: false,
+            }),
+            Some(usage_at)
+        );
+        // Active auto-install / arriving / hidden_since pick earliest active deadline.
+        let update_at = now + Duration::from_secs(30);
+        assert_eq!(
+            earliest_deadline(WakeInputs {
+                now,
+                ready: true,
+                settings_open: false,
+                arriving: false,
+                hidden_since: None,
+                next_usage: Some(usage_at),
+                next_update: Some(update_at),
+                auto_install_active: false,
+            }),
+            Some(update_at)
+        );
+        let hidden_since = now - Duration::from_secs(10);
+        assert_eq!(
+            earliest_deadline(WakeInputs {
+                now,
+                ready: true,
+                settings_open: false,
+                arriving: false,
+                hidden_since: Some(hidden_since),
+                next_usage: Some(usage_at),
+                next_update: Some(update_at),
+                auto_install_active: false,
+            }),
+            Some(hidden_since + Duration::from_secs(15))
+        );
+        assert_eq!(
+            earliest_deadline(WakeInputs {
+                now,
+                ready: true,
+                settings_open: false,
+                arriving: false,
+                hidden_since: None,
+                next_usage: Some(usage_at),
+                next_update: Some(update_at),
+                auto_install_active: true,
+            }),
+            Some(now + Duration::from_millis(500))
+        );
+        assert_eq!(
+            earliest_deadline(WakeInputs {
+                now,
+                ready: true,
+                settings_open: false,
+                arriving: true,
+                hidden_since: None,
+                next_usage: Some(usage_at),
+                next_update: Some(update_at),
+                auto_install_active: true,
+            }),
+            Some(now + Duration::from_millis(50))
+        );
     }
 }
 

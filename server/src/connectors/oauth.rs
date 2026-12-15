@@ -58,11 +58,7 @@ const MICROSOFT_AUTH_URL: &str = "https://login.microsoftonline.com/common/oauth
 const MICROSOFT_TOKEN_URL: &str = "https://login.microsoftonline.com/common/oauth2/v2.0/token";
 /// Genmubot's app at Microsoft, registered as a public desktop client: PKCE guards the sign-in
 /// and no secret ships in the program.
-const MICROSOFT_APP: &str = if cfg!(any(test, feature = "test-support")) {
-    "synthetic-app"
-} else {
-    "e5a082e4-dfba-48e3-9eaf-4d5036f9dc3b"
-};
+const MICROSOFT_APP: &str = "e5a082e4-dfba-48e3-9eaf-4d5036f9dc3b";
 /// A mailbox over IMAP and SMTP, and a refresh token so the owner signs in once.
 const MICROSOFT_SCOPE: &str = "https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send offline_access";
 const MICROSOFT_AGAIN: &str = "Microsoft 登录没能续上，稍后再试；一直不行就重新登录这个邮箱";
@@ -130,17 +126,27 @@ pub(super) enum Flow {
 }
 
 impl Hub {
-    #[cfg(any(test, feature = "test-support"))]
+    fn microsoft_app(&self) -> &'static str {
+        if self.test_mode {
+            "synthetic-app"
+        } else {
+            MICROSOFT_APP
+        }
+    }
+
+    #[doc(hidden)]
     pub fn oauth_test_base(&self, base: String) {
+        assert!(self.test_mode, "oauth_test_base is test-only");
         *self.test_base.lock().unwrap() = Some(base);
     }
 
     /// GitHub trades a sign-in for a token only with the app's secret, which can't ship inside a
     /// self-hosted program, so a relay holds it. Must match `workers/github/index.js`.
     fn relay_url(&self) -> String {
-        #[cfg(any(test, feature = "test-support"))]
-        if let Some(base) = self.test_base.lock().unwrap().clone() {
-            return format!("{base}/relay");
+        if self.test_mode {
+            if let Some(base) = self.test_base.lock().unwrap().clone() {
+                return format!("{base}/relay");
+            }
         }
         std::env::var("GENMUBOT_GITHUB_RELAY")
             .ok()
@@ -149,9 +155,10 @@ impl Hub {
             .unwrap_or_else(|| "https://github.genmubot.com".into())
     }
     fn token_url(&self, url: &str) -> String {
-        #[cfg(any(test, feature = "test-support"))]
-        if let Some(base) = self.test_base.lock().unwrap().clone() {
-            return format!("{base}/token");
+        if self.test_mode {
+            if let Some(base) = self.test_base.lock().unwrap().clone() {
+                return format!("{base}/token");
+            }
         }
         url.to_owned()
     }
@@ -168,8 +175,9 @@ impl Hub {
         }
         self.token(a, c).await
     }
-    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
     pub fn mail_test_ports(&self, imap: u16, smtp: u16) {
+        assert!(self.test_mode, "mail_test_ports is test-only");
         *self.test_mail.lock().unwrap() = Some((imap, smtp));
     }
     /// Where a mailbox signed in at Microsoft receives and sends: IMAP, then SMTP. Outlook.com and
@@ -177,9 +185,10 @@ impl Hub {
     /// documents for Outlook.com; work tenants are told `smtp.office365.com`, which answers as the
     /// same service. Try that second if a tenant ever refuses this one.
     pub fn microsoft_servers(&self) -> [(String, u16); 2] {
-        #[cfg(any(test, feature = "test-support"))]
-        if let Some((imap, smtp)) = *self.test_mail.lock().unwrap() {
-            return [("127.0.0.1".into(), imap), ("127.0.0.1".into(), smtp)];
+        if self.test_mode {
+            if let Some((imap, smtp)) = *self.test_mail.lock().unwrap() {
+                return [("127.0.0.1".into(), imap), ("127.0.0.1".into(), smtp)];
+            }
         }
         [
             ("outlook.office365.com".into(), 993),
@@ -198,7 +207,7 @@ impl Hub {
         let url = reqwest::Url::parse_with_params(
             MICROSOFT_AUTH_URL,
             &[
-                ("client_id", MICROSOFT_APP),
+                ("client_id", self.microsoft_app()),
                 ("response_type", "code"),
                 ("response_mode", "query"),
                 ("redirect_uri", redirect),
@@ -222,7 +231,7 @@ impl Hub {
     ) -> Result<BTreeMap<String, String>, String> {
         let form = [
             ("grant_type", "authorization_code"),
-            ("client_id", MICROSOFT_APP),
+            ("client_id", self.microsoft_app()),
             ("code", code),
             ("redirect_uri", redirect),
             ("code_verifier", verifier),
@@ -261,7 +270,7 @@ impl Hub {
             .ok_or(MICROSOFT_AGAIN)?;
         let form = [
             ("grant_type", "refresh_token"),
-            ("client_id", MICROSOFT_APP),
+            ("client_id", self.microsoft_app()),
             ("refresh_token", refresh.as_str()),
             ("scope", MICROSOFT_SCOPE),
         ];
@@ -925,11 +934,10 @@ impl Hub {
         };
         // Probe using an ordinary Hub backed only by memory. Until that probe and the
         // primary-scope check finish, neither a grant nor its proof touches the vault.
-        let candidate = Hub::new(Store::memory());
+        let candidate = Hub::new_for_app(Store::memory(), self.test_mode);
         // An added server is known only to the hub whose vault holds it.
         candidate.added.write().unwrap().insert(c.id, c);
-        #[cfg(any(test, feature = "test-support"))]
-        {
+        if self.test_mode {
             *candidate.test_base.lock().unwrap() = self.test_base.lock().unwrap().clone();
         }
         let verify_against = if own_client {

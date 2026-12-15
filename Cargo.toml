@@ -25,3 +25,21 @@ opt-level = 3
 [profile.release]
 strip = true
 lto = "thin"
+
+[profile.dist]
+inherits = "release"
+opt-level = "s"
+strip = true
+lto = "thin"
+
+[profile.dist.package.rquickjs-sys]
+opt-level = 3
+
+[profile.dist.package.flate2]
+opt-level = 3
+
+[profile.dist.package.libsqlite3-sys]
+opt-level = 3
+
+[profile.dist.package.rusqlite]
+opt-level = 3

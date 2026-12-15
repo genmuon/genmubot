@@ -189,7 +189,7 @@ pub async fn dev_context(
         None
     };
 
-    let (project, access, follow_pulls, computer, node, pull_json, repo, clone_dir, context) = {
+    let (project, access, follow_pulls, computer, node, pull_json, raw_clones, context) = {
         let c = a.read_db();
         let info = crate::bot_workbench::bot(&a, &c, &bot)?;
         let project = info["project"].as_str().unwrap_or_default().to_owned();
@@ -220,15 +220,7 @@ pub async fn dev_context(
             None => Value::Null,
         };
 
-        let (repo, clone_dir) = resolve_repo_and_clone(
-            &a,
-            &c,
-            &headers,
-            &bot,
-            &q.thread,
-            &project,
-            thread_work_dir.as_deref(),
-        )?;
+        let raw_clones = load_bot_clones_db(&c, &bot)?;
 
         let bot_name = info["name"].as_str().unwrap_or("Bot").to_owned();
         let context = compute_thread_context(
@@ -250,59 +242,75 @@ pub async fn dev_context(
             computer,
             node,
             pull_json,
-            repo,
-            clone_dir,
+            raw_clones,
             context,
         )
     };
 
-    let (branch, worktree, context) = {
-        let project_path = (!project.is_empty()).then(|| PathBuf::from(&project));
+    let (repo, branch, worktree, context) = {
+        let a_clone = a.clone();
+        let headers_clone = headers.clone();
+        let bot_clone = bot.clone();
+        let thread_clone = q.thread.clone();
+        let project_clone = project.clone();
         let inspect_git = computer.is_none();
         let strict_no_canonicalize = shared_fs() || a.hooks.policy().member(&a).is_some();
-        let candidates: Vec<(PathBuf, PathBuf)> = if inspect_git {
-            let canon_project = project_path.as_deref().and_then(|p| p.canonicalize().ok());
-            let canon_work = thread_work_dir
-                .as_deref()
-                .and_then(|p| p.canonicalize().ok());
-            let under_root = |path: &FsPath, root: &FsPath, canon_root: Option<&FsPath>| {
-                path.starts_with(root)
-                    || canon_root.is_some_and(|cr| {
-                        path.starts_with(cr)
-                            || path
-                                .canonicalize()
-                                .ok()
-                                .is_some_and(|cp| cp.starts_with(cr))
-                    })
-            };
-
-            let mut out = Vec::new();
-            if let Some(dir) = clone_dir {
-                let allowed_root = thread_work_dir
-                    .as_deref()
-                    .filter(|work| under_root(&dir, work, canon_work.as_deref()))
-                    .map(FsPath::to_path_buf)
-                    .or_else(|| {
-                        project_path
-                            .as_deref()
-                            .filter(|proj| under_root(&dir, proj, canon_project.as_deref()))
-                            .map(FsPath::to_path_buf)
-                    })
-                    .unwrap_or_else(|| dir.clone());
-                out.push((dir, allowed_root));
-            }
-            if let Some(work) = thread_work_dir {
-                out.push((work.clone(), work));
-            }
-            if let Some(proj) = project_path {
-                out.push((proj.clone(), proj));
-            }
-            out
-        } else {
-            Vec::new()
-        };
 
         tokio::task::spawn_blocking(move || {
+            let canon_home = a_clone.profile.home.canonicalize().ok();
+            let (repo, clone_dir, _) = resolve_repo_and_clone_fs(
+                &a_clone,
+                &headers_clone,
+                &bot_clone,
+                &thread_clone,
+                &project_clone,
+                thread_work_dir.as_deref(),
+                canon_home.as_deref(),
+                &raw_clones,
+            );
+            let project_path = (!project_clone.is_empty()).then(|| PathBuf::from(&project_clone));
+            let candidates: Vec<(PathBuf, PathBuf)> = if inspect_git {
+                let canon_project = project_path.as_deref().and_then(|p| p.canonicalize().ok());
+                let canon_work = thread_work_dir
+                    .as_deref()
+                    .and_then(|p| p.canonicalize().ok());
+                let under_root = |path: &FsPath, root: &FsPath, canon_root: Option<&FsPath>| {
+                    path.starts_with(root)
+                        || canon_root.is_some_and(|cr| {
+                            path.starts_with(cr)
+                                || path
+                                    .canonicalize()
+                                    .ok()
+                                    .is_some_and(|cp| cp.starts_with(cr))
+                        })
+                };
+
+                let mut out = Vec::new();
+                if let Some(dir) = clone_dir {
+                    let allowed_root = thread_work_dir
+                        .as_deref()
+                        .filter(|work| under_root(&dir, work, canon_work.as_deref()))
+                        .map(FsPath::to_path_buf)
+                        .or_else(|| {
+                            project_path
+                                .as_deref()
+                                .filter(|proj| under_root(&dir, proj, canon_project.as_deref()))
+                                .map(FsPath::to_path_buf)
+                        })
+                        .unwrap_or_else(|| dir.clone());
+                    out.push((dir, allowed_root));
+                }
+                if let Some(work) = thread_work_dir {
+                    out.push((work.clone(), work));
+                }
+                if let Some(proj) = project_path {
+                    out.push((proj.clone(), proj));
+                }
+                out
+            } else {
+                Vec::new()
+            };
+
             let mut git_info = (None, false);
             for (candidate, allowed_root) in candidates {
                 if let Some(info) =
@@ -313,10 +321,10 @@ pub async fn dev_context(
                 }
             }
             let context_json = finalize_thread_context(context);
-            (git_info.0, git_info.1, context_json)
+            (repo, git_info.0, git_info.1, context_json)
         })
         .await
-        .unwrap_or((None, false, Value::Null))
+        .unwrap_or((None, None, false, Value::Null))
     };
 
     Ok(Json(json!({
@@ -378,6 +386,54 @@ struct ThreadContextCore {
     continuation: bool,
     last_compacted_at: Option<String>,
     breakdown_inputs: Option<ContextBreakdownInputs>,
+}
+
+fn batch_last_replies(
+    c: &Connection,
+    tasks: &[(&str, &str)],
+) -> rusqlite::Result<std::collections::HashMap<String, String>> {
+    let mut out = std::collections::HashMap::new();
+    if tasks.is_empty() {
+        return Ok(out);
+    }
+    let mut providers: std::collections::HashMap<&str, &str> =
+        std::collections::HashMap::with_capacity(tasks.len());
+    let mut ids: Vec<&str> = Vec::with_capacity(tasks.len());
+    for &(id, provider) in tasks {
+        if providers.insert(id, provider).is_none() {
+            ids.push(id);
+        }
+    }
+    let ids_json = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".into());
+    let mut stmt = c.prepare_cached(
+        "SELECT task_id, data
+         FROM (
+             SELECT e.task_id,
+                    e.data,
+                    ROW_NUMBER() OVER (PARTITION BY e.task_id ORDER BY e.id DESC) AS rn
+             FROM events e
+             WHERE e.task_id IN (SELECT value FROM json_each(?1))
+               AND e.kind = 'output'
+         )
+         WHERE rn <= 400
+         ORDER BY task_id, rn",
+    )?;
+    let mut rows = stmt.query([ids_json])?;
+    while let Some(row) = rows.next()? {
+        let task_id = row.get_ref(0)?.as_str()?;
+        if out.contains_key(task_id) {
+            continue;
+        }
+        let Some(&provider) = providers.get(task_id) else {
+            continue;
+        };
+        if let Ok(v) = serde_json::from_str::<Value>(row.get_ref(1)?.as_str()?) {
+            if let Some(reply) = crate::runner::final_reply(provider, &v) {
+                out.insert(task_id.to_owned(), reply);
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -559,11 +615,6 @@ fn compute_thread_context(
         if let Some((ref compact_id, ref compact_at, compact_rowid, ref compact_provider)) =
             latest_compact
         {
-            if let Ok(Some(summary)) =
-                crate::bot_workbench::last_reply(c, compact_id, compact_provider)
-            {
-                total_chars = total_chars.saturating_add(summary.chars().count());
-            }
             let mut stmt = c.prepare(&format!(
                 "SELECT t.id, t.prompt, COALESCE(tc.provider, ?3)
                  FROM tasks t
@@ -584,9 +635,18 @@ fn compute_thread_context(
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )?
                 .collect::<rusqlite::Result<_>>()?;
-            for (task_id, prompt, provider) in rows {
+            let mut batch_input: Vec<(&str, &str)> = Vec::with_capacity(rows.len() + 1);
+            batch_input.push((compact_id.as_str(), compact_provider.as_str()));
+            for (task_id, _, provider) in &rows {
+                batch_input.push((task_id.as_str(), provider.as_str()));
+            }
+            let replies = batch_last_replies(c, &batch_input)?;
+            if let Some(summary) = replies.get(compact_id) {
+                total_chars = total_chars.saturating_add(summary.chars().count());
+            }
+            for (task_id, prompt, _) in &rows {
                 total_chars = total_chars.saturating_add(prompt.chars().count());
-                if let Ok(Some(reply)) = crate::bot_workbench::last_reply(c, &task_id, &provider) {
+                if let Some(reply) = replies.get(task_id) {
                     total_chars = total_chars.saturating_add(reply.chars().count());
                 }
             }
@@ -610,9 +670,14 @@ fn compute_thread_context(
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?))
                 })?
                 .collect::<rusqlite::Result<_>>()?;
-            for (task_id, prompt, provider) in rows {
+            let batch_input: Vec<(&str, &str)> = rows
+                .iter()
+                .map(|(task_id, _, provider)| (task_id.as_str(), provider.as_str()))
+                .collect();
+            let replies = batch_last_replies(c, &batch_input)?;
+            for (task_id, prompt, _) in &rows {
                 total_chars = total_chars.saturating_add(prompt.chars().count());
-                if let Ok(Some(reply)) = crate::bot_workbench::last_reply(c, &task_id, &provider) {
+                if let Some(reply) = replies.get(task_id) {
                     total_chars = total_chars.saturating_add(reply.chars().count());
                 }
             }
@@ -1111,22 +1176,45 @@ fn overview_thread_visible(
     crate::bot_pulls::thread_visible_for_pulls(a, headers, bot, thread)
 }
 
-fn clone_base_branch(c: &Connection, bot: &str, clone_dir: Option<&FsPath>) -> Option<String> {
-    let dir = clone_dir?.to_str()?;
-    let base: Option<String> = c
-        .query_row(
-            "SELECT base FROM github_clones WHERE bot_id=?1 AND path=?2 ORDER BY rowid DESC LIMIT 1",
-            params![bot, dir],
-            |r| r.get(0),
-        )
-        .optional()
-        .ok()
-        .flatten();
-    base.filter(|b| {
-        let trimmed = b.trim();
-        !trimmed.is_empty()
-            && !((trimmed.len() == 40 || trimmed.len() == 64)
-                && trimmed.bytes().all(|ch| ch.is_ascii_hexdigit()))
+fn filter_base_branch(base: &str) -> Option<String> {
+    let trimmed = base.trim();
+    (!trimmed.is_empty()
+        && !((trimmed.len() == 40 || trimmed.len() == 64)
+            && trimmed.bytes().all(|ch| ch.is_ascii_hexdigit())))
+    .then(|| base.to_owned())
+}
+
+struct PullRow {
+    repo: String,
+    number: u64,
+    thread_id: String,
+    head_branch: Option<String>,
+    following: bool,
+    working: bool,
+    updated_at: String,
+}
+
+#[derive(Default)]
+struct RawCloneData {
+    clones: Vec<(String, String, String)>,
+    fallback_repo: Option<String>,
+}
+
+fn load_bot_clones_db(c: &Connection, bot: &str) -> rusqlite::Result<RawCloneData> {
+    let mut clones = Vec::new();
+    if crate::schema::table_exists(c, "github_clones")? {
+        let mut stmt = c.prepare(
+            "SELECT path, repo, base FROM github_clones WHERE bot_id=?1 ORDER BY rowid DESC",
+        )?;
+        clones = stmt
+            .query_map([bot], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+    }
+    let fallback_repo =
+        crate::bot_config::github_repos(c, bot).and_then(|repos| repos.into_iter().next());
+    Ok(RawCloneData {
+        clones,
+        fallback_repo,
     })
 }
 
@@ -1143,119 +1231,147 @@ pub async fn dev_overview(State(a): State<App>, headers: HeaderMap) -> ApiResult
             "没有权限打开这个工作台".into(),
         ));
     }
-    let c = a.read_db();
-    let has_pulls = crate::schema::table_exists(&c, "bot_tracked_pulls")?;
-    let has_actions = crate::schema::table_exists(&c, "connector_actions")?;
-    let now = crate::approvals::now();
 
-    let mut bot_stmt = c.prepare(
-        "SELECT b.id, b.name, b.project, b.created_at
-         FROM bots b
-         LEFT JOIN bot_metadata m ON m.bot_id = b.id
-         WHERE m.deleted_at IS NULL AND b.provider <> ?1
-         ORDER BY b.created_at, b.rowid",
-    )?;
-    let raw_bots: Vec<(String, String, String, String)> = bot_stmt
-        .query_map([crate::rooms::PROVIDER], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-
-    struct OverviewEntry {
-        status_rank: u8,
-        updated_at: String,
-        bot_id: String,
-        json: Value,
-    }
-
-    let mut entries: Vec<OverviewEntry> = Vec::new();
-    let mut running_count: u64 = 0;
-    let mut waiting_count: u64 = 0;
-    let mut failed_count: u64 = 0;
-    let mut idle_count: u64 = 0;
-    let mut tracked_prs_count: u64 = 0;
-
-    for (bot_id, name, project, created_at) in raw_bots {
-        if crate::special::is(&c, &bot_id)? || crate::market::traded(&c, &bot_id).is_some() {
-            continue;
+    let (
+        visible_bots,
+        tasks_by_bot,
+        actions_by_bot,
+        pulls_by_bot,
+        clones_by_bot,
+        repos_by_bot,
+        chosen_map,
+    ) = {
+        let c = a.read_db();
+        let mut tables = std::collections::HashSet::new();
+        {
+            let mut stmt = c.prepare_cached(
+                "SELECT name FROM sqlite_schema
+                 WHERE type='table'
+                   AND name IN ('bot_tracked_pulls','connector_actions','github_clones','market_bots','bot_github_repos')",
+            )?;
+            for name in stmt.query_map([], |r| r.get::<_, String>(0))? {
+                tables.insert(name?);
+            }
         }
-        if shared && !a.hooks.policy().central_bot_allowed(&headers, &bot_id) {
-            continue;
-        }
-        let main_thread = if shared {
-            a.hooks.policy().central_main_thread(&a, &bot_id)?
-        } else {
-            String::new()
-        };
+        let has_pulls = tables.contains("bot_tracked_pulls");
+        let has_actions = tables.contains("connector_actions");
+        let has_clones = tables.contains("github_clones");
+        let has_market_bots = tables.contains("market_bots");
+        let has_github_repos = tables.contains("bot_github_repos");
+        let now = crate::approvals::now();
 
-        // Recent visible tasks for status, active thread, and updated_at.
-        let mut task_stmt = c.prepare(
-            "SELECT t.status, t.updated_at, COALESCE(tt.thread_id, '')
-             FROM tasks t
-             LEFT JOIN thread_tasks tt ON tt.task_id = t.id
-             LEFT JOIN bot_messages bm ON bm.task_id = t.id
-             WHERE t.bot_id = ?1
-               AND t.status <> 'usage'
-               AND (bm.task_id IS NULL OR json_extract(bm.payload, '$.hidden') IS NULL)
-               AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id = t.id)
-               AND (tt.thread_id IS NULL OR NOT EXISTS(SELECT 1 FROM closed_bot_threads cb WHERE cb.thread_id = tt.thread_id))
-             ORDER BY t.updated_at DESC, t.rowid DESC
-             LIMIT 100",
+        let cat_id = crate::cat::id(&c)?;
+        let mut traded_bots = std::collections::HashSet::new();
+        if has_market_bots {
+            let mut stmt = c.prepare_cached("SELECT bot_id FROM market_bots")?;
+            for bot_id in stmt.query_map([], |r| r.get::<_, String>(0))? {
+                traded_bots.insert(bot_id?);
+            }
+        }
+
+        let mut bot_stmt = c.prepare_cached(
+            "SELECT b.id, b.name, b.project, b.created_at
+             FROM bots b
+             LEFT JOIN bot_metadata m ON m.bot_id = b.id
+             WHERE m.deleted_at IS NULL AND b.provider <> ?1
+             ORDER BY b.created_at, b.rowid",
         )?;
-        let task_rows: Vec<(String, String, String)> = task_stmt
-            .query_map([&bot_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        let raw_bots: Vec<(String, String, String, String)> = bot_stmt
+            .query_map([crate::rooms::PROVIDER], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
             .collect::<rusqlite::Result<_>>()?;
 
-        let mut has_running = false;
-        let mut latest_status: Option<String> = None;
-        let mut latest_updated_at: Option<String> = None;
-        let mut latest_thread: Option<String> = None;
-        for (st, updated, thread) in task_rows {
-            if !overview_thread_visible(&a, &headers, &bot_id, &main_thread, &thread) {
-                continue;
-            }
-            if st == "running" || st == "queued" {
-                has_running = true;
-            }
-            if latest_status.is_none() {
-                latest_status = Some(st);
-                latest_updated_at = Some(updated);
-                latest_thread = Some(thread);
+        let visible_bots: Vec<(String, String, String, String)> = raw_bots
+            .into_iter()
+            .filter(|(bot_id, _, _, _)| {
+                cat_id.as_deref() != Some(bot_id.as_str())
+                    && !traded_bots.contains(bot_id)
+                    && (!shared || a.hooks.policy().central_bot_allowed(&headers, bot_id))
+            })
+            .collect();
+
+        if visible_bots.is_empty() {
+            return Ok(Json(json!({
+                "bots": [],
+                "summary": {
+                    "running": 0,
+                    "waiting_approval": 0,
+                    "failed": 0,
+                    "idle": 0,
+                    "tracked_prs": 0,
+                },
+            })));
+        }
+
+        let bot_ids: Vec<&str> = visible_bots.iter().map(|(id, ..)| id.as_str()).collect();
+        let bot_ids_json = serde_json::to_string(&bot_ids).unwrap_or_else(|_| "[]".into());
+        let chosen_map = a.hooks.execution().chosen_all(&a, &c)?;
+
+        let mut tasks_by_bot: std::collections::HashMap<String, Vec<(String, String, String)>> =
+            std::collections::HashMap::new();
+        {
+            let mut task_stmt = c.prepare_cached(
+                "SELECT bot_id, status, updated_at, thread_id
+                 FROM (
+                     SELECT t.bot_id,
+                            t.status,
+                            t.updated_at,
+                            COALESCE(tt.thread_id, '') AS thread_id,
+                            ROW_NUMBER() OVER (PARTITION BY t.bot_id ORDER BY t.updated_at DESC, t.rowid DESC) AS rn
+                     FROM tasks t
+                     LEFT JOIN thread_tasks tt ON tt.task_id = t.id
+                     LEFT JOIN bot_messages bm ON bm.task_id = t.id
+                     WHERE t.bot_id IN (SELECT value FROM json_each(?1))
+                       AND t.status <> 'usage'
+                       AND (bm.task_id IS NULL OR json_extract(bm.payload, '$.hidden') IS NULL)
+                       AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id = t.id)
+                       AND (tt.thread_id IS NULL OR NOT EXISTS(SELECT 1 FROM closed_bot_threads cb WHERE cb.thread_id = tt.thread_id))
+                 )
+                 WHERE rn <= 100
+                 ORDER BY bot_id, rn",
+            )?;
+            for row in task_stmt.query_map([&bot_ids_json], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })? {
+                let (bot_id, status, updated_at, thread_id) = row?;
+                tasks_by_bot
+                    .entry(bot_id)
+                    .or_default()
+                    .push((status, updated_at, thread_id));
             }
         }
 
-        // Visible pending approvals.
-        let mut pending_approvals: u64 = 0;
+        let mut actions_by_bot: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
         if has_actions {
-            let mut act_stmt = c.prepare(
-                "SELECT COALESCE(tt.thread_id, '')
+            let mut act_stmt = c.prepare_cached(
+                "SELECT ca.bot_id, COALESCE(tt.thread_id, '')
                  FROM connector_actions ca
                  LEFT JOIN thread_tasks tt ON tt.task_id = ca.task_id
-                 WHERE ca.bot_id = ?1 AND ca.status = 'pending' AND ca.expires_at > ?2
+                 WHERE ca.bot_id IN (SELECT value FROM json_each(?1))
+                   AND ca.status = 'pending'
+                   AND ca.expires_at > ?2
                    AND (tt.thread_id IS NULL OR NOT EXISTS(SELECT 1 FROM closed_bot_threads cb WHERE cb.thread_id = tt.thread_id))",
             )?;
-            for row in act_stmt.query_map(params![&bot_id, now], |r| r.get::<_, String>(0))? {
-                let thread = row?;
-                if overview_thread_visible(&a, &headers, &bot_id, &main_thread, &thread) {
-                    pending_approvals += 1;
-                }
+            for row in act_stmt.query_map(params![&bot_ids_json, now], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })? {
+                let (bot_id, thread) = row?;
+                actions_by_bot.entry(bot_id).or_default().push(thread);
             }
         }
 
-        // Visible tracked PRs.
-        struct PullRow {
-            repo: String,
-            number: u64,
-            thread_id: String,
-            head_branch: Option<String>,
-            following: bool,
-            working: bool,
-            updated_at: String,
-        }
-        let mut visible_pulls: Vec<PullRow> = Vec::new();
+        let mut pulls_by_bot: std::collections::HashMap<String, Vec<PullRow>> =
+            std::collections::HashMap::new();
         if has_pulls {
-            let mut pr_stmt = c.prepare(
-                "SELECT p.repo, p.number, p.thread_id, p.head_branch,
+            let mut pr_stmt = c.prepare_cached(
+                "SELECT p.bot_id, p.repo, p.number, p.thread_id, p.head_branch,
                         f.bot_id IS NOT NULL,
                         EXISTS(
                             SELECT 1 FROM tasks t
@@ -1267,144 +1383,266 @@ pub async fn dev_overview(State(a): State<App>, headers: HeaderMap) -> ApiResult
                         p.updated_at
                  FROM bot_tracked_pulls p
                  LEFT JOIN bot_pull_follows f ON f.bot_id = p.bot_id
-                 WHERE p.bot_id = ?1
+                 WHERE p.bot_id IN (SELECT value FROM json_each(?1))
                    AND (p.thread_id = '' OR NOT EXISTS(SELECT 1 FROM closed_bot_threads cb WHERE cb.thread_id = p.thread_id))
-                 ORDER BY p.updated_at DESC, p.rowid DESC",
+                 ORDER BY p.bot_id, p.updated_at DESC, p.rowid DESC",
             )?;
-            for row in pr_stmt.query_map([&bot_id], |r| {
-                Ok(PullRow {
-                    repo: r.get(0)?,
-                    number: r.get::<_, i64>(1)? as u64,
-                    thread_id: r.get(2)?,
-                    head_branch: r.get(3)?,
-                    following: r.get(4)?,
-                    working: r.get(5)?,
-                    updated_at: r.get(6)?,
-                })
+            for row in pr_stmt.query_map([&bot_ids_json], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    PullRow {
+                        repo: r.get(1)?,
+                        number: r.get::<_, i64>(2)? as u64,
+                        thread_id: r.get(3)?,
+                        head_branch: r.get(4)?,
+                        following: r.get(5)?,
+                        working: r.get(6)?,
+                        updated_at: r.get(7)?,
+                    },
+                ))
             })? {
-                let pr = row?;
+                let (bot_id, pr) = row?;
+                pulls_by_bot.entry(bot_id).or_default().push(pr);
+            }
+        }
+
+        let mut clones_by_bot: std::collections::HashMap<String, Vec<(String, String, String)>> =
+            std::collections::HashMap::new();
+        if has_clones {
+            let mut clone_stmt = c.prepare_cached(
+                "SELECT bot_id, path, repo, base
+                 FROM github_clones
+                 WHERE bot_id IN (SELECT value FROM json_each(?1))
+                 ORDER BY bot_id, rowid DESC",
+            )?;
+            for row in clone_stmt.query_map([&bot_ids_json], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })? {
+                let (bot_id, path, repo, base) = row?;
+                clones_by_bot
+                    .entry(bot_id)
+                    .or_default()
+                    .push((path, repo, base));
+            }
+        }
+
+        let mut repos_by_bot: std::collections::HashMap<String, Option<String>> =
+            std::collections::HashMap::new();
+        if has_github_repos {
+            let mut repo_stmt = c.prepare_cached(
+                "SELECT bot_id, repos
+                 FROM bot_github_repos
+                 WHERE bot_id IN (SELECT value FROM json_each(?1))",
+            )?;
+            for row in repo_stmt.query_map([&bot_ids_json], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })? {
+                let (bot_id, raw_repos) = row?;
+                let first = serde_json::from_str::<Vec<String>>(&raw_repos)
+                    .ok()
+                    .and_then(|repos| repos.into_iter().next());
+                repos_by_bot.insert(bot_id, first);
+            }
+        }
+
+        (
+            visible_bots,
+            tasks_by_bot,
+            actions_by_bot,
+            pulls_by_bot,
+            clones_by_bot,
+            repos_by_bot,
+            chosen_map,
+        )
+    };
+
+    tokio::task::spawn_blocking(move || -> ApiResult {
+        struct OverviewEntry {
+            status_rank: u8,
+            updated_at: String,
+            bot_id: String,
+            json: Value,
+        }
+
+        let canon_home = if clones_by_bot.is_empty() {
+            None
+        } else {
+            a.profile.home.canonicalize().ok()
+        };
+
+        let mut entries: Vec<OverviewEntry> = Vec::with_capacity(visible_bots.len());
+        let mut running_count: u64 = 0;
+        let mut waiting_count: u64 = 0;
+        let mut failed_count: u64 = 0;
+        let mut idle_count: u64 = 0;
+        let mut tracked_prs_count: u64 = 0;
+
+        for (bot_id, name, project, created_at) in visible_bots {
+            let main_thread = if shared {
+                a.hooks.policy().central_main_thread(&a, &bot_id)?
+            } else {
+                String::new()
+            };
+
+            let mut has_running = false;
+            let mut latest_status: Option<String> = None;
+            let mut latest_updated_at: Option<String> = None;
+            let mut latest_thread: Option<String> = None;
+            for (st, updated, thread) in tasks_by_bot.get(&bot_id).into_iter().flatten() {
+                if !overview_thread_visible(&a, &headers, &bot_id, &main_thread, thread) {
+                    continue;
+                }
+                if st == "running" || st == "queued" {
+                    has_running = true;
+                }
+                if latest_status.is_none() {
+                    latest_status = Some(st.clone());
+                    latest_updated_at = Some(updated.clone());
+                    latest_thread = Some(thread.clone());
+                }
+            }
+
+            let mut pending_approvals: u64 = 0;
+            for thread in actions_by_bot.get(&bot_id).into_iter().flatten() {
+                if overview_thread_visible(&a, &headers, &bot_id, &main_thread, thread) {
+                    pending_approvals += 1;
+                }
+            }
+
+            let mut visible_pulls: Vec<&PullRow> = Vec::new();
+            for pr in pulls_by_bot.get(&bot_id).into_iter().flatten() {
                 if overview_thread_visible(&a, &headers, &bot_id, &main_thread, &pr.thread_id) {
                     visible_pulls.push(pr);
                 }
             }
+            tracked_prs_count += visible_pulls.len() as u64;
+
+            let chosen_pr = latest_thread
+                .as_deref()
+                .and_then(|t| visible_pulls.iter().copied().find(|p| p.thread_id == t))
+                .or_else(|| visible_pulls.first().copied());
+
+            let thread_id = latest_thread
+                .or_else(|| chosen_pr.map(|p| p.thread_id.clone()))
+                .unwrap_or_else(|| main_thread.clone());
+
+            let thread_work_dir = if shared && !thread_id.is_empty() {
+                crate::attachments::attachment_home(&a, &thread_id)
+                    .ok()
+                    .flatten()
+                    .map(|home| home.join(crate::attachments::WORK))
+            } else {
+                None
+            };
+
+            let raw_clones = RawCloneData {
+                clones: clones_by_bot.get(&bot_id).cloned().unwrap_or_default(),
+                fallback_repo: repos_by_bot.get(&bot_id).cloned().flatten(),
+            };
+            let (clone_repo, _, clone_base) = resolve_repo_and_clone_fs(
+                &a,
+                &headers,
+                &bot_id,
+                &thread_id,
+                &project,
+                thread_work_dir.as_deref(),
+                canon_home.as_deref(),
+                &raw_clones,
+            );
+            let repo = chosen_pr.map(|p| p.repo.clone()).or(clone_repo);
+            let branch = chosen_pr.and_then(|p| p.head_branch.clone()).or(clone_base);
+
+            let computer = chosen_map.get(&bot_id).cloned();
+
+            let (status, status_rank) = if has_running {
+                running_count += 1;
+                ("running", 0u8)
+            } else if pending_approvals > 0 {
+                waiting_count += 1;
+                ("waiting_approval", 1u8)
+            } else if latest_status.as_deref() == Some("failed") {
+                failed_count += 1;
+                ("failed", 2u8)
+            } else {
+                idle_count += 1;
+                ("idle", 3u8)
+            };
+
+            let updated_at = [
+                latest_updated_at.as_deref(),
+                chosen_pr.map(|p| p.updated_at.as_str()),
+                Some(created_at.as_str()),
+            ]
+            .into_iter()
+            .flatten()
+            .max()
+            .unwrap_or(&created_at)
+            .to_owned();
+
+            let pr_json = |p: &PullRow| {
+                json!({
+                    "repo": p.repo,
+                    "number": p.number,
+                    "url": format!("https://github.com/{}/pull/{}", p.repo, p.number),
+                    "head_branch": p.head_branch,
+                    "following": p.following,
+                    "working": p.working,
+                })
+            };
+            let working_prs: Vec<Value> = visible_pulls
+                .iter()
+                .copied()
+                .filter(|p| p.working)
+                .map(pr_json)
+                .collect();
+            let pr_json = chosen_pr.map_or(Value::Null, pr_json);
+
+            entries.push(OverviewEntry {
+                status_rank,
+                updated_at: updated_at.clone(),
+                bot_id: bot_id.clone(),
+                json: json!({
+                    "bot_id": bot_id,
+                    "name": name,
+                    "status": status,
+                    "pending_approvals": pending_approvals,
+                    "thread_id": thread_id,
+                    "repo": repo,
+                    "branch": branch,
+                    "computer": computer,
+                    "pr": pr_json,
+                    "prs": working_prs,
+                    "updated_at": updated_at,
+                }),
+            });
         }
-        tracked_prs_count += visible_pulls.len() as u64;
 
-        let chosen_pr = latest_thread
-            .as_deref()
-            .and_then(|t| visible_pulls.iter().find(|p| p.thread_id == t))
-            .or_else(|| visible_pulls.first());
-
-        let thread_id = latest_thread
-            .or_else(|| chosen_pr.map(|p| p.thread_id.clone()))
-            .unwrap_or_else(|| main_thread.clone());
-
-        let thread_work_dir = if shared && !thread_id.is_empty() {
-            crate::attachments::attachment_home(&a, &thread_id)
-                .ok()
-                .flatten()
-                .map(|home| home.join(crate::attachments::WORK))
-        } else {
-            None
-        };
-
-        let (clone_repo, clone_dir) = resolve_repo_and_clone(
-            &a,
-            &c,
-            &headers,
-            &bot_id,
-            &thread_id,
-            &project,
-            thread_work_dir.as_deref(),
-        )?;
-        let repo = chosen_pr.map(|p| p.repo.clone()).or(clone_repo);
-        let branch = chosen_pr
-            .and_then(|p| p.head_branch.clone())
-            .or_else(|| clone_base_branch(&c, &bot_id, clone_dir.as_deref()));
-
-        let computer = a.hooks.execution().chosen(&a, &c, &bot_id);
-
-        let (status, status_rank) = if has_running {
-            running_count += 1;
-            ("running", 0u8)
-        } else if pending_approvals > 0 {
-            waiting_count += 1;
-            ("waiting_approval", 1u8)
-        } else if latest_status.as_deref() == Some("failed") {
-            failed_count += 1;
-            ("failed", 2u8)
-        } else {
-            idle_count += 1;
-            ("idle", 3u8)
-        };
-
-        let updated_at = [
-            latest_updated_at.as_deref(),
-            chosen_pr.map(|p| p.updated_at.as_str()),
-            Some(created_at.as_str()),
-        ]
-        .into_iter()
-        .flatten()
-        .max()
-        .unwrap_or(&created_at)
-        .to_owned();
-
-        let pr_json = |p: &PullRow| {
-            json!({
-                "repo": p.repo,
-                "number": p.number,
-                "url": format!("https://github.com/{}/pull/{}", p.repo, p.number),
-                "head_branch": p.head_branch,
-                "following": p.following,
-                "working": p.working,
-            })
-        };
-        // Every PR a task is running on now, for the widget to take turns showing.
-        let working_prs: Vec<Value> = visible_pulls
-            .iter()
-            .filter(|p| p.working)
-            .map(pr_json)
-            .collect();
-        let pr_json = chosen_pr.map_or(Value::Null, pr_json);
-
-        entries.push(OverviewEntry {
-            status_rank,
-            updated_at: updated_at.clone(),
-            bot_id: bot_id.clone(),
-            json: json!({
-                "bot_id": bot_id,
-                "name": name,
-                "status": status,
-                "pending_approvals": pending_approvals,
-                "thread_id": thread_id,
-                "repo": repo,
-                "branch": branch,
-                "computer": computer,
-                "pr": pr_json,
-                "prs": working_prs,
-                "updated_at": updated_at,
-            }),
+        entries.sort_by(|a, b| {
+            a.status_rank
+                .cmp(&b.status_rank)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| a.bot_id.cmp(&b.bot_id))
         });
-    }
 
-    entries.sort_by(|a, b| {
-        a.status_rank
-            .cmp(&b.status_rank)
-            .then_with(|| b.updated_at.cmp(&a.updated_at))
-            .then_with(|| a.bot_id.cmp(&b.bot_id))
-    });
-
-    let bots: Vec<Value> = entries.into_iter().map(|e| e.json).collect();
-    Ok(Json(json!({
-        "bots": bots,
-        "summary": {
-            "running": running_count,
-            "waiting_approval": waiting_count,
-            "failed": failed_count,
-            "idle": idle_count,
-            "tracked_prs": tracked_prs_count,
-        },
-    })))
+        let bots: Vec<Value> = entries.into_iter().map(|e| e.json).collect();
+        Ok(Json(json!({
+            "bots": bots,
+            "summary": {
+                "running": running_count,
+                "waiting_approval": waiting_count,
+                "failed": failed_count,
+                "idle": idle_count,
+                "tracked_prs": tracked_prs_count,
+            },
+        })))
+    })
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "出错了".into()))?
 }
 
 fn resolve_node(a: &App, computer: Option<&str>) -> Value {
@@ -1463,53 +1701,49 @@ fn clone_thread_from_homes(
         .or_else(|| canon_home.and_then(|ch| clone_thread_from_path(ch, path)))
 }
 
-fn resolve_repo_and_clone(
+#[allow(clippy::too_many_arguments)]
+fn resolve_repo_and_clone_fs(
     a: &App,
-    c: &Connection,
     headers: &HeaderMap,
     bot: &str,
     thread: &str,
     project: &str,
     thread_work_dir: Option<&FsPath>,
-) -> rusqlite::Result<(Option<String>, Option<PathBuf>)> {
-    let canon_home = a.profile.home.canonicalize().ok();
+    canon_home: Option<&FsPath>,
+    data: &RawCloneData,
+) -> (Option<String>, Option<PathBuf>, Option<String>) {
+    if data.clones.is_empty() {
+        return (data.fallback_repo.clone(), None, None);
+    }
     let proj = (!project.is_empty()).then(|| FsPath::new(project));
     let canon_proj = proj.and_then(|p| p.canonicalize().ok());
     let canon_work = thread_work_dir.and_then(|w| w.canonicalize().ok());
 
-    let mut clones: Vec<(String, String)> = Vec::new();
-    if crate::schema::table_exists(c, "github_clones")? {
-        let mut stmt =
-            c.prepare("SELECT path, repo FROM github_clones WHERE bot_id=?1 ORDER BY rowid DESC")?;
-        for row in stmt.query_map([bot], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })? {
-            let (path, repo) = row?;
-            if a.hooks.policy().shared(a) {
-                let under_project = !path.starts_with("desktop:")
-                    && (proj.is_some_and(|p| FsPath::new(&path).starts_with(p))
-                        || canon_proj
-                            .as_deref()
-                            .is_some_and(|cp| FsPath::new(&path).starts_with(cp)));
-                let visible_thread_clone =
-                    clone_thread_from_homes(&a.profile.home, canon_home.as_deref(), &path)
-                        .is_some_and(|clone_tab| {
-                            crate::bot_pulls::thread_visible_for_pulls(a, headers, bot, &clone_tab)
-                        });
-                // Fail closed in team mode: only include clones under the bot's shared project
-                // directory or belonging to a thread visible to this caller.
-                if !under_project && !visible_thread_clone {
-                    continue;
-                }
+    let mut clones: Vec<(&str, &str, &str)> = Vec::new();
+    for (path, repo, base) in &data.clones {
+        if a.hooks.policy().shared(a) {
+            let under_project = !path.starts_with("desktop:")
+                && (proj.is_some_and(|p| FsPath::new(path).starts_with(p))
+                    || canon_proj
+                        .as_deref()
+                        .is_some_and(|cp| FsPath::new(path).starts_with(cp)));
+            let visible_thread_clone = clone_thread_from_homes(&a.profile.home, canon_home, path)
+                .is_some_and(|clone_tab| {
+                    crate::bot_pulls::thread_visible_for_pulls(a, headers, bot, &clone_tab)
+                });
+            // Fail closed in team mode: only include clones under the bot's shared project
+            // directory or belonging to a thread visible to this caller.
+            if !under_project && !visible_thread_clone {
+                continue;
             }
-            clones.push((path, repo));
         }
+        clones.push((path.as_str(), repo.as_str(), base.as_str()));
     }
 
     // 1. Prefer clone matching the current thread's work directory (or desktop clone thread).
     let chosen = clones
         .iter()
-        .find(|(path, _)| {
+        .find(|(path, _, _)| {
             if let Some(rest) = path.strip_prefix("desktop:") {
                 return serde_json::from_str::<Value>(rest)
                     .ok()
@@ -1524,7 +1758,7 @@ fn resolve_repo_and_clone(
         // 2. Next prefer a clone directly under the bot's project directory.
         .or_else(|| {
             proj.and_then(|proj| {
-                clones.iter().find(|(path, _)| {
+                clones.iter().find(|(path, _, _)| {
                     !path.starts_with("desktop:")
                         && (FsPath::new(path).starts_with(proj)
                             || canon_proj
@@ -1536,14 +1770,13 @@ fn resolve_repo_and_clone(
         // 3. Otherwise fall back to the bot's latest visible clone.
         .or_else(|| clones.first());
 
-    if let Some((path, repo)) = chosen {
+    if let Some(&(path, repo, base)) = chosen {
         let dir = (!path.starts_with("desktop:")).then(|| PathBuf::from(path));
-        return Ok((Some(repo.clone()), dir));
+        let branch = dir.as_ref().and_then(|_| filter_base_branch(base));
+        return (Some(repo.to_owned()), dir, branch);
     }
 
-    let fallback_repo =
-        crate::bot_config::github_repos(c, bot).and_then(|repos| repos.into_iter().next());
-    Ok((fallback_repo, None))
+    (data.fallback_repo.clone(), None, None)
 }
 
 fn normalize_lexical(path: &FsPath) -> PathBuf {
@@ -2960,5 +3193,188 @@ mod tests {
         assert!(skill_names.contains(&"Deploy Guide"));
         assert!(skill_names.contains(&"code-review"));
         assert!(!skill_names.contains(&"Disabled Skill"));
+    }
+
+    struct TraceCounter {
+        count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        handle: *mut rusqlite::ffi::sqlite3,
+    }
+
+    impl TraceCounter {
+        fn install(c: &Connection) -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            unsafe extern "C" fn on_trace(
+                kind: std::ffi::c_uint,
+                ctx: *mut std::ffi::c_void,
+                _p: *mut std::ffi::c_void,
+                _x: *mut std::ffi::c_void,
+            ) -> std::ffi::c_int {
+                if kind == rusqlite::ffi::SQLITE_TRACE_STMT {
+                    let count = unsafe { &*(ctx as *const AtomicUsize) };
+                    count.fetch_add(1, Ordering::Relaxed);
+                }
+                0
+            }
+            let count = std::sync::Arc::new(AtomicUsize::new(0));
+            let handle = unsafe { c.handle() };
+            unsafe {
+                rusqlite::ffi::sqlite3_trace_v2(
+                    handle,
+                    rusqlite::ffi::SQLITE_TRACE_STMT,
+                    Some(on_trace),
+                    std::sync::Arc::as_ptr(&count) as *mut std::ffi::c_void,
+                );
+            }
+            Self { count, handle }
+        }
+
+        fn get(&self) -> usize {
+            self.count.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    impl Drop for TraceCounter {
+        fn drop(&mut self) {
+            unsafe {
+                rusqlite::ffi::sqlite3_trace_v2(self.handle, 0, None, std::ptr::null_mut());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dev_overview_and_thread_context_fallback_execute_batched_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = test_app(dir.path());
+        {
+            let mut c = a.db();
+            let tx = c.transaction().unwrap();
+            for b in 0..50 {
+                let bot_id = format!("bot-{b:02}");
+                tx.execute(
+                    "INSERT INTO bots(id, name, provider, project) VALUES(?1, ?2, 'codex', ?3)",
+                    params![bot_id, format!("Bot {b}"), dir.path().to_str().unwrap()],
+                )
+                .unwrap();
+                for t in 0..100 {
+                    let task_id = format!("task-{b:02}-{t:03}");
+                    tx.execute(
+                        "INSERT INTO tasks(id, bot_id, prompt, status, idempotency_key)
+                         VALUES(?1, ?2, 'work', 'completed', ?1)",
+                        params![task_id, bot_id],
+                    )
+                    .unwrap();
+                }
+            }
+            // Give b1 1 completed task first, then 99 more, to prove dev_context statement count is O(1).
+            tx.execute(
+                "INSERT INTO tasks(id, bot_id, prompt, status, idempotency_key)
+                 VALUES('b1-task-000', 'b1', 'question prompt', 'completed', 'b1-task-000')",
+                [],
+            )
+            .unwrap();
+            crate::event(
+                &tx,
+                "b1-task-000",
+                "output",
+                json!({
+                    "type": "item.completed",
+                    "item": {
+                        "type": "agent_message",
+                        "text": "batched reply text"
+                    }
+                }),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+
+        let trace_overview = {
+            let c = a.db();
+            TraceCounter::install(&c)
+        };
+        let Json(overview) = dev_overview(State(a.clone()), HeaderMap::new())
+            .await
+            .unwrap();
+        let overview_stmts = trace_overview.get();
+        drop(trace_overview);
+        assert_eq!(overview["bots"].as_array().unwrap().len(), 51);
+        assert!(
+            overview_stmts <= 15,
+            "dev_overview should use constant batched queries, got {overview_stmts}"
+        );
+
+        let trace_ctx_1 = {
+            let c = a.db();
+            TraceCounter::install(&c)
+        };
+        let Json(ctx_1) = dev_context(
+            State(a.clone()),
+            Path("b1".into()),
+            Query(ThreadQuery {
+                thread: String::new(),
+            }),
+            HeaderMap::new(),
+        )
+        .await
+        .unwrap();
+        let ctx_stmts_1 = trace_ctx_1.get();
+        drop(trace_ctx_1);
+        let tokens_1 = ctx_1["context"]["used_tokens"].as_u64().unwrap();
+        assert!(tokens_1 > 0);
+
+        {
+            let mut c = a.db();
+            let tx = c.transaction().unwrap();
+            for t in 1..100 {
+                let task_id = format!("b1-task-{t:03}");
+                tx.execute(
+                    "INSERT INTO tasks(id, bot_id, prompt, status, idempotency_key)
+                     VALUES(?1, 'b1', 'question prompt', 'completed', ?1)",
+                    params![task_id],
+                )
+                .unwrap();
+                crate::event(
+                    &tx,
+                    &task_id,
+                    "output",
+                    json!({
+                        "type": "item.completed",
+                        "item": {
+                            "type": "agent_message",
+                            "text": "batched reply text"
+                        }
+                    }),
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        let trace_ctx_100 = {
+            let c = a.db();
+            TraceCounter::install(&c)
+        };
+        let Json(ctx_100) = dev_context(
+            State(a),
+            Path("b1".into()),
+            Query(ThreadQuery {
+                thread: String::new(),
+            }),
+            HeaderMap::new(),
+        )
+        .await
+        .unwrap();
+        let ctx_stmts_100 = trace_ctx_100.get();
+        drop(trace_ctx_100);
+        let tokens_100 = ctx_100["context"]["used_tokens"].as_u64().unwrap();
+        assert!(tokens_100 > tokens_1 * 50);
+        assert_eq!(
+            ctx_stmts_100, ctx_stmts_1,
+            "dev_context fallback should execute O(1) batched queries regardless of task count"
+        );
+        assert!(
+            ctx_stmts_100 <= 55,
+            "dev_context fallback should stay bounded, got {ctx_stmts_100}"
+        );
     }
 }

@@ -454,7 +454,7 @@ async fn share_bot_skill(
     check_central_bot_allowed(&a, &headers, &bot)?;
     validate_skill_name(&name)?;
     let skills_dir = {
-        let c = a.db.lock().unwrap();
+        let c = a.read_db();
         check_bot_visible(&c, &bot)?;
         crate::memory::file(&c, &bot, "skills")?
     };
@@ -486,41 +486,46 @@ async fn share_bot_skill(
     Ok(Json(skill))
 }
 
-async fn list(State(a): State<App>, headers: HeaderMap) -> ApiResult {
-    list_skills(&a, Some(&headers))
+struct ListSkillsDb {
+    bot_dirs: Vec<(String, String, Option<std::path::PathBuf>)>,
+    disabled: HashSet<(String, String)>,
+    shared_skills: Vec<Value>,
 }
 
-fn list_skills(a: &App, headers: Option<&HeaderMap>) -> ApiResult {
-    let (bot_dirs, disabled, shared_skills) = {
-        let c = a.db.lock().unwrap();
-        let mut bot_dirs = Vec::new();
-        let shared_mode = a.hooks.policy().shared(a);
-        for (bot, bot_name) in crate::space::bots(&c)? {
-            if shared_mode
-                && headers.is_some_and(|h| !a.hooks.policy().central_bot_allowed(h, &bot))
-            {
-                continue;
-            }
-            if check_bot_visible(&c, &bot).is_err() {
-                continue;
-            }
-            let skills_dir = crate::memory::file(&c, &bot, "skills").ok();
-            bot_dirs.push((bot, bot_name, skills_dir));
+fn list_skills_db(a: &App, headers: Option<&HeaderMap>) -> Result<ListSkillsDb, ApiError> {
+    let c = a.read_db();
+    let mut bot_dirs = Vec::new();
+    let shared_mode = a.hooks.policy().shared(a);
+    for (bot, bot_name) in crate::space::bots(&c)? {
+        if shared_mode && headers.is_some_and(|h| !a.hooks.policy().central_bot_allowed(h, &bot)) {
+            continue;
         }
-        let mut stmt = c.prepare("SELECT bot_id, skill FROM bot_disabled_skills")?;
-        let disabled = stmt
-            .query_map([], |r| {
-                let bot_id: String = r.get(0)?;
-                let skill: String = r.get(1)?;
-                Ok((bot_id, skill.to_ascii_lowercase()))
-            })?
-            .collect::<rusqlite::Result<HashSet<_>>>()?;
-        let shared_skills = query_shared_skills(&c)?;
-        (bot_dirs, disabled, shared_skills)
-    };
+        if check_bot_visible(&c, &bot).is_err() {
+            continue;
+        }
+        let skills_dir = crate::memory::file(&c, &bot, "skills").ok();
+        bot_dirs.push((bot, bot_name, skills_dir));
+    }
+    let mut stmt = c.prepare("SELECT bot_id, skill FROM bot_disabled_skills")?;
+    let disabled = stmt
+        .query_map([], |r| {
+            let bot_id: String = r.get(0)?;
+            let skill: String = r.get(1)?;
+            Ok((bot_id, skill.to_ascii_lowercase()))
+        })?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    let shared_skills = query_shared_skills(&c)?;
+    Ok(ListSkillsDb {
+        bot_dirs,
+        disabled,
+        shared_skills,
+    })
+}
+
+fn list_skills_fs(data: ListSkillsDb) -> Value {
     let mut skills = Vec::new();
     let mut bots = Vec::new();
-    for (bot, bot_name, skills_dir) in bot_dirs {
+    for (bot, bot_name, skills_dir) in data.bot_dirs {
         bots.push(json!({"id": bot, "name": bot_name}));
         let Some(skills_dir) = skills_dir else {
             continue;
@@ -551,7 +556,9 @@ fn list_skills(a: &App, headers: Option<&HeaderMap>) -> ApiResult {
             // Never through a link or a pipe the Bot left in the page's place since the listing.
             let text = read_skill(&path);
             let (title, description) = summary(text.as_deref().unwrap_or_default(), &stem);
-            let enabled = !disabled.contains(&(bot.clone(), stem.to_ascii_lowercase()));
+            let enabled = !data
+                .disabled
+                .contains(&(bot.clone(), stem.to_ascii_lowercase()));
             skills.push(json!({
                 "bot": bot,
                 "bot_name": bot_name,
@@ -563,11 +570,24 @@ fn list_skills(a: &App, headers: Option<&HeaderMap>) -> ApiResult {
             }));
         }
     }
-    Ok(Json(json!({
+    json!({
         "skills": skills,
         "bots": bots,
-        "shared_skills": shared_skills,
-    })))
+        "shared_skills": data.shared_skills,
+    })
+}
+
+async fn list(State(a): State<App>, headers: HeaderMap) -> ApiResult {
+    let data = list_skills_db(&a, Some(&headers))?;
+    let body = tokio::task::spawn_blocking(move || list_skills_fs(data))
+        .await
+        .map_err(|_| bad("没能读取技能列表"))?;
+    Ok(Json(body))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn list_skills(a: &App, headers: Option<&HeaderMap>) -> ApiResult {
+    Ok(Json(list_skills_fs(list_skills_db(a, headers)?)))
 }
 
 /// The Bot's skills folder, unless it was swapped for a link to anywhere.
@@ -790,7 +810,7 @@ async fn from_github(
         return Err(bad("技能名称不可用"));
     }
     let dir = {
-        let c = a.db.lock().unwrap();
+        let c = a.read_db();
         if !crate::space::bots(&c)?
             .iter()
             .any(|(id, _)| *id == body.bot)
@@ -799,18 +819,32 @@ async fn from_github(
         }
         crate::memory::file(&c, &body.bot, "skills")?
     };
-    check_target_before_fetch(&dir, &file)?;
+    {
+        let dir_check = dir.clone();
+        let file_check = file.clone();
+        tokio::task::spawn_blocking(move || check_target_before_fetch(&dir_check, &file_check))
+            .await
+            .map_err(|_| bad("这个 Bot 的技能文件夹不可用"))??;
+    }
     let text = fetch(&raw).await?;
-    workspace_files::create_dir_no_follow(&dir).map_err(|_| bad("这个 Bot 的技能文件夹不可用"))?;
-    let mut out = match create_in(&dir, &file) {
-        Ok(out) => out,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            return Err(ApiError(StatusCode::CONFLICT, "已有同名技能".into()));
-        }
-        Err(e) => return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
-    };
-    out.write_all(text.as_bytes())
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let text_for_write = text.clone();
+    let file_for_write = file.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
+        workspace_files::create_dir_no_follow(&dir)
+            .map_err(|_| bad("这个 Bot 的技能文件夹不可用"))?;
+        let mut out = match create_in(&dir, &file_for_write) {
+            Ok(out) => out,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(ApiError(StatusCode::CONFLICT, "已有同名技能".into()));
+            }
+            Err(e) => return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+        };
+        out.write_all(text_for_write.as_bytes())
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| bad("这个 Bot 的技能文件夹不可用"))??;
     let (name, description) = summary(&text, &stem);
     Ok(Json(json!({
         "bot": body.bot,

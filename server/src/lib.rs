@@ -207,9 +207,9 @@ pub struct App {
     pub sync: Arc<sync_hub::SyncHub>,
     pub warm_pool: Arc<runner::warm_pool::WarmPool>,
     pub currency_placed: Arc<tokio::sync::OnceCell<()>>,
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub currency_trace_url: Option<String>,
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub catalog_override: Option<Value>,
     pub shutting_down: Arc<AtomicBool>,
     pub storage_failed: Arc<AtomicBool>,
@@ -1711,6 +1711,33 @@ fn turn_prompt(
     let bot: String = c
         .query_row("SELECT bot_id FROM tasks WHERE id=?1", [task], |r| r.get(0))
         .unwrap_or_default();
+    let disk = if bot_workbench::turn_compact_mode(c, task) {
+        memory::NoteDiskData::default()
+    } else {
+        memory::NoteDiskPaths::from_conn(a, c, &bot)
+            .map(memory::NoteDiskPaths::load)
+            .unwrap_or_default()
+    };
+    turn_prompt_with_disk(
+        a, c, task, provider, asked, handoff, resumed, in_room, &disk,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn turn_prompt_with_disk(
+    a: &crate::App,
+    c: &Connection,
+    task: &str,
+    provider: &str,
+    asked: &str,
+    handoff: Option<&str>,
+    resumed: bool,
+    in_room: bool,
+    disk: &memory::NoteDiskData,
+) -> String {
+    let bot: String = c
+        .query_row("SELECT bot_id FROM tasks WHERE id=?1", [task], |r| r.get(0))
+        .unwrap_or_default();
     let bot = bot.as_str();
     let mut prompt = format!("{}{asked}", handoff.unwrap_or(""));
     if bot_workbench::turn_compact_mode(c, task) {
@@ -1720,7 +1747,14 @@ fn turn_prompt(
         prompt = format!("{note}{prompt}");
     }
     let thread = bot_workbench::thread_of(c, task);
-    if let Ok(note) = memory::note(a, c, bot, thread.as_deref().unwrap_or_default(), resumed) {
+    if let Ok(note) = memory::note_with_disk(
+        a,
+        c,
+        bot,
+        thread.as_deref().unwrap_or_default(),
+        resumed,
+        disk,
+    ) {
         prompt = format!("{note}{prompt}");
     }
     // Codex offers its own question tools, which nothing here can show. They can't be switched
@@ -2778,10 +2812,48 @@ async fn prepare_turn_launch(
     provider: &str,
     mut claimed: ClaimedTurn,
 ) -> PreparedTurn {
+    let (is_cat, disk_paths) = {
+        let c = a.read_db();
+        let is_cat = cat::is(&c, bot).unwrap_or(false);
+        let disk_paths = if bot_workbench::turn_compact_mode(&c, id) {
+            None
+        } else {
+            memory::NoteDiskPaths::from_conn(a, &c, bot).ok()
+        };
+        (is_cat, disk_paths)
+    };
+    let scrub_path = if runner::ENABLED && claimed.traded.is_some() {
+        Some(claimed.managed.clone())
+    } else {
+        None
+    };
+    let app_io = a.clone();
+    let bot_io = bot.to_owned();
+    let (disk, workspace_check) = tokio::task::spawn_blocking(move || {
+        if is_cat {
+            let _ = cat::keep(&app_io.db(), &bot_io);
+        }
+        let disk = disk_paths
+            .map(memory::NoteDiskPaths::load)
+            .unwrap_or_default();
+        let workspace_check = match scrub_path {
+            Some(Some(path)) => market::scrub(&path)
+                .map_err(|e| format!("Could not prepare the traded bot's workspace: {e}")),
+            Some(None) => Err("The traded bot's workspace is unavailable".into()),
+            None => Ok(()),
+        };
+        (disk, workspace_check)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        (
+            memory::NoteDiskData::default(),
+            Err("The turn launch task failed".into()),
+        )
+    });
     let prompt = {
         let c = a.db.lock().unwrap();
-        let _ = cat::keep(&c, bot);
-        turn_prompt(
+        turn_prompt_with_disk(
             a,
             &c,
             id,
@@ -2790,16 +2862,8 @@ async fn prepare_turn_launch(
             claimed.plan.handoff.as_deref(),
             claimed.plan.resume_id.is_some(),
             claimed.in_room,
+            &disk,
         )
-    };
-    let workspace_check = if runner::ENABLED && claimed.traded.is_some() {
-        match &claimed.managed {
-            Some(path) => market::scrub(path)
-                .map_err(|e| format!("Could not prepare the traded bot's workspace: {e}")),
-            None => Err("The traded bot's workspace is unavailable".into()),
-        }
-    } else {
-        Ok(())
     };
     let launch_check = if let Some(error) = claimed.desktop_error {
         Err(error)
@@ -2889,9 +2953,8 @@ struct TurnCheckpoints {
     private_work: Option<(std::path::PathBuf, std::path::PathBuf)>,
     checkpoint: Option<(std::path::PathBuf, std::path::PathBuf)>,
     since: i64,
-    before: Option<checkpoints::Snapshot>,
-    private_before: Option<checkpoints::Snapshot>,
-    watching: Option<checkpoints::Watch>,
+    watching: Option<checkpoints::PendingWatch>,
+    private_before: Option<tokio::task::JoinHandle<Option<checkpoints::Snapshot>>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2933,43 +2996,40 @@ async fn start_turn_checkpoints(
         && !meta.background
         && prepared.traded.is_none()
         && prepared.computer.is_none()
-        && !cfg!(any(test, feature = "test-support")))
+        && !cfg!(test)
+        && !a.hooks.test().is_some_and(|t| t.skip_checkpoints()))
     .then(|| {
         let root = std::path::PathBuf::from(&meta.project);
         (checkpoints::store(data, &root), root)
     });
-    let (since, before) = match &checkpoint {
+    let (since, watching) = match &checkpoint {
         Some((store, root)) => {
             let since = a
                 .read_db()
                 .query_row("SELECT COALESCE(MAX(id),0) FROM events", [], |r| r.get(0))
                 .unwrap_or_default();
+            let every = std::time::Duration::from_secs(3);
             (
                 since,
-                checkpoints::take_async(store.clone(), root.clone()).await,
+                Some(checkpoints::watch_after_baseline(
+                    id,
+                    store.clone(),
+                    root.clone(),
+                    every,
+                )),
             )
         }
         None => (0, None),
     };
-    let private_before = match &private_work {
-        Some((store, root)) => checkpoints::team_baseline(store.clone(), root.clone()).await,
-        None => None,
-    };
-    // While it runs, the chat counts the files changed so far.
-    let watching = checkpoint
-        .clone()
-        .zip(before.clone())
-        .map(|((store, root), before)| {
-            let every = std::time::Duration::from_secs(3);
-            checkpoints::watch(id, store, root, before, every)
-        });
+    let private_before = private_work
+        .as_ref()
+        .map(|(store, root)| tokio::spawn(checkpoints::team_baseline(store.clone(), root.clone())));
     TurnCheckpoints {
         private_work,
         checkpoint,
         since,
-        before,
-        private_before,
         watching,
+        private_before,
     }
 }
 
@@ -2984,13 +3044,19 @@ async fn finish_turn_checkpoints(
     mut cp: TurnCheckpoints,
     tx: &tokio::sync::mpsc::Sender<(String, Value)>,
 ) {
-    if let Some(watching) = &mut cp.watching {
-        watching.stop().await;
-    }
-    if let (Some((store, root)), Some(before), view_only) = match cp.private_work {
-        Some(root) => (Some(root), cp.private_before, true),
-        None => (cp.checkpoint, cp.before, false),
-    } {
+    let watch_before = match &mut cp.watching {
+        Some(watching) => watching.finish().await,
+        None => None,
+    };
+    let private_before = match cp.private_before.take() {
+        Some(handle) => handle.await.ok().flatten(),
+        None => None,
+    };
+    let (target, before, view_only) = match cp.private_work {
+        Some(root) => (Some(root), private_before, true),
+        None => (cp.checkpoint, watch_before, false),
+    };
+    if let (Some((store, root)), Some(before)) = (target, before) {
         // The same keys the run's output hides, the provider's own included.
         let mut redact: Vec<String> = again
             .redact
@@ -3009,13 +3075,21 @@ async fn finish_turn_checkpoints(
         let changed = if view_only {
             checkpoints::team_report(store, root, before, redact).await
         } else {
-            tokio::task::spawn_blocking(move || {
-                let after = checkpoints::take(&store, &root)?;
-                checkpoints::changes(&store, &root, &before, &after, &redact)
+            let sweep_store = store.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let after = checkpoints::take_without_sweep(&store, &root)?;
+                let diff = checkpoints::changes(&store, &root, &before, &after, &redact);
+                Some((diff, after))
             })
             .await
             .ok()
-            .flatten()
+            .flatten();
+            if let Some((diff, after)) = result {
+                checkpoints::sweep_async(sweep_store, after);
+                diff
+            } else {
+                None
+            }
         };
         if let Some(mut changed) = changed {
             // Another tab's turn or another Bot in the same folder worked meanwhile.
@@ -3081,9 +3155,9 @@ async fn run_turn_engine_loop(
             break;
         }
         #[cfg(unix)]
-        let private_prompt = match (|| -> Result<_, String> {
+        let private_prompt = match async {
             if prepared.compact_mode {
-                return Ok(None);
+                return Ok::<_, String>(None);
             }
             let Some(run) = sandbox else {
                 return Ok(None);
@@ -3102,22 +3176,44 @@ async fn run_turn_engine_loop(
             {
                 return Ok(None);
             }
+            if took.is_some() {
+                let c = a.db.lock().unwrap();
+                let _ = bot_workbench::ephemeral_cli(&c, bot, id)
+                    .map_err(|e| format!("Cannot record this workload: {e}"))?;
+                return Ok(None);
+            }
+            let disk_paths = {
+                let c = a.read_db();
+                if bot_workbench::turn_compact_mode(&c, id) {
+                    None
+                } else {
+                    memory::NoteDiskPaths::from_conn(a, &c, bot).ok()
+                }
+            };
+            let disk = tokio::task::spawn_blocking(move || {
+                disk_paths
+                    .map(memory::NoteDiskPaths::load)
+                    .unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
             let c = a.db.lock().unwrap();
             let plan = bot_workbench::ephemeral_cli(&c, bot, id)
                 .map_err(|e| format!("Cannot record this workload: {e}"))?;
-            Ok(took.is_none().then(|| {
-                turn_prompt(
-                    a,
-                    &c,
-                    id,
-                    engine,
-                    &prepared.asked,
-                    plan.handoff.as_deref(),
-                    false,
-                    prepared.in_room,
-                )
-            }))
-        })() {
+            Ok(Some(turn_prompt_with_disk(
+                a,
+                &c,
+                id,
+                engine,
+                &prepared.asked,
+                plan.handoff.as_deref(),
+                false,
+                prepared.in_room,
+                &disk,
+            )))
+        }
+        .await
+        {
             Ok(prompt) => prompt,
             Err(error) => {
                 result = Err(error);
@@ -3386,15 +3482,26 @@ async fn execute_prepared_turn(
     let vault_keys = if prepared.in_room || prepared.traded.is_some() || prepared.compact_mode {
         Default::default()
     } else {
-        match vault::bot_keys(a, bot, id) {
-            Ok(keys) => keys,
-            Err(error) => {
+        let app_keys = a.clone();
+        let bot_keys_id = bot.to_owned();
+        let task_keys_id = id.to_owned();
+        match tokio::task::spawn_blocking(move || {
+            vault::bot_keys(&app_keys, &bot_keys_id, &task_keys_id)
+        })
+        .await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "保险箱暂不可用".into()))
+        {
+            Ok(Ok(keys)) => keys,
+            Ok(Err(error)) | Err(error) => {
                 drop(tx);
                 return (Err(error.1), slot, false);
             }
         }
     };
-    let kept = upgrade::kept_values(&meta.project);
+    let kept_project = meta.project.clone();
+    let kept = tokio::task::spawn_blocking(move || upgrade::kept_values(&kept_project))
+        .await
+        .unwrap_or_default();
     let data = a.data_dir();
     let origins = a.origins();
     let launch = runner::Launch {
@@ -5019,6 +5126,9 @@ pub fn app_with_bundle(c: Connection, bundle: ServerBundle) -> App {
         tool_provider,
         space_ext,
     } = bundle;
+    let hook_test_connectors = hooks
+        .test()
+        .is_some_and(|t| t.allow_connector_test_overrides());
     let primary_replacement = hooks.lifecycle().primary_replacement_default();
     App {
         db: Arc::new(Mutex::new(c)),
@@ -5026,9 +5136,9 @@ pub fn app_with_bundle(c: Connection, bundle: ServerBundle) -> App {
         sync: Arc::new(sync_hub::SyncHub::new()),
         warm_pool: Arc::new(runner::warm_pool::WarmPool::new()),
         currency_placed: Default::default(),
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(test)]
         currency_trace_url: None,
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(test)]
         catalog_override: None,
         shutting_down: Default::default(),
         storage_failed: Default::default(),
@@ -5053,7 +5163,10 @@ pub fn app_with_bundle(c: Connection, bundle: ServerBundle) -> App {
         live_previews: Default::default(),
         projects: Default::default(),
         drain_lock: Default::default(),
-        connectors: Arc::new(connectors::Hub::new(credentials::Store::memory())),
+        connectors: Arc::new(connectors::Hub::new_for_app(
+            credentials::Store::memory(),
+            hook_test_connectors,
+        )),
         channels,
         tool_provider,
         space_ext,
@@ -5347,9 +5460,14 @@ async fn run_server(desktop: bool) -> Result<(), Box<dyn std::error::Error>> {
     // Headless hosts serve desktop clients too; nothing connects until the owner shares it.
     let hooks = a.hooks.clone();
     hooks.lifecycle().configure_remote_host(&mut a);
-    a.connectors = Arc::new(connectors::Hub::new(credentials::Store::open(
-        data.join("credentials.json"),
-    )?));
+    let hook_test = a
+        .hooks
+        .test()
+        .is_some_and(|t| t.allow_connector_test_overrides());
+    a.connectors = Arc::new(connectors::Hub::new_for_app(
+        credentials::Store::open(data.join("credentials.json"))?,
+        hook_test,
+    ));
     if desktop {
         // Node keys stay with the machine, separately from a primary backup or migration.
         a.node_providers = Arc::new(credentials::Store::open(data.join("node-providers.json"))?);
@@ -5568,3 +5686,90 @@ async fn run_server(desktop: bool) -> Result<(), Box<dyn std::error::Error>> {
 }
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod m4_perf_tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn prepare_turn_launch_does_not_hold_db_lock_across_disk_io_or_scrub() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("wal-prepare.sqlite3");
+        let conn = Connection::open(&db_path).unwrap();
+        init_db(&conn).unwrap();
+        let project = dir.path().join("workspace");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("MEMORY.md"), "Remembered fact").unwrap();
+        std::fs::write(project.join("AGENTS.md"), "# Persona").unwrap();
+        conn.execute(
+            "INSERT INTO bots(id,name,provider,project) VALUES('b1','Bot One','codex',?1)",
+            [project.to_str().unwrap()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO managed_bot_workspaces(bot_id,project) VALUES('b1',?1)",
+            [project.to_str().unwrap()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t1','b1','hello','running','k1')",
+            [],
+        )
+        .unwrap();
+        let a = app(conn);
+
+        let claimed = ClaimedTurn {
+            plan: bot_workbench::RunPlan::default(),
+            asked: "hello".into(),
+            in_room: false,
+            access: runner::Access::Workspace,
+            bot_access: runner::Access::Workspace,
+            connectors: None,
+            computer_use: false,
+            managed: Some(project.clone()),
+            choice: bot_config::ModelChoice::default(),
+            mention_check: Ok(false),
+            resolved: Some(Ok(())),
+            plan_mode: false,
+            compact_mode: false,
+            keep_awake: false,
+            traded: None,
+            over_cap: None,
+            backup: Vec::new(),
+            computer: None,
+            desktop_owner: None,
+            team_author: None,
+            desktop_error: None,
+            fallback_to_server: false,
+            language: "zh",
+        };
+
+        let prepared = prepare_turn_launch(&a, "t1", "b1", "codex", claimed).await;
+        assert!(prepared.prompt.contains("Remembered fact"));
+        assert!(prepared.prompt.contains("hello"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn start_turn_checkpoints_does_not_block_turn_launch_and_awaits_baseline_on_finish() {
+        let data = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let root = work.path().to_path_buf();
+        for i in 0..10 {
+            std::fs::write(root.join(format!("item-{i}.txt")), format!("v0-{i}\n")).unwrap();
+        }
+        let store = checkpoints::store(data.path(), &root);
+        let mut watching = checkpoints::watch_after_baseline(
+            "t-nonblock",
+            store.clone(),
+            root.clone(),
+            std::time::Duration::from_millis(20),
+        );
+        // Baseline handle is returned immediately and completes before finish.
+        let before = watching.finish().await.expect("baseline snapshot");
+        std::fs::write(root.join("item-0.txt"), "v1-0\n").unwrap();
+        let after = checkpoints::take_without_sweep(&store, &root).unwrap();
+        let diff = checkpoints::changes(&store, &root, &before, &after, &[]).unwrap();
+        assert_eq!(diff["files"].as_array().unwrap().len(), 1);
+        assert_eq!(diff["files"][0]["path"], "item-0.txt");
+    }
+}

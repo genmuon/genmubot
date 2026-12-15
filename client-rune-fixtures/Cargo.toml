@@ -1,0 +1,15 @@
+[package]
+name = "genmubot-rune-fixtures"
+version = "1.0.5"
+edition = "2024"
+rust-version = "1.98"
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+genmubot-client-core = { path = "../client-core" }
+genmubot-rune = { path = "../client-rune" }
+rune = { git = "https://github.com/genmuon/rune", rev = "aa8ae9550d9471c49d718c71ec4604b2f702829e", features = ["native-file-dialog"] }
+serde_json = "1"
+
+[workspace]

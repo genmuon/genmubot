@@ -859,7 +859,12 @@ async fn store_opencode_key(
     key: &str,
     still_allowed: &impl Fn() -> Result<(), ApiError>,
 ) -> Result<Option<()>, ApiError> {
-    if !a.hooks.policy().in_team(a) || cfg!(any(test, feature = "test-support")) {
+    if !a.hooks.policy().in_team(a)
+        || cfg!(test)
+        || a.hooks
+            .test()
+            .is_some_and(|t| t.skip_team_opencode_sandbox())
+    {
         return opencode_auth_to(|| providers::cli(a, "opencode"), Some(key), still_allowed).await;
     }
     still_allowed()?;
@@ -1014,7 +1019,12 @@ async fn clear_opencode_account(
     a: &App,
     still_allowed: &impl Fn() -> Result<(), ApiError>,
 ) -> Result<Option<()>, ApiError> {
-    if !a.hooks.policy().in_team(a) || cfg!(any(test, feature = "test-support")) {
+    if !a.hooks.policy().in_team(a)
+        || cfg!(test)
+        || a.hooks
+            .test()
+            .is_some_and(|t| t.skip_team_opencode_sandbox())
+    {
         return opencode_auth_to(|| providers::cli(a, "opencode"), None, still_allowed).await;
     }
     still_allowed()?;
