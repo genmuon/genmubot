@@ -846,8 +846,8 @@ async fn openai_e2e_reasoning_incremental_tools_usage_400_fallback_and_scrubbed_
         assert!(!tool_names.contains(&"run_command"));
         assert!(!tool_names.contains(&"fetch_url"));
         assert!(!tool_names.contains(&"web_search"));
-        // Verify xhigh was mapped to "high" on initial request.
-        assert_eq!(reqs[0]["reasoning_effort"], "high");
+        // The first request keeps the exact choice. Only a rejection may drop it.
+        assert_eq!(reqs[0]["reasoning_effort"], "xhigh");
         // Verify tool result reached Call 2.
         assert!(reqs[2]["messages"].to_string().contains("world"));
         assert_eq!(
@@ -3799,4 +3799,40 @@ async fn read_file_extracts_office_and_pdf_documents_with_line_slicing() {
         sliced_past_cap.contains("truncated"),
         "expected truncation marker when sliced past cap, got: {sliced_past_cap:?}"
     );
+}
+
+#[test]
+fn named_effort_reaches_the_anthropic_wire_without_becoming_a_shared_budget() {
+    let request = |id: &str, level: Option<&str>, compat| {
+        build_anthropic_request_body(id, "", &[], &[], &[], level, compat).0
+    };
+    for model in ["claude-opus-5-5", "deepseek-v4-pro", "claude-sonnet-4-6"] {
+        for level in ["low", "high", "max"] {
+            let body = request(model, Some(level), AnthropicCompat::default());
+            assert_eq!(body["output_config"]["effort"], level);
+            assert!(body["thinking"].get("budget_tokens").is_none());
+        }
+        for (level, thinking) in [(None, true), (Some("high"), false)] {
+            let body = request(
+                model,
+                level,
+                AnthropicCompat {
+                    thinking,
+                    ..Default::default()
+                },
+            );
+            assert!(body.get("thinking").is_none() && body.get("output_config").is_none());
+        }
+    }
+    let legacy = request(
+        "claude-opus-4-5",
+        Some("medium"),
+        AnthropicCompat::default(),
+    );
+    assert_eq!(legacy["thinking"]["budget_tokens"], 8192);
+    let deep = request("deepseek-v4-pro", Some("max"), AnthropicCompat::default());
+    assert_eq!(deep["thinking"]["type"], "enabled");
+    let claude = request("claude-opus-5-5", Some("xhigh"), AnthropicCompat::default());
+    assert_eq!(claude["thinking"]["type"], "adaptive");
+    assert_eq!(claude["output_config"]["effort"], "xhigh");
 }

@@ -121,7 +121,7 @@ fn row(value: &Value) -> Option<Value> {
         .or_else(|| id.as_str())
         .map(str::to_owned)
         .unwrap_or_else(|| t("默认", &[]));
-    let efforts: Vec<Value> = value["efforts"]
+    let mut efforts: Vec<Value> = value["efforts"]
         .as_array()
         .into_iter()
         .flatten()
@@ -132,6 +132,22 @@ fn row(value: &Value) -> Option<Value> {
                 .map(|value| json!(value))
         })
         .collect();
+    // A slider must move in increasing order. Preserve the source's order for
+    // unfamiliar scales rather than translating them into invented levels.
+    let rank = |v: &Value| {
+        [
+            "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+        ]
+        .iter()
+        .position(|level| v == level)
+    };
+    if efforts.iter().all(|v| rank(v).is_some()) {
+        efforts.sort_by_key(rank);
+        efforts.dedup();
+    } else {
+        let mut seen = std::collections::HashSet::new();
+        efforts.retain(|effort| seen.insert(effort.clone()));
+    }
     let speeds: Vec<Value> = value["speeds"]
         .as_array()
         .into_iter()
@@ -141,9 +157,11 @@ fn row(value: &Value) -> Option<Value> {
             Some(json!({"id":id,"name":text(&speed["name"]).unwrap_or(id)}))
         })
         .collect();
-    Some(
-        json!({"id":id,"name":name,"description":text(&value["description"]).unwrap_or(""),"efforts":efforts,"speeds":speeds}),
-    )
+    let mut item = json!({"id":id,"name":name,"description":text(&value["description"]).unwrap_or(""),"efforts":efforts,"speeds":speeds});
+    if efforts.contains(&value["default_effort"]) {
+        item["default_effort"] = value["default_effort"].clone();
+    }
+    Some(item)
 }
 
 fn models(source: &Value) -> Vec<Value> {
@@ -194,11 +212,24 @@ fn cli_group(bot: &Value, cli: &Value) -> Value {
                     .flatten()
             })
     });
-    let preferred_row = preferred.map(|(at, _)| at);
+    let preferred_row = preferred.map(|(at, _)| at).or_else(|| {
+        // A CLI may resolve its default to a specific model. Only merge it
+        // with an exact, visible ID. A display name is never a stable key.
+        let default = cli["models"]
+            .as_array()?
+            .iter()
+            .find(|m| m.get("id").is_some_and(Value::is_null))?;
+        let id = default["resolved_model"].as_str().filter(|id| choice(id))?;
+        rows.iter()
+            .position(|row| row["id"] == id && !hidden(cli, &row["id"]))
+    });
     let mut lead = preferred_row
         .map(|at| rows[at].clone())
         .or_else(|| rows.iter().find(|item| item["id"].is_null()).cloned())
         .unwrap_or_else(fallback);
+    if let Some(at) = preferred_row {
+        lead["preferred_id"] = rows[at]["id"].clone();
+    }
     lead["id"] = Value::Null;
     lead["name"] = preferred_row
         .map(|at| rows[at]["name"].clone())
@@ -416,8 +447,8 @@ pub fn current(bot: &Value, groups: &[Value]) -> Value {
         }) && let Some(mut item) = row(raw)
         {
             item["unavailable"] = json!(false);
-            if let Some(effort) = raw["default_effort"].as_str().filter(|e| choice(e)) {
-                item["default_effort"] = json!(effort);
+            if let Some(id) = raw["preferred_id"].as_str().filter(|id| choice(id)) {
+                item["preferred_id"] = json!(id);
             }
             return item;
         }
@@ -430,6 +461,7 @@ pub fn current(bot: &Value, groups: &[Value]) -> Value {
         {
             item["unavailable"] = json!(false);
             item["default_effort"] = json!(effort);
+            item["legacy_effort"] = json!(effort);
             return item;
         }
     }
@@ -443,10 +475,102 @@ pub fn current(bot: &Value, groups: &[Value]) -> Value {
     item
 }
 
+/// A recent entry is only a lookup key into the live, permission-filtered catalogue.
+/// Keep neither names nor credentials in the device's workbench preferences.
+#[derive(Clone, Debug, Hash, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RecentModel {
+    target: crate::model::ModelTarget,
+    computer: Option<String>,
+    provider: String,
+    vendor: Option<String>,
+    model: Option<String>,
+    pub(crate) follow: bool,
+    effort: Option<String>,
+}
+
+pub(crate) const HISTORY_LIMIT: usize = 96;
+
+pub(crate) fn resolved_id(item: &Value) -> Option<&str> {
+    nullable(&item["id"]).or_else(|| nullable(&item["preferred_id"]))
+}
+
+impl RecentModel {
+    pub(crate) fn from_current(
+        target: crate::model::ModelTarget,
+        bot: &Value,
+        group: &Value,
+        item: &Value,
+    ) -> Option<Self> {
+        if item["unavailable"] == true
+            || bot["shown_company_model"]["available"] == false
+            || !group["unavailable"].is_null()
+        {
+            return None;
+        }
+        Some(Self {
+            target,
+            computer: nullable(&bot["computer"]).map(str::to_owned),
+            provider: group["provider"].as_str()?.to_owned(),
+            vendor: nullable(&group["vendor"]).map(str::to_owned),
+            model: resolved_id(item).map(str::to_owned),
+            follow: item["id"].is_null(),
+            effort: nullable(&bot["effort"])
+                .or_else(|| nullable(&item["legacy_effort"]))
+                .filter(|level| supports(item, level))
+                .map(str::to_owned),
+        })
+    }
+
+    pub(crate) fn in_scope(&self, target: &crate::model::ModelTarget, bot: &Value) -> bool {
+        &self.target == target && self.computer.as_deref() == nullable(&bot["computer"])
+    }
+
+    pub(crate) fn matches(&self, group: &Value, item: &Value) -> bool {
+        group["provider"] == self.provider
+            && self.vendor.as_deref() == nullable(&group["vendor"])
+            && self.model.as_deref() == resolved_id(item)
+    }
+
+    pub(crate) fn level<'a>(&'a self, item: &Value) -> Option<&'a str> {
+        self.effort
+            .as_deref()
+            .filter(|level| self.model.is_some() && supports(item, level))
+    }
+
+    pub(crate) fn remember(self, entries: &mut Vec<Self>) {
+        entries.retain(|entry| {
+            self.target != entry.target
+                || self.computer != entry.computer
+                || self.provider != entry.provider
+                || self.vendor != entry.vendor
+                || self.model != entry.model
+        });
+        entries.insert(0, self);
+        entries.truncate(HISTORY_LIMIT);
+    }
+}
+
 /// Produce a complete model choice for the Bot PATCH. The supplied row
 /// is resolved by id against the displayed group, so its arbitrary fields/capabilities
 /// cannot be copied into a request. The server remains the authority for availability.
 pub fn pick(bot: &Value, group: &Value, selected: &Value) -> Result<Value, String> {
+    let selected_id = selected
+        .get("id")
+        .filter(|id| id.is_null() || id.as_str().is_some_and(choice))
+        .ok_or("所选模型无效，请重新选择。")?;
+    let item = group["rows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|item| item.get("id") == Some(selected_id))
+        .and_then(row)
+        .ok_or("所选模型不在当前列表中，请重新读取。")?;
+    pick_listed(bot, group, &item)
+}
+
+/// The picker already holds the normalized row from this group. Searching
+/// the catalogue for every row while drawing a long list would be quadratic.
+pub(crate) fn pick_listed(bot: &Value, group: &Value, item: &Value) -> Result<Value, String> {
     if !group["unavailable"].is_null() {
         return Err("模型已不可用，请重新选择。".into());
     }
@@ -465,24 +589,13 @@ pub fn pick(bot: &Value, group: &Value, selected: &Value) -> Result<Value, Strin
     if !same_source(bot, group) && bot["can_change_provider"] == false {
         return Err("当前 Bot 暂时不能更换模型来源，请等待当前操作完成。".into());
     }
-    let selected_id = selected
-        .get("id")
-        .filter(|id| id.is_null() || id.as_str().is_some_and(choice))
-        .ok_or("所选模型无效，请重新选择。")?;
-    let item = group["rows"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|item| item.get("id") == Some(selected_id))
-        .and_then(row)
-        .ok_or("所选模型不在当前列表中，请重新读取。")?;
     if vendor.is_some() && item["id"].is_null() {
         return Err("请为供应商选择一个具体模型。".into());
     }
-    let effort = bot["effort"].as_str().filter(|effort| {
-        item["efforts"]
-            .as_array()
-            .is_some_and(|levels| levels.iter().any(|level| level.as_str() == Some(effort)))
+    let effort = bot["effort"].as_str().filter(|level| {
+        same_source(bot, group)
+            && nullable(&bot["model"]) == nullable(&item["id"])
+            && supports(item, level)
     });
     let speed = bot["speed"].as_str().filter(|speed| {
         item["speeds"].as_array().is_some_and(|speeds| {
@@ -497,7 +610,13 @@ pub fn pick(bot: &Value, group: &Value, selected: &Value) -> Result<Value, Strin
     )
 }
 
-/// Slider/tabs changes configure the Bot directly, with null restoring its default.
+pub(crate) fn supports(item: &Value, level: &str) -> bool {
+    item["efforts"]
+        .as_array()
+        .is_some_and(|levels| levels.iter().any(|value| value == level))
+}
+
+/// A null effort override restores the model default.
 pub fn effort(bot: &Value, groups: &[Value], selected: Option<&str>) -> Result<Value, String> {
     let item = current(bot, groups);
     if let Some(level) = selected

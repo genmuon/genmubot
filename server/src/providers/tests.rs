@@ -615,6 +615,39 @@ fn a_vendors_list_says_what_each_model_can_do_or_nothing_at_all() {
     assert!(listed_model(&json!({"id":"openai/Whisper-1"})).is_none());
 }
 #[test]
+fn gateway_effort_metadata_takes_precedence_over_a_generic_reasoning_flag() {
+    let list = |reasoning: Value| {
+        listed_model(
+            &json!({"id":"x/model","supported_parameters":["reasoning"],"reasoning":reasoning}),
+        )
+        .unwrap()
+    };
+    let row = list(
+        json!({"supported_efforts":["high","low","minimal","none","unknown"],"mandatory":true,"default_effort":"low"}),
+    );
+    assert_eq!(row["efforts"], json!(["minimal", "low", "high"]));
+    assert_eq!(row["default_effort"], "low");
+    let all =
+        list(json!({"supported_efforts":null,"default_enabled":false,"default_effort":"medium"}));
+    assert_eq!(all["efforts"], json!(LEVELS));
+    assert!(all["default_effort"].is_null());
+    assert_eq!(list(json!({"mandatory":true}))["efforts"], json!([]));
+    assert_eq!(list(json!({"supported_efforts":[]}))["efforts"], json!([]));
+}
+
+#[test]
+fn a_saved_vendor_filter_cannot_give_an_unrelated_model_a_slider() {
+    let chosen = vec![json!("high")];
+    for (id, engine, model) in [
+        ("openai", "codex", "gpt-4o"),
+        ("deepseek", "claude", "deepseek-chat"),
+    ] {
+        let row = vendor_models(id, engine, &[json!({"id":model})], Some(&chosen), false);
+        assert_eq!(row["models"][0]["efforts"], json!([]));
+    }
+}
+
+#[test]
 fn google_and_vertex_use_native_gemini_engine_and_clean_model_ids() {
     let list = json!({"data":[
         {"id":"models/gemini-2.5-pro"},
@@ -1712,4 +1745,152 @@ proptest::proptest! {
         let public_http = format!("http://example.com:{free_port}{path}");
         proptest::prop_assert!(clean_loopback_url_for(&public_http, &[blocked_port]).is_err());
     }
+}
+
+#[test]
+fn effort_metadata_overrides_family_hints_and_intersects_owner_limits() {
+    let rows: Vec<_> = [
+        json!({"id":"gpt-5.5","supported_reasoning_levels":[{"effort":"high"},{"effort":"low"},{"effort":"high"},{"effort":"bogus"}], "default_reasoning_level":"high"}),
+        json!({"id":"gpt-5.4","supported_reasoning_levels":[], "default_reasoning_level":"high"}),
+        json!({"id":"gpt-5.2","supported_reasoning_levels":["none","medium","high"],"default_reasoning_level":"medium"}),
+    ].iter().filter_map(listed_model).collect();
+    let allowed = vec![json!("low"), json!("high"), json!("none")];
+    let result = vendor_models("openai", "codex", &rows, Some(&allowed), false);
+    let models = &result["models"];
+    assert_eq!(models[0]["efforts"], json!(["low", "high"]));
+    assert_eq!(models[0]["default_effort"], "high");
+    assert_eq!(models[1]["efforts"], json!([]));
+    assert!(models[1].get("default_effort").is_none());
+    assert_eq!(models[2]["efforts"], json!(["none", "high"]));
+    assert!(models[2].get("default_effort").is_none());
+}
+
+#[test]
+fn effort_fallbacks_are_model_specific_and_never_enabled_for_a_plain_model() {
+    for (id, engine, model, levels, default) in [
+        (
+            "openai",
+            "codex",
+            "gpt-5.5",
+            &["none", "low", "medium", "high", "xhigh"][..],
+            Some("medium"),
+        ),
+        (
+            "openai",
+            "codex",
+            "gpt-5.4-pro",
+            &["medium", "high", "xhigh"],
+            Some("medium"),
+        ),
+        ("openai", "codex", "gpt-4o", &[], None),
+        (
+            "anthropic",
+            "claude",
+            "claude-opus-5-5",
+            &["low", "medium", "high", "xhigh", "max"],
+            Some("medium"),
+        ),
+        (
+            "anthropic",
+            "claude",
+            "claude-sonnet-4-6",
+            &["low", "medium", "high", "max"],
+            Some("high"),
+        ),
+        (
+            "deepseek",
+            "claude",
+            "deepseek-v4-pro",
+            &["low", "high", "max"],
+            Some("high"),
+        ),
+        (
+            GOOGLE,
+            "gemini",
+            "gemini-3-pro-preview",
+            &["low", "high"],
+            Some("high"),
+        ),
+        (
+            GOOGLE,
+            "gemini",
+            "gemini-4-neon",
+            &["low", "medium", "high", "xhigh"],
+            Some("high"),
+        ),
+        (
+            VERTEX,
+            "gemini",
+            "gemini-3.6-flash",
+            &["minimal", "low", "medium", "high"],
+            Some("medium"),
+        ),
+        (VERTEX, "gemini", "gemini-2.0-flash", &[], None),
+        (
+            "xai",
+            "codex",
+            "grok-4.5",
+            &["low", "medium", "high"],
+            Some("high"),
+        ),
+        (
+            "xai",
+            "codex",
+            "grok-4.3",
+            &["none", "low", "medium"],
+            Some("low"),
+        ),
+    ] {
+        let result = vendor_models(id, engine, &[json!({"id":model})], None, false);
+        assert_eq!(result["models"][0]["efforts"], json!(levels), "{model}");
+        assert_eq!(
+            result["models"][0]["default_effort"],
+            json!(default),
+            "{model}"
+        );
+    }
+}
+
+#[test]
+fn effort_defaults_from_native_sources_are_only_advertised_if_selectable() {
+    let cache = codex_listed(
+        &json!({"id":2,"result":{"data":[{"id":"sample","displayName":"Example","defaultReasoningEffort":"medium","supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"medium"}]}]}}),
+    );
+    let models = parse_codex(&cache, "");
+    assert!(models[0].get("resolved_model").is_none());
+    let configured = parse_codex(
+        &cache,
+        "model = \"sample\"\nmodel_reasoning_effort = \"low\"",
+    );
+    assert_eq!(configured[0]["resolved_model"], "sample");
+    assert_eq!(configured[0]["default_effort"], "low");
+    assert_eq!(models[0]["default_effort"], "medium");
+    assert_eq!(models[1]["default_effort"], "medium");
+    let claude = parse_claude(&json!({"response":{"response":{"models":[
+        {"value":"a","supportedEffortLevels":["low","max"],"defaultEffortLevel":"max"},
+        {"value":"b","supportedEffortLevels":["high"],"defaultEffortLevel":"max"}
+    ]}}}));
+    assert_eq!(claude[0]["default_effort"], "max");
+    assert!(claude[1].get("default_effort").is_none());
+}
+
+#[test]
+fn only_a_configured_or_unambiguous_default_can_be_pinned() {
+    let cache = codex_listed(&json!({"result":{"data":[
+        {"id":"first","displayName":"First"},
+        {"id":"second","displayName":"Second","isDefault":true,"supportedReasoningEfforts":["minimal","high"]}
+    ]}}));
+    let models = parse_codex(&cache, "");
+    assert_eq!(models[0]["resolved_model"], "second");
+    assert_eq!(models[0]["efforts"], json!(["minimal", "high"]));
+    let mut source = json!({"response":{"response":{"models":[
+        {"value":"default","resolvedModel":"claude-example"},
+        {"value":"example","resolvedModel":"claude-example"}
+    ]}}});
+    assert_eq!(parse_claude(&source)[0]["resolved_model"], "example");
+    source["response"]["response"]["models"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"value":"alias","resolvedModel":"claude-example"}));
+    assert!(parse_claude(&source)[0].get("resolved_model").is_none());
 }

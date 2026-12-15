@@ -389,11 +389,30 @@ pub(crate) struct Slider {
 
 const THUMB: f32 = 16.0;
 
+/// A stepped scale may have no known position until the first gesture. During
+/// the gesture the thumb follows the pointer while the caption previews a stop.
+pub(crate) struct LevelTrack {
+    pub inset: f32,
+    pub position: Option<f32>,
+    pub dragging: bool,
+    pub cancel: fn(&mut State),
+}
+
 impl Slider {
     /// `change` follows the key while it is held; `commit` runs once, on release or a key press.
     pub fn build(
         self,
         k: &Kit,
+        change: impl Fn(&mut State, f32) + Clone + 'static,
+        commit: impl Fn(&mut State, f32) + Clone + 'static,
+    ) -> El {
+        self.track(k, None, change, commit)
+    }
+
+    pub fn track(
+        self,
+        k: &Kit,
+        levels: Option<LevelTrack>,
         change: impl Fn(&mut State, f32) + Clone + 'static,
         commit: impl Fn(&mut State, f32) + Clone + 'static,
     ) -> El {
@@ -405,17 +424,27 @@ impl Slider {
             value,
             ..
         } = self;
-        let travel = width - THUMB;
+        let stepped = levels.is_some();
+        let dragging = levels.as_ref().is_some_and(|track| track.dragging);
+        let position = levels.as_ref().map_or(Some(value), |track| track.position);
+        let defined = position.is_some();
+        let inset = levels.as_ref().map_or(THUMB / 2.0, |track| track.inset);
+        let travel = width - 2.0 * inset;
+        let pad = inset - THUMB / 2.0;
+        let slide = if stepped {
+            Spring::from_motion(0.24, 0.12)
+        } else {
+            fast()
+        };
         let at = if max > min {
-            ((value - min) / (max - min)).clamp(0.0, 1.0)
+            ((position.unwrap_or(min) - min) / (max - min)).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let quantize = move |x: f32| {
-            (min + (((x - THUMB / 2.0) / travel).clamp(0.0, 1.0) * (max - min) / step).round()
-                * step)
-                .clamp(min, max)
-        };
+        let position_at = move |x: f32| min + ((x - inset) / travel).clamp(0.0, 1.0) * (max - min);
+        let quantize =
+            move |x: f32| (min + ((position_at(x) - min) / step).round() * step).clamp(min, max);
+        let preview = move |x: f32| if stepped { position_at(x) } else { quantize(x) };
         let (step_change, step_commit) = (change.clone(), commit.clone());
         let (limit_change, limit_commit) = (change.clone(), commit.clone());
         let mut e = el()
@@ -429,16 +458,16 @@ impl Slider {
             .a11y_value(self.value_text)
             .size(width, 24.0)
             .child(
-                el().size(width, 6.0)
-                    .absolute(0.0, 9.0)
+                el().size(width - 2.0 * pad, 6.0)
+                    .absolute(pad, 9.0)
                     .radius(crate::theme::radius::PILL)
                     .fill(crate::theme::well_fill(k))
                     .box_shadow(crate::theme::well_shade(k))
                     .a11y_hidden(),
             )
-            .child(
+            .children(defined.then(|| {
                 el().size(THUMB / 2.0 + at * travel, 6.0)
-                    .absolute(0.0, 9.0)
+                    .absolute(pad, 9.0)
                     .radius(crate::theme::radius::PILL)
                     .fill(k.c.bg_accent)
                     .box_shadow(rune::Shadow {
@@ -447,18 +476,20 @@ impl Slider {
                         inset: true,
                         ..Default::default()
                     })
-                    .motion(fast())
-                    .a11y_hidden(),
-            );
+                    .motion(slide)
+                    .a11y_hidden()
+            }));
         if let Some(every) = self.ticks.filter(|every| *every > 0.0 && max > min) {
             let first = (min / every).ceil() * every;
             let count = ((max - first) / every).floor() as usize;
             for tick in 0..=count {
                 let share = (first + tick as f32 * every - min) / (max - min);
+                let r = if stepped { 2.0 } else { 1.0 };
                 e = e.child(
-                    el().size(2.0, 2.0)
-                        .absolute(THUMB / 2.0 + share * travel - 1.0, 11.0)
-                        .fill(if share <= at + 1e-4 {
+                    el().size(2.0 * r, 2.0 * r)
+                        .radius(r)
+                        .absolute(inset + share * travel - r, 12.0 - r)
+                        .fill(if defined && share <= at + 1e-4 {
                             k.c.knob_on
                         } else {
                             k.c.text_muted
@@ -467,29 +498,56 @@ impl Slider {
                 );
             }
         }
-        e = e.child(
-            crate::theme::raise(k, el())
-                .key("thumb")
-                .size(THUMB, 20.0)
-                .absolute(at * travel, 2.0)
-                .radius(crate::theme::radius::SM)
-                .fill(crate::theme::neutral_25(k))
-                .center()
-                .motion(fast())
-                .focus_halo(k, crate::theme::radius::SM)
-                .child(
-                    el().size(2.0, 8.0)
-                        .radius(crate::theme::radius::PILL)
-                        .fill(k.c.bg_accent),
-                )
-                .a11y_hidden(),
-        );
+        if stepped && defined {
+            let radius = if dragging { 12.0 } else { 9.0 };
+            e = e.child(
+                crate::theme::raise(k, el())
+                    .key("thumb")
+                    .size(2.0 * radius, 2.0 * radius)
+                    .absolute(inset + at * travel - radius, 12.0 - radius)
+                    .radius(crate::theme::radius::PILL)
+                    .fill(Color::WHITE)
+                    .center()
+                    .motion(slide)
+                    .focus_halo(k, crate::theme::radius::PILL)
+                    .child(
+                        el().size(7.0, 7.0)
+                            .radius(crate::theme::radius::PILL)
+                            .fill(k.c.bg_accent),
+                    )
+                    .a11y_hidden(),
+            );
+        } else if !stepped {
+            e = e.child(
+                crate::theme::raise(k, el())
+                    .key("thumb")
+                    .size(THUMB, 20.0)
+                    .absolute(at * travel, 2.0)
+                    .radius(crate::theme::radius::SM)
+                    .fill(crate::theme::neutral_25(k))
+                    .center()
+                    .motion(fast())
+                    .focus_halo(k, crate::theme::radius::SM)
+                    .child(
+                        el().size(2.0, 8.0)
+                            .radius(crate::theme::radius::PILL)
+                            .fill(k.c.bg_accent),
+                    )
+                    .a11y_hidden(),
+            );
+        }
         if self.disabled {
             return e.opacity(0.45);
         }
         let (drag_change, drag_commit) = (change, commit);
         e.on_step(move |s: &mut State, steps, _| {
-            let next = (value + steps as f32 * step).clamp(min, max);
+            let next = if defined {
+                (value + steps as f32 * step).clamp(min, max)
+            } else if steps < 0 {
+                max
+            } else {
+                min
+            };
             step_change(s, next);
             step_commit(s, next);
         })
@@ -501,14 +559,20 @@ impl Slider {
         .on_drag(move |s: &mut State, d: &mut Drag, tx| match d.phase {
             Phase::Down => {
                 d.data = value;
-                drag_change(s, quantize(d.x));
+                drag_change(s, preview(d.x));
                 tx.instant();
             }
             Phase::Move => {
-                drag_change(s, quantize(d.x));
+                drag_change(s, preview(d.x));
                 tx.instant();
             }
-            Phase::Up if d.cancelled() => drag_change(s, d.data),
+            Phase::Up if d.cancelled() => {
+                if let Some(track) = &levels {
+                    (track.cancel)(s)
+                } else {
+                    drag_change(s, d.data)
+                }
+            }
             Phase::Up => drag_commit(s, quantize(d.x)),
         })
     }

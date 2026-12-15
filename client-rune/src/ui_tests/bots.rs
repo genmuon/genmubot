@@ -383,7 +383,7 @@ fn the_model_menu_stays_put_while_the_thinking_level_changes() {
         Action::ChooseModel { body, .. } if body["effort"] == "max")));
     let texts: Vec<String> = all_texts(&rt);
     assert!(texts.iter().any(|t| t == "最高"), "{texts:?}");
-    let back = slider[0] + slider[2] * 2.0 / 5.0;
+    let back = slider[0] + slider[2] / 4.0;
     rt.pointer_down(back, y);
     rt.pointer_move(back, y);
     rt.pointer_up(back, y);

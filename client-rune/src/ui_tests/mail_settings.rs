@@ -1904,15 +1904,11 @@ fn a_team_bot_on_an_isolated_mac_can_choose_its_signed_in_cli_subscriptions() {
     assert!(!rt.state.node_model_unavailable("alpha"));
     rt.tap_key("composer-model");
     rt.shown(&[
-        "model-source-codex",
-        "model-source-claude",
-        "model-source-openai",
-    ]);
-    rt.clicks(&[
-        "model-source-claude",
+        "model-codex-fixture-codex",
         "model-claude-fixture-claude",
-        "model-team-confirm",
+        "model-vendor-openai-api-model",
     ]);
+    rt.clicks(&["model-claude-fixture-claude", "model-team-confirm"]);
     assert!(
         matches!(last_act(&rt), Some(Action::ChooseModel { id, body })
         if id == "alpha" && body["provider"] == "claude" && body["vendor"].is_null()
@@ -1939,8 +1935,8 @@ fn a_team_bot_on_an_isolated_mac_can_choose_its_signed_in_cli_subscriptions() {
         )));
         rt.update(|s, _| super::panels::close(s));
         rt.tap_key("composer-model");
-        assert!(rt.no("model-source-codex") && rt.has("model-source-claude"));
-        assert_eq!(rt.has("model-source-openai"), enabled);
+        assert!(rt.no("model-codex-fixture-codex") && rt.has("model-claude-fixture-claude"));
+        assert_eq!(rt.has("model-vendor-openai-api-model"), enabled);
     }
 }
 
@@ -1973,7 +1969,7 @@ fn an_isolated_mac_keeps_a_draft_when_the_bots_native_cli_model_cannot_run() {
     )));
 
     rt.tap_key("composer-model");
-    assert!(rt.no("model-source-codex") && rt.has("model-vendor-openai-api-model"));
+    assert!(rt.no("model-codex-default") && rt.has("model-vendor-openai-api-model"));
     rt.clicks(&["model-vendor-openai-api-model", "model-team-confirm"]);
     assert!(matches!(last_act(&rt),
         Some(Action::ChooseModel { id, body }) if id == "alpha" && body["vendor"] == "openai"

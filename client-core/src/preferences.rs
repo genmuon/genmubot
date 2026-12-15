@@ -14,6 +14,7 @@ const NAVIGATION_KEYS: &[&str] = &[
     "selected",
     "selectionCleared",
     "threadOf",
+    "modelHistory",
     "foldedGroups",
     "dockLayouts",
     "desktopWidgets",
@@ -352,11 +353,18 @@ mod tests {
         profile
             .save_navigation(
                 &a,
-                &serde_json::json!({"drafts":{"bot":"private-a"},"selected":"bot","selectionBar":["copy","bot:b"],"desktopWidgets":{"timer":{"frame":null}},"dockLayouts":{"writing":{"columns":[["bots"]]}}}),
+                &serde_json::json!({"modelHistory":[{"model":"version-a"}],"drafts":{"bot":"private-a"},"selected":"bot","selectionBar":["copy","bot:b"],"desktopWidgets":{"timer":{"frame":null}},"dockLayouts":{"writing":{"columns":[["bots"]]}}}),
             )
             .unwrap();
         let loaded = Preferences::load(Some(home.path())).unwrap();
         assert_eq!(loaded.navigation(&a)["drafts"]["bot"], "private-a");
+        assert_eq!(
+            loaded.navigation(&a)["modelHistory"][0]["model"],
+            "version-a"
+        );
+        assert!(crate::workbench_preferences(&loaded.navigation(&a))
+            .get("modelHistory")
+            .is_none());
         assert_eq!(
             loaded.navigation(&a)["selectionBar"],
             serde_json::json!(["copy", "bot:b"])
@@ -607,7 +615,7 @@ mod tests {
             .is_err());
         profile.save_navigation(&scope, &navigation).unwrap();
         assert!(profile.navigation(&scope).get("composerHeight").is_none());
-        assert_eq!(NAVIGATION_KEYS.len(), 12);
+        assert_eq!(NAVIGATION_KEYS.len(), 13);
     }
 
     #[test]

@@ -271,7 +271,7 @@ fn company_picker_offers_open_code_console_with_its_own_engine() {
     assert_eq!(groups.len(), 1);
     assert_eq!(
         pick(&bot(), &groups[0], &groups[0]["rows"][0]).unwrap(),
-        json!({"provider":"opencode","model":"one","vendor":"opencode-console","effort":"high","speed":"fast"})
+        json!({"provider":"opencode","model":"one","vendor":"opencode-console","effort":null,"speed":"fast"})
     );
 }
 
@@ -309,7 +309,7 @@ fn pick_only_returns_model_fields_and_resolves_capabilities_from_the_group() {
     selected["api_key"] = "sensitive".into();
     assert_eq!(
         pick(&mine, &group, &selected).unwrap(),
-        json!({"provider":"codex","model":"a","vendor":null,"effort":"high","speed":"fast"})
+        json!({"provider":"codex","model":"a","vendor":null,"effort":null,"speed":"fast"})
     );
     let mut group = group;
     group["rows"][1]["efforts"] = json!([]);
@@ -330,11 +330,11 @@ fn model_choices_keep_the_target_provider_for_engine_and_vendor_changes() {
     );
     assert_eq!(
         pick(&mine, &result[1], &result[1]["rows"][1]).unwrap(),
-        json!({"provider":"claude","model":"a","vendor":null,"effort":"high","speed":"fast"})
+        json!({"provider":"claude","model":"a","vendor":null,"effort":null,"speed":"fast"})
     );
     assert_eq!(
         pick(&mine, &result[2], &result[2]["rows"][0]).unwrap(),
-        json!({"provider":"codex","model":"one","vendor":"custom","effort":"high","speed":"fast"})
+        json!({"provider":"codex","model":"one","vendor":"custom","effort":null,"speed":"fast"})
     );
 }
 
@@ -683,7 +683,7 @@ fn google_and_vertex_on_builtin_gemini_are_selectable_with_zero_clis_installed()
             "provider": "gemini",
             "model": "gemini-2.5-pro",
             "vendor": "google",
-            "effort": "medium",
+            "effort": null,
             "speed": null
         })
     );
@@ -694,7 +694,7 @@ fn google_and_vertex_on_builtin_gemini_are_selectable_with_zero_clis_installed()
             "provider": "gemini",
             "model": "gemini-2.5-pro",
             "vendor": "vertex",
-            "effort": "medium",
+            "effort": null,
             "speed": null
         })
     );
@@ -777,7 +777,7 @@ fn legacy_opencode_google_bot_and_prefixed_model_ids_normalize_cleanly() {
             "provider": "gemini",
             "model": "gemini-2.5-flash",
             "vendor": "google",
-            "effort": "medium",
+            "effort": null,
             "speed": null
         })
     );
@@ -913,7 +913,7 @@ mod proptests {
             prop_assert_eq!(patch["provider"].as_str(), Some("gemini"));
             prop_assert_eq!(patch["vendor"].as_str(), Some(vendor_id));
             prop_assert_eq!(patch["model"].as_str(), Some(model_id.as_str()));
-            prop_assert_eq!(patch["effort"].as_str(), Some(chosen_effort));
+            prop_assert_eq!(patch["effort"].as_str(), None);
         }
 
         /// When every model of a non-current vendor is hidden, ALL four group
@@ -964,4 +964,31 @@ mod proptests {
             }
         }
     }
+}
+
+#[test]
+fn changing_models_does_not_copy_another_models_effort_even_if_the_name_matches() {
+    let mut mine = bot();
+    mine["model"] = json!("a");
+    let result = groups(&mine, &[cli("codex"), cli("claude")], &[]);
+    let chosen = |g: usize, i: usize| pick(&mine, &result[g], &result[g]["rows"][i]).unwrap();
+    assert_eq!(chosen(0, 1)["effort"], "high");
+    assert_eq!(chosen(0, 2)["effort"], Value::Null);
+    assert_eq!(chosen(1, 1)["effort"], Value::Null);
+}
+
+#[test]
+fn only_declared_levels_and_a_valid_model_default_reach_the_slider() {
+    let mut source = cli("codex");
+    source["preferred"] = json!("a");
+    source["models"][1]["efforts"] = json!(["high", "low", "high", 9, "", "max"]);
+    source["models"][1]["default_effort"] = json!("high");
+    source["models"][2]["default_effort"] = json!("max");
+    let mine = bot();
+    let result = groups(&mine, &[source], &[]);
+    let lead = current(&mine, &result);
+    assert_eq!(lead["efforts"], json!(["low", "high", "max"]));
+    assert_eq!(lead["default_effort"], "high");
+    assert_eq!(lead["preferred_id"], "a");
+    assert_eq!(result[0]["rows"][2]["default_effort"], Value::Null);
 }

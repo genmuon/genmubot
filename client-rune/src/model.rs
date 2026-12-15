@@ -619,7 +619,7 @@ pub(crate) struct QueueEditor {
     pub text: TextEdit,
 }
 
-#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+#[derive(Clone, Debug, Hash, PartialEq, Eq, serde::Serialize, Deserialize)]
 pub(crate) struct ModelTarget {
     pub bot: String,
     /// None changes the Bot's choice. An empty string identifies a company main conversation.
@@ -1279,6 +1279,7 @@ pub struct State {
     /// The card a right-click menu stands over, back in front once the menu goes.
     pub(crate) menu_over: Option<String>,
     pub(crate) room: crate::view::room::RoomDraft,
+    pub(crate) model_history: Vec<crate::composition::models::RecentModel>,
     pub(crate) model_menu: crate::view::panels::ModelMenuState,
     pub(crate) model_changes: HashMap<ModelTarget, ModelChangeStatus>,
     pub(crate) pending_computer_moves: HashMap<String, u64>,
@@ -1632,6 +1633,7 @@ impl Default for State {
             text_menu: None,
             menu_over: None,
             room: Default::default(),
+            model_history: Vec::new(),
             model_menu: Default::default(),
             model_changes: HashMap::new(),
             pending_computer_moves: HashMap::new(),
