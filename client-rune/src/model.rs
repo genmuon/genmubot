@@ -1388,7 +1388,7 @@ pub struct State {
     pub composer_height: Option<f32>,
     pub(crate) composer_drag_height: Option<f32>,
     pub(crate) composer_drag_scroll: crate::view::composer_drag_scroll::DragScrollState,
-    /// A manual adjustment sets the exact height until the next edit, then becomes a minimum.
+    /// A manual adjustment holds the exact height until the next edit or chat change.
     pub(crate) composer_hold_height: bool,
     /// The width the one-line composer gave its words in each shape it has had (with the Input
     /// options key or not, times with words or not), and the composer's width then; past it the
@@ -1975,9 +1975,7 @@ impl State {
         self.edits.retain(|key, _| !key.starts_with("checklist-"));
         self.chat_view = self.chat_view.wrapping_add(1);
         self.reset_chat_read();
-        if !self.composer.text.is_empty() {
-            self.composer_hold_height = false;
-        }
+        self.composer_hold_height = false;
         self.chat_view
     }
 
