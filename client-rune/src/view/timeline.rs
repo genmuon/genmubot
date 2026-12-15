@@ -5,7 +5,11 @@ use crate::composition::{MessageReply, ReplyFrom};
 #[path = "timeline/approvals.rs"]
 pub(crate) mod approvals;
 
-const REPLY_WIDTH: f32 = 740.0;
+pub(super) const REPLY_WIDTH: f32 = 740.0;
+
+pub(super) fn owner_gutter(s: &State) -> f32 {
+    if s.avatars_owner { 40.0 } else { 0.0 }
+}
 
 fn stamp(message: &Value) -> Option<&str> {
     message["created_at"]
@@ -1335,10 +1339,7 @@ pub(super) fn message_row_indexed(
             line = line.child(face.mt(if speaker_name.is_some() { 1.0 } else { -6.0 }));
         }
         // The owner's avatar column stays clear, so a long reply ends where the owner's does.
-        if s.avatars_owner {
-            line = line.pr(40.0);
-        }
-        line = line.child(bubble.max_w(REPLY_WIDTH));
+        line = line.pr(owner_gutter(s)).child(bubble.max_w(REPLY_WIDTH));
     }
     entry.child(line.streaming(m["streaming"] == true))
 }
@@ -2709,7 +2710,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
     col()
         .w_full()
         .max_w(REPLY_WIDTH)
-        .pr(if s.avatars_owner { 40.0 } else { 0.0 })
+        .pr(owner_gutter(s))
         .child(card.build(k))
 }
 

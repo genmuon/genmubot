@@ -2770,6 +2770,14 @@ const PILLS_ROOM: f32 = 560.0;
 
 const CHAT_COLUMN: f32 = 850.0;
 
+// Keep the full reply and composer on the same left edge. Centering may already
+// clear the resting rail or the independent owner bar when the sidebar is hidden.
+fn desktop_chat_left(width: f32, sidebar_width: f32) -> f32 {
+    let margin = (width - sidebar_width - 20.0 - CHAT_COLUMN).max(0.0) * 0.5;
+    let reserved = island_dock::RAIL.max(island_dock::OWNER_WIDTH - sidebar_width);
+    20.0 + (reserved - margin).max(0.0)
+}
+
 pub(super) fn chat(
     s: &State,
     k: &Kit,
@@ -2972,9 +2980,7 @@ pub(super) fn chat(
         let pad_left = if narrow {
             16.0
         } else {
-            // Credit the margin of the centered column. An open bookmark floats over it.
-            let margin = (width - sidebar_width - 20.0 - CHAT_COLUMN).max(0.0) * 0.5;
-            20.0 + (island_dock::RAIL - margin).max(0.0)
+            desktop_chat_left(width, sidebar_width)
         };
         let pad_right = if narrow { 16.0 } else { 20.0 };
         let row_kit = k.clone();
@@ -3899,10 +3905,13 @@ fn composer(s: &State, k: &Kit, narrow: bool, width: f32, height: f32, sidebar_w
         .pl(if narrow {
             2.0
         } else {
-            let room = width - 20.0 - sidebar_width;
-            (296.0 - sidebar_width - ((room - CHAT_COLUMN).max(0.0) * 0.5)).max(20.0)
+            desktop_chat_left(width, sidebar_width)
         })
-        .pr(if narrow { 2.0 } else { 20.0 })
+        .pr(if narrow {
+            2.0
+        } else {
+            20.0 + super::timeline::owner_gutter(s)
+        })
         .pb(4.0);
     if execution_unavailable {
         zone = zone.child(
@@ -4073,6 +4082,9 @@ fn composer(s: &State, k: &Kit, narrow: bool, width: f32, height: f32, sidebar_w
     } else {
         crate::theme::radius::XL
     });
+    if !narrow {
+        form = form.max_w(super::timeline::REPLY_WIDTH);
+    }
     if s.files_over || super::chat_drop::over(s) {
         form = form.border(1.5, k.c.text_accent);
     }

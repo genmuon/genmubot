@@ -1624,19 +1624,39 @@ fn desktop_widget_bookmarks_do_not_take_space_from_the_conversation() {
     };
     assert_eq!(rect("island-shelf")[0], 286.0);
     assert_eq!(rect("chat-surface")[0], 296.0);
-    assert!(rect("composer")[0] <= 335.0);
+    assert_eq!(rect("composer")[0], rect("message-bubble")[0]);
+    assert_eq!(rect("composer")[0], rect("chat-surface")[0] + 48.0 + 20.0);
+}
+
+#[test]
+fn a_multiline_draft_stays_aligned_when_the_sidebar_is_minimized() {
+    let mut s = state();
+    s.island_dock.layout.columns.clear();
+    s.messages[0]["text"] = json!("A reply that wraps across several lines. ".repeat(16));
+    s.composer = TextEdit::new("First line\nSecond line");
+    let rt = runtime(s, (1180.0, 800.0));
+    let owner = rect(&rt, "owner-bar");
+    let reply = rect(&rt, "message-bubble");
+    let composer = rect(&rt, "composer");
+    assert!(composer[0] >= owner[0] + owner[2] + 10.0);
+    assert_eq!((composer[0], composer[2]), (reply[0], reply[2]));
 }
 
 #[test]
 fn desktop_bookmark_hover_keeps_the_wider_reply_and_composer_in_place() {
     // The old reply cap was 680pt. At 880pt, the old bookmark gutter left under 400pt.
-    for (width, ui_size, min_reply) in [
-        (1440.0, 100.0, 680.0),
-        (880.0, 100.0, 400.0),
-        (1100.0, 125.0, 400.0),
+    for (width, ui_size, owner_avatar, min_reply) in [
+        (1110.0, 100.0, true, 670.0),
+        (1110.0, 100.0, false, 710.0),
+        (1180.0, 100.0, true, 720.0),
+        (1440.0, 100.0, true, 680.0),
+        (1440.0, 100.0, false, 680.0),
+        (880.0, 100.0, true, 400.0),
+        (1100.0, 125.0, true, 400.0),
     ] {
         let mut s = state();
         s.ui_size = ui_size;
+        s.avatars_owner = owner_avatar;
         s.islands = vec![json!({"id":"notes","name":"Project notes"})];
         s.messages[0]["text"] = json!("A reply that wraps across several lines. ".repeat(16));
         s.composer = TextEdit::new("Keep this draft in place");
@@ -1654,6 +1674,12 @@ fn desktop_bookmark_hover_keeps_the_wider_reply_and_composer_in_place() {
         };
         let before = layout(&rt);
         let reply = before[2];
+        let composer = before[3];
+        assert!(
+            (reply[0] - composer[0]).abs() < 1.0
+                && (reply[0] + reply[2] - composer[0] - composer[2]).abs() < 1.0,
+            "{width} at {ui_size}%: reply {reply:?}, composer {composer:?}"
+        );
         assert!(
             reply[2] > min_reply * zoom,
             "{width} at {ui_size}%: {reply:?}"
