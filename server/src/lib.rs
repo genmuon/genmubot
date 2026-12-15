@@ -2607,9 +2607,7 @@ fn claim_and_plan_turn(
             running["ephemeral_cli"] = true.into();
         }
         // Record the primary too: a personal Bot may move before its owner opens a failed turn.
-        if shared || a.hooks.policy().in_team(a) || computer.is_some() {
-            running["execution_node"] = computer.as_deref().unwrap_or(node::SERVER).into();
-        }
+        running["execution_node"] = computer.as_deref().unwrap_or(node::SERVER).into();
         if let Some(owner) = desktop_owner.as_deref() {
             running["execution_owner"] = owner.into();
         }
