@@ -71,6 +71,7 @@ pub fn workbench(poll: fn(&mut State, f64, &mut Tx) -> bool) -> AppSpec<State> {
             ("groups", fixtures::groups),
             ("working-room", fixtures::working_room),
             ("models", fixtures::models),
+            ("model-picker", fixtures::model_picker),
             ("model-switch-saving", |s| {
                 fixtures::model_switch(s, crate::model::ModelChangeStatus::Saving(1))
             }),

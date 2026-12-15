@@ -40,13 +40,80 @@ pub(super) struct Preset {
     /// the word, the first that does ("" is any model). No word, no level offered.
     pub(super) efforts: &'static [(&'static str, &'static [&'static str])],
 }
-impl Preset {
-    fn levels(&self, model: &str) -> Option<Vec<Value>> {
-        let model = model.to_lowercase();
-        let rule = self.efforts.iter().find(|(word, _)| model.contains(word));
-        rule.map(|(_, levels)| levels.iter().map(|level| json!(level)).collect())
-    }
+// Model lists from these APIs may carry only an ID. Match documented models,
+// including dated snapshots, without applying a provider-wide scale to unknown IDs.
+fn documented_effort(
+    vendor: &str,
+    name: &str,
+) -> Option<(&'static [&'static str], Option<&'static str>)> {
+    const THREE: &[&str] = &["low", "medium", "high"];
+    const FOUR: &[&str] = &["low", "medium", "high", "xhigh"];
+    const FIVE: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+    const OFF: &[&str] = &["none", "low", "medium", "high", "xhigh"];
+    const MINIMAL: &[&str] = &["minimal", "low", "medium", "high"];
+    let name = name.to_ascii_lowercase();
+    let id = name
+        .rsplit_once("-20")
+        .filter(|(_, date)| {
+            let digits = date.replace('-', "");
+            digits.len() == 6 && digits.bytes().all(|c| c.is_ascii_digit())
+        })
+        .map_or(name.as_str(), |(id, _)| id);
+    let high = Some("high");
+    let medium = Some("medium");
+    let rule: (&[&str], Option<&str>) = match vendor {
+        "openai" => match id {
+            "gpt-6.3-astra" | "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-6-astra" => (FIVE, None),
+            "gpt-6.1-sol" => (FIVE, medium),
+            "gpt-6-sol" | "gpt-6-luna" | "gpt-5.6" | "gpt-5.6-sol" => {
+                (&["none", "low", "medium", "high", "xhigh", "max"], medium)
+            }
+            "gpt-5.5-pro" => (&["medium", "high", "xhigh"], high),
+            "gpt-5.4-pro" => (&["medium", "high", "xhigh"], medium),
+            "gpt-5.2-pro" => (&["medium", "high", "xhigh"], None),
+            "gpt-5.5" => (OFF, medium),
+            "gpt-5.4" | "gpt-5.4-mini" | "gpt-5.4-nano" | "gpt-5.2" => (OFF, Some("none")),
+            "gpt-5.1" => (&["none", "low", "medium", "high"], Some("none")),
+            "gpt-5" | "gpt-5-mini" | "gpt-5-nano" => (MINIMAL, medium),
+            "o1" | "o3" | "o3-mini" | "o4-mini" => (THREE, medium),
+            _ => return None,
+        },
+        "anthropic" => match id {
+            "claude-opus-5-5" | "claude-haiku-5-5" => (FIVE, medium),
+            "claude-sonnet-5-5" | "claude-sonnet-5" | "claude-opus-5" | "claude-opus-4-8"
+            | "claude-opus-4-7" | "claude-fable-5" | "claude-fable-5-1" | "claude-fable-5-2"
+            | "claude-mythos-5" | "claude-mythos-5-1" | "claude-mythos-5-2" => (FIVE, high),
+            "claude-sonnet-4-6" | "claude-opus-4-6" => (&["low", "medium", "high", "max"], high),
+            "claude-opus-4-5" => (THREE, high),
+            _ => return None,
+        },
+        GOOGLE | VERTEX => match id.strip_suffix("-preview").unwrap_or(id) {
+            "gemini-4-neon" | "gemini-4-hydrogen" => (FOUR, high),
+            "gemini-4-carbon" | "gemini-4-argon" | "gemini-3.8-flash" => (THREE, medium),
+            "gemini-3.6-flash" => (MINIMAL, medium),
+            "gemini-3.5-flash-lite" | "gemini-3.1-flash-lite" => (MINIMAL, Some("minimal")),
+            "gemini-3.1-pro" => (THREE, high),
+            "gemini-3-pro" => (&["low", "high"], high),
+            "gemini-3-flash" => (MINIMAL, high),
+            "gemini-2.5-pro" | "gemini-2.5-flash" | "gemini-2.5-flash-lite" => (THREE, None),
+            _ => return None,
+        },
+        "xai" => match id {
+            "grok-4.7" | "grok-4.6" => (FOUR, high),
+            "grok-4.5" => (THREE, high),
+            "grok-4.3" => (&["none", "low", "medium"], Some("low")),
+            _ => return None,
+        },
+        "deepseek" if id.starts_with("deepseek-v4") => (&["low", "high", "max"], high),
+        _ => return None,
+    };
+    Some(rule)
 }
+
+pub(crate) fn adaptive_claude(model: &str) -> bool {
+    documented_effort("anthropic", model).is_some_and(|(levels, _)| levels.contains(&"max"))
+}
+
 pub const OPENCODE_CONSOLE: &str = "opencode-console";
 /// Built-in native Gemini API presets (Google AI Studio and Google Vertex AI).
 pub const GOOGLE: &str = "google";
@@ -84,7 +151,7 @@ pub(super) const PRESETS: &[Preset] = &[
             "https://api.openai.com/v1",
             "https://api.openai.com/v1/models",
         )],
-        efforts: &[("", &["low", "medium", "high", "xhigh", "max"])],
+        efforts: &[],
     },
     Preset {
         id: GOOGLE,
@@ -95,7 +162,7 @@ pub(super) const PRESETS: &[Preset] = &[
             "https://generativelanguage.googleapis.com/v1beta",
             "https://generativelanguage.googleapis.com/v1beta/openai/models",
         )],
-        efforts: &[("", &["low", "medium", "high"])],
+        efforts: &[],
     },
     Preset {
         id: VERTEX,
@@ -106,7 +173,7 @@ pub(super) const PRESETS: &[Preset] = &[
             "https://aiplatform.googleapis.com/v1",
             "https://aiplatform.googleapis.com/v1/publishers/google/models",
         )],
-        efforts: &[("", &["low", "medium", "high"])],
+        efforts: &[],
     },
     Preset {
         id: OPENCODE_CONSOLE,
@@ -139,8 +206,7 @@ pub(super) const PRESETS: &[Preset] = &[
             "https://api.deepseek.com/anthropic",
             "https://api.deepseek.com/models",
         )],
-        // low, high and max are its levels; it runs the rest as the nearest of them.
-        efforts: &[("", &["low", "high", "max"])],
+        efforts: &[],
     },
     Preset {
         id: "moonshot",
@@ -262,7 +328,7 @@ pub(super) const PRESETS: &[Preset] = &[
         engine: "codex",
         keys_page: "https://console.x.ai",
         regions: &[("https://api.x.ai/v1", "https://api.x.ai/v1/models")],
-        efforts: &[("", &["low", "medium", "high", "xhigh"])],
+        efforts: &[],
     },
     Preset {
         id: OLLAMA,
@@ -461,30 +527,54 @@ pub(super) fn vendor_models(
     } else {
         json!([])
     };
+    // These presets describe effort per model. A saved vendor filter can only narrow
+    // that set. Custom relays can still use owner-supplied levels if discovery is silent.
+    let per_model = matches!(
+        id,
+        "anthropic" | "openai" | "xai" | "deepseek" | GOOGLE | VERTEX
+    );
     let mut levels = [false; LEVELS.len()];
     let mut explicit = false;
     let models = listed
         .iter()
         .filter_map(|m| {
+            let model_id = m["id"].as_str()?;
+            let documented = documented_effort(id, model_id);
             let own = m["efforts"]
                 .as_array()
                 .cloned()
-                .or_else(|| preset?.levels(m["id"].as_str()?));
+                .or_else(|| {
+                    let levels = documented.map(|(levels, _)| levels).or_else(|| {
+                        let lower = model_id.to_lowercase();
+                        preset?
+                            .efforts
+                            .iter()
+                            .find(|(word, _)| lower.contains(word))
+                            .map(|(_, levels)| *levels)
+                    })?;
+                    Some(levels.iter().map(|level| json!(level)).collect())
+                })
+                .or_else(|| per_model.then(Vec::new));
             if let Some(own) = &own {
                 explicit = true;
                 for (index, level) in LEVELS.iter().enumerate() {
                     levels[index] |= own.iter().any(|l| l == level);
                 }
             }
-            let id = m["id"].as_str()?;
-            let name = m["name"].as_str().unwrap_or(id);
+            let name = m["name"].as_str().unwrap_or(model_id);
             let efforts = effective_efforts(own.as_ref(), chosen);
-            Some(model(
-                id.into(),
-                name.into(),
-                "".into(),
-                Value::Array(efforts),
-                speeds.clone(),
+            let default = m["default_effort"]
+                .as_str()
+                .or_else(|| documented.and_then(|(_, level)| level));
+            Some(with_default_effort(
+                model(
+                    model_id.into(),
+                    name.into(),
+                    "".into(),
+                    Value::Array(efforts),
+                    speeds.clone(),
+                ),
+                default,
             ))
         })
         .collect();
@@ -507,9 +597,7 @@ pub(super) fn vendor_models(
                 })
                 .collect(),
         )
-    } else if id == "anthropic" {
-        Some(vec!["low", "medium", "high", "max"])
-    } else if is_local_vendor(id) || id == OPENCODE_CONSOLE {
+    } else if per_model || is_local_vendor(id) || id == OPENCODE_CONSOLE {
         Some(Vec::new())
     } else {
         None
@@ -838,8 +926,7 @@ pub(super) async fn probe_custom(
     probe(&format!("{base_url}{path}"), key).await
 }
 
-/// One row of a vendor's list. Anthropic spells out each level, OpenRouter only says whether a
-/// model takes one, and elsewhere nothing is said, which stays null rather than meaning "none".
+/// Preserve the difference between a silent vendor (null) and a model with no selector ([]).
 pub(super) fn listed_model(m: &Value) -> Option<Value> {
     let id = m["id"].as_str().filter(|id| bot_config::valid_choice(id))?;
     let lower = id.to_lowercase();
@@ -852,9 +939,44 @@ pub(super) fn listed_model(m: &Value) -> Option<Value> {
         .filter(|name| name.len() <= 256)
         .unwrap_or(id);
     let levels = &m["capabilities"]["effort"];
-    let efforts = if levels.is_object() {
-        let supported = LEVELS.iter().filter(|l| levels[**l]["supported"] == true);
+    let reasoning = &m["reasoning"];
+    let allowed = LEVELS
+        .iter()
+        .copied()
+        .filter(|&level| level != "none" || reasoning["mandatory"] != true);
+    let reported = [
+        "supported_reasoning_levels",
+        "supportedReasoningEfforts",
+        "supportedEffortLevels",
+        "reasoning_efforts",
+        "supported_efforts",
+        "efforts",
+    ]
+    .into_iter()
+    .find_map(|key| m[key].as_array())
+    .or_else(|| reasoning["supported_efforts"].as_array());
+    let efforts = if let Some(values) = reported {
+        json!(allowed
+            .filter(|&level| values.iter().any(|value| value == level
+                || value["effort"] == level
+                || value["reasoningEffort"] == level))
+            .collect::<Vec<_>>())
+    } else if levels.is_object() {
+        let supported = LEVELS.iter().filter(|l| {
+            levels["supported"] != false
+                && (levels[**l]["supported"] == true || levels[**l] == true)
+        });
         json!(supported.collect::<Vec<_>>())
+    } else if reasoning.is_object() {
+        // OpenRouter uses explicit null for all effort values and omission for no selector.
+        if reasoning
+            .get("supported_efforts")
+            .is_some_and(Value::is_null)
+        {
+            json!(allowed.collect::<Vec<_>>())
+        } else {
+            json!([])
+        }
     } else if let Some(parameters) = m["supported_parameters"].as_array() {
         if parameters
             .iter()
@@ -867,7 +989,24 @@ pub(super) fn listed_model(m: &Value) -> Option<Value> {
     } else {
         Value::Null
     };
-    Some(json!({"id":id,"name":name,"efforts":efforts}))
+    let default = [
+        "default_reasoning_level",
+        "defaultReasoningEffort",
+        "defaultEffortLevel",
+        "default_effort",
+    ]
+    .iter()
+    .find_map(|key| m[*key].as_str())
+    .or_else(|| levels["default"].as_str())
+    .or_else(|| {
+        reasoning["default_effort"]
+            .as_str()
+            .filter(|_| reasoning["default_enabled"] != false)
+    });
+    Some(with_default_effort(
+        json!({"id":id,"name":name,"efforts":efforts}),
+        default,
+    ))
 }
 pub(super) fn vendor_client() -> &'static reqwest::Client {
     crate::http_client::no_redirect()
@@ -1114,9 +1253,12 @@ pub(super) fn google_models(body: Value) -> Vec<Value> {
         .filter_map(|row| {
             let id = row["id"].as_str()?;
             let id = crate::gemini_bridge::normalize_model_id(id);
-            id.starts_with("gemini-")
-                .then(|| listed_model(&json!({"id": id, "name": id})))
-                .flatten()
+            if !id.starts_with("gemini-") {
+                return None;
+            }
+            let mut model = row.clone();
+            model["id"] = json!(id);
+            listed_model(&model)
         })
         .take(MAX_VENDOR_MODELS)
         .collect()
@@ -1137,14 +1279,6 @@ pub(super) fn curated_vertex_models() -> Vec<Value> {
 pub(super) fn vertex_models(body: Value) -> Vec<Value> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
-    let mut push_id = |raw: &str| {
-        let clean = crate::gemini_bridge::normalize_model_id(raw);
-        if clean.starts_with("gemini-") && seen.insert(clean.clone()) {
-            if let Some(row) = listed_model(&json!({"id": clean, "name": clean})) {
-                out.push(row);
-            }
-        }
-    };
     for row in body["models"]
         .as_array()
         .into_iter()
@@ -1152,7 +1286,15 @@ pub(super) fn vertex_models(body: Value) -> Vec<Value> {
         .chain(body["data"].as_array().into_iter().flatten())
     {
         if let Some(raw) = row["id"].as_str().or_else(|| row["name"].as_str()) {
-            push_id(raw);
+            let clean = crate::gemini_bridge::normalize_model_id(raw);
+            if clean.starts_with("gemini-") && seen.insert(clean.clone()) {
+                let mut model = row.clone();
+                model["id"] = json!(clean);
+                model["name"] = json!(clean);
+                if let Some(entry) = listed_model(&model) {
+                    out.push(entry);
+                }
+            }
         }
     }
     for curated in curated_vertex_models() {

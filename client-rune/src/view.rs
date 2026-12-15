@@ -2323,7 +2323,7 @@ fn menu_layer(
             },
         ),
         "composer-model" => (
-            panels::model_menu(s, k),
+            panels::model_menu(s, k, view[1]),
             panels::model_anchor(s),
             "模型选项",
         ),

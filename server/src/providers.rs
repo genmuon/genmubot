@@ -46,6 +46,7 @@ pub use node_vendors::{
 use node_vendors::{sync_candidates, SyncRequest};
 #[cfg(unix)]
 pub use node_vendors::{SyncRequest as TeamSyncRequest, SyncVendor};
+pub(crate) use vendors::adaptive_claude;
 use vendors::*;
 #[cfg(unix)]
 pub use vendors::{
@@ -64,7 +65,7 @@ pub use vendors::{
 pub use vendors::{LMSTUDIO, OLLAMA};
 
 const MAX_VENDOR_MODELS: usize = 1000;
-const LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+pub(crate) const LEVELS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 pub const INSTALL_NODE_OWNER: &str = "只有设备所有者能安装这里的 CLI。";
 /// A team sandbox runs OpenCode only on the company's OpenCode models (`runner::run`).
 pub const TEAM_OPENCODE_COMPANY_ONLY: &str =
@@ -84,6 +85,18 @@ fn model(id: Value, name: Value, description: Value, efforts: Value, speeds: Val
     row["description"] = description;
     row["efforts"] = efforts;
     row["speeds"] = speeds;
+    row
+}
+/// Omission follows the provider. Only position its thumb when the advertised
+/// default is also on the effective (possibly restricted) scale.
+fn with_default_effort(mut row: Value, default: Option<&str>) -> Value {
+    if let Some(level) = default.filter(|&level| {
+        row["efforts"]
+            .as_array()
+            .is_some_and(|choices| choices.iter().any(|v| v == level))
+    }) {
+        row["default_effort"] = json!(level);
+    }
     row
 }
 /// Whether it is signed in, as whom, and its models.

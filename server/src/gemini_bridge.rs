@@ -126,13 +126,10 @@ pub fn valid_model_id(model: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// Maps `effort` (`low` / `medium` / `high`) to Gemini `generationConfig.thinkingConfig`.
+/// Maps a model’s supported effort to Gemini `generationConfig.thinkingConfig`.
 /// Gemini 2.5 uses `thinkingBudget`; Gemini 3+ and newer models use `thinkingLevel`.
 pub fn thinking_config(model: &str, effort: Option<&str>) -> Option<Value> {
     let effort = effort?.trim().to_ascii_lowercase();
-    if !matches!(effort.as_str(), "low" | "medium" | "high") {
-        return None;
-    }
     let clean = normalize_model_id(model).to_ascii_lowercase();
     if clean.contains("2.5") {
         let budget = match effort.as_str() {
@@ -147,9 +144,11 @@ pub fn thinking_config(model: &str, effort: Option<&str>) -> Option<Value> {
         }))
     } else {
         let level = match effort.as_str() {
+            "minimal" => "MINIMAL",
             "low" => "LOW",
             "medium" => "MEDIUM",
             "high" => "HIGH",
+            "xhigh" => "XHIGH",
             _ => return None,
         };
         Some(json!({
@@ -3150,6 +3149,22 @@ dK0Hj/rEB9f6KPUBp4Kys8U=
 -----END PRIVATE KEY-----"
     );
 
+    #[test]
+    fn native_thinking_preserves_the_extended_levels() {
+        for (model, effort, sent) in [
+            ("gemini-3.6-flash", "minimal", "MINIMAL"),
+            ("google/gemini-4-neon", "xhigh", "XHIGH"),
+        ] {
+            assert_eq!(
+                thinking_config(model, Some(effort)).unwrap()["thinkingLevel"],
+                sent
+            );
+            assert!(thinking_config(model, None).is_none());
+        }
+        assert!(thinking_config("gemini-2.5-pro", Some("minimal")).is_none());
+        assert!(thinking_config("gemini-4-neon", Some("max")).is_none());
+    }
+
     proptest! {
         #[test]
         fn thinking_config_maps_25_to_budget_and_newer_to_level(
@@ -3168,7 +3183,8 @@ dK0Hj/rEB9f6KPUBp4Kys8U=
             let cfg = thinking_config(&model, Some(&effort));
             let lower = effort.trim().to_ascii_lowercase();
             match lower.as_str() {
-                "low" | "medium" | "high" => {
+                "low" | "medium" | "high" | "minimal" | "xhigh"
+                    if !model_body.contains("2.5") || matches!(lower.as_str(),"low"|"medium"|"high") => {
                     let cfg = cfg.expect("valid effort must produce thinkingConfig");
                     prop_assert_eq!(cfg["includeThoughts"].as_bool(), Some(true));
                     if model_body.contains("2.5") {

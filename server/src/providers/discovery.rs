@@ -410,7 +410,32 @@ pub(super) fn parse_claude(init: &Value) -> Vec<Value> {
             } else {
                 (m["value"].clone(), claude_model_name(m))
             };
-            model(id, name, m["description"].clone(), efforts, speeds)
+            let mut row = with_default_effort(
+                model(id, name, m["description"].clone(), efforts, speeds),
+                m["defaultEffortLevel"]
+                    .as_str()
+                    .or_else(|| m["defaultEffort"].as_str()),
+            );
+            if m["value"] == "default" {
+                if let Some(resolved) = m["resolvedModel"].as_str() {
+                    // An alias may have the same label as another version.
+                    // Only link the default to a unique listed model ID.
+                    let mut matches =
+                        response["models"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|candidate| {
+                                candidate["value"] != "default"
+                                    && (candidate["value"] == resolved
+                                        || candidate["resolvedModel"] == resolved)
+                            });
+                    if let (Some(candidate), None) = (matches.next(), matches.next()) {
+                        row["resolved_model"] = candidate["value"].clone();
+                    }
+                }
+            }
+            row
         })
         .collect()
 }
@@ -953,7 +978,12 @@ pub(super) fn parse_codex(cache: &Value, config: &str) -> Vec<Value> {
             .as_array()
             .into_iter()
             .flatten()
-            .map(|level| level["effort"].clone())
+            .filter_map(|level| {
+                level["effort"]
+                    .as_str()
+                    .or_else(|| level.as_str())
+                    .map(Value::from)
+            })
             .collect()
     };
     let speeds = |m: &Value| -> Value {
@@ -965,34 +995,43 @@ pub(super) fn parse_codex(cache: &Value, config: &str) -> Vec<Value> {
             .collect()
     };
     // Only the top level: `model` inside a [profiles.x] table is not the default.
-    let configured = config
-        .lines()
-        .take_while(|line| !line.trim_start().starts_with('['))
-        .find_map(|line| {
-            let (key, value) = line.split_once('=')?;
-            (key.trim() == "model").then(|| value.trim().trim_matches('"'))
-        });
-    let default = configured
-        .and_then(|slug| listed.iter().find(|m| m["slug"] == slug))
-        .or(listed.first());
-    default
+    let configured = |name| {
+        config
+            .lines()
+            .take_while(|line| !line.trim_start().starts_with('['))
+            .find_map(|line| {
+                let (key, value) = line.split_once('=')?;
+                (key.trim() == name).then(|| value.trim().trim_matches('"'))
+            })
+    };
+    let configured_effort = configured("model_reasoning_effort");
+    let option = |m: &Value, id, name, description| {
+        with_default_effort(
+            model(id, name, description, efforts(m), speeds(m)),
+            configured_effort.or_else(|| m["default_reasoning_level"].as_str()),
+        )
+    };
+    let resolved = match configured("model") {
+        Some(slug) => listed.iter().find(|m| m["slug"] == slug),
+        None => listed.iter().find(|m| m["is_default"] == true),
+    };
+    // The first visible row is a display fallback, not proof of what the CLI will run.
+    resolved
+        .or(listed.first())
         .map(|m| {
-            model(
-                Value::Null,
-                "默认".into(),
-                m["display_name"].clone(),
-                efforts(m),
-                speeds(m),
-            )
+            let mut row = option(m, Value::Null, "默认".into(), m["display_name"].clone());
+            if resolved.is_some() {
+                row["resolved_model"] = m["slug"].clone();
+            }
+            row
         })
         .into_iter()
         .chain(listed.iter().map(|m| {
-            model(
+            option(
+                m,
                 m["slug"].clone(),
                 m["display_name"].clone(),
                 m["description"].clone(),
-                efforts(m),
-                speeds(m),
             )
         }))
         .collect()
@@ -1062,11 +1101,13 @@ pub(super) fn codex_listed(reply: &Value) -> Value {
                 "description": m["description"],
                 "visibility": if m["hidden"] == true { "hide" } else { "list" },
                 "priority": rank,
+                "is_default":m["isDefault"],
+                "default_reasoning_level":m["defaultReasoningEffort"],
                 "supported_reasoning_levels": m["supportedReasoningEfforts"]
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .map(|level| json!({"effort": level["reasoningEffort"]}))
+                    .map(|level| json!({"effort": level["reasoningEffort"].as_str().or_else(||level.as_str())}))
                     .collect::<Vec<_>>(),
                 "service_tiers": m["serviceTiers"],
             })

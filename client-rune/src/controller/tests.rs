@@ -5016,3 +5016,26 @@ fn onboarding_setup_preferences_survive_initial_empty_preferences_load() {
         "carried onboarding appearance must be flushed back to backend preferences"
     );
 }
+
+#[test]
+fn model_history_restores_only_bounded_keys_and_clears_on_session_change() {
+    let mut source = State::default();
+    crate::fixtures::model_picker(&mut source);
+    let snapshot = saved(&source);
+    let first = &snapshot["modelHistory"][0];
+    assert_eq!(first["model"], "opus");
+    assert_eq!(first["effort"], "xhigh");
+    assert!(first.get("name").is_none());
+    let mut restored = State::default();
+    apply_preferences(&mut restored, 0, snapshot.clone());
+    assert_eq!(saved(&restored)["modelHistory"], snapshot["modelHistory"]);
+    let limit = crate::composition::models::HISTORY_LIMIT;
+    apply_preferences(
+        &mut restored,
+        0,
+        json!({"modelHistory":vec![first;limit+100]}),
+    );
+    assert_eq!(restored.model_history.len(), limit);
+    reset_business_state(&mut restored);
+    assert!(restored.model_history.is_empty());
+}

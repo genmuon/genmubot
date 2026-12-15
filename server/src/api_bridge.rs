@@ -251,7 +251,7 @@ impl Config {
                 "--no-builtin-tools" => no_builtin_tools = true,
                 "--effort" => {
                     let v = next(&mut i)?;
-                    if !matches!(v.as_str(), "low" | "medium" | "high" | "xhigh" | "max") {
+                    if !crate::providers::LEVELS.contains(&v.as_str()) {
                         return Err(format!("Invalid effort level: {v}"));
                     }
                     effort = Some(v);
@@ -2015,14 +2015,6 @@ fn anthropic_thinking_budget(effort: &str) -> u64 {
     }
 }
 
-fn openai_reasoning_effort(effort: &str) -> &'static str {
-    match effort {
-        "low" => "low",
-        "medium" => "medium",
-        _ => "high",
-    }
-}
-
 fn push_anthropic_user(messages: &mut Vec<Value>, mut blocks: Vec<Value>) {
     if blocks.is_empty() {
         return;
@@ -2508,16 +2500,27 @@ fn build_anthropic_request_body(
         body["tools"] = Value::Array(tools_out);
     }
 
-    if compat.thinking {
-        if let Some(effort) = effort {
+    body["max_tokens"] = json!(DEFAULT_MAX_TOKENS);
+    if let Some(effort) = effort.filter(|_| compat.thinking) {
+        let id = model
+            .rsplit('/')
+            .next()
+            .unwrap_or(model)
+            .to_ascii_lowercase();
+        if effort == "none" {
+            body["thinking"] = json!({"type":"disabled"});
+        } else if id.starts_with("claude-") && !crate::providers::adaptive_claude(&id) {
+            // Older Claude models accept a thinking budget instead of adaptive thinking.
             let budget = anthropic_thinking_budget(effort);
             body["max_tokens"] = json!(budget + 8192);
             body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
         } else {
-            body["max_tokens"] = json!(DEFAULT_MAX_TOKENS);
+            // DeepSeek's Messages endpoint ignores budget_tokens. Pass its real
+            // scale, including max, and let native Claude manage its own budget.
+            body["output_config"] = json!({"effort":effort});
+            body["thinking"] =
+                json!({"type": if id.starts_with("claude-") {"adaptive"} else {"enabled"}});
         }
-    } else {
-        body["max_tokens"] = json!(DEFAULT_MAX_TOKENS);
     }
 
     (
@@ -2544,7 +2547,11 @@ fn choose_anthropic_400_fallback(
         compat.cache_control = false;
         return true;
     }
-    if want_thinking && (lower.contains("thinking") || lower.contains("budget_tokens")) {
+    if want_thinking
+        && ["thinking", "budget_tokens", "output_config", "effort"]
+            .iter()
+            .any(|field| lower.contains(field))
+    {
         compat.thinking = false;
         return true;
     }
@@ -3047,7 +3054,7 @@ async fn call_openai<W: AsyncWrite + Unpin>(
             }
             if compat.reasoning_effort {
                 if let Some(effort) = config.effort.as_deref() {
-                    body["reasoning_effort"] = json!(openai_reasoning_effort(effort));
+                    body["reasoning_effort"] = json!(effort);
                 }
             }
             let mut req = client

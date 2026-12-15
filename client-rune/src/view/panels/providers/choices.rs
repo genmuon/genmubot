@@ -45,14 +45,7 @@ fn rows(value: &Value) -> Vec<(String, String)> {
         .collect()
 }
 fn effort_label(effort: &str) -> String {
-    tr(match effort {
-        "low" => "低",
-        "medium" => "中",
-        "high" => "高",
-        "xhigh" => "超高",
-        "max" => "最高",
-        other => other,
-    })
+    super::super::extras::effort_name(Some(effort))
 }
 
 /// Matches a legacy Antigravity `<base>-<effort>` preference against a listed grouped base model.
@@ -508,11 +501,16 @@ pub(super) fn choices(
         if custom_vendor {
             let expand_key = format!("vendor-efforts-open-{id}");
             let efforts = list(p, "efforts");
+            let levels = if p["engine"] == "codex" {
+                &ALL_EFFORTS[..]
+            } else {
+                &ALL_EFFORTS[2..]
+            };
             let open = s.edits.contains_key(&expand_key);
             let summary = if efforts.is_empty() {
                 tr("已关闭")
             } else {
-                ALL_EFFORTS
+                levels
                     .iter()
                     .copied()
                     .filter(|lvl| efforts.iter().any(|e| e == lvl))
@@ -572,7 +570,7 @@ pub(super) fn choices(
                     .gap(8.0)
                     .flex_wrap()
                     .center_y();
-                for level in ALL_EFFORTS {
+                for &level in levels {
                     let mut body = payload(p, true);
                     let mut next = efforts.clone();
                     let checked = next.iter().any(|v| v == level);
@@ -583,7 +581,7 @@ pub(super) fn choices(
                         next.push(level.to_owned());
                     }
                     body["efforts"] = json!(
-                        ALL_EFFORTS
+                        levels
                             .iter()
                             .copied()
                             .filter(|v| next.iter().any(|e| e == v))
@@ -628,7 +626,7 @@ pub(super) fn choices(
     content
 }
 
-const ALL_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+const ALL_EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 fn model_row(s: &State, k: &Kit, p: &Value, vendor: bool, model: &(String, String)) -> El {
     let (mid, name) = model;

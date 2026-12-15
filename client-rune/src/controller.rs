@@ -996,7 +996,7 @@ fn saved(state: &State) -> Value {
             && v.chars().count() <= 24_000
             && !crate::composition::protected_chat_text(v)
     });
-    json!({"selected":state.selected,"selectionCleared":state.selection_explicitly_cleared,"threadOf":state.thread_of,"drafts":drafts,"composerHeight":state.composer_height,"pending":state.pending,"islandOrder":state.island_dock.order,"foldedGroups":state.folded_groups,"dockColumns":state.island_dock.layout.columns,"dockLayouts":state.island_dock.layouts,"desktopWidgets":state.island_dock.windows,"dockPanel":state.island_dock.panel,"dockSecondWidth":state.island_dock.layout.second,"dockHeights":state.island_dock.layout.heights,"projectUpdateRepos":state.repositories.chosen,"projectUpdateCount":state.repositories.pr_count,"theme":if state.dark {"dark"}else{"light"},"language":state.language,"developerMode":if state.developer {"on"}else{"off"},"glassMode":state.glass_mode,"flowPalette":state.flow_palette,"glassColors":state.glass_colors,"glassSolid":state.glass_solid,"glassClay":state.glass_clay,"glassTint":state.glass_tint,"fontSize":state.font_size,"uiSize":state.ui_size,"avatarsOwner":state.avatars_owner,"ownerBar":state.owner_bar,"usageEdgeHidden":state.usage_edge_hidden,"selectionBar":state.selection_bar,"usageNarrow":!state.usage.wide,"avatarsBot":state.avatars_bot,"notify":if state.notify {"on"}else{"off"},"notificationPreview":state.notification_preview,"send":state.send_key,"themeMode":state.theme_mode,"downloadFolder":state.download_folder})
+    json!({"selected":state.selected,"selectionCleared":state.selection_explicitly_cleared,"threadOf":state.thread_of,"modelHistory":state.model_history,"drafts":drafts,"composerHeight":state.composer_height,"pending":state.pending,"islandOrder":state.island_dock.order,"foldedGroups":state.folded_groups,"dockColumns":state.island_dock.layout.columns,"dockLayouts":state.island_dock.layouts,"desktopWidgets":state.island_dock.windows,"dockPanel":state.island_dock.panel,"dockSecondWidth":state.island_dock.layout.second,"dockHeights":state.island_dock.layout.heights,"projectUpdateRepos":state.repositories.chosen,"projectUpdateCount":state.repositories.pr_count,"theme":if state.dark {"dark"}else{"light"},"language":state.language,"developerMode":if state.developer {"on"}else{"off"},"glassMode":state.glass_mode,"flowPalette":state.flow_palette,"glassColors":state.glass_colors,"glassSolid":state.glass_solid,"glassClay":state.glass_clay,"glassTint":state.glass_tint,"fontSize":state.font_size,"uiSize":state.ui_size,"avatarsOwner":state.avatars_owner,"ownerBar":state.owner_bar,"usageEdgeHidden":state.usage_edge_hidden,"selectionBar":state.selection_bar,"usageNarrow":!state.usage.wide,"avatarsBot":state.avatars_bot,"notify":if state.notify {"on"}else{"off"},"notificationPreview":state.notification_preview,"send":state.send_key,"themeMode":state.theme_mode,"downloadFolder":state.download_folder})
 }
 
 /// The look this device last drew, for screens shown before the primary answers (the startup
@@ -1138,6 +1138,7 @@ fn preferences_fingerprint(state: &State) -> (u64, u64) {
     state.selected.hash(&mut h);
     state.selection_explicitly_cleared.hash(&mut h);
     state.thread.hash(&mut h);
+    state.model_history.hash(&mut h);
     let mut composer_h = std::collections::hash_map::DefaultHasher::new();
     state.composer.text.hash(&mut composer_h);
     let mut map_hash = 0u64;
@@ -1597,9 +1598,6 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                             })
                 });
                 if !bridge.pending_operations.values().any(|pending| matches!(pending, PendingOperation::Model(next) | PendingOperation::Tuning(next) if next == &target)) {
-                    if picker {
-                        state.model_menu.model_saved();
-                    }
                     let queued = state.actions.iter().any(|action| {
                         let action = match action {
                             Action::Scoped { action, .. } => action.as_ref(),
@@ -1608,6 +1606,9 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                         state.model_operation(action).is_some_and(|(next, _)| next == target)
                     });
                     if !queued {
+                        if picker {
+                            state.model_menu.model_saved();
+                        }
                         changed |= state.pending_composer_speeds.remove(&target).is_some();
                     }
                 }
@@ -5625,6 +5626,13 @@ fn apply_preferences(state: &mut State, session: u32, value: Value) -> bool {
     if new_mail_session {
         state.mail.refresh();
     }
+    state.model_history = value["modelHistory"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(crate::composition::models::HISTORY_LIMIT)
+        .filter_map(|entry| serde_json::from_value(entry.clone()).ok())
+        .collect();
     state.selection_explicitly_cleared = value["selectionCleared"] == true;
     let mut shared = genmubot_client_core::workbench_preferences(&saved(&State::default()));
     if let (Some(shared), Some(values)) = (
@@ -5751,6 +5759,7 @@ fn reset_business_state(state: &mut State) {
     state.new_bot_look = Default::default();
     state.bot_menu = Default::default();
     state.model_menu = Default::default();
+    state.model_history.clear();
     state.model_changes.clear();
     state.pending_computer_moves.clear();
     state.pending_composer_speeds.clear();

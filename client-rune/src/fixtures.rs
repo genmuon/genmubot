@@ -340,6 +340,83 @@ pub fn models(s: &mut State) {
     s.put("/providers", providers());
 }
 
+/// A real picker with a resolved CLI preference, recently used API and CLI
+/// models, a duplicate display name across sources and unequal effort scales.
+pub(crate) fn model_picker(s: &mut State) {
+    use crate::{composition::models, model::ModelTarget};
+    chat(s);
+    let bot = &mut s.bots[0];
+    bot["model"] = Value::Null;
+    bot["effort"] = json!("high");
+    let bot_id = bot["id"].as_str().unwrap().to_owned();
+    let model = |id: &str, name: &str, efforts: &[&str], default: &str| json!({"id":id,"name":name,"efforts":efforts,"default_effort":default});
+    let codex = model(
+        "gpt-5.5",
+        "GPT-5.5",
+        &["low", "medium", "high", "xhigh"],
+        "medium",
+    );
+    let opus = model(
+        "opus",
+        "Claude Opus 5.5",
+        &["low", "medium", "high", "xhigh", "max"],
+        "medium",
+    );
+    let gemini = model(
+        "gemini-3.1-pro",
+        "Gemini 3.1 Pro",
+        &["low", "medium", "high"],
+        "high",
+    );
+    let mut listing = providers();
+    listing["providers"].as_array_mut().unwrap().truncate(2);
+    listing["providers"][0]["models"] = json!([
+        opus,
+        model(
+            "sonnet",
+            "Claude Sonnet 4.6",
+            &["low", "medium", "high", "max"],
+            "high"
+        )
+    ]);
+    listing["providers"][0]["preferred"] = json!("opus");
+    listing["providers"][1]["models"][1] = codex.clone();
+    listing["providers"][1]["preferred"] = json!("gpt-5.5");
+    listing["vendors"] = json!([
+        {"id":"openai","name":"OpenAI API","engine":"codex","models":[codex,{"id":"gpt-4o","name":"GPT-4o"}]},
+        {"id":"deepseek","name":"DeepSeek","engine":"claude","models":[model("deepseek-v4-pro","DeepSeek V4 Pro",&["low","high","max"],"high")]},
+        {"id":"google","name":"Google","engine":"gemini","models":[gemini,model("gemini-4-neon","Gemini 4 Neon",&["low","medium","high","xhigh"],"high")]}
+    ]);
+    let groups = models::groups(
+        bot,
+        listing["providers"].as_array().unwrap(),
+        listing["vendors"].as_array().unwrap(),
+    );
+    for (source, id, level) in [
+        ("google", "gemini-3.1-pro", "medium"),
+        ("deepseek", "deepseek-v4-pro", "max"),
+        ("claude", "opus", "xhigh"),
+    ] {
+        let group = groups.iter().find(|g| g["key"] == source).unwrap();
+        let item = group["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == id)
+            .unwrap();
+        let target = ModelTarget {
+            bot: bot_id.clone(),
+            thread: None,
+        };
+        models::RecentModel::from_current(target, &json!({"effort":level}), group, item)
+            .unwrap()
+            .remember(&mut s.model_history);
+    }
+    s.put("/providers", listing);
+    s.panel = Some("composer-model".into());
+    s.model_menu.target = Some(bot_id);
+}
+
 pub(crate) fn model_switch(s: &mut State, status: crate::model::ModelChangeStatus) {
     use crate::model::{ModelChangeStatus, ModelTarget};
     models(s);
@@ -4195,6 +4272,46 @@ mod localization_tests {
     impl Drop for LanguageGuard {
         fn drop(&mut self) {
             genmubot_client_core::i18n::set_language("zh");
+        }
+    }
+
+    #[test]
+    #[ignore = "changes the process language; run localization_tests serially"]
+    fn the_full_effort_value_fits_beside_the_heading_in_every_language() {
+        let _guard = LanguageGuard;
+        let style = crate::theme::font(&crate::theme::kit(false), 13.0, 600.0);
+        for &(lang, _) in &genmubot_client_core::i18n::LANGUAGES {
+            genmubot_client_core::i18n::set_language(lang);
+            let mut s = State {
+                language: lang.into(),
+                ..State::default()
+            };
+            model_picker(&mut s);
+            let mut rt = Runtime::new(s, window, (320.0, 568.0), Env::new(false, 1.0));
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let (x, y) = rt.find("model-effort").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_move(x + 125.0, y);
+            rt.frame(0.0);
+            let elements = rt.elements();
+            for key in ["model-effort-title", "model-effort-value"] {
+                let label = elements
+                    .iter()
+                    .find(|el| el.key.as_deref() == Some(key))
+                    .unwrap();
+                let words = label.text.as_deref().unwrap();
+                if key == "model-effort-value" {
+                    assert_eq!(words, genmubot_client_core::i18n::t("超高", &[]), "{lang}");
+                }
+                let needed = rune::text::measure(words, &[], style, None).0;
+                assert!(
+                    needed <= label.rect[2] + 0.5,
+                    "{lang} {words}: {needed} > {}",
+                    label.rect[2]
+                );
+            }
         }
     }
 
