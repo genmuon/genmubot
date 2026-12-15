@@ -739,7 +739,7 @@ pub fn chat_side(s: &mut State, tab: view::bot_details::Tab) {
 /// 0 a long written answer, 1 a run in progress, 2 the small things around a message,
 /// 3 a conversation not yet begun, 4 a message being written during a run, 5 a group,
 /// 6 approvals, 7 a message's menu, 8 a run's file changes, 9 a verified preview,
-/// 10 a private preview, 11 the same turn opened by another team member.
+/// 10 a private preview, 11 the same turn opened by another team member, 12 live developer steps.
 pub fn chat_gallery(s: &mut State) {
     let page = std::env::var("GENMUBOT_SCENE_GALLERY").ok();
     chat_gallery_page(s, page.as_deref());
@@ -1185,6 +1185,44 @@ pub(crate) fn chat_gallery_page(s: &mut State, page: Option<&str>) {
                 ),
                 reply,
                 changes,
+            ]
+        }
+        Some("12") => {
+            s.developer = true;
+            s.running = true;
+            s.thinking = vec![("t2".into(), "fixture-main".into(), "command:1".into())];
+            let mut reply = said(
+                2,
+                "assistant",
+                t(
+                    "正在验证舍入规则。",
+                    "Checking the rounding rules.",
+                    "丸め処理を確認しています。",
+                ),
+                19,
+                1,
+            );
+            reply["streaming"] = true.into();
+            reply["activity"] = json!({"started_ms":chrono::Utc::now().timestamp_millis()-12000});
+            reply["run_steps"] = json!([
+                {"kind":"read","text":"src/money.rs","status":"done"},
+                {"kind":"command","text":"cargo test rounding","status":"failed","error":"1 failed"},
+                {"kind":"edit","text":"src/money.rs +3/-1","status":"done"},
+                {"kind":"command","text":"cargo test --package ledger --test rounding --all-features -- --nocapture","status":"running"}
+            ]);
+            vec![
+                said(
+                    1,
+                    "user",
+                    t(
+                        "检查金额舍入",
+                        "Check currency rounding",
+                        "金額の丸め処理を確認して",
+                    ),
+                    19,
+                    0,
+                ),
+                reply,
             ]
         }
         Some("9" | "10" | "11") => {
@@ -4745,7 +4783,9 @@ mod localization_tests {
             ("terminal", Box::new(terminal)),
             ("setup-servers-offline", Box::new(setup_servers_offline)),
         ];
-        for page in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11"] {
+        for page in [
+            "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12",
+        ] {
             scenes.push((
                 Box::leak(format!("chat-gallery-{page}").into_boxed_str()),
                 Box::new(move |s| chat_gallery_page(s, Some(page))),

@@ -4609,8 +4609,8 @@ fn duration(seconds: u64) -> String {
     parts.join(" ")
 }
 
-/// One line under a reply: how long the run took and how many steps, the steps opening under it.
-/// Open while the run goes, folded once it ends; what it changed or delivered shares the line.
+/// Time, steps and results share a disclosure. Live developer runs preview just the latest
+/// step. Finishing switches to the history disclosure, so even an open run folds automatically.
 pub(super) fn task_summary_indexed(
     s: &State,
     m: &Value,
@@ -4659,24 +4659,22 @@ pub(super) fn task_summary_indexed(
         })
         .flatten();
     let changes = raw_changes.and_then(|row| super::changes::shown(s, row));
-    let key = if live {
+    let key = if running {
         format!("plan-{task}")
     } else {
         format!("plan-done-{task}")
     };
     let expandable = !steps.is_empty();
-    // Developers see live steps expanded by default; non-developers keep them folded while
-    // running so raw commands and file paths stay out of the way unless expanded on demand.
-    let fold = format!("plan-fold-{task}");
-    let flag = if running { fold } else { key.clone() };
-    let default_open = running && s.developer;
-    let open = expandable && default_open != s.edits.contains_key(&flag);
+    let open = expandable && s.edits.contains_key(&key);
     let mut fields = Vec::new();
     if waiting || activity["waiting_since_ms"].is_number() {
         fields.push(tr("等待用户处理"));
     } else if running && (activity["started_ms"].is_number() || !steps.is_empty()) {
         fields.push(tr("正在处理"));
-        if !open && let Some(activity) = super::run_steps::live_activity(steps) {
+        if !s.developer
+            && !open
+            && let Some(activity) = super::run_steps::live_activity(steps)
+        {
             fields.push(activity);
         }
     }
@@ -4710,6 +4708,7 @@ pub(super) fn task_summary_indexed(
                 .shrink(),
         );
     if expandable {
+        let flag = key.clone();
         header = header
             .role("button")
             .label(format!("{} · {title}", tr("任务过程")))
@@ -4729,7 +4728,14 @@ pub(super) fn task_summary_indexed(
         Some((head, files)) => (Some(head.px(0.0)), files),
         None => (None, None),
     };
-    let cards = open.then(|| {
+    let body = if open {
+        Some(super::run_steps::list_in(s, k, task, steps, running))
+    } else if running && s.developer {
+        super::run_steps::latest(s, k, task, steps)
+    } else {
+        None
+    };
+    let cards = body.map(|body| {
         row()
             .key(format!("{key}-card"))
             .w_full()
@@ -4737,7 +4743,7 @@ pub(super) fn task_summary_indexed(
             .items_stretch()
             .gap(9.0)
             .child(el().w(1.0).fill(k.c.border_base).a11y_hidden())
-            .child(super::run_steps::list_in(s, k, task, steps, running).py(4.0))
+            .child(body.py(4.0))
     });
     let narrow = super::island_dock::narrow(s);
     let summary_browser =
