@@ -145,7 +145,7 @@ pub(crate) struct ModelMenuState {
     /// A Bot-wide model choice waiting for confirmation: its name and the change.
     pub(crate) asked: Option<(String, Value)>,
     /// The level last let go at, written and not yet back on the Bot.
-    effort_pending: Option<Option<String>>,
+    effort_pending: Option<String>,
 }
 
 impl ModelMenuState {
@@ -699,10 +699,10 @@ fn write_model(s: &mut State, id: &str, body: &Value) {
     }
     // Another model has its own levels: a kept slider position no longer applies.
     s.model_menu.effort_preview = None;
-    s.model_menu.effort_pending = body
-        .get("effort")
+    s.model_menu.effort_pending = body["effort"]
+        .as_str()
         .filter(|_| body.get("model").is_none() && body.get("provider").is_none())
-        .map(|v| v.as_str().map(str::to_owned));
+        .map(str::to_owned);
     s.dispatch(action);
 }
 

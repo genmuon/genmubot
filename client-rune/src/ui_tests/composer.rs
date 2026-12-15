@@ -930,19 +930,21 @@ fn displayed_effort(rt: &Runtime<State>) -> String {
 }
 
 #[test]
-fn the_model_picker_previews_drag_then_commits_once_and_resets_to_the_model_default() {
+fn the_model_picker_previews_drag_beside_the_heading_then_commits_once() {
     let mut s = state();
     fixtures::model_picker(&mut s);
+    s.bots[0]["effort"] = Value::Null;
     s.actions.clear();
     let mut rt = runtime(s, (360.0, 740.0));
     let [x, y, w, h] = rect(&rt, "model-effort");
     let y = y + h * 0.5;
     let title = rect(&rt, "model-effort-title");
     let label = rect(&rt, "model-effort-value");
-    let reset = rect(&rt, "model-effort-default");
-    assert_eq!(displayed_effort(&rt), "高");
+    assert!(rt.no("model-effort-default"));
+    assert_eq!(displayed_effort(&rt), "中等");
+    assert!(rt.has_text("GPT-5.5 · 中等"));
     assert!(label[0] >= title[0] + title[2] && (label[1] - title[1]).abs() < 1.0);
-    assert!(label[0] + label[2] <= reset[0] + 0.5);
+    assert!(label[0] + label[2] <= x + w + 0.5);
     rt.pointer_move(x + 9.0, y);
     rt.pointer_down(x + 9.0, y);
     for (fraction, caption) in [(0.04, "低"), (0.34, "中等"), (0.66, "高"), (0.96, "超高")] {
@@ -950,7 +952,7 @@ fn the_model_picker_previews_drag_then_commits_once_and_resets_to_the_model_defa
         rt.frame(0.0);
         assert_eq!(displayed_effort(&rt), caption);
         assert_eq!(rect(&rt, "model-effort-title"), title);
-        assert_eq!(rect(&rt, "model-effort-default"), reset);
+        assert!(rt.no("model-effort-default"));
         assert!(
             rt.elements()
                 .iter()
@@ -967,15 +969,10 @@ fn the_model_picker_previews_drag_then_commits_once_and_resets_to_the_model_defa
     assert!(
         matches!(&rt.state.actions[..],[Action::ChooseModel{body,..}] if body==&json!({"effort":"xhigh"}))
     );
-    rt.tap_key("model-effort-default");
-    assert_eq!(displayed_effort(&rt), "中等");
-    assert!(rt.has_text("GPT-5.5 · 中等"));
-    assert!(
-        matches!(last_act(&rt),Some(Action::ChooseModel{body,..}) if body==&json!({"effort":null}))
-    );
-    assert_eq!(rt.state.actions.len(), 2);
+    assert!(rt.no("model-effort-default"));
     let [left, top, _, height] = rect(&rt, "model-effort");
     tap(&mut rt, left + 8.0, top + height / 2.0);
+    assert_eq!(rt.state.actions.len(), 2);
     assert!(
         matches!(last_act(&rt),Some(Action::ChooseModel{body,..}) if body==&json!({"effort":"low"}))
     );
@@ -1027,6 +1024,7 @@ fn the_model_picker_confirms_team_effort_and_cancels_without_writing() {
     let mut rt = runtime(s, (1120.0, 780.0));
     rt.tap_key("composer-model");
     assert!(rt.has_text("所有成员"));
+    assert!(rt.no("model-effort-default"));
     assert_eq!(displayed_effort(&rt), "高");
     let [x, y, w, h] = rect(&rt, "model-effort");
     tap(&mut rt, x + w - 12.0, y + h / 2.0);

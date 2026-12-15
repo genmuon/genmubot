@@ -2,12 +2,9 @@
 use super::{
     State, Value, catalogue, effort_name, model_target, models, select_model, tr, write_model,
 };
-use crate::theme::{self, FocusHalo as _, font, radius};
-use crate::view::{
-    icons,
-    parts::{LevelTrack, Slider},
-};
-use rune::{El, col, el, icon, row, text};
+use crate::theme::{self, font};
+use crate::view::parts::{LevelTrack, Slider};
+use rune::{El, col, el, row, text};
 use rune_kit::Kit;
 
 const WIDTH: f32 = 272.0;
@@ -20,18 +17,13 @@ pub(super) fn selection<'a>(
     bot: &'a Value,
     current: &'a Value,
 ) -> (Option<&'a str>, Option<&'a str>) {
-    let pending = s.model_menu.effort_pending.as_ref().filter(|_| {
+    let pending = s.model_menu.effort_pending.as_deref().filter(|_| {
         s.panel.as_deref() == Some("composer-model")
             && s.model_menu.target.as_deref() == bot["id"].as_str()
     });
-    let explicit = pending.map_or_else(
-        || {
-            bot["effort"]
-                .as_str()
-                .or_else(|| current["legacy_effort"].as_str())
-        },
-        |level| level.as_deref(),
-    );
+    let explicit = pending
+        .or_else(|| bot["effort"].as_str())
+        .or_else(|| current["legacy_effort"].as_str());
     let default = current["default_effort"]
         .as_str()
         .filter(|_| current["legacy_effort"].is_null());
@@ -71,8 +63,15 @@ pub(super) fn control(
     let route =
         |bot: &Value| ["computer", "provider", "vendor", "model"].map(|key| bot[key].clone());
     let original = route(bot);
-    let commit = move |s: &mut State, level: Option<&str>| {
+    let names: Vec<_> = levels
+        .iter()
+        .filter_map(|level| level.as_str().map(str::to_owned))
+        .collect();
+    let commit = move |s: &mut State, v: f32| {
         s.model_menu.effort_preview = None;
+        let Some(level) = names.get(v.round() as usize).map(String::as_str) else {
+            return;
+        };
         if blocked
             || s.panel.as_deref() != Some("composer-model")
             || s.model_menu.target.as_deref() != Some(&id)
@@ -89,10 +88,10 @@ pub(super) fn control(
         let groups = catalogue(s, &bot, s.catalogue(Some(&id)));
         let current = models::current(&bot, &groups);
         let (before, _) = selection(s, &bot, &current);
-        if before == level {
+        if before == Some(level) {
             return;
         }
-        let Ok(patch) = models::effort(&bot, &groups, level) else {
+        let Ok(patch) = models::effort(&bot, &groups, Some(level)) else {
             return;
         };
         if bot["team"].is_object() {
@@ -100,74 +99,24 @@ pub(super) fn control(
                 s,
                 &id,
                 &patch,
-                Some(&format!("{} · {}", tr("思考强度"), effort_name(level))),
+                Some(&format!(
+                    "{} · {}",
+                    tr("思考强度"),
+                    effort_name(Some(level))
+                )),
             );
         } else {
             write_model(s, &id, &patch);
         }
     };
-    // Reserve the widest stop so the reset action never shifts during a drag.
-    let title = tr("思考强度");
-    let default_text = tr("默认");
     let heading_font = font(k, 13.0, 600.0);
-    let reset_font = font(k, 12.0, 500.0);
-    let width = |s: &str| rune::text::measure(s, &[], heading_font, None).0.ceil();
-    let widest = levels
-        .iter()
-        .map(|v| width(&effort_name(v.as_str())))
-        .fold(0.0, f32::max);
-    let room = WIDTH - width(&title) - widest - 2.0 * 8.0; // heading gaps
-    let text_button = rune::text::measure(&default_text, &[], reset_font, None)
-        .0
-        .ceil()
-        + 16.0;
-    let show_text = text_button <= room.min(140.0);
-    let show_icon = !show_text || text_button + 13.0 + 4.0 <= room.min(140.0);
-    let auto = explicit.is_none();
-    let reset = commit.clone();
-    let reset_button = row()
-        .key("model-effort-default")
-        .role("button")
-        .label(tr("恢复默认"))
-        .checked(auto)
-        .h(28.0)
-        .px(8.0)
-        .gap(4.0)
-        .center_y()
-        .max_w(140.0)
-        .radius(radius::PILL)
-        .fill(if auto {
-            theme::chosen_fill(k)
-        } else {
-            theme::well_fill(k)
-        })
-        .hover(theme::hover_fill(k))
-        .focus_halo(k, radius::PILL)
-        .children(show_icon.then(|| {
-            icon(if auto { &icons::CHECK } else { &icons::REFRESH }, 13.0).color(if auto {
-                k.c.icon_accent
-            } else {
-                k.c.text_muted
-            })
-        }))
-        .children(show_text.then(|| {
-            text(default_text)
-                .font(reset_font)
-                .truncate()
-                .min_w(0.0)
-                .shrink()
-                .color(if auto { k.c.text_accent } else { k.c.text_base })
-        }))
-        .focusable(!auto && !blocked)
-        .disabled(auto || blocked)
-        .on_press(move |s: &mut State| reset(s, None));
     let heading = row()
         .h(28.0)
         .w_full()
         .gap(8.0)
         .center_y()
         .child(
-            text(title)
+            text(tr("思考强度"))
                 .key("model-effort-title")
                 .role("heading")
                 .font(heading_font)
@@ -184,12 +133,7 @@ pub(super) fn control(
                 .truncate()
                 .min_w(0.0)
                 .grow(1.0),
-        )
-        .children((!auto || default.is_some()).then_some(reset_button));
-    let names: Vec<_> = levels
-        .iter()
-        .filter_map(|level| level.as_str().map(str::to_owned))
-        .collect();
+        );
     let slider = Slider {
         key: "model-effort".into(),
         label: tr("思考强度"),
@@ -211,11 +155,7 @@ pub(super) fn control(
             cancel: |s| s.model_menu.effort_preview = None,
         }),
         |s, v| s.model_menu.effort_preview = Some(v),
-        move |s, v| {
-            if let Some(level) = names.get(v.round() as usize) {
-                commit(s, Some(level));
-            }
-        },
+        commit,
     );
     let block = col()
         .key("model-effort-section")
