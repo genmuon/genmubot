@@ -2768,6 +2768,8 @@ pub(super) fn corner_tools(s: &State, k: &Kit, settings_width: f32, room: f32) -
 // Known limit: a fixed estimate, not a measurement; measure the strip if it ever runs over.
 const PILLS_ROOM: f32 = 560.0;
 
+const CHAT_COLUMN: f32 = 850.0;
+
 pub(super) fn chat(
     s: &State,
     k: &Kit,
@@ -2970,7 +2972,9 @@ pub(super) fn chat(
         let pad_left = if narrow {
             16.0
         } else {
-            (132.0 - ((width - sidebar_width) - 790.0).max(0.0) * 0.5).max(20.0)
+            // Credit the margin of the centered column. An open bookmark floats over it.
+            let margin = (width - sidebar_width - 20.0 - CHAT_COLUMN).max(0.0) * 0.5;
+            20.0 + (island_dock::RAIL - margin).max(0.0)
         };
         let pad_right = if narrow { 16.0 } else { 20.0 };
         let row_kit = k.clone();
@@ -3005,7 +3009,7 @@ pub(super) fn chat(
                 .role("log")
                 .label(tr("聊天记录"))
                 .w_full()
-                .max_w(790.0)
+                .max_w(CHAT_COLUMN)
                 .self_center()
                 .pt(6.0)
                 .pl(pad_left)
@@ -3095,7 +3099,7 @@ pub(super) fn chat(
                 .key("chat-read-error")
                 .role("status")
                 .w_full()
-                .max_w(790.0)
+                .max_w(CHAT_COLUMN)
                 .self_center()
                 .gap(8.0)
                 .center_y()
@@ -3890,13 +3894,13 @@ fn composer(s: &State, k: &Kit, narrow: bool, width: f32, height: f32, sidebar_w
     let mut zone = col()
         .key("composer-zone")
         .w_full()
-        .max_w(850.0)
+        .max_w(CHAT_COLUMN)
         .self_center()
         .pl(if narrow {
             2.0
         } else {
             let room = width - 20.0 - sidebar_width;
-            (296.0 - sidebar_width - ((room - 850.0).max(0.0) * 0.5)).max(20.0)
+            (296.0 - sidebar_width - ((room - CHAT_COLUMN).max(0.0) * 0.5)).max(20.0)
         })
         .pr(if narrow { 2.0 } else { 20.0 })
         .pb(4.0);

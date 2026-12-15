@@ -1628,9 +1628,56 @@ fn desktop_widget_bookmarks_do_not_take_space_from_the_conversation() {
 }
 
 #[test]
-fn desktop_widget_bookmarks_keep_their_material_past_sixty_four() {
+fn desktop_bookmark_hover_keeps_the_wider_reply_and_composer_in_place() {
+    // The old reply cap was 680pt. At 880pt, the old bookmark gutter left under 400pt.
+    for (width, ui_size, min_reply) in [
+        (1440.0, 100.0, 680.0),
+        (880.0, 100.0, 400.0),
+        (1100.0, 125.0, 400.0),
+    ] {
+        let mut s = state();
+        s.ui_size = ui_size;
+        s.islands = vec![json!({"id":"notes","name":"Project notes"})];
+        s.messages[0]["text"] = json!("A reply that wraps across several lines. ".repeat(16));
+        s.composer = TextEdit::new("Keep this draft in place");
+        let zoom = crate::theme::zoom(&s);
+        let mut rt = runtime(s, (width, 900.0));
+        let layout = |rt: &Runtime<State>| {
+            [
+                "chat-surface",
+                "messages",
+                "message-bubble",
+                "composer",
+                "composer-input",
+            ]
+            .map(|key| rect(rt, key))
+        };
+        let before = layout(&rt);
+        let reply = before[2];
+        assert!(
+            reply[2] > min_reply * zoom,
+            "{width} at {ui_size}%: {reply:?}"
+        );
+        let key = "island-bookmark-notes";
+        let resting = rect(&rt, key);
+        assert!((resting[2] - 48.0 * zoom).abs() < 1.0, "{resting:?}");
+        assert!(resting[0] + resting[2] <= reply[0]);
+
+        hover(&mut rt, key);
+        let expanded = rect(&rt, key);
+        assert!(expanded[2] >= 112.0 * zoom - 1.0, "{expanded:?}");
+        assert_eq!(layout(&rt), before, "hover at {width}, {ui_size}%");
+        rt.pointer_move(0.0, 0.0);
+        rt.frame(0.0);
+        settle_rt(&mut rt);
+        assert_eq!(rect(&rt, key), resting);
+        assert_eq!(layout(&rt), before, "leave at {width}, {ui_size}%");
+    }
+}
+
+#[test]
+fn desktop_widget_bookmarks_share_one_surface_past_sixty_four() {
     use rune::render::KIND_EFFECT;
-    use std::collections::HashSet;
 
     for mode in ["flow", "solid", "clay"] {
         let mut s = state();
@@ -1640,25 +1687,30 @@ fn desktop_widget_bookmarks_keep_their_material_past_sixty_four() {
             .collect();
         let rt = runtime(s, (1180.0, 3000.0));
         let elements = rt.elements();
-        let mut marks = HashSet::new();
+        let rail = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("island-shelf-glass"))
+            .expect("shared bookmark surface");
+        let lenses = |bounds| {
+            rt.instances
+                .iter()
+                .filter(|i| i.params[1] == KIND_EFFECT && i.rect == bounds)
+                .count()
+        };
+        assert_eq!(lenses(rail.rect), usize::from(mode == "flow"), "{mode}");
+        if mode != "flow" {
+            let k = crate::theme::with_system(&rt.state, false);
+            assert_eq!(rail.fill, crate::theme::sheet(&rt.state, &k), "{mode}");
+        }
         for index in 0..70 {
             let key = format!("island-bookmark-widget-{index}");
-            let bookmark = elements
-                .iter()
-                .find(|element| element.key.as_deref() == Some(key.as_str()))
-                .unwrap_or_else(|| panic!("missing {key} in {mode}"));
-            let slot = rt.instances.iter().find(|instance| {
-                instance.params[1] == KIND_EFFECT && instance.rect == bookmark.rect
-            });
-            if mode != "flow" {
-                let k = crate::theme::with_system(&rt.state, false);
-                assert_eq!(bookmark.fill, crate::theme::sheet(&rt.state, &k), "{key}");
-                assert!(slot.is_none(), "{key} should have no lens in {mode}");
-            } else {
-                let slot = slot.unwrap_or_else(|| panic!("missing {mode} lens for {key}"));
-                let mark = (slot.border[0] as u32, slot.border[1] as u32);
-                assert!(marks.insert(mark), "{key} shares its lens mark in {mode}");
-            }
+            let bookmark = el_key_rect(&elements, &key);
+            assert_eq!(lenses(bookmark), 0, "{key} has a separate lens in {mode}");
+            assert!(
+                bookmark[1] >= rail.rect[1]
+                    && bookmark[1] + bookmark[3] <= rail.rect[1] + rail.rect[3],
+                "{key} outside the shared surface in {mode}"
+            );
         }
     }
 }

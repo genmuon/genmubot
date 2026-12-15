@@ -5,6 +5,8 @@ use crate::composition::{MessageReply, ReplyFrom};
 #[path = "timeline/approvals.rs"]
 pub(crate) mod approvals;
 
+const REPLY_WIDTH: f32 = 740.0;
+
 fn stamp(message: &Value) -> Option<&str> {
     message["created_at"]
         .as_str()
@@ -1336,7 +1338,7 @@ pub(super) fn message_row_indexed(
         if s.avatars_owner {
             line = line.pr(40.0);
         }
-        line = line.child(bubble.max_w(680.0));
+        line = line.child(bubble.max_w(REPLY_WIDTH));
     }
     entry.child(line.streaming(m["streaming"] == true))
 }
@@ -2706,7 +2708,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
     // In the replies' column: past the Bot's face, short of the owner's, no wider than a reply.
     col()
         .w_full()
-        .max_w(680.0)
+        .max_w(REPLY_WIDTH)
         .pr(if s.avatars_owner { 40.0 } else { 0.0 })
         .child(card.build(k))
 }
