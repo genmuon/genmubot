@@ -1035,20 +1035,6 @@ fn with_children(mut node: Value, children: Vec<Value>) -> Value {
 /// A row of an app's widget was pressed: a PR, Notion page, or Calendar event opens in its card
 /// here. False for any other row, which then opens its address.
 pub(crate) fn open(s: &mut State, id: &str, row: &Value) -> bool {
-    let handled = open_row(s, id, row);
-    // Detail cards live on the workbench. A rejected stale PR press can also be handled.
-    if handled
-        && matches!(
-            s.panel.as_deref(),
-            Some(pull::CARD | notion::CARD | calendar::CARD)
-        )
-    {
-        super::island_dock::show_workbench(s, id);
-    }
-    handled
-}
-
-fn open_row(s: &mut State, id: &str, row: &Value) -> bool {
     if pull::open(s, id, &row["pull"]) {
         return true;
     }
@@ -1252,23 +1238,21 @@ fn menu_kind(s: &State) -> &'static str {
     }
 }
 
-fn show_workbench(s: &State, kind: &str) {
-    if let Some(id) = s
-        .islands
-        .iter()
-        .find(|item| item["kind"] == kind)
-        .and_then(|item| item["id"].as_str())
-    {
-        super::island_dock::show_workbench(s, id);
-    }
-}
-
 /// The GitHub widget's key: the island it belongs to, where the repository menu hangs.
-pub(super) fn menu_anchor(s: &State) -> Option<String> {
+pub(super) fn menu_widget(s: &State) -> Option<&str> {
     let kind = menu_kind(s);
     let widget = s.islands.iter().find(|item| item["kind"] == kind)?;
-    let id = widget["id"].as_str()?;
-    (!super::island_dock::detached(s, id)).then(|| format!("island-repositories-{id}"))
+    widget["id"].as_str()
+}
+
+pub(super) fn menu_anchor(s: &State) -> Option<String> {
+    menu_widget(s).map(|id| {
+        if super::island_dock::detached(s, id) {
+            format!("island-more-{id}")
+        } else {
+            format!("island-repositories-{id}")
+        }
+    })
 }
 
 /// The header key that opens the repository choices.
@@ -1286,11 +1270,10 @@ pub(super) fn repositories_key(s: &State, k: &Kit, id: &str, kind: &'static str)
     )
 }
 
-fn open_menu(s: &mut State, kind: &str) {
+pub(super) fn open_menu(s: &mut State, kind: &str) {
     if team(kind) && !s.hooks.session().is_team_admin(s) {
         return;
     }
-    show_workbench(s, kind);
     s.menu_at = None;
     s.repositories.pr_preview = None;
     s.connector_widgets.repo_query = rune::TextEdit::new("");
@@ -1816,8 +1799,6 @@ fn dev_overview_strip(s: &State, k: &Kit, id: &str, kind: &'static str) -> Optio
                     !s.connector_widgets.no_card[slot(kind)] && pull::open_link_with(s, &url, kind);
                 if !open_in_card {
                     s.dispatch(Action::OpenUrl(url.clone()));
-                } else if detached {
-                    crate::desktop::return_to_window();
                 }
             });
         // The first PR again under the last, so the turn comes round without a jump.
@@ -2534,10 +2515,7 @@ fn calendar(s: &State, k: &Kit, id: &str, kind: &'static str) -> El {
             28.0,
             k,
             !s.ready,
-            move |s: &mut State| {
-                show_workbench(s, kind);
-                calendar::create(s, kind)
-            },
+            move |s: &mut State| calendar::create(s, kind),
         ));
 
     let mut page = col()
@@ -2719,10 +2697,7 @@ fn notion(s: &State, k: &Kit, id: &str, kind: &'static str) -> El {
         28.0,
         k,
         !s.ready,
-        move |s: &mut State| {
-            show_workbench(s, kind);
-            notion::create(s, kind)
-        },
+        move |s: &mut State| notion::create(s, kind),
     ));
     let page = col()
         .gap(10.0)

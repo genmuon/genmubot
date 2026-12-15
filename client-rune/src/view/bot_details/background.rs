@@ -378,10 +378,12 @@ fn pick(s: &mut State, tx: &mut Tx, bot: String) {
     }
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     if !s.fixture {
-        let future = rfd::AsyncFileDialog::new()
-            .set_title(&title)
-            .add_filter(&title, EXTENSIONS)
-            .pick_file();
+        let future = crate::view::file_dialog(s, tx, |picker| {
+            picker
+                .set_title(&title)
+                .add_filter(&title, EXTENSIONS)
+                .pick_file()
+        });
         crate::view::composer_attachments::native_picker(
             s,
             tx,

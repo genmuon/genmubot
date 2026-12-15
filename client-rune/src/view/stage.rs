@@ -1,7 +1,4 @@
-//! Company and Market open here, one at a time: a card over the window, sized and pulled as every
-//! CardWindow is (`card_window`), dragged by any bare part. It is not a dialog: nothing behind it
-//! dims, and the chat behind it keeps taking words and drops, so a record dragged off the card
-//! lands in the chat. On a phone it takes the chat's place instead.
+//! Company and Market share one page in a desktop window, an inline fallback or a phone tab.
 use std::cell::Cell;
 
 use rune::{El, col, row};
@@ -33,8 +30,6 @@ pub struct Stage {
     pub reading: bool,
     /// Sections hidden in the navigation without changing the selected page.
     pub collapsed_groups: std::collections::BTreeSet<&'static str>,
-    /// Where each draggable row of the card was last drawn, by its key.
-    pub rows: std::collections::HashMap<String, [f32; 4]>,
 }
 
 impl Default for Stage {
@@ -46,7 +41,6 @@ impl Default for Stage {
             market: super::market::sheet::APPS,
             reading: false,
             collapsed_groups: Default::default(),
-            rows: Default::default(),
         }
     }
 }
@@ -68,6 +62,12 @@ pub fn open(s: &mut State, which: &'static str) {
     }
     if s.stage.open.is_some_and(|open| open != which) {
         close(s);
+    }
+    if s.stage.open == Some(which)
+        && !s.popouts.has_panel()
+        && let Some(window) = s.popouts.top()
+    {
+        window.focus();
     }
     s.stage.open = Some(which);
     if which == MARKET {
@@ -92,6 +92,9 @@ pub fn close(s: &mut State) {
 
 /// Whether a window point (in layout points) is on the card.
 pub(crate) fn covers(s: &State, [x, y]: [f32; 2]) -> bool {
+    if s.popouts.has_stage() {
+        return false;
+    }
     let [left, top, w, h] = s.stage.card.get();
     w > 0.0 && x >= left && x <= left + w && y >= top && y <= top + h
 }
@@ -154,7 +157,7 @@ pub(crate) fn card(s: &State, k: &Kit, window: [f32; 2], zoom: f32) -> Option<El
     ))
 }
 
-fn title(s: &State) -> String {
+pub(super) fn title(s: &State) -> String {
     tr(if s.stage.open == Some(MARKET) {
         "市场"
     } else {

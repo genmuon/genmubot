@@ -385,31 +385,19 @@ pub(super) fn anchored_overlay(
     panel: &str,
     bounds: [f32; 4],
     reduced: bool,
-    menu: bool,
     origin: [f32; 2],
 ) -> Transition {
     let target = super::sidebar::bar_key(s, panel)
         .map(str::to_owned)
         .or_else(|| match panel {
             "bot-menu" => s.bot_menu.bot.as_ref().map(|id| format!("bot-{id}")),
-            "bot-add" | "new-bot" => Some("new-bot".into()),
-            "composer-tools" => Some("composer-plus".into()),
-            "composer-model" => super::panels::model_anchor(s),
-            super::bot_details::APPROVAL_MENU | "composer-speed" => Some(panel.into()),
-            super::conversation::THREAD_MENU
-            | super::conversation::MORE_MENU
-            | super::conversation::CONTEXT_MENU => Some(panel.into()),
-            super::conversation::ROOM_MODE_MENU => Some(super::conversation::ROOM_MODE_PILL.into()),
-            super::conversation::ROOM_SUMMARIZE_MENU => {
-                Some(super::conversation::ROOM_SUMMARIZE_BTN.into())
-            }
+            "new-bot" => Some("new-bot".into()),
             "settings"
             | "appearance"
             | "providers"
             | "mail"
             | "account"
             | "about"
-            | "owner-menu"
             | "usage"
             | super::panels::screen::PAGE => Some("settings-entry".into()),
             _ => s.hooks.navigation().company_menu_trigger(s, panel),
@@ -418,17 +406,17 @@ pub(super) fn anchored_overlay(
     let pivot = anchor.map_or([0.5, 0.5], |rect| {
         anchor_pivot(rect, bounds, crate::theme::zoom(s), origin)
     });
-    let effect = if menu {
-        // Menu.css @starting-style: 4pt off toward its opener and at 98%, fading.
-        let toward = if pivot[1] <= 0.5 { -4.0 } else { 4.0 };
-        Transition::scale_anchor(0.98, rune::Vec2::new(pivot[0], pivot[1]))
-            .combined(Transition::offset(0.0, toward))
-    } else {
-        // A dialog also rises the last 8pt into place.
-        Transition::scale_anchor(0.97, rune::Vec2::new(pivot[0], pivot[1]))
-            .combined(Transition::offset(0.0, 8.0))
-    };
-    overlay_transition(effect, menu, reduced)
+    let effect = Transition::scale_anchor(0.97, rune::Vec2::new(pivot[0], pivot[1]))
+        .combined(Transition::offset(0.0, 8.0));
+    overlay_transition(effect, false, reduced)
+}
+
+/// Keep the animation origin on the menu even when the opener belongs to another window.
+pub(super) fn menu_transition([x, y]: [f32; 2], reduced: bool) -> Transition {
+    let toward = if y <= 0.5 { -4.0 } else { 4.0 };
+    let effect = Transition::scale_anchor(0.98, rune::Vec2::new(x.clamp(0., 1.), y.clamp(0., 1.)))
+        .combined(Transition::offset(0.0, toward));
+    overlay_transition(effect, true, reduced)
 }
 
 fn anchor_pivot(source: [f32; 4], bounds: [f32; 4], zoom: f32, origin: [f32; 2]) -> [f32; 2] {

@@ -1203,6 +1203,23 @@ pub(super) fn side_delete(s: &State, k: &Kit, bot: &Value) -> Option<El> {
     Some(foot)
 }
 
+pub(super) fn side_dialog(s: &State) -> Option<(&'static str, [f32; 2])> {
+    side_target(s)?;
+    if s.bot_details.confirm.is_some() {
+        Some(("bot-confirm", [400., 280.]))
+    } else if s.bot_details.avatar_editing {
+        Some(("bot-avatar", [super::bot_avatar::SHEET_W, 550.]))
+    } else {
+        None
+    }
+}
+
+pub(super) fn dismiss_dialog(s: &mut State) {
+    if !locked(s) && s.bot_details.confirm.take().is_none() {
+        s.bot_details.avatar_editing = false;
+    }
+}
+
 /// What stands over the settings: an open select's menu, or the avatar dialog.
 pub(super) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
     if s.panel.is_none()

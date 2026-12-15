@@ -334,7 +334,19 @@ impl Compositor<State> for Liquid {
             self.video = Default::default();
             self.device = Some(key);
         }
-        let feed = crate::view::panels::screen::feed(&f.rt.state);
+        // A remote screen is painted only by its host, even with several widget windows.
+        let primary = matches!(f.rt.window_key(), None | Some("main"));
+        let feed = if f
+            .rt
+            .state
+            .popouts
+            .panel()
+            .map_or(primary, |w| Some(w.key()) == f.rt.window_key())
+        {
+            crate::view::panels::screen::feed(&f.rt.state)
+        } else {
+            None
+        };
         self.video.prepare(f.device, f.queue, feed.as_deref());
         let video = &mut self.video;
         let under_fresh = std::mem::take(&mut self.under_fresh);
@@ -348,7 +360,9 @@ impl Compositor<State> for Liquid {
                 .filter(|i| is_slot(i))
                 .map(|i| surface_id(mark_of(i)))
                 .collect();
-        f.rt.state.motion.retain_glass(&mounted);
+        if primary {
+            f.rt.state.motion.retain_glass(&mounted);
+        }
         let raw_instances = paint::css_shadows(&f.rt.instances, &f.rt.marks);
         let (device, queue, size) = (f.device, f.queue, f.size);
         let clear = f.rt.clear_color();

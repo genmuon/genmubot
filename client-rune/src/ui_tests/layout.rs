@@ -1086,6 +1086,89 @@ fn a_message_keeps_the_owners_line_breaks_and_carries_its_time() {
 }
 
 #[test]
+fn mail_folders_follow_the_button_or_become_a_sheet_when_the_dock_is_hidden() {
+    let mut rt = open_rt((1280., 860.), fixtures::mail_folders);
+    for width in [1280., 420., 1360.] {
+        rt.set_viewport((width, 860.), 1.);
+        settle_rt(&mut rt);
+        let [mx, my, mw, mh] = rect(&rt, "workbench-menu");
+        if width == 420. {
+            assert!(
+                (my + mh - 852.).abs() < 1.,
+                "hidden dock: {mx} {my} {mw} {mh}"
+            );
+        } else {
+            let [x, y, w, h] = rect(&rt, "mail-folders-more-fixture-mail");
+            assert!((my - y - h - 6.).abs() < 1. && mx < x + w && mx + mw > x);
+        }
+    }
+}
+
+#[test]
+fn bot_context_menu_uses_the_click_and_its_submenu_follows_the_visible_row() {
+    for zoom in [100., 130.] {
+        let mut rt = open_rt((1430., 850.), |s| s.ui_size = zoom);
+        let (x, y) = rt.find("bot-alpha").unwrap();
+        right_tap(&mut rt, x, y);
+        settle_rt(&mut rt);
+        let [mx, my, ..] = rect(&rt, "workbench-menu");
+        assert!(
+            (mx - x).abs() < 2. && (my - y).abs() < 2.,
+            "{mx} {my} vs {x} {y}"
+        );
+        rt.tap_key("bot-menu-move");
+        settle_rt(&mut rt);
+        let [x, y, w, ..] = rect(&rt, "bot-menu-move");
+        let [sx, sy, ..] = rect(&rt, "workbench-submenu");
+        assert!(
+            (sx - x - w).abs() < 12. && (sy - y).abs() < 2.,
+            "zoom {zoom}: submenu {sx} {sy} vs row {x} {y} {w}"
+        );
+        assert!(rt.has("bot-group-create"));
+    }
+}
+
+#[test]
+fn dropdowns_follow_the_live_control_without_a_cached_rectangle() {
+    for zoom in [100., 130.] {
+        for button in ["new-bot", "settings-entry", "composer-plus"] {
+            let mut rt = open_rt((1450., 960.), |s| s.ui_size = zoom);
+            let anchor = if button == "composer-plus" {
+                "composer"
+            } else {
+                button
+            };
+            let (x, y) = rt.find(button).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            // A different window last painted this key, then the cached layout was evicted.
+            rt.state
+                .motion
+                .record_anchor(anchor, [730., 415., 30., 30.]);
+            for frame in 0..3 {
+                if frame == 1 {
+                    rt.update(|s, _| s.motion = Default::default());
+                }
+                if frame == 2 {
+                    rt.set_viewport((1330., 820.), 1.);
+                }
+                rt.frame(0.);
+                settle_rt(&mut rt);
+                let [x, y, w, h] = rect(&rt, anchor);
+                let [mx, my, mw, mh] = rect(&rt, "workbench-menu");
+                let gap = (my - y - h).abs().min((y - my - mh).abs());
+                assert!(
+                    mx < x + w && mx + mw > x && gap <= 12. && mw > 0. && mh > 0.,
+                    "{button} frame {frame} zoom {zoom}: {mx} {my} {mw} {mh} vs {x} {y} {w} {h}"
+                );
+            }
+            key_press(&mut rt, Key::Escape);
+            assert!(rt.state.panel.is_none());
+        }
+    }
+}
+
+#[test]
 fn the_reaction_key_s_menu_hangs_from_the_key() {
     let mut s = state();
     s.messages = vec![json!({

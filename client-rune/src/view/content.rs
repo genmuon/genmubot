@@ -116,7 +116,7 @@ pub fn open(s: &mut State, request: Request) {
     s.image_region = image;
     s.content = Some(request);
     s.content_link = None;
-    s.panel = Some("content".into());
+    super::popout::show(s, "content");
 }
 
 pub fn close(s: &mut State) {
@@ -210,6 +210,8 @@ fn download(s: &State, k: &Kit) -> Option<El> {
 fn pane(s: &State, k: &Kit, widget: Option<&str>) -> El {
     let item = widget.and_then(|id| s.islands.iter().find(|item| item["id"] == id));
     let read_only = item.is_some_and(super::connector_widget::read_only);
+    let desktop = widget.filter(|id| super::island_dock::detached(s, id));
+    let inline = widget.filter(|_| desktop.is_none());
     let title = match widget {
         Some(_) => item
             .and_then(super::connector_widget::name)
@@ -297,7 +299,7 @@ fn pane(s: &State, k: &Kit, widget: Option<&str>) -> El {
         )),
     }
     .children(
-        widget
+        inline
             .zip(connector)
             .filter(|(_, kind)| !read_only && super::connector_widget::app(kind) == "github")
             .map(|(id, kind)| super::connector_widget::repositories_key(s, k, id, kind)),
@@ -312,7 +314,7 @@ fn pane(s: &State, k: &Kit, widget: Option<&str>) -> El {
             .filter(|_| !ice && connector.is_none())
             .and_then(|id| super::widget::refresh_key(s, k, id)),
     )
-    .children(widget.filter(|_| !ice && connector.is_none()).map(|id| {
+    .children(inline.filter(|_| !ice && connector.is_none()).map(|id| {
         let id = id.to_owned();
         icon_button_off(
             format!("island-edit-{id}"),
@@ -324,25 +326,11 @@ fn pane(s: &State, k: &Kit, widget: Option<&str>) -> El {
             move |s| super::island_dock::open_ask(s, &id),
         )
     }))
-    .children(widget.filter(|_| !ice && !read_only).map(|id| {
-        let id = id.to_owned();
-        let anchor = format!("island-more-{id}");
-        s.motion.mark_mounted_anchor(&anchor);
-        let open_id = id.clone();
-        icon_button_off(
-            anchor.clone(),
-            tr("更多操作"),
-            &icons::DOTS,
-            key_size,
-            k,
-            !s.ready || s.busy,
-            move |s| super::island_dock::open_header_menu(s, &open_id),
-        )
-        .on_drawn_layout_tx(move |s: &mut State, rect, tx| {
-            s.motion.record_anchor(&anchor, rect);
-            tx.live_only();
-        })
-    }))
+    .children(
+        inline
+            .filter(|_| !ice && !read_only)
+            .map(|id| super::island_dock::more_key(k, id, key_size, !s.ready || s.busy)),
+    )
     .children(
         widget
             .is_none()
@@ -351,7 +339,8 @@ fn pane(s: &State, k: &Kit, widget: Option<&str>) -> El {
     )
     .children(widget.is_none().then(|| download(s, k)).flatten())
     .children(widget.is_none().then(|| super::full_key(s, k)))
-    .children(widget.filter(|_| !read_only).map(|id| {
+    // A detached pane keeps management actions in More.
+    .children(inline.filter(|_| !read_only).map(|id| {
         let id = id.to_owned();
         icon_button_off(
             format!("island-delete-{id}"),
@@ -362,32 +351,30 @@ fn pane(s: &State, k: &Kit, widget: Option<&str>) -> El {
             !s.ready || s.busy,
             move |s| super::island_dock::open_delete(s, &id),
         )
-    }))
-    .child(
-        if widget.is_some_and(|id| super::island_dock::detached(s, id)) {
-            super::island_dock::shrink_key(k, close_key)
-        } else {
-            icon_button(
-                close_key,
-                tr(if widget.is_some() {
-                    "最小化"
-                } else {
-                    "关闭面板"
-                }),
-                if widget.is_some() {
-                    &icons::MINIMIZE2
-                } else {
-                    &icons::X
-                },
-                if widget.is_some() { key_size } else { 28.0 },
-                k,
-                move |s| match widget_id.as_deref() {
-                    Some(id) => super::island_dock::minimize(s, id),
-                    None => close(s),
-                },
-            )
-        },
-    );
+    }));
+    let header = if let Some(id) = desktop {
+        header.children(super::island_dock::desktop_keys(k, id, close_key, key_size))
+    } else {
+        header.child(icon_button(
+            close_key,
+            tr(if widget.is_some() {
+                "最小化"
+            } else {
+                "关闭面板"
+            }),
+            if widget.is_some() {
+                &icons::MINIMIZE2
+            } else {
+                &icons::X
+            },
+            if widget.is_some() { key_size } else { 28.0 },
+            k,
+            move |s| match widget_id.as_deref() {
+                Some(id) => super::island_dock::minimize(s, id),
+                None => close(s),
+            },
+        ))
+    };
     let header = match widget {
         Some(id) => super::island_dock::drag_header(s, header, id),
         None => super::reader::head(k, header),
@@ -467,6 +454,13 @@ pub(super) fn pending_link(s: &State) -> Option<(Option<&str>, &str)> {
         .map(|(id, url)| (Some(id), url))
 }
 
+pub(super) fn dismiss_link(s: &mut State) {
+    if let Some((id, _)) = pending_link(s) {
+        let id = id.map(str::to_owned);
+        take_link(s, id.as_deref());
+    }
+}
+
 /// Where a link leads, without the rest of it: the site, or who a mailto writes to. Cut at 253
 /// characters, the longest a name that resolves can be, so the card keeps its keys in view.
 fn destination(url: &str) -> String {
@@ -513,6 +507,15 @@ pub(super) fn link_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
             }
         },
     );
+    if super::popout::in_prompt(s) {
+        return vec![
+            dialog
+                .key("content-link-confirmation")
+                .role("alertdialog")
+                .label(title)
+                .window_drag(),
+        ];
+    }
     // As mail's own confirmations: a blurred scrim, then the solid sheet risen into place.
     let radius = crate::theme::glass_radius(s);
     let w = 400.0_f32.min(view[0] - 32.0);
@@ -543,7 +546,6 @@ pub(super) fn link_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
             "content-link",
             [left, top, w, h],
             reduced,
-            false,
             [0.0, 0.0],
         ))
         .modal(true, move |s: &mut State| {
@@ -558,7 +560,7 @@ pub(super) fn link_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
 pub(crate) fn mail_covered(s: &State) -> bool {
     let card = s.panel.as_deref() == Some(super::mail::CARD);
     (s.panel.is_some() && !card)
-        || s.stage.open.is_some()
+        || (s.stage.open.is_some() && !s.popouts.has_stage())
         || s.space.deleting.is_some()
         || s.connector_widgets.notion.deleting
         || super::island_dock::covers_content(s)

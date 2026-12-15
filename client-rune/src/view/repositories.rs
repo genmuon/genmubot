@@ -6,7 +6,7 @@ use genmubot_client_core::Api;
 use rune_kit::TextInput;
 
 const LIMIT: usize = 8;
-const PICKER: &str = "repository-picker";
+pub(super) const PICKER: &str = "repository-picker";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Read {
@@ -191,7 +191,7 @@ fn link(k: &Kit, key: String, caption: String, url: String) -> El {
     .w_full()
 }
 
-pub(super) fn panel(s: &State, k: &Kit) -> El {
+pub(super) fn picker(s: &State, k: &Kit) -> super::menu::Menu {
     let state = &s.repositories;
     let busy = state.pending.is_some();
     let mut content = col().key("repository-content").min_h(0.0).gap(8.0);
@@ -345,7 +345,7 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
             },
         ));
     }
-    super::panels::dialog_sheet(
+    let content = super::panels::dialog_sheet(
         s,
         k,
         "repository-dialog",
@@ -353,7 +353,8 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
         content,
         Vec::new(),
         reset,
-    )
+    );
+    super::menu::Menu::new(280.).raw(content, 272., 372.)
 }
 
 #[cfg(test)]
