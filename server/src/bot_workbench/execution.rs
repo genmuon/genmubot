@@ -611,3 +611,54 @@ fn dispatch_respects_exclusive_work_before_later_tabs() {
         Some("candidate")
     );
 }
+
+#[test]
+fn a_crash_after_next_assistant_tool_use_is_not_cleanly_saved() {
+    let c = Connection::open_in_memory().unwrap();
+    crate::init_db(&c).unwrap();
+    c.execute_batch(
+        "INSERT INTO bots(id,name,provider,project) VALUES('b','Bot','claude','');
+         INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key,created_at,updated_at)
+         VALUES('crash','b','job','interrupted','k1','2026-01-01 00:00:00','2026-01-01 00:00:01'),
+               ('next','b','continue','queued','k2','2026-01-01 00:00:02','2026-01-01 00:00:02');
+         INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason,author)
+         SELECT id,'b',id,id,'{}','','','member' FROM tasks;",
+    )
+    .unwrap();
+    crate::event(
+        &c,
+        "crash",
+        "output",
+        json!({"type":"system","subtype":"init","session_id":"earlier"}),
+    )
+    .unwrap();
+    // Iteration 1 finished and saved its checkpoint.
+    crate::event(
+        &c,
+        "crash",
+        "output",
+        json!({"type":"user","checkpoint_saved":true,"message":{"content":[]}}),
+    )
+    .unwrap();
+    assert_eq!(crate::last_batch_saved(&c, "crash").unwrap(), Some(true));
+    // Iteration 2 emitted an assistant tool_use and crashed before emitting a user checkpoint.
+    crate::event(
+        &c,
+        "crash",
+        "output",
+        json!({
+            "type": "assistant",
+            "message": {
+                "content": [
+                    {"type": "tool_use", "id": "tu-2", "name": "bash", "input": {"command": "echo hi"}}
+                ]
+            }
+        }),
+    )
+    .unwrap();
+    assert_eq!(crate::last_batch_saved(&c, "crash").unwrap(), Some(false));
+    let bot = json!({"id": "b", "provider": "claude", "project": ""});
+    let run = plan_run(&c, &bot, "next").unwrap();
+    assert!(run.resume_id.is_none());
+    assert!(run.handoff.is_some());
+}

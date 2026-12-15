@@ -864,10 +864,23 @@ pub async fn stop(State(a): State<App>, Path(id): Path<String>, headers: HeaderM
 // After a crash, init can point at an older session. Look up only the latest
 // marker without copying or deserializing potentially large tool results.
 fn last_batch_saved(c: &Connection, id: &str) -> rusqlite::Result<Option<bool>> {
-    c.prepare_cached("SELECT json_extract(data,'$.checkpoint_saved') FROM events
-        WHERE task_id=?1 AND kind='output' AND json_type(data,'$.checkpoint_saved') IN ('true','false')
-          AND json_extract(data,'$.type')='user' ORDER BY id DESC LIMIT 1")?
-        .query_row([id], |row| row.get(0)).optional()
+    let latest: Option<(String, Option<bool>)> = c
+        .prepare_cached(
+            "SELECT json_extract(data,'$.type'),
+                    CASE WHEN json_type(data,'$.checkpoint_saved') IN ('true','false')
+                         THEN json_extract(data,'$.checkpoint_saved') END
+             FROM events
+             WHERE task_id=?1 AND kind='output'
+               AND json_extract(data,'$.type') IN ('assistant','user')
+             ORDER BY id DESC LIMIT 1",
+        )?
+        .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    Ok(match latest {
+        Some((kind, _)) if kind == "assistant" => Some(false),
+        Some((_, saved)) => saved,
+        None => None,
+    })
 }
 fn native_session(c: &Connection, id: &str) -> rusqlite::Result<Option<String>> {
     let (provider, _, _) = task_context::get(c, id)?;
