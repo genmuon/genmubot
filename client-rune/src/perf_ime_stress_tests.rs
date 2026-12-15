@@ -625,3 +625,93 @@ fn desktop_frame_budget() {
     }
     assert!(measured > 0, "no matching desktop scenes");
 }
+
+#[test]
+fn perf_caches_for_tr_theme_and_markdown_avoid_redundant_recomputation() {
+    use std::time::Instant;
+
+    // 1. Theme memoization: repeated with_system calls for unchanged settings rebuild once.
+    crate::theme::reset_theme_cache_for_test();
+    let s = State {
+        glass_mode: "flow".into(),
+        flow_palette: "theme".into(),
+        glass_colors: vec!["#5b78fa".into(), "#e2664b".into()],
+        ..State::default()
+    };
+    let t_cold_start = Instant::now();
+    let k0 = crate::theme::with_system(&s, false);
+    let theme_cold_ns = t_cold_start.elapsed().as_nanos();
+    assert_eq!(crate::theme::theme_build_count(), 1);
+
+    let iters = 5_000usize;
+    let t_hot_start = Instant::now();
+    for _ in 0..iters {
+        let k = crate::theme::with_system(&s, false);
+        std::hint::black_box(k.c.bg_accent);
+    }
+    let theme_hot_ns = t_hot_start.elapsed().as_nanos() / iters as u128;
+    assert_eq!(
+        crate::theme::theme_build_count(),
+        1,
+        "unchanged theme state must hit memoized Kit cache"
+    );
+
+    // Mutating any theme input invalidates cleanly.
+    let s_dark = State {
+        theme_mode: "dark".into(),
+        glass_mode: "flow".into(),
+        flow_palette: "theme".into(),
+        glass_colors: vec!["#5b78fa".into(), "#e2664b".into()],
+        ..State::default()
+    };
+    let k_dark = crate::theme::with_system(&s_dark, false);
+    assert_ne!(k0.dark, k_dark.dark);
+    assert_eq!(crate::theme::theme_build_count(), 2);
+
+    // 2. Rendered Markdown cache: repeated draws of a complex message hit cache after 1 build.
+    markdown::reset_render_cache_stats_for_test();
+    let sample_md = "## 性能优化总结\n\n这是一段包含 **加粗**、_斜体_、`inline_code` 与 [链接](https://example.com) 的复杂消息。\n\n- 列表项 1：验证 Markdown `El` 缓存命中\n- 列表项 2：避免每帧重复解析 `pulldown-cmark`\n\n> 引用块与多段落内容保持完全一致。\n";
+    let md_cold_start = Instant::now();
+    let _ = markdown::reply(&s, sample_md, false, &k0, Some("b1"), false, Some("m1"));
+    let md_cold_us = md_cold_start.elapsed().as_micros();
+    assert_eq!(markdown::markdown_render_misses(), 1);
+
+    let md_iters = 500usize;
+    let md_hot_start = Instant::now();
+    for _ in 0..md_iters {
+        let el = markdown::reply(&s, sample_md, false, &k0, Some("b1"), false, Some("m1"));
+        std::hint::black_box(el);
+    }
+    let md_hot_us = md_hot_start.elapsed().as_micros() / md_iters as u128;
+    assert_eq!(
+        markdown::markdown_render_misses(),
+        1,
+        "unchanged Markdown reply must hit rendered El cache"
+    );
+
+    // clear_render_caches() clears both theme and markdown rendered caches.
+    clear_render_caches();
+    let _ = markdown::reply(&s, sample_md, false, &k0, Some("b1"), false, Some("m1"));
+    assert_eq!(markdown::markdown_render_misses(), 2);
+
+    // 3. Lock-free i18n tr() and tr_cow() lookup throughput.
+    genmubot_client_core::i18n::set_language("zh");
+    let tr_iters = 50_000usize;
+    let tr_start = Instant::now();
+    for _ in 0..tr_iters {
+        let label = crate::theme::tr("需要你");
+        std::hint::black_box(label);
+    }
+    let tr_ns = tr_start.elapsed().as_nanos() / tr_iters as u128;
+
+    let tr_cow_start = Instant::now();
+    for _ in 0..tr_iters {
+        let label = crate::theme::tr_cow("需要你");
+        std::hint::black_box(label);
+    }
+    let tr_cow_ns = tr_cow_start.elapsed().as_nanos() / tr_iters as u128;
+
+    println!(
+        "perf_micro: theme_cold={theme_cold_ns}ns theme_hot={theme_hot_ns}ns md_cold={md_cold_us}us md_hot={md_hot_us}us tr={tr_ns}ns tr_cow={tr_cow_ns}ns"
+    );
+}

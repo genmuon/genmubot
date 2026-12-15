@@ -24,13 +24,18 @@ pub struct Store {
     path: Option<PathBuf>,
     entries: Mutex<BTreeMap<String, Entry>>,
     op_cache: Mutex<HashMap<String, (String, Instant)>>,
+    rev: std::sync::atomic::AtomicU64,
 }
 impl Store {
+    pub fn revision(&self) -> u64 {
+        self.rev.load(std::sync::atomic::Ordering::SeqCst)
+    }
     pub fn memory() -> Self {
         Self {
             path: None,
             entries: Default::default(),
             op_cache: Default::default(),
+            rev: std::sync::atomic::AtomicU64::new(1),
         }
     }
     pub fn open(path: PathBuf) -> Result<Self, String> {
@@ -45,6 +50,7 @@ impl Store {
             path: Some(path),
             entries: Mutex::new(Self::decode(bytes)?),
             op_cache: Default::default(),
+            rev: std::sync::atomic::AtomicU64::new(1),
         })
     }
 
@@ -117,6 +123,7 @@ impl Store {
         }
         self.persist(&next)?;
         *entries = next;
+        self.rev.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if id == "1password" {
             self.op_cache.lock().unwrap().clear();
         }
@@ -130,6 +137,7 @@ impl Store {
         }
         self.persist(&next)?;
         *entries = next;
+        self.rev.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.op_cache.lock().unwrap().clear();
         Ok(())
     }

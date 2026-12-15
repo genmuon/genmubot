@@ -115,7 +115,7 @@ fn busy_in(a: &App, c: &Connection, workspace: &FsPath) -> rusqlite::Result<bool
 /// Nothing while anything runs there.
 fn of_bot(a: &App, bot: &str) -> Result<Vec<Process>, ApiError> {
     let workspace = {
-        let c = a.db.lock().unwrap();
+        let c = a.read_db();
         let project: String =
             c.query_row("SELECT project FROM bots WHERE id=?1", [bot], |r| r.get(0))?;
         match bot_config::managed_project(a, &c, bot, &project) {

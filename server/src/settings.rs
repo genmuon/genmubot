@@ -404,9 +404,9 @@ pub fn rates(a: &App, c: &Connection) -> Value {
     )
 }
 pub async fn get(State(a): State<App>) -> ApiResult {
-    let (currency, rates) = {
-        let c = a.db.lock().unwrap();
-        (currency(&c), rates(&a, &c))
+    let (currency, rates, awake, online) = {
+        let c = a.read_db();
+        (currency(&c), rates(&a, &c), keep_awake(&c), stay_online(&c))
     };
     Ok(Json(json!({
         "currency": currency,
@@ -419,8 +419,8 @@ pub async fn get(State(a): State<App>) -> ApiResult {
         "build": release::info(),
         "os": std::env::consts::OS,
         "data_dir": service::data_dir().map_err(|e| bad(e.to_string()))?,
-        "keep_awake": keep_awake(&a.db.lock().unwrap()),
-        "stay_online": stay_online(&a.db.lock().unwrap()),
+        "keep_awake": awake,
+        "stay_online": online,
     })))
 }
 #[derive(Deserialize)]

@@ -13,6 +13,7 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ("backup.rs", "static LIST_IN_FLIGHT", "Personal desktop backup listing coalescer; backup routes reject team mode."),
     ("bot_config.rs", "static ALLOWED", "A fixed list built once from the code."),
     ("bot_config.rs", "static CACHE", "Keyed by absolute path and file stamp (bypassed under shared_fs); caches only static personality label."),
+    ("bot_config.rs", "static SOUL_CACHE_REV", "Monotonic invalidation counter bumped on soul cache writes; holds no user data."),
     ("bot_workbench/threads.rs", "home_dir(", "Function name `remove_thread_home_dir` takes the person's explicit `a.profile.home`, never the process env."),
     ("cat.rs", "static EXTRA_MANUAL", "The build's manual addendum, registered once at startup by the binary that links it; the same text for everyone."),
     ("cat.rs", "static EXTRA_WORDS", "The build's own dictionaries, registered once at startup by the binary that links it; the same words for everyone."),

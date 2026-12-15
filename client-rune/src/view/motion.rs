@@ -86,6 +86,10 @@ pub struct MotionState {
     glass_time: f64,
     glass_paused: Option<f64>,
     anchors: RefCell<AnchorCache>,
+    last_business_commit: u64,
+    next_business_poll: Option<f64>,
+    #[cfg(test)]
+    pub(crate) business_polls: usize,
 }
 impl Default for MotionState {
     fn default() -> Self {
@@ -105,6 +109,10 @@ impl Default for MotionState {
             glass_time: 0.0,
             glass_paused: None,
             anchors: RefCell::new(AnchorCache::default()),
+            last_business_commit: 0,
+            next_business_poll: None,
+            #[cfg(test)]
+            business_polls: 0,
         }
     }
 }
@@ -231,6 +239,32 @@ impl MotionState {
             self.enabled.get(),
             self.reduced.get()
         )
+    }
+
+    /// Whether the 15 Hz Flow aurora is currently scheduling visual wakeups.
+    pub(crate) fn aurora_active(&self) -> bool {
+        self.scheduled.is_some()
+    }
+
+    /// Whether `app::poll` should run the full business pollers on this tick rather than taking
+    /// the visual-only aurora fast path.
+    pub(crate) fn should_run_business_poll(&self, now: f64, commit_gen: u64) -> bool {
+        if !self.aurora_active() || commit_gen == 0 || commit_gen != self.last_business_commit {
+            return true;
+        }
+        self.next_business_poll
+            .is_none_or(|due| !now.is_finite() || now >= due)
+    }
+
+    /// Records that the business pollers ran at `(now, commit_gen)` and sets the next idle
+    /// heartbeat deadline (500 ms, matching `desktop::poll`).
+    pub(crate) fn note_business_poll(&mut self, now: f64, commit_gen: u64) {
+        self.last_business_commit = commit_gen;
+        self.next_business_poll = now.is_finite().then_some(now + 0.5);
+        #[cfg(test)]
+        {
+            self.business_polls += 1;
+        }
     }
     /// Publishes new offsets at CSS step boundaries. Returns only a newly needed wake.
     fn step(&mut self, now: f64, visible: bool) -> Option<Duration> {

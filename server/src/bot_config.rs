@@ -253,7 +253,15 @@ type SoulStamp = (std::time::SystemTime, u64, u64, u64, i64, i64);
 #[cfg(not(unix))]
 type SoulStamp = (std::time::SystemTime, u64);
 
-type SoulCacheMap = HashMap<PathBuf, (SoulStamp, Option<&'static str>)>;
+const SOUL_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+const CANONICAL_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+static SOUL_CACHE_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub fn soul_cache_revision() -> u64 {
+    SOUL_CACHE_REV.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+type SoulCacheMap = HashMap<PathBuf, (std::time::Instant, SoulStamp, Option<&'static str>)>;
 
 fn soul_cache() -> &'static Mutex<SoulCacheMap> {
     use std::sync::OnceLock;
@@ -261,11 +269,39 @@ fn soul_cache() -> &'static Mutex<SoulCacheMap> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+type CanonicalCacheMap = HashMap<PathBuf, (std::time::Instant, Option<PathBuf>)>;
+
+fn canonical_cache() -> &'static Mutex<CanonicalCacheMap> {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Mutex<CanonicalCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached_canonicalize(path: &FsPath) -> Option<PathBuf> {
+    let now = std::time::Instant::now();
+    {
+        let map = canonical_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((checked_at, cached)) = map.get(path) {
+            if now.saturating_duration_since(*checked_at) < CANONICAL_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+    let resolved = path.canonicalize().ok();
+    let mut map = canonical_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= 256 {
+        map.clear();
+    }
+    map.insert(path.to_path_buf(), (now, resolved.clone()));
+    resolved
+}
+
 pub fn invalidate_soul_cache(path: &FsPath) {
     soul_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(path);
+    SOUL_CACHE_REV.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
 fn cached_personality(path: &FsPath) -> Option<&'static str> {
@@ -274,6 +310,15 @@ fn cached_personality(path: &FsPath) -> Option<&'static str> {
         return crate::personality::current(&soul);
     }
     let cache = soul_cache();
+    let now = std::time::Instant::now();
+    {
+        let map = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((checked_at, _, personality)) = map.get(path) {
+            if now.saturating_duration_since(*checked_at) < SOUL_CACHE_TTL {
+                return *personality;
+            }
+        }
+    }
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         cache.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
         return None;
@@ -302,9 +347,10 @@ fn cached_personality(path: &FsPath) -> Option<&'static str> {
     #[cfg(not(unix))]
     let stamp: SoulStamp = (mtime, len);
     {
-        let map = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((cached_stamp, personality)) = map.get(path) {
+        let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((checked_at, cached_stamp, personality)) = map.get_mut(path) {
             if *cached_stamp == stamp {
+                *checked_at = now;
                 return *personality;
             }
         }
@@ -315,7 +361,7 @@ fn cached_personality(path: &FsPath) -> Option<&'static str> {
     if map.len() >= 256 {
         map.clear();
     }
-    map.insert(path.to_path_buf(), (stamp, personality));
+    map.insert(path.to_path_buf(), (now, stamp, personality));
     personality
 }
 
@@ -388,6 +434,68 @@ struct Activity {
     visible_tabs: std::collections::HashSet<String>,
 }
 
+enum BatchedLastChat {
+    Resolved {
+        preview: String,
+        failed: bool,
+        message_at: Option<String>,
+        routine_alert: Option<bool>,
+    },
+    NeedsScan,
+}
+
+fn parse_last_chat_row(
+    kind: &str,
+    content: Option<String>,
+    event_kind: Option<&str>,
+    data: Option<String>,
+    time: String,
+) -> Option<(String, bool, String, Option<bool>)> {
+    if kind == "user_message" {
+        let text = content.filter(|s| !s.is_empty())?;
+        let preview = text
+            .replace(['\r', '\n'], " ")
+            .chars()
+            .take(160)
+            .collect::<String>();
+        return Some((preview, false, time, None));
+    }
+    let value = if matches!(event_kind, Some("output" | "failed")) {
+        data.and_then(|s| serde_json::from_str::<Value>(&s).ok())
+    } else {
+        None
+    };
+    match (event_kind, value) {
+        (Some("output"), Some(v)) => {
+            let text = display_text(&v)
+                .map(|text| plain(&text))
+                .filter(|s| !s.is_empty())?;
+            let preview = text
+                .replace(['\r', '\n'], " ")
+                .chars()
+                .take(160)
+                .collect::<String>();
+            Some((preview, false, time, None))
+        }
+        // The runner's own words mean nothing to the owner; the page says it in theirs.
+        (Some("failed"), Some(v)) => {
+            if let Some(alert) = v["routine_alert"].as_bool() {
+                let preview = v["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .replace(['\r', '\n'], " ")
+                    .chars()
+                    .take(160)
+                    .collect::<String>();
+                Some((preview, true, time, Some(alert)))
+            } else {
+                Some((String::new(), true, time, None))
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Request-local projections shared by the Bot list and task context.
 pub struct BatchData {
     activity: HashMap<String, Activity>,
@@ -409,6 +517,7 @@ pub struct BatchData {
     room_members: HashMap<String, Vec<String>>,
     cleaning_up_bots: std::collections::HashSet<String>,
     team_model_prefs: Option<hooks::ModelBatch>,
+    last_chats: Option<HashMap<String, BatchedLastChat>>,
 }
 
 impl BatchData {
@@ -484,7 +593,7 @@ impl BatchData {
                 managed_workspaces.insert(r.get::<_, String>(0)?, r.get::<_, String>(1)?);
             }
         }
-        let canonical_workspace_root = a.workspace_root.canonicalize().ok();
+        let canonical_workspace_root = cached_canonicalize(&a.workspace_root);
         let computer_grants = computer::grants_all(c)?;
         let (tool_grants, thread_grants) = approvals::read_grants(c, None)?;
         let market_summaries = market::summaries_all(c)?;
@@ -504,6 +613,61 @@ impl BatchData {
             set
         };
         let team_model_prefs = a.hooks.enrichment().load_model_batch(a, c)?;
+        // Batch the latest chat preview across all active bots in one index-seeking query
+        // instead of issuing one SQL query per bot inside `enrich_batched`.
+        let last_chats = if !a.hooks.policy().shared(a) {
+            let mut map = HashMap::new();
+            let mut stmt = c.prepare_cached(
+                "SELECT b.id, ce.kind, ce.content, e.kind, e.data, ce.created_at
+                 FROM bots b
+                 LEFT JOIN bot_metadata m ON m.bot_id = b.id
+                 LEFT JOIN bot_chat_entries ce ON ce.id = (
+                     SELECT ce2.id FROM bot_chat_entries ce2
+                     LEFT JOIN events e2 ON e2.id = ce2.event_id
+                     WHERE ce2.bot_id = b.id
+                       AND (ce2.kind = 'user_message' OR e2.kind IN ('output', 'failed'))
+                       AND json_extract(e2.data, '$.type') IS NOT 'stream_event'
+                     ORDER BY ce2.id DESC LIMIT 1
+                 )
+                 LEFT JOIN events e ON e.id = ce.event_id
+                 WHERE m.deleted_at IS NULL",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let bot_id: String = r.get(0)?;
+                let kind: Option<String> = r.get(1)?;
+                let entry = match kind {
+                    None => BatchedLastChat::Resolved {
+                        preview: String::new(),
+                        failed: false,
+                        message_at: None,
+                        routine_alert: None,
+                    },
+                    Some(kind) => {
+                        let content: Option<String> = r.get(2)?;
+                        let event_kind: Option<String> = r.get(3)?;
+                        let data: Option<String> = r.get(4)?;
+                        let time: String = r.get(5)?;
+                        match parse_last_chat_row(&kind, content, event_kind.as_deref(), data, time)
+                        {
+                            Some((preview, failed, message_at, routine_alert)) => {
+                                BatchedLastChat::Resolved {
+                                    preview,
+                                    failed,
+                                    message_at: Some(message_at),
+                                    routine_alert,
+                                }
+                            }
+                            None => BatchedLastChat::NeedsScan,
+                        }
+                    }
+                };
+                map.insert(bot_id, entry);
+            }
+            Some(map)
+        } else {
+            None
+        };
         Ok(Self {
             activity,
             pending_actions,
@@ -524,6 +688,7 @@ impl BatchData {
             room_members,
             cleaning_up_bots,
             team_model_prefs,
+            last_chats,
         })
     }
 
@@ -564,7 +729,7 @@ impl BatchData {
             return None;
         }
         let root = self.canonical_workspace_root.as_deref()?;
-        let canonical = FsPath::new(project).canonicalize().ok()?;
+        let canonical = cached_canonicalize(FsPath::new(project))?;
         if canonical == FsPath::new(project) && canonical.parent() == Some(root) {
             Some(canonical)
         } else {
@@ -686,6 +851,25 @@ pub(crate) fn enrich_batched(
                 .collect::<Vec<_>>()),
         };
     }
+    if shared_main.is_none() {
+        if let Some(BatchedLastChat::Resolved {
+            preview,
+            failed,
+            message_at,
+            routine_alert,
+        }) = batch
+            .and_then(|b| b.last_chats.as_ref())
+            .and_then(|map| map.get(&id))
+        {
+            bot["last_preview"] = json!(preview);
+            bot["last_failed"] = json!(failed);
+            bot["last_message_at"] = json!(message_at);
+            if let Some(alert) = routine_alert {
+                bot["routine_alert"] = json!(alert);
+            }
+            return Ok(bot);
+        }
+    }
     let mut q = c.prepare_cached(
             "SELECT ce.kind,ce.content,e.kind,e.data,ce.created_at FROM bot_chat_entries ce
              LEFT JOIN events e ON e.id=ce.event_id
@@ -702,42 +886,15 @@ pub(crate) fn enrich_batched(
         ))
     })? {
         let (kind, content, event_kind, data, time) = row?;
-        let value = if matches!(event_kind.as_deref(), Some("output" | "failed")) {
-            data.and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        } else {
-            None
-        };
-        let text = if kind == "user_message" {
-            content
-        } else {
-            match (event_kind.as_deref(), value) {
-                (Some("output"), Some(v)) => display_text(&v).map(|text| plain(&text)),
-                // The runner's own words mean nothing to the owner; the page says it in theirs.
-                (Some("failed"), Some(v)) => {
-                    bot["last_failed"] = json!(true);
-                    bot["last_message_at"] = json!(time);
-                    if let Some(alert) = v["routine_alert"].as_bool() {
-                        bot["routine_alert"] = json!(alert);
-                        bot["last_preview"] = json!(v["message"]
-                            .as_str()
-                            .unwrap_or_default()
-                            .replace(['\r', '\n'], " ")
-                            .chars()
-                            .take(160)
-                            .collect::<String>());
-                    }
-                    break;
-                }
-                _ => None,
+        if let Some((preview, failed, message_at, routine_alert)) =
+            parse_last_chat_row(&kind, content, event_kind.as_deref(), data, time)
+        {
+            bot["last_preview"] = json!(preview);
+            bot["last_failed"] = json!(failed);
+            bot["last_message_at"] = json!(message_at);
+            if let Some(alert) = routine_alert {
+                bot["routine_alert"] = json!(alert);
             }
-        };
-        if let Some(text) = text.filter(|s| !s.is_empty()) {
-            bot["last_preview"] = json!(text
-                .replace(['\r', '\n'], " ")
-                .chars()
-                .take(160)
-                .collect::<String>());
-            bot["last_message_at"] = json!(time);
             break;
         }
     }
@@ -871,50 +1028,58 @@ fn init_plain_repository(project: &FsPath) -> std::io::Result<()> {
 /// write there, and each Bot's folder is named by its ID, which is what a run mounts.
 pub async fn workspace(a: &App, name: &str, id: &str) -> Result<PathBuf, ApiError> {
     let team = a.hooks.policy().in_team(a);
-    let root = &*a.workspace_root;
-    match private_dir(root) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(_) => return Err(bad("没能创建 Bot 工作区的私有根目录")),
-    }
-    let metadata =
-        std::fs::symlink_metadata(root).map_err(|_| bad("没能检查 Bot 工作区的根目录"))?;
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return Err(bad("Bot 工作区的根目录必须是真实目录，不能是符号链接"));
-    }
-    #[cfg(unix)]
-    if !team {
-        use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o077 != 0 {
-            return Err(bad(
-                "已有的 Bot 工作区根目录必须是私有的（0700），权限没有改动",
-            ));
+    let root = a.workspace_root.clone();
+    let name = name.to_owned();
+    let id = id.to_owned();
+    let project = tokio::task::spawn_blocking(move || -> Result<PathBuf, ApiError> {
+        let root = &*root;
+        match private_dir(root) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return Err(bad("没能创建 Bot 工作区的私有根目录")),
         }
-    }
-    let root = root
-        .canonicalize()
-        .map_err(|_| bad("没能解析 Bot 工作区的根目录"))?;
-    let project = if team {
-        // The group's, inherited from `bots/`; the umask leaves others nothing.
-        let project = root.join(id);
+        let metadata =
+            std::fs::symlink_metadata(root).map_err(|_| bad("没能检查 Bot 工作区的根目录"))?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return Err(bad("Bot 工作区的根目录必须是真实目录，不能是符号链接"));
+        }
         #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o770)
-            .create(&project)
-            .map_err(|_| bad("没能创建新的 Bot 工作区"))?;
-        project
-    } else {
-        let project = crate::space::root::free(&root, name, None);
-        private_dir(&project).map_err(|_| bad("没能创建新的 Bot 私有工作区"))?;
-        project
-    };
-    #[cfg(windows)]
-    if init_plain_repository(&project).is_err() {
-        let _ = std::fs::remove_dir_all(&project);
-        return Err(bad("没能初始化新的 Bot 工作区，Bot 没有创建。"));
-    }
+        if !team {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o077 != 0 {
+                return Err(bad(
+                    "已有的 Bot 工作区根目录必须是私有的（0700），权限没有改动",
+                ));
+            }
+        }
+        let root = root
+            .canonicalize()
+            .map_err(|_| bad("没能解析 Bot 工作区的根目录"))?;
+        let project = if team {
+            // The group's, inherited from `bots/`; the umask leaves others nothing.
+            let project = root.join(&id);
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o770)
+                .create(&project)
+                .map_err(|_| bad("没能创建新的 Bot 工作区"))?;
+            project
+        } else {
+            let project = crate::space::root::free(&root, &name, None);
+            private_dir(&project).map_err(|_| bad("没能创建新的 Bot 私有工作区"))?;
+            project
+        };
+        #[cfg(windows)]
+        if init_plain_repository(&project).is_err() {
+            let _ = std::fs::remove_dir_all(&project);
+            return Err(bad("没能初始化新的 Bot 工作区，Bot 没有创建。"));
+        }
+        Ok(project)
+    })
+    .await
+    .map_err(|_| bad("没能创建新的 Bot 工作区"))??;
     #[cfg(not(windows))]
     if !init_workspace_git(a, &project).await {
-        let _ = std::fs::remove_dir_all(&project);
+        let _ = tokio::fs::remove_dir_all(&project).await;
         return Err(bad(
             "无法初始化 Git，Bot 没有创建。请在服务器上安装 Git（没有发出模型请求）。",
         ));
@@ -1335,14 +1500,21 @@ async fn create_initialized(
             "服务器正在关闭".into(),
         ));
     }
-    let explicit = b
-        .project
-        .as_deref()
-        .map(|p| std::fs::canonicalize(p).map_err(|_| bad("项目必须是服务器上已有的目录")))
-        .transpose()?;
-    if explicit.as_ref().is_some_and(|p| !p.is_dir()) {
-        return Err(bad("项目必须是目录"));
-    }
+    let explicit = match b.project.as_deref() {
+        Some(p) => {
+            let canonical = tokio::fs::canonicalize(p)
+                .await
+                .map_err(|_| bad("项目必须是服务器上已有的目录"))?;
+            let meta = tokio::fs::metadata(&canonical)
+                .await
+                .map_err(|_| bad("项目必须是目录"))?;
+            if !meta.is_dir() {
+                return Err(bad("项目必须是目录"));
+            }
+            Some(canonical)
+        }
+        None => None,
+    };
     // A member's Bot runs only in a workspace made here, and its file routes read whatever
     // directory it names: the service's own data and the company folders included.
     if explicit.is_some() && a.hooks.policy().member(&a).is_some() {
@@ -1380,12 +1552,15 @@ async fn create_initialized(
         Some(p) => p,
         None => {
             let project = workspace(&a, b.name.trim(), &id).await?;
-            let language = settings::language(&a.db.lock().unwrap()).map_or("zh", |(code, _)| code);
-            let prepared = seed_workspace(&project, language)
+            let language = settings::language(&a.read_db()).map_or("zh", |(code, _)| code);
+            let seed_path = project.clone();
+            let seeded = tokio::task::spawn_blocking(move || seed_workspace(&seed_path, language))
+                .await
                 .map_err(|_| bad("没能准备 Bot 的工作区"))
-                .and_then(|()| prepare(&project));
+                .and_then(|res| res.map_err(|_| bad("没能准备 Bot 的工作区")));
+            let prepared = seeded.and_then(|()| prepare(&project));
             if let Err(error) = prepared {
-                let _ = std::fs::remove_dir_all(&project);
+                let _ = tokio::fs::remove_dir_all(&project).await;
                 return Err(error);
             }
             project
@@ -1461,7 +1636,7 @@ async fn create_initialized(
         Ok(Json(bot))
     })();
     if result.is_err() && managed {
-        let _ = std::fs::remove_dir_all(&project);
+        let _ = tokio::fs::remove_dir_all(&project).await;
     }
     result
 }

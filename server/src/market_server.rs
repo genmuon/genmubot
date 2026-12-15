@@ -99,6 +99,7 @@ impl MarketHooks for NoopMarketHooks {}
 #[derive(Clone)]
 pub struct Market {
     pub db: Arc<Mutex<Connection>>,
+    pub read_db: crate::db_pool::ReadDbPool,
     pub key: Arc<Ed25519KeyPair>,
     /// Where these pages sit, seen from a browser: empty at the root, `/market` when built in.
     base: Arc<String>,
@@ -161,8 +162,9 @@ pub fn open(
 ) -> Result<Market, Box<dyn std::error::Error>> {
     std::fs::create_dir_all(dir)?;
     let c = Connection::open(dir.join("market.sqlite3"))?;
+    c.set_prepared_statement_cache_capacity(128);
     c.busy_timeout(std::time::Duration::from_secs(5))?;
-    c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;
+    c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA cache_size=-8192; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=67108864;
 CREATE TABLE IF NOT EXISTS accounts(id TEXT PRIMARY KEY,name TEXT NOT NULL,avatar TEXT NOT NULL DEFAULT '',links TEXT NOT NULL DEFAULT '{}');
 CREATE TABLE IF NOT EXISTS sessions(hash TEXT PRIMARY KEY,account TEXT NOT NULL REFERENCES accounts(id),expires_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS tokens(hash TEXT PRIMARY KEY,account TEXT NOT NULL REFERENCES accounts(id));
@@ -203,8 +205,10 @@ INSERT OR IGNORE INTO accounts(id,name) VALUES('owner','我');")?;
     }
     let hooks = crate::default_market_hooks();
     hooks.init_db(&c)?;
+    let read_db = crate::db_pool::ReadDbPool::from_connection(&c);
     Ok(Market {
         db: Arc::new(Mutex::new(c)),
+        read_db,
         key: Arc::new(signing_key(&dir.join("market.key"))?),
         base: Arc::new(base.to_owned()),
         accounts,
@@ -260,6 +264,9 @@ impl Market {
     }
     pub fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.db.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub fn read_db(&self) -> crate::db_pool::ReadGuard<'_> {
+        self.read_db.acquire(&self.db)
     }
 }
 pub fn router(m: Market) -> Router {

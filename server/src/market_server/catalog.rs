@@ -26,7 +26,7 @@ pub(super) struct Search {
     q: Option<String>,
 }
 pub(super) async fn listings(State(m): State<Market>, Query(s): Query<Search>) -> Api {
-    let c = m.db();
+    let c = m.read_db();
     let like = format!("%{}%", s.q.unwrap_or_default().trim().replace('%', ""));
     let mut q = c.prepare(&format!(
         "{LISTED} WHERE l.status='live' AND (l.name LIKE ?1 OR l.summary LIKE ?1) ORDER BY l.rowid DESC LIMIT 100"
@@ -43,7 +43,7 @@ pub(super) async fn listing(
     Path(id): Path<String>,
 ) -> Api {
     let viewer = device(&m, &headers).ok();
-    let c = m.db();
+    let c = m.read_db();
     let mut item = on_sale(&c, &id)?;
     let (seller, name, avatar, links): (String, String, String, String) = c.query_row(
         "SELECT a.id,a.name,a.avatar,a.links FROM listings l JOIN accounts a ON a.id=l.seller WHERE l.id=?1",
@@ -103,7 +103,7 @@ pub(super) async fn listing(
     Ok(Json(item))
 }
 pub(super) async fn blocked(State(m): State<Market>) -> Api {
-    let c = m.db();
+    let c = m.read_db();
     let mut q = c.prepare("SELECT id FROM listings WHERE status='blocked'")?;
     let ids = q
         .query_map([], |r| r.get::<_, String>(0))?

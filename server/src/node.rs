@@ -24,6 +24,7 @@ pub fn init(c: &rusqlite::Connection) -> rusqlite::Result<()> {
         "CREATE TABLE IF NOT EXISTS runs(task_id TEXT PRIMARY KEY,run TEXT NOT NULL UNIQUE,
          node TEXT NOT NULL,kept_out INTEGER NOT NULL DEFAULT 0,kept_err INTEGER NOT NULL DEFAULT 0,
          batch INTEGER NOT NULL DEFAULT 0,caps TEXT);
+         CREATE INDEX IF NOT EXISTS idx_runs_node ON runs(node);
          CREATE TABLE IF NOT EXISTS run_calls(run TEXT NOT NULL,call TEXT NOT NULL,result TEXT,
          PRIMARY KEY(run,call))",
     )

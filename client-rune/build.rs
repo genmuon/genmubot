@@ -4,16 +4,35 @@ use std::{env, fs, path::PathBuf, process::Command};
 #[path = "../shared/packed.rs"]
 mod packed;
 
+fn write_if_changed(path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
+    if fs::read(path).ok().as_deref() == Some(content) {
+        return Ok(());
+    }
+    fs::write(path, content)
+}
+
+fn copy_if_changed(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    if let (Ok(src_meta), Ok(dst_meta)) = (fs::metadata(src), fs::metadata(dst))
+        && src_meta.len() == dst_meta.len()
+        && let (Ok(src_bytes), Ok(dst_bytes)) = (fs::read(src), fs::read(dst))
+        && src_bytes == dst_bytes
+    {
+        return Ok(());
+    }
+    fs::copy(src, dst).map(|_| ())
+}
+
 /// GenmubotSetup carries the NSIS installer scripts/build-windows.py builds; others carry none.
 fn payload(out: &std::path::Path) {
     println!("cargo:rerun-if-env-changed=GENMUBOT_SETUP_PAYLOAD");
     let file = out.join("setup-payload.exe");
     match env::var_os("GENMUBOT_SETUP_PAYLOAD") {
         Some(path) => {
-            println!("cargo:rerun-if-changed={}", PathBuf::from(&path).display());
-            fs::copy(&path, &file).expect("copy the setup payload");
+            let src = PathBuf::from(&path);
+            println!("cargo:rerun-if-changed={}", src.display());
+            copy_if_changed(&src, &file).expect("copy the setup payload");
         }
-        None => fs::write(&file, b"").expect("write an empty setup payload"),
+        None => write_if_changed(&file, b"").expect("write an empty setup payload"),
     };
 }
 
@@ -30,7 +49,8 @@ fn brands(out: &std::path::Path) {
         .iter()
         .map(|name| format!("({name:?}, include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/assets/brands/{name}.png\")) as &[u8]),\n"))
         .collect();
-    fs::write(out.join("brands.rs"), format!("&[\n{rows}]")).expect("write the brand list");
+    let content = format!("&[\n{rows}]");
+    write_if_changed(&out.join("brands.rs"), content.as_bytes()).expect("write the brand list");
 }
 
 fn main() {
@@ -61,7 +81,11 @@ fn main() {
 
     // The official artwork on a rounded tile with transparent corners, 16–256 px, as Windows
     // shows app icons; a square icon reads as a white block on the desktop.
-    fs::copy("assets/genmubot.ico", out.join("genmubot.ico")).expect("copy Windows icon");
+    copy_if_changed(
+        std::path::Path::new("assets/genmubot.ico"),
+        &out.join("genmubot.ico"),
+    )
+    .expect("copy Windows icon");
     // The updater and scripts/stage-windows-update.cjs read the installer's ProductVersion.
     println!("cargo:rerun-if-env-changed=GENMUBOT_DESKTOP_VERSION");
     let version = env::var("GENMUBOT_DESKTOP_VERSION")
@@ -69,9 +93,9 @@ fn main() {
     let numbers = version.replace('.', ",");
     // Bind Windows executables to Common Controls v6 (`comctl32.dll` 6.0) and `asInvoker`
     // so native dialogs and subclass APIs never fall back to comctl32 v5.82.
-    fs::write(
-        out.join("genmubot.manifest"),
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    write_if_changed(
+        &out.join("genmubot.manifest"),
+        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
@@ -96,8 +120,8 @@ fn main() {
 "#,
     )
     .expect("write Windows manifest");
-    fs::write(
-        out.join("genmubot.rc"),
+    write_if_changed(
+        &out.join("genmubot.rc"),
         format!(
             r#"1 ICON "genmubot.ico"
 1 24 "genmubot.manifest"
@@ -124,7 +148,8 @@ BEGIN
   END
 END
 "#
-        ),
+        )
+        .as_bytes(),
     )
     .expect("write Windows resource");
 

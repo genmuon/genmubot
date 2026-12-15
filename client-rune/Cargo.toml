@@ -30,7 +30,7 @@ parley = { version = "0.12", default-features = false, features = ["std", "compl
 wgpu = { version = "~30.0.1", default-features = false, features = ["std", "wgsl"] }
 bytemuck = { version = "1", features = ["derive"] }
 getrandom = "0.3"
-base64 = "0.22.1"
+base64 = "0.23"
 # An approval reads a Gmail letter out of its source instead of showing the source.
 mail-parser = { version = "0.11", features = ["full_encoding"] }
 # The HTML parser already used by Rune; approvals need link destinations as plain text.
@@ -41,15 +41,15 @@ pulldown-cmark = { version = "0.13", default-features = false }
 # A Linux computer's shell, drawn from what its terminal says.
 vt100 = "0.16"
 tempfile = "3"
-pollster = "0.4"
+pollster = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "unstable-locales"] }
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 # Only CatArrival's finite affine composition; the same rasterizer Rune already uses.
-resvg = { version = "=0.45.1", default-features = false }
+resvg = { version = "=0.50.0", default-features = false }
 genmubot-client-core = { path = "../client-core" }
 genmubot-widget = { path = "../widget" }
 # Desktop update transport, already built for client-core.
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "system-proxy"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "deflate", "gzip", "rustls-tls", "system-proxy"] }
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 url = "2"
@@ -85,7 +85,7 @@ objc2-web-kit = { version = "=0.3.2", default-features = false, features = ["std
 block2 = "=0.6.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots", "system-proxy"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "deflate", "gzip", "rustls-tls-native-roots", "system-proxy"] }
 winrt-notification = { package = "tauri-winrt-notification", version = "0.8.1" }
 windows-registry = "0.6"
 windows-sys = { version = "0.61", features = [

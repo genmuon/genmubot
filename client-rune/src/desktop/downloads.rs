@@ -38,6 +38,16 @@ pub(crate) fn current_api() -> Option<Api> {
     DOWNLOADS.with(|slot| slot.borrow().api.clone().filter(Api::is_current))
 }
 
+pub(crate) fn has_pending() -> bool {
+    DOWNLOADS.with(|slot| {
+        let slot = slot.borrow();
+        slot.pending.is_some() || slot.pending_copy.is_some()
+    }) || THUMBS.with(|thumbs| {
+        let thumbs = thumbs.borrow();
+        !thumbs.pending.is_empty() || thumbs.decoding > 0
+    })
+}
+
 pub fn cancel_pending() {
     DOWNLOADS.with(|slot| slot.borrow_mut().cancel_pending());
 }

@@ -17,7 +17,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         RwLock,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::{Notify, Semaphore, SemaphorePermit};
 
@@ -25,6 +25,32 @@ const MIN_TIMEOUT_MS: u64 = 1_000;
 const MAX_TIMEOUT_MS: u64 = 25_000;
 const DEFAULT_TIMEOUT_MS: u64 = 25_000;
 pub const MAX_WAITERS: usize = 256;
+const MAX_ETAG_CACHE_ENTRIES: usize = 128;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct EtagRouteKey {
+    pub path: String,
+    pub query: String,
+    pub scope_hash: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EtagStamp {
+    pub db_gen: u64,
+    pub db_changes: u64,
+    pub rev_a: u64,
+    pub rev_b: u64,
+    pub rev_c: u64,
+    pub rev_d: u64,
+    pub rev_e: u64,
+}
+
+#[derive(Debug, Clone)]
+struct EtagCacheEntry {
+    stamp: EtagStamp,
+    etag: String,
+    cached_at: Instant,
+}
 
 /// Monotonic revision counters and notification primitive for a single workbench (`App`).
 pub struct SyncHub {
@@ -35,6 +61,7 @@ pub struct SyncHub {
     prefs: AtomicU64,
     waiting: AtomicU64,
     chat_rev: RwLock<HashMap<String, u64>>,
+    etag_cache: RwLock<HashMap<EtagRouteKey, EtagCacheEntry>>,
     notify: Notify,
     // Subscribers are idle while a model streams. Wake them only on a new input.
     pub(crate) follow_ups: tokio::sync::broadcast::Sender<String>,
@@ -59,6 +86,7 @@ impl SyncHub {
             prefs: AtomicU64::new(1),
             waiting: AtomicU64::new(1),
             chat_rev: RwLock::new(HashMap::new()),
+            etag_cache: RwLock::new(HashMap::new()),
             notify: Notify::new(),
             follow_ups: tokio::sync::broadcast::channel(16).0,
             wait_permits: Semaphore::new(MAX_WAITERS),
@@ -186,6 +214,58 @@ impl SyncHub {
 
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
+    }
+
+    pub fn boot_revision(&self) -> u64 {
+        self.boot.load(Ordering::SeqCst)
+    }
+
+    pub fn bots_revision(&self) -> u64 {
+        self.bots.load(Ordering::SeqCst)
+    }
+
+    pub fn groups_revision(&self) -> u64 {
+        self.groups.load(Ordering::SeqCst)
+    }
+
+    pub fn islands_revision(&self) -> u64 {
+        self.islands.load(Ordering::SeqCst)
+    }
+
+    pub fn waiting_revision(&self) -> u64 {
+        self.waiting.load(Ordering::SeqCst)
+    }
+
+    pub fn lookup_etag(
+        &self,
+        key: &EtagRouteKey,
+        stamp: &EtagStamp,
+        max_age: Option<Duration>,
+    ) -> Option<String> {
+        let map = self.etag_cache.read().unwrap_or_else(|e| e.into_inner());
+        let entry = map.get(key)?;
+        if entry.stamp != *stamp {
+            return None;
+        }
+        if max_age.is_some_and(|ttl| entry.cached_at.elapsed() >= ttl) {
+            return None;
+        }
+        Some(entry.etag.clone())
+    }
+
+    pub fn store_etag(&self, key: EtagRouteKey, stamp: EtagStamp, etag: String) {
+        let mut map = self.etag_cache.write().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= MAX_ETAG_CACHE_ENTRIES && !map.contains_key(&key) {
+            map.clear();
+        }
+        map.insert(
+            key,
+            EtagCacheEntry {
+                stamp,
+                etag,
+                cached_at: Instant::now(),
+            },
+        );
     }
 
     pub fn chat_revision(&self, bot_id: &str) -> u64 {

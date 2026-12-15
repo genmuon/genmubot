@@ -494,6 +494,7 @@ fn xml(text: &str) -> Result<roxmltree::Document<'_>, String> {
         roxmltree::ParsingOptions {
             allow_dtd: false,
             nodes_limit: 8_000_000,
+            ..Default::default()
         },
     )
     .map_err(|_| "表格文件坏了".to_string())

@@ -264,7 +264,7 @@ pub fn disabled_prompt_text(c: &Connection, bot: &str) -> rusqlite::Result<Strin
 }
 
 async fn list_shared(State(a): State<App>) -> ApiResult {
-    let skills = query_shared_skills(&a.db.lock().unwrap())?;
+    let skills = query_shared_skills(&a.read_db())?;
     Ok(Json(json!({ "skills": skills })))
 }
 

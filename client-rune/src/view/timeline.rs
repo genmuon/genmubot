@@ -17,23 +17,89 @@ fn stamp(message: &Value) -> Option<&str> {
         .or_else(|| message["timestamp"].as_str())
 }
 
-/// When a message was said, on this machine's clock.
-fn message_time(message: &Value) -> Option<chrono::NaiveDateTime> {
-    use chrono::{DateTime, Local, NaiveDateTime};
-    let timestamp = stamp(message)?;
-    DateTime::parse_from_rfc3339(timestamp)
-        .map(|time| time.with_timezone(&Local).naive_local())
-        .or_else(|_| {
-            NaiveDateTime::parse_from_str(timestamp, "%Y-%m-%d %H:%M:%S%.f")
-                .map(|time| time.and_utc().with_timezone(&Local).naive_local())
-        })
-        .ok()
+#[derive(Clone)]
+struct CachedTimestamp {
+    date: Option<chrono::NaiveDate>,
+    hhmm: Option<std::sync::Arc<str>>,
+}
+
+const TIMESTAMP_CACHE_CAP: usize = 512;
+const TZ_OFFSET_REFRESH: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[derive(Default)]
+struct TimestampCache {
+    tz_offset_secs: i32,
+    tz_checked_at: Option<std::time::Instant>,
+    entries: std::collections::HashMap<String, CachedTimestamp>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl TimestampCache {
+    fn refresh_tz(&mut self) {
+        let now = std::time::Instant::now();
+        if self
+            .tz_checked_at
+            .is_some_and(|at| now.saturating_duration_since(at) < TZ_OFFSET_REFRESH)
+        {
+            return;
+        }
+        let offset = chrono::Local::now().offset().local_minus_utc();
+        self.tz_checked_at = Some(now);
+        if offset != self.tz_offset_secs {
+            self.tz_offset_secs = offset;
+            self.entries.clear();
+            self.order.clear();
+        }
+    }
+
+    fn get_or_parse(&mut self, raw: &str) -> CachedTimestamp {
+        self.refresh_tz();
+        if let Some(hit) = self.entries.get(raw) {
+            return hit.clone();
+        }
+        use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, Timelike};
+        let naive = DateTime::parse_from_rfc3339(raw)
+            .map(|time| time.with_timezone(&Local).naive_local())
+            .or_else(|_| {
+                NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S%.f")
+                    .map(|time| time.and_utc().with_timezone(&Local).naive_local())
+            })
+            .ok();
+        let date = naive.map(|t| t.date()).or_else(|| {
+            raw.get(..10)
+                .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+        });
+        let hhmm = naive.map(|t| {
+            let formatted = format!("{:02}:{:02}", t.hour(), t.minute());
+            std::sync::Arc::<str>::from(formatted)
+        });
+        let parsed = CachedTimestamp { date, hhmm };
+        let key = raw.to_owned();
+        if self.entries.insert(key.clone(), parsed.clone()).is_none() {
+            self.order.push_back(key);
+            while self.entries.len() > TIMESTAMP_CACHE_CAP {
+                let Some(evict) = self.order.pop_front() else {
+                    break;
+                };
+                self.entries.remove(&evict);
+            }
+        }
+        parsed
+    }
+}
+
+thread_local! {
+    static TIMESTAMP_CACHE: std::cell::RefCell<TimestampCache> =
+        std::cell::RefCell::new(TimestampCache::default());
+}
+
+fn cached_timestamp(message: &Value) -> Option<CachedTimestamp> {
+    let raw = stamp(message)?;
+    Some(TIMESTAMP_CACHE.with(|cache| cache.borrow_mut().get_or_parse(raw)))
 }
 
 fn message_day(message: &Value) -> Option<chrono::NaiveDate> {
-    message_time(message)
-        .map(|time| time.date())
-        .or_else(|| chrono::NaiveDate::parse_from_str(stamp(message)?.get(..10)?, "%Y-%m-%d").ok())
+    cached_timestamp(message).and_then(|ts| ts.date)
 }
 
 /// One to three emoji and nothing else: said large, with no bubble around them.
@@ -423,6 +489,7 @@ thread_local! {
 
 pub(super) fn clear_cache() {
     TIMELINE_INDEX_CACHE.with(|cache| *cache.borrow_mut() = None);
+    TIMESTAMP_CACHE.with(|cache| *cache.borrow_mut() = TimestampCache::default());
 }
 
 #[cfg(test)]
@@ -653,14 +720,15 @@ pub(super) fn message_row_indexed(
             .rev()
             .find(|before| before["role"] == "assistant"),
     };
-    let timestamp = message_time(m);
+    let timestamp = cached_timestamp(m);
     if role == "assistant"
-        && let Some(time) = timestamp
-        && Some(time.date()) != prev_assistant_msg.and_then(message_day)
+        && let Some(ts) = &timestamp
+        && let (Some(date), Some(hhmm)) = (ts.date, ts.hhmm.as_deref())
+        && Some(date) != prev_assistant_msg.and_then(message_day)
     {
-        let day = super::written_day(time.date(), &s.language, true);
+        let day = super::written_day(date, &s.language, true);
         entry = entry.child(
-            text(format!("{day} {}", time.format("%H:%M")))
+            text(format!("{day} {hhmm}"))
                 .key("message-day")
                 .font(crate::theme::tnum(font(k, 12.0, 400.0)).lh(line(k, 18.0)))
                 .color(k.c.text_muted)
@@ -1066,12 +1134,15 @@ pub(super) fn message_row_indexed(
             && s.message_menu.as_ref().is_some_and(|menu| menu.entry == id);
         let copy_key = format!("message-copy-{id}");
         let done = s.copied(&copy_key);
-        let time = timestamp.map(|time| {
-            text(time.format("%H:%M").to_string())
-                .key("message-time")
-                .font(crate::theme::tnum(font(k, 12.0, 400.0)))
-                .color(k.c.text_muted)
-        });
+        let time = timestamp
+            .as_ref()
+            .and_then(|ts| ts.hhmm.as_deref())
+            .map(|hhmm| {
+                text(hhmm)
+                    .key("message-time")
+                    .font(crate::theme::tnum(font(k, 12.0, 400.0)))
+                    .color(k.c.text_muted)
+            });
         let (before, after) = if prose {
             (None, time.map(|time| time.ml(6.0)))
         } else {

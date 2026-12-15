@@ -439,10 +439,13 @@ fn deduplicated_chat_prepare_matches_embedded_task_output_and_parks_bounded_entr
     assert_eq!(prepared.messages, embedded.messages);
     assert_eq!(prepared.ui_fingerprint, embedded.ui_fingerprint);
 
-    // ChatCache caps parked chats at MAX_PARKED (4) and trims parked entries to MAX_PARKED_ENTRIES (200).
+    // ChatCache caps parked chats at MAX_PARKED and trims parked entries to MAX_PARKED_ENTRIES (200).
     let mut cache = ChatCache::default();
     let boot = json!({"owner": "u1", "primary": "p1"});
-    let bots: Vec<Value> = (0..6).map(|i| json!({"id": format!("bot-{i}")})).collect();
+    let total_bots = MAX_PARKED + 2;
+    let bots: Vec<Value> = (0..total_bots)
+        .map(|i| json!({"id": format!("bot-{i}")}))
+        .collect();
     cache.update(Some(1), &boot, &bots, Some("bot-0"));
 
     cache.park(1, &mut chat, Some("bot-0"), &None);
@@ -455,15 +458,19 @@ fn deduplicated_chat_prepare_matches_embedded_task_output_and_parks_bounded_entr
     assert!(!parked_zero.tasks.contains_key("t-0"));
     assert!(parked_zero.tasks.contains_key("t-13"));
 
-    for i in 1..6 {
-        let mut c = chat_with(json!([{"id": i, "task_id": "t"}]), json!([]), i);
+    for i in 1..total_bots {
+        let mut c = chat_with(json!([{"id": i, "task_id": "t"}]), json!([]), i as i64);
         cache.park(1, &mut c, Some(&format!("bot-{i}")), &None);
     }
     assert_eq!(cache.parked.len(), MAX_PARKED);
     assert!(!cache.parked.contains_key(&("bot-0".into(), None)));
     assert!(!cache.parked.contains_key(&("bot-1".into(), None)));
     assert!(cache.parked.contains_key(&("bot-2".into(), None)));
-    assert!(cache.parked.contains_key(&("bot-5".into(), None)));
+    assert!(
+        cache
+            .parked
+            .contains_key(&(format!("bot-{}", total_bots - 1), None))
+    );
 }
 #[test]
 fn evict_thread_drops_closed_parked_chat_and_prunes_sibling_thread_lists() {

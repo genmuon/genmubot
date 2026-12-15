@@ -686,7 +686,7 @@ async fn call_within(
         Err(refused) => return refused.into_response(),
     };
     if let Some(path) = &kept {
-        match std::fs::read(path) {
+        match tokio::fs::read(path).await {
             Ok(done) if !done.is_empty() => {
                 return ([("content-type", "application/json")], done).into_response()
             }
@@ -696,7 +696,7 @@ async fn call_within(
                     .into_response()
             }
             Err(_) => {
-                if std::fs::write(path, b"").is_err() {
+                if tokio::fs::write(path, b"").await.is_err() {
                     return StatusCode::SERVICE_UNAVAILABLE.into_response();
                 }
             }
@@ -725,7 +725,7 @@ async fn call_within(
         Err(message) => json!({"ok":false,"error":message}),
     };
     if let Some(path) = &kept {
-        let _ = std::fs::write(path, reply.to_string());
+        let _ = tokio::fs::write(path, reply.to_string()).await;
     }
     Json(reply).into_response()
 }

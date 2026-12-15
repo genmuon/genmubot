@@ -1372,12 +1372,96 @@ fn solid_tone(page: Color) -> SolidTone {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct ThemeCacheKey {
+    dark: bool,
+    glass_mode: String,
+    glass_clay: String,
+    glass_solid: String,
+    flow_palette: String,
+    glass_color_0: Option<String>,
+    font_size_bits: u32,
+    ui_size_bits: u32,
+}
+
+impl ThemeCacheKey {
+    #[inline]
+    fn matches(&self, s: &crate::model::State, dark: bool) -> bool {
+        self.dark == dark
+            && self.font_size_bits == s.font_size.to_bits()
+            && self.ui_size_bits == s.ui_size.to_bits()
+            && self.glass_mode == s.glass_mode
+            && self.glass_clay == s.glass_clay
+            && self.glass_solid == s.glass_solid
+            && self.flow_palette == s.flow_palette
+            && self.glass_color_0.as_deref() == s.glass_colors.first().map(String::as_str)
+    }
+
+    fn from_state(s: &crate::model::State, dark: bool) -> Self {
+        Self {
+            dark,
+            glass_mode: s.glass_mode.clone(),
+            glass_clay: s.glass_clay.clone(),
+            glass_solid: s.glass_solid.clone(),
+            flow_palette: s.flow_palette.clone(),
+            glass_color_0: s.glass_colors.first().cloned(),
+            font_size_bits: s.font_size.to_bits(),
+            ui_size_bits: s.ui_size.to_bits(),
+        }
+    }
+}
+
+const THEME_CACHE_CAP: usize = 4;
+
+thread_local! {
+    static THEME_CACHE: std::cell::RefCell<Vec<(ThemeCacheKey, Kit)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    #[cfg(test)]
+    static THEME_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn clear_cache() {
+    THEME_CACHE.with(|cache| cache.borrow_mut().clear());
+}
+
+#[cfg(test)]
+pub(crate) fn reset_theme_cache_for_test() {
+    clear_cache();
+    THEME_BUILDS.with(|n| n.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn theme_build_count() -> usize {
+    THEME_BUILDS.with(std::cell::Cell::get)
+}
+
 pub fn with_system(s: &crate::model::State, system_dark: bool) -> Kit {
     let dark = match s.theme_mode.as_str() {
         "dark" => true,
         "light" => false,
         _ => system_dark,
     };
+    THEME_CACHE.with(|cache| {
+        let mut entries = cache.borrow_mut();
+        if let Some(pos) = entries.iter().position(|(key, _)| key.matches(s, dark)) {
+            if pos != 0 {
+                let entry = entries.remove(pos);
+                entries.insert(0, entry);
+            }
+            return entries[0].1.clone();
+        }
+        drop(entries);
+        let built = with_system_uncached(s, dark);
+        let mut entries = cache.borrow_mut();
+        entries.insert(0, (ThemeCacheKey::from_state(s, dark), built.clone()));
+        entries.truncate(THEME_CACHE_CAP);
+        built
+    })
+}
+
+fn with_system_uncached(s: &crate::model::State, dark: bool) -> Kit {
+    #[cfg(test)]
+    THEME_BUILDS.with(|n| n.set(n.get() + 1));
     let mut k;
     // clay.css rides on the solid theme: its ground is the paper, then its own ink and keys.
     let clay = (s.glass_mode == "clay").then_some(match s.glass_clay.as_str() {
@@ -2059,6 +2143,12 @@ pub fn tnum(style: TextStyle) -> TextStyle {
 
 pub fn tr(key: &str) -> String {
     genmubot_client_core::i18n::t(key, &[])
+}
+
+/// Zero-allocation fallback translation helper for hot UI paths accepting `Cow<'_, str>`
+/// (such as `rune::text(tr_cow("..."))`).
+pub fn tr_cow(key: &str) -> std::borrow::Cow<'_, str> {
+    genmubot_client_core::i18n::t_cow(key)
 }
 
 #[cfg(test)]

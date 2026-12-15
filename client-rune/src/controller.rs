@@ -16,7 +16,11 @@ use std::{
     collections::{HashMap, HashSet},
     hash::{Hash, Hasher},
     path::PathBuf,
-    sync::{Arc, Mutex, Weak, mpsc},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
@@ -63,10 +67,13 @@ const SNAPSHOT_SAVE_DEBOUNCE: Duration = Duration::from_secs(15);
 pub struct Bridge {
     commands: Arc<mpsc::Sender<Command>>,
     events: mpsc::Receiver<Event>,
+    events_pending: Arc<AtomicBool>,
     profile: Option<PathBuf>,
     last_snapshot_saved: Cell<Option<(Instant, u64)>>,
     last_preferences: Value,
     last_preferences_fingerprint: Option<(u64, u64)>,
+    last_prefs_check_commit: u64,
+    next_prefs_check_time: f64,
     pending_draft_flush: Option<(u64, f64)>,
     chat_read_sent: Option<(u32, u64, ChatReadPoint)>,
     mail_draft_revision: Option<u64>,
@@ -113,6 +120,21 @@ impl Bridge {
         };
         prefs["mailDrafts"] = drafts;
         prefs["mailCache"] = cache;
+    }
+
+    /// Whether the worker has emitted an event that `controller::poll` has not drained yet.
+    pub(crate) fn has_pending_events(&self) -> bool {
+        self.events_pending.load(Ordering::Acquire)
+    }
+
+    /// Whether a composer draft save debounce timer is currently armed.
+    pub(crate) fn has_pending_draft_flush(&self) -> bool {
+        self.pending_draft_flush.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_preferences_loaded_for_test(&mut self) {
+        self.preferences_loaded = true;
     }
 
     /// A verified hot-updated backend: the worker switches to it once no task is running.
@@ -664,10 +686,13 @@ pub mod test_support {
         state.bridge = Some(Bridge {
             commands: Arc::new(commands),
             events: incoming,
+            events_pending: Arc::new(AtomicBool::new(false)),
             profile: None,
             last_snapshot_saved: Cell::new(None),
             last_preferences: Value::Null,
             last_preferences_fingerprint: None,
+            last_prefs_check_commit: 0,
+            next_prefs_check_time: 0.0,
             pending_draft_flush: None,
             chat_read_sent: None,
             mail_draft_revision: None,
@@ -784,12 +809,15 @@ fn spawn(
     let commands = Arc::new(commands);
     let wake_worker = Arc::downgrade(&commands);
     let (events, incoming) = mpsc::channel();
+    let events_pending = Arc::new(AtomicBool::new(false));
+    let emit_pending = Arc::clone(&events_pending);
     let control = lifecycle::Control::default();
     let worker_control = control.clone();
     let emit_state = Mutex::new((events, wake));
     let emit: Arc<dyn Fn(Event) + Send + Sync> = Arc::new(move |event| {
         let guard = emit_state.lock().unwrap();
         let _ = guard.0.send(event);
+        emit_pending.store(true, Ordering::Release);
         (guard.1)();
     });
     let worker = std::thread::Builder::new()
@@ -801,10 +829,13 @@ fn spawn(
     Ok(Bridge {
         commands,
         events: incoming,
+        events_pending,
         profile,
         last_snapshot_saved: Cell::new(None),
         last_preferences: Value::Null,
         last_preferences_fingerprint: None,
+        last_prefs_check_commit: 0,
+        next_prefs_check_time: 0.0,
         pending_draft_flush: None,
         chat_read_sent: None,
         mail_draft_revision: None,
@@ -1132,10 +1163,27 @@ fn signed_in_name(data: &Value) -> Option<String> {
         })
 }
 
+#[cfg(test)]
+thread_local! {
+    static PREFS_FINGERPRINT_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_prefs_fingerprint_calls_for_test() {
+    PREFS_FINGERPRINT_CALLS.with(|n| n.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn prefs_fingerprint_calls() -> usize {
+    PREFS_FINGERPRINT_CALLS.with(Cell::get)
+}
+
 /// Zero-allocation fingerprint of every field serialized by `saved(state)`, split into
 /// `(non_draft_fields, composer_text)` so idle animation ticks skip serialization completely
 /// and composer keystrokes can debounce draft-only saves without delaying other preferences.
 fn preferences_fingerprint(state: &State) -> (u64, u64) {
+    #[cfg(test)]
+    PREFS_FINGERPRINT_CALLS.with(|n| n.set(n.get() + 1));
     let mut h = std::collections::hash_map::DefaultHasher::new();
     state.selected.hash(&mut h);
     state.selection_explicitly_cleared.hash(&mut h);
@@ -1389,6 +1437,7 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         return picker_changed;
     };
     let mut changed = picker_changed;
+    bridge.events_pending.store(false, Ordering::Release);
     let mut events = bridge.events.try_iter().peekable();
     while let Some(mut event) = events.next() {
         // Collapse consecutive snapshots of the same view, except across approval transitions:
@@ -1479,6 +1528,8 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                 let mut snapshot = saved(state);
                 bridge.last_preferences = snapshot.clone();
                 bridge.last_preferences_fingerprint = Some(preferences_fingerprint(state));
+                bridge.last_prefs_check_commit = rune::commit_generation();
+                bridge.next_prefs_check_time = now + 0.5;
                 bridge.pending_draft_flush = None;
                 bridge.mail_draft_revision = Some(state.mail.draft_revision());
                 bridge.attach_mail_exports(&state.mail, &mut snapshot);
@@ -1640,6 +1691,8 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             bridge.preferences_loaded = false;
             bridge.last_preferences = Value::Null;
             bridge.last_preferences_fingerprint = None;
+            bridge.last_prefs_check_commit = 0;
+            bridge.next_prefs_check_time = 0.0;
             bridge.pending_draft_flush = None;
             bridge.chat_read_sent = None;
             bridge.mail_draft_revision = None;
@@ -2550,55 +2603,74 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     if bridge.preferences_loaded {
         changed |= crate::view::island_dock::poll_windows(state, tx);
-        let (non_draft_fp, composer_fp) = preferences_fingerprint(state);
+        let commit_gen = rune::commit_generation();
         let revision = state.mail.draft_revision();
-        let non_draft_changed = bridge
-            .last_preferences_fingerprint
-            .is_none_or(|(last_non_draft, _)| last_non_draft != non_draft_fp)
-            || bridge.mail_draft_revision != Some(revision);
-        let composer_changed = bridge
-            .last_preferences_fingerprint
-            .is_some_and(|(_, last_composer)| last_composer != composer_fp);
-        let should_flush = if non_draft_changed {
-            bridge.pending_draft_flush = None;
-            true
-        } else if composer_changed {
-            if state.composer.text.is_empty() {
+        let draft_flush_due = bridge.pending_draft_flush.is_some_and(|(_, at)| now >= at);
+        let skip_fingerprint = commit_gen != 0
+            && commit_gen == bridge.last_prefs_check_commit
+            && !changed
+            && bridge.last_preferences_fingerprint.is_some()
+            && bridge.mail_draft_revision == Some(revision)
+            && !draft_flush_due
+            && now.is_finite()
+            && now < bridge.next_prefs_check_time;
+        if skip_fingerprint {
+            if let Some((_, flush_at)) = bridge.pending_draft_flush {
+                tx.wake_after(Duration::from_secs_f64((flush_at - now).max(0.01)));
+            }
+        } else {
+            let (non_draft_fp, composer_fp) = preferences_fingerprint(state);
+            bridge.last_prefs_check_commit = commit_gen;
+            bridge.next_prefs_check_time = if now.is_finite() { now + 0.5 } else { 0.0 };
+            let non_draft_changed = bridge
+                .last_preferences_fingerprint
+                .is_none_or(|(last_non_draft, _)| last_non_draft != non_draft_fp)
+                || bridge.mail_draft_revision != Some(revision);
+            let composer_changed = bridge
+                .last_preferences_fingerprint
+                .is_some_and(|(_, last_composer)| last_composer != composer_fp);
+            let should_flush = if non_draft_changed {
                 bridge.pending_draft_flush = None;
                 true
-            } else {
-                let flush_at = match bridge.pending_draft_flush {
-                    Some((pending_fp, at)) if pending_fp == composer_fp => at,
-                    _ => {
-                        let at = now + DRAFT_SAVE_DEBOUNCE_SECS;
-                        bridge.pending_draft_flush = Some((composer_fp, at));
-                        at
-                    }
-                };
-                if now >= flush_at {
+            } else if composer_changed {
+                if state.composer.text.is_empty() {
                     bridge.pending_draft_flush = None;
                     true
                 } else {
-                    tx.wake_after(Duration::from_secs_f64((flush_at - now).max(0.01)));
-                    false
+                    let flush_at = match bridge.pending_draft_flush {
+                        Some((pending_fp, at)) if pending_fp == composer_fp => at,
+                        _ => {
+                            let at = now + DRAFT_SAVE_DEBOUNCE_SECS;
+                            bridge.pending_draft_flush = Some((composer_fp, at));
+                            at
+                        }
+                    };
+                    if now >= flush_at {
+                        bridge.pending_draft_flush = None;
+                        true
+                    } else {
+                        tx.wake_after(Duration::from_secs_f64((flush_at - now).max(0.01)));
+                        false
+                    }
                 }
-            }
-        } else {
-            bridge.pending_draft_flush = None;
-            false
-        };
-        if should_flush {
-            let mut prefs = saved(state);
-            bridge.last_preferences_fingerprint = Some((non_draft_fp, composer_fp));
-            if prefs != bridge.last_preferences || bridge.mail_draft_revision != Some(revision) {
-                bridge.last_preferences = prefs.clone();
-                bridge.mail_draft_revision = Some(revision);
-                bridge.attach_mail_exports(&state.mail, &mut prefs);
-                if let Some(session) = bridge.session {
-                    let _ = bridge.commands.send(Command::Preferences {
-                        session,
-                        value: prefs,
-                    });
+            } else {
+                bridge.pending_draft_flush = None;
+                false
+            };
+            if should_flush {
+                let mut prefs = saved(state);
+                bridge.last_preferences_fingerprint = Some((non_draft_fp, composer_fp));
+                if prefs != bridge.last_preferences || bridge.mail_draft_revision != Some(revision)
+                {
+                    bridge.last_preferences = prefs.clone();
+                    bridge.mail_draft_revision = Some(revision);
+                    bridge.attach_mail_exports(&state.mail, &mut prefs);
+                    if let Some(session) = bridge.session {
+                        let _ = bridge.commands.send(Command::Preferences {
+                            session,
+                            value: prefs,
+                        });
+                    }
                 }
             }
         }
@@ -4035,36 +4107,66 @@ pub(super) fn prepare_chat_from_parts(
                 action_by_id.entry(id).or_insert(action);
             }
         }
-        let mut owned = raw_entries.to_vec();
-        let mut attached_ids: HashSet<String> = HashSet::with_capacity(actions.len());
-        for entry in &mut owned {
+        // Fast check: avoid deep-cloning the entire raw_entries Vec on every streaming
+        // poll when all actions are already identically attached to their entries.
+        let mut needs_clone = false;
+        let mut attached_ids: HashSet<&str> = HashSet::with_capacity(actions.len());
+        for entry in raw_entries {
             let id = entry["event"]["data"]["action_id"]
                 .as_str()
                 .or(entry["action_id"].as_str());
-            if let Some(action) = id.and_then(|id| action_by_id.get(id).copied()) {
-                entry["action"] = action.clone();
+            if let Some(action) = id.and_then(|id| action_by_id.get(id).copied())
+                && &entry["action"] != action
+            {
+                needs_clone = true;
+                break;
             }
             if let Some(id) = entry["action"]["id"].as_str() {
-                attached_ids.insert(id.to_owned());
+                attached_ids.insert(id);
             }
         }
-        for action in &actions {
-            let already = match action["id"].as_str() {
-                Some(id) => attached_ids.contains(id),
-                None => owned.iter().any(|e| e["action"]["id"] == action["id"]),
-            };
-            if !already {
-                if let Some(id) = action["id"].as_str() {
-                    attached_ids.insert(id.to_owned());
+        if !needs_clone {
+            needs_clone = actions.iter().any(|action| match action["id"].as_str() {
+                Some(id) => !attached_ids.contains(id),
+                None => !raw_entries
+                    .iter()
+                    .any(|e| e["action"]["id"] == action["id"]),
+            });
+        }
+        if !needs_clone {
+            std::borrow::Cow::Borrowed(raw_entries)
+        } else {
+            let mut owned = raw_entries.to_vec();
+            let mut owned_attached: HashSet<String> = HashSet::with_capacity(actions.len());
+            for entry in &mut owned {
+                let id = entry["event"]["data"]["action_id"]
+                    .as_str()
+                    .or(entry["action_id"].as_str());
+                if let Some(action) = id.and_then(|id| action_by_id.get(id).copied()) {
+                    entry["action"] = action.clone();
                 }
-                owned.push(json!({
-                    "id": format!("action-{}", action["id"]),
-                    "kind": "action",
-                    "action": action.clone(),
-                }));
+                if let Some(id) = entry["action"]["id"].as_str() {
+                    owned_attached.insert(id.to_owned());
+                }
             }
+            for action in &actions {
+                let already = match action["id"].as_str() {
+                    Some(id) => owned_attached.contains(id),
+                    None => owned.iter().any(|e| e["action"]["id"] == action["id"]),
+                };
+                if !already {
+                    if let Some(id) = action["id"].as_str() {
+                        owned_attached.insert(id.to_owned());
+                    }
+                    owned.push(json!({
+                        "id": format!("action-{}", action["id"]),
+                        "kind": "action",
+                        "action": action.clone(),
+                    }));
+                }
+            }
+            std::borrow::Cow::Owned(owned)
         }
-        std::borrow::Cow::Owned(owned)
     };
     let (mut messages, models) = presentation::dialogue_with_models_and_tasks(&entries, tasks);
     let reactions: Vec<Value> = array(&body, "reactions")
@@ -4492,13 +4594,18 @@ fn apply_prepared_chat(
     }) {
         state.queue_editor = None;
     }
-    let changed = if state.chat_ui_fingerprint == Some((view, prepared.ui_fingerprint))
-        && state.messages.len() == prepared.messages.len()
-    {
+    let fingerprint_matched = state.chat_ui_fingerprint == Some((view, prepared.ui_fingerprint))
+        && state.messages.len() == prepared.messages.len();
+    // Compare messages from the tail so streaming updates detect the modified last message
+    // in O(1) instead of deep-comparing hundreds of settled historical messages first.
+    let messages_differ = |old: &[Value], new: &[Value]| {
+        old.len() != new.len() || old.iter().rev().zip(new.iter().rev()).any(|(a, b)| a != b)
+    };
+    let changed = if fingerprint_matched {
         read_changed
     } else {
         read_changed
-            || state.messages != prepared.messages
+            || messages_differ(&state.messages, &prepared.messages)
             || state.queued_messages != prepared.queued
             || state.supplement_task != prepared.supplement
             || state.follow_up != prepared.follow_up
@@ -4518,8 +4625,10 @@ fn apply_prepared_chat(
     state.thinking = prepared.thinking;
     state.plans = prepared.plans;
     state.task_heard = prepared.heard;
-    state.replace_messages(prepared.messages);
-    state.chat_ui_fingerprint = Some((view, prepared.ui_fingerprint));
+    if !fingerprint_matched {
+        state.replace_messages(prepared.messages);
+        state.chat_ui_fingerprint = Some((view, prepared.ui_fingerprint));
+    }
     // Queue edits land on the next server snapshot. Only a change of rows in
     // this conversation should move the list, never a first load or a text edit.
     if !first_load

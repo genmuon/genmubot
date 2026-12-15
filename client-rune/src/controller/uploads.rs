@@ -9,11 +9,83 @@ use genmubot_client_core::Api;
 use std::{
     collections::{HashMap, HashSet, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
-    sync::{Arc, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
 };
+
+const POOL_WORKERS: usize = 4;
+
+type Job = Box<dyn FnOnce() + Send + 'static>;
+
+/// Bounded lazy worker pool for off-worker HTTP reads and non-serialized IO jobs.
+/// Spawns up to [`POOL_WORKERS`] reusable OS threads on demand and shuts them down
+/// automatically when dropped.
+struct WorkerPool {
+    tx: mpsc::Sender<Job>,
+    rx: Arc<Mutex<mpsc::Receiver<Job>>>,
+    spawned: AtomicUsize,
+    idle: Arc<AtomicUsize>,
+}
+
+impl WorkerPool {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            tx,
+            rx: Arc::new(Mutex::new(rx)),
+            spawned: AtomicUsize::new(0),
+            idle: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn spawn(&self, job: impl FnOnce() + Send + 'static) {
+        if self.tx.send(Box::new(job)).is_err() {
+            return;
+        }
+        if self.idle.load(Ordering::Acquire) == 0 {
+            let mut current = self.spawned.load(Ordering::Acquire);
+            while current < POOL_WORKERS {
+                match self.spawned.compare_exchange_weak(
+                    current,
+                    current + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        let rx = Arc::clone(&self.rx);
+                        let idle = Arc::clone(&self.idle);
+                        let _ = std::thread::Builder::new()
+                            .name(format!("rune-io-{}", current + 1))
+                            .spawn(move || {
+                                loop {
+                                    idle.fetch_add(1, Ordering::AcqRel);
+                                    let next = {
+                                        let guard =
+                                            rx.lock().unwrap_or_else(|poison| poison.into_inner());
+                                        guard.recv()
+                                    };
+                                    idle.fetch_sub(1, Ordering::AcqRel);
+                                    let Ok(job) = next else {
+                                        break;
+                                    };
+                                    job();
+                                }
+                            });
+                        break;
+                    }
+                    Err(actual) => current = actual,
+                }
+            }
+        }
+    }
+}
 
 pub(super) struct Uploads {
     jobs: mpsc::Sender<(Action, Result<Api, String>, Arc<()>)>,
+    pool: WorkerPool,
     // Jobs hold a clone from submission until their last write and receipt finish.
     writes: Arc<()>,
     replies: mpsc::Receiver<Event>,
@@ -34,6 +106,7 @@ impl Uploads {
         });
         Self {
             jobs,
+            pool: WorkerPool::new(),
             writes: Arc::new(()),
             replies,
             catalogues: HashSet::new(),
@@ -48,7 +121,7 @@ impl Uploads {
         match action {
             Action::LoadMentionFiles { scope, path, read } => {
                 let output = self.results.clone();
-                std::thread::spawn(move || {
+                self.pool.spawn(move || {
                     let reply = api.and_then(|api| {
                         if api.session() != Some(scope.session) || !api.is_current() {
                             return Err("后台已经重启，请重新读取文件。".into());
@@ -72,7 +145,7 @@ impl Uploads {
             } => {
                 let output = self.results.clone();
                 let write = self.writes.clone();
-                std::thread::spawn(move || {
+                self.pool.spawn(move || {
                     let _write = write;
                     let reply = api.and_then(|api| {
                         current(&api, &scope)?;
@@ -104,7 +177,7 @@ impl Uploads {
                 read,
             } => {
                 let output = self.results.clone();
-                std::thread::spawn(move || {
+                self.pool.spawn(move || {
                     let reply = api.and_then(|api| {
                         current(&api, &scope).and_then(|_| {
                             attachments::load_drafts(&api, &scope.bot, scope.thread.as_deref())
@@ -121,7 +194,7 @@ impl Uploads {
             Action::RemoveAttachment { scope, id } => {
                 let output = self.results.clone();
                 let write = self.writes.clone();
-                std::thread::spawn(move || {
+                self.pool.spawn(move || {
                     let _write = write;
                     let reply = api.and_then(|api| {
                         current(&api, &scope)
@@ -138,7 +211,7 @@ impl Uploads {
 
     pub(super) fn space(&self, request: crate::view::space::Request, api: Result<Api, String>) {
         let output = self.results.clone();
-        std::thread::spawn(move || {
+        self.pool.spawn(move || {
             let reply = api.and_then(|client| crate::view::space::run(&client, &request.op));
             let _ = output.send(Event::Space { request, reply });
         });
@@ -146,7 +219,7 @@ impl Uploads {
 
     pub(super) fn read_market(&self, read: crate::view::market::Read, api: Result<Api, String>) {
         let output = self.results.clone();
-        std::thread::spawn(move || {
+        self.pool.spawn(move || {
             let reply = api.and_then(|client| {
                 if client.session() != Some(read.session) || !client.is_current() {
                     return Err("后台已经重启，请重新读取市场。".into());
@@ -163,7 +236,7 @@ impl Uploads {
         api: Result<Api, String>,
     ) {
         let output = self.results.clone();
-        std::thread::spawn(move || {
+        self.pool.spawn(move || {
             let result =
                 api.and_then(|client| crate::view::bot_details::background::fetch(&client, &read));
             let _ = output.send(Event::BackgroundRead { read, result });
@@ -190,7 +263,7 @@ impl Uploads {
     ) {
         let output = self.results.clone();
         let write = self.writes.clone();
-        std::thread::spawn(move || {
+        self.pool.spawn(move || {
             let _write = write;
             let result = api
                 .map_err(|message| crate::bot_operations::BotError {
@@ -213,7 +286,7 @@ impl Uploads {
         api: Result<Api, String>,
     ) {
         let output = self.results.clone();
-        std::thread::spawn(move || {
+        self.pool.spawn(move || {
             let reply = api.and_then(|client| crate::view::local_chats::fetch(&client, &read));
             let _ = output.send(Event::LocalChatsRead { read, reply });
         });
@@ -226,7 +299,7 @@ impl Uploads {
         api: Result<Api, String>,
     ) {
         let output = self.results.clone();
-        std::thread::spawn(move || {
+        self.pool.spawn(move || {
             let value = api.and_then(|client| crate::view::connector_widget::fetch(&client, &path));
             let _ = output.send(Event::ConnectorWidgetRead {
                 session,
@@ -245,7 +318,7 @@ impl Uploads {
         api: Result<Api, String>,
     ) {
         let output = self.results.clone();
-        std::thread::spawn(move || {
+        self.pool.spawn(move || {
             let value = api.and_then(|client| client.post_slow(&path, body, 60));
             let _ = output.send(Event::ConnectorWidgetRead {
                 session,
@@ -263,7 +336,7 @@ impl Uploads {
         api: Result<Api, String>,
     ) {
         let output = self.results.clone();
-        std::thread::spawn(move || {
+        self.pool.spawn(move || {
             let value = api.and_then(|client| client.get_slow(&path, 55));
             let _ = output.send(Event::ChatModels {
                 session,
@@ -281,7 +354,7 @@ impl Uploads {
             return;
         }
         let output = self.results.clone();
-        std::thread::spawn(move || {
+        self.pool.spawn(move || {
             let value = api.and_then(|client| {
                 if catalogue {
                     client.get(&path)
@@ -299,7 +372,7 @@ impl Uploads {
 
     pub(super) fn export_thread_copy(&self, session: u32, path: String, api: Result<Api, String>) {
         let output = self.results.clone();
-        std::thread::spawn(move || {
+        self.pool.spawn(move || {
             let result = api
                 .and_then(|client| client.get_slow(&path, 30))
                 .and_then(|value| {
@@ -320,7 +393,7 @@ impl Uploads {
         api: Result<Api, String>,
     ) {
         let output = self.results.clone();
-        std::thread::spawn(move || {
+        self.pool.spawn(move || {
             let value = api.and_then(|client| client.get_slow(&read.path, 30));
             let _ = output.send(Event::GithubPreviewRead {
                 session,
@@ -338,7 +411,7 @@ impl Uploads {
         api: Result<Api, String>,
     ) {
         let output = self.results.clone();
-        std::thread::spawn(move || {
+        self.pool.spawn(move || {
             let value = api.and_then(|client| client.get_slow(&path, 30));
             let _ = output.send(Event::VaultItem {
                 session,
@@ -355,7 +428,7 @@ impl Uploads {
         api: Result<Api, String>,
     ) {
         let output = self.results.clone();
-        std::thread::spawn(move || {
+        self.pool.spawn(move || {
             let reply = api.and_then(|client| crate::view::repositories::fetch(&client, &read));
             let _ = output.send(Event::RepositoryRead { read, reply });
         });
@@ -367,7 +440,7 @@ impl Uploads {
         api: Result<Api, String>,
     ) {
         let output = self.results.clone();
-        std::thread::spawn(move || {
+        self.pool.spawn(move || {
             let reply = api.and_then(|client| client.get_slow(read.path, 30));
             let _ = output.send(Event::ConnectorRepositories { read, reply });
         });
@@ -379,7 +452,7 @@ impl Uploads {
         api: Result<Api, String>,
     ) {
         let output = self.results.clone();
-        std::thread::spawn(move || {
+        self.pool.spawn(move || {
             let reply = api.and_then(|client| {
                 crate::view::bot_pulls::fetch(&client, &read, |links| {
                     let _ = output.send(Event::BotPullsRead {
@@ -398,7 +471,7 @@ impl Uploads {
         api: Result<Api, String>,
     ) {
         let output = self.results.clone();
-        std::thread::spawn(move || {
+        self.pool.spawn(move || {
             let reply =
                 api.and_then(|client| crate::view::panels::screen::fetch(&client, &request));
             let _ = output.send(Event::Screen { request, reply });
@@ -411,7 +484,7 @@ impl Uploads {
         api: Result<Api, String>,
     ) {
         let output = self.results.clone();
-        std::thread::spawn(move || {
+        self.pool.spawn(move || {
             let reply = api.and_then(|api| request.execute(&api));
             let _ = output.send(Event::Connector {
                 scope: request.scope,

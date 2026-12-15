@@ -221,6 +221,19 @@ const STEPS: &[Step] = &[
              CREATE INDEX IF NOT EXISTS forgotten_by_bot ON forgotten_turns(bot_id);",
         )
     },
+    // 15: look up Bot files by file or Bot and active runs by node.
+    |c| {
+        if table_exists(c, "events")? {
+            c.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_events_bot_file_id ON events(json_extract(data,'$.file.id')) WHERE kind='bot_file';
+                 CREATE INDEX IF NOT EXISTS idx_events_bot_file_bot ON events(json_extract(data,'$.file.bot_id')) WHERE kind='bot_file';",
+            )?;
+        }
+        if table_exists(c, "runs")? {
+            c.execute_batch("CREATE INDEX IF NOT EXISTS idx_runs_node ON runs(node);")?;
+        }
+        Ok(())
+    },
 ];
 pub const CURRENT: i64 = FIRST + STEPS.len() as i64;
 
@@ -672,6 +685,57 @@ mod tests {
             .unwrap();
         upgrade(&c, |_| Ok(())).unwrap();
         assert_eq!(version(&c), CURRENT);
+    }
+
+    #[test]
+    fn format_15_indexes_existing_files_and_runs_only_after_backup() {
+        for (events, runs) in [(true, true), (true, false), (false, true), (false, false)] {
+            let c = old();
+            c.pragma_update(None, "user_version", 14).unwrap();
+            if events {
+                c.execute_batch(
+                    r#"CREATE TABLE events(kind TEXT, data TEXT);
+                       INSERT INTO events VALUES('bot_file','{"file":{"id":"f","bot_id":"b"}}');"#,
+                )
+                .unwrap();
+            }
+            if runs {
+                c.execute_batch("CREATE TABLE runs(node TEXT); INSERT INTO runs VALUES('server');")
+                    .unwrap();
+            }
+            assert!(upgrade(&c, |_| Err("disk full".into())).is_err());
+            let count = |sql| c.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+            assert_eq!(
+                count("SELECT count(*) FROM sqlite_schema WHERE type='index'"),
+                0
+            );
+            assert_eq!(version(&c), 14);
+            let mut backup = None;
+            upgrade(&c, |from| {
+                backup = Some(from);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(backup, Some(14));
+            assert_eq!(version(&c), CURRENT);
+            assert_eq!(table_exists(&c, "events").unwrap(), events);
+            assert_eq!(table_exists(&c, "runs").unwrap(), runs);
+            if events {
+                for sql in [
+                    "SELECT count(*) FROM events INDEXED BY idx_events_bot_file_id WHERE kind='bot_file' AND json_extract(data,'$.file.id')='f'",
+                    "SELECT count(*) FROM events INDEXED BY idx_events_bot_file_bot WHERE kind='bot_file' AND json_extract(data,'$.file.bot_id')='b'",
+                ] {
+                    assert_eq!(count(sql), 1);
+                }
+            }
+            if runs {
+                assert_eq!(
+                    count("SELECT count(*) FROM runs INDEXED BY idx_runs_node WHERE node='server'"),
+                    1
+                );
+            }
+            upgrade(&c, |_| panic!("already upgraded")).unwrap();
+        }
     }
 
     #[test]

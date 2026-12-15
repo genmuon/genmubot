@@ -237,13 +237,24 @@ async fn list_for(a: App, reader: Option<String>, reader_admin: Option<bool>) ->
     if let Err(error) = bot_config::welcome_main(&a).await {
         eprintln!("The main bot could not greet: {}", error.1);
     }
+    tokio::task::spawn_blocking(move || list_for_sync(&a, reader, reader_admin))
+        .await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "数据库操作失败".into()))?
+}
+
+fn list_for_sync(a: &App, reader: Option<String>, reader_admin: Option<bool>) -> ApiResult {
     let c = a.read_db();
     // Only the entry's own read names a reader; a person's request never reaches this list.
-    let shared = a.hooks.policy().shared(&a);
+    let shared = a.hooks.policy().shared(a);
     let reader = reader.filter(|_| shared);
-    let batch = bot_config::BatchData::load(&a, &c)?;
-    let rows = all_inner(&a, &c, &batch)?;
-    let mut previews = a.live_previews.snapshot(&a, &c)?;
+    let batch = bot_config::BatchData::load(a, &c)?;
+    let rows = all_inner(a, &c, &batch)?;
+    let mut previews = a.live_previews.snapshot(a, &c)?;
+    let mut batched_previews = if !shared {
+        previews.latest_messages_all(&c)?
+    } else {
+        HashMap::new()
+    };
     // What its widgets' schedules have to tell the owner, for a desktop client's notifications.
     let mut reminders = HashMap::<String, Vec<Value>>::new();
     for reminder in a.reminders.fresh(approvals::now()) {
@@ -270,16 +281,16 @@ async fn list_for(a: App, reader: Option<String>, reader_admin: Option<bool>) ->
         .iter()
         .any(|(bot, _)| {
             a.hooks.policy().company_model_applies_with_chosen(
-                &a,
+                a,
                 bot,
                 batch.chosen_computer(bot["id"].as_str().unwrap_or_default()),
             )
         })
-        .then(|| providers::company_catalogue(&a, &c))
+        .then(|| providers::company_catalogue(a, &c))
         .transpose()?;
     let mut bots = Vec::with_capacity(rows.len());
     for (mut bot, main) in rows {
-        task_context::enrich_from(&a, &c, &mut bot, catalogue.as_ref(), Some(&batch))?;
+        task_context::enrich_from(a, &c, &mut bot, catalogue.as_ref(), Some(&batch))?;
         let id = bot["id"].as_str().unwrap_or_default().to_owned();
         let main = main.as_deref().unwrap_or_default();
         let own = reader
@@ -289,7 +300,7 @@ async fn list_for(a: App, reader: Option<String>, reader_admin: Option<bool>) ->
             .unwrap_or_default();
         let own: Vec<&str> = own.iter().map(String::as_str).collect();
         if !shared {
-            bot["last_message_preview"] = previews.latest_message(&c, &id, None, None)?.into();
+            bot["last_message_preview"] = batched_previews.remove(&id).unwrap_or_default().into();
         } else if let (Some(reader), Some(admin)) = (&reader, reader_admin) {
             bot["last_message_preview"] = previews
                 .latest_message(&c, &id, Some(&[main]), None)?
