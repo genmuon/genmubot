@@ -2369,7 +2369,13 @@ fn menu_layer(
             Some(conversation::ROOM_SUMMARIZE_BTN.to_owned()),
             "总结沉淀",
         ),
-        conversation::SEND_MENU => (conversation::send_menu(s), None, "发送选项"),
+        conversation::SEND_MENU => (
+            conversation::send_menu(s),
+            s.menu_at
+                .is_none()
+                .then(|| conversation::SEND_MODE.to_owned()),
+            "发送选项",
+        ),
         context_menu::PANEL => (context_menu::menu(s, k)?, None, "菜单"),
         island_dock::MENU => (
             island_dock::bookmark_menu(s)?,
@@ -2414,7 +2420,7 @@ fn menu_layer(
             {
                 "stop".to_owned()
             } else {
-                "send".to_owned()
+                anchor.clone().unwrap_or_else(|| "send".to_owned())
             },
         ),
         "bot-menu" => s.bot_menu.bot.as_ref().map(|id| format!("bot-{id}")),

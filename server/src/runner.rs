@@ -1640,6 +1640,14 @@ pub async fn run(
     let mut antigravity_config = None;
     let vendor_key;
     let piped;
+    let live_claude =
+        if provider == "claude" && !use_api_bridge && !launch.review && !launch.compact_mode {
+            launch
+                .lease
+                .and_then(|path| crate::tool_proxy::ProxyConfig::from_lease(path).ok())
+        } else {
+            None
+        };
     let program = if use_api_bridge {
         let vendor = launch.vendor.expect("api bridge requires vendor");
         let protocol = if provider == "claude" {
@@ -1880,7 +1888,21 @@ pub async fn run(
             )?);
         }
         // Windows always pipes stdin (`windows::start`). Built-in gemini-bridge always reads stdin.
-        piped = if cfg!(windows) {
+        piped = if live_claude.is_some() {
+            let initial = if cfg!(windows) {
+                prompt.to_string()
+            } else {
+                let initial = args.pop().ok_or("Missing Claude input")?;
+                if args.pop().as_deref() != Some("--") {
+                    return Err("Missing Claude prompt separator".into());
+                }
+                initial
+            };
+            args.extend(
+                ["--input-format", "stream-json", "--replay-user-messages"].map(str::to_owned),
+            );
+            Some(initial)
+        } else if cfg!(windows) {
             None
         } else if let Some(payload) = bridge_stdin.as_ref() {
             Some(payload.clone())
@@ -2130,13 +2152,29 @@ pub async fn run(
         .map_err(|error| launch_error(binary, &error))?;
     #[cfg(unix)]
     let mut process_group = ProcessGroupGuard(child.id());
-    feed_prompt(&mut child, piped);
     #[cfg(windows)]
-    let windows_input = bridge_stdin.as_deref().unwrap_or(prompt.as_ref());
-    #[cfg(windows)]
-    let process_job = windows::start(&mut child, windows_input.as_bytes())
-        .await
-        .map_err(|error| format!("Could not contain the Windows CLI process: {error}"))?;
+    let process_job = if live_claude.is_some() {
+        let (job, stdin) = windows::start_setup(&mut child)
+            .await
+            .map_err(|error| format!("Could not contain the Windows CLI process: {error}"))?;
+        child.stdin = Some(stdin);
+        job
+    } else {
+        let windows_input = bridge_stdin.as_deref().unwrap_or(prompt.as_ref());
+        windows::start(&mut child, windows_input.as_bytes())
+            .await
+            .map_err(|error| format!("Could not contain the Windows CLI process: {error}"))?
+    };
+    let claude = if let Some(proxy) = live_claude {
+        Some(ClaudeInput::new(
+            proxy,
+            child.stdin.take().ok_or("Missing Claude input pipe")?,
+            piped.ok_or("Missing Claude input")?,
+        ))
+    } else {
+        feed_prompt(&mut child, piped);
+        None
+    };
     let kind = if launch.run.is_some() {
         "sandbox"
     } else if launch.team_desktop {
@@ -2179,6 +2217,7 @@ pub async fn run(
     let kept = launch.run.map(|_| (0, 0));
     let outcome = watch_child(
         &mut child,
+        claude,
         provider,
         launch.vendor.is_some(),
         redact,
@@ -2260,6 +2299,7 @@ pub async fn follow(
         .map_err(|_| "Cannot take back this run".to_owned())?;
     let outcome = watch_child(
         &mut child,
+        None,
         provider,
         // A run taken back after a restart no longer says what it was on.
         false,
@@ -2279,6 +2319,7 @@ pub async fn follow(
 #[allow(clippy::too_many_arguments)]
 async fn watch_child(
     child: &mut tokio::process::Child,
+    claude: Option<ClaudeInput>,
     provider: &str,
     // Whether the run is on a vendor's key, not the CLI's own sign-in.
     vendor: bool,
@@ -2300,6 +2341,7 @@ async fn watch_child(
         redact.clone(),
         kept.map(|kept| kept.0),
         Some(ended.clone()),
+        claude,
     ));
     let err = tokio::spawn(pump(
         stderr,

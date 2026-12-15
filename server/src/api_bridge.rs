@@ -537,6 +537,7 @@ struct ToolContext {
     api_key: String,
     extra_secrets: Vec<String>,
     proxy: Option<ProxyConfig>,
+    can_follow_up: bool,
     tools: Vec<ToolDef>,
     mcp_names: HashSet<String>,
     local: crate::bridge_extras::WorkspaceTools,
@@ -603,8 +604,10 @@ impl ToolContext {
         } else {
             lease_config.or_else(|| lease.and_then(|path| ProxyConfig::from_lease(path).ok()))
         };
+        let mut can_follow_up = false;
         if let Some(proxy) = &proxy {
-            if let Ok(listed) = proxy.list().await {
+            if let Ok((listed, supported)) = proxy.bridge_tools().await {
+                can_follow_up = supported;
                 if let Some(arr) = listed.as_array() {
                     for entry in arr {
                         let Some(orig_name) = entry["name"].as_str().filter(|s| !s.is_empty())
@@ -650,6 +653,7 @@ impl ToolContext {
             api_key,
             extra_secrets: crate::bridge_extras::web_search_secret_values(),
             proxy,
+            can_follow_up,
             tools,
             mcp_names,
             local: Default::default(),
@@ -3422,17 +3426,6 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
             Vec::new()
         };
 
-        emit_json(
-            out,
-            &json!({
-                "type": "system",
-                "subtype": "init",
-                "session_id": session_id,
-                "model": config.model,
-            }),
-        )
-        .await?;
-
         let tool_ctx = ToolContext::init_with_options(
             workspace.to_path_buf(),
             config.access,
@@ -3452,6 +3445,18 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
             subagent_depth,
         )
         .await;
+        emit_json(
+            out,
+            &json!({
+                "type": "system",
+                "subtype": "init",
+                "session_id": session_id,
+                "model": config.model,
+                "step_follow_up": persist_session && config.sessions_dir.is_some() && tool_ctx.can_follow_up,
+            }),
+        )
+        .await?;
+
         let system = system_prompt(
             config.access,
             config.offline_commands,
@@ -3790,6 +3795,24 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
             .await?;
 
             let stalled = progress.stalled();
+            if !stalled
+                && iteration + 1 < max_iterations
+                && checkpointed
+                && tool_ctx.can_follow_up
+                && progress::follow_up(
+                    tool_ctx.proxy.as_ref(),
+                    &mut turns,
+                    |user| Turn {
+                        user,
+                        attachments: Vec::new(),
+                        steps: Vec::new(),
+                    },
+                    |history| save_session(config.sessions_dir.as_deref(), &session_id, history),
+                )
+                .await?
+            {
+                progress = Progress::default();
+            }
             if stalled || iteration + 1 == max_iterations {
                 if !checkpointed {
                     session_id.clear();

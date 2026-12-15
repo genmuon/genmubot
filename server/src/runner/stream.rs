@@ -872,8 +872,58 @@ impl Allowance {
         fits
     }
 }
+/// Claude acknowledges stdin messages by replaying their UUID. Keep these
+/// envelopes out of history; the workbench owns the original user messages.
+pub(super) struct ClaudeInput {
+    stdin: Option<tokio::process::ChildStdin>,
+    initial: Option<String>,
+    updates: crate::tool_proxy::TurnInput,
+    ready: bool,
+}
+impl ClaudeInput {
+    pub(super) fn new(
+        proxy: crate::tool_proxy::ProxyConfig,
+        stdin: tokio::process::ChildStdin,
+        initial: String,
+    ) -> Self {
+        Self {
+            stdin: Some(stdin),
+            initial: Some(initial),
+            updates: crate::tool_proxy::TurnInput::new(Some(proxy)),
+            ready: false,
+        }
+    }
+    async fn send(&mut self, id: &str, text: String) -> Result<(), String> {
+        let message = json!({"type":"user","uuid":id,"parent_tool_use_id":null,
+            "message":{"role":"user","content":text}});
+        self.stdin
+            .as_mut()
+            .ok_or("Claude input closed")?
+            .write_all(format!("{message}\n").as_bytes())
+            .await
+            .map_err(|_| "Claude input closed".to_owned())
+    }
+    async fn read<R: AsyncRead + Unpin>(
+        &mut self,
+        output: &mut R,
+        buf: &mut [u8],
+    ) -> Result<usize, String> {
+        if let Some(prompt) = self.initial.take() {
+            self.send(&uuid::Uuid::new_v4().to_string(), prompt).await?;
+        }
+        loop {
+            tokio::select! {
+                line = output.read(buf) => return line.map_err(|_|"CLI output read failed".to_owned()),
+                input = self.updates.next(), if self.ready && self.stdin.is_some() => {
+                    self.send(&input.receipt,input.text).await?;
+                }
+            }
+        }
+    }
+}
 /// Where each finished line of a CLI's output goes, within the limits.
 struct Sink {
+    claude: Option<ClaudeInput>,
     summary: StreamSummary,
     kind: &'static str,
     tx: mpsc::Sender<(String, Value)>,
@@ -928,6 +978,40 @@ impl Sink {
             .then(|| serde_json::from_slice::<Value>(&line).ok())
             .flatten();
         if let Some(value) = &mut value {
+            if self.provider == "claude" && value["type"] == "user" && value["isReplay"] == true {
+                if let Some(claude) = &mut self.claude {
+                    if claude
+                        .updates
+                        .pending()
+                        .is_some_and(|id| value["uuid"] == id)
+                    {
+                        claude.updates.finish(true).await;
+                    }
+                }
+                return;
+            }
+            if let Some(claude) = &mut self.claude {
+                if value["type"] == "command_lifecycle" {
+                    return;
+                }
+                if value["type"] == "system" && value["subtype"] == "init" {
+                    claude.ready = true;
+                    value["step_follow_up"] =
+                        (claude.stdin.is_some() && claude.updates.enabled()).into();
+                    line = value.to_string().into_bytes();
+                }
+                if value["type"] == "result" {
+                    // Claude can finish the original answer just as input arrives.
+                    // EOF drains accepted input. Do not end before its reply.
+                    claude.stdin.take();
+                    if claude.updates.pending().is_some() && value["subtype"] == "success" {
+                        if let Some(usage) = terminal_usage(value) {
+                            self.send(("output".into(), usage)).await;
+                        }
+                        return;
+                    }
+                }
+            }
             if thinking_counter(value) {
                 return;
             }
@@ -1002,10 +1086,11 @@ pub(super) async fn pump<R: AsyncRead + Unpin>(
     redact: Vec<String>,
     kept: Option<u64>,
 ) -> Result<StreamSummary, String> {
-    pump_noting(stream, kind, tx, provider, redact, kept, None).await
+    pump_noting(stream, kind, tx, provider, redact, kept, None, None).await
 }
 /// [`pump`], telling `ended` when the model has finished its turn, which the CLI says before it
 /// exits.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn pump_noting<R: AsyncRead + Unpin>(
     mut stream: R,
     kind: &'static str,
@@ -1014,8 +1099,10 @@ pub(super) async fn pump_noting<R: AsyncRead + Unpin>(
     redact: Vec<String>,
     kept: Option<u64>,
     ended: Option<std::sync::Arc<tokio::sync::Notify>>,
+    claude: Option<ClaudeInput>,
 ) -> Result<StreamSummary, String> {
     let mut sink = Sink {
+        claude,
         ended,
         summary: StreamSummary::default(),
         kind,
@@ -1035,10 +1122,14 @@ pub(super) async fn pump_noting<R: AsyncRead + Unpin>(
     let mut line = Vec::new();
     let mut truncated = false;
     loop {
-        let n = stream
-            .read(&mut chunk)
-            .await
-            .map_err(|_| "CLI output read failed")?;
+        let n = if let Some(claude) = &mut sink.claude {
+            claude.read(&mut stream, &mut chunk).await?
+        } else {
+            stream
+                .read(&mut chunk)
+                .await
+                .map_err(|_| "CLI output read failed")?
+        };
         if n == 0 && line.is_empty() {
             break;
         }
@@ -1217,6 +1308,7 @@ async fn a_codex_terminal_event_keeps_its_usage_after_the_output_limit() {
         warned: false,
         denials_shown: Default::default(),
         bundle: None,
+        claude: None,
         ended: None,
     };
     let terminal = json!({

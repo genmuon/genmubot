@@ -49,6 +49,60 @@ pub struct ProxyConfig {
     pub endpoint: String,
     pub token: String,
 }
+#[derive(Deserialize)]
+pub(crate) struct FollowUp {
+    pub receipt: String,
+    pub text: String,
+}
+/// A single outstanding read survives stdout activity. Dropping the CLI
+/// drops its subscription too, including between two turns of a warm process.
+#[derive(Default)]
+pub(crate) struct TurnInput {
+    proxy: Option<ProxyConfig>,
+    read: Option<Pin<Box<dyn Future<Output = Option<FollowUp>> + Send>>>,
+    receipt: Option<String>,
+}
+
+impl TurnInput {
+    pub(crate) fn new(proxy: Option<ProxyConfig>) -> Self {
+        Self {
+            proxy,
+            ..Self::default()
+        }
+    }
+    pub(crate) fn enabled(&self) -> bool {
+        self.proxy.is_some()
+    }
+    pub(crate) fn pending(&self) -> Option<&str> {
+        self.receipt.as_deref()
+    }
+    pub(crate) async fn next(&mut self) -> FollowUp {
+        if let Some(proxy) = &self.proxy {
+            if self.receipt.is_none() {
+                let read = self.read.get_or_insert_with(|| {
+                    let proxy = proxy.clone();
+                    Box::pin(async move { proxy.follow_up(true).await })
+                });
+                let input = read.await;
+                self.read = None;
+                if let Some(input) = input {
+                    self.receipt = Some(input.receipt.clone());
+                    return input;
+                }
+                self.proxy = None;
+            }
+        }
+        std::future::pending().await
+    }
+    pub(crate) async fn finish(&mut self, accepted: bool) {
+        if let (Some(proxy), Some(id)) = (&self.proxy, self.receipt.take()) {
+            if proxy.acknowledge(&id, accepted).await != Some(true) || !accepted {
+                self.proxy = None;
+            }
+        }
+    }
+}
+
 struct Capability {
     token: String,
     host: String,
@@ -67,6 +121,7 @@ impl Capability {
         Router::new()
             .route("/list", post(list))
             .route("/call", post(call))
+            .route("/checkpoint", post(checkpoint))
             .fallback(|| async { StatusCode::NOT_FOUND })
             .layer(axum::extract::DefaultBodyLimit::max(BODY_LIMIT))
             .layer(middleware::from_fn_with_state(state.clone(), guard))
@@ -554,7 +609,26 @@ async fn guard(State(state): State<Arc<Capability>>, mut request: Request, next:
     response
 }
 async fn list(axum::Extension(turn): axum::Extension<Arc<ActiveTurn>>) -> Response {
-    Json(std::collections::BTreeMap::from([("tools", &turn.tools)])).into_response()
+    Json(std::collections::BTreeMap::from([
+        ("tools", &turn.tools),
+        ("checkpoint", &Value::Bool(true)),
+    ]))
+    .into_response()
+}
+
+// Private transport for the pinned turn. Never expose this as a model tool.
+pub const CHECKPOINT: &str = "@checkpoint";
+async fn checkpoint(
+    axum::Extension(turn): axum::Extension<Arc<ActiveTurn>>,
+    Json(request): Json<Value>,
+) -> Json<Value> {
+    if !turn.is_active() {
+        return Json(Value::Null);
+    }
+    let reply = turn
+        .invoke(turn.revoked.clone(), CHECKPOINT.into(), request)
+        .await;
+    Json(reply.unwrap_or_default())
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -770,7 +844,40 @@ impl ProxyConfig {
         }
     }
     pub async fn list(&self) -> Result<Value, String> {
-        Ok(self.post("/list", json!({})).await?["tools"].take())
+        Ok(self.bridge_tools().await?.0)
+    }
+    pub(crate) async fn bridge_tools(&self) -> Result<(Value, bool), String> {
+        let mut response = self.post("/list", json!({})).await?;
+        Ok((response["tools"].take(), response["checkpoint"] == true))
+    }
+    pub(crate) async fn follow_up(&self, wait: bool) -> Option<FollowUp> {
+        let timeout = Duration::from_secs(if wait { 65 } else { 2 });
+        loop {
+            let start = Instant::now();
+            let offer =
+                tokio::time::timeout(timeout, self.post("/checkpoint", json!({"wait":wait})))
+                    .await
+                    .ok()?
+                    .ok()?;
+            if !wait || !offer.is_null() || start.elapsed() < Duration::from_secs(1) {
+                return serde_json::from_value(offer).ok();
+            }
+        }
+    }
+    pub(crate) async fn acknowledge(&self, receipt: &str, received: bool) -> Option<bool> {
+        let key = if received { "received" } else { "declined" };
+        let body = json!({(key):receipt});
+        for _ in 0..2 {
+            if let Ok(Ok(Value::Bool(answer))) = tokio::time::timeout(
+                Duration::from_secs(1),
+                self.post("/checkpoint", body.clone()),
+            )
+            .await
+            {
+                return Some(answer);
+            }
+        }
+        None
     }
     pub async fn call(&self, name: &str, arguments: Value) -> Result<Value, String> {
         let id = uuid::Uuid::new_v4().to_string();
@@ -810,8 +917,29 @@ pub async fn fixture_lease(file: Option<PathBuf>) -> ToolLease {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) async fn live_input() -> (ToolLease, tokio::sync::mpsc::UnboundedReceiver<Value>) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let execute: Executor = Arc::new(move |name, body| {
+            assert_eq!(name, CHECKPOINT);
+            let sent = tx.send(body.clone());
+            Box::pin(async move {
+                sent.unwrap();
+                Ok(if body["wait"] == true {
+                    json!({"receipt":"674f1c80-e5d2-4331-88f9-bfc23a1d6cf8","text":"second"})
+                } else {
+                    Value::Bool(true)
+                })
+            })
+        });
+        (
+            ToolLease::start(json!([]), execute, None).await.unwrap(),
+            rx,
+        )
+    }
+
     /// The service stopping drops its side of a sandboxed run's lease; the run, its folder and
     /// the lease it is taken back with stay.
     #[cfg(unix)]

@@ -365,6 +365,7 @@ impl Chat {
                 "company_model",
                 "queued",
                 "supplement_task",
+                "follow_up",
                 "background",
                 "reactions",
                 "has_more",
@@ -2127,9 +2128,25 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                         scope,
                         task,
                         expected,
+                        target,
                     },
             }) => {
-                self.handle_promote_queued(operation, session, scope, task, expected);
+                let reply = mutation_api(&self.api, session).and_then(|client| {
+                    if scope.session != session {
+                        return Err("后台已经重启，请检查当前状态后再试。".into());
+                    }
+                    client
+                        .patch(
+                            &queued_path(&scope.conversation, &task),
+                            json!({"expected": expected,"content":expected,"supplement":target}),
+                        )
+                        .map(|_| ())
+                });
+                if reply.is_ok() {
+                    self.emit(Event::QueuedPromoted { scope });
+                }
+                self.emit(Event::Finished { operation, reply });
+                self.next_chat = Instant::now();
                 LoopStep::Poll
             }
             Ok(Command::Mutation {
@@ -2435,6 +2452,7 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
         let mut sent_event = Some(match origin {
             SendOrigin::Composer
             | SendOrigin::QueuedComposer
+            | SendOrigin::FollowUpComposer(_)
             | SendOrigin::SupplementComposer(_) => Event::Sent {
                 key,
                 sent,
@@ -2517,64 +2535,6 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
         match start {
             Ok(send) => self.sending = Some(send),
             Err(error) => finish_send(&self.emit, operation, None, forgot.then(unsent), Err(error)),
-        }
-    }
-
-    fn handle_promote_queued(
-        &mut self,
-        operation: u64,
-        session: u32,
-        scope: crate::composition::Scope,
-        task: String,
-        expected: String,
-    ) {
-        let unsent = || Event::Unsent {
-            scope: scope.clone(),
-            text: expected.clone(),
-            references: crate::composition::References::default(),
-        };
-        let mut deleted = false;
-        let start = mutation_api(&self.api, session).and_then(|client| {
-            if scope.session != session {
-                return Err("后台已经重启，请检查当前状态后再试。".into());
-            }
-            let snapshot = crate::composition::SendSnapshot::capture(
-                scope.clone(),
-                &expected,
-                &[],
-                crate::composition::References::default(),
-                crate::composition::ReferenceVersion::default(),
-            )?;
-            client.delete(
-                &queued_path(&scope.conversation, &task),
-                Some(json!({"expected": expected})),
-            )?;
-            deleted = true;
-            let request_id = Api::request_id();
-            let request = snapshot.request(&request_id, &scope)?;
-            Ok(SendPoll::start(
-                client,
-                operation,
-                request,
-                Some(Event::QueuedPromoted {
-                    scope: scope.clone(),
-                }),
-                Some(unsent()),
-                self.wake.clone(),
-            ))
-        });
-        match start {
-            Ok(send) => self.sending = Some(send),
-            Err(error) => {
-                finish_send(
-                    &self.emit,
-                    operation,
-                    None,
-                    deleted.then(unsent),
-                    Err(error),
-                );
-                self.next_chat = Instant::now();
-            }
         }
     }
 

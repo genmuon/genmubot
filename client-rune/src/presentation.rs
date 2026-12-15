@@ -859,6 +859,7 @@ fn base_row(entry: &Value, role: &str, text: &str, secrets: &[String]) -> Value 
             "from",
             "continuation",
             "continuation_reason",
+            "follow_up_to",
         ],
         secrets,
     );

@@ -2473,14 +2473,6 @@ fn run_bridge_inner<'a>(
             Vec::new()
         };
 
-        emit(&json!({
-            "type": "system",
-            "subtype": "init",
-            "session_id": session_id,
-            "model": cli.model,
-        }))
-        .map_err(|e| e.to_string())?;
-
         // Build tool declarations: built-in workspace tools + dynamic Genmubot MCP tools via lease.
         let mut declarations = builtin_tool_declarations_with_options(
             cli.access,
@@ -2515,8 +2507,10 @@ fn run_bridge_inner<'a>(
                 },
             }
         };
+        let mut can_follow_up = false;
         if let Some(proxy) = resolved_proxy {
-            if let Ok(Value::Array(tools)) = proxy.list().await {
+            if let Ok((Value::Array(tools), supported)) = proxy.bridge_tools().await {
+                can_follow_up = supported;
                 for tool in tools {
                     let Some(name) = tool["name"].as_str().filter(|n| !n.is_empty()) else {
                         continue;
@@ -2546,6 +2540,15 @@ fn run_bridge_inner<'a>(
             }
             mcp_client = Some(proxy);
         }
+
+        emit(&json!({
+            "type": "system",
+            "subtype": "init",
+            "session_id": session_id,
+            "model": cli.model,
+            "step_follow_up": persist_session && can_follow_up,
+        }))
+        .map_err(|e| e.to_string())?;
 
         contents.push(build_user_content(&workspace_root, &prompt));
 
@@ -3025,6 +3028,20 @@ fn run_bridge_inner<'a>(
                 }
             }))
             .map_err(|e| e.to_string())?;
+            if !stalled
+                && iteration < max_iterations
+                && checkpointed
+                && can_follow_up
+                && progress::follow_up(
+                    mcp_client.as_ref(),
+                    &mut contents,
+                    |text| json!({"role":"user","parts":[{"text":text}]}),
+                    |history| save_session(&cli.sessions_dir, &session_id, history),
+                )
+                .await?
+            {
+                progress = Progress::default();
+            }
             if stalled {
                 break;
             }

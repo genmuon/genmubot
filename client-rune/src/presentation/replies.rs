@@ -261,6 +261,11 @@ pub fn reply_bubbles(
             match row["role"].as_str() {
                 Some("user") => {
                     reply.prompt.get_or_insert(index);
+                    // One uninterrupted answer stays below all its accepted
+                    // instructions, even when it was already streaming.
+                    if let Some(parent) = row["follow_up_to"].as_str() {
+                        replies.entry(parent.to_owned()).or_default().prompt = Some(index);
+                    }
                 }
                 Some("assistant" | "file")
                     if row["notice"] != true && row["origin"] != "notice" =>

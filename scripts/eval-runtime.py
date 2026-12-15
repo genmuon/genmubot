@@ -21,9 +21,9 @@ from pathlib import Path
 PROTOCOLS = ("openai", "anthropic", "gemini")
 CASES = ("read", "edit", "false_done", "retry", "repeat", "missing", "changed",
          "replan", "compress", "restart", "mail_restart", "first_restart",
-         "cycle", "plan", "model_failure", "error_resume")
+         "cycle", "plan", "model_failure", "error_resume", "follow_up")
 GUARDS = {"cycle", "repeat", "missing", "false_done", "model_failure"}
-RECOVERY = {"retry", "restart", "first_restart", "mail_restart", "compress", "replan", "plan", "error_resume"}
+RECOVERY = {"retry", "restart", "first_restart", "mail_restart", "compress", "replan", "plan", "error_resume", "follow_up"}
 MARK = "receipt-A137"
 READ = ("read_file", {"path": "a.txt"})
 
@@ -79,7 +79,16 @@ class Fixture(BaseHTTPRequestHandler):
         run = self.server.run_state
         if self.path == "/list":
             name = "task_plan" if run.case == "plan" else "deliver"
-            return self.reply({"tools": [{"name": name, "description": "Local fixture"}]})
+            return self.reply({"tools": [{"name": name, "description": "Local fixture"}],
+                               "checkpoint": run.case == "follow_up"})
+        if self.path == "/checkpoint":
+            if run.case != "follow_up" or len(run.requests) != 1:
+                return self.reply(None)
+            receipt = "local-receipt"
+            if body == {"wait": False}:
+                return self.reply({"receipt": receipt, "text": "Also show the live delivery total."})
+            run.received = body == {"received": receipt}
+            return self.reply(run.received)
         if self.path == "/call":
             if body["name"] == "task_plan" and run.case == "plan":
                 run.plans.append(body["arguments"]["steps"])
@@ -121,7 +130,7 @@ class Fixture(BaseHTTPRequestHandler):
                 action = READ
             elif n == 7:
                 action = ("read_file", {"path": "b.txt"})
-        elif case == "mail_restart":
+        elif case in ("mail_restart", "follow_up"):
             if n == 1 or (n == 3 and MARK not in prompt):
                 action = ("deliver", {"message": "fixture"})
         elif case == "edit" and n == 2:
@@ -168,7 +177,7 @@ class Trial:
         env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "LANG") if k in os.environ}
         env.update(HOME=str(root), USERPROFILE=str(root), TMPDIR=str(root), GENMUBOT_HOME=str(root / "data"),
                    GENMUBOT_GEMINI_CREDENTIAL="local-fixture", NO_PROXY="127.0.0.1")
-        if self.case in ("mail_restart", "plan"):
+        if self.case in ("mail_restart", "plan", "follow_up"):
             lease = root / "mock.json"
             lease.write_text(json.dumps({"endpoint": url, "token": "a" * 64}), encoding="utf-8")
             args.extend(["--lease", lease])
@@ -231,6 +240,13 @@ class Trial:
                                                   "Keep original files unchanged")))
         elif case == "model_failure":
             outcome = result.get("subtype") == "error_during_execution" and count == 0 and not result.get("session_id")
+        elif case == "follow_up":
+            results = [e for e in lines if e.get("type") == "result"]
+            outcome = (success and len(results) == 1 and bool(result.get("session_id"))
+                       and getattr(self, "received", False) and "local-receipt" not in last
+                       and self.mailbox == [{"message": "fixture"}] and len(self.requests) == 2 and count == 1
+                       and last.count("Also show the live delivery total.") == 1
+                       and all(text in last for text in (MARK, "Keep original files unchanged")))
         elif case == "error_resume":
             results = [e for e in lines if e.get("type") == "result"]
             outcome = (success and len(results) == 2 and results[0].get("is_error")

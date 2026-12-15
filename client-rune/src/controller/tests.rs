@@ -132,6 +132,66 @@ fn usage_refresh_moves_only_existing_meters_and_uses_the_new_totals_at_once() {
 }
 
 #[test]
+fn queue_edits_survive_an_in_flight_claim_without_overwriting_an_unrelated_draft() {
+    let mut s = State {
+        ready: true,
+        fixture: true,
+        selected: Some("alpha".into()),
+        bots: vec![json!({"id":"alpha","name":"Alpha"})],
+        composer: rune::TextEdit::new("Draft"),
+        ..State::default()
+    };
+    let edit = || crate::model::QueueEditor {
+        task: "q".into(),
+        expected: "then".into(),
+        text: rune::TextEdit::new("my revised message"),
+    };
+    s.queue_editor = Some(edit());
+    let body = json!({"bot":{"id":"alpha"},"queued":[],
+        "entries":[{"kind":"user_message","id":1,"task_id":"q","content":"then"}]});
+    apply_chat(
+        &mut s,
+        0,
+        "alpha".into(),
+        None,
+        body.clone(),
+        &mut Tx::default(),
+    );
+    assert_eq!(
+        s.queue_editor.as_ref().unwrap().text.text,
+        "my revised message"
+    );
+    let mut rt = rune::Runtime::new(
+        s,
+        crate::view::view,
+        (390., 810.),
+        rune::Env::new(false, 1.0),
+    );
+    rt.frame(0.);
+    rt.settle_all();
+    rt.frame(0.);
+    assert_eq!(rt.state.composer.text, "Draft");
+    let [x, y, w, h] = rt.presented("queue-edit-save").unwrap().0;
+    rt.pointer_down(x + w / 2., y + h / 2.);
+    rt.pointer_up(x + w / 2., y + h / 2.);
+    rt.frame(0.);
+    assert_eq!(rt.state.composer.text, "Draft\n\nmy revised message");
+    assert!(rt.state.queue_editor.is_none() && rt.state.actions.is_empty());
+    let mut body = body;
+    body["entries"][0]["content"] = "my revised message".into();
+    rt.state.queue_editor = Some(edit());
+    apply_chat(
+        &mut rt.state,
+        0,
+        "alpha".into(),
+        None,
+        body,
+        &mut Tx::default(),
+    );
+    assert!(rt.state.queue_editor.is_none());
+}
+
+#[test]
 fn queue_reflows_in_place_only_after_a_confirmed_change_in_this_chat() {
     let snapshot = |ids: &[&str]| {
         json!({"bot":{"id":"alpha"}, "queued":ids.iter().map(|id| json!({
