@@ -1772,7 +1772,7 @@ fn backup_run(
                 let mut choice = bot_config::ModelChoice {
                     // The first choice of the computer it runs on.
                     model: match computer {
-                        Some((_, true)) if matches!(to.as_str(), "codex" | "claude") => None,
+                        Some((_, true)) if runner::machine_provider(&to) => None,
                         Some((computer, _)) => providers::preferred_on(c, computer, &to),
                         None => providers::preferred(c, &to),
                     },
@@ -2501,7 +2501,7 @@ fn claim_and_plan_turn(
     let host_subscription = isolated_desktop
         && !company
         && choice.vendor.is_none()
-        && matches!(meta.provider.as_str(), "codex" | "claude");
+        && runner::machine_provider(&meta.provider);
     // The company catalogue still governs members' personal Bots on their execution nodes.
     let resolved = if company {
         let thread = bot_workbench::thread_of(&c, id).unwrap_or_default();
@@ -2606,14 +2606,9 @@ fn claim_and_plan_turn(
         if host_subscription || team_author.is_some() {
             running["ephemeral_cli"] = true.into();
         }
-        if let Some(node) = execution.map(|(node, _)| node).or_else(|| {
-            a.hooks
-                .policy()
-                .in_team(a)
-                .then_some(())
-                .and(computer.as_deref())
-        }) {
-            running["execution_node"] = node.into();
+        // Record the primary too: a personal Bot may move before its owner opens a failed turn.
+        if shared || a.hooks.policy().in_team(a) || computer.is_some() {
+            running["execution_node"] = computer.as_deref().unwrap_or(node::SERVER).into();
         }
         if let Some(owner) = desktop_owner.as_deref() {
             running["execution_owner"] = owner.into();

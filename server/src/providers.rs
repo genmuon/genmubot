@@ -29,6 +29,8 @@ mod vendors;
 pub(crate) use discovery::antigravity_models;
 #[cfg(not(windows))]
 pub use discovery::computer_cli_environment;
+#[cfg(not(windows))]
+pub(crate) use discovery::machine_command;
 #[cfg(windows)]
 pub use discovery::windows_cursor_script;
 #[cfg(windows)]
@@ -201,6 +203,14 @@ fn usable(a: &App, provider: &Value) -> Option<String> {
     (provider["installed"] == true && provider["enabled"] == true && !a.cli.upgrading(id))
         .then(|| id.to_owned())
 }
+pub(crate) async fn setup_signed_in(a: &App, id: &str, machine: bool) -> Option<bool> {
+    if machine && matches!(id, "codex" | "claude") {
+        desktop_login(a, id).await.status(id, true)
+    } else {
+        signed_in(a, id).await
+    }
+}
+
 async fn ask(a: &App, id: &str) -> Found {
     let p = &*a.probes;
     if a.desktop_primary.is_some() && matches!(id, "codex" | "claude") {
@@ -220,7 +230,10 @@ async fn ask(a: &App, id: &str) -> Found {
                 tokio::join!(claude_account(a), remembered(p, "claude", claude_models(a)));
             (account.0, account.1, models)
         }
-        "codex" => (signed_in(a, "codex").await, None, codex_models_now(a).await),
+        "codex" => {
+            let (login, models) = tokio::join!(signed_in(a, id), codex_models_now(a));
+            (login, None, models)
+        }
         "cursor" => {
             let (account, models) =
                 tokio::join!(cursor_account(a), remembered(p, "cursor", cursor_models(a)));
@@ -338,6 +351,14 @@ pub fn warm(a: &App) {
     let ids = providers.as_array().into_iter().flatten();
     recheck(a, ids.filter_map(|provider| usable(a, provider)).collect());
 }
+fn login_target(remote: bool) -> cli_setup::LoginTarget {
+    if remote {
+        cli_setup::LoginTarget::Remote
+    } else {
+        cli_setup::LoginTarget::Local
+    }
+}
+
 /// Managing one's own models: engines, their sign-ins and upgrades, keys and what is hidden. A
 /// team member has none of it, since their models are the company's ([`team::company_models`]),
 /// so for them these routes are not there at all.
@@ -351,7 +372,7 @@ pub fn management(a: &App) -> Router<App> {
                 node: Option<axum::Extension<hooks::WorkSide>>, peer: Option<axum::Extension<crate::hooks::Peer>>| async move {
                 match there(&a, on, &uri, "POST", None).await {
                     Some(answer) => answer,
-                    None => cli_setup::install(State(a), id, node.is_some() || peer.is_some()).await.into_response(),
+                    None => cli_setup::install_now(&a, &id, login_target(node.is_some() || peer.is_some())).into_response(),
                 }
             }),
         )
@@ -370,7 +391,7 @@ pub fn management(a: &App) -> Router<App> {
                 node: Option<axum::Extension<hooks::WorkSide>>, peer: Option<axum::Extension<crate::hooks::Peer>>| async move {
                 match there(&a, on, &uri, "POST", None).await {
                     Some(answer) => answer,
-                    None => cli_setup::sign_in(State(a), id, node.is_some() || peer.is_some()).await.into_response(),
+                    None => cli_setup::sign_in_now(&a, &id, login_target(node.is_some() || peer.is_some())).into_response(),
                 }
             }),
         )
@@ -1114,7 +1135,9 @@ pub async fn install_machine_cli(
     Path(id): Path<String>,
     axum::Extension(node): axum::Extension<NodeContext>,
 ) -> ApiResult {
-    with_machine_owner(&a, &node, || cli_setup::install_now(&a, &id, true))
+    with_machine_owner(&a, &node, || {
+        cli_setup::install_now(&a, &id, cli_setup::LoginTarget::Machine)
+    })
 }
 
 pub async fn cancel_machine_cli(
@@ -1130,7 +1153,9 @@ pub async fn sign_in_machine_cli(
     Path(id): Path<String>,
     axum::Extension(node): axum::Extension<NodeContext>,
 ) -> ApiResult {
-    with_machine_owner(&a, &node, || cli_setup::sign_in_now(&a, &id, true))
+    with_machine_owner(&a, &node, || {
+        cli_setup::sign_in_now(&a, &id, cli_setup::LoginTarget::Machine)
+    })
 }
 
 pub async fn logout_machine_cli(

@@ -68,6 +68,7 @@ fn provider_setup_error(message: &str) -> bool {
                 "模型供应商拒绝了访问，请确认账号有权使用这个模型，或切换模型",
                 "模型供应商拒绝了这次请求，到设置的模型供应商页检查 API Key 和模型",
                 "请在「模型供应商」里这台 Mac 的分页登录对应 CLI，然后重试。",
+                "无法确认这台 Mac 的 Codex 订阅登录。",
                 "请在「模型供应商」开启「用于团队」并至少开放一个模型",
                 "请先在设置中配置至少一个模型或 CLI",
                 "该节点尚未配置这个供应商的 API Key",
@@ -93,15 +94,22 @@ fn source(setting: &Value) -> Option<&str> {
         .or_else(|| setting["provider"].as_str())
 }
 
-pub(super) fn open_bot_providers(s: &mut State, target: Option<(&str, Option<&str>)>) {
+pub(super) fn open_bot_providers(s: &mut State, target: Option<(&str, &Value)>) {
     if !manages_providers(s) {
         return;
     }
     let Some(bot) = super::panels::extras::model_target(s, target.map(|(id, _)| id)) else {
         return;
     };
-    let computer = bot["computer"].as_str().map(str::to_owned);
-    let provider = target.and_then(|(_, run)| run).or_else(|| source(&bot));
+    // Older turns and the composer have no node snapshot. Only those follow the Bot's settings.
+    let computer = target
+        .and_then(|(_, run)| run["execution_node"].as_str())
+        .or_else(|| bot["computer"].as_str())
+        .filter(|id| *id != "server" && !id.is_empty())
+        .map(str::to_owned);
+    let provider = target
+        .and_then(|(_, run)| source(run))
+        .or_else(|| source(&bot));
     super::panels::providers::open_on(s, computer, provider);
 }
 
@@ -220,14 +228,42 @@ pub(super) fn recovery_button(
         format!("open-models-error-{task}")
     };
     let id = id.to_owned();
-    let provider = turn.and_then(|m| source(&m["run"])).map(str::to_owned);
-    Some(super::button_off(
-        key,
-        tr("配置模型供应商"),
-        k,
-        disabled,
-        move |s| open_bot_providers(s, Some((&id, provider.as_deref()))),
-    ))
+    let run = turn.map_or(Value::Null, |m| m["run"].clone());
+    let device = run["execution_node"].as_str().map(|node| {
+        if node == "server" {
+            return tr("主服务器");
+        }
+        s.panel_cache
+            .get(&crate::model::computers_for(bot))
+            .or_else(|| s.panel_cache.get("/computers"))
+            .and_then(|data| data["computers"].as_array())
+            .and_then(|computers| computers.iter().find(|c| c["id"] == node))
+            .and_then(|c| c["name"].as_str())
+            .map_or_else(|| tr("执行节点"), str::to_owned)
+    });
+    let setup = super::button_off(key, tr("配置模型供应商"), k, disabled, move |s| {
+        open_bot_providers(s, Some((&id, &run)));
+    });
+    Some(if let Some(name) = device {
+        row()
+            .center_y()
+            .flex_wrap()
+            .gap(6.0)
+            .min_w(0.0)
+            .child(setup)
+            .child(
+                text(name.clone())
+                    .label(name.clone())
+                    .help(name)
+                    .font(font(k, 12.0, 400.0))
+                    .color(k.c.text_muted)
+                    .max_w(130.0)
+                    .min_w(0.0)
+                    .truncate(),
+            )
+    } else {
+        setup
+    })
 }
 
 /// Plain `danger` notice without the Ask Kitty button: used for pure local form validation errors
@@ -418,6 +454,45 @@ mod tests {
     }
 
     #[test]
+    fn provider_recovery_respects_the_recorded_device_after_a_move() {
+        for (recorded, current, expected, label) in [
+            ("studio", None, Some("studio"), "Mac Studio".into()),
+            ("server", Some("studio"), None, tr("主服务器")),
+        ] {
+            let mut s = State {
+                ready: true,
+                selected: Some("helper".into()),
+                bots: vec![json!({"id":"helper","provider":"codex","computer":current})],
+                messages: vec![json!({
+                    "role":"assistant", "task_id":"moved", "failed":true,
+                    "run":{"provider":"claude","execution_node":recorded},
+                    "text":tr("执行设备上的 CLI 未通过身份验证，请在「模型供应商」检查该设备的登录状态")
+                })],
+                ..Default::default()
+            };
+            s.panel_cache.insert(
+                "/computers".into(),
+                json!({"computers":[{"id":null},{"id":"studio","name":"Mac Studio"}]}),
+            );
+            let mut rt = Runtime::new(s, failed_turn, (365.0, 450.0), Env::new(false, 1.0));
+            rt.frame(0.0);
+            let (x, y) = rt.find("open-models-error-moved").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+            assert_eq!(rt.state.providers_computer.as_deref(), expected);
+            assert_eq!(rt.state.edits["providers-open"].text, "claude");
+            assert_eq!(rt.state.bots[0]["computer"], json!(current));
+            assert!(rt.state.actions.iter().all(|a| !a.is_mutation()));
+            assert!(
+                rt.elements()
+                    .iter()
+                    .any(|e| e.label.as_deref().is_some_and(|v| v.contains(&label)))
+            );
+        }
+    }
+
+    #[test]
     fn offline_node_opens_access_without_moving_the_bot_or_replaying_the_turn() {
         let state = State {
             ready: true,
@@ -485,6 +560,9 @@ mod tests {
         )));
         assert!(provider_setup_error(&tr(
             "执行设备上的 CLI 未通过身份验证，请在「模型供应商」检查该设备的登录状态"
+        )));
+        assert!(provider_setup_error(&tr(
+            "无法确认这台 Mac 的 Codex 订阅登录。"
         )));
         assert!(!provider_setup_error(&tr(
             "模型的额度用完了或请求太频繁，过一会儿再试"

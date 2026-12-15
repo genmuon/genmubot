@@ -179,7 +179,7 @@ pub async fn computer_codex_auth_store(a: &App) -> Option<&'static str> {
 
 /// Probe through the same clean environment as the owner's scoped turn. In particular
 /// an inherited API-key override or a named default profile must not decide this check.
-fn machine_command(a: &App, binary: &str) -> Command {
+pub(crate) fn machine_command(a: &App, binary: &str) -> Command {
     let mut command = cli(a, binary);
     machine_cli_environment(&mut command, &a.profile.computer_cli());
     command
@@ -969,21 +969,6 @@ pub fn codex_config(a: &crate::App, profile: &Profile) -> std::io::Result<String
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
-#[cfg(not(windows))]
-fn codex_auth_available(a: &crate::App, profile: &Profile) -> bool {
-    let path = codex_profile(a, profile).join("auth.json");
-    #[cfg(unix)]
-    if a.hooks.execution().cli_home(a).is_some() {
-        // A sandbox writes its credential as 0600 under its own UID. The shared entry
-        // intentionally cannot read it, but may report that a Codex login was saved.
-        return crate::attachments::workspace_files::has_nonempty_bounded_regular_file(
-            &path,
-            CODEX_CONFIG_LIMIT,
-        );
-    }
-    path.exists()
-}
-
 #[cfg(all(test, unix))]
 #[test]
 fn worker_codex_files_accept_regular_data_and_reject_links_and_special_files() {
@@ -1171,9 +1156,16 @@ pub async fn signed_in(a: &App, provider: &str) -> Option<bool> {
         "claude" => claude_account(a).await.0,
         "cursor" => cursor_account(a).await.0,
         "codex" => {
-            #[cfg(not(windows))]
-            if a.hooks.execution().cli_home(a).is_some() {
-                return Some(codex_auth_available(a, &a.profile));
+            // A sandbox saves its own 0600 file. The shared entry can reject a missing
+            // or unsafe path, but only a status check in that sandbox can confirm login.
+            #[cfg(unix)]
+            if a.hooks.execution().cli_home(a).is_some_and(|home| {
+                !crate::attachments::workspace_files::has_nonempty_bounded_regular_file(
+                    &home.join(".codex/auth.json"),
+                    CODEX_CONFIG_LIMIT,
+                )
+            }) {
+                return Some(false);
             }
             // Desktop Codex can use an OS credential store without writing auth.json.
             #[cfg(windows)]

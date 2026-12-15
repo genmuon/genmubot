@@ -514,6 +514,9 @@ fn plain_cause(text: &str, vendor: bool, http_status: Option<u16>) -> String {
     } else if matches!(http_status, Some(401 | 403))
         || any(&[
             "authentication_failed",
+            "authentication_error",
+            "invalid_api_key",
+            "invalid x-api-key",
             "failed to authenticate",
             "not logged in",
             "401 unauthorized",
@@ -586,7 +589,10 @@ fn http_status_from_prefix(text: &str) -> Option<u16> {
     let text = text.trim_start();
     let status = ["unexpected status ", "API Error: ", "HTTP "]
         .into_iter()
-        .find_map(|prefix| text.strip_prefix(prefix))?
+        .find_map(|prefix| {
+            let (head, rest) = text.split_at_checked(prefix.len())?;
+            head.eq_ignore_ascii_case(prefix).then_some(rest)
+        })?
         .split(|ch: char| !ch.is_ascii_digit())
         .next()?;
     if status.len() != 3 {
@@ -628,20 +634,32 @@ fn failure_reason(entry: &Value, vendor: bool) -> (String, Option<u16>) {
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join(&t("；", &[]));
-    let error_message = envelope(error)
-        .map(|value| string(&value, "message").to_owned())
-        .unwrap_or_default();
+    // Providers can send an authentication type alongside an arbitrary response body.
+    // Match only known codes and keep explicit HTTP statuses authoritative.
+    let detail = envelope(error).unwrap_or_default();
+    let auth = ["type", "code"]
+        .into_iter()
+        .map(|key| string(&detail, key))
+        .find(|code| {
+            matches!(
+                *code,
+                "authentication_failed" | "authentication_error" | "invalid_api_key"
+            )
+        });
     let alternatives = [
         errors,
         error.as_str().unwrap_or("").to_owned(),
-        error_message,
+        string(&detail, "message").to_owned(),
         string(&value, "message").to_owned(),
         string(&value, "result").to_owned(),
     ];
-    let reason = alternatives
-        .iter()
-        .map(String::as_str)
-        .find(|text| !text.is_empty())
+    let reason = auth
+        .or_else(|| {
+            alternatives
+                .iter()
+                .map(String::as_str)
+                .find(|text| !text.is_empty())
+        })
         .unwrap_or("");
     let parsed_status = alternatives
         .iter()

@@ -1449,7 +1449,7 @@ fn installable(s: &State, provider: &Value) -> bool {
 }
 
 fn requires_confirmed_login(id: &str) -> bool {
-    matches!(id, "claude" | "cursor" | "antigravity")
+    matches!(id, "codex" | "claude" | "cursor" | "antigravity")
 }
 
 fn cli_job_failed(provider: &Value, job: Option<&Value>) -> bool {
@@ -1459,7 +1459,7 @@ fn cli_job_failed(provider: &Value, job: Option<&Value>) -> bool {
                 && provider["signed_in"] == true
                 && provider["id"]
                     .as_str()
-                    .is_some_and(|id| matches!(id, "claude" | "cursor")))
+                    .is_some_and(|id| matches!(id, "codex" | "claude" | "cursor")))
     })
 }
 

@@ -415,11 +415,22 @@ fn install_error(a: &App, provider: &str, job: &str, error: String) -> String {
     }
 }
 
-async fn signed_in(a: &App, provider: &str) -> Option<bool> {
-    providers::signed_in(a, provider).await
+/// A remote personal client can still use an ordinary CLI account. Only an owner
+/// connecting through the team node uses the computer's subscription profile.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LoginTarget {
+    Local,
+    Remote,
+    Machine,
 }
 
-async fn steps(a: &App, provider: &str, job: &str, install: bool) -> Result<(), String> {
+async fn steps(
+    a: &App,
+    provider: &str,
+    job: &str,
+    install: bool,
+    machine: bool,
+) -> Result<(), String> {
     if install && provider == "opencode" && a.hooks.policy().shared(a) {
         let mut command = providers::cli(a, "bash");
         command.args([
@@ -501,7 +512,8 @@ mv -f -- "$binary" "$dir/opencode"
     }
     // Installing can finish with an already usable CLI. An explicit Antigravity login
     // must authenticate even if a different credential already makes its models available.
-    if (install || provider != "antigravity") && signed_in(a, provider).await == Some(true) {
+    let signed_in = || providers::setup_signed_in(a, provider, machine);
+    if (install || provider != "antigravity") && signed_in().await == Some(true) {
         return Ok(());
     }
     a.cli.with(provider, job, |j| {
@@ -522,7 +534,11 @@ mv -f -- "$binary" "$dir/opencode"
     #[cfg(not(windows))]
     let command = {
         let (binary, args) = sign_in_command(provider).ok_or("Unknown provider")?;
-        let mut command = providers::cli(a, binary);
+        let mut command = if machine {
+            providers::machine_command(a, binary)
+        } else {
+            providers::cli(a, binary)
+        };
         command
             .args(args)
             .stdin(Stdio::piped())
@@ -552,7 +568,7 @@ mv -f -- "$binary" "$dir/opencode"
         exchange(login, rx, Duration::from_secs(35)).await
     };
     let early = if matches!(provider, "claude" | "codex" | "cursor") {
-        signed_in_early(login, || signed_in(a, provider), Duration::from_secs(2)).await
+        signed_in_early(login, signed_in, Duration::from_secs(2)).await
     } else {
         login.await.map(|()| false)
     }
@@ -572,7 +588,7 @@ mv -f -- "$binary" "$dir/opencode"
         });
         a.sync.bump_boot();
         confirm_sign_in(
-            || signed_in(a, provider),
+            signed_in,
             Duration::from_secs(35),
             Duration::from_millis(400),
         )
@@ -580,8 +596,9 @@ mv -f -- "$binary" "$dir/opencode"
     }
     Ok(())
 }
-async fn set_up(a: App, provider: String, job: String, install: bool) {
-    let outcome = steps(&a, &provider, &job, install).await;
+async fn set_up(a: App, provider: String, job: String, install: bool, target: LoginTarget) {
+    let machine = target == LoginTarget::Machine && runner::machine_provider(&provider);
+    let outcome = steps(&a, &provider, &job, install, machine).await;
     settle(&a, &provider, &job, outcome);
 }
 fn clear_provider_state(a: &App, provider: &str) {
@@ -722,7 +739,7 @@ fn antigravity_windows_release(manifest: &Value) -> Option<(Vec<u64>, String, St
     Some((version, url.to_string(), sha512.to_ascii_lowercase()))
 }
 
-pub fn start(a: &App, provider: &str, install: bool, remote: bool) -> ApiResult {
+pub fn start(a: &App, provider: &str, install: bool, target: LoginTarget) -> ApiResult {
     if !runner::enabled(provider) {
         return Err(bad(runner::UNAVAILABLE));
     }
@@ -734,10 +751,16 @@ pub fn start(a: &App, provider: &str, install: bool, remote: bool) -> ApiResult 
     let job = a.cli.begin(provider, stage)?;
     a.cli
         .with(provider, &job, |j| {
-            j.codex_browser = cfg!(windows) && provider == "codex" && !remote;
+            j.codex_browser = cfg!(windows) && provider == "codex" && target == LoginTarget::Local;
             j.abort = Some(
-                tokio::spawn(set_up(a.clone(), provider.to_owned(), job.clone(), install))
-                    .abort_handle(),
+                tokio::spawn(set_up(
+                    a.clone(),
+                    provider.to_owned(),
+                    job.clone(),
+                    install,
+                    target,
+                ))
+                .abort_handle(),
             );
         })
         .ok_or_else(|| conflict("这个请求已经结束"))?;
@@ -745,7 +768,7 @@ pub fn start(a: &App, provider: &str, install: bool, remote: bool) -> ApiResult 
     Ok(Json(json!({ "job": job })))
 }
 
-pub fn install_now(a: &App, id: &str, remote: bool) -> ApiResult {
+pub fn install_now(a: &App, id: &str, target: LoginTarget) -> ApiResult {
     if !runner::enabled(id) {
         return Err(bad(runner::UNAVAILABLE));
     }
@@ -755,14 +778,10 @@ pub fn install_now(a: &App, id: &str, remote: bool) -> ApiResult {
     if installed(a, id) {
         return Err(conflict("这个 CLI 已经装好了"));
     }
-    start(a, id, true, remote)
+    start(a, id, true, target)
 }
 
-pub async fn install(State(a): State<App>, Path(id): Path<String>, remote: bool) -> ApiResult {
-    install_now(&a, &id, remote)
-}
-
-pub fn sign_in_now(a: &App, id: &str, remote: bool) -> ApiResult {
+pub fn sign_in_now(a: &App, id: &str, target: LoginTarget) -> ApiResult {
     if !runner::enabled(id) {
         return Err(bad(runner::UNAVAILABLE));
     }
@@ -772,11 +791,7 @@ pub fn sign_in_now(a: &App, id: &str, remote: bool) -> ApiResult {
     if !installed(a, id) {
         return Err(conflict("请先安装这个 CLI"));
     }
-    start(a, id, false, remote)
-}
-
-pub async fn sign_in(State(a): State<App>, Path(id): Path<String>, remote: bool) -> ApiResult {
-    sign_in_now(&a, &id, remote)
+    start(a, id, false, target)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

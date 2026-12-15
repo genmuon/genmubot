@@ -1256,6 +1256,43 @@ async fn antigravity_always_acquires_exclusive_project_write_lock_across_all_80_
 }
 
 #[test]
+fn isolated_machine_backups_choose_the_subscription_model_on_the_node() {
+    let (a, _d) = with_bot();
+    let c = a.db();
+    c.execute(
+        "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','b','reply','running','t')",
+        [],
+    ).unwrap();
+    for cli in ["antigravity", "codex", "claude"] {
+        c.execute(
+            "INSERT INTO computer_provider_choices(computer,id,preferred) VALUES('studio',?1,'old')",
+            [cli],
+        ).unwrap();
+        for isolated in [true, false] {
+            let targets = backup_run(
+                &a,
+                &c,
+                "b",
+                "t",
+                "opencode",
+                None,
+                "reply",
+                &bot_workbench::RunPlan::default(),
+                false,
+                Some(("studio", isolated)),
+                vec![cli.to_owned()],
+            );
+            assert_eq!(targets.len(), 1);
+            assert_eq!(
+                targets[0].choice.model.as_deref(),
+                (!isolated).then_some("old"),
+                "{cli}, isolated={isolated}"
+            );
+        }
+    }
+}
+
+#[test]
 fn backup_run_resolves_vendor_targets_skips_self_and_carries_to_vendor_and_reason() {
     let (mut a, _d) = with_bot();
     a.catalog_override = Some(json!([

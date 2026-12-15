@@ -974,6 +974,38 @@ fn a_run_cut_off_by_a_restart_says_so_and_can_be_retried() {
 }
 
 #[test]
+fn a_failed_reply_remembers_its_execution_node_through_model_fallback() {
+    for node in ["server", "studio"] {
+        let rows = bubbles(
+            &[
+                prompt(1, "t", "translate"),
+                event(
+                    2,
+                    "t",
+                    "running",
+                    json!({
+                        "provider":"codex", "execution_node":node, "execution_owner":"private-owner"
+                    }),
+                ),
+                event(3, "t", "fallback", json!({"from":"codex","to":"claude"})),
+                output(4, "t", json!({"type":"error","message":"401 Unauthorized"})),
+                event(
+                    5,
+                    "t",
+                    "failed",
+                    json!({"message":"CLI exited unsuccessfully"}),
+                ),
+            ],
+            &[],
+        );
+        let row = rows.iter().find(|row| row["failed"] == true).unwrap();
+        assert_eq!(row["run"]["provider"], "claude");
+        assert_eq!(row["run"]["execution_node"], node);
+        assert!(!row.to_string().contains("private-owner"));
+    }
+}
+
+#[test]
 fn failures_stay_on_their_turn_and_only_the_latest_can_be_retried() {
     let rows = dialogue(&[
         json!({"id":1,"task_id":"old","kind":"user_message","content":"旧请求"}),
@@ -2124,7 +2156,7 @@ fn the_queue_place_is_the_newest_queued_event_until_the_run_starts() {
 }
 
 #[test]
-fn a_rejected_or_missing_model_sign_in_says_to_sign_in_again() {
+fn cli_authentication_errors_point_to_the_device_without_printing_the_response() {
     let expired = t(
         "执行设备上的 CLI 未通过身份验证，请在「模型供应商」检查该设备的登录状态",
         &[],
@@ -2133,6 +2165,9 @@ fn a_rejected_or_missing_model_sign_in_says_to_sign_in_again() {
         // Codex's last word after its reconnects, as the owner saw it.
         json!({"type":"error","message":"unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, url: https://api.openai.com/v1/responses"}),
         json!({"type":"error","message":"Missing bearer token"}),
+        json!({"type":"error","error":{"type":"authentication_error","message":"fixture-private-body"}}),
+        json!({"type":"error","error":{"code":"invalid_api_key","message":"fixture-private-body"}}),
+        json!({"type":"error","error":"authentication_error: fixture-private-body"}),
     ] {
         let records = [
             output(1, "t", reason),
@@ -2146,6 +2181,7 @@ fn a_rejected_or_missing_model_sign_in_says_to_sign_in_again() {
         let records = records.iter().collect::<Vec<_>>();
         let reasons = web_rules::ending(&records).unwrap().reasons;
         assert!(reasons.contains(&expired), "{reasons:?}");
+        assert!(!reasons.join(" ").contains("fixture-private-body"));
     }
 }
 
@@ -2153,7 +2189,11 @@ fn a_rejected_or_missing_model_sign_in_says_to_sign_in_again() {
 fn cli_access_denial_takes_precedence_over_a_generic_authentication_error() {
     for provider in ["codex", "claude"] {
         for kind in ["stderr", "output"] {
-            let denial = "API Error: 403: not logged in fixture-private-body";
+            let denial = if provider == "codex" {
+                "unexpected status 403 Forbidden: fixture-private-body"
+            } else {
+                "API error: 403: not logged in fixture-private-body"
+            };
             let entries = [
                 event(1, "t", "running", json!({"provider":provider})),
                 output(
