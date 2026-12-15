@@ -1424,8 +1424,7 @@ mod win {
     use windows_sys::Win32::{
         Foundation::{HWND, LPARAM, POINT},
         Graphics::Gdi::{
-            CombineRgn, CreatePolygonRgn, CreateRectRgn, DeleteObject, RGN_OR, SetWindowRgn,
-            WINDING,
+            CombineRgn, CreatePolygonRgn, CreateRectRgn, DeleteObject, RGN_OR, WINDING,
         },
         System::Threading::GetCurrentProcessId,
         UI::{
@@ -1591,12 +1590,8 @@ mod win {
                     DeleteObject(strip);
                 }
             }
-            if SetWindowRgn(hwnd, region, 1) == 0 {
-                DeleteObject(region);
-                return false;
-            }
+            crate::desktop::windows_chrome::set_region(hwnd, region)
         }
-        true
     }
 }
 

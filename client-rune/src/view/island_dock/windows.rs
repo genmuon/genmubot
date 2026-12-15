@@ -382,6 +382,12 @@ fn window_options(mode: Mode, preview: bool) -> rune::WindowOptions {
         options.min_size((280.0, 240.0))
     } else {
         options
+            // Clip AppKit's material layer as well as Rune's transparent content.
+            .macos(|m| {
+                m.corner_radius(ISLAND / 2.0)
+                    .corner_curve_circular()
+                    .shadow(false)
+            })
             .resizable(false)
             .min_size(mode.size())
             .max_size(mode.size())
@@ -422,6 +428,10 @@ fn create(
         });
     if entry.mode == Mode::Full {
         spec = spec.compositor(crate::liquid::Liquid::default());
+    }
+    #[cfg(windows)]
+    if entry.compact() {
+        spec = spec.on_created(|w| crate::desktop::windows_chrome::round_widget(&w));
     }
     if preview || s.island_dock.restore_pending {
         spec = spec.open_inactive();
@@ -509,6 +519,13 @@ fn placed(s: &mut State, p: WindowPlacement, tx: &mut Tx) -> bool {
         if entry.compact() {
             if frame.validated().is_none() {
                 return false;
+            }
+            // A monitor change may resize a fixed logical window. Ordinary moves keep its region.
+            #[cfg(windows)]
+            if entry.compact.is_none_or(|old| old.size != frame.size)
+                && let Some(handle) = &entry.handle
+            {
+                crate::desktop::windows_chrome::round_widget(handle);
             }
             entry.compact = Some(frame);
         } else {
