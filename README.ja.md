@@ -6,7 +6,7 @@
 
 **オープンソースのマルチエンジン AI Bot ワークベンチ — Rust & [Rune](https://github.com/anomalyco/rune) 製ネイティブ、ローカルファースト、いつでも手元に**
 
-[公式サイト](https://genmubot.com) · [ダウンロード](https://github.com/genmuon/genmubot/releases/latest) · [English](README.md) · [简体中文](README.zh-CN.md) · [アーキテクチャ](docs/open-core-architecture.md) · [ウィジェット](docs/widgets.md) · [コネクタ](docs/connectors.md) · [コントリビュート](CONTRIBUTING.md) · [セキュリティ](SECURITY.md)
+[公式サイト](https://genmubot.com) · [ダウンロード](https://github.com/genmuon/genmubot/releases/latest) · [クイックスタート](#クイックスタート) · [ドキュメント](#ドキュメント) · [ディスカッション](https://github.com/genmuon/genmubot/discussions) · [コントリビュート](CONTRIBUTING.md) · [English](README.md) · [简体中文](README.zh-CN.md)
 
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](LICENSE)
 [![Built with Rune](https://img.shields.io/badge/UI-Rune%20(Rust)-orange.svg)](https://github.com/anomalyco/rune)
@@ -36,31 +36,76 @@ Genmubot は、すでにお持ちの AI サブスクリプションと API キ�
 
 インストールせずに使う場合、Windows では `Genmubot-Personal-windows-x64.zip` をすべて展開して `GenmubotRune.exe` を開きます。Linux では `Genmubot-Personal-linux-x64.tar.gz` または `Genmubot-Personal-linux-arm64.tar.gz` を展開し、そのフォルダーで `./GenmubotRune` を実行します。同じ場所にある `bin` フォルダーも必要です。
 
-ダウンロードしたファイルの SHA-256 を同じリリースの `SHA256SUMS` と照合してください。macOS 版はアドホック署名のみで Apple の公証を受けていません。Windows 版と Linux 版は未署名です。OS が警告を表示したり、起動をブロックしたりすることがあります。
+ダウンロードしたファイルの SHA-256 を同じリリースの `SHA256SUMS` と照合してください。macOS 版はアドホック署名のみで Apple の公証を受けていません。Windows 版と Linux 版は未署名です。OS が警告を表示したり、起動をブロックしたりすることがあります：
+
+- **macOS**：開けないと表示された場合は、「システム設定 → プライバシーとセキュリティ」で Genmubot Personal の横にある「このまま開く」をクリックします。
+- **Windows**：SmartScreen が表示された場合は、「詳細情報」をクリックしてから「実行」をクリックします。
 
 ほかのエディションは先に終了してください。既定では `~/.genmubot-rune` とポート 4438 を共有します。データを分けるには、`--rune-home` に別のフォルダーの絶対パス、`--rune-port` に未使用のポートを指定します。
+
+## クイックスタート
+
+1. **Genmubot Personal を開きます。** ローカルサーバーも自動で起動します。登録は不要です。
+2. **モデルプロバイダを選びます。** お持ちの Claude、ChatGPT、Grok Build、Google のサブスクリプションを公式 CLI のログインで使うか、API キーを入力するか、OpenCode の無料モデルから始められます。あとから「設定 → モデルプロバイダ」で変更できます。
+3. **メイン Bot（星マークの Bot）と話します。** 例：「チェックと期限を付けられる毎日の ToDo ウィジェットを作って」
+4. **Bot を増やします。** 「新規 → 新しい Bot を作成」で、用途ごとに 1 つずつ作れます。ほかの AI での文脈を引き継ぐには「他の AI から移行」を選びます。
+
+コードを書くなら、「設定 → 一般」で**開発者モード**をオンにすると、GitHub ウィジェット、PR カード、コードとターミナルのペインが使えます。
 
 ## 画面で見る
 
 <table>
   <tr>
-    <td width="33%" align="center">
+    <td width="50%" align="center">
       <img src="docs/assets/readme/card-widgets-en.webp" alt="サンドボックス化された QuickJS ネイティブウィジェットと、内蔵の IMAP/POP3 メールクライアント" width="100%" />
     </td>
-    <td width="33%" align="center">
+    <td width="50%" align="center">
+      <img src="docs/assets/readme/card-island-en.webp" alt="ダイナミックアイランド：画面上部で選択肢を選び、承認できる" width="100%" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
       <img src="docs/assets/readme/card-space-en.webp" alt="人と Bot が CRDT で共同編集するドキュメントと表" width="100%" />
     </td>
-    <td width="33%" align="center">
+    <td width="50%" align="center">
       <img src="docs/assets/readme/card-connectors-en.webp" alt="コネクタ、MCP、他の AI からの移行" width="100%" />
     </td>
   </tr>
 </table>
+
+<details>
+<summary><b>その他のスクリーンショット</b>：Bot のアバター、開発者モード、使用量</summary>
+<br />
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/assets/readme/shot-avatars-en.webp" alt="帽子、スタイル、体と顔の色を選べる Bot のアバター選択画面" width="100%" /><br />
+      <sub>Bot ごとに見た目を変えられます</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/assets/readme/shot-context-en.webp" alt="チャットの右側に、コンテキストの使用量を示すパネル" width="100%" /><br />
+      <sub>コンテキストの内訳がわかります</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/assets/readme/shot-pr-card-en.webp" alt="議論、変更ファイル、チェックのタブと「Bot に任せる」ボタンがあるアプリ内の PR カード" width="100%" /><br />
+      <sub>アプリ内で PR を確認し、Bot に任せられます（開発者モード）</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/assets/readme/shot-usage-en.webp" alt="Codex と Claude の残り枠と日ごとの費用を示す使用量ページ" width="100%" /><br />
+      <sub>残りの利用枠、モデル別・日別の費用</sub>
+    </td>
+  </tr>
+</table>
+</details>
 
 ## 主な機能
 
 - **Rust & [Rune](https://github.com/anomalyco/rune) ネイティブデスクトップ UI（`client-rune/`）** — [Rune](https://github.com/anomalyco/rune) で構築した GPU アクセラレーション対応の macOS / Windows / Linux ネイティブクライアント。Electron の肥大化がなく、リキッドガラス描画とスプリングアニメーションを低メモリで動かします。（macOS / Windows では HTML メールやドキュメントのプレビュー時のみ OS 標準の WebView をオンデマンドで使用します。Linux では外部アプリで開きます。）
 - **マルチエンジンの Bot ワークベンチ** — Codex、Claude Code、OpenCode、Antigravity、Grok Build、または内蔵の HTTP API 直結ブリッジ（OpenAI、Anthropic、Google Gemini）で、長く動く Bot を実行します。セッションの再開、実行中の軌道修正、Bot ごとの専用ワークスペース、永続する `MEMORY.md`、`skills/`、定期タスク、全体検索に対応しています。
 - **Bot の権限と承認** — ローカルファーストの個人用ワークベンチとして、Bot ごとにアクセス段階（`読み取り専用` / `ワークスペース` / `フルアクセス`）を設定できます（macOS / Linux で新規作成した自分の Bot は既定でフルアクセス、ストアから導入した Bot はコネクタなしのワークスペースで開始します）。Bot サイドバーの「あなた待ち」に質問と承認依頼がまとまります。質問を選ぶと、元の会話で回答できます。SSH によるデプロイ、メール送信、パソコンの操作、取り消しが難しい GitHub への書き込みはメインウィンドウで内容を確認します。詳しくは [docs/security.md](docs/security.md) を参照してください。
+- **ダイナミックアイランドとデスクトップウィジェット** — Bot 一覧や各ウィジェットをメインウィンドウからデスクトップへドラッグし、丸いアイコンやダイナミックアイランドに縮められます。Bot の作業が終わったとき、失敗したとき、あなたの対応が必要なときはアイランドが開き、使っているアプリから離れずに選択肢を選んだり承認したりできます。
 - **他の AI からの移行** — ChatGPT、Claude、Gemini、DeepSeek、ローカルの CLI ツールから、「新しい Bot を作成 → 他の AI から移行」で移行できます。
   1. **記憶を貼る**（どの AI からでも文脈を要約させるエクスポート用プロンプトを、ワンクリックでコピー）
   2. **ファイルを読み込む**（ChatGPT と Claude の公式 `.zip` / `conversations.json` / `memories.json`、`CLAUDE.md`、`AGENTS.md`、`.cursorrules`、オープンな移行用 JSON）
@@ -71,6 +116,9 @@ Genmubot は、すでにお持ちの AI サブスクリプションと API キ�
 - **内蔵メールクライアント** — IMAP、SMTP、**POP3**、Gmail / Microsoft の OAuth にネイティブ対応しています。
 - **個人用メッセージチャンネル** — Telegram、Discord、Slack から Bot と話せます。公開ポートを開ける必要はありません。
 - **ローカルのパソコン操作と仮想ブラウザ** — 承認した Bot に、アプリごとの同意のもとでローカルのデスクトップアプリやサンドボックス化されたブラウザを見て操作させられます。
+- **開発者モード** — 「設定 → 一般」でオンにすると、コーディング用の画面になります。会話ごとのリポジトリ、ブランチ、PR がひと目でわかり、コードとターミナルのペイン、すべての Bot の PR が並ぶ GitHub ウィジェット、議論・変更ファイル・チェックのタブがあるアプリ内 PR カードを使えます。PR はどの Bot にも任せられます。
+- **使用量がひと目でわかる** — 画面の端のサイド使用量バーに、Claude Code や Codex などのサブスクリプションの残り枠を表示します。使用量ページではトークンと費用をモデル別・日別・Bot 別に分け、API の実費とサブスクリプションの換算額を区別します。
+- **自分好みの見た目** — Bot ごとにアバターを変えられます（27 種類の帽子や衣装、色、プレーン・ガラス・ふわふわ・ミーム・ポートレートのスタイル）。アプリ全体のテーマは、流れるガラス、単色、やわらかいクレイから選べ、ライトとダークに対応します。
 - **無料の Bot ストア** — 「ストア › アシスタント」で Bot を無料で公開し、インストールできます。パッケージに入るのは Bot の指示、スキル、定期タスク、ウィジェットだけで、オーナーの認証情報や CLI の設定は入りません。インストール前に署名を検証します。ソースからビルドした場合は自分のマシン上のローカルストアを使います。共有のストアを使うには `GENMUBOT_MARKET_URL` を設定してください。
 
 ## オープンコアのエディション
@@ -136,18 +184,27 @@ CI が実行するフォーマット、lint、テストのコマンドは [CONTR
 
 ## ドキュメント
 
-- [オープンコアのアーキテクチャ](docs/open-core-architecture.md)
-- [Bot ワークベンチ](docs/bot-workbench.md) · [ランナー](docs/runners.md)
-- [他の AI からの移行とローカル CLI の履歴](docs/history.md)
-- [スペース（ドキュメントと表）](docs/space.md) · [添付ファイル](docs/attachments.md)
-- [ウィジェット](docs/widgets.md) · [ウィジェットのサンプル](examples/widgets/README.md)
-- [コネクタ](docs/connectors.md) · [MCP ブリッジ](docs/mcp.md)
-- [パソコン操作](docs/computer-use.md) · [セキュリティ](docs/security.md) · [API](docs/api.md)
+*以下のドキュメントは英語です。アプリの画面は 15 言語に対応しています（`shared/locales/`）。*
+
+**Genmubot を使う**
+- [Bot](docs/bot-workbench.md) · [ランナー（Codex、Claude Code など）](docs/runners.md) · [他の AI からの移行とローカル CLI の履歴](docs/history.md)
+- [スペース（ドキュメント、表、ファイル）](docs/space.md) · [添付ファイル](docs/attachments.md) · [ストア](docs/market.md)
+- [コネクタ](docs/connectors.md) · [パソコン操作](docs/computer-use.md) · [セキュリティモデル](docs/security.md)
+
+**Genmubot の上で作る**
+- [ウィジェット](docs/widgets.md) · [ウィジェットのサンプル](examples/widgets/README.md) · [MCP ブリッジ](docs/mcp.md) · [API](docs/api.md)
+
+**Genmubot の開発に参加する**
+- [オープンコアのアーキテクチャ](docs/open-core-architecture.md) · [製品用語（画面の言葉づかい）](docs/product-terms.md) · [モーション](docs/motion.md) · [修正済みバグの不変条件](docs/properties.md)
 
 ## コントリビュート、セキュリティ、ライセンス
 
-- **コントリビュート**：新しいコネクタ、ウィジェットのサンプル、AI 移行用パーサー、バグ修正、翻訳の PR を歓迎します。[CONTRIBUTING.md](CONTRIBUTING.md) をお読みください（CLA の説明を含みます）。
+- **コントリビュート**：新しいコネクタ、ウィジェットのサンプル、AI 移行用パーサー、バグ修正、翻訳の PR を歓迎します。[CONTRIBUTING.md](CONTRIBUTING.md) をお読みください（CLA の説明を含みます）。使い方の質問やアイデアは[ディスカッション](https://github.com/genmuon/genmubot/discussions)へどうぞ。
 - **セキュリティ**：脆弱性は [SECURITY.md](SECURITY.md) に従って非公開で報告してください。
 - **ライセンス**：Copyright © 2026 GenmuTechnology Co., Ltd.。GNU Affero General Public License v3.0 で公開しています（[LICENSE](LICENSE)）。
 - **行動規範**：参加するすべての人は [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) に従います。
 - **商標**：「Genmubot」とそのロゴは商標です。[TRADEMARKS.md](TRADEMARKS.md) を参照してください。
+
+## 謝辞
+
+Genmubot はオープンソースコミュニティの成果の上に成り立っています。特に、ネイティブ UI の [Rune](https://github.com/anomalyco/rune) とそのチーム、リアルタイム共同編集の [y-crdt / yrs](https://github.com/y-crdt/y-crdt)、ウィジェットのサンドボックスを支える [QuickJS](https://bellard.org/quickjs/)（[rquickjs](https://github.com/DelSkayn/rquickjs) 経由）に感謝します。同梱しているサードパーティのデータや素材は、それぞれの場所に出典を記載しています（例：[モデルプロバイダのロゴ](client-rune/assets/provider-logos/README.md)、[絵文字データ](shared/emoji/README.md)）。
