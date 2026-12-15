@@ -915,7 +915,10 @@ impl ClaudeInput {
             tokio::select! {
                 line = output.read(buf) => return line.map_err(|_|"CLI output read failed".to_owned()),
                 input = self.updates.next(), if self.ready && self.stdin.is_some() => {
-                    self.send(&input.receipt,input.text).await?;
+                    if self.send(&input.receipt, input.text).await.is_err() {
+                        self.stdin = None;
+                        self.updates.finish(false).await;
+                    }
                 }
             }
         }
@@ -1409,6 +1412,94 @@ async fn a_native_command_denial_explains_the_reason_even_if_the_turn_finishes()
         Some(SANDBOX_UNAVAILABLE)
     );
     assert_eq!(rejection("HTTP 403 from the model provider"), None);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn closed_stdin_declines_follow_up_and_drains_final_result() {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let (lease, mut calls) = crate::tool_proxy::tests::live_input().await;
+    let mut child = tokio::process::Command::new("python3")
+        .args([
+            "-u",
+            "-c",
+            "import os, sys; sys.stdin.readline(); os.close(0); print('closed', flush=True)",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut child_stdout = BufReader::new(child.stdout.take().unwrap());
+    let input = ClaudeInput::new(
+        lease.config().clone(),
+        child.stdin.take().unwrap(),
+        "first".into(),
+    );
+    let (mut out_writer, out_reader) = tokio::io::duplex(4096);
+    let (tx, mut events) = mpsc::channel(16);
+    let pump_task = tokio::spawn(pump_noting(
+        out_reader,
+        "output",
+        tx,
+        "claude".into(),
+        vec![],
+        None,
+        None,
+        Some(input),
+    ));
+
+    // Wait until the child has read the initial prompt and closed stdin.
+    let mut marker = String::new();
+    child_stdout.read_line(&mut marker).await.unwrap();
+    assert_eq!(marker.trim(), "closed");
+    let _ = child.wait().await;
+
+    // Signal init so ClaudeInput polls for the follow-up against the closed stdin pipe.
+    let init = json!({"type":"system","subtype":"init","session_id":"s"});
+    out_writer
+        .write_all(format!("{init}\n").as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), calls.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        json!({"wait":true})
+    );
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), calls.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        json!({"declined":"674f1c80-e5d2-4331-88f9-bfc23a1d6cf8"})
+    );
+
+    // Emit the final result after the failed follow-up write and close stdout.
+    let result = json!({"type":"result","subtype":"success","result":"final answer"});
+    out_writer
+        .write_all(format!("{result}\n").as_bytes())
+        .await
+        .unwrap();
+    drop(out_writer);
+
+    let summary = tokio::time::timeout(std::time::Duration::from_secs(5), pump_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(summary.terminal_success);
+    let mut results = Vec::new();
+    while let Some((_, event)) = events.recv().await {
+        if event["type"] == "result" {
+            results.push(event["result"].clone());
+        }
+    }
+    assert_eq!(results, vec![json!("final answer")]);
 }
 
 #[cfg(test)]
