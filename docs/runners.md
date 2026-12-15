@@ -128,6 +128,34 @@ every active turn.
 
 A session ID comes only from the run's own output and must look like one. The next message resumes it: Codex through the app server's `thread/resume` (the runner still writes `exec resume ID` with Codex options before it, and the bridge translates), `claude --resume ID`, `agent --resume ID`, `agy --conversation ID`, `opencode run --session ID`. If there is nothing to resume, recent turns are handed over as background; see [bots](bot-workbench.md).
 
+The built-in OpenAI, Anthropic and Gemini runners save each complete tool batch in the existing session file before reporting its results. The next turn may use that checkpoint when the engine, vendor, execution scope and history still match. Runs with unsaved batches, ephemeral credentials or unsupported attachments can fall back to the visible handover. A handover can carry the latest reported checklist and up to 12 recent action IDs and statuses. Treat a checklist as a hint and verify effects before continuing.
+
+On an explicit retry, the connector ledger also checks earlier attempts by the same author in that conversation. Matching completed, pending or uncertain actions return their existing acknowledgements. This never grants new approval. A fresh request is independent. Arbitrary shell commands and external effects that happened before a receipt was recorded can still need manual verification.
+
+The direct runners ask for a revised approach after three identical observations of a single round or a two-round cycle. They stop on the fifth with `error_no_progress`. A changed result breaks the repetition. Successful mutations and explicit waits are excluded. The external CLIs control their own tool loops.
+
+## Checking task outcomes
+
+Expand a tool in developer mode to see its duration and the associated model request, when available. The existing `GET /api/bots/{id}/turns/{task}/steps` response includes `plan`, `steps` and `model_calls`. A step's `model_call_id` refers to one request, even when it launched multiple tools. Sum estimates over requests once. Retries count additional transport attempts within that request. The usage report remains authoritative for recorded totals. Older events and external CLIs may lack timing, pricing or usage.
+
+Run the real engine and workspace tools against repeatable local model responses and a simulated delivery service. No model account is required.
+
+```sh
+cargo build --locked --manifest-path server/Cargo.toml --bin genmubot
+python3 scripts/eval-runtime.py target/debug/genmubot --require-trace --runs 3 --output results.json
+python3 scripts/test-eval-runtime.py
+```
+
+The report separates control cases from task completion and recovery rates. It includes wall-clock time, error counts, retries and usage. Loopback token counts come from fixed test responses and have no billable cost. CI runs one pass of every protocol. Use the same script, machine and build profile to compare revisions.
+
+For real tasks, save one JSON object per line next to the artifacts. Supply a trusted expected SHA-256 for every required file, the final task status, elapsed milliseconds and a copy of the step trace. Set `recovery` for a task that included a fault. The example expects an empty file named `done.txt`.
+
+```json
+{"status":"completed","latency_ms":530,"recovery":true,"expected_sha256":{"done.txt":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},"trace":{"steps":[{"status":"done"}],"model_calls":[{"retries":1,"usage":{"tokens":42,"cost":0.001}}]}}
+```
+
+Run `python3 scripts/eval-runtime.py --records tasks.jsonl --output results.json`. The grader runs offline and returns a nonzero exit code on a mismatch. The output excludes artifact contents, prompts and raw traces. Missing prices or incomplete usage leave the corresponding total unknown. Keep the input records private.
+
 ## Ending a run
 
 A task succeeds only with exit code zero, a successful terminal event and persisted output. Output batches are transactional; a failed batch stops the provider and fails the task. The final state and its event commit together. If even that state cannot be saved, work pauses and the API reports a storage error until storage is repaired and Genmubot restarted. Malformed or interrupted streams fail. A run stops at 30 minutes. Saved output is capped at 64 KiB a line, 10,000 events and 4 MiB a stream.

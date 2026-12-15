@@ -1734,6 +1734,34 @@ async fn a_resume_that_died_starts_over_from_the_history() {
     assert!(run.handoff.unwrap().contains("question one"));
 }
 #[test]
+fn a_crash_cannot_resume_past_an_unsaved_batch() {
+    let (a, _d) = fixture();
+    let mut c = a.db();
+    let id = saved_task(&a, &mut c, "crash", "job", "interrupted");
+    event(
+        &c,
+        &id,
+        "output",
+        json!({"type":"system","subtype":"init","session_id":"earlier"}),
+    )
+    .unwrap();
+    let next = saved_task(&a, &mut c, "next", "continue", "queued");
+    let bot = bot(&a, &c, "b").unwrap();
+    for saved in [false, true, false] {
+        event(
+            &c,
+            &id,
+            "output",
+            json!({"type":"user","checkpoint_saved":saved,"message":{"content":[]}}),
+        )
+        .unwrap();
+        let run = plan_run(&c, &bot, &next).unwrap();
+        assert_eq!(run.resume_id.as_deref(), saved.then_some("earlier"));
+        assert_eq!(run.handoff.is_none(), saved);
+    }
+}
+
+#[test]
 fn a_failed_checkpoint_overrides_init_and_cannot_skip_a_saved_turn() {
     for (status, failed) in [("completed", false), ("failed", true)] {
         let (a, _d) = fixture();
@@ -1994,6 +2022,63 @@ fn handoff_keeps_the_newest_turns_within_budget() {
     assert!(text.find("q20").unwrap() < text.find("q27").unwrap());
     assert_eq!(clip("中文字符", 4), "中…");
 }
+#[test]
+fn retry_recovers_only_the_last_valid_plan_and_action_status_for_its_author() {
+    let (a, _d) = fixture();
+    let mut c = a.db();
+    let old = saved_task(&a, &mut c, "one", "stale prompt", "interrupted");
+    let next = saved_task(&a, &mut c, "two", "continue", "queued");
+    event(&c,&old,"output",json!({"type":"item.updated","item":{"type":"todo_list","items":[{"text":"obsolete","completed":false}]}})).unwrap();
+    let updated = json!({"steps":[{"text":"sent","status":"completed","debug":"hidden"},{"text":"check inbox","status":"in_progress"},{"text":"report","status":"pending"}]});
+    event(&c,&old,"output",json!({"type":"item.completed","item":{"type":"mcp_tool_call","tool":"task_plan","arguments":updated.to_string()}})).unwrap();
+    event(&c,&old,"output",json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"task_plan","input":{"steps":[{"text":"invalid"}]}}]}})).unwrap();
+    c.execute("INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,result,expires_at) VALUES('sent-id','b',?1,'mail','{}','hash','executed','hidden-result',123)",[&old]).unwrap();
+    let check = |s: &str| {
+        for expected in [
+            "sent-id",
+            "executed",
+            "completed",
+            "check inbox",
+            "report",
+            "\"next_index\":1",
+        ] {
+            assert!(s.contains(expected), "{s}");
+        }
+        for hidden in ["hidden", "obsolete", "invalid"] {
+            assert!(!s.contains(hidden), "{s}");
+        }
+    };
+    check(&handoff(&c, "b", &next).unwrap().unwrap());
+    messages::retried(&c, "b", "", &old).unwrap();
+    c.execute(
+        "UPDATE bot_messages SET payload=json_set(payload,'$.retry_of',?2) WHERE task_id=?1",
+        params![next, old],
+    )
+    .unwrap();
+    let recovered = handoff(&c, "b", &next).unwrap().unwrap();
+    assert!(!recovered.contains("stale prompt"));
+    check(&recovered);
+    c.execute("UPDATE tasks SET status='failed' WHERE id=?1", [&next])
+        .unwrap();
+    c.execute("INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,expires_at) VALUES('after-retry','b',?1,'mail','{}','other','unknown',123)",[&next]).unwrap();
+    messages::retried(&c, "b", "", &next).unwrap();
+    let third = saved_task(&a, &mut c, "three", "retry", "queued");
+    c.execute(
+        "UPDATE bot_messages SET payload=json_set(payload,'$.retry_of',?2) WHERE task_id=?1",
+        params![third, next],
+    )
+    .unwrap();
+    let combined = handoff(&c, "b", &third).unwrap().unwrap();
+    check(&combined);
+    assert!(combined.contains("after-retry"));
+    c.execute(
+        "UPDATE bot_messages SET author='someone_else' WHERE task_id=?1",
+        [&next],
+    )
+    .unwrap();
+    assert!(handoff(&c, "b", &third).unwrap().is_none());
+}
+
 #[test]
 fn an_interrupted_run_hands_off_its_visible_progress_without_replaying_it() {
     let (a, _d) = fixture();

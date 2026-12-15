@@ -419,6 +419,30 @@ fn record(
                 },
             );
         }
+        // A UI retry has a new task id. Acknowledge the previous operation,
+        // without replaying it or transferring approval or response content.
+        for source in crate::bot_workbench::retry_sources(&tx, task)? {
+            let prior = tx
+                .prepare_cached(
+                    "SELECT id,status FROM connector_actions
+                 WHERE task_id=?1 AND bot_id=?2 AND connector=?3 AND payload_hash=?4
+                   AND status IN ('executed','approved','unknown','pending') LIMIT 1",
+                )?
+                .query_row(params![source, bot, request.connector, hash], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .optional()?;
+            if let Some((id, status)) = prior {
+                let status = if status == "pending" {
+                    "pending_approval"
+                } else {
+                    &status
+                };
+                return Ok(Recorded::Waiting(json!({
+                    "status":status, "action_id":id, "message":"原任务已有相同操作，未再次提交。请核对原操作的状态。"
+                })));
+            }
+        }
         let automatic = waived(a, &tx, task, request)?;
         let action = create_record(a, &tx, bot, task, request, &[], !automatic)?;
         if automatic && !begin(&tx, &action, action["payload_hash"].as_str().unwrap(), true)? {

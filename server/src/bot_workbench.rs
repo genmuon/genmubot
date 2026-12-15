@@ -17,8 +17,8 @@ pub use execution::ephemeral_cli;
 pub use execution::personal_chat;
 pub use execution::plan_start;
 pub use execution::plan_without_cli_session;
-pub(crate) use execution::ready_bot;
 pub use execution::{clip, drain, handoff, last_reply, resume_waiting};
+pub(crate) use execution::{ready_bot, retry_sources};
 pub(crate) use messages::hold_after_stop;
 pub use messages::{
     cancel_queued, edit_queued, enqueue, enqueue_approval_result, enqueue_greeting, enqueue_in,
@@ -998,6 +998,99 @@ pub mod run_results;
 #[cfg(test)]
 mod tests;
 
+pub(crate) fn plan_tool(name: &str) -> bool {
+    matches!(name.rsplit("__").next(), Some("task_plan" | "TodoWrite"))
+}
+
+/// Project the plan from the same public fields the chat uses. Never copy the
+/// tool arguments, output, or hidden reasoning into a handoff.
+pub(crate) fn reported_plan(name: &str, input: &Value) -> Option<Value> {
+    if !plan_tool(name) && name != "todo_list" {
+        return None;
+    }
+    let decoded;
+    let input = if let Some(text) = input.as_str() {
+        decoded = serde_json::from_str::<Value>(text).ok()?;
+        &decoded
+    } else {
+        input
+    };
+    let list = if name == "todo_list" {
+        &input["items"]
+    } else {
+        input.get("steps").unwrap_or(&input["todos"])
+    };
+    let steps = list.as_array()?;
+    if steps.is_empty() || (name.ends_with("task_plan") && !valid_plan(list)) {
+        return None;
+    }
+    let mut shown = plan_steps(list);
+    let steps = shown.as_array_mut()?;
+    if steps.is_empty() {
+        return None;
+    }
+    let mut next = None;
+    let mut pending = None;
+    for (at, step) in steps.iter_mut().enumerate() {
+        let key = if step["text"].is_string() {
+            "text"
+        } else {
+            "content"
+        };
+        step[key] = json!(clip(
+            &crate::upgrade::without_secrets(step[key].as_str()?),
+            240
+        ));
+        if step["status"] == "in_progress" {
+            next.get_or_insert(at);
+        } else if step["status"] != "completed" && step["completed"] != true {
+            pending.get_or_insert(at);
+        }
+    }
+    Some(json!({"steps": shown, "next_index": next.or(pending)}))
+}
+
+pub(crate) fn valid_plan(list: &Value) -> bool {
+    list.as_array().is_some_and(|steps| {
+        (1..=12).contains(&steps.len())
+            && steps.iter().all(|step| {
+                step["text"]
+                    .as_str()
+                    .is_some_and(|text| !text.trim().is_empty())
+                    && matches!(
+                        step["status"].as_str(),
+                        Some("pending" | "in_progress" | "completed")
+                    )
+            })
+    })
+}
+
+pub(crate) fn event_plan(event: &Value) -> Option<Value> {
+    match event["type"].as_str()? {
+        "assistant" => event["message"]["content"]
+            .as_array()?
+            .iter()
+            .rev()
+            .find_map(|b| {
+                if !matches!(b["type"].as_str(), Some("tool_use" | "server_tool_use")) {
+                    return None;
+                }
+                reported_plan(b["name"].as_str()?, &b["input"])
+            }),
+        "item.completed" | "item.updated" | "item.started" => {
+            let item = &event["item"];
+            match item["type"].as_str()? {
+                "todo_list" => reported_plan("todo_list", item),
+                "mcp_tool_call" if item["status"] != "failed" && item["error"].is_null() => {
+                    reported_plan(item["tool"].as_str()?, &item["arguments"])
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 fn plan_steps(list: &Value) -> Value {
     list.as_array()
         .into_iter()
@@ -1081,7 +1174,7 @@ fn slim_output(data: Value) -> Value {
                 for key in ["name", "tool"] {
                     if let Some(name) = v.get(key).and_then(Value::as_str) {
                         block[key] = json!(name);
-                        plan |= matches!(name.rsplit("__").next(), Some("task_plan" | "TodoWrite"));
+                        plan |= plan_tool(name);
                     }
                 }
                 for key in ["input", "arguments"] {

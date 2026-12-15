@@ -39,6 +39,72 @@ pub fn last_reply(c: &Connection, task: &str, provider: &str) -> rusqlite::Resul
     }
     Ok(None)
 }
+/// Follow only the user's actual resends. A generated id, a fresh message
+/// with the same words or a different author/tab never inherits a receipt.
+pub(crate) fn retry_sources(c: &Connection, task: &str) -> rusqlite::Result<Vec<String>> {
+    c.prepare_cached(&format!(
+        "WITH RECURSIVE chain(id) AS (
+             SELECT ?1 UNION ALL
+             SELECT src.task_id FROM chain
+             JOIN bot_messages cur ON cur.task_id=chain.id
+             JOIN bot_messages src ON src.task_id=json_extract(cur.payload,'$.retry_of')
+             JOIN tasks t ON t.id=src.task_id
+             WHERE src.rowid<cur.rowid AND src.bot_id=cur.bot_id
+               AND cur.origin='user' AND src.origin='user' AND src.author IS cur.author
+               AND t.status IN ('failed','interrupted','stopped')
+               AND json_extract(src.payload,'$.retried')=1 AND {}={}
+        ) SELECT id FROM chain WHERE id<>?1",
+        threads::of("src.task_id"),
+        threads::of("cur.task_id")
+    ))?
+    .query_map([task], |r| r.get(0))?
+    .collect()
+}
+
+/// Rebuild the latest public checklist and durable operation acknowledgements
+/// only on an interrupted handoff. Do not feed the model raw action results.
+fn recovery(c: &Connection, tasks: &[String]) -> rusqlite::Result<String> {
+    let mut plans = c.prepare_cached(
+        "SELECT data FROM events WHERE task_id=?1 AND kind='output'
+         AND (instr(data,'task_plan') OR instr(data,'TodoWrite') OR instr(data,'todo_list'))
+         AND json_extract(data,'$.type') IN ('assistant','item.started','item.updated','item.completed')
+         ORDER BY id DESC",
+    )?;
+    let mut receipts = c.prepare_cached(
+        "SELECT id,status FROM connector_actions WHERE task_id=?1 ORDER BY rowid DESC LIMIT ?2",
+    )?;
+    // An attempt can add a receipt without updating a plan, or vice versa.
+    let mut plan = None;
+    let mut actions = Vec::new();
+    for task in tasks {
+        if plan.is_none() {
+            let mut rows = plans.query([task])?;
+            while let Some(row) = rows.next()? {
+                if let Ok(event) = serde_json::from_str::<Value>(row.get_ref(0)?.as_str()?) {
+                    plan = event_plan(&event);
+                    if plan.is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+        let mut rows = receipts.query(params![task, 12 - actions.len() as i64])?;
+        while let Some(row) = rows.next()? {
+            actions.push(
+                json!({"action_id":row.get::<_,String>(0)?, "status":row.get::<_,String>(1)?}),
+            );
+        }
+        if plan.is_some() && actions.len() == 12 {
+            break;
+        }
+    }
+    if plan.is_none() && actions.is_empty() {
+        return Ok(String::new());
+    }
+    let snapshot = json!({"reported_plan":plan,"actions":actions});
+    Ok(format!("上轮进度（仅作记录，计划不代表执行成功）。继续时先核对回执，更新未完成的步骤，不要重复提交或重试结果不明的写入。\n{}\n", clip(&snapshot.to_string(), 6144)))
+}
+
 /// Newest turns win and stay whole; only the oldest one that fits is cut. The engine taking over
 /// gets them as background, not as requests. Deleted turns are left out.
 pub fn handoff(c: &Connection, bot: &str, task: &str) -> rusqlite::Result<Option<String>> {
@@ -52,7 +118,9 @@ fn handed_off(
     task: &str,
 ) -> rusqlite::Result<(Option<String>, Vec<String>)> {
     let mut q = c.prepare_cached(&format!(
-        "SELECT t.id,t.prompt,x.provider,m.origin,t.status FROM tasks t JOIN task_context x ON x.task_id=t.id
+        "SELECT t.id,t.prompt,x.provider,m.origin,t.status,
+                m.author IS (SELECT author FROM bot_messages WHERE task_id=?2) AS same_author
+         FROM tasks t JOIN task_context x ON x.task_id=t.id
          JOIN bot_messages m ON m.task_id=t.id WHERE t.bot_id=?1 AND t.id<>?2
          AND t.status NOT IN ('queued','running') AND m.origin<>'notice'
          AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id=t.id)
@@ -64,6 +132,15 @@ fn handed_off(
     let mut turns = Vec::new();
     let mut carried = Vec::new();
     let mut used = 0;
+    let retries = retry_sources(c, task)?;
+    if !retries.is_empty() {
+        let state = recovery(c, &retries)?;
+        if !state.is_empty() {
+            used = state.len();
+            turns.push(state);
+            carried.extend_from_slice(&retries);
+        }
+    }
     while let Some(row) = rows.next()? {
         let compact = row.get_ref(3)?.as_str()? == "compact";
         if compact && row.get_ref(4)?.as_str()? != "completed" {
@@ -90,11 +167,18 @@ fn handed_off(
             break;
         }
         let prompt = row.get_ref(1)?.as_str()?;
-        let state = if row.get_ref(4)?.as_str()? == "interrupted" {
-            "[执行中断，结果未确认。继续前请先核对进度，避免重复提交。]\n"
-        } else {
-            ""
-        };
+        let status = row.get_ref(4)?.as_str()?;
+        let mut state = String::new();
+        if status == "interrupted" {
+            state.push_str("[执行中断，结果未确认。继续前请先核对进度，避免重复提交。]\n");
+        }
+        if turns.is_empty()
+            && retries.is_empty()
+            && row.get::<_, bool>("same_author")?
+            && matches!(status, "interrupted" | "failed" | "stopped")
+        {
+            state.push_str(&recovery(c, std::slice::from_ref(&id))?);
+        }
         let turn = format!("{state}用户：{prompt}\n助手：{reply}\n\n");
         let left = HANDOFF_LIMIT - used;
         if turn.len() <= left {
@@ -105,7 +189,7 @@ fn handed_off(
         }
         if left >= HANDOFF_PART_MIN {
             carried.push(id);
-            let half = (left - state.len() - 32) / 2;
+            let half = left.saturating_sub(state.len() + 32) / 2;
             turns.push(format!(
                 "{state}用户：{}\n助手：{}\n\n",
                 clip(prompt, half),
@@ -213,9 +297,10 @@ fn plan(
         let id = row.get_ref(0)?.as_str()?;
         let ephemeral = row.get::<_, bool>("ephemeral")?;
         let compacted = row.get::<_, bool>("compacted")?;
+        let interrupted = row.get::<_, bool>("interrupted")?;
         if compacted
             || ephemeral
-            || row.get::<_, bool>("interrupted")?
+            || (interrupted && crate::last_batch_saved(c, id)? != Some(true))
             || !task_context::compatible(c, id, bot)?
         {
             break;
@@ -269,7 +354,7 @@ fn plan(
             {
                 break;
             }
-        } else if native && row.get::<_, bool>("needs_checkpoint")? {
+        } else if interrupted || (native && row.get::<_, bool>("needs_checkpoint")?) {
             // Never resume an earlier checkpoint across a missing turn.
             break;
         }
@@ -525,4 +610,55 @@ fn dispatch_respects_exclusive_work_before_later_tabs() {
         next_parallel(&c, "b", &[], false).unwrap().as_deref(),
         Some("candidate")
     );
+}
+
+#[test]
+fn a_crash_after_next_assistant_tool_use_is_not_cleanly_saved() {
+    let c = Connection::open_in_memory().unwrap();
+    crate::init_db(&c).unwrap();
+    c.execute_batch(
+        "INSERT INTO bots(id,name,provider,project) VALUES('b','Bot','claude','');
+         INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key,created_at,updated_at)
+         VALUES('crash','b','job','interrupted','k1','2026-01-01 00:00:00','2026-01-01 00:00:01'),
+               ('next','b','continue','queued','k2','2026-01-01 00:00:02','2026-01-01 00:00:02');
+         INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason,author)
+         SELECT id,'b',id,id,'{}','','','member' FROM tasks;",
+    )
+    .unwrap();
+    crate::event(
+        &c,
+        "crash",
+        "output",
+        json!({"type":"system","subtype":"init","session_id":"earlier"}),
+    )
+    .unwrap();
+    // Iteration 1 finished and saved its checkpoint.
+    crate::event(
+        &c,
+        "crash",
+        "output",
+        json!({"type":"user","checkpoint_saved":true,"message":{"content":[]}}),
+    )
+    .unwrap();
+    assert_eq!(crate::last_batch_saved(&c, "crash").unwrap(), Some(true));
+    // Iteration 2 emitted an assistant tool_use and crashed before emitting a user checkpoint.
+    crate::event(
+        &c,
+        "crash",
+        "output",
+        json!({
+            "type": "assistant",
+            "message": {
+                "content": [
+                    {"type": "tool_use", "id": "tu-2", "name": "bash", "input": {"command": "echo hi"}}
+                ]
+            }
+        }),
+    )
+    .unwrap();
+    assert_eq!(crate::last_batch_saved(&c, "crash").unwrap(), Some(false));
+    let bot = json!({"id": "b", "provider": "claude", "project": ""});
+    let run = plan_run(&c, &bot, "next").unwrap();
+    assert!(run.resume_id.is_none());
+    assert!(run.handoff.is_some());
 }

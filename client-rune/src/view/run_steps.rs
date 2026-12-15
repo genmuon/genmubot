@@ -234,7 +234,72 @@ fn detail_label(k: &Kit, title: &str) -> El {
         .color(k.c.text_muted)
 }
 
-fn step_detail(s: &State, k: &Kit, key: &str, steps_path: &str, step_id: &str, live: bool) -> El {
+// One model response can launch several tools. Number the shared request so its
+// estimate is not mistaken for a separate charge on each parallel step.
+fn step_metrics(trace: &Value, step: &Value) -> Vec<String> {
+    let mut fields = Vec::new();
+    let duration = |ms: f64| {
+        if ms < 1.0 {
+            format!("{ms:.2} ms")
+        } else if ms < 1000.0 {
+            format!("{ms:.0} ms")
+        } else {
+            format!("{:.2} s", ms / 1000.0)
+        }
+    };
+    if let Some(ms) = step["duration_ms"].as_f64() {
+        fields.push(t("工具用时 {0}", &[&duration(ms)]));
+    }
+    if let Some(id) = step["model_call_id"].as_i64()
+        && let Some((at, call)) = trace["model_calls"]
+            .as_array()
+            .and_then(|calls| calls.iter().enumerate().find(|(_, v)| v["id"] == id))
+    {
+        if let Some(ms) = call["duration_ms"].as_f64() {
+            fields.push(t(
+                "模型请求 #{0} · {1}",
+                &[&(at + 1).to_string(), &duration(ms)],
+            ));
+        }
+        if let Some(retries) = call["retries"].as_u64().filter(|r| *r > 0) {
+            fields.push(t("重试 {0} 次", &[&retries.to_string()]));
+        }
+        if let Some(tokens) = call["usage"]["tokens"].as_u64() {
+            fields.push(format!("{} {tokens}", tr("Token")));
+        }
+        if let Some(cost) = call["usage"]["cost"].as_f64() {
+            let amount = if cost > 0.0 && cost < 0.0001 {
+                "< $0.0001".to_owned()
+            } else {
+                format!("${cost:.4}")
+            };
+            fields.push(t("预估费用 {0}", &[&amount]));
+        }
+    }
+    fields
+}
+
+#[test]
+fn step_metrics_link_shared_calls_and_omit_unreported_values() {
+    use serde_json::json;
+    let trace = json!({"model_calls":[{"id":2,"duration_ms":2345,"retries":1,"usage":{"tokens":123,"cost":0.0021}}]});
+    let metrics = step_metrics(&trace, &json!({"model_call_id":2,"duration_ms":3}));
+    assert_eq!(metrics.len(), 5);
+    for value in ["3 ms", "#1", "2.35 s", "123", "$0.0021"] {
+        assert!(metrics.iter().any(|line| line.contains(value)));
+    }
+    assert!(step_metrics(&trace, &json!({"model_call_id":4})).is_empty());
+}
+
+fn step_detail(
+    s: &State,
+    k: &Kit,
+    key: &str,
+    steps_path: &str,
+    step_id: &str,
+    occurrence: usize,
+    live: bool,
+) -> El {
     let mut box_ = col()
         .key(format!("{key}-detail"))
         .w_full()
@@ -299,7 +364,8 @@ fn step_detail(s: &State, k: &Kit, key: &str, steps_path: &str, step_id: &str, l
     }
     let detail = cached["steps"].as_array().and_then(|list| {
         list.iter()
-            .find(|item| item["id"].as_str() == Some(step_id))
+            .filter(|item| item["id"].as_str() == Some(step_id))
+            .nth(occurrence)
     });
     let Some(detail) = detail else {
         let caption = tr(if live {
@@ -310,7 +376,19 @@ fn step_detail(s: &State, k: &Kit, key: &str, steps_path: &str, step_id: &str, l
         return box_.child(status_row(None, caption, false, ("refresh", "刷新")));
     };
 
-    let mut has_content = false;
+    let metrics = step_metrics(cached, detail);
+    let mut has_content = !metrics.is_empty();
+    if has_content {
+        let mut summary = row().w_full().min_w(0.0).flex_wrap().gap(8.0);
+        for metric in metrics {
+            summary = summary.child(
+                text(metric)
+                    .font(font(k, 12.0, 400.0))
+                    .color(k.c.text_muted),
+            );
+        }
+        box_ = box_.child(summary);
+    }
     let command = detail["command"].as_str().filter(|v| !v.trim().is_empty());
     let exit_code = detail["exit_code"].as_i64();
     if command.is_some() || exit_code.is_some() {
@@ -467,6 +545,7 @@ pub(super) fn list_in(s: &State, k: &Kit, task: &str, steps: &[Value], live: boo
         .map(|b| steps_endpoint(b, task));
     let mut shown = col().role("list").min_w(0.0).grow(1.0).gap(6.0);
     let mut browser_link_shown = false;
+    let mut occurrences = std::collections::HashMap::new();
     for (i, step) in steps.iter().enumerate() {
         let row_key = format!("run-steps-{task}-{i}");
         let is_web = step["kind"] == "web";
@@ -498,7 +577,10 @@ pub(super) fn list_in(s: &State, k: &Kit, task: &str, steps: &[Value], live: boo
             }
             continue;
         };
-        let toggle_key = format!("run-step-open-{task}-{step_id}");
+        let seen = occurrences.entry(step_id).or_insert(0_usize);
+        let occurrence = *seen;
+        *seen += 1;
+        let toggle_key = format!("run-step-open-{task}-{step_id}-{occurrence}");
         let opened = s.edits.contains_key(&toggle_key);
         let press_toggle = toggle_key.clone();
         let press_path = steps_path.clone();
@@ -515,7 +597,9 @@ pub(super) fn list_in(s: &State, k: &Kit, task: &str, steps: &[Value], live: boo
                         .and_then(|v| v["steps"].as_array())
                         .is_some_and(|list| {
                             list.iter()
-                                .any(|item| item["id"].as_str() == Some(press_step_id.as_str()))
+                                .filter(|item| item["id"].as_str() == Some(press_step_id.as_str()))
+                                .nth(occurrence)
+                                .is_some_and(|item| item["status"] != "running")
                         });
                     if !in_flight && !has_step {
                         request_steps(s, &press_path);
@@ -534,7 +618,8 @@ pub(super) fn list_in(s: &State, k: &Kit, task: &str, steps: &[Value], live: boo
         } else {
             head
         };
-        let detail = opened.then(|| step_detail(s, k, &row_key, steps_path, step_id, live));
+        let detail =
+            opened.then(|| step_detail(s, k, &row_key, steps_path, step_id, occurrence, live));
         shown = shown.child(
             col()
                 .key(format!("{row_key}-wrap"))
@@ -662,7 +747,9 @@ mod tests {
                 expected_path.into(),
                 json!({
                     "task_id": "task-1",
+                    "model_calls":[{"id":8,"duration_ms":1250,"retries":2,"usage":{"cost":0.0123,"tokens":516}}],
                     "steps": [{
+                        "duration_ms":12.0,"model_call_id":8,
                         "id": "call_1",
                         "kind": "command",
                         "name": "bash",
@@ -679,6 +766,9 @@ mod tests {
         rt.frame(0.0);
         let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
         assert!(texts.iter().any(|t| t.contains("cargo test --lib")));
+        for value in ["12 ms", "1.25 s", "516", "$0.0123"] {
+            assert!(texts.iter().any(|t| t.contains(value)));
+        }
         assert!(texts.iter().any(|t| t.contains("退出码 0")));
         assert!(texts.iter().any(|t| t.contains("test result: ok")));
         assert!(texts.iter().any(|t| t.contains("+new")));

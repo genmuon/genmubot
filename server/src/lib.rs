@@ -861,11 +861,35 @@ pub async fn stop(State(a): State<App>, Path(id): Path<String>, headers: HeaderM
     }
     Ok(Json(stopped))
 }
+// After a crash, init can point at an older session. Look up only the latest
+// marker without copying or deserializing potentially large tool results.
+fn last_batch_saved(c: &Connection, id: &str) -> rusqlite::Result<Option<bool>> {
+    let latest: Option<(String, Option<bool>)> = c
+        .prepare_cached(
+            "SELECT json_extract(data,'$.type'),
+                    CASE WHEN json_type(data,'$.checkpoint_saved') IN ('true','false')
+                         THEN json_extract(data,'$.checkpoint_saved') END
+             FROM events
+             WHERE task_id=?1 AND kind='output'
+               AND json_extract(data,'$.type') IN ('assistant','user')
+             ORDER BY id DESC LIMIT 1",
+        )?
+        .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    Ok(match latest {
+        Some((kind, _)) if kind == "assistant" => Some(false),
+        Some((_, saved)) => saved,
+        None => None,
+    })
+}
 fn native_session(c: &Connection, id: &str) -> rusqlite::Result<Option<String>> {
     let (provider, _, _) = task_context::get(c, id)?;
-    let mut query = c.prepare("SELECT data FROM events WHERE task_id=?1 AND kind='output' AND json_extract(data,'$.type') IN ('thread.started','system','result') ORDER BY id DESC")?;
+    let mut query = c.prepare_cached("SELECT data FROM events WHERE task_id=?1 AND kind='output' AND json_extract(data,'$.type') IN ('thread.started','system','result') ORDER BY id DESC")?;
     for data in query.query_map([id], |r| r.get::<_, String>(0))? {
         if let Ok(v) = serde_json::from_str::<Value>(&data?) {
+            if v["type"] == "system" && last_batch_saved(c, id)? == Some(false) {
+                return Ok(None);
+            }
             // Only an explicit missing checkpoint overrides init. A native CLI may
             // report a failed request even though it already started a live session.
             if v["type"] == "result" && v["session_id"] == "" {

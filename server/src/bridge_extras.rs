@@ -1,6 +1,8 @@
 //! Shared runtime primitives, multimodal attachment loading, SSRF-protected web retrieval,
 //! and Office/PDF text extraction used by both `api_bridge` and `gemini_bridge`.
 
+pub(crate) mod progress;
+
 use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
