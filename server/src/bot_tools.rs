@@ -1415,22 +1415,12 @@ impl Scope {
                 })
                 .await
             }
-            // The chat draws the list from this call's own arguments, so nothing is stored.
+            // The tool call in the event log is the plan, including after a restart.
             "task_plan" => {
-                let fine = |step: &Value| {
-                    step["text"]
-                        .as_str()
-                        .is_some_and(|text| !text.trim().is_empty())
-                        && matches!(
-                            step["status"].as_str(),
-                            Some("pending" | "in_progress" | "completed")
-                        )
-                };
-                match arguments["steps"].as_array() {
-                    Some(steps) if (1..=12).contains(&steps.len()) && steps.iter().all(fine) => {
-                        Ok(json!({"status":"shown"}))
-                    }
-                    _ => Err("Give 1 to 12 steps, each with text and a status of pending, in_progress or completed".into()),
+                if crate::bot_workbench::valid_plan(&arguments["steps"]) {
+                    Ok(json!({"status":"shown"}))
+                } else {
+                    Err("Give 1 to 12 steps, each with text and a status of pending, in_progress or completed".into())
                 }
             }
             "space_list" => {

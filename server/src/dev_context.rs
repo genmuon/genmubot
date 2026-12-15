@@ -1702,7 +1702,7 @@ pub async fn turn_steps(
 
         let mut stmt = c.prepare(
             "SELECT id, kind, data FROM events
-             WHERE task_id = ?1 AND kind IN ('output', 'tool_result', 'stderr')
+             WHERE task_id = ?1 AND kind IN ('running','fallback','output', 'tool_result', 'stderr')
              ORDER BY id ASC",
         )?;
         let rows: Vec<(i64, String, String)> = stmt
@@ -1711,11 +1711,9 @@ pub async fn turn_steps(
         rows
     };
 
-    let steps = build_turn_steps(&raw_events);
-    Ok(Json(json!({
-        "task_id": task,
-        "steps": steps,
-    })))
+    let mut trace = build_turn_steps(&raw_events, &a.usage);
+    trace["task_id"] = json!(task);
+    Ok(Json(trace))
 }
 
 #[derive(Default)]
@@ -1730,6 +1728,8 @@ struct StepRecord {
     error: Option<String>,
     exit_code: Option<i64>,
     diff: Option<String>,
+    duration_ms: Option<f64>,
+    model_call_id: Option<i64>,
 }
 
 impl StepRecord {
@@ -1768,6 +1768,8 @@ impl StepRecord {
             "error": cap(self.error, CAP_ERROR),
             "exit_code": self.exit_code,
             "diff": cap(self.diff, CAP_DIFF),
+            "duration_ms": self.duration_ms,
+            "model_call_id": self.model_call_id,
             "truncated": truncated,
         })
     }
@@ -1809,9 +1811,7 @@ fn parse_json_or_clone(value: &Value) -> Value {
     }
 }
 
-fn plan_tool(name: &str) -> bool {
-    matches!(name.rsplit("__").next(), Some("task_plan" | "TodoWrite"))
-}
+use crate::bot_workbench::plan_tool;
 
 fn step_kind(name: &str, input: &Value) -> &'static str {
     let short = name.rsplit("__").next().unwrap_or(name);
@@ -1821,14 +1821,22 @@ fn step_kind(name: &str, input: &Value) -> &'static str {
         "send_file" => "file",
         "connector_request" | "connector_call" | "connector_tools" => "connector",
         _ => match short.to_ascii_lowercase().as_str() {
-            "bash" | "powershell" | "command_execution" | "computer_run_command" => "command",
-            "read" | "glob" | "grep" | "ls" | "list" | "computer_read_file" => "read",
+            "bash"
+            | "powershell"
+            | "command_execution"
+            | "computer_run_command"
+            | "run_command"
+            | "run_shell_command" => "command",
+            "read" | "glob" | "grep" | "ls" | "list" | "computer_read_file" | "read_file"
+            | "list_files" | "grep_search" => "read",
             "edit"
             | "write"
             | "multiedit"
             | "notebookedit"
             | "file_change"
-            | "computer_write_file" => "edit",
+            | "computer_write_file"
+            | "edit_file"
+            | "write_file" => "edit",
             "websearch" | "web_search" => "search",
             "webfetch" => "web",
             "task" | "agent" => "subtask",
@@ -1851,7 +1859,12 @@ fn extract_command(name: &str, input: &Value) -> Option<String> {
     let short = name.rsplit("__").next().unwrap_or(name);
     let is_cmd_tool = matches!(
         short.to_ascii_lowercase().as_str(),
-        "bash" | "powershell" | "command_execution" | "computer_run_command"
+        "bash"
+            | "powershell"
+            | "command_execution"
+            | "computer_run_command"
+            | "run_command"
+            | "run_shell_command"
     );
     let raw = match input.get("command") {
         Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
@@ -2048,13 +2061,19 @@ fn format_file_changes_summary(changes: &Value) -> Option<String> {
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
-fn apply_tool_result(steps: &mut [StepRecord], id: &str, is_error: bool, content: &Value) {
+fn apply_tool_result(steps: &mut [StepRecord], id: &str, block: &Value) {
+    let is_error = block["is_error"] == true;
+    let content = &block["content"];
     if id.is_empty() {
         return;
     }
     let Some(step) = steps.iter_mut().rev().find(|s| s.id == id) else {
         return;
     };
+    step.duration_ms = block["duration_ms"]
+        .as_f64()
+        .filter(|t| *t >= 0.0)
+        .or(step.duration_ms);
     step.status = if is_error { "failed" } else { "done" };
     if let Some(text) = extract_tool_result_text(content) {
         if is_error {
@@ -2071,18 +2090,38 @@ fn apply_tool_result(steps: &mut [StepRecord], id: &str, is_error: bool, content
     }
 }
 
-fn build_turn_steps(raw_events: &[(i64, String, String)]) -> Vec<Value> {
+fn build_turn_steps(raw_events: &[(i64, String, String)], usage: &crate::usage::Usage) -> Value {
     let mut steps: Vec<StepRecord> = Vec::new();
+    let mut model_calls = Vec::new();
+    let mut launch = Value::Null;
+    let mut plan = None;
+    let mut estimate = usage.trace_estimator();
 
     for (event_id, event_kind, raw_data) in raw_events {
         let parsed: Value =
             serde_json::from_str(raw_data).unwrap_or_else(|_| Value::String(raw_data.clone()));
 
         match event_kind.as_str() {
+            "running" | "fallback" => launch = parsed,
             "output" => {
                 let Some(value) = envelope(&parsed) else {
                     continue;
                 };
+                if let Some(update) = crate::bot_workbench::event_plan(&value) {
+                    plan = Some(update);
+                }
+                let runtime = &value["runtime"];
+                let call_id = runtime["duration_ms"]
+                    .as_f64()
+                    .filter(|ms| *ms >= 0.0)
+                    .map(|ms| {
+                        model_calls.push(json!({
+                            "id":event_id, "duration_ms":ms, "retries":runtime["retries"].as_u64(),
+                            "status":if value["is_error"] == true {"failed"} else {"done"},
+                            "usage":estimate(&launch,&runtime["usage"])
+                        }));
+                        *event_id
+                    });
                 match value["type"].as_str().unwrap_or("") {
                     "assistant" | "user" => {
                         let message = envelope(&value["message"]).unwrap_or_default();
@@ -2100,20 +2139,21 @@ fn build_turn_steps(raw_events: &[(i64, String, String)]) -> Vec<Value> {
                                         .as_str()
                                         .filter(|s| !s.is_empty())
                                         .map_or_else(|| format!("{event_id}:{at}"), str::to_owned);
-                                    if steps.iter().any(|s| s.id == id) {
+                                    if steps
+                                        .iter()
+                                        .rev()
+                                        .any(|s| s.id == id && s.status == "running")
+                                    {
                                         continue;
                                     }
                                     let input_val = parse_json_or_clone(&block["input"]);
-                                    steps.push(StepRecord::for_tool(id, name, &input_val));
+                                    let mut step = StepRecord::for_tool(id, name, &input_val);
+                                    step.model_call_id = call_id;
+                                    steps.push(step);
                                 }
                                 "tool_result" => {
                                     let tool_use_id = block["tool_use_id"].as_str().unwrap_or("");
-                                    apply_tool_result(
-                                        &mut steps,
-                                        tool_use_id,
-                                        block["is_error"] == true,
-                                        &block["content"],
-                                    );
+                                    apply_tool_result(&mut steps, tool_use_id, &block);
                                 }
                                 _ => {}
                             }
@@ -2238,12 +2278,7 @@ fn build_turn_steps(raw_events: &[(i64, String, String)]) -> Vec<Value> {
                     continue;
                 };
                 if let Some(tool_use_id) = value["tool_use_id"].as_str().filter(|s| !s.is_empty()) {
-                    apply_tool_result(
-                        &mut steps,
-                        tool_use_id,
-                        value["is_error"] == true,
-                        &value["content"],
-                    );
+                    apply_tool_result(&mut steps, tool_use_id, &value);
                 } else if let Some(call_id) = value["call_id"].as_str().filter(|s| !s.is_empty()) {
                     if let Some(step) = steps.iter_mut().rev().find(|s| s.id == call_id) {
                         match value["status"].as_str() {
@@ -2282,7 +2317,8 @@ fn build_turn_steps(raw_events: &[(i64, String, String)]) -> Vec<Value> {
         }
     }
 
-    steps.into_iter().map(StepRecord::into_json).collect()
+    let steps: Vec<_> = steps.into_iter().map(StepRecord::into_json).collect();
+    json!({"steps":steps,"model_calls":model_calls,"plan":plan})
 }
 
 // ============================================================================
@@ -2292,6 +2328,80 @@ fn build_turn_steps(raw_events: &[(i64, String, String)]) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn trace_links_reused_tool_ids_to_the_right_attempt_without_counting_terminal_totals() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = test_app(dir.path());
+        {
+            let c = a.db();
+            c.execute("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','b1','read','completed','key')",[]).unwrap();
+            let emit = |kind: &str, data: Value| crate::event(&c, "t", kind, data).unwrap();
+            emit(
+                "running",
+                json!({"model":"offline-fixture","vendor":"ollama"}),
+            );
+            for failed in [true, false] {
+                if !failed {
+                    emit(
+                        "fallback",
+                        json!({"model":"unpriced-fixture","vendor":"cloud"}),
+                    );
+                }
+                emit(
+                    "output",
+                    json!({"type":"assistant","runtime":{"duration_ms":12.5,"retries":if failed {1} else {0},
+                    "usage":{"input_tokens":10,"output_tokens":2,"unrelated":"private"}},
+                    "message":{"content":[{"type":"tool_use","name":"task_plan","input":{"steps":[{"text":"read","status":"in_progress"}]}},
+                    {"type":"tool_use","id":"same","name":"read_file","input":{"path":"a"}}]}}),
+                );
+                emit(
+                    "output",
+                    json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"same","is_error":failed,
+                    "content":if failed {"unreadable"}else{"ok"},"duration_ms":if failed {1} else {3}}]}}),
+                );
+            }
+            emit(
+                "output",
+                json!({"type":"result","usage":{"input_tokens":20,"output_tokens":4}}),
+            );
+        }
+        let trace = turn_steps(
+            State(a.clone()),
+            Path(("b1".into(), "t".into())),
+            HeaderMap::new(),
+        )
+        .await
+        .unwrap()
+        .0;
+        let calls = trace["model_calls"].as_array().unwrap();
+        let steps = trace["steps"].as_array().unwrap();
+        assert_eq!((calls.len(), steps.len()), (2, 2));
+        for i in 0..2 {
+            assert_eq!(steps[i]["model_call_id"], calls[i]["id"]);
+            assert_eq!(steps[i]["kind"], "read");
+            assert_eq!(calls[i]["usage"]["tokens"], 12);
+            assert_eq!(steps[i]["duration_ms"].as_f64(), Some([1., 3.][i]));
+        }
+        assert_eq!(calls[0]["retries"], 1);
+        assert_eq!(calls[0]["usage"]["cost"], 0.0);
+        assert!(calls[1]["usage"]["cost"].is_null());
+        assert_eq!(steps[0]["status"], "failed");
+        assert_eq!(steps[1]["status"], "done");
+        assert_eq!(trace["plan"]["next_index"], 0);
+        assert!(!trace.to_string().contains("private"));
+        a.db()
+            .execute(
+                "INSERT INTO forgotten_turns(task_id,bot_id) VALUES('t','b1')",
+                [],
+            )
+            .unwrap();
+        assert!(
+            turn_steps(State(a), Path(("b1".into(), "t".into())), HeaderMap::new())
+                .await
+                .is_err()
+        );
+    }
 
     fn test_app(project: &FsPath) -> App {
         let c = Connection::open_in_memory().unwrap();

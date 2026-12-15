@@ -732,6 +732,7 @@ fn redact_strings(value: &mut Value, tokens: &[String], position: &str, mask_sca
                                         "success"
                                             | "error_during_execution"
                                             | "error_max_turns"
+                                            | "error_no_progress"
                                             | "error_max_budget_usd"
                                             | "error_max_structured_output_retries"
                                     )

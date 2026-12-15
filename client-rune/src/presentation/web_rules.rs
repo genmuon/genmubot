@@ -600,6 +600,15 @@ fn status_for_plain_cause(vendor: bool, status: Option<u16>) -> Option<u16> {
 
 fn failure_reason(entry: &Value, vendor: bool) -> (String, Option<u16>) {
     let value = envelope(&entry["event"]["data"]).unwrap_or(Value::Null);
+    if value["type"] == "result" && value["subtype"] == "error_no_progress" {
+        return (
+            t(
+                "多次操作都得到相同结果，已暂停。请核对最后一步再继续。",
+                &[],
+            ),
+            None,
+        );
+    }
     let frame = (value["type"] == "stream_event")
         .then(|| envelope(&value["event"]))
         .flatten()
@@ -767,14 +776,22 @@ fn tool_kind(name: &str, input: &Value) -> Option<String> {
     Some(
         // Genmubot's own tools for another of the owner's computers read as the engine's own.
         match short.to_ascii_lowercase().as_str() {
-            "bash" | "powershell" | "command_execution" | "computer_run_command" => "command",
-            "read" | "glob" | "grep" | "ls" | "list" | "computer_read_file" => "read",
+            "bash"
+            | "powershell"
+            | "command_execution"
+            | "computer_run_command"
+            | "run_command"
+            | "run_shell_command" => "command",
+            "read" | "glob" | "grep" | "ls" | "list" | "computer_read_file" | "read_file"
+            | "grep_search" | "list_files" => "read",
             "edit"
             | "write"
             | "multiedit"
             | "notebookedit"
             | "file_change"
-            | "computer_write_file" => "edit",
+            | "computer_write_file"
+            | "write_file"
+            | "edit_file" => "edit",
             "websearch" | "web_search" => "search",
             "webfetch" | "browser_navigate" | "browser_screenshot" | "browser_read"
             | "browser_click" | "browser_type" => "web",
@@ -896,7 +913,9 @@ pub fn run_steps(entries: &[Value], task: &str) -> Vec<Value> {
                                         || format!("{}:{at}", entry["id"]),
                                         str::to_owned,
                                     );
-                                    if steps.iter().any(|(seen, _)| *seen == id) {
+                                    if steps.iter().rev().any(|(seen, step)| {
+                                        *seen == id && step["status"] == "running"
+                                    }) {
                                         continue;
                                     }
                                     let input = envelope(&block["input"]).unwrap_or_default();
@@ -1022,6 +1041,49 @@ fn only_a_connected_app_is_not_a_built_in_kind() {
         tool_kind("mcp__genmubot__connector_call", &call).as_deref(),
         Some("github")
     );
+}
+
+#[test]
+fn no_progress_failure_reports_what_to_check_instead_of_raw_output() {
+    let event = json!({"event":{"kind":"output","data":{"type":"result","subtype":"error_no_progress","is_error":true,"result":"raw output"}}});
+    let (why, status) = failure_reason(&event, true);
+    assert_eq!(
+        why,
+        t(
+            "多次操作都得到相同结果，已暂停。请核对最后一步再继续。",
+            &[]
+        )
+    );
+    assert_eq!(status, None);
+}
+
+#[test]
+fn run_steps_keep_reused_tool_ids_in_order() {
+    let entry = |role: &str, block: Value| json!({"task_id":"t","event":{"kind":"output","data":{"type":role,"message":{"content":[block]}}}});
+    let start = entry(
+        "assistant",
+        json!({"type":"tool_use","id":"reused","name":"read_file","brief":"note"}),
+    );
+    let result = |failed: bool| {
+        entry(
+            "user",
+            json!({"type":"tool_result","tool_use_id":"reused","is_error":failed}),
+        )
+    };
+    let steps = run_steps(
+        &[
+            start.clone(),
+            start.clone(),
+            result(true),
+            start,
+            result(false),
+        ],
+        "t",
+    );
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0]["kind"], "read");
+    assert_eq!(steps[0]["status"], "failed");
+    assert_eq!(steps[1]["status"], "done");
 }
 
 #[test]

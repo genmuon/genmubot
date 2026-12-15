@@ -4,6 +4,7 @@
 //! corresponding external CLI (`claude` / `codex`) installed. Personal CLI subscriptions
 //! never use this module.
 
+use crate::bridge_extras::progress::{self, ModelCall, Progress};
 use crate::bridge_extras::{
     classify_reqwest_error, finish_conversation_summary, finish_summary, read_response_capped,
     remember_tool_name, start_conversation_summary, start_summary, utf8_prefix, zeroize_bytes,
@@ -442,9 +443,9 @@ pub fn resolve_tool_path(workspace: &Path, raw: &str, access: Access) -> Result<
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-struct SessionFile {
+struct SessionFile<T = Vec<Turn>> {
     version: u32,
-    turns: Vec<Turn>,
+    turns: T,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -1727,6 +1728,23 @@ fn append_folded_steps(summary: &mut String, steps: &[Step], turn: Option<usize>
         last_text,
         if turn.is_some() { 300 } else { 240 },
     ));
+    for step in steps {
+        for result in step.tool_results.iter().filter(|r| !r.is_error) {
+            progress::observation(summary, &result.content);
+        }
+    }
+}
+
+fn latest_plan<'a>(steps: impl DoubleEndedIterator<Item = &'a Step>) -> Option<Value> {
+    steps
+        .flat_map(|s| &s.assistant)
+        .rev()
+        .find_map(|block| match block {
+            ContentBlock::ToolUse { name, input, .. } => {
+                crate::bot_workbench::reported_plan(name, input)
+            }
+            _ => None,
+        })
 }
 
 fn summarize_folded_turns(folded: &[Turn]) -> Turn {
@@ -1745,13 +1763,17 @@ fn summarize_folded_turns(folded: &[Turn]) -> Turn {
     for (idx, turn) in turns.iter().enumerate() {
         let number = idx + 1;
         if !is_steps_continue_turn(turn) {
-            let snippet = utf8_prefix(turn.user.trim(), 300);
+            let snippet = crate::bridge_extras::compact_tool_output(turn.user.trim(), 1024);
             if !snippet.is_empty() {
                 let _ = write!(user, "\n- Turn {number} user: {snippet}");
             }
         }
         append_folded_steps(&mut assistant, &turn.steps, Some(number));
     }
+    progress::pin_plan(
+        &mut assistant,
+        latest_plan(turns.iter().flat_map(|turn| &turn.steps)),
+    );
     let (user, text) = finish_conversation_summary(user, assistant);
     Turn {
         user,
@@ -1768,6 +1790,7 @@ fn summarize_folded_steps(steps: &[Step], existing_summary: Option<&str>) -> Str
     for step in steps {
         append_folded_steps(&mut summary, std::slice::from_ref(step), None);
     }
+    progress::pin_plan(&mut summary, latest_plan(steps.iter()));
     finish_summary(
         summary,
         COMPACT_STEP_SUMMARY_PREFIX,
@@ -1849,7 +1872,7 @@ fn compact_turns_inner(
                     && r.content.len() > COMPACT_TOOL_RESULT_THRESHOLD_BYTES
                 {
                     let orig_len = r.content.len();
-                    let excerpt = utf8_prefix(&r.content, COMPACT_TOOL_RESULT_EXCERPT_BYTES);
+                    let excerpt = progress::excerpt(&r.content);
                     r.content = format!(
                         "[compacted earlier tool result ({orig_len} bytes): {excerpt} ...]"
                     );
@@ -1857,10 +1880,23 @@ fn compact_turns_inner(
                 }
             }
             for block in &mut step.assistant {
-                if let ContentBlock::ToolUse { input, .. } = block {
+                if let ContentBlock::ToolUse { name, input, .. } = block {
                     if input.get("_compacted").and_then(Value::as_bool) != Some(true) {
                         let serialized = input.to_string();
                         if serialized.len() > COMPACT_TOOL_INPUT_THRESHOLD_BYTES {
+                            if let Some(plan) = crate::bot_workbench::reported_plan(name, input) {
+                                let field = if input["todos"].is_array() {
+                                    "todos"
+                                } else {
+                                    "steps"
+                                };
+                                let short = json!({(field):plan["steps"]});
+                                if *input != short {
+                                    *input = short;
+                                    compacted = true;
+                                }
+                                continue;
+                            }
                             let excerpt =
                                 utf8_prefix(&serialized, COMPACT_TOOL_RESULT_EXCERPT_BYTES);
                             let mut obj = serde_json::Map::new();
@@ -2560,12 +2596,14 @@ impl From<&str> for CallError {
 async fn send_sse<Compat, Meta>(
     api_key: &str,
     compat: &mut Compat,
+    call: &mut ModelCall,
     build: impl Fn(&Compat) -> (reqwest::RequestBuilder, Meta),
     fallback: impl Fn(&mut Compat, Meta, &str) -> bool,
 ) -> Result<reqwest::Response, CallError> {
     let mut retries = 0;
     loop {
         let (request, meta) = build(compat);
+        call.requests += 1;
         let response = request.send().await.map_err(|e| {
             CallError::Other(format!("API Error: network {}", classify_reqwest_error(&e)))
         })?;
@@ -2607,6 +2645,7 @@ async fn call_anthropic<W: AsyncWrite + Unpin>(
     active_attachments: &[crate::bridge_extras::InlineAttachment],
     tools: &[Value],
     compat: &mut AnthropicCompat,
+    call: &mut ModelCall,
     out: &mut W,
 ) -> Result<StepOutcome, CallError> {
     let url = anthropic_messages_url(&config.base_url);
@@ -2614,6 +2653,7 @@ async fn call_anthropic<W: AsyncWrite + Unpin>(
     let mut response = send_sse(
         api_key,
         compat,
+        call,
         |compat| {
             let (body, meta) = build_anthropic_request_body(
                 &config.model,
@@ -2977,6 +3017,7 @@ async fn call_openai<W: AsyncWrite + Unpin>(
     active_attachments: &[crate::bridge_extras::InlineAttachment],
     tools: &[Value],
     compat: &mut OpenAiCompat,
+    call: &mut ModelCall,
     out: &mut W,
 ) -> Result<StepOutcome, CallError> {
     let url = openai_chat_url(&config.base_url);
@@ -2984,6 +3025,7 @@ async fn call_openai<W: AsyncWrite + Unpin>(
     let mut response = send_sse(
         api_key,
         compat,
+        call,
         |compat| {
             let (messages, had_pdf) =
                 build_openai_messages(system, turns, active_attachments, compat.pdf_documents);
@@ -3244,9 +3286,9 @@ fn load_session(dir: Option<&Path>, id: &str) -> Result<Vec<Turn>, String> {
     Ok(saved.turns)
 }
 
-fn save_session(dir: Option<&Path>, id: &str, mut turns: Vec<Turn>) -> Result<(), String> {
+fn save_session(dir: Option<&Path>, id: &str, turns: &[Turn]) -> Result<(), String> {
     let Some(dir) = dir else { return Ok(()) };
-    turns.drain(..turns.len().saturating_sub(MAX_SAVED_TURNS));
+    let turns = &turns[turns.len().saturating_sub(MAX_SAVED_TURNS)..];
     crate::bridge_extras::persist_session(dir, id, &SessionFile { version: 1, turns })
 }
 
@@ -3445,7 +3487,12 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
         let mut subagent_calls_total: usize = 0;
         let mut subagent_tasks_total: usize = 0;
 
+        let mut progress = Progress::default();
+        let mut checkpointed = false;
         for iteration in 0..max_iterations {
+            let mut call = ModelCall::start();
+            let reminder = progress.hint.map(|hint| format!("{system}\n{hint}"));
+            let instructions = reminder.as_deref().unwrap_or(&system);
             compact_turns_for_budget(
                 &mut turns,
                 prefix_bytes,
@@ -3466,11 +3513,12 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
                             client,
                             config,
                             api_key,
-                            &system,
+                            instructions,
                             &turns,
                             &active_attachments,
                             &tools,
                             &mut anthropic_compat,
+                            &mut call,
                             &mut stream,
                         )
                         .await
@@ -3480,11 +3528,12 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
                             client,
                             config,
                             api_key,
-                            &system,
+                            instructions,
                             &turns,
                             &active_attachments,
                             &tools,
                             &mut openai_compat,
+                            &mut call,
                             &mut stream,
                         )
                         .await
@@ -3517,8 +3566,9 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
                             "type": "result",
                             "subtype": "error_during_execution",
                             "is_error": true,
-                            "session_id": "",
+                            "session_id": if checkpointed {session_id.as_str()} else {""},
                             "result": scrubbed,
+                            "runtime": call.metrics(None),
                             "usage": total_usage.to_json(),
                         }),
                     )
@@ -3549,6 +3599,7 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
                     out,
                     &json!({
                         "type": "assistant",
+                        "runtime": call.metrics((outcome.usage != UsageTotals::default()).then(|| outcome.usage.to_json())),
                         "message": {
                             "content": assistant_event_blocks(&outcome.blocks),
                         }
@@ -3577,8 +3628,9 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
                             "type": "result",
                             "subtype": "error_during_execution",
                             "is_error": true,
-                            "session_id": "",
+                            "session_id": if checkpointed {session_id.as_str()} else {""},
                             "result": msg,
+                            "runtime": call.metrics((outcome.usage != UsageTotals::default()).then(|| outcome.usage.to_json())),
                             "usage": total_usage.to_json()
                         }),
                     )
@@ -3609,15 +3661,17 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
                             .then_some(name)
                         },
                     );
-                    reads = futures_util::future::join_all(
-                        batch
-                            .iter()
-                            .map(|&(_, name, input)| tool_ctx.execute(name, input)),
-                    )
-                    .await
-                    .into_iter();
+                    reads =
+                        futures_util::future::join_all(batch.iter().map(|&(_, name, input)| {
+                            progress::timed(tool_ctx.execute(name, input))
+                        }))
+                        .await
+                        .into_iter();
                 }
-                let (content, is_error) = if let Some(result) = reads.next() {
+                let started = Instant::now();
+                let mut measured = None;
+                let (content, is_error) = if let Some((result, elapsed)) = reads.next() {
+                    measured = Some(elapsed);
                     result
                 } else if let Some(parse_err) = outcome.malformed_tools.get(id) {
                     (scrub_text(parse_err, api_key), true)
@@ -3689,8 +3743,17 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
                 } else {
                     tool_ctx.execute(name, input).await
                 };
+                let duration = measured.unwrap_or_else(|| progress::elapsed_ms(started));
+                progress.observe(
+                    name,
+                    input,
+                    &content,
+                    is_error,
+                    tool_ctx.resolve_mcp_name(name).is_none(),
+                );
                 user_content.push(json!({
                     "type": "tool_result",
+                    "duration_ms": duration,
                     "tool_use_id": id,
                     "content": content,
                     "is_error": is_error,
@@ -3702,17 +3765,6 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
                 });
             }
 
-            emit_json(
-                out,
-                &json!({
-                    "type": "user",
-                    "message": {
-                        "content": user_content,
-                    }
-                }),
-            )
-            .await?;
-
             if let Some(current) = turns.last_mut() {
                 current.steps.push(Step {
                     assistant: outcome.blocks,
@@ -3720,21 +3772,38 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
                 });
             }
 
-            if iteration + 1 == max_iterations {
-                let msg = format!("Reached maximum tool loop limit ({max_iterations} iterations)");
-                if persist_session {
-                    if let Err(error) =
-                        save_session(config.sessions_dir.as_deref(), &session_id, turns)
-                    {
-                        eprintln!("{error}");
-                        session_id.clear();
-                    }
+            // Commit the entire tool-use/result pair before acknowledging it to the parent.
+            // An error saving history must never cause a completed write to run again.
+            checkpointed = persist_session
+                && config.sessions_dir.is_some()
+                && save_session(config.sessions_dir.as_deref(), &session_id, &turns)
+                    .map_err(|error| eprintln!("{error}"))
+                    .is_ok();
+            emit_json(
+                out,
+                &json!({
+                    "type": "user",
+                    "checkpoint_saved": checkpointed,
+                    "message": { "content": user_content },
+                }),
+            )
+            .await?;
+
+            let stalled = progress.stalled();
+            if stalled || iteration + 1 == max_iterations {
+                if !checkpointed {
+                    session_id.clear();
                 }
+                let msg = if stalled {
+                    progress::STOP.to_owned()
+                } else {
+                    format!("Reached maximum tool loop limit ({max_iterations} iterations)")
+                };
                 let _ = emit_json(
                     out,
                     &json!({
                         "type": "result",
-                        "subtype": "error_max_turns",
+                        "subtype": if stalled {"error_no_progress"} else {"error_max_turns"},
                         "is_error": true,
                         "session_id": session_id,
                         "result": msg,
@@ -3748,7 +3817,7 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
 
         // A completed write must not be repeated because the optional resume file failed.
         if persist_session {
-            if let Err(error) = save_session(config.sessions_dir.as_deref(), &session_id, turns) {
+            if let Err(error) = save_session(config.sessions_dir.as_deref(), &session_id, &turns) {
                 eprintln!("{error}");
                 session_id.clear();
             }
