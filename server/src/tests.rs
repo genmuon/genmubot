@@ -1551,6 +1551,7 @@ async fn tab_model_requests_merge_and_cli_default_reaches_the_worker() {
         .unwrap();
     async fn run_choice(a: &App, thread: &str, request: &str) -> Value {
         let (running, failed) = worker_launch_events(a, thread, request).await;
+        assert_eq!(running["execution_node"], node::SERVER, "{request}");
         assert!(
             failed
                 .to_string()
