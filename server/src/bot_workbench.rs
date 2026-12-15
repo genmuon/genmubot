@@ -408,7 +408,7 @@ pub async fn chat(
     Path(id): Path<String>,
     Query(q): Query<ChatQuery>,
 ) -> ApiResult {
-    chat_for(a, id, q, None, false).await
+    chat_for(a, id, q, None, false, false).await
 }
 
 pub async fn chat_route(
@@ -416,6 +416,7 @@ pub async fn chat_route(
     Path(id): Path<String>,
     Query(q): Query<ChatQuery>,
     headers: HeaderMap,
+    widget_read: Option<axum::Extension<crate::islands::own::SharedWidgetRead>>,
 ) -> ApiResult {
     let author = a.hooks.policy().author(&a, &headers);
     let reader = author.as_ref().map(|(user, _)| approvals::TeamReader {
@@ -424,7 +425,8 @@ pub async fn chat_route(
         head: a.hooks.policy().central_approver(&headers),
     });
     let private = a.hooks.policy().central_private_enabled(&headers);
-    chat_for(a, id, q, reader, private).await
+    let shared_widget = widget_read.is_some() && a.hooks.policy().shared(&a);
+    chat_for(a, id, q, reader, private, shared_widget).await
 }
 
 fn chat_entries(mut rows: rusqlite::Rows<'_>) -> rusqlite::Result<(Vec<Value>, bool)> {
@@ -500,7 +502,14 @@ async fn chat_for(
     q: ChatQuery,
     reader: Option<approvals::TeamReader<'_>>,
     private: bool,
+    shared_widget: bool,
 ) -> ApiResult {
+    if shared_widget && q.thread.starts_with("u-") {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "团队挂件只能读取所属 Bot 的数据".into(),
+        ));
+    }
     let history = q.history_only && q.before.is_some();
     let c = a.read_db();
     let viewer = reader.map(|reader| reader.user);
@@ -521,8 +530,12 @@ async fn chat_for(
         if let Some(reader) = reader.filter(|reader| !reader.admin) {
             computer::retain_member_grants(&mut bot["computer_grants"], reader.user);
             bot["thread_grants"] = json!([]);
+        } else if shared_widget {
+            bot["computer_grants"] = json!([]);
+            bot["thread_grants"] = json!([]);
         }
-        let (tabs, pending) = threads::list_with_main_pending(&a, &c, &id, &main, reader, private)?;
+        let (tabs, pending) =
+            threads::list_with_main_pending(&a, &c, &id, &main, reader, private, shared_widget)?;
         let anchor = q
             .forgotten_after
             .as_deref()

@@ -506,8 +506,8 @@ fn os_sandbox_writes<'a>(
         vault_boundary?;
         (vec![sessions_dir.to_path_buf()], Vec::new())
     } else {
-        let fallback = vault_boundary.is_some_and(local_vault::Boundary::is_fallback);
-        if !matches!(provider, "antigravity" | "gemini") && !fallback {
+        let boundary = vault_boundary?;
+        if boundary.is_native() {
             return None;
         }
         match provider {
@@ -551,6 +551,20 @@ fn os_sandbox_writes<'a>(
                 }
                 (dirs, prefixes)
             }
+            "opencode" => {
+                let cli_home = launch.profile.cli_home();
+                let mut dirs = vec![
+                    cli_home.join(".local/share/opencode"),
+                    cli_home.join(".local/state/opencode"),
+                    cli_home.join(".cache/opencode"),
+                ];
+                if cfg!(target_os = "macos") {
+                    dirs.push(cli_home.join("Library/Caches"));
+                } else {
+                    dirs.push(cli_home.join(".cache"));
+                }
+                (dirs, Vec::new())
+            }
             _ => return None,
         }
     };
@@ -580,6 +594,23 @@ fn os_sandbox_writes<'a>(
         readable_files,
         api_ports: loopback_ports(launch.origins),
     })
+}
+
+fn configure_claude_setting_sources(
+    args: &mut Vec<String>,
+    vault_boundary: Option<local_vault::Boundary>,
+    owners_own_run: bool,
+) -> Result<(), String> {
+    if vault_boundary.is_some() {
+        // Project settings may run code outside the shell sandbox. The Bot can still read the
+        // project's instructions with its ordinary file tools.
+        claude_settings_sources(args)?.clear();
+    } else if owners_own_run {
+        // The owner's own Bot on the owner's own computer runs Claude Code as the terminal has
+        // it: their settings, plugins and MCP servers too.
+        terminal_claude_args(args);
+    }
+    Ok(())
 }
 
 fn claude_vendor_environment(
@@ -1749,15 +1780,8 @@ pub async fn run(
         }
         own_program(&launch)?
     } else {
-        if provider == "claude" && vault_boundary.is_some_and(|b| b.is_native() || b.is_fallback())
-        {
-            // Project settings may run code outside the shell sandbox. The Bot can still read the
-            // project's instructions with its ordinary file tools.
-            claude_settings_sources(&mut args)?.clear();
-        } else if provider == "claude" && owners_own(&launch) {
-            // The owner's own Bot on the owner's own computer runs Claude Code as the terminal has
-            // it: their settings, plugins and MCP servers too.
-            terminal_claude_args(&mut args);
+        if provider == "claude" {
+            configure_claude_setting_sources(&mut args, vault_boundary, owners_own(&launch))?;
         }
         let sandbox = match scoped_desktop {
             Some(ScopedDesktopProfile::Api(profile)) => {

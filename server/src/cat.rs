@@ -819,7 +819,7 @@ fn heading_in(heading: &str, language: &str) -> String {
     let chars: Vec<char> = heading.chars().collect();
     let mut at = 0;
     while at < chars.len() {
-        // The longest label that starts here, so 「资料空间」 is the Space and not a profile.
+        // The longest label that starts here, so "Space" is matched as a whole label rather than a prefix.
         let named = (at + 2..=chars.len()).rev().find_map(|end| {
             let label: String = chars[at..end].iter().collect();
             let name = |words: &[&'static Value; 2]| {
@@ -1729,7 +1729,7 @@ mod tests {
     fn an_extension_names_its_own_controls_in_its_words() {
         // Keys of their own: the registration lasts for the whole test binary.
         register_extra_words(&[
-            // 中 is a core key no other test labels: the extension's copy wins.
+            // A core key no other test labels: the extension's copy wins.
             (
                 "zh",
                 r#"{"ui": {"打卡（小猫测试）": "打卡", "中": "中档"}}"#,

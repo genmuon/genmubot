@@ -11,11 +11,43 @@
   const parseJSON = JSON.parse;
   const stringifyJSON = JSON.stringify;
   const jsonKeys = Object.keys;
+  const objectEntries = Object.entries;
+  const freezeObject = Object.freeze;
   const jsonObject = Object.create;
   const jsonArray = Array.isArray;
   const jsonPrototype = Object.setPrototypeOf;
   const jsonProperty = Object.defineProperty;
-  const stringIncludes = Function.prototype.call.bind(String.prototype.includes);
+  const callFn = Function.prototype.call;
+  const stringIncludes = callFn.bind(String.prototype.includes);
+  const stringStartsWith = callFn.bind(String.prototype.startsWith);
+  const stringSlice = callFn.bind(String.prototype.slice);
+  const stringToUpperCase = callFn.bind(String.prototype.toUpperCase);
+  const regexExec = callFn.bind(RegExp.prototype.exec);
+  const regexTest = (re, s) => regexExec(re, s) !== null;
+  const arrayIncludes = callFn.bind(Array.prototype.includes);
+  const arraySome = callFn.bind(Array.prototype.some);
+  const arrayEvery = callFn.bind(Array.prototype.every);
+  const arrayMap = callFn.bind(Array.prototype.map);
+  const arrayFilter = callFn.bind(Array.prototype.filter);
+  const arrayFlat = callFn.bind(Array.prototype.flat);
+  const arrayPush = callFn.bind(Array.prototype.push);
+  const setHas = callFn.bind(Set.prototype.has);
+  const mapGet = callFn.bind(Map.prototype.get);
+  const mapSet = callFn.bind(Map.prototype.set);
+  const mapDelete = callFn.bind(Map.prototype.delete);
+  const mapEntries = callFn.bind(Map.prototype.entries);
+  const numberIsFinite = Number.isFinite;
+  const numberIsInteger = Number.isInteger;
+  const toNumber = Number;
+  const toString = String;
+  const toBoolean = Boolean;
+  const mathMax = Math.max;
+  function deepFreeze(value) {
+    if (value === null || typeof value !== "object") return value;
+    const keys = jsonKeys(value);
+    for (let i = 0; i < keys.length; i++) deepFreeze(value[keys[i]]);
+    return freezeObject(value);
+  }
   function snapshot(value, callbacks = false) {
     const kind = typeof value;
     if (kind === "bigint") throw new TypeError("JSON data cannot contain bigint");
@@ -72,7 +104,7 @@
     empty: ["value"],
   };
   const HANDLERS = new Set(["press", "change", "submit", "move", "key"]);
-  const isHandler = (t, key) => HANDLERS.has(key) && (key !== "key" || t === "draw");
+  const isHandler = (t, key) => setHas(HANDLERS, key) && (key !== "key" || t === "draw");
   const PARENTS = new Set(["card", "rows", "row", "stack", "columns", "spread", "grid"]);
   // What a row holds at its trailing edge.
   const TRAILING = new Set(["text", "badge", "icon", "button", "toggle", "check"]);
@@ -91,6 +123,14 @@
   ]);
   const COLORS = new Set(["text", "muted", "accent", "surface", "success", "warning", "danger", "iris"]);
   const NEEDS = /^(secret:[a-z][a-z0-9_]{0,31}|schedule)$/;
+  const SOURCE_NAME_RE = /^[a-z][a-zA-Z0-9_]{0,31}$/;
+  const HTTPS_SOURCE_RE = /^https:\/\/[^/\s]+/;
+  const SECRET_ANY_RE = /\{secret:/;
+  const SECRET_PLACEHOLDER_RE = /\{secret:([a-z0-9_]+)\}/g;
+  const DATA_IMAGE_RE = /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/;
+  const HTTPS_URL_RE = /^https:\/\/[^\s]+$/;
+  const HEX_COLOR_RE = /^#[0-9a-f]{6}([0-9a-f]{2})?$/i;
+  const WIDGET_LINE_RE = /widget\.js:(\d+)/;
   const NODE_LIMIT = 4000;
   const SOURCE_LIMIT = 8;
   const BAR_LIMIT = 64;
@@ -125,14 +165,17 @@
   const fail = (message) => {
     throw new Error(message);
   };
-  const plain = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+  const plain = (value) => value !== null && typeof value === "object" && !jsonArray(value);
 
   // ---- components ----
   const kids = (list) =>
-    list
-      .flat(Infinity)
-      .filter((c) => c !== null && c !== undefined && c !== false && c !== true && c !== "")
-      .map((c) => (typeof c === "string" || typeof c === "number" ? g.text(c) : c));
+    arrayMap(
+      arrayFilter(
+        arrayFlat(list, Infinity),
+        (c) => c !== null && c !== undefined && c !== false && c !== true && c !== "",
+      ),
+      (c) => (typeof c === "string" || typeof c === "number" ? g.text(c) : c),
+    );
   const node = (t, p = {}, c) => (c ? { t, p, c: kids(c) } : { t, p });
   const withProps = (t) => (props, ...c) =>
     plain(props) && !props.t ? node(t, props, c) : node(t, {}, [props, ...c]);
@@ -180,34 +223,48 @@
     effects.keep = ctx.kept;
   };
   g.request = ({ connector, method = "POST", path, query, body, done } = {}) => {
-    if (typeof connector !== "string" || typeof path !== "string" || !path.startsWith("/"))
+    if (typeof connector !== "string" || typeof path !== "string" || !stringStartsWith(path, "/"))
       fail("request() needs a connector and a path starting with /");
     const id = nextId++;
-    if (typeof done === "function") pending.set(id, done);
-    effects.requests.push({ id, connector, method: String(method).toUpperCase(), path, query, body });
+    if (typeof done === "function") mapSet(pending, id, done);
+    arrayPush(effects.requests, {
+      id,
+      connector,
+      method: stringToUpperCase(toString(method)),
+      path,
+      query,
+      body,
+    });
     return id;
   };
   g.open = (url) => {
     if (!allowed(url)) fail(`open() can't take ${url}`);
-    effects.open.push(url);
+    arrayPush(effects.open, url);
   };
-  g.refresh = (name) => effects.refresh.push(name ?? null);
+  g.refresh = (name) => arrayPush(effects.refresh, name ?? null);
   g.every = (ms, fn) => {
     if (typeof fn !== "function") fail("every(ms, fn) needs a function");
     const id = nextId++;
-    timers.set(id, { ms: Math.max(16, Number(ms) || 0), fn });
+    mapSet(timers, id, { ms: mathMax(16, toNumber(ms) || 0), fn });
     effects.timers = list();
     return id;
   };
   g.stop = (id) => {
-    timers.delete(id);
+    mapDelete(timers, id);
     effects.timers = list();
   };
   g.notify = (title, body = "") => {
     if (!scheduled) fail("notify() only works inside schedule.run");
-    effects.notify.push({ title: String(title).slice(0, 80), body: String(body).slice(0, 240) });
+    arrayPush(effects.notify, {
+      title: stringSlice(toString(title), 0, 80),
+      body: stringSlice(toString(body), 0, 240),
+    });
   };
-  const list = () => [...timers].map(([id, t]) => [id, t.ms]);
+  const list = () => {
+    const out = [];
+    for (const [id, t] of mapEntries(timers)) arrayPush(out, [id, t.ms]);
+    return out;
+  };
 
   // ---- formatting; QuickJS has no Intl ----
   const WORDS = {
@@ -271,40 +328,54 @@
   g.widget = (given) => {
     if (spec) fail("Call widget() once");
     if (!plain(given) || typeof given.view !== "function") fail("widget({ view }) needs a view function");
-    const needs = given.needs ?? [];
-    if (!Array.isArray(needs) || needs.some((n) => typeof n !== "string" || !NEEDS.test(n)))
+    const rawNeeds = given.needs ?? [];
+    if (!jsonArray(rawNeeds)) fail("needs takes \"secret:name\" and \"schedule\"");
+    const needs = deepFreeze(snapshot(parseJSON(encode(rawNeeds)), true));
+    if (!jsonArray(needs) || arraySome(needs, (n) => typeof n !== "string" || !regexTest(NEEDS, n)))
       fail("needs takes \"secret:name\" and \"schedule\"");
-    const sources = given.sources ?? {};
-    if (!plain(sources) || Object.keys(sources).length > SOURCE_LIMIT)
+    const rawSources = given.sources ?? {};
+    if (!plain(rawSources)) fail(`sources takes up to ${SOURCE_LIMIT} named sources`);
+    const sources = deepFreeze(snapshot(parseJSON(encode(rawSources)), true));
+    if (!plain(sources) || jsonKeys(sources).length > SOURCE_LIMIT)
       fail(`sources takes up to ${SOURCE_LIMIT} named sources`);
-    for (const [name, source] of Object.entries(sources)) checkSource(name, source, needs);
+    for (const [name, source] of objectEntries(sources)) checkSource(name, source, needs);
+    let schedule;
     if (given.schedule !== undefined) {
       const s = given.schedule;
-      if (!needs.includes("schedule")) fail("A schedule needs \"schedule\" in needs");
-      if (!plain(s) || typeof s.run !== "function" || !(Number(s.every) >= 300))
+      if (!arrayIncludes(needs, "schedule")) fail("A schedule needs \"schedule\" in needs");
+      const every = toNumber(s?.every);
+      if (!plain(s) || typeof s.run !== "function" || !numberIsFinite(every) || !(every >= 300))
         fail("schedule takes { every: seconds of at least 300, run }");
+      schedule = freezeObject({ __proto__: null, every, run: s.run });
     }
-    spec = { __proto__: null, ...given, needs, sources };
+    spec = { __proto__: null, view: given.view, needs, sources, schedule };
   };
   function checkSource(name, source, needs) {
-    if (!/^[a-z][a-zA-Z0-9_]{0,31}$/.test(name)) fail(`Source name ${name} must be a short identifier`);
+    if (!regexTest(SOURCE_NAME_RE, name)) fail(`Source name ${name} must be a short identifier`);
     if (!plain(source)) fail(`Source ${name} must be an object`);
     const every = source.every ?? 0;
-    if (typeof every !== "number" || (every !== 0 && every < 60)) fail(`Source ${name}: every is 0 or at least 60 seconds`);
+    if (typeof every !== "number" || !numberIsFinite(every) || (every !== 0 && every < 60))
+      fail(`Source ${name}: every is 0 or at least 60 seconds`);
     if (source.connector !== undefined) {
-      if (typeof source.connector !== "string" || typeof source.get !== "string" || !source.get.startsWith("/"))
+      if (typeof source.connector !== "string" || typeof source.get !== "string" || !stringStartsWith(source.get, "/"))
         fail(`Source ${name}: a connector source is { connector, get: "/path" }`);
       return;
     }
     const url = source.get ?? source.post;
-    if (typeof url !== "string" || !/^https:\/\/[^/\s]+/.test(url) || (source.get && source.post))
+    if (typeof url !== "string" || !regexTest(HTTPS_SOURCE_RE, url) || (source.get && source.post))
       fail(`Source ${name}: give get or post with an https:// address`);
-    for (const [key, value] of Object.entries(source.headers ?? {})) {
+    if (source.headers !== undefined && !plain(source.headers))
+      fail(`Source ${name}: headers must be an object`);
+    for (const [key, value] of objectEntries(source.headers ?? {})) {
       if (typeof value !== "string") fail(`Source ${name}: header ${key} must be text`);
-      for (const [, secret] of value.matchAll(/\{secret:([a-z0-9_]+)\}/g))
-        if (!needs.includes(`secret:${secret}`)) fail(`Source ${name} uses secret:${secret}; add it to needs`);
+      SECRET_PLACEHOLDER_RE.lastIndex = 0;
+      let match;
+      while ((match = regexExec(SECRET_PLACEHOLDER_RE, value)) !== null) {
+        if (!arrayIncludes(needs, `secret:${match[1]}`))
+          fail(`Source ${name} uses secret:${match[1]}; add it to needs`);
+      }
     }
-    if (/\{secret:/.test(url) || /\{secret:/.test(encode(source.body ?? null)))
+    if (regexTest(SECRET_ANY_RE, url) || regexTest(SECRET_ANY_RE, encode(source.body ?? null)))
       fail(`Source ${name}: a secret only goes in headers`);
   }
   // A widget that reads private data may only show or open addresses it already has.
@@ -322,8 +393,8 @@
   };
   function allowed(url) {
     if (typeof url !== "string") return false;
-    if (/^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/.test(url)) return true;
-    if (!/^https:\/\/[^\s]+$/.test(url) || url.length > 2048) return false;
+    if (regexTest(DATA_IMAGE_RE, url)) return true;
+    if (!regexTest(HTTPS_URL_RE, url) || url.length > 2048) return false;
     return !isPrivate() || stringIncludes(code, url) || stringIncludes(seen, url);
   }
 
@@ -334,31 +405,32 @@
     if (depth > 24) fail("Parts nest up to 24 deep");
     const keys = KINDS[n.t];
     const p = jsonObject(null);
-    for (const [key, value] of Object.entries(n.p ?? {})) {
+    for (const [key, value] of objectEntries(n.p ?? {})) {
       if (value === undefined || value === null) continue;
-      if (!keys.includes(key)) fail(`${n.t} has no ${key}`);
+      if (!arrayIncludes(keys, key)) fail(`${n.t} has no ${key}`);
       if (isHandler(n.t, key)) {
         if (typeof value !== "function") fail(`${n.t}.${key} must be a function`);
-        p[key] = { $h: handlers.push(value) - 1 };
+        p[key] = { $h: arrayPush(handlers, value) - 1 };
       } else p[key] = value;
     }
     props(n.t, p);
     const out = { __proto__: null, t: n.t, p };
     if (n.c) {
-      if (!PARENTS.has(n.t)) fail(`${n.t} can't hold other parts`);
-      out.c = kids(n.c).map((c) => check(c, depth + 1, count));
-      if (n.t === "row" && (out.c.length > 2 || out.c.some((c) => !TRAILING.has(c.t))))
+      if (!setHas(PARENTS, n.t)) fail(`${n.t} can't hold other parts`);
+      if (!jsonArray(n.c)) fail(`${n.t} children must be a list`);
+      out.c = arrayMap(kids(n.c), (c) => check(c, depth + 1, count));
+      if (n.t === "row" && (out.c.length > 2 || arraySome(out.c, (c) => !setHas(TRAILING, c.t))))
         fail(`A row ends in up to two of ${[...TRAILING]}`);
     }
     return out;
   }
   const str = (p, key, t) => {
     if (p[key] === undefined) return;
-    if (typeof p[key] === "number") p[key] = String(p[key]);
+    if (typeof p[key] === "number") p[key] = toString(p[key]);
     if (typeof p[key] !== "string") fail(`${t}.${key} must be text`);
   };
   const num = (p, key, t) => {
-    if (p[key] !== undefined && !Number.isFinite(p[key])) fail(`${t}.${key} must be a number`);
+    if (p[key] !== undefined && !numberIsFinite(p[key])) fail(`${t}.${key} must be a number`);
   };
   const bool = (p, key, t) => {
     if (p[key] !== undefined && typeof p[key] !== "boolean") fail(`${t}.${key} must be a boolean`);
@@ -368,7 +440,7 @@
   };
   const tone = (p, t) => {
     const all = [...({ __proto__: null, text: ["muted", "strong"], icon: ["muted"] }[t] ?? []), ...TONES];
-    if (p.tone !== undefined && !all.includes(p.tone)) fail(`${t}.tone is one of ${all}`);
+    if (p.tone !== undefined && !arrayIncludes(all, p.tone)) fail(`${t}.tone is one of ${all}`);
   };
   function props(t, p) {
     for (const key of ["source", "title", "hero", "label", "meta", "tag", "placeholder", "alt", "caption", "center"]) str(p, key, t);
@@ -386,60 +458,60 @@
     if (t === "image") url(p, "src", t);
     if (t === "link") url(p, "url", t);
     tone(p, t);
-    if (t === "icon" ? !ICONS.has(p.name) : p.icon !== undefined && !ICONS.has(p.icon))
+    if (t === "icon" ? !setHas(ICONS, p.name) : p.icon !== undefined && !setHas(ICONS, p.icon))
       fail(`An icon is one of ${[...ICONS].join(", ")}`);
-    if (t === "icon" && p.size !== undefined && !["small", "large"].includes(p.size)) fail("icon.size is small or large");
+    if (t === "icon" && p.size !== undefined && !arrayIncludes(["small", "large"], p.size)) fail("icon.size is small or large");
     if (t === "text") {
-      if (p.size !== undefined && !["small", "body", "stat", "hero"].includes(p.size)) fail("text.size is small, body, stat or hero");
-      if (p.align !== undefined && !["start", "center", "end"].includes(p.align)) fail("text.align is start, center or end");
+      if (p.size !== undefined && !arrayIncludes(["small", "body", "stat", "hero"], p.size)) fail("text.size is small, body, stat or hero");
+      if (p.align !== undefined && !arrayIncludes(["start", "center", "end"], p.align)) fail("text.align is start, center or end");
     }
-    if (t === "button" && p.variant !== undefined && !["primary", "secondary"].includes(p.variant))
+    if (t === "button" && p.variant !== undefined && !arrayIncludes(["primary", "secondary"], p.variant))
       fail("button.variant is primary or secondary");
-    if (t === "input" && p.kind !== undefined && !["text", "number", "password", "date", "time", "multiline"].includes(p.kind))
+    if (t === "input" && p.kind !== undefined && !arrayIncludes(["text", "number", "password", "date", "time", "multiline"], p.kind))
       fail("input.kind is text, number, password, date, time or multiline");
-    if (t === "image" && p.size !== undefined && !["logo", "small", "medium", "full"].includes(p.size))
+    if (t === "image" && p.size !== undefined && !arrayIncludes(["logo", "small", "medium", "full"], p.size))
       fail("image.size is logo, small, medium or full");
-    if (t === "image" && p.ratio !== undefined && !["square", "wide", "tall"].includes(p.ratio))
+    if (t === "image" && p.ratio !== undefined && !arrayIncludes(["square", "wide", "tall"], p.ratio))
       fail("image.ratio is square, wide or tall");
     if (t === "row" && p.notes !== undefined) {
-      if (!Array.isArray(p.notes) || p.notes.length > 8) fail("row.notes takes up to 8 items");
-      p.notes = p.notes.map((item) => {
+      if (!jsonArray(p.notes) || p.notes.length > 8) fail("row.notes takes up to 8 items");
+      p.notes = arrayMap(p.notes, (item) => {
         if (typeof item === "string") return [item, ""];
         if (
           plain(item) &&
           typeof item.text === "string" &&
-          (item.tone === undefined || item.tone === null || TONES.has(item.tone))
+          (item.tone === undefined || item.tone === null || setHas(TONES, item.tone))
         )
           return [item.text, item.tone ?? ""];
         fail(`row.notes items are text or { text, tone } (tone: ${[...TONES]})`);
       });
     }
     // A third item colours a dot ahead of the name: the legend of a chart drawn beside it.
-    if (t === "pairs" && (!Array.isArray(p.items) || p.items.some((i) => !Array.isArray(i) || i.length < 2 || i.length > 3 || (i[2] !== undefined && !LEGEND.includes(i[2])))))
+    if (t === "pairs" && (!jsonArray(p.items) || arraySome(p.items, (i) => !jsonArray(i) || i.length < 2 || i.length > 3 || (i[2] !== undefined && !arrayIncludes(LEGEND, i[2])))))
       fail(`pairs takes [[name, value], …]; a third item is one of ${LEGEND}`);
-    if (t === "pairs") p.items = p.items.map(([a, b, dot]) => (dot ? [String(a), String(b), dot] : [String(a), String(b)]));
-    if (t === "steps" && (!Array.isArray(p.items) || !p.items.length)) fail("steps takes a list of names");
-    if (t === "steps") p.items = p.items.map(String);
+    if (t === "pairs") p.items = arrayMap(p.items, ([a, b, dot]) => (dot ? [toString(a), toString(b), dot] : [toString(a), toString(b)]));
+    if (t === "steps" && (!jsonArray(p.items) || !p.items.length)) fail("steps takes a list of names");
+    if (t === "steps") p.items = arrayMap(p.items, toString);
     if (t === "select" || t === "tabs") {
-      if (!Array.isArray(p.options)) fail(`${t}.options is a list`);
-      p.options = p.options.map((o) => (plain(o) ? { value: String(o.value), label: String(o.label ?? o.value) } : { value: String(o), label: String(o) }));
-      if (p.value !== undefined) p.value = String(p.value);
+      if (!jsonArray(p.options)) fail(`${t}.options is a list`);
+      p.options = arrayMap(p.options, (o) => (plain(o) ? { value: toString(o.value), label: toString(o.label ?? o.value) } : { value: toString(o), label: toString(o) }));
+      if (p.value !== undefined) p.value = toString(p.value);
     }
     // A line can be several: one list of numbers each, drawn in LEGEND's order.
-    const several = t === "line" && Array.isArray(p.values) && p.values.length > 0 && p.values.every(Array.isArray);
-    if (several && (p.values.length > LEGEND.length || p.values.some((list) => list.some((v) => !Number.isFinite(v)))))
+    const several = t === "line" && jsonArray(p.values) && p.values.length > 0 && arrayEvery(p.values, jsonArray);
+    if (several && (p.values.length > LEGEND.length || arraySome(p.values, (list) => arraySome(list, (v) => !numberIsFinite(v)))))
       fail(`line takes a list of numbers, or up to ${LEGEND.length} such lists`);
-    if ((t === "bars" || t === "line") && !several && (!Array.isArray(p.values) || p.values.some((v) => !Number.isFinite(v))))
+    if ((t === "bars" || t === "line") && !several && (!jsonArray(p.values) || arraySome(p.values, (v) => !numberIsFinite(v))))
       fail(`${t} takes a list of numbers`);
     if (t === "bars" && p.values.length > BAR_LIMIT)
       fail(`bars takes up to ${BAR_LIMIT} numbers`);
-    if (t === "line" && (several ? p.values.some((list) => list.length > LINE_LIMIT) : p.values.length > LINE_LIMIT))
+    if (t === "line" && (several ? arraySome(p.values, (list) => list.length > LINE_LIMIT) : p.values.length > LINE_LIMIT))
       fail(`line takes up to ${LINE_LIMIT} numbers`);
     if ((t === "bars" || t === "line") && p.labels !== undefined) {
-      if (!Array.isArray(p.labels)) fail(`${t}.labels is a list`);
+      if (!jsonArray(p.labels)) fail(`${t}.labels is a list`);
       const limit = t === "bars" ? BAR_LIMIT : LINE_LIMIT;
       if (p.labels.length > limit) fail(`${t}.labels takes up to ${limit} items`);
-      p.labels = p.labels.map(String);
+      p.labels = arrayMap(p.labels, toString);
     }
     if ((t === "bars" || t === "line") && p.height !== undefined && (p.height < 48 || p.height > 220))
       fail(`${t}.height is between 48 and 220`);
@@ -450,36 +522,36 @@
         if (p.size < 44 || p.size > 128) fail("ring.size is between 44 and 128");
       }
     }
-    if ((t === "ring" || t === "progress") && !Number.isFinite(p.value)) fail(`${t} takes { value, max }`);
-    if (t === "stat" && p.selected !== undefined) p.selected = Boolean(p.selected);
+    if ((t === "ring" || t === "progress") && !numberIsFinite(p.value)) fail(`${t} takes { value, max }`);
+    if (t === "stat" && p.selected !== undefined) p.selected = toBoolean(p.selected);
     // One release is one event: a second handler's number would be stale once the first redrew.
     if (t === "draw" && p.press && p.move) fail("draw takes press or move, not both: move's up phase is the tap");
     if (t === "draw") shapes(p);
   }
   function color(value) {
     if (value === undefined) return;
-    if (typeof value !== "string" || !(COLORS.has(value) || /^#[0-9a-f]{6}([0-9a-f]{2})?$/i.test(value)))
+    if (typeof value !== "string" || !(setHas(COLORS, value) || regexTest(HEX_COLOR_RE, value)))
       fail(`A color is one of ${[...COLORS]} or #rrggbb`);
   }
   function shapes(p) {
     if (!(p.width > 0 && p.height > 0)) fail("draw takes { width, height, shapes }");
-    if (!Array.isArray(p.shapes) || p.shapes.length > 2000) fail("draw.shapes is a list of up to 2000 shapes");
-    const points = (v) => Array.isArray(v) && v.length >= 2 && v.every((q) => Array.isArray(q) && q.length === 2 && q.every(Number.isFinite));
+    if (!jsonArray(p.shapes) || p.shapes.length > 2000) fail("draw.shapes is a list of up to 2000 shapes");
+    const points = (v) => jsonArray(v) && v.length >= 2 && arrayEvery(v, (q) => jsonArray(q) && q.length === 2 && arrayEvery(q, numberIsFinite));
     for (const s of p.shapes) {
       if (!plain(s)) fail("Each shape is an object");
-      const kind = ["rect", "circle", "arc", "line", "polygon", "label"].filter((k) => s[k] !== undefined);
+      const kind = arrayFilter(["rect", "circle", "arc", "line", "polygon", "label"], (k) => s[k] !== undefined);
       if (kind.length !== 1) fail("A shape is one of rect, circle, arc, line, polygon or label");
       const v = s[kind[0]];
-      if (kind[0] === "rect" && !(Array.isArray(v) && v.length === 4 && v.every(Number.isFinite))) fail("rect: [x, y, w, h]");
-      if (kind[0] === "circle" && !(Array.isArray(v) && v.length === 3 && v.every(Number.isFinite))) fail("circle: [cx, cy, r]");
-      if (kind[0] === "arc" && !(Array.isArray(v) && v.length === 5 && v.every(Number.isFinite))) fail("arc: [cx, cy, r, from, to]");
+      if (kind[0] === "rect" && !(jsonArray(v) && v.length === 4 && arrayEvery(v, numberIsFinite))) fail("rect: [x, y, w, h]");
+      if (kind[0] === "circle" && !(jsonArray(v) && v.length === 3 && arrayEvery(v, numberIsFinite))) fail("circle: [cx, cy, r]");
+      if (kind[0] === "arc" && !(jsonArray(v) && v.length === 5 && arrayEvery(v, numberIsFinite))) fail("arc: [cx, cy, r, from, to]");
       if ((kind[0] === "line" || kind[0] === "polygon") && !points(v)) fail(`${kind[0]}: [[x, y], …]`);
-      if (kind[0] === "label" && !(Array.isArray(v) && v.length === 3 && Number.isFinite(v[0]) && Number.isFinite(v[1])))
+      if (kind[0] === "label" && !(jsonArray(v) && v.length === 3 && numberIsFinite(v[0]) && numberIsFinite(v[1])))
         fail("label: [x, y, text]");
-      if (kind[0] === "label") v[2] = String(v[2]);
+      if (kind[0] === "label") v[2] = toString(v[2]);
       color(s.fill);
       color(s.stroke);
-      for (const key of ["radius", "width", "size", "opacity"]) if (s[key] !== undefined && !Number.isFinite(s[key])) fail(`shape.${key} must be a number`);
+      for (const key of ["radius", "width", "size", "opacity"]) if (s[key] !== undefined && !numberIsFinite(s[key])) fail(`shape.${key} must be a number`);
     }
   }
 
@@ -510,7 +582,7 @@
       handlers = [];
       const view = { ...ctx };
       const tree = snapshot(spec.view(view), true);
-      const root = check(Array.isArray(tree) || !plain(tree) || !tree.t ? g.stack(tree) : tree, 0, { n: 0 });
+      const root = check(jsonArray(tree) || !plain(tree) || !tree.t ? g.stack(tree) : tree, 0, { n: 0 });
       return root;
     },
     event: ({ handler, value }) => {
@@ -519,12 +591,12 @@
       return call(fn, value);
     },
     tick: ({ timer }) => {
-      const t = timers.get(timer);
+      const t = mapGet(timers, timer);
       return t ? call(t.fn) : fresh();
     },
     done: ({ id, reply, error }) => {
-      const fn = pending.get(id);
-      pending.delete(id);
+      const fn = mapGet(pending, id);
+      mapDelete(pending, id);
       return fn ? call(fn, reply ?? null, error ?? null) : fresh();
     },
     schedule: () => {
@@ -538,11 +610,13 @@
   };
   function manifest() {
     const sources = jsonObject(null);
-    for (const [name, s] of Object.entries(spec.sources)) sources[name] = parseJSON(encode(s));
+    for (const [name, s] of objectEntries(spec.sources))
+      sources[name] = snapshot(parseJSON(encode(s)), true);
     return {
+      __proto__: null,
       needs: spec.needs,
       sources,
-      schedule: spec.schedule ? { every: Number(spec.schedule.every) } : null,
+      schedule: spec.schedule ? { __proto__: null, every: toNumber(spec.schedule.every) } : null,
       private: isPrivate(sources),
     };
   }
@@ -660,7 +734,7 @@
         if (!ops[op]) fail(`Unknown op ${op}`);
         return encode({ ok: ops[op](parseJSON(json)) ?? null });
       } catch (error) {
-        const where = /widget\.js:(\d+)/.exec(String(error?.stack ?? ""));
+        const where = regexExec(WIDGET_LINE_RE, toString(error?.stack ?? ""));
         return encode({ error: `${where ? `widget.js:${where[1]} ` : ""}${error?.message ?? error}` });
       }
     },

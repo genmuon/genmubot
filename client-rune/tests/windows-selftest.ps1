@@ -1,6 +1,6 @@
-﻿# Genmubot 的 Windows 自检：装旧版、升级到本版、打开、卸载并清除数据，逐项核对。
-# 在新建的 Windows 测试用户里，双击和它放在一起的 Genmubot-selftest.cmd 运行。
-# 安装包（Genmubot-<版本>-x64-setup.exe）要和本脚本在同一个文件夹。
+﻿# Genmubot Windows self-test: install the previous release, upgrade to this build, launch, uninstall, and purge data while checking each step.
+# Double-click Genmubot-selftest.cmd in the same folder under a fresh Windows test user account.
+# Place the installer (Genmubot-<version>-x64-setup.exe) in the same folder as this script.
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
 $installDir = Join-Path $env:LOCALAPPDATA 'Programs\Genmubot Rune'
@@ -76,7 +76,7 @@ try {
     }
 
     Step '卸载并清除本机数据' {
-        # 开机启动项由 App 写入；这里放一个同名样式的项，核对卸载会删掉它。
+        # Autostart entries are written by the app; seed a matching entry here and verify uninstall removes it.
         $probe = 'com.genmubot.rune.selftest'
         New-ItemProperty -LiteralPath $runKey -Name $probe -Value "`"$installDir\GenmubotRune.exe`" --rune-background" -Force | Out-Null
         New-Item -ItemType Directory -Force -Path (Join-Path $env:LOCALAPPDATA 'Programs\Genmubot\Claude') | Out-Null

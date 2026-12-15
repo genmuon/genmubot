@@ -206,11 +206,60 @@ pub fn changes() -> String {
         .join("；")
 }
 
+#[derive(Clone, Copy)]
+pub struct SharedWidgetRead(());
+
+const SHARED_BOT_READS: [&str; 8] = [
+    "/bots/*",
+    "/bots/*/chat",
+    "/bots/*/memory",
+    "/bots/*/soul",
+    "/bots/*/attachments",
+    "/bots/*/files",
+    "/bots/*/routines",
+    "/bots/*/processes",
+];
+
 fn path_bot_segment(path: &str) -> Option<&str> {
     let path = path.split('?').next().unwrap_or(path);
     path.strip_prefix("/bots/")
         .and_then(|rest| rest.split('/').next())
         .filter(|segment| !segment.is_empty())
+}
+
+fn check_shared_task_access(a: &App, bot: &str, task_id: &str) -> Result<(), ApiError> {
+    let denied = || {
+        ApiError(
+            StatusCode::FORBIDDEN,
+            "团队挂件只能读取所属 Bot 的数据".into(),
+        )
+    };
+    if task_id.is_empty() || task_id.contains('/') {
+        return Err(denied());
+    }
+    let db = a.read_db();
+    let owner: Option<String> = db
+        .query_row("SELECT bot_id FROM tasks WHERE id=?1", [task_id], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    if owner.as_deref() != Some(bot) {
+        return Err(denied());
+    }
+    let private_task: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM thread_tasks WHERE task_id=?1 AND thread_id LIKE 'u-%')",
+        [task_id],
+        |r| r.get(0),
+    )?;
+    if private_task
+        || a.hooks
+            .policy()
+            .central_task_thread(&db, task_id)?
+            .starts_with("u-")
+    {
+        return Err(denied());
+    }
+    Ok(())
 }
 
 fn check_shared_read(a: &App, bot: &str, get: &str) -> Result<(), ApiError> {
@@ -220,50 +269,59 @@ fn check_shared_read(a: &App, bot: &str, get: &str) -> Result<(), ApiError> {
             "团队挂件只能读取所属 Bot 的数据".into(),
         )
     };
-    let path = get.split('?').next().unwrap_or(get);
-    if let Some(target) = path_bot_segment(path) {
-        if target != bot {
+    if !get.starts_with('/') || get.starts_with("//") || get.contains('#') {
+        return Err(denied());
+    }
+    let parsed = reqwest::Url::parse(&format!("http://x{get}")).map_err(|_| denied())?;
+    for (key, value) in parsed.query_pairs() {
+        if key == "thread" && value.starts_with("u-") {
+            return Err(denied());
+        }
+    }
+    let path = parsed.path();
+    if path == "/bots/overview" {
+        return Err(denied());
+    }
+    if SHARED_BOT_READS
+        .iter()
+        .any(|pattern| genmubot_widget::fits(pattern, path))
+    {
+        if path_bot_segment(path) != Some(bot) {
             return Err(denied());
         }
         return Ok(());
     }
-    if let Some(rest) = path.strip_prefix("/tasks/") {
-        if let Some(task_id) = rest.strip_suffix("/events") {
-            let owner: Option<String> = a
-                .read_db()
-                .query_row("SELECT bot_id FROM tasks WHERE id=?1", [task_id], |r| {
-                    r.get(0)
-                })
-                .optional()?;
-            if owner.as_deref() != Some(bot) {
-                return Err(denied());
-            }
-            return Ok(());
+    if genmubot_widget::fits("/tasks/*/events", path) {
+        let Some(task_id) = path
+            .strip_prefix("/tasks/")
+            .and_then(|rest| rest.strip_suffix("/events"))
+        else {
+            return Err(denied());
+        };
+        return check_shared_task_access(a, bot, task_id);
+    }
+    if genmubot_widget::fits("/routines/*/runs", path) {
+        let Some(routine_id) = path
+            .strip_prefix("/routines/")
+            .and_then(|rest| rest.strip_suffix("/runs"))
+            .filter(|id| !id.is_empty() && !id.contains('/'))
+        else {
+            return Err(denied());
+        };
+        let owner: Option<String> = a
+            .read_db()
+            .query_row(
+                "SELECT bot_id FROM routines WHERE id=?1",
+                [routine_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if owner.as_deref() != Some(bot) {
+            return Err(denied());
         }
+        return Ok(());
     }
-    if let Some(rest) = path.strip_prefix("/routines/") {
-        if let Some(routine_id) = rest.strip_suffix("/runs") {
-            let owner: Option<String> = a
-                .read_db()
-                .query_row(
-                    "SELECT bot_id FROM routines WHERE id=?1",
-                    [routine_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if owner.as_deref() != Some(bot) {
-                return Err(denied());
-            }
-            return Ok(());
-        }
-    }
-    if matches!(
-        path,
-        "/bots" | "/bot-groups" | "/memory" | "/actions/waiting"
-    ) {
-        return Err(denied());
-    }
-    Ok(())
+    Err(denied())
 }
 
 /// The same answer the owner's app gets, read in-process: no token, no network.
@@ -271,12 +329,22 @@ pub async fn read(a: &App, bot: &str, get: &str) -> Result<Value, ApiError> {
     if what(get).is_none() {
         return Err(bad(format!("挂件不能读取 Genmubot 的 {get}")));
     }
+    let shared = a.hooks.policy().shared(a);
     let mut request = axum::http::Request::get(format!("/api{get}"));
-    if a.hooks.policy().shared(a) {
+    if shared {
         check_shared_read(a, bot, get)?;
-        request = request.header("x-genmubot-team-bot", bot);
+        request = request
+            .header(crate::hooks::CENTRAL_BOT_HEADER, bot)
+            .extension(SharedWidgetRead(()));
     }
-    call(a, bot, request, None).await
+    let mut reply = call(a, bot, request, None).await?;
+    if shared {
+        if let Some(bot_obj) = reply.get_mut("bot").and_then(Value::as_object_mut) {
+            bot_obj.insert("computer_grants".into(), json!([]));
+            bot_obj.insert("thread_grants".into(), json!([]));
+        }
+    }
+    Ok(reply)
 }
 
 /// One change, made as the owner's app makes it; the widget's host has asked the owner first,
@@ -323,21 +391,78 @@ pub async fn write(
             "公司已将你的 Bot 设为只读".into(),
         ));
     }
+    let shared = a.hooks.policy().shared(a);
+    if shared {
+        let denied = || {
+            ApiError(
+                StatusCode::FORBIDDEN,
+                "团队挂件只能修改所属 Bot 的数据".into(),
+            )
+        };
+        let has_user = who
+            .get(crate::hooks::TEAM_USER_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|user| !user.trim().is_empty());
+        if !has_user {
+            return Err(denied());
+        }
+        if path == "/settings" {
+            return Err(denied());
+        }
+        if let Some(target) = path_bot_segment(path) {
+            if target != bot {
+                return Err(denied());
+            }
+            if method == "POST"
+                && genmubot_widget::fits("/bots/*/messages", path)
+                && request
+                    .body
+                    .as_ref()
+                    .and_then(|body| body.get("thread"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|thread| thread.starts_with("u-"))
+            {
+                return Err(denied());
+            }
+        } else if method == "POST" && genmubot_widget::fits("/tasks/*/stop", path) {
+            let task_id = path
+                .strip_prefix("/tasks/")
+                .and_then(|rest| rest.strip_suffix("/stop"))
+                .ok_or_else(denied)?;
+            check_shared_task_access(a, bot, task_id)?;
+        } else if (method == "PATCH" && genmubot_widget::fits("/routines/*", path))
+            || (method == "POST" && genmubot_widget::fits("/routines/*/run", path))
+        {
+            let routine_id = path
+                .strip_prefix("/routines/")
+                .map(|rest| rest.strip_suffix("/run").unwrap_or(rest))
+                .filter(|id| !id.is_empty() && !id.contains('/'))
+                .ok_or_else(denied)?;
+            let owner: Option<String> = a
+                .read_db()
+                .query_row(
+                    "SELECT bot_id FROM routines WHERE id=?1",
+                    [routine_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if owner.as_deref() != Some(bot) {
+                return Err(denied());
+            }
+        } else if path != genmubot_widget::LOOK {
+            return Err(denied());
+        }
+    }
     let mut asked = axum::http::Request::builder()
         .method(method)
         .uri(format!("/api{path}"));
-    if a.hooks.policy().shared(a) {
-        if let Some(target) = path_bot_segment(path) {
-            if target != bot {
-                return Err(ApiError(
-                    StatusCode::FORBIDDEN,
-                    "团队挂件只能修改所属 Bot 的数据".into(),
-                ));
-            }
-        }
+    if shared {
+        asked = asked.header(crate::hooks::CENTRAL_BOT_HEADER, bot);
     }
     for (name, value) in who {
-        if name.as_str().starts_with("x-genmubot-team-") {
+        if name.as_str().starts_with("x-genmubot-team-")
+            && (!shared || name.as_str() != crate::hooks::CENTRAL_BOT_HEADER)
+        {
             asked = asked.header(name, value);
         }
     }

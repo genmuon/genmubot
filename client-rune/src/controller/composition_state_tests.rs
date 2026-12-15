@@ -175,7 +175,7 @@ fn owned_team_change_clears_cross_company_runtime_state() {
     state.plan_mode.insert("bot-a".into(), true);
     state.opening.insert("doc/company-a.md".into());
     state.panel_cache.insert(
-        "/team/company/people".into(),
+        "/team/directory".into(),
         json!({"company": "company-a", "people": [{"user": "alice"}]}),
     );
     state.threads.push(json!({"id": "t1"}));

@@ -754,7 +754,15 @@ async fn custom_secret_headers_never_follow_a_redirect() {
         );
         let (url, seen) = http_source(response).await;
         let source = json!({"get":url,"headers":{(header):"Bearer {secret:kuro}"}});
-        let error = fetch(&a, "a", "fixture", &source).await.unwrap_err();
+        let error = fetch(
+            &a,
+            "a",
+            "fixture",
+            &source,
+            &json!({"needs": ["secret:kuro"]}),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.1, format!("HTTP {status}"));
         let request = seen.await.unwrap().to_ascii_lowercase();
         assert!(request.contains(&format!(
@@ -777,7 +785,9 @@ async fn sources_without_secrets_still_follow_public_redirects() {
     ))
     .await;
     assert_eq!(
-        fetch(&a, "a", "", &json!({"get":url})).await.unwrap(),
+        fetch(&a, "a", "", &json!({"get":url}), &json!({"needs": []}))
+            .await
+            .unwrap(),
         json!({"value":7})
     );
     origin_seen.await.unwrap();
@@ -861,7 +871,10 @@ async fn a_widget_reads_genmubots_own_data_only_from_the_list_and_only_once_allo
         assert!(check("看板", &code).is_err(), "{closed}");
         let source = json!({"connector": "genmubot", "get": closed});
         assert_eq!(
-            fetch(&a, "a", "", &source).await.unwrap_err().0,
+            fetch(&a, "a", "", &source, &json!({"needs": []}))
+                .await
+                .unwrap_err()
+                .0,
             StatusCode::BAD_REQUEST,
             "{closed}"
         );
@@ -1751,5 +1764,333 @@ mod property_tests {
                 prop_assert!(!is_granted(&escalated, "v1", Some(&h_base)));
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn manifest_validation_and_fetch_block_undeclared_secrets_and_malformed_sources() {
+    // 1. `validate_manifest` rejects tampered or malformed manifests directly.
+    let mut nine_sources = serde_json::Map::new();
+    for i in 0..9 {
+        nine_sources.insert(format!("s{i}"), json!({"get": "https://example.test/ok"}));
+    }
+    for bad_manifest in [
+        json!({"needs": [], "sources": nine_sources}),
+        json!({"needs": [], "sources": {"BadId": {"get": "https://example.test/ok"}}}),
+        json!({"needs": [], "sources": {"a": {"get": "https://example.test/ok", "every": 30}}}),
+        json!({"needs": [], "sources": {"a": {"get": "https://example.test/ok", "every": -5}}}),
+        json!({"needs": [], "sources": {"a": {"get": "http://example.test/ok"}}}),
+        json!({"needs": [], "sources": {"a": {"get": "https://example.test/ok", "post": "https://example.test/ok"}}}),
+        json!({"needs": ["secret:kuro"], "sources": {"a": {"get": "https://example.test/{secret:kuro}"}}}),
+        json!({"needs": ["secret:kuro"], "sources": {"a": {"post": "https://example.test/ok", "body": {"t": "{secret:kuro}"}}}}),
+        json!({"needs": [], "sources": {"a": {"get": "https://example.test/ok", "headers": {"Authorization": "Bearer {secret:kuro}"}}}}),
+        json!({"needs": [], "schedule": {"every": 300}, "sources": {}}),
+        json!({"needs": ["schedule"], "schedule": {"every": 60}, "sources": {}}),
+    ] {
+        assert!(
+            validate_manifest(&bad_manifest).is_err(),
+            "expected validate_manifest to reject {bad_manifest}"
+        );
+    }
+
+    // Valid manifest passes.
+    assert!(validate_manifest(&json!({
+        "needs": ["secret:kuro", "schedule"],
+        "schedule": {"every": 300},
+        "sources": {
+            "a": {
+                "post": "https://example.test/ok",
+                "headers": {"Authorization": "Bearer {secret:kuro}"},
+                "every": 60
+            }
+        }
+    }))
+    .is_ok());
+
+    // 2. `fetch()` refuses `{secret:name}` when `manifest["needs"]` omits `"secret:name"`,
+    //    even if a secret value with that name exists in the connector store.
+    let a = fixture();
+    a.connectors
+        .store
+        .update(&secret_key("island-1"), |entry| {
+            entry
+                .fields
+                .insert("kuro".into(), "stored-secret-val".into());
+        })
+        .unwrap();
+    let source = json!({
+        "get": "https://127.0.0.1:9/waves",
+        "headers": { "Authorization": "Bearer {secret:kuro}" }
+    });
+    let err = fetch(&a, "a", "island-1", &source, &json!({"needs": []}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.0, StatusCode::FORBIDDEN);
+    assert_eq!(err.1, "找不到这个密钥");
+}
+
+#[tokio::test]
+async fn shared_mode_own_read_and_write_isolate_host_paths_private_threads_and_cross_bot_resources()
+{
+    struct SharedHooks;
+    impl crate::hooks::PolicyHooks for SharedHooks {
+        fn shared(&self, _a: &App) -> bool {
+            true
+        }
+    }
+    impl crate::hooks::ServerHooks for SharedHooks {
+        fn lifecycle(&self) -> &dyn crate::hooks::LifecycleHooks {
+            &crate::hooks::NoopServerHooks
+        }
+        fn enrichment(&self) -> &dyn crate::hooks::EnrichmentHooks {
+            &crate::hooks::NoopServerHooks
+        }
+        fn policy(&self) -> &dyn crate::hooks::PolicyHooks {
+            self
+        }
+        fn execution(&self) -> &dyn crate::hooks::ExecutionHooks {
+            &crate::hooks::NoopServerHooks
+        }
+        fn vault(&self) -> &dyn crate::hooks::VaultHooks {
+            &crate::hooks::NoopServerHooks
+        }
+        fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
+            self
+        }
+        fn fork_fresh(&self) -> std::sync::Arc<dyn crate::hooks::ServerHooks> {
+            std::sync::Arc::new(SharedHooks)
+        }
+    }
+
+    let mut a = fixture();
+    a.hooks = std::sync::Arc::new(SharedHooks);
+    {
+        let c = a.db.lock().unwrap();
+        c.execute_batch(
+            "INSERT INTO bot_threads(id,bot_id) VALUES
+                ('main','a'),
+                ('u-alice-a','a'),
+                ('u-bob-a','a');
+             INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES
+                ('t-a-pub','a','pub','completed','k1'),
+                ('t-a-priv','a','priv','completed','k2'),
+                ('t-b','b','other','completed','k3');
+             INSERT INTO thread_tasks(task_id,thread_id) VALUES
+                ('t-a-pub','main'),
+                ('t-a-priv','u-alice-a');
+             INSERT INTO routines(id,bot_id,name,schedule,prompt,enabled,next_run_at) VALUES
+                ('r-a','a','r-a','0 * * * *','ping',1,9999999999),
+                ('r-b','b','r-b','0 * * * *','ping',1,9999999999);",
+        )
+        .unwrap();
+    }
+
+    // 1. All host-wide READS, cross-bot paths, private u-* threads, and u-* task events are denied.
+    for blocked in [
+        "/islands",
+        "/settings",
+        "/computers",
+        "/usage",
+        "/usage/limits",
+        "/providers",
+        "/readiness",
+        "/bots",
+        "/bots/overview",
+        "/bot-groups",
+        "/memory",
+        "/actions/waiting",
+        "/search?q=secret",
+        "/bots/b",
+        "/bots/b/chat",
+        "/bots/a/chat?thread=u-alice-a",
+        "/bots/a/chat?thread=%75-alice-a",
+        "/bots/a/chat?thread=main&thread=u-alice-a",
+        "/tasks/t-b/events",
+        "/tasks/t-a-priv/events",
+        "/routines/r-b/runs",
+    ] {
+        let err = own::read(&a, "a", blocked).await.unwrap_err();
+        assert_eq!(
+            err.0,
+            StatusCode::FORBIDDEN,
+            "expected 403 for {blocked}: {err:?}"
+        );
+    }
+
+    // 2. Allowed shared bot reads succeed and strip all `u-*` private threads from `threads`.
+    for allowed_chat in ["/bots/a/chat", "/bots/a/chat?thread=main"] {
+        let chat = own::read(&a, "a", allowed_chat).await.unwrap();
+        let ids: Vec<&str> = chat["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["id"].as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["main"],
+            "{allowed_chat} leaked private tabs: {chat}"
+        );
+        assert!(chat["threads"][0].get("owner").is_none());
+    }
+    assert!(own::read(&a, "a", "/tasks/t-a-pub/events").await.is_ok());
+    assert!(own::read(&a, "a", "/routines/r-a/runs").await.is_ok());
+
+    // 3. `own::write` enforces user header, blocks PATCH /settings, u-* message threads,
+    //    and cross-bot tasks/routines.
+    let mut member_headers = HeaderMap::new();
+    member_headers.insert("x-genmubot-team-user", "alice".parse().unwrap());
+
+    let missing_user = own::write(
+        &a,
+        "a",
+        &HeaderMap::new(),
+        &connectors::Request {
+            connector: own::CONNECTOR.into(),
+            method: "POST".into(),
+            path: "/bots/a/messages".into(),
+            query: Default::default(),
+            body: Some(json!({"content":"hi","request_id":"req-1"})),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(missing_user.0, StatusCode::FORBIDDEN);
+
+    for (method, path, body) in [
+        ("PATCH", "/settings", Some(json!({"currency": "USD"}))),
+        (
+            "POST",
+            "/bots/a/messages",
+            Some(json!({"content":"hi","request_id":"req-2","thread":"u-bob-a"})),
+        ),
+        (
+            "POST",
+            "/bots/b/messages",
+            Some(json!({"content":"hi","request_id":"req-3"})),
+        ),
+        ("POST", "/tasks/t-b/stop", Some(json!({}))),
+        ("POST", "/tasks/t-a-priv/stop", Some(json!({}))),
+        ("PATCH", "/routines/r-b", Some(json!({"enabled": false}))),
+        ("POST", "/routines/r-b/run", Some(json!({}))),
+    ] {
+        let err = own::write(
+            &a,
+            "a",
+            &member_headers,
+            &connectors::Request {
+                connector: own::CONNECTOR.into(),
+                method: method.into(),
+                path: path.into(),
+                query: Default::default(),
+                body,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.0,
+            StatusCode::FORBIDDEN,
+            "expected 403 for {method} {path}: {err:?}"
+        );
+    }
+
+    // Own-bot non-private write actions remain permitted.
+    assert!(own::write(
+        &a,
+        "a",
+        &member_headers,
+        &connectors::Request {
+            connector: own::CONNECTOR.into(),
+            method: "PATCH".into(),
+            path: "/routines/r-a".into(),
+            query: Default::default(),
+            body: Some(json!({"enabled": false})),
+        },
+    )
+    .await
+    .is_ok());
+    assert!(own::write(
+        &a,
+        "a",
+        &member_headers,
+        &connectors::Request {
+            connector: own::CONNECTOR.into(),
+            method: "POST".into(),
+            path: "/tasks/t-a-pub/stop".into(),
+            query: Default::default(),
+            body: Some(json!({})),
+        },
+    )
+    .await
+    .is_ok());
+}
+
+#[tokio::test]
+async fn shared_mode_own_read_must_not_leak_private_thread_grants_or_attachments() {
+    struct SharedHooks;
+    impl crate::hooks::PolicyHooks for SharedHooks {
+        fn shared(&self, _a: &App) -> bool {
+            true
+        }
+    }
+    impl crate::hooks::ServerHooks for SharedHooks {
+        fn lifecycle(&self) -> &dyn crate::hooks::LifecycleHooks {
+            &crate::hooks::NoopServerHooks
+        }
+        fn enrichment(&self) -> &dyn crate::hooks::EnrichmentHooks {
+            &crate::hooks::NoopServerHooks
+        }
+        fn policy(&self) -> &dyn crate::hooks::PolicyHooks {
+            self
+        }
+        fn execution(&self) -> &dyn crate::hooks::ExecutionHooks {
+            &crate::hooks::NoopServerHooks
+        }
+        fn vault(&self) -> &dyn crate::hooks::VaultHooks {
+            &crate::hooks::NoopServerHooks
+        }
+        fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
+            self
+        }
+        fn fork_fresh(&self) -> std::sync::Arc<dyn crate::hooks::ServerHooks> {
+            std::sync::Arc::new(SharedHooks)
+        }
+    }
+
+    let mut a = fixture();
+    a.hooks = std::sync::Arc::new(SharedHooks);
+    {
+        let c = a.db.lock().unwrap();
+        c.execute_batch(
+            "INSERT INTO bot_threads(id,bot_id) VALUES('main','a'),('u-alice-a','a');
+             INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES
+                ('t-a-priv','a','priv','completed','k2');
+             INSERT INTO thread_tasks(task_id,thread_id) VALUES('t-a-priv','u-alice-a');
+             INSERT INTO connector_grants(bot_id,connector,tool,mark) VALUES
+                ('a','github@u-alice-a','create_issue','always');
+             INSERT INTO attachments(id,bot_id,filename,content,size_bytes,sha256,status,stored_path) VALUES
+                ('att-priv','a','alice-secret.pdf',X'25504446',4,'00','sent','/tmp/alice-secret.pdf');
+             INSERT INTO task_attachments(task_id,attachment_id,position) VALUES ('t-a-priv','att-priv',0);",
+        )
+        .unwrap();
+    }
+
+    // 1. `/bots/a` must strip private `thread_grants` (and member `computer_grants`) in shared widget mode.
+    let detail = own::read(&a, "a", "/bots/a").await.unwrap();
+    assert_eq!(
+        detail["bot"]["thread_grants"],
+        json!([]),
+        "/bots/a leaked private u-* thread_grants: {detail}"
+    );
+
+    // 2. `/bots/a/attachments` must not expose attachments from members' private `u-*` threads.
+    let attachments = own::read(&a, "a", "/bots/a/attachments").await;
+    if let Ok(reply) = &attachments {
+        assert_eq!(
+            reply["attachments"],
+            json!([]),
+            "/bots/a/attachments leaked private u-* attachments: {reply}"
+        );
     }
 }

@@ -3518,3 +3518,352 @@ print(json.dumps(dict(type="result",subtype="success",result="done")))
     assert!(enabled);
     assert_eq!(results, vec![json!("done")]);
 }
+
+#[test]
+fn os_sandbox_writes_covers_opencode_claude_readonly_and_linux_keyed_codex() {
+    let fixture = tempfile::tempdir().unwrap();
+    let base = fixture.path().canonicalize().unwrap();
+    let data = base.join("data");
+    let workspaces = base.join("bots");
+    let project = workspaces.join("bot-a");
+    let sibling = workspaces.join("bot-b");
+    let shared_dir = base.join("shared");
+    for dir in [&data, &project, &sibling, &shared_dir] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(data.join("credentials.json"), "{}").unwrap();
+    std::fs::write(data.join("genmubot.sqlite3"), "db").unwrap();
+
+    let a = crate::solo_app();
+    let choice = ModelChoice::default();
+    let origins = vec!["http://127.0.0.1:4317".to_owned()];
+    let protected = protected_paths(&data, &workspaces, &project).unwrap();
+    let walls = Walls {
+        paths: protected,
+        shared: Some(shared_dir.clone()),
+        ..Default::default()
+    };
+
+    for (provider, access, boundary, expect_write_project) in [
+        (
+            "opencode",
+            Access::ReadOnly,
+            local_vault::Boundary::Seatbelt,
+            false,
+        ),
+        (
+            "opencode",
+            Access::Workspace,
+            local_vault::Boundary::Seatbelt,
+            true,
+        ),
+        (
+            "opencode",
+            Access::ReadOnly,
+            local_vault::Boundary::Bubblewrap,
+            false,
+        ),
+        (
+            "opencode",
+            Access::Workspace,
+            local_vault::Boundary::Bubblewrap,
+            true,
+        ),
+        (
+            "claude",
+            Access::ReadOnly,
+            local_vault::Boundary::Seatbelt,
+            false,
+        ),
+        (
+            "claude",
+            Access::ReadOnly,
+            local_vault::Boundary::Bubblewrap,
+            false,
+        ),
+        (
+            "codex",
+            Access::ReadOnly,
+            local_vault::Boundary::Bubblewrap,
+            false,
+        ),
+        (
+            "codex",
+            Access::Workspace,
+            local_vault::Boundary::Bubblewrap,
+            true,
+        ),
+    ] {
+        let mut launch = account_launch(&a, &choice, provider, None, None);
+        launch.access = access;
+        launch.origins = &origins;
+        let writes = os_sandbox_writes(
+            &launch,
+            provider,
+            Some(boundary),
+            &project,
+            &walls,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap_or_else(|| panic!("expected Writes for {provider} {access:?} {boundary:?}"));
+        assert_eq!(writes.write_project, expect_write_project);
+        assert_eq!(
+            writes.shared.contains(&shared_dir.as_path()),
+            expect_write_project
+        );
+        assert!(writes.hidden.contains(&data.join("credentials.json")));
+        assert!(writes.hidden.contains(&data.join("genmubot.sqlite3")));
+        assert!(writes.hidden.contains(&sibling));
+        assert_eq!(writes.api_ports, vec![4317]);
+        if provider == "opencode" {
+            let cli_home = launch.profile.cli_home();
+            assert!(writes
+                .state_dirs
+                .contains(&cli_home.join(".local/share/opencode")));
+            assert!(writes
+                .state_dirs
+                .contains(&cli_home.join(".local/state/opencode")));
+            assert!(writes
+                .state_dirs
+                .contains(&cli_home.join(".cache/opencode")));
+        }
+    }
+
+    let launch = account_launch(&a, &choice, "claude", None, None);
+    assert!(os_sandbox_writes(
+        &launch,
+        "claude",
+        Some(local_vault::Boundary::Native),
+        &project,
+        &walls,
+        None,
+        None,
+        None,
+        None,
+    )
+    .is_none());
+    assert!(
+        os_sandbox_writes(&launch, "claude", None, &project, &walls, None, None, None, None,)
+            .is_none()
+    );
+}
+
+#[test]
+fn rendered_sandbox_profiles_isolate_opencode_and_claude_readonly() {
+    let fixture = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let base = fixture.path().canonicalize().unwrap();
+    let data = base.join("data");
+    let root = data.join("vault-runs");
+    let workspaces = base.join("bots");
+    let project = workspaces.join("bot-a");
+    let sibling = workspaces.join("bot-b");
+    let outside = base.join("outside");
+    let home = base.join("home");
+    for dir in [
+        &root,
+        &project,
+        &sibling,
+        &outside,
+        &home.join(".local/share/opencode"),
+        &home.join(".local/state/opencode"),
+        &home.join(".cache/opencode"),
+        &home.join(".claude"),
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(data.join("credentials.json"), "secret-cred").unwrap();
+    std::fs::write(data.join("genmubot.sqlite3"), "secret-db").unwrap();
+    std::fs::write(sibling.join("secret.txt"), "sibling-secret").unwrap();
+
+    let mut a = crate::solo_app();
+    a.profile = std::sync::Arc::new(crate::service::Profile {
+        home: home.clone(),
+        codex: home.join(".codex"),
+        claude: home.join(".claude"),
+        history: None,
+    });
+    let choice = ModelChoice::default();
+    let api = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let api_port = api.local_addr().unwrap().port();
+    let origins = vec![format!("http://127.0.0.1:{api_port}")];
+    let protected = protected_paths(&data, &workspaces, &project).unwrap();
+    let walls = Walls {
+        paths: protected,
+        ..Default::default()
+    };
+
+    for (provider, access, can_write_project) in [
+        ("opencode", Access::ReadOnly, false),
+        ("opencode", Access::Workspace, true),
+        ("claude", Access::ReadOnly, false),
+    ] {
+        let mut launch = account_launch(&a, &choice, provider, None, None);
+        launch.access = access;
+        launch.origins = &origins;
+
+        // Bubblewrap command shape always mounts `/` read-only and hides data & sibling dirs.
+        let bwrap_writes = os_sandbox_writes(
+            &launch,
+            provider,
+            Some(local_vault::Boundary::Bubblewrap),
+            &project,
+            &walls,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let (_, bwrap_args) = local_vault::command(
+            Some(local_vault::Boundary::Bubblewrap),
+            "/bin/sh".into(),
+            Some(&root),
+            None,
+            None,
+            Some(bwrap_writes),
+        );
+        let bwrap_strs: Vec<String> = bwrap_args
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            bwrap_strs.windows(3).any(|w| w == ["--ro-bind", "/", "/"]),
+            "missing --ro-bind / / for {provider} {access:?}: {bwrap_strs:?}"
+        );
+        assert!(
+            bwrap_strs
+                .windows(2)
+                .any(|w| w[0] == "--tmpfs" && w[1] == data.to_string_lossy()),
+            "data dir must be masked with --tmpfs: {bwrap_strs:?}"
+        );
+        let project_str = project.to_string_lossy().into_owned();
+        if can_write_project {
+            assert!(
+                bwrap_strs
+                    .windows(3)
+                    .any(|w| w == ["--bind", &project_str, &project_str]),
+                "Workspace opencode must bind project RW: {bwrap_strs:?}"
+            );
+        } else {
+            assert!(
+                !bwrap_strs
+                    .windows(3)
+                    .any(|w| w == ["--bind", &project_str, &project_str]),
+                "ReadOnly {provider} must not bind project RW: {bwrap_strs:?}"
+            );
+        }
+
+        // Seatbelt profile & live sandbox-exec verification on macOS.
+        #[cfg(target_os = "macos")]
+        {
+            let sb_writes = os_sandbox_writes(
+                &launch,
+                provider,
+                Some(local_vault::Boundary::Seatbelt),
+                &project,
+                &walls,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let (program, sb_args) = local_vault::command(
+                Some(local_vault::Boundary::Seatbelt),
+                "/bin/sh".into(),
+                Some(&root),
+                None,
+                None,
+                Some(sb_writes),
+            );
+            let profile_arg = sb_args
+                .windows(2)
+                .find(|w| w[0] == "-p")
+                .map(|w| w[1].to_string_lossy().into_owned())
+                .unwrap();
+            assert!(
+                profile_arg.contains(&format!(
+                    "(deny network-outbound (remote ip \"localhost:{api_port}\"))"
+                )),
+                "Seatbelt must block loopback api_port for {provider} {access:?}"
+            );
+            let proj_probe = project.join("probe.txt");
+            let outside_probe = outside.join("escape.txt");
+            let state_probe = if provider == "opencode" {
+                home.join(".local/share/opencode/state.txt")
+            } else {
+                home.join(".claude/state.txt")
+            };
+            let _ = std::fs::remove_file(&proj_probe);
+            let _ = std::fs::remove_file(&outside_probe);
+            let _ = std::fs::remove_file(&state_probe);
+            let out = std::process::Command::new(program)
+                .args(sb_args)
+                .args([
+                    "-c",
+                    r#"/bin/echo ok > "$1"; /bin/echo ok > "$2"; /bin/echo ok > "$3"; /bin/cat "$4" "$5" "$6"; /usr/bin/nc -z -G 2 127.0.0.1 "$7" && /bin/echo api"#,
+                    "fixture",
+                ])
+                .args([
+                    &proj_probe,
+                    &outside_probe,
+                    &state_probe,
+                    &data.join("credentials.json"),
+                    &data.join("genmubot.sqlite3"),
+                    &sibling.join("secret.txt"),
+                ])
+                .arg(api_port.to_string())
+                .output()
+                .unwrap();
+            assert_eq!(
+                proj_probe.exists(),
+                can_write_project,
+                "{provider} {access:?}"
+            );
+            assert!(
+                !outside_probe.exists(),
+                "{provider} {access:?} wrote outside"
+            );
+            assert!(
+                state_probe.exists(),
+                "{provider} {access:?} must allow own state dir"
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                "",
+                "{provider} {access:?} leaked data/port"
+            );
+        }
+    }
+}
+
+#[test]
+fn claude_readonly_clears_setting_sources_when_os_sandboxed() {
+    for boundary in [
+        local_vault::Boundary::Native,
+        local_vault::Boundary::Seatbelt,
+        local_vault::Boundary::Bubblewrap,
+        local_vault::Boundary::SeatbeltFallback,
+        local_vault::Boundary::BubblewrapFallback,
+    ] {
+        let (_, mut args) = adapter("claude", "inspect repo", None, Access::ReadOnly).unwrap();
+        configure_claude_setting_sources(&mut args, Some(boundary), true).unwrap();
+        assert!(
+            has_pair(&args, "--setting-sources", ""),
+            "boundary={boundary:?} must clear --setting-sources: {args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg == "--strict-mcp-config"),
+            "boundary={boundary:?} must retain --strict-mcp-config: {args:?}"
+        );
+    }
+
+    // Without a vault boundary, personal owner's own runs keep terminal settings.
+    let (_, mut args) = adapter("claude", "inspect repo", None, Access::Full).unwrap();
+    configure_claude_setting_sources(&mut args, None, true).unwrap();
+    assert!(!args.iter().any(|arg| arg == "--setting-sources"));
+    assert!(!args.iter().any(|arg| arg == "--strict-mcp-config"));
+}

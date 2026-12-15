@@ -99,6 +99,9 @@ Categories=Utility;
     icons = root / "usr/share/icons/hicolor/512x512/apps"
     icons.mkdir(parents=True)
     shutil.copy("client-rune/assets/icon-512.png", icons / "genmubot-personal.png")
+    doc = root / "usr/share/doc/genmubot-personal"
+    doc.mkdir(parents=True)
+    shutil.copy("LICENSE", doc / "copyright")
     run("dpkg-deb", "--root-owner-group", "-Zxz", "-z3", "--build", root, asset)
 
 

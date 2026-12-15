@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 import Foundation
 
 let computerUseNoWindowFoundMessage = "The app has no open window. get_app_state can open one."

@@ -741,10 +741,12 @@ pub(super) fn list_with_main_pending(
     main: &str,
     reader: Option<approvals::TeamReader<'_>>,
     private: bool,
+    shared_widget: bool,
 ) -> rusqlite::Result<(Vec<Value>, u64)> {
     let pending = pending_approvals_by_thread(a, c, bot, main, reader)?;
     let main_pending = pending.get(main).copied().unwrap_or(0);
     let shared = a.hooks.policy().shared(a);
+    let exclude_private = shared && shared_widget;
     // Use the same allowed private tabs as the rest of the workbench. Never
     // compute titles or look up owners of another member's private conversations.
     let visible = if let Some(member) = reader.filter(|r| shared && !r.admin) {
@@ -764,6 +766,7 @@ pub(super) fn list_with_main_pending(
         None
     };
     let tab_models = !shared && !a.hooks.policy().company_models(a);
+    let show_owner = shared && visible.is_none() && !exclude_private;
     let mut tabs = c
         .prepare_cached(
             "SELECT th.id, tm.title, COALESCE(tm.pinned,0),
@@ -783,11 +786,12 @@ pub(super) fn list_with_main_pending(
                AND md.provider=(SELECT provider FROM bots WHERE id=?1)
                AND md.vendor IS (SELECT vendor FROM bot_metadata WHERE bot_id=?1)
              WHERE th.bot_id=?1 AND (?4 IS NULL OR th.id IN (SELECT value FROM json_each(?4)))
+               AND (?5 = 0 OR th.id NOT LIKE 'u-%')
                AND NOT EXISTS(SELECT 1 FROM closed_bot_threads WHERE thread_id=th.id)
              ORDER BY COALESCE(tm.pinned,0) DESC, th.created_at, th.rowid",
         )?
         .query_map(
-            params![bot, shared && visible.is_none(), tab_models, visible],
+            params![bot, show_owner, tab_models, visible, exclude_private],
             |r| {
                 let id: String = r.get(0)?;
                 let custom: Option<String> = r.get(1)?;
@@ -808,7 +812,7 @@ pub(super) fn list_with_main_pending(
                     "pinned": r.get::<_, bool>(2)?,
                     "pending_approvals": pending_approvals,
                 });
-                if shared && visible.is_none() {
+                if show_owner {
                     tab["owner"] = r.get::<_, Option<String>>(3)?.into();
                 } else if r.get::<_, bool>(4)? {
                     tab["model"] = json!({
@@ -840,7 +844,7 @@ pub(super) fn list_with_main_pending(
 #[cfg(test)]
 pub(super) fn list(a: &crate::App, c: &Connection, bot: &str) -> rusqlite::Result<Vec<Value>> {
     let main = a.hooks.policy().central_main_thread(a, bot)?;
-    Ok(list_with_main_pending(a, c, bot, &main, None, false)?.0)
+    Ok(list_with_main_pending(a, c, bot, &main, None, false, false)?.0)
 }
 
 pub async fn list_route(
@@ -871,6 +875,7 @@ pub async fn list_route(
         &main,
         reader,
         a.hooks.policy().central_private_enabled(&headers),
+        false,
     )?;
     if a.hooks.policy().shared(&a) {
         threads.retain(|tab| {
@@ -2022,6 +2027,7 @@ pub async fn fork_thread(
             &main,
             reader,
             a.hooks.policy().central_private_enabled(&headers),
+            false,
         )?;
         if shared {
             threads.retain(|tab| {

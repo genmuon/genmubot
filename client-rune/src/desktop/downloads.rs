@@ -648,22 +648,19 @@ pub fn request(state: &mut State, bot: &str, id: &str, name: &str, tx: &mut Tx) 
     );
 }
 
-/// The original kept with a closing statement, at most the 10 MB the entry keeps.
-pub fn request_statement(state: &mut State, id: i64, name: &str, tx: &mut Tx) {
-    let route = format!("/team/company/statements/{id}/file");
-    request_path(state, Ok(route), name, 10 << 20, tx);
-}
-
-/// The file kept with an expense claim; some (HEIC) only open outside the app.
-pub fn request_receipt(state: &mut State, id: i64, name: &str, tx: &mut Tx) {
-    let route = crate::desktop::content::receipt_route(id);
-    request_path(
-        state,
-        Ok(route),
-        name,
-        crate::attachments::MAX_FILE_BYTES,
-        tx,
-    );
+/// Downloads bytes from an extension-provided API route up to `limit` bytes and saves them
+/// (optionally opening the saved file on desktop).
+pub fn request_bytes_save(
+    state: &mut State,
+    route: String,
+    name: &str,
+    limit: usize,
+    open: bool,
+    tx: &mut Tx,
+) {
+    request_file(state, name, open, "save", tx, move |api| {
+        api.bytes_limited(&route, limit)
+    });
 }
 
 pub fn request_workspace(state: &mut State, bot: &str, path: &str, name: &str, tx: &mut Tx) {
@@ -686,26 +683,6 @@ pub fn request_mail(
 ) {
     request_file(state, name, false, "save", tx, move |api| {
         crate::mail_operations::download_attachment(api, &scope, &id, index)
-    });
-}
-
-pub fn request_invoice(state: &mut State, id: i64, name: &str, tx: &mut Tx) {
-    let route = format!("/team/company/invoices/{id}/pdf");
-    request_file(state, name, true, "save", tx, move |api| {
-        api.bytes_limited(&route, 32 << 20)
-    });
-}
-
-pub fn request_payslip(state: &mut State, id: i64, name: &str, tx: &mut Tx) {
-    let route = format!("/team/company/payroll/{id}/pdf");
-    request_file(state, name, true, "save", tx, move |api| {
-        api.bytes_limited(&route, 32 << 20)
-    });
-}
-
-pub fn request_attendance_book(state: &mut State, route: String, name: &str, tx: &mut Tx) {
-    request_file(state, name, true, "save", tx, move |api| {
-        api.bytes_limited(&route, 32 << 20)
     });
 }
 
@@ -744,10 +721,10 @@ fn request_path(
     });
 }
 
-/// A file the company keeps (an identity paper, a contract's copy) on a phone, which has no web
-/// view to preview it in: it comes down into the app's own scratch folder (out of backups, emptied
-/// at each launch) and the shell only shows it, deleting it when the preview closes. It never goes
-/// to Downloads. A desktop previews these in the app and never reaches here.
+/// A preview-only file shown on a phone, which has no web view to preview it in: it comes
+/// down into the app's own scratch folder (out of backups, emptied at each launch) and the shell
+/// only shows it, deleting it when the preview closes. It never goes to Downloads. A desktop
+/// previews these in the app and never reaches here.
 pub fn request_view(state: &mut State, route: String, name: &str, tx: &mut Tx) {
     request_file(state, name, false, "view", tx, move |api| {
         api.bytes_limited(&route, 10 << 20)
@@ -1007,8 +984,8 @@ mod tests {
 
     #[test]
     fn forgotten_pictures_are_asked_for_again() {
-        let paper = "/team/company/people/a/papers/x/front@1";
-        let other_side = "/team/company/people/a/papers/x/back@1";
+        let paper = "/records/a/front@1";
+        let other_side = "/records/a/back@1";
         let (send, receive) = mpsc::sync_channel(1);
         seed_picture(paper);
         seed_picture("bot/1");
@@ -1018,7 +995,7 @@ mod tests {
             t.asked.insert("bot/1".into());
             t.pending.push((other_side.into(), receive));
         });
-        super::forget_pictures("/team/company/people");
+        super::forget_pictures("/records");
         assert!(
             send.send(Ok(PreparedThumbnail::Raw(Arc::from([]))))
                 .is_err()

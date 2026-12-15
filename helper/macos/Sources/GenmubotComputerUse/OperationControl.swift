@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 import Foundation
 
 /// Only the socket action thread executes input. The control connection can cancel it concurrently.

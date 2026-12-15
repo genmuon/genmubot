@@ -11,6 +11,8 @@ const ISLAND_SAFETY_LIMIT: usize = 64;
 pub const DATA_LIMIT: usize = 256 * 1024;
 /// What one source may bring back.
 const SOURCE_LIMIT: usize = 1024 * 1024;
+/// Maximum number of sources a widget manifest may declare.
+const MAX_SOURCES: usize = 8;
 const SECRET_LIMIT: usize = 4096;
 /// How long a reminder waits to be fetched. A desktop client reads every few seconds; one that
 /// was away for longer gets no burst of stale banners when it comes back.
@@ -417,6 +419,154 @@ pub fn check(name: &str, code: &str) -> Result<Value, String> {
     check_with(name, code, connectors::known)
 }
 
+fn valid_ident(name: &str, allow_upper: bool) -> bool {
+    let bytes = name.as_bytes();
+    (1..=32).contains(&bytes.len())
+        && bytes[0].is_ascii_lowercase()
+        && bytes[1..].iter().all(|b| {
+            b.is_ascii_lowercase()
+                || (allow_upper && b.is_ascii_uppercase())
+                || b.is_ascii_digit()
+                || *b == b'_'
+        })
+}
+
+fn validate_manifest(manifest: &Value) -> Result<(), String> {
+    let needs_arr = manifest
+        .get("needs")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "Manifest needs must be an array".to_owned())?;
+    let mut declared_secrets = std::collections::HashSet::new();
+    let mut has_schedule = false;
+    for item in needs_arr {
+        let need = item
+            .as_str()
+            .ok_or_else(|| "Manifest needs entries must be strings".to_owned())?;
+        if need == "schedule" {
+            has_schedule = true;
+        } else if let Some(secret) = need.strip_prefix("secret:") {
+            if !valid_ident(secret, false) {
+                return Err(format!("Invalid secret capability name: {need}"));
+            }
+            declared_secrets.insert(secret);
+        } else {
+            return Err(format!("Unsupported capability in needs: {need}"));
+        }
+    }
+    if let Some(schedule) = manifest.get("schedule").filter(|s| !s.is_null()) {
+        if !has_schedule {
+            return Err("A schedule needs \"schedule\" in needs".to_owned());
+        }
+        let every = schedule
+            .get("every")
+            .and_then(Value::as_f64)
+            .ok_or_else(|| "Manifest schedule.every must be a number".to_owned())?;
+        if !every.is_finite() || every < 300.0 {
+            return Err("Manifest schedule.every must be at least 300 seconds".to_owned());
+        }
+    }
+    let sources_obj = manifest
+        .get("sources")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "Manifest sources must be an object".to_owned())?;
+    if sources_obj.len() > MAX_SOURCES {
+        return Err(format!(
+            "Manifest sources takes up to {MAX_SOURCES} named sources"
+        ));
+    }
+    for (name, source) in sources_obj {
+        if !valid_ident(name, true) {
+            return Err(format!("Source name {name} must be a short identifier"));
+        }
+        let source_obj = source
+            .as_object()
+            .ok_or_else(|| format!("Source {name} must be an object"))?;
+        if let Some(every_val) = source_obj.get("every").filter(|v| !v.is_null()) {
+            let every = every_val
+                .as_f64()
+                .ok_or_else(|| format!("Source {name}: every must be a number"))?;
+            if !every.is_finite() || (every != 0.0 && every < 60.0) {
+                return Err(format!("Source {name}: every is 0 or at least 60 seconds"));
+            }
+        }
+        if let Some(connector) = source_obj.get("connector").filter(|v| !v.is_null()) {
+            if !connector.is_string()
+                || !source_obj
+                    .get("get")
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| p.starts_with('/'))
+            {
+                return Err(format!(
+                    "Source {name}: a connector source is {{ connector, get: \"/path\" }}"
+                ));
+            }
+            continue;
+        }
+        let get = source_obj.get("get").filter(|v| !v.is_null());
+        let post = source_obj.get("post").filter(|v| !v.is_null());
+        let url = match (get.and_then(Value::as_str), post.and_then(Value::as_str)) {
+            (Some(u), None) if get.is_some() && post.is_none() => u,
+            (None, Some(u)) if post.is_some() && get.is_none() => u,
+            _ => {
+                return Err(format!(
+                    "Source {name}: give get or post with an https:// address"
+                ));
+            }
+        };
+        let valid_url = url.starts_with("https://")
+            && !url.chars().any(char::is_whitespace)
+            && reqwest::Url::parse(url).ok().is_some_and(|u| {
+                u.scheme() == "https" && u.host_str().is_some_and(|h| !h.is_empty())
+            });
+        if !valid_url {
+            return Err(format!(
+                "Source {name}: give get or post with an https:// address"
+            ));
+        }
+        if url.contains("{secret:") {
+            return Err(format!("Source {name}: a secret only goes in headers"));
+        }
+        if let Some(body) = source_obj.get("body").filter(|v| !v.is_null()) {
+            let body_json = serde_json::to_string(body).unwrap_or_default();
+            if body_json.contains("{secret:") {
+                return Err(format!("Source {name}: a secret only goes in headers"));
+            }
+        }
+        if let Some(headers_val) = source_obj.get("headers").filter(|v| !v.is_null()) {
+            let headers = headers_val
+                .as_object()
+                .ok_or_else(|| format!("Source {name}: headers must be an object"))?;
+            for (header_key, header_val) in headers {
+                let text = header_val
+                    .as_str()
+                    .ok_or_else(|| format!("Source {name}: header {header_key} must be text"))?;
+                let mut rest = text;
+                while let Some(start) = rest.find("{secret:") {
+                    let after = &rest[start + 8..];
+                    let end = after
+                        .find('}')
+                        .ok_or_else(|| format!("Source {name}: {{secret:...}} missing }}"))?;
+                    let secret = &after[..end];
+                    if secret.is_empty()
+                        || !secret
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                    {
+                        return Err(format!("Source {name}: invalid secret placeholder"));
+                    }
+                    if !declared_secrets.contains(secret) {
+                        return Err(format!(
+                            "Source {name} uses secret:{secret}; add it to needs"
+                        ));
+                    }
+                    rest = &after[end + 1..];
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check_with(
     name: &str,
     code: &str,
@@ -424,6 +574,7 @@ fn check_with(
 ) -> Result<Value, String> {
     check_name(name)?;
     let manifest = Widget::load(code)?.manifest().clone();
+    validate_manifest(&manifest)?;
     let sources: Vec<&Value> = manifest["sources"]
         .as_object()
         .into_iter()
@@ -720,7 +871,7 @@ async fn try_out_inner(
             skipped.push(source_name.clone());
             continue;
         }
-        match fetch(a, bot, "", source).await {
+        match fetch(a, bot, "", source, &manifest).await {
             Ok(value) => {
                 data.insert(source_name.clone(), value);
             }
@@ -837,7 +988,13 @@ fn permit(a: &App, bot: &str, request: &connectors::Request) -> Result<Option<Va
     mail::gate(a, &c, &a.connectors.store, bot, request).map_err(refused)
 }
 /// One source, fetched for the owner. `island` is empty in a try-out, which has no secrets.
-async fn fetch(a: &App, bot: &str, island: &str, source: &Value) -> Result<Value, ApiError> {
+async fn fetch(
+    a: &App,
+    bot: &str,
+    island: &str,
+    source: &Value,
+    manifest: &Value,
+) -> Result<Value, ApiError> {
     a.hooks.policy().require_policy(a)?;
     let refused = |reason: String| ApiError(StatusCode::FORBIDDEN, reason);
     // Read the current setting on every path, including save previews and schedules.
@@ -890,6 +1047,7 @@ async fn fetch(a: &App, bot: &str, island: &str, source: &Value) -> Result<Value
         (_, Some(url)) => (reqwest::Method::POST, url),
         _ => return Err(bad("数据源需要 get 或 post")),
     };
+    let declared_secrets = secret_names(manifest);
     let secrets = (!island.is_empty())
         .then(|| a.connectors.store.get(&secret_key(island)))
         .flatten()
@@ -909,6 +1067,9 @@ async fn fetch(a: &App, bot: &str, island: &str, source: &Value) -> Result<Value
                 .map(|e| start + e)
                 .ok_or_else(|| bad("{secret:…} 缺少结尾的 }"))?;
             let name = value[start + 8..end].to_owned();
+            if !declared_secrets.iter().any(|declared| declared == &name) {
+                return Err(refused("找不到这个密钥".into()));
+            }
             let secret = secrets
                 .get(&name)
                 .ok_or_else(|| refused(format!("needs_secret:{name}")))?;
@@ -1202,7 +1363,7 @@ pub async fn source(
     if !s.may_run() {
         return Err(ApiError(StatusCode::FORBIDDEN, "needs_approval".into()));
     }
-    let data = fetch(&a, &s.bot, &id, &source).await?;
+    let data = fetch(&a, &s.bot, &id, &source, &s.manifest).await?;
     require_widget_use(&a.read_db(), &s.bot)?;
     Ok(Json(json!({"data": data})))
 }
@@ -1506,7 +1667,7 @@ async fn schedule_effects(
         if a.hooks.policy().with_policy(a, policy, || ()).is_none() {
             return Err(crate::hooks::TEAM_POLICY_MISSING.into());
         }
-        match fetch(a, &s.bot, id, source).await {
+        match fetch(a, &s.bot, id, source, &s.manifest).await {
             Ok(value) => data.insert(name.clone(), value),
             Err(error) => errors.insert(name.clone(), json!(error.1)),
         };

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 import Foundation
 
 func normalizedElementIndexArgument(_ value: Any?) -> String? {
