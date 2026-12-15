@@ -402,7 +402,13 @@ fn create(
     // Never reuse an old window key, even if the next workbench has a pane with the same ID.
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let key = format!("widget-{}", NEXT.fetch_add(1, Ordering::Relaxed));
-    let size = entry.mode.size();
+    // The first layout must match the restored full window. Compact forms have
+    // fixed logical sizes, independent of rounding to physical pixels.
+    let placement = entry.placement();
+    let size = placement
+        .as_ref()
+        .filter(|_| !entry.compact())
+        .map_or_else(|| entry.mode.size(), WindowPlacement::logical_content_size);
     let options = window_options(entry.mode, preview);
     let mut spec = popout::shared_window(key, title, size, view)
         .on_placement(placed)
@@ -420,7 +426,7 @@ fn create(
     if preview || s.island_dock.restore_pending {
         spec = spec.open_inactive();
     }
-    if let Some(p) = entry.placement() {
+    if let Some(p) = placement {
         spec = spec.window_placement(p);
     }
     tx.open_shared_window(spec.options(options))
@@ -842,7 +848,7 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
             ))
             .pr(8.0);
     }
-    // The native window casts the outer shadow. Do not cut a second shadow into a square.
+    // Keep the rounded surface inside the compact window without a clipped shadow.
     col()
         .clip_rounded(ISLAND / 2.0)
         .child(island_surface(line, s, k))
@@ -1645,11 +1651,34 @@ mod tests {
 
     #[test]
     fn github_press_opens_one_independent_reader_without_a_workbench_frame() {
-        let (mut rt, widget) = opened(crate::fixtures::github_widget, "fixture-github");
+        let (mut rt, mut widget) = opened(crate::fixtures::github_widget, "fixture-github");
+        let full = WindowPlacement {
+            position: (100, 60),
+            content_size: (600, 725),
+            scale: 1.25,
+            ..Default::default()
+        };
+        rt.with_window(&widget, |w| {
+            w.update(|s, tx| {
+                placed(s, full, tx);
+            })
+        })
+        .unwrap();
+        for button in [
+            "island-minimize-fixture-github",
+            "widget-face",
+            "widget-face",
+        ] {
+            rt.with_window(&widget, |w| press(w, button)).unwrap();
+            rt.frame(0.);
+            assert_eq!(rt.shared_window_keys().len(), 1);
+            widget = rt.shared_window_keys()[0].to_owned();
+        }
         rt.with_window(&widget, |w| {
             w.frame(0.0);
             w.settle_all();
             w.frame(0.0);
+            assert_eq!(w.viewport(), full.logical_content_size());
             let [x, y, width, height] = w
                 .elements()
                 .into_iter()
@@ -1955,7 +1984,9 @@ mod tests {
                 w.frame(0.0);
                 assert_eq!(w.find("widget-item").is_some(), mode == Mode::Full);
                 assert_eq!(w.find("widget-face").is_some(), mode != Mode::Full);
-                if mode != Mode::Full {
+                if mode == Mode::Full {
+                    assert_eq!(w.viewport(), full.logical_content_size(), "{button}");
+                } else {
                     let p = w.state.island_dock.windows["item"].placement().unwrap();
                     assert_eq!(w.viewport(), mode.size());
                     assert_eq!(p.logical_content_size(), mode.size());
@@ -1981,6 +2012,11 @@ mod tests {
             assert_eq!(p.position.0 + p.content_size.0 as i32, -200);
             if mode == Mode::Full {
                 assert_eq!(p.content_size, full.content_size);
+                let key = next.shared_window_keys()[0].to_owned();
+                next.with_window(&key, |w| {
+                    assert_eq!(w.viewport(), full.logical_content_size())
+                })
+                .unwrap();
             }
         }
     }
