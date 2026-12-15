@@ -360,6 +360,28 @@ fn linked_pull_for(address: &str, kind: &'static str) -> Option<Pull> {
     ))
 }
 
+pub(super) fn open_reference(
+    s: &mut State,
+    kind: &'static str,
+    address: &str,
+    shared: bool,
+) -> bool {
+    let Some(pull) = linked_pull_for(address, kind) else {
+        return false;
+    };
+    if s.connector_widgets.no_card[super::slot(kind)]
+        || (shared
+            && !s
+                .panel_cache
+                .get(super::TEAM_FEED)
+                .is_some_and(|feed| super::team_project_visible(feed, &pull.repo)))
+    {
+        return false;
+    }
+    show(s, pull);
+    true
+}
+
 pub(crate) fn open_link(s: &mut State, url: &str) -> bool {
     open_link_with(s, url, "github")
 }

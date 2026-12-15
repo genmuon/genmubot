@@ -44,6 +44,51 @@ fn send_all(a: &App, ids: &[String]) {
     tx.commit().unwrap();
 }
 #[tokio::test]
+async fn mail_header_survives_upload_retry_draft_and_sent_history_without_a_mailbox() {
+    let (a, _d) = fixture();
+    let raw = concat!(
+        "X-Genmubot-Mail: 1\r\nSubject: Re: meeting / 週報\r\n",
+        "From: Morgan <morgan@example.test>\r\nTo: guest@example.test\r\n",
+        "Date: Tue, 15 Dec 2026 10:30:00 +0900\r\n\r\nThe private text."
+    );
+    let file = put(&a, "meeting.eml", raw, Some("mail-1")).await.unwrap();
+    let summary = json!({"subject":"Re: meeting / 週報","from":"Morgan <morgan@example.test>","date":"2026-12-15T01:30:00Z"});
+    assert_eq!(file["mail"], summary);
+    assert_eq!(
+        put(&a, "meeting.eml", raw, Some("mail-1")).await.unwrap(),
+        file
+    );
+    let drafts = list(
+        State(a.clone()),
+        Path("b".into()),
+        Query(ListQuery {
+            status: Some("draft".into()),
+            ..ListQuery::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(drafts["attachments"][0]["mail"], summary);
+    let note = put(&a, "meeting.md", raw, None).await.unwrap();
+    let plain = put(&a, "notes.eml", "Subject: Other\r\n\r\nText", None)
+        .await
+        .unwrap();
+    assert!(note.get("mail").is_none() && plain.get("mail").is_none());
+    send_all(
+        &a,
+        &[
+            file["id"].as_str().unwrap().to_owned(),
+            note["id"].as_str().unwrap().to_owned(),
+        ],
+    );
+    let c = a.db.lock().unwrap();
+    let files = for_task(&c, "t").unwrap();
+    assert_eq!(files[0]["mail"], summary);
+    assert!(files[1].get("mail").is_none());
+    assert_eq!(for_tasks(&c, &["t"]).unwrap()["t"], files);
+}
+
+#[tokio::test]
 async fn chat_secrets_are_refused_before_draft_bytes_or_files_are_saved() {
     let (a, d) = fixture();
     for project in [d.path().to_str().unwrap(), ""] {

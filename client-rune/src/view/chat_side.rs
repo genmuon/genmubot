@@ -281,9 +281,13 @@ fn waiting(s: &State) -> Vec<String> {
 fn document(k: &Kit, path: String) -> El {
     let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
     let key = format!("chat-side-doc-{path}");
-    named(k, key, name, move |s: &mut State| {
-        super::space::go_to(s, &path)
-    })
+    named(
+        k,
+        key,
+        &super::panels::icons::FILE_TEXT,
+        name,
+        move |s: &mut State| super::space::go_to(s, &path),
+    )
 }
 
 /// A file of the chat by its name alone: a press opens it as the chat does, else downloads it.
@@ -297,7 +301,7 @@ pub(super) fn attachment(s: &State, k: &Kit, file: &Value, key: &str) -> El {
         .or(s.selected.as_deref())
         .unwrap_or("")
         .to_owned();
-    let open = crate::attachments::file_kind(&name).is_some();
+    let open = crate::attachments::attachment_kind(&name).is_some();
     let target = super::context_menu::Target::File {
         bot: bot.clone(),
         id: id.clone(),
@@ -305,7 +309,15 @@ pub(super) fn attachment(s: &State, k: &Kit, file: &Value, key: &str) -> El {
         open,
     };
     let key = format!("{key}-{id}");
-    named(k, key, name.clone(), move |s: &mut State| {
+    let (glyph, title) = if crate::attachments::attachment_kind(&name) == Some("mail") {
+        (
+            &super::panels::icons::MAIL,
+            super::source_card::mail_title(file),
+        )
+    } else {
+        (&super::panels::icons::FILE_TEXT, name.clone())
+    };
+    named(k, key, glyph, title, move |s: &mut State| {
         if !s.ready || id.is_empty() || bot.is_empty() {
             return;
         }
@@ -324,7 +336,13 @@ pub(super) fn attachment(s: &State, k: &Kit, file: &Value, key: &str) -> El {
     })
 }
 
-fn named(k: &Kit, key: String, name: String, press: impl Fn(&mut State) + 'static) -> El {
+fn named(
+    k: &Kit,
+    key: String,
+    glyph: &'static rune::Icon,
+    name: String,
+    press: impl Fn(&mut State) + 'static,
+) -> El {
     let e = row()
         .key(key)
         .role("button")
@@ -336,7 +354,7 @@ fn named(k: &Kit, key: String, name: String, press: impl Fn(&mut State) + 'stati
         .center_y()
         .radius(crate::theme::radius::MD)
         .child(super::icons::hover_glyph(
-            &super::panels::icons::FILE_TEXT,
+            glyph,
             16.0,
             1.8,
             [k.c.text_muted, k.c.text_accent],

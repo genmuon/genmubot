@@ -679,6 +679,32 @@ fn widget_ack_opens_the_target_main_chat_without_consuming_either_draft() {
 }
 
 #[test]
+fn widget_drops_adapt_to_the_connected_server_without_losing_the_local_quote() {
+    for supported in [true, false] {
+        let (mut state, receive, _) = connected();
+        state.boot["node_capabilities"] = json!({"widget_cards":supported});
+        state.composer = TextEdit::new("Read this");
+        let raw = json!({"entry":0,"from":"island","name":"GitHub",
+            "text":"- [Plan](https://github.com/example/team/pull/27)",
+            "card":{"kind":"team-github","title":"Plan","meta":"example/team #27","target":"https://github.com/example/team/pull/27"}
+        });
+        let quote = composition::MessageReply::from_value(&raw).unwrap();
+        state
+            .composition
+            .set_reply(Conversation::new("alpha", None), Some(quote))
+            .unwrap();
+        state.queue_send();
+        poll(&mut state, 0.0, &mut Tx::default());
+        let Command::Send { body, snapshot, .. } = receive.try_recv().unwrap() else {
+            panic!("expected a send");
+        };
+        assert_eq!(body["reply"]["text"], raw["text"]);
+        assert_eq!(body["reply"].get("card").is_some(), supported);
+        assert_eq!(snapshot.payload()["reply"], raw);
+    }
+}
+
+#[test]
 fn click_snapshot_sends_the_original_refs_after_switching_bots_and_only_success_clears_them() {
     let (mut state, receive, events) = connected();
     state.composer = TextEdit::new(" 原文 ");

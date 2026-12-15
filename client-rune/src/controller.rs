@@ -2067,6 +2067,13 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                     continue;
                 }
                 let mut body = snapshot.payload();
+                // Older servers reject unknown reply fields. Keep the local snapshot
+                // intact so a failed send still restores its original card.
+                if !crate::capabilities::widget_cards(state)
+                    && let Some(reply) = body.get_mut("reply").and_then(Value::as_object_mut)
+                {
+                    reply.remove("card");
+                }
                 let signature = match &origin {
                     SendOrigin::QueuedComposer => {
                         body["queue"] = true.into();
@@ -2080,7 +2087,7 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                         body["supplement"] = task.clone().into();
                         body.to_string()
                     }
-                    _ => snapshot.signature(),
+                    _ => body.to_string(),
                 };
                 if origin == SendOrigin::Widget && quick_action::sending(state, &key) {
                     // An independent action must never steer, stop or answer a running turn.

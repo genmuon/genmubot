@@ -4,7 +4,10 @@ use super::{
     BotAction, Kit, Resource, State, Tab, button, col, error, heading, muted, request, row, tr,
 };
 use crate::theme::FocusHalo as _;
-use crate::{attachments::file_kind, model::Action};
+use crate::{
+    attachments::{attachment_kind, file_kind},
+    model::Action,
+};
 use rune::El;
 use rune::{el, text};
 use serde_json::Value;
@@ -192,7 +195,7 @@ fn sent(s: &State, k: &Kit, bot: &str) -> El {
             .as_u64()
             .map(super::super::composer_attachments::file_size);
         let subtitle = size.map_or_else(|| source.clone(), |size| format!("{source} · {size}"));
-        let open = file_kind(name).map(|_| {
+        let open = attachment_kind(name).map(|_| {
             let (bot, file, title) = (target.clone(), file.clone(), title.clone());
             Box::new(move |s: &mut State| {
                 if current(s, &bot) {
@@ -202,11 +205,13 @@ fn sent(s: &State, k: &Kit, bot: &str) -> El {
                 }
             }) as Box<dyn Fn(&mut State)>
         });
+        let mail = (attachment_kind(name) == Some("mail"))
+            .then(|| super::super::source_card::mail_title(item));
         rows.push(file_row(
             s,
             k,
             format!("bot-library-sent-{id}"),
-            name,
+            mail.as_deref().unwrap_or(name),
             k.c.text_base,
             Some(subtitle),
             open,

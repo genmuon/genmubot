@@ -212,6 +212,18 @@ fn draft_metadata(file: &Value, bot: &str, thread: Option<&str>) -> Result<Optio
         ("status".into(), json!("draft")),
         ("thread".into(), json!(thread)),
     ]);
+    if attachment_kind(name) == Some("mail") && file["mail"].is_object() {
+        let mail = &file["mail"];
+        let field = |key: &str| {
+            mail[key]
+                .as_str()
+                .filter(|v| v.len() <= 1024 && !v.contains(char::is_control))
+        };
+        metadata.insert(
+            "mail".into(),
+            json!({"from":field("from"),"subject":field("subject"),"date":field("date")}),
+        );
+    }
     if let Some(sha) = file["sha256"]
         .as_str()
         .filter(|sha| sha.len() == 64 && sha.bytes().all(|byte| byte.is_ascii_hexdigit()))
@@ -323,6 +335,18 @@ pub fn remove(api: &Api, bot: &str, id: &str) -> Result<Value, String> {
         return Err("删除结果尚不确定，请重新读取附件草稿。".into());
     }
     Ok(json!({"deleted":true,"id":id}))
+}
+
+/// Only chat files have an authenticated attachment route for the native mail card.
+pub fn attachment_kind(name: &str) -> Option<&'static str> {
+    if name
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("eml"))
+    {
+        Some("mail")
+    } else {
+        file_kind(name)
+    }
 }
 
 /// The same display-only filename classification as web/src/fileKinds.ts. In particular,

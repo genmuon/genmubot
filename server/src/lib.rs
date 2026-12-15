@@ -609,6 +609,7 @@ pub async fn bootstrap(State(a): State<App>) -> ApiResult {
         "custom_vendors": true,
         "per_operation_approval": true,
         "personal_ssh": true,
+        "widget_cards": true,
     });
     Ok(Json(
         json!({"platform":std::env::consts::OS,"requires_full":cfg!(windows),"csrf_token":a.csrf,"connectors":a.connectors.catalog(&a),"runners":runner::catalog(&a),"redirect_uris":redirects,"cli_jobs":a.cli.snapshot(),"cli_updates":cli_setup::updates(&a),"owner_avatar":owner_avatar,"currency":currency,"rates":rates,"keep_awake":keep_awake,"stay_online":stay_online,"entitlements":entitlements,"node_capabilities":node_capabilities}),

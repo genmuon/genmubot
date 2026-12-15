@@ -1718,6 +1718,7 @@ fn begin_edit(s: &mut State, id: &str) {
         return;
     };
     let reply = crate::composition::MessageReply {
+        card: None,
         entry: 0,
         from: crate::composition::ReplyFrom::Edit,
         name: Some(name),
@@ -3574,6 +3575,88 @@ mod tests {
         assert!(!is_shown(&rt.state, ID));
     }
 
+    fn tap_quote(rt: &mut Runtime<State>, key: &str) {
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+    }
+
+    #[test]
+    fn drag_a_notion_page_then_change_search_and_open_the_original_page() {
+        let mut s = State::default();
+        crate::fixtures::notion_widget(&mut s);
+        let page = "https://app.notion.com/p/0123456789abcdef0123456789abcdef";
+        s.panel_cache.insert(
+            "/connector-widgets/notion?q=".into(),
+            json!({"pages":[{"title":"Plan","url":page}]}),
+        );
+        let mut rt = Runtime::new(s, crate::view::view, (1180.0, 800.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let row = rt.find("widget-row-r.0.0.0").unwrap();
+        assert!(drag_to_chat(&mut rt, row));
+        let card = rt.state.selected_references().reply.unwrap().card.unwrap();
+        assert_eq!(card.kind, "notion");
+        assert_eq!(card.title, "Plan");
+        assert_eq!(card.target, page);
+        rt.state.panel_cache.remove("/connector-widgets/notion?q=");
+        tap_quote(&mut rt, "composer-reply-open");
+        assert_eq!(
+            rt.state.panel.as_deref(),
+            Some(crate::view::connector_widget::notion::CARD)
+        );
+        assert!(
+            !rt.state
+                .actions
+                .iter()
+                .any(|a| matches!(a, Action::OpenUrl(_)))
+        );
+    }
+
+    #[test]
+    fn drag_a_github_pr_and_reopen_the_same_card_in_draft_and_history() {
+        use crate::view::connector_widget::pull;
+        let mut s = State::default();
+        crate::fixtures::github_widget(&mut s);
+        let mut rt = Runtime::new(s, crate::view::view, (1180.0, 800.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let row = rt.find("widget-row-r.0.0.0").unwrap();
+        assert!(drag_to_chat(&mut rt, row));
+        let reply = rt.state.selected_references().reply.unwrap();
+        let card = reply.card.as_ref().unwrap();
+        assert_eq!(card.kind, "github");
+        assert!(card.meta.contains("genmuon/genmubot #702"), "{card:?}");
+        assert_eq!(card.target, "https://github.com/genmuon/genmubot/pull/702");
+        assert_eq!(rt.state.panel, None);
+        for key in ["composer-reply-open", "message-quote-open"] {
+            tap_quote(&mut rt, key);
+            assert_eq!(rt.state.panel.as_deref(), Some(pull::CARD));
+            assert_eq!(pull::link(&rt.state).as_deref(), Some(card.target.as_str()));
+            pull::close(&mut rt.state);
+            rt.state.clear_reply();
+            rt.state.messages = vec![
+                json!({"id":"history","role":"user","entry":7,"text":"Review","reply":reply.value()}),
+            ];
+        }
+        // Never substitute the personal connector for a missing team connector.
+        rt.state.messages[0]["reply"]["card"]["kind"] = json!("team-github");
+        tap_quote(&mut rt, "message-quote-open");
+        assert!(rt.find("widget-snapshot").is_some());
+        assert!(
+            !rt.state
+                .actions
+                .iter()
+                .any(|a| matches!(a, Action::OpenUrl(_)))
+        );
+    }
+
     #[test]
     fn an_apps_own_widget_goes_into_the_chat_as_a_quote_card_by_card_or_whole() {
         let mut s = State::default();
@@ -3599,6 +3682,9 @@ mod tests {
         assert!(drag_to_chat(&mut rt, row), "no veil while carrying");
         let reply = rt.state.selected_references().reply.expect("quoted");
         assert_eq!(reply.from, crate::composition::ReplyFrom::Island);
+        let event = reply.card.as_ref().unwrap();
+        assert_eq!(event.title, "合成出差");
+        assert_eq!(event.target, "https://calendar.google.com/b");
         assert!(reply.text.contains("合成出差") && reply.text.contains("01-03"));
         assert!(!reply.text.contains("合成周会") && !reply.text.contains("合成晚饭"));
         assert!(
@@ -3607,7 +3693,16 @@ mod tests {
                 .iter()
                 .any(|a| matches!(a, Action::OpenUrl(_)))
         );
+        tap_quote(&mut rt, "composer-reply-open");
+        assert_eq!(
+            rt.state.panel.as_deref(),
+            Some(crate::view::connector_widget::calendar::CARD)
+        );
+        crate::view::connector_widget::calendar::close(&mut rt.state);
         rt.state.composition = Default::default();
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
         let ([left, top, _, _], _) = rt.presented("island-pane-cal").unwrap();
         let ([cl, ct, cw, ch], _) = rt.presented("chat-surface").unwrap();
         let (from, to) = ((left + 40.0, top + 18.0), (cl + cw * 0.5, ct + ch * 0.4));
@@ -3625,6 +3720,9 @@ mod tests {
         let reply = rt.state.selected_references().reply.expect("quoted whole");
         assert_eq!(reply.from, crate::composition::ReplyFrom::Island);
         assert!(reply.text.contains("合成周会") && reply.text.contains("合成出差"));
+        assert!(reply.card.unwrap().target.is_empty());
+        tap_quote(&mut rt, "composer-reply-open");
+        assert!(rt.find("widget-snapshot").is_some());
         assert!(
             !rt.state
                 .actions

@@ -743,6 +743,16 @@ async fn send_as(
         return Err(bad("无效的执行模式"));
     }
     let protected = |text: &str| crate::chat_secrets::contains(text.as_bytes());
+    if let Some(reply) = &m.reply {
+        if let Some(card) = &reply.card {
+            if reply.from != "island" || reply.entry != 0 || !card.valid_for(&reply.text) {
+                return Err(bad("回复引用信息无效。"));
+            }
+            if protected(&card.title) || protected(&card.meta) || protected(&card.target) {
+                return Err(bad(crate::chat_secrets::REJECTED));
+            }
+        }
+    }
     if protected(&m.content)
         || protected(&m.request_id)
         || m.mentions.as_ref().is_some_and(|mentions| {

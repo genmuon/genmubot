@@ -452,6 +452,10 @@ fn carry(cx: &Cx, body: El, card: &Value, press: Option<u64>) -> El {
         // A card that names nothing of its own rides under its widget's name.
         face[1] = name.clone();
     }
+    let kind = island(s, &id)
+        .and_then(crate::view::connector_widget::kind)
+        .unwrap_or("widget");
+    let source = crate::view::source_card::describe(kind, card, &name);
     body.touch_drag_axis(true)
         .on_drag(move |s: &mut State, d, tx| {
             let at = chat_drop::pointer(s, d);
@@ -465,6 +469,7 @@ fn carry(cx: &Cx, body: El, card: &Value, press: Option<u64>) -> El {
                                     island: id.clone(),
                                     name: name.clone(),
                                     quote: quote.clone(),
+                                    card: source.clone(),
                                 })
                             });
                         }

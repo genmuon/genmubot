@@ -15,6 +15,10 @@ fn node_cap(s: &State, key: &str, default: bool) -> bool {
 
 // ---- Node / Edition capabilities ----
 
+pub(crate) fn widget_cards(s: &State) -> bool {
+    node_cap(s, "widget_cards", false)
+}
+
 pub(crate) fn node_terminal(s: &State) -> bool {
     node_cap(s, "terminal", s.team().is_none())
 }

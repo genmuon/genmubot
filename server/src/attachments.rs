@@ -21,6 +21,7 @@ const LISTING_LIMIT: usize = 500;
 pub fn init(c: &Connection) -> rusqlite::Result<()> {
     // A named draft can exist before its first message opens the conversation.
     c.execute_batch("CREATE TABLE IF NOT EXISTS attachments(id TEXT PRIMARY KEY,bot_id TEXT NOT NULL REFERENCES bots(id),filename TEXT NOT NULL,content BLOB NOT NULL,size_bytes INTEGER NOT NULL,sha256 TEXT NOT NULL,status TEXT NOT NULL CHECK(status IN ('draft','sent')),created_at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now')),stored_path TEXT);
+CREATE TABLE IF NOT EXISTS attachment_mail(attachment_id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,summary TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS attachment_threads(attachment_id TEXT PRIMARY KEY REFERENCES attachments(id) ON DELETE CASCADE,thread_id TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS attachment_upload_requests(bot_id TEXT NOT NULL REFERENCES bots(id),request_id TEXT NOT NULL,attachment_id TEXT NOT NULL,filename TEXT NOT NULL,sha256 TEXT NOT NULL,PRIMARY KEY(bot_id,request_id));
 CREATE INDEX IF NOT EXISTS attachments_bot_status ON attachments(bot_id,status);
@@ -53,7 +54,7 @@ pub(super) fn validate_name(filename: &str) -> Result<(), ApiError> {
     Ok(())
 }
 fn metadata_at(r: &rusqlite::Row, offset: usize) -> rusqlite::Result<Value> {
-    Ok(json!({
+    let mut file = json!({
         "id": r.get::<_, String>(offset)?,
         "bot_id": r.get::<_, String>(offset + 1)?,
         "filename": r.get::<_, String>(offset + 2)?,
@@ -62,14 +63,22 @@ fn metadata_at(r: &rusqlite::Row, offset: usize) -> rusqlite::Result<Value> {
         "status": r.get::<_, String>(offset + 5)?,
         "created_at": r.get::<_, String>(offset + 6)?,
         "stored_path": r.get::<_, Option<String>>(offset + 7)?,
-    }))
+    });
+    if let Some(summary) = r
+        .get::<_, Option<String>>(offset + 8)?
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+    {
+        file["mail"] = summary;
+    }
+    Ok(file)
 }
 fn metadata(r: &rusqlite::Row) -> rusqlite::Result<Value> {
     metadata_at(r, 0)
 }
-const COLUMNS: &str = "id,bot_id,filename,size_bytes,sha256,status,created_at,stored_path";
+const COLUMNS: &str = "a.id,a.bot_id,a.filename,a.size_bytes,a.sha256,a.status,a.created_at,a.stored_path,
+    CASE WHEN a.filename LIKE '%.eml' THEN (SELECT summary FROM attachment_mail WHERE attachment_id=a.id) END";
 const DRAFT_THREAD: &str =
-    "COALESCE((SELECT thread_id FROM attachment_threads WHERE attachment_id=attachments.id),'')";
+    "COALESCE((SELECT thread_id FROM attachment_threads WHERE attachment_id=a.id),'')";
 
 fn attachment_thread(c: &Connection, id: &str) -> rusqlite::Result<String> {
     c.query_row(
@@ -88,7 +97,7 @@ fn validate_draft_thread(c: &Connection, bot: &Value, thread: &str) -> Result<()
 
 fn check_draft_limit(c: &Connection, bot: &str, thread: &str) -> Result<(), ApiError> {
     let count: i64 = c.query_row(
-        &format!("SELECT count(*) FROM attachments WHERE bot_id=?1 AND status='draft' AND {DRAFT_THREAD}=?2"),
+        &format!("SELECT count(*) FROM attachments a WHERE bot_id=?1 AND status='draft' AND {DRAFT_THREAD}=?2"),
         params![bot, thread],
         |r| r.get(0),
     )?;
@@ -146,7 +155,7 @@ fn mine(a: &crate::App, c: &Connection, headers: &HeaderMap, id: &str) -> Result
 }
 fn get(c: &Connection, bot: &str, id: &str) -> Result<Value, ApiError> {
     c.query_row(
-        &format!("SELECT {COLUMNS} FROM attachments WHERE bot_id=?1 AND id=?2"),
+        &format!("SELECT {COLUMNS} FROM attachments a WHERE bot_id=?1 AND id=?2"),
         params![bot, id],
         metadata,
     )
@@ -311,6 +320,11 @@ fn save_draft(a: &App, bot: String, file: Upload, bytes: &[u8]) -> ApiResult {
         return Err(bad(crate::chat_secrets::REJECTED));
     }
     check_chat_file(&file.filename, bytes)?;
+    let mail = file
+        .filename
+        .ends_with(".eml")
+        .then(|| mail::attachment_summary(bytes))
+        .flatten();
     let hash = content_sha256(bytes);
     let (project, generation) = {
         let c = a.db.lock().unwrap();
@@ -373,6 +387,12 @@ fn save_draft(a: &App, bot: String, file: Upload, bytes: &[u8]) -> ApiResult {
         bot_workbench::validate_thread(&tx, &bot, &file.thread)?;
         check_draft_limit(&tx, &bot, &file.thread)?;
         tx.execute("INSERT INTO attachments(id,bot_id,filename,content,size_bytes,sha256,status,stored_path) VALUES(?1,?2,?3,?7,?4,?5,'draft',?6)",params![id,bot,file.filename,bytes.len() as i64,hash,stored,kept])?;
+        if let Some(summary) = mail {
+            tx.execute(
+                "INSERT INTO attachment_mail(attachment_id,summary) VALUES(?1,?2)",
+                params![id, summary.to_string()],
+            )?;
+        }
         if !file.thread.is_empty() {
             tx.execute(
                 "INSERT INTO attachment_threads(attachment_id,thread_id) VALUES(?1,?2)",
@@ -431,7 +451,7 @@ pub async fn list(
     }
     let draft_thread = (status == "draft").then_some(query.thread.as_str());
     let mut q = c.prepare(&format!(
-        "SELECT {COLUMNS} FROM attachments WHERE bot_id=?1 AND status=?2 AND (?3 IS NULL OR {DRAFT_THREAD}=?3) ORDER BY created_at,rowid"
+        "SELECT {COLUMNS} FROM attachments a WHERE bot_id=?1 AND status=?2 AND (?3 IS NULL OR {DRAFT_THREAD}=?3) ORDER BY created_at,rowid"
     ))?;
     let mut attachments = q
         .query_map(params![bot, status, draft_thread], metadata)?
@@ -791,7 +811,7 @@ pub fn hand_over(
     Ok(paths)
 }
 pub fn for_task(c: &Connection, task: &str) -> rusqlite::Result<Vec<Value>> {
-    let mut q = c.prepare_cached("SELECT a.id,a.bot_id,a.filename,a.size_bytes,a.sha256,a.status,a.created_at,a.stored_path FROM task_attachments ta JOIN attachments a ON a.id=ta.attachment_id WHERE ta.task_id=?1 ORDER BY ta.position")?;
+    let mut q = c.prepare_cached(&format!("SELECT {COLUMNS} FROM task_attachments ta JOIN attachments a ON a.id=ta.attachment_id WHERE ta.task_id=?1 ORDER BY ta.position"))?;
     let rows = q.query_map([task], metadata)?.collect();
     rows
 }
@@ -803,13 +823,13 @@ pub fn for_tasks(
     if task_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let mut q = c.prepare_cached(
-        "SELECT ta.task_id,a.id,a.bot_id,a.filename,a.size_bytes,a.sha256,a.status,a.created_at,a.stored_path
+    let mut q = c.prepare_cached(&format!(
+        "SELECT ta.task_id,{COLUMNS}
          FROM task_attachments ta
          JOIN attachments a ON a.id=ta.attachment_id
          WHERE ta.task_id IN (SELECT value FROM json_each(?1))
          ORDER BY ta.task_id,ta.position",
-    )?;
+    ))?;
     let mut out: HashMap<String, Vec<Value>> = HashMap::new();
     let mut rows = q.query([json!(task_ids).to_string()])?;
     while let Some(r) = rows.next()? {

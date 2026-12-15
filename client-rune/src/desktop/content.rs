@@ -739,8 +739,8 @@ pub fn poll(state: &mut State, tx: &mut Tx) -> bool {
             .content
             .clone()
             .filter(|_| crate::view::context_menu::shows(state, "content"))
-            // Native image previews, Excel and CSV don't need a child web view.
-            .filter(|_| state.image_region.is_none())
+            // Native mail, images, Excel and CSV don't need a child web view.
+            .filter(|_| state.image_region.is_none() && state.source_preview.is_none())
             .filter(|request| crate::view::space::sheet::attachment(request).is_none());
         let Some(request) = request else {
             if manager.close_page() {

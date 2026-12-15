@@ -822,8 +822,13 @@ pub(super) fn message_row_indexed(
             .children(below);
     }
     content = content.children(summary);
-    if let Ok(quote) = MessageReply::from_value(&m["reply"]) {
-        content = content.child(message_quote(&quote, bot_name, false, k));
+    // Keep actual replies above the message. Dropped items sit together below it.
+    let reference = m
+        .get("reply")
+        .filter(|raw| raw.is_object())
+        .and_then(|raw| MessageReply::from_value(raw).ok());
+    if let Some(quote) = reference.as_ref().filter(|quote| quote.card.is_none()) {
+        content = content.child(message_quote(s, quote, bot_name, false, k));
     }
     let cat_actions = !user
         && role == "assistant"
@@ -937,6 +942,9 @@ pub(super) fn message_row_indexed(
                 m["failed"] == true && m["end_note"].is_null(),
             ));
         }
+    }
+    if let Some(quote) = reference.as_ref().filter(|quote| quote.card.is_some()) {
+        content = content.child(message_quote(s, quote, bot_name, false, k));
     }
     let sent_file = (role == "file").then_some(&m["file"]);
     for file in m["attachments"]
@@ -1583,7 +1591,7 @@ fn shows_picture(s: &State, file: &Value) -> bool {
     s.ready
         && !id.is_empty()
         && !bot.is_empty()
-        && crate::attachments::file_kind(name) == Some("image")
+        && crate::attachments::attachment_kind(name) == Some("image")
         && crate::desktop::downloads::thumbnail(bot, id).is_some()
 }
 
@@ -1594,15 +1602,19 @@ pub(in crate::view) fn file_card(s: &State, file: &Value, k: &Kit, most: f32) ->
     let name = file["filename"]
         .as_str()
         .map_or_else(|| tr("附件"), str::to_owned);
+    let kind = crate::attachments::attachment_kind(&name);
+    if kind == Some("mail") {
+        return source_card::mail_card(s, file, k, most, None);
+    }
     let bot = file["bot_id"]
         .as_str()
         .or(s.selected.as_deref())
         .unwrap_or("")
         .to_owned();
     let can_download = s.ready && !id.is_empty() && !bot.is_empty();
-    let preview = crate::attachments::file_kind(&name).is_some() && can_download;
+    let preview = kind.is_some() && can_download;
     let (open_bot, open_id, open_name) = (bot.clone(), id.clone(), name.clone());
-    let picture = crate::attachments::file_kind(&name) == Some("image") && can_download;
+    let picture = kind == Some("image") && can_download;
     if picture && let Some(image) = crate::desktop::downloads::thumbnail(&bot, &id) {
         // In the chat a picture is just the picture.
         let [w, h] = image.size().unwrap_or([320, 320]).map(|v| v.max(1) as f32);
@@ -2212,7 +2224,16 @@ pub(super) fn tools_panel(s: &State, k: &Kit) -> El {
     })
 }
 
-pub(super) fn message_quote(quote: &MessageReply, bot_name: &str, draft: bool, k: &Kit) -> El {
+pub(super) fn message_quote(
+    s: &State,
+    quote: &MessageReply,
+    bot_name: &str,
+    draft: bool,
+    k: &Kit,
+) -> El {
+    if let Some(card) = &quote.card {
+        return source_card::widget_card(s, quote, card, draft, k);
+    }
     let name = quote.name.clone().unwrap_or_else(|| match quote.from {
         ReplyFrom::Bot => bot_name.to_owned(),
         ReplyFrom::Selection => tr("选中的文字"),

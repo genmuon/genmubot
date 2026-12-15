@@ -62,6 +62,7 @@ pub(crate) mod room;
 mod run_steps;
 pub(crate) mod selection_bar;
 pub mod sidebar;
+pub(crate) mod source_card;
 pub mod space;
 pub mod stage;
 pub(crate) mod steps;
@@ -156,7 +157,9 @@ pub fn poll_motion(state: &mut State, time: f64, tx: &mut rune::Tx) -> bool {
 }
 
 pub fn poll_file_picker(s: &mut State, tx: &mut rune::Tx) -> bool {
-    composer_attachments::poll(s, tx) | content::image_region::poll(s, tx)
+    composer_attachments::poll(s, tx)
+        | content::image_region::poll(s, tx)
+        | source_card::poll(s, tx)
 }
 
 pub fn poll_copied(s: &mut State) -> bool {
@@ -1999,6 +2002,10 @@ fn sheet_title(s: &State, panel: &str) -> String {
     let bot_delete = panel == "bot-menu" && s.bot_menu.deleting;
     if bot_delete {
         bot_menu::delete_title(s)
+    } else if panel == "content"
+        && let Some(source) = &s.source_preview
+    {
+        source.title()
     } else {
         tr(if panel == "content" {
             "附件预览"

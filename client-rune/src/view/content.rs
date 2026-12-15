@@ -103,16 +103,20 @@ fn bot_file(s: &State, link: &str, from: Option<&str>) -> Option<(String, String
 
 pub fn open(s: &mut State, request: Request) {
     let image = image_region::open(s, &request);
+    let mail = source_card::open_mail(s, &request);
     // A phone has no web view to preview in: the file comes down and its shell shows it.
     if cfg!(any(target_os = "ios", target_os = "android"))
+        && mail.is_none()
         && image.is_none()
         && let Some(action) = on_phone(s, &request)
     {
         return s.dispatch(action);
     }
     super::bot_details::take_library_preview(s);
-    s.content_status = (image.is_none() && super::space::sheet::attachment(&request).is_none())
-        .then(|| tr("正在读取…"));
+    s.content_status =
+        (mail.is_none() && image.is_none() && super::space::sheet::attachment(&request).is_none())
+            .then(|| tr("正在读取…"));
+    s.source_preview = mail;
     s.image_region = image;
     s.content = Some(request);
     s.content_link = None;
@@ -125,6 +129,7 @@ pub fn close(s: &mut State) {
     s.content_status = None;
     s.content_link = None;
     s.image_region = None;
+    s.source_preview = None;
 }
 
 pub(super) fn panel(s: &State, k: &Kit) -> El {
@@ -216,6 +221,7 @@ fn pane(s: &State, k: &Kit, widget: Option<&str>) -> El {
         Some(_) => item
             .and_then(super::connector_widget::name)
             .unwrap_or_else(|| tr("挂件")),
+        None if s.source_preview.is_some() => s.source_preview.as_ref().unwrap().title(),
         None => match s.content.as_ref() {
             Some(
                 Request::File { name, .. }
@@ -246,6 +252,8 @@ fn pane(s: &State, k: &Kit, widget: Option<&str>) -> El {
         super::connector_widget::body(s, k, widget.unwrap_or_default(), kind)
     } else if let Some(id) = widget {
         super::widget::body(s, k, id)
+    } else if let Some(p) = &s.source_preview {
+        source_card::panel(s, k, p)
     } else if let Some(image) = image_region::current(s) {
         image_region::panel(s, k, image)
     } else if s

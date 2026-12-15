@@ -958,6 +958,7 @@ async fn deferred_text_can_be_changed_or_withdrawn_until_the_worker_claims_it() 
         let mut deferred = request(id);
         deferred.queue = true;
         deferred.reply = Some(Reply {
+            card: None,
             entry: 1,
             from: "bot".into(),
             text: "需要保留的引用".into(),
@@ -1432,10 +1433,41 @@ async fn only_an_explicit_interruption_takes_over_from_the_run() {
     a.stops.lock().unwrap().clear();
 }
 #[tokio::test]
+async fn a_widget_target_has_to_match_the_quoted_text() {
+    let (a, _d) = fixture();
+    let mut asked = request("bad");
+    asked.reply = Some(Reply {
+        card: Some(WidgetCard {
+            kind: "github".into(),
+            title: "Documentation".into(),
+            meta: "#1".into(),
+            target: "https://github.com/example/demo/pull/2".into(),
+        }),
+        entry: 0,
+        from: "island".into(),
+        name: Some("GitHub".into()),
+        text: "- [Documentation](https://github.com/example/demo/pull/1)".into(),
+    });
+    assert_eq!(
+        send(State(a), Path("b".into()), Json(asked))
+            .await
+            .unwrap_err()
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
 async fn a_card_from_an_island_is_told_as_one() {
     let (a, _d) = fixture();
     let mut asked = request("one");
     asked.reply = Some(Reply {
+        card: Some(WidgetCard {
+            kind: "widget".into(),
+            title: "腾讯".into(),
+            meta: "实时".into(),
+            target: String::new(),
+        }),
         entry: 0,
         from: "island".into(),
         text: "腾讯 · 实时\n¥412.6 +2.1%".into(),
@@ -1454,9 +1486,18 @@ async fn a_card_from_an_island_is_told_as_one() {
                 |r| r.get(0),
             )
             .unwrap();
+    let saved = chat(
+        State(a.clone()),
+        Path("b".into()),
+        Query(ChatQuery::default()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved["entries"][0]["reply"]["card"]["title"], "腾讯");
     assert!(prompt.contains("挂件「行情」拖来一张卡片，问的是它：\n腾讯 · 实时\n¥412.6 +2.1%"));
     let mut asked = request("two");
     asked.reply = Some(Reply {
+        card: None,
         entry: 0,
         from: "edit".into(),
         text: "改这个挂件".into(),
@@ -1478,6 +1519,7 @@ async fn a_card_from_an_island_is_told_as_one() {
     assert!(prompt.starts_with("修改挂件「行情」："), "{prompt}");
     let mut asked = request("three");
     asked.reply = Some(Reply {
+        card: None,
         entry: 0,
         from: "selection".into(),
         // Longer than a reply's 2,000-byte reminder: a selection goes whole.
@@ -1511,6 +1553,7 @@ async fn a_card_from_an_island_is_told_as_one() {
     // Oversized reply text (>32,000 bytes) is clipped before persisting into bot_messages.payload.
     let mut oversized = request("four");
     oversized.reply = Some(Reply {
+        card: None,
         entry: 0,
         from: "selection".into(),
         text: "季度目标".repeat(3000),
@@ -1597,6 +1640,7 @@ async fn a_reply_quotes_and_a_reaction_stays_out_of_the_conversation() {
     let (a, _d) = fixture();
     let mut first = request("one");
     first.reply = Some(Reply {
+        card: None,
         entry: 7,
         from: "bot".into(),
         text: "第二点".into(),
