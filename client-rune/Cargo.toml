@@ -104,7 +104,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 webview2-com = "=0.39.1"
 windows-core = "=0.62.2"
-# UI Automation reads what other apps have selected, for the 功能条 over them; the version
+# UI Automation reads what other apps have selected, for the selection bar over them; the version
 # WebView2 already builds.
 windows = { version = "=0.62.2", features = ["Win32_System_Com", "Win32_UI_Accessibility"] }
 

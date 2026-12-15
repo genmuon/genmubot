@@ -408,21 +408,29 @@ pub async fn list_route(
     Path(bot): Path<String>,
     headers: HeaderMap,
     Query(query): Query<ListQuery>,
+    widget_read: Option<axum::Extension<crate::islands::own::SharedWidgetRead>>,
 ) -> ApiResult {
     check_central_bot_allowed(&a, &headers, &bot)?;
-    list(State(a), Path(bot), Query(query)).await
+    let shared_widget = widget_read.is_some() && a.hooks.policy().shared(&a);
+    list_for(a, bot, query, shared_widget).await
 }
 pub async fn list(
     State(a): State<App>,
     Path(bot): Path<String>,
     Query(query): Query<ListQuery>,
 ) -> ApiResult {
+    list_for(a, bot, query, false).await
+}
+async fn list_for(a: App, bot: String, query: ListQuery, shared_widget: bool) -> ApiResult {
     let status = query.status.as_deref().unwrap_or("sent");
     if !["draft", "sent"].contains(&status) {
         return Err(bad("附件状态只能是 draft 或 sent"));
     }
     let c = a.db.lock().unwrap();
     let owner = bot_workbench::bot(&a, &c, &bot)?;
+    if shared_widget && status == "draft" {
+        return Ok(Json(json!({"attachments":[]})));
+    }
     // What was sent is the library; a draft is still in the owner's composer.
     if status == "sent" {
         special::walled(&c, &bot)?;
@@ -436,6 +444,16 @@ pub async fn list(
     let mut attachments = q
         .query_map(params![bot, status, draft_thread], metadata)?
         .collect::<Result<Vec<_>, _>>()?;
+    if shared_widget {
+        let mut visible = Vec::with_capacity(attachments.len());
+        for file in attachments {
+            let id = file["id"].as_str().unwrap_or_default();
+            if !attachment_in(&c, id, |thread| thread.starts_with("u-"))? {
+                visible.push(file);
+            }
+        }
+        attachments = visible;
+    }
     // The library shows both ways: what the bot put in the chat came through send_file.
     // Drafts are only ever the owner's: share() saves what a bot sends as 'sent'.
     let theirs: HashSet<String> = if status == "sent" {

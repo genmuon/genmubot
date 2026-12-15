@@ -27,12 +27,12 @@ fn value_list(value: &Value) -> &[Value] {
 
 pub const PAGE: &str = "vault";
 pub const PATH: &str = "/team/vault";
-const SAVED: &str = "/team/company/vault-saved";
+const SAVED: &str = "/team/vault-saved";
 pub const SHARED_PATH: &str = "/team/company-vault";
 const SHARED_ITEMS: &str = "/team/company-vault/items";
-const SHARED_SAVED: &str = "/team/company/vault-shared-saved";
-const SSH_TEST_RESULT: &str = "/team/company/vault-ssh-tested";
-const SSH_GENERATED: &str = "/team/company/vault-ssh-generated";
+const SHARED_SAVED: &str = "/team/vault-shared-saved";
+const SSH_TEST_RESULT: &str = "/team/vault-ssh-tested";
+const SSH_GENERATED: &str = "/team/vault-ssh-generated";
 pub(crate) const PERSONAL_PAGE: &str = "personal-vault";
 pub(crate) const PERSONAL_PATH: &str = "/vault";
 const PERSONAL_SAVED: &str = "/vault-saved";

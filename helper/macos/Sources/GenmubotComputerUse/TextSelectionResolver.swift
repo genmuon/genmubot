@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 import Foundation
 
 /// How `select_text` maps a matched text range onto the accessibility selection range.

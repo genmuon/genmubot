@@ -36,12 +36,12 @@ fn is_background_essential_panel_key(key: &str) -> bool {
         || key.starts_with(USAGE_LIMITS)
         || matches!(
             key,
-            USAGE_TODAY
-                | "/computers"
-                | "/team/company/me"
-                | "/team"
-                | crate::view::panels::OWNED_TEAMS
+            USAGE_TODAY | "/computers" | "/team" | crate::view::panels::OWNED_TEAMS
         )
+        || crate::hooks::default_hooks()
+            .session()
+            .company_me_path()
+            .is_some_and(|path| path == key)
 }
 
 fn estimated_json_bytes(value: &Value) -> usize {
@@ -204,8 +204,8 @@ impl PanelCache {
     }
 
     /// Keep tray and identity data plus the feeds still displayed in desktop widgets.
-    #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
-    pub(crate) fn trim_for_background(&mut self, keep: &[String]) {
+    #[doc(hidden)]
+    pub fn trim_for_background(&mut self, keep: &[String]) {
         self.entries
             .retain(|key, _| is_background_essential_panel_key(key) || keep.contains(key));
         self.entries.shrink_to_fit();
@@ -4160,7 +4160,6 @@ mod panel_cache_tests {
         cache.insert(USAGE_TODAY.into(), json!({"tokens": 42}));
         cache.insert("/computers".into(), json!({"computers": []}));
         cache.insert("/genmu/plan".into(), json!({"active": true}));
-        cache.insert("/team/company/me".into(), json!({"company": "co"}));
         cache.insert("/team".into(), json!({"ok": 1}));
         cache.insert(
             crate::view::panels::OWNED_TEAMS.into(),
@@ -4176,12 +4175,11 @@ mod panel_cache_tests {
         assert!(cache.contains_key(USAGE_TODAY));
         assert!(cache.contains_key("/computers"));
         assert!(cache.contains_key("/genmu/plan"));
-        assert!(cache.contains_key("/team/company/me"));
         assert!(cache.contains_key("/team"));
         assert!(cache.contains_key(crate::view::panels::OWNED_TEAMS));
         assert!(!cache.contains_key("/storage"));
         assert!(!cache.contains_key("/bots/b1/bookmarks"));
-        assert_eq!(cache.len(), 8);
+        assert_eq!(cache.len(), 7);
     }
 
     #[test]

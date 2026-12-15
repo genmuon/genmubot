@@ -28,8 +28,11 @@ pub mod content;
 pub mod content {
     pub use crate::content_host::Request;
 
-    pub(crate) fn receipt_route(id: i64) -> String {
-        format!("/team/company/expenses/{id}/receipt")
+    pub(crate) fn receipt_route(id: i64) -> Result<String, String> {
+        crate::hooks::default_hooks()
+            .decorators()
+            .receipt_route(id)
+            .ok_or_else(|| "暂不支持预览此附件。".into())
     }
 }
 #[cfg(any(target_os = "macos", target_os = "windows"))]

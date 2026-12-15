@@ -1848,22 +1848,191 @@ const MAX_PDF_OBJSTMS: usize = 64;
 const MAX_PDF_OBJSTM_TOTAL_BYTES: usize = 2 * 1024 * 1024;
 const EXTRACTION_HEADROOM_BYTES: usize = 4096;
 
-/// Opens `path`, verifies it is a regular file (rejecting FIFOs, devices, sockets, and
-/// directories before calling `open` and again on the open handle), checks `meta.len() <= max_bytes`
-/// before allocating, and enforces the cap via `Read::take`.
+#[cfg(target_os = "linux")]
+const BRIDGE_DIR_FLAGS: libc::c_int = libc::O_DIRECTORY | libc::O_PATH;
+#[cfg(target_os = "macos")]
+const BRIDGE_DIR_FLAGS: libc::c_int = libc::O_SEARCH | libc::O_DIRECTORY;
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+const BRIDGE_DIR_FLAGS: libc::c_int = libc::O_DIRECTORY;
+
+fn normalized_anchor_path(path: &Path) -> std::io::Result<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    #[cfg(target_os = "macos")]
+    {
+        for (link, real) in [
+            ("/var", "/private/var"),
+            ("/tmp", "/private/tmp"),
+            ("/etc", "/private/etc"),
+        ] {
+            if let Ok(rest) = abs.strip_prefix(link) {
+                return Ok(Path::new(real).join(rest));
+            }
+        }
+    }
+    Ok(abs)
+}
+
+#[cfg(unix)]
+fn open_dir_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let abs = normalized_anchor_path(path)?;
+    let mut parts = abs.components().filter(|c| *c != Component::CurDir);
+    if parts.next() != Some(Component::RootDir) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let mut dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(BRIDGE_DIR_FLAGS | libc::O_NOFOLLOW)
+        .open("/")?;
+    for part in parts {
+        let Component::Normal(name) = part else {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        };
+        let c_name = CString::new(name.as_bytes()).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+        let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | BRIDGE_DIR_FLAGS;
+        // SAFETY: `dir` is an open directory fd and `c_name` is a NUL-terminated component.
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), c_name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `openat` returned a fresh owned file descriptor.
+        dir = unsafe { std::fs::File::from_raw_fd(fd) };
+    }
+    Ok(dir)
+}
+
+#[cfg(unix)]
+fn split_parent_and_leaf(path: &Path) -> std::io::Result<(std::fs::File, std::ffi::CString)> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let abs = normalized_anchor_path(path)?;
+    let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
+    let mut saw_root = false;
+    for part in abs.components() {
+        match part {
+            Component::RootDir => saw_root = true,
+            Component::CurDir => {}
+            Component::Normal(name) => parts.push(name),
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(std::io::ErrorKind::InvalidInput.into());
+            }
+        }
+    }
+    let Some(leaf) = parts.pop() else {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    };
+    if !saw_root {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let mut parent = PathBuf::from("/");
+    for part in parts {
+        parent.push(part);
+    }
+    let dir = open_dir_no_follow(&parent)?;
+    let c_leaf = CString::new(leaf.as_bytes()).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+    Ok((dir, c_leaf))
+}
+
+#[cfg(unix)]
+fn open_file_no_follow_read(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    let (dir, c_leaf) = split_parent_and_leaf(path)?;
+    let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    // SAFETY: `dir` is a pinned directory fd and `c_leaf` is a NUL-terminated single segment.
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), c_leaf.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `openat` returned a fresh owned file descriptor.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn open_file_no_follow_write(path: &Path, create_new: bool) -> std::io::Result<std::fs::File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    let (dir, c_leaf) = split_parent_and_leaf(path)?;
+    let mut flags = libc::O_RDWR | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    if create_new {
+        flags |= libc::O_CREAT | libc::O_EXCL;
+    }
+    // SAFETY: `dir` is a pinned directory fd and `c_leaf` is a NUL-terminated single segment.
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), c_leaf.as_ptr(), flags, 0o666) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `openat` returned a fresh owned file descriptor.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+#[cfg(not(unix))]
+fn open_file_no_follow_read(path: &Path) -> std::io::Result<std::fs::File> {
+    let abs = normalized_anchor_path(path)?;
+    let parent = abs.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let leaf = abs.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let dir = crate::attachments::workspace_files::open_workspace_root(parent)
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+    crate::attachments::workspace_files::open_existing_workspace_child(&dir, leaf, false)
+}
+
+#[cfg(windows)]
+fn open_file_no_follow_write(path: &Path, create_new: bool) -> std::io::Result<std::fs::File> {
+    use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
+    use windows_sys::Wdk::Storage::FileSystem::{FILE_CREATE, FILE_NON_DIRECTORY_FILE, FILE_OPEN};
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileType, FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
+    };
+
+    let abs = normalized_anchor_path(path)?;
+    let parent = abs.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let leaf = abs.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let dir = crate::attachments::workspace_files::open_workspace_root(parent)
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+    let disposition = if create_new { FILE_CREATE } else { FILE_OPEN };
+    let file = crate::attachments::workspace_files::nt_workspace_child_secured(
+        &dir,
+        leaf,
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+        FILE_NON_DIRECTORY_FILE,
+        disposition,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        None,
+    )?;
+    // SAFETY: `file` is a live handle owned by this function.
+    if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let meta = file.metadata()?;
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || meta.is_dir() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
+}
+
+#[cfg(all(not(unix), not(windows)))]
+fn open_file_no_follow_write(_path: &Path, _create_new: bool) -> std::io::Result<std::fs::File> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+}
+
+/// Opens `path` without following symlinks (`O_NOFOLLOW` traversal from root), verifies it is a
+/// regular file on the open handle, checks `meta.len() <= max_bytes` before allocating, and
+/// enforces the cap via `Read::take`.
 pub fn read_file_bounded(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>, String> {
-    let pre_meta =
-        std::fs::metadata(path).map_err(|e| format!("Failed to read file metadata: {e}"))?;
-    if !pre_meta.is_file() {
-        return Err("Not a regular file".into());
-    }
-    if pre_meta.len() > max_bytes {
-        return Err(format!(
-            "File exceeds {label} limit by {} bytes",
-            pre_meta.len() - max_bytes
-        ));
-    }
-    let file = std::fs::File::open(path).map_err(|e| format!("Failed to open file: {e}"))?;
+    let file = open_file_no_follow_read(path).map_err(|e| format!("Failed to open file: {e}"))?;
     let meta = file
         .metadata()
         .map_err(|e| format!("Failed to read file metadata: {e}"))?;
@@ -5059,9 +5228,12 @@ impl FileVersions {
     /// A fresh read can establish absence after a deletion. The next write
     /// still uses create_new, so a concurrent replacement is never overwritten.
     pub(crate) fn begin_read(&self, path: &Path) -> Result<(), String> {
-        match std::fs::metadata(path) {
-            Ok(meta) if meta.is_file() => Ok(()),
-            Ok(_) => Err("Not a regular file".into()),
+        match open_file_no_follow_read(path) {
+            Ok(file) => match file.metadata() {
+                Ok(meta) if meta.is_file() => Ok(()),
+                Ok(_) => Err("Not a regular file".into()),
+                Err(error) => Err(format!("Failed to read file metadata: {error}")),
+            },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 self.0.lock().unwrap().remove(path);
                 Err("File does not exist".into())
@@ -5089,18 +5261,13 @@ impl FileVersions {
         const STALE: &str = "File changed or is in use. Read it again before writing.";
         let expected = self.0.lock().unwrap().get(path).copied();
         let create = expected.is_none() && original.is_none();
-        let mut file = std::fs::File::options()
-            .read(true)
-            .write(true)
-            .create_new(create)
-            .open(path)
-            .map_err(|e| match e.kind() {
-                std::io::ErrorKind::AlreadyExists => {
-                    "File exists. Read it with read_file before replacing it.".to_string()
-                }
-                std::io::ErrorKind::NotFound => STALE.to_string(),
-                _ => format!("Failed to open file for writing: {e}"),
-            })?;
+        let mut file = open_file_no_follow_write(path, create).map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => {
+                "File exists. Read it with read_file before replacing it.".to_string()
+            }
+            std::io::ErrorKind::NotFound => STALE.to_string(),
+            _ => format!("Failed to open file for writing: {e}"),
+        })?;
         // Serialize cooperating bridge processes from the comparison through the write.
         file.try_lock().map_err(|_| STALE.to_string())?;
         let meta = file.metadata().map_err(|e| e.to_string())?;
@@ -5450,3 +5617,61 @@ pub use tests::{build_test_pdf, build_test_zip};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod symlink_tests {
+    use super::{read_file_bounded, FileVersions};
+
+    #[test]
+    fn read_file_bounded_and_file_versions_reject_leaf_and_intermediate_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let outside = dir.path().join("outside");
+        let sub = workspace.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let secret = outside.join("secret.txt");
+        std::fs::write(&secret, b"outside-secret").unwrap();
+        let inside = sub.join("real.txt");
+        std::fs::write(&inside, b"hello").unwrap();
+
+        // 1. Target leaf symlink.
+        let leaf_link = workspace.join("leaf-link.txt");
+        std::os::unix::fs::symlink(&secret, &leaf_link).unwrap();
+        assert!(read_file_bounded(&leaf_link, 4096, "4 KiB").is_err());
+
+        let versions = FileVersions::default();
+        assert!(versions.begin_read(&leaf_link).is_err());
+        assert!(versions.write(&leaf_link, b"overwrite", None).is_err());
+        versions.observe(&leaf_link, b"outside-secret", None);
+        assert!(versions.write(&leaf_link, b"overwrite", None).is_err());
+        assert_eq!(std::fs::read(&secret).unwrap(), b"outside-secret");
+
+        // Dangling symlink cannot be created through FileVersions::write.
+        let dangling = workspace.join("dangling.txt");
+        std::os::unix::fs::symlink(outside.join("new.txt"), &dangling).unwrap();
+        assert!(FileVersions::default()
+            .write(&dangling, b"created", None)
+            .is_err());
+        assert!(!outside.join("new.txt").exists());
+
+        // 2. Intermediate directory symlink.
+        let dir_link = workspace.join("dir-link");
+        std::os::unix::fs::symlink(&outside, &dir_link).unwrap();
+        let via_dir_link = dir_link.join("secret.txt");
+        assert!(read_file_bounded(&via_dir_link, 4096, "4 KiB").is_err());
+        assert!(FileVersions::default().begin_read(&via_dir_link).is_err());
+        assert!(FileVersions::default()
+            .write(&dir_link.join("created.txt"), b"x", None)
+            .is_err());
+        assert!(!outside.join("created.txt").exists());
+
+        // 3. Legitimate regular files under workspace still succeed.
+        assert_eq!(read_file_bounded(&inside, 4096, "4 KiB").unwrap(), b"hello");
+        versions.begin_read(&inside).unwrap();
+        versions.observe(&inside, b"hello", None);
+        versions.write(&inside, b"updated", None).unwrap();
+        assert_eq!(std::fs::read(&inside).unwrap(), b"updated");
+    }
+}

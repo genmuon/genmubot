@@ -86,59 +86,10 @@ fn computer(action: &Value) -> Option<&Value> {
     .then_some(app)
 }
 
-fn company_record(action: &Value) -> Option<(&'static str, Option<&str>, &Value, &Value)> {
-    let request = &action["request"];
-    if action["connector"] != COMPANY || request["method"] != "POST" {
-        return None;
+pub(crate) fn approve_ready(s: &State, action: &Value) -> bool {
+    if let Some(card) = s.hooks.decorators().approval_card(action) {
+        return card.ready;
     }
-    let sent = &request["body"];
-    let route = value(request, "path").strip_prefix("/company/")?;
-    let (page, target) = route
-        .split_once('/')
-        .map_or((route, None), |(page, target)| (page, Some(target)));
-    if page == "people" {
-        let target = target.filter(|user| !user.is_empty() && !user.contains('/'))?;
-        return Some((
-            "人员档案",
-            Some(target),
-            &sent["about"]["fields"],
-            &sent["fields"],
-        ));
-    }
-    let page = match page {
-        "clients" => "客户管理",
-        "contracts" => "合同管理",
-        "costs" => "月额成本",
-        "petty-cash" => "小口現金",
-        _ => return None,
-    };
-    if target.is_some_and(|id| id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit())) {
-        return None;
-    }
-    Some((page, target, &action["company_fields"], sent))
-}
-
-fn field_label(field: &Value) -> Option<&str> {
-    field["summary_label"]
-        .as_str()
-        .or_else(|| field["label"].as_str())
-}
-
-fn company_record_ready(fields: &Value, values: &Value) -> bool {
-    let (Some(fields), Some(values)) = (fields.as_array(), values.as_object()) else {
-        return false;
-    };
-    !values.is_empty()
-        && values.iter().all(|(key, value)| {
-            !value.is_array()
-                && !value.is_object()
-                && fields
-                    .iter()
-                    .any(|field| field["key"] == key.as_str() && field_label(field).is_some())
-        })
-}
-
-pub(crate) fn approve_ready(action: &Value) -> bool {
     !(action
         .get("gmail_preview")
         .is_some_and(|preview| !preview["body"].is_object())
@@ -146,9 +97,7 @@ pub(crate) fn approve_ready(action: &Value) -> bool {
         || action["connector"] == SSH_DEPLOY
             && ssh_operation(action).is_none()
             && deployment(action).is_none()
-            && ssh_import(action).is_none()
-        || company_record(action)
-            .is_some_and(|(_, _, fields, values)| !company_record_ready(fields, values)))
+            && ssh_import(action).is_none())
 }
 
 /// What the card says on top (app mark, title, what it does in small type) and in its middle.
@@ -477,11 +426,12 @@ fn typed(value: &Value) -> String {
 /// A connector write the owner can change before it runs: an HTTP write or an MCP tool call (the
 /// server holds the same list; any other kind carries fields Genmubot made), not a card Genmubot
 /// raises itself, and with something to change.
-fn can_edit(action: &Value) -> bool {
+fn can_edit(s: &State, action: &Value) -> bool {
     !matches!(
         value(action, "connector"),
-        "question" | "computer" | "report" | COMPANY | COMPANY_SPACE | PERMISSION
-    ) && ["POST", "PUT", "PATCH", "DELETE", "TOOL"].contains(&value(&action["request"], "method"))
+        "question" | "computer" | "report" | COMPANY_SPACE | PERMISSION
+    ) && s.hooks.decorators().approval_card(action).is_none()
+        && ["POST", "PUT", "PATCH", "DELETE", "TOOL"].contains(&value(&action["request"], "method"))
         && action["status"] == "pending"
         && action["request"].is_object()
         && leaves(&action["request"])
@@ -591,32 +541,6 @@ fn editor(s: &State, action: &Value, k: &Kit) -> El {
     fields
 }
 
-fn company_field_details(
-    fields: &Value,
-    values: &Value,
-    skip: &[&str],
-    prefix: &str,
-    k: &Kit,
-) -> impl Iterator<Item = El> {
-    fields
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(move |field| {
-            let key = field["key"].as_str()?;
-            let words = match &values[key] {
-                Value::String(words) if words.trim().is_empty() => return None,
-                Value::String(words) => words.clone(),
-                Value::Number(n) => n.to_string(),
-                Value::Bool(yes) => tr(if *yes { "是" } else { "否" }),
-                _ => return None,
-            };
-            let name = field_label(field)?;
-            (!skip.contains(&key) && !words.is_empty())
-                .then(|| label(format!("{} {words}", tr(name)), k).key(format!("{prefix}-{key}")))
-        })
-}
-
 struct DetailRows<'a> {
     k: &'a Kit,
     body: Vec<El>,
@@ -658,15 +582,6 @@ impl<'a> DetailRows<'a> {
         }
     }
 
-    fn space(
-        &mut self,
-        key: impl rune::memo::IntoMemoKey,
-        caption: &str,
-        val: impl std::fmt::Display,
-    ) {
-        self.line(key, format!("{} {val}", tr(caption)));
-    }
-
     fn card(self, key: &str) -> El {
         col().w_full().gap(5.0).key(key).children(self.body)
     }
@@ -675,11 +590,6 @@ impl<'a> DetailRows<'a> {
         self.body.push(
             super::super::notice::danger(self.k, t("无法读取{0}，请重试。", &[&tr(what)])).key(key),
         );
-    }
-
-    fn fields(&mut self, fields: &Value, values: &Value, skip: &[&str], prefix: &str) {
-        self.body
-            .extend(company_field_details(fields, values, skip, prefix, self.k));
     }
 
     fn push(&mut self, el: El) {
@@ -718,10 +628,6 @@ impl<'a> DetailRows<'a> {
         let mark = super::super::panels::connections::brand_mark(id, self.k);
         self.parts(mark, title, detail)
     }
-}
-
-fn append_dot(buf: &mut String, part: impl std::fmt::Display) {
-    buf.push_str(&format!(" · {part}"));
 }
 
 pub(super) fn details(s: &State, action: &Value, k: &Kit) -> Parts {
@@ -951,332 +857,16 @@ pub(super) fn details(s: &State, action: &Value, k: &Kit) -> Parts {
             ),
         );
     }
-    if id == COMPANY && path.starts_with("/company/leave") {
-        let ask = &request["body"];
-        let deciding = path.ends_with("/decide");
-        let leave = if deciding { &ask["about"] } else { ask };
-        let kind = tr(s
-            .hooks
-            .decorators()
-            .company_leave_kind_name(value(leave, "kind")));
-        let (start, end) = (value(leave, "start"), value(leave, "end"));
-        let mut when = if end.is_empty() || end == start {
-            start.to_owned()
-        } else {
-            format!("{start} – {end}")
-        };
-        if ask["half"] == true {
-            append_dot(&mut when, tr("半天"));
-        }
-        if let Some(day) = leave["work_day"].as_str() {
-            append_dot(&mut when, format!("{} {day}", tr("休日出勤日")));
-        }
-        if leave["days"].is_number() {
-            let days = s
-                .hooks
-                .decorators()
-                .company_leave_days_count(&leave["days"]);
-            append_dot(&mut when, t("{0} 天", &[&days]));
-        }
-        let title = if !deciding {
-            t("提交请假：{0}", &[&kind])
-        } else if ask["approve"] == true {
-            t("批准 {0} 的{1}", &[value(leave, "name"), &kind])
-        } else {
-            t("驳回 {0} 的{1}", &[value(leave, "name"), &kind])
-        };
-        rows.fields(&action["company_fields"], leave, &[], "approval-leave");
-        let note = value(ask, "note");
-        if deciding && !note.is_empty() {
-            rows.space("approval-leave-note", "审批备注", note);
-        }
-        if !deciding {
-            rows.line(
-                "approval-leave-next",
-                tr("批准后提交，再等有权限的人审批。"),
-            );
-        }
-        return rows.company_parts(title, "approval-leave-when", when);
-    }
-    if id == COMPANY && path.starts_with("/company/expenses") {
-        let ask = &request["body"];
-        let deciding = path.ends_with("/decide");
-        let claim = if deciding { &ask["about"] } else { ask };
-        let money = t(
-            "{0} 日元",
-            &[&s.hooks
-                .decorators()
-                .company_yen(claim["amount"].as_i64().unwrap_or_default())],
-        );
-        let purpose = value(claim, "purpose");
-        let who = value(claim, "name");
-        let title = if !deciding {
-            t("报销：{0}", &[purpose])
-        } else if ask["settle"] == "cash" {
-            t("批准 {0} 的报销，现金报销", &[who])
-        } else if ask["settle"] == "payroll" {
-            t("批准 {0} 的报销，计入工资单", &[who])
-        } else if ask["approve"] == true {
-            t("批准 {0} 的报销", &[who])
-        } else {
-            t("驳回 {0} 的报销", &[who])
-        };
-        let mut when = format!("{} · {money}", value(claim, "day"));
-        if deciding && !purpose.is_empty() {
-            append_dot(&mut when, purpose);
-        }
-        let account = [value(ask, "account"), value(claim, "account")]
-            .into_iter()
-            .find(|word| !word.is_empty())
-            .unwrap_or("雑費");
-        rows.space("approval-expense-about", "科目", account);
-        rows.fields(
-            &action["company_fields"],
-            claim,
-            &["purpose"],
-            "approval-expense",
-        );
-        let note = value(ask, "note");
-        if deciding && !note.is_empty() {
-            rows.space("approval-expense-note", "审批备注", note);
-        }
-        rows.line(
-            "approval-expense-next",
-            tr(if !deciding {
-                "批准后提交，再等能审核报销的人审批。"
-            } else if ask["settle"] == "cash" {
-                "批准后算已报销，记一张草稿传票（费用 / 現金），等记账的人确认。"
-            } else if ask["settle"] == "payroll" {
-                "批准后记一张草稿传票（费用 / 未払金），并计入申请人最近一张未确认的工资单，没有就等下一张。"
-            } else if ask["approve"] == true {
-                "批准后会记一张草稿传票（费用 / 未払金），等记账的人确认。"
+    if let Some(card) = s.hooks.decorators().approval_card(action) {
+        for line in card.lines {
+            if line.danger {
+                rows.body
+                    .push(super::super::notice::danger(k, line.text).key(line.key));
             } else {
-                "驳回后申请人会看到你的备注。"
-            }),
-        );
-        return rows.company_parts(title, "approval-expense-when", when);
-    }
-    if id == COMPANY && path == "/company/invoices" {
-        let ask = &request["body"];
-        let yen = |amount: i64| s.hooks.decorators().company_yen(amount);
-        let client = format!("{}{}", value(ask, "client"), value(ask, "honorific"));
-        let items: Vec<&Value> = ask["items"].as_array().into_iter().flatten().collect();
-        let mut when = value(ask, "issue").to_owned();
-        let due = value(ask, "due");
-        if !due.is_empty() {
-            append_dot(&mut when, t("期限 {0}", &[due]));
-        }
-        let headline = value(ask, "title");
-        if !headline.is_empty() {
-            append_dot(&mut when, headline);
-        }
-        rows.fields(
-            &action["company_fields"],
-            ask,
-            &["client", "honorific", "title"],
-            "approval-invoice",
-        );
-        let (amounts, totals) = s.hooks.decorators().company_invoice_asked(&items);
-        for (i, item) in items.iter().enumerate() {
-            let quantity = match &item["quantity"] {
-                Value::Null => "1".to_owned(),
-                n => n.to_string(),
-            };
-            let rate = match item["tax_rate"].as_str().unwrap_or("standard_10") {
-                "reduced_8" => "8%（轻减）",
-                "exempt" => "非课税",
-                _ => "10%",
-            };
-            rows.line(
-                format!("approval-invoice-item-{i}"),
-                format!(
-                    "{} {quantity}{} × {} ({}) = {}",
-                    value(item, "description"),
-                    value(item, "unit"),
-                    yen(item["unit_price"].as_i64().unwrap_or_default()),
-                    tr(rate),
-                    yen(amounts[i]),
-                ),
-            );
-        }
-        rows.line("approval-invoice-totals", totals);
-        rows.line(
-            "approval-invoice-next",
-            tr("批准后存为草稿请款单；开具和发给客户都在公司页的请款单里由你来做。"),
-        );
-        return rows.company_parts(
-            t("起草请款单：{0}", &[&client]),
-            "approval-invoice-when",
-            when,
-        );
-    }
-    if id == COMPANY && matches!(path, "/company/journal" | "/company/imports") {
-        let import = path == "/company/imports";
-        // One receipt file may hold several vouchers; approving sends every one, so all show.
-        let entries: Vec<&Value> = if import {
-            request["body"]["entries"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .collect()
-        } else {
-            vec![&request["body"]]
-        };
-        let ask = entries.first().copied().unwrap_or(&Value::Null);
-        let tax_name = |rate: &str| s.hooks.decorators().company_tax_name(rate);
-        let yen = |amount: i64| s.hooks.decorators().company_yen(amount);
-        let debit = |entry: &Value| {
-            entry["lines"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|line| line["side"] != "credit")
-                .filter_map(|line| line["amount"].as_i64())
-                .fold(0, i64::saturating_add)
-        };
-        let total = |sum: i64| t("合计 {0} 日元", &[&yen(sum)]);
-        let summary = |entry: &Value| format!("{} · {}", value(entry, "day"), total(debit(entry)));
-        // Several vouchers: the heading counts and adds them, and each has its own line below.
-        let several = entries.len() > 1;
-        let about = [value(ask, "partner"), value(ask, "memo")]
-            .into_iter()
-            .filter(|word| !word.is_empty())
-            .collect::<Vec<_>>()
-            .join(" · ");
-        let draft = ask["status"] != "posted";
-        let title = if several {
-            t(
-                "送交 {0} 张凭证复核：{1}",
-                &[&entries.len().to_string(), value(&request["body"], "name")],
-            )
-        } else if import {
-            t("送交凭证复核：{0}", &[value(&request["body"], "name")])
-        } else {
-            match (draft, about.is_empty()) {
-                (true, true) => tr("存一张草稿传票"),
-                (true, false) => t("存草稿传票：{0}", &[&about]),
-                (false, true) => tr("记一张传票"),
-                (false, false) => t("记账：{0}", &[&about]),
-            }
-        };
-        let mut when = if several {
-            total(
-                entries
-                    .iter()
-                    .map(|e| debit(e))
-                    .fold(0, i64::saturating_add),
-            )
-        } else {
-            summary(ask)
-        };
-        if ask["opening"] == true {
-            append_dot(&mut when, tr("期首残高"));
-        }
-        let form = &action["company_fields"];
-        let mut i = 0;
-        for (at, entry) in entries.iter().enumerate() {
-            let prefix = if several {
-                let key = format!("approval-journal-voucher-{at}");
-                rows.line(key.clone(), summary(entry));
-                key
-            } else {
-                "approval-journal".to_owned()
-            };
-            rows.fields(
-                &form["header"],
-                entry,
-                if import { &[] } else { &["partner", "memo"] },
-                &prefix,
-            );
-            for line in entry["lines"].as_array().into_iter().flatten() {
-                let side = tr(if line["side"] == "credit" {
-                    "贷方"
-                } else {
-                    "借方"
-                });
-                let mut said = format!(
-                    "{side} {} {}",
-                    value(line, "account"),
-                    yen(line["amount"].as_i64().unwrap_or_default())
-                );
-                let rate = value(line, "tax_rate");
-                if !rate.is_empty() {
-                    said.push_str(&format!(" ({})", tr(tax_name(rate))));
-                }
-                let line_key = format!("approval-journal-line-{i}");
-                rows.line(line_key.clone(), said);
-                rows.fields(&form["line"], line, &[], &line_key);
-                i += 1;
+                rows.line(line.key, line.text);
             }
         }
-        rows.line(
-            "approval-journal-next",
-            tr(if import {
-                "批准后放入导入复核，财务确认后才记账。"
-            } else if draft {
-                "批准后存为草稿，不进试算表；在公司页的账簿里确认后再记账。"
-            } else {
-                "批准后直接记入账簿。"
-            }),
-        );
-        return rows.company_parts(title, "approval-journal-when", when);
-    }
-    if let Some((page, target, fields, values)) = company_record(action) {
-        let detail = match target {
-            Some(user) if page == "人员档案" => {
-                let name = request["body"]["about"]["name"]
-                    .as_str()
-                    .filter(|name| !name.is_empty())
-                    .unwrap_or(user);
-                format!("{} {name}", tr("修改"))
-            }
-            Some(id) => format!("{} #{id}", tr("修改")),
-            None => tr("新增"),
-        };
-        for field in fields.as_array().into_iter().flatten() {
-            let (Some(key), Some(name)) = (field["key"].as_str(), field_label(field)) else {
-                continue;
-            };
-            let uses_default = matches!(
-                (page, key),
-                ("合同管理", "category") | ("小口現金", "deposit_credit_account" | "tax_category")
-            );
-            let default_on_create = target.is_none()
-                && (matches!((page, key), ("合同管理", "category"))
-                    || page == "小口現金"
-                        && key == "tax_category"
-                        && values["amount"].as_i64().is_some_and(|amount| amount < 0)
-                        && values["employee_withholding_amount"].is_null());
-            let words = match values.get(key) {
-                Some(Value::Null) => tr(if uses_default { "默认" } else { "清空" }),
-                Some(Value::String(words)) if words.trim().is_empty() => {
-                    tr(if uses_default { "默认" } else { "清空" })
-                }
-                Some(Value::String(words)) => words.clone(),
-                Some(Value::Number(number)) => number.to_string(),
-                Some(Value::Bool(enabled)) => tr(if *enabled { "开启" } else { "关" }),
-                None if default_on_create => tr("默认"),
-                _ => continue,
-            };
-            rows.space(format!("approval-company-field-{key}"), name, words);
-        }
-        if !company_record_ready(fields, values) {
-            rows.unavailable("approval-company-unavailable", "内容");
-        }
-        return rows.company_parts(tr(page), "approval-company-record", detail);
-    }
-    if id == COMPANY && path == "/company/attendance/clock" {
-        let title = match request["body"]["action"].as_str() {
-            Some("out") => "下班打卡",
-            Some("break_start") => "开始休息",
-            Some("break_end") => "结束休息",
-            _ => "上班打卡",
-        };
-        return rows.company_parts(
-            tr(title),
-            "approval-company-when",
-            tr("批准的那一刻记为打卡时间"),
-        );
+        return rows.company_parts(card.title, &card.detail_key, card.detail);
     }
     if id == REPORT {
         rows.push(report(&request["body"], k));
@@ -1316,7 +906,7 @@ pub(super) fn details(s: &State, action: &Value, k: &Kit) -> Parts {
     } else {
         Some(label(doing(method, path), k).key("approval-target"))
     };
-    if editing(s, value(action, "id")) && can_edit(action) {
+    if editing(s, value(action, "id")) && can_edit(s, action) {
         rows.push(editor(s, action, k));
         return rows.brand_parts(id, title, detail);
     }
@@ -1396,7 +986,7 @@ pub(super) fn buttons(
     }
     let disabled = !s.ready || s.busy;
     let expired = is_expired(action);
-    if editing(s, id) && can_edit(action) {
+    if editing(s, id) && can_edit(s, action) {
         return edit_buttons(s, action, id, hash, disabled, k);
     }
     let mut choices = vec![decision(
@@ -1480,7 +1070,7 @@ pub(super) fn buttons(
                 .build(k)
                 .key(format!("edit-letter-{id}")),
         );
-    } else if can_edit(action) {
+    } else if can_edit(s, action) {
         // Every other write changes in place on the card, then runs as changed.
         let (start, action) = (editing_key(id), action.clone());
         choices.push(
@@ -1499,11 +1089,12 @@ pub(super) fn buttons(
                 .key(format!("edit-{id}")),
         );
     }
+    let custom_card = s.hooks.decorators().approval_card(action);
     choices.push(decision(
         format!("approve-{id}"),
         caption(action),
         ButtonVariant::Submit,
-        disabled || expired || !approve_ready(action),
+        disabled || expired || !approve_ready(s, action),
         if is_ssh_import(action) && s.edits.contains_key(&ssh_command_key(id)) {
             Action::ApproveSshImport {
                 bot: value(action, "bot_id").into(),
@@ -1514,12 +1105,9 @@ pub(super) fn buttons(
             Action::Approve {
                 bot: value(action, "bot_id").into(),
                 id: id.into(),
-                // A company record can only be approved by a client that shows its changes.
-                payload_hash: if company_record(action).is_some() {
-                    format!("company-record:{hash}")
-                } else {
-                    hash.into()
-                },
+                payload_hash: custom_card
+                    .and_then(|card| card.payload_hash)
+                    .unwrap_or_else(|| hash.into()),
                 allow: true,
             }
         },
@@ -1763,9 +1351,6 @@ pub(in crate::view) fn ended(action: &Value) -> &str {
         _ => status,
     }
 }
-
-/// A change to the member's own company records: the server's `bot_tools::company::CONNECTOR`.
-const COMPANY: &str = "company";
 
 const COMPANY_SPACE: &str = "company-space";
 
@@ -2311,7 +1896,7 @@ mod tests {
             "request":{"method":"POST","path":"/space/move",
                 "body":{"path":"Drafts/notes.md","to":"Published","name":"notes-v2.md"}}
         });
-        assert!(!can_edit(&action));
+        assert!(!can_edit(&State::default(), &action));
         let visible: Vec<_> = runtime(action)
             .elements()
             .into_iter()
@@ -2375,13 +1960,13 @@ mod tests {
         for hidden in ["key-private-id", "host-public-key", "/srv/wiki/deploy"] {
             assert!(!texts.iter().any(|text| text.contains(hidden)), "{hidden}");
         }
-        assert!(approve_ready(&action));
-        assert!(!can_edit(&action));
+        assert!(approve_ready(&State::default(), &action));
+        assert!(!can_edit(&State::default(), &action));
         assert!(!crate::presentation::can_keep_grant(&action));
         for field in ["target", "commit"] {
             let mut incomplete = action.clone();
             incomplete["request"]["body"][field] = Value::Null;
-            assert!(!approve_ready(&incomplete));
+            assert!(!approve_ready(&State::default(), &incomplete));
         }
     }
 
@@ -2474,12 +2059,12 @@ mod tests {
         ] {
             assert!(texts.iter().any(|text| text.contains(shown)), "{shown}");
         }
-        assert!(approve_ready(&action));
-        assert!(!can_edit(&action));
+        assert!(approve_ready(&State::default(), &action));
+        assert!(!can_edit(&State::default(), &action));
         assert!(!crate::presentation::can_keep_grant(&action));
         let mut incomplete = action.clone();
         incomplete["request"]["body"]["file_sha256"] = Value::Null;
-        assert!(!approve_ready(&incomplete));
+        assert!(!approve_ready(&State::default(), &incomplete));
     }
 
     #[test]
@@ -2551,9 +2136,9 @@ mod tests {
 
         let mut incomplete = action.clone();
         incomplete["request"]["body"]["host_fingerprint"] = Value::Null;
-        assert!(!approve_ready(&incomplete));
-        assert!(approve_ready(&action));
-        assert!(!can_edit(&action));
+        assert!(!approve_ready(&State::default(), &incomplete));
+        assert!(approve_ready(&State::default(), &action));
+        assert!(!can_edit(&State::default(), &action));
         assert!(!crate::presentation::can_keep_grant(&action));
     }
 
@@ -2599,57 +2184,6 @@ mod tests {
                     "正文",
                 ],
             ),
-            (
-                json!({"id":"a","connector":"company","status":"pending","payload_hash":"h",
-                "request":{"method":"POST","path":"/company/attendance/clock","body":{"action":"in"}}}),
-                vec!["上班打卡", "批准的那一刻记为打卡时间"],
-            ),
-            (
-                json!({"id":"a","connector":"company","status":"pending","payload_hash":"h",
-                "request":{"method":"POST","path":"/company/attendance/clock","body":{"action":"out"}}}),
-                vec!["下班打卡", "批准的那一刻记为打卡时间"],
-            ),
-            (
-                json!({"id":"a","connector":"company","status":"pending","payload_hash":"h",
-                "request":{"method":"POST","path":"/company/attendance/clock","body":{"action":"break_start"}}}),
-                vec!["开始休息", "批准的那一刻记为打卡时间"],
-            ),
-            (
-                json!({"id":"a","connector":"company","status":"pending","payload_hash":"h",
-                "request":{"method":"POST","path":"/company/attendance/clock","body":{"action":"break_end"}}}),
-                vec!["结束休息", "批准的那一刻记为打卡时间"],
-            ),
-            (
-                json!({"id":"a","connector":"company","status":"pending","payload_hash":"h",
-                "company_fields":[{"key":"title","label":"合同名称"},{"key":"amount","label":"金额（日元）"},
-                    {"key":"auto_renew","label":"自动续约"},{"key":"notes","label":"备注"}],
-                "request":{"method":"POST","path":"/company/contracts/4",
-                    "body":{"title":"保守契約","amount":"120000","auto_renew":true,"notes":""}}}),
-                vec![
-                    "合同管理",
-                    "修改 #4",
-                    "合同名称 保守契約",
-                    "金额（日元） 120000",
-                    "自动续约 开启",
-                    "备注 清空",
-                ],
-            ),
-            (
-                json!({"id":"a","connector":"company","status":"pending","payload_hash":"h",
-                "request":{"method":"POST","path":"/company/people/tanaka",
-                    "body":{"fields":{"emp_code":"A02","last_name":""},
-                        "about":{"name":"田中","fields":[{"key":"emp_code","label":"工号"},
-                            {"key":"last_name","label":"姓"}]}}}}),
-                vec!["人员档案", "修改 田中", "工号 A02", "姓 清空"],
-            ),
-            (
-                json!({"id":"a","connector":"company","status":"pending","payload_hash":"h",
-                "company_fields":[{"key":"day","label":"日期"},
-                    {"key":"description","label":"摘要"},{"key":"amount","label":"金额"}],
-                "request":{"method":"POST","path":"/company/petty-cash",
-                    "body":{"day":"2026-12-02","description":"切手代","amount":-840}}}),
-                vec!["小口現金", "新增", "摘要 切手代", "金额 -840"],
-            ),
         ] {
             let rt = runtime(action);
             assert!(
@@ -2673,67 +2207,99 @@ mod tests {
     }
 
     #[test]
-    fn company_record_approval_binds_only_to_a_complete_preview() {
-        let _guard = crate::desktop::TEXT_OVERLAY_TEST_LOCK.lock().unwrap();
-        genmubot_client_core::i18n::set_language("zh");
-        let action = json!({
-            "id":"a","connector":"company","status":"pending","payload_hash":"shown",
-            "company_fields":[{"key":"status","label":"状态"},{"key":"renewal","label":"续约日"},
-                {"key":"auto_renew","label":"自动续约"},{"key":"contact","label":"联系人"},
-                {"key":"notes","label":"备注"},{"key":"category","label":"分类"}],
-            "request":{"method":"POST","path":"/company/contracts/27",
-                "body":{"status":"terminated","renewal":null,"auto_renew":false,"notes":"","category":""}}
-        });
-        let projected = |action| {
-            let mut actions = crate::presentation::waiting(&json!([action]));
-            runtime(actions.remove(0))
+    fn decorator_approval_card_formats_gates_readiness_and_binds_payload_hash() {
+        use crate::hooks::{
+            ApprovalCard, ApprovalCardLine, ClientHooks, DecoratorHooks, NavigationHooks,
+            NoopClientHooks, RuntimeHooks, SessionHooks,
         };
-        let mut rt = projected(action.clone());
+
+        struct CustomApprovalHooks {
+            base: NoopClientHooks,
+        }
+
+        impl DecoratorHooks for CustomApprovalHooks {
+            fn approval_card(&self, action: &Value) -> Option<ApprovalCard> {
+                if action["connector"] != "custom-record" {
+                    return None;
+                }
+                let ready = action["request"]["body"]["complete"] == true;
+                let mut lines = vec![ApprovalCardLine::new("custom-field-title", "记录名称 示例")];
+                if !ready {
+                    lines.push(ApprovalCardLine::danger(
+                        "custom-record-unavailable",
+                        "无法读取内容，请重试。",
+                    ));
+                }
+                let hash = action["payload_hash"].as_str().unwrap_or_default();
+                Some(ApprovalCard {
+                    title: "自定义记录".into(),
+                    detail_key: "approval-custom-record".into(),
+                    detail: "修改 #27".into(),
+                    lines,
+                    ready,
+                    payload_hash: Some(format!("custom-record:{hash}")),
+                })
+            }
+        }
+
+        impl ClientHooks for CustomApprovalHooks {
+            fn session(&self) -> &dyn SessionHooks {
+                &self.base
+            }
+            fn navigation(&self) -> &dyn NavigationHooks {
+                &self.base
+            }
+            fn decorators(&self) -> &dyn DecoratorHooks {
+                self
+            }
+            fn runtime(&self) -> &dyn RuntimeHooks {
+                &self.base
+            }
+        }
+
+        let state_with_hooks = || State {
+            hooks: std::sync::Arc::new(CustomApprovalHooks {
+                base: NoopClientHooks,
+            }),
+            ..State::default()
+        };
+
+        let ready_action = json!({
+            "id": "a", "connector": "custom-record", "status": "pending",
+            "payload_hash": "shown", "can_decide": true,
+            "request": { "method": "POST", "path": "/records/27", "body": { "complete": true } }
+        });
+        assert!(!can_edit(&state_with_hooks(), &ready_action));
+        assert!(approve_ready(&state_with_hooks(), &ready_action));
+        let mut rt = runtime_in(state_with_hooks(), ready_action);
         let card = words(&rt, "action-a");
-        for expected in [
-            "修改 #27",
-            "状态 terminated",
-            "分类 默认",
-            "续约日 清空",
-            "自动续约 关闭",
-            "备注 清空",
-        ] {
+        for expected in ["自定义记录", "修改 #27", "记录名称 示例"] {
             assert!(
                 card.iter().any(|line| line == expected),
                 "{expected}: {card:?}"
             );
         }
-        assert!(
-            card.iter().all(|line| !line.starts_with("联系人")),
-            "{card:?}"
-        );
         tap(&mut rt, "approve-a");
         assert!(matches!(
             rt.state.actions.as_slice(),
             [Action::Approve { payload_hash, allow: true, .. }]
-                if payload_hash == "company-record:shown"
+                if payload_hash == "custom-record:shown"
         ));
 
-        let mut missing = action.clone();
-        missing.as_object_mut().unwrap().remove("company_fields");
-        let mut rt = projected(missing);
-        assert!(rt.find("approval-company-unavailable").is_some());
+        let unready_action = json!({
+            "id": "a", "connector": "custom-record", "status": "pending",
+            "payload_hash": "shown", "can_decide": true,
+            "request": { "method": "POST", "path": "/records/27", "body": { "complete": false } }
+        });
+        assert!(!approve_ready(&state_with_hooks(), &unready_action));
+        let mut rt = runtime_in(state_with_hooks(), unready_action);
+        assert!(rt.find("custom-record-unavailable").is_some());
         tap(&mut rt, "approve-a");
         assert!(rt.state.actions.is_empty());
         tap(&mut rt, "reject-a");
         assert!(matches!(
             rt.state.actions.as_slice(),
             [Action::Approve { payload_hash, allow: false, .. }] if payload_hash == "shown"
-        ));
-
-        let mut rt = projected(json!({
-            "id":"a","connector":"company","status":"pending","payload_hash":"shown",
-            "request":{"method":"POST","path":"/company/attendance/clock","body":{"action":"in"}}
-        }));
-        tap(&mut rt, "approve-a");
-        assert!(matches!(
-            rt.state.actions.as_slice(),
-            [Action::Approve { payload_hash, allow: true, .. }] if payload_hash == "shown"
         ));
     }
 
@@ -2894,9 +2460,12 @@ mod tests {
         assert!(matches!(rt.state.actions.as_slice(),
             [Action::Approve { id, payload_hash, allow: true, .. }]
                 if id == "a" && payload_hash == "original-hash"));
-        assert!(approve_ready(&html_approval(
-            "<!doctype html><html><head><title>邀请</title></head><body><p>七点见</p></body></html>"
-        )));
+        assert!(approve_ready(
+            &State::default(),
+            &html_approval(
+                "<!doctype html><html><head><title>邀请</title></head><body><p>七点见</p></body></html>"
+            )
+        ));
     }
 
     #[test]
@@ -2908,7 +2477,7 @@ mod tests {
             "<style>p { color: navy }</style><p>聚餐邀请</p>",
         ] {
             let action = html_approval(page);
-            assert!(!approve_ready(&action));
+            assert!(!approve_ready(&State::default(), &action));
             let mut rt = runtime(action);
             assert!(rt.find("approval-gmail-unavailable").is_some());
             tap(&mut rt, "approve-a");

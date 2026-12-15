@@ -230,13 +230,13 @@ Bots read and write **My files** with these tools; paths don't include `mine/`:
 - **Bot presence**: while a Bot writes, people with the file open see a cursor with the Bot's name where it changed (the cell, for tables), which disappears after 45 seconds of inactivity like other cursors. `local()` in `live.rs` places a `bot:<name>` cursor, positioned by `written_at`.
 - **Source links**: when a Bot cites a file in a reply it writes `[name](<genmubot-space:mine/path>)`, and `company/path` for Company space (as described in `space_list` and `scope`). Clicking it opens Space: a folder opens at that level, a file pops up a card; whether it's a folder or a file is decided by the type its parent folder lists.
 - **Save to Space**: a chat message's menu has **Save to Space**, which saves the message text as a page at the top level of **My files**, named after the first line (without `#`, at most 40 characters), with a number added for duplicates, and opens it.
-- **Notifications for @ mentions**: when a Company space comment @-mentions a colleague, the entry records it in `space_mentions` in `team.sqlite3` (keeping the latest 200 per person). The desktop client asks `GET /api/team/space/mentions?after=` once a minute and, for new ones, shows the system notification "{name} mentioned you in “{file}”", with the comment text when notification previews are on; clicking it just brings the app to the front. The first request has no `after` and only takes `last`, so old mentions aren't sent. Not on phones, and workbenches that can't reach the entry don't ask.
+- **Notifications for @ mentions**: when a Company space comment @-mentions a colleague, the entry records the mention in its notification store (keeping the latest 200 per person). The desktop client asks `GET /api/team/space/mentions?after=` once a minute and, for new ones, shows the system notification "{name} mentioned you in “{file}”", with the comment text when notification previews are on; clicking it just brings the app to the front. The first request has no `after` and only takes `last`, so old mentions aren't sent. Not on phones, and workbenches that can't reach the entry don't ask.
 
 ## Team Edition
 
 - Each member's **My files** is in their own workbench, as are their Bots and shared memory.
 - **Company files** is still a read-only folder on the NAS. Who can see each top-level folder is worked out by [permissions](#permissions) as in Company space, with rules stored under `files/<folder>`.
-- Company space lives under `space/` in the company entry's data directory (`$GENMUBOT_TEAM_DATA/space`), and the entry handles `/api/team/space…` itself instead of forwarding to workbenches. Live editing sessions also run on the entry, so different members can edit together. The code is in `server/src/team_entry/space.rs`.
+- Company space lives on the team entry server, which handles `/api/team/space…` itself instead of forwarding to workbenches. Live editing sessions also run on the entry, so different members can edit together.
 
 ### API
 
@@ -264,7 +264,7 @@ By default these seven tools only reach **My files**, including any ordinary fol
 To reach Company space, pass `"scope": "company"` on every call. For example, `space_list {"scope":"company"}` lists the top level of Company space, and `space_read {"scope":"company","path":"Sales/weekly.md"}` reads a file in it. Company space list and search results carry `scope` and a relative `path`; reuse both to read and write. **My files** results keep their original format, and `path` can be used directly. A Bot's outputs are written as `bots/<Bot id>/outputs/…`, which the tools accept as is (`space::tools::outputs`), and table rows handed to a Bot are written the same way; `folder_notes` there start from the Outputs level down. When the company entry can't be reached, company requests fail with an error.
 
 - The entry opens an `entry.sock` for each active member (and the main account) in that person's `tenants/<member>/svc/`. Only the entry can get in there and sandboxes can't see it, so requests on that socket come from that member's workbench. The entry checks every 15 seconds: it opens sockets for new members, closes them for disabled or deleted ones, and reopens sockets that were deleted.
-- That socket only serves the few APIs Bots use (`bot_routes` in `team_entry/space.rs`): `GET /space?path=`, `GET /space/search?q=`, `GET /space/read?path=`, `POST /space/write {path, text, read?, bot}`, `POST /space/table {bot, edit}`, `POST /space/delete {path}`, `POST /space/move {path, to?, name?}`. Permissions are checked against the member's current identity every time: once disabled, nothing is returned.
+- That socket only serves the few APIs Bots use: `GET /space?path=`, `GET /space/search?q=`, `GET /space/read?path=`, `POST /space/write {path, text, read?, bot}`, `POST /space/table {bot, edit}`, `POST /space/delete {path}`, `POST /space/move {path, to?, name?}`. Permissions are checked against the member's current identity every time: once disabled, nothing is returned.
 - Writes go through the same editing session as the people who have the document open, and versions record them as "Bot name (member name)". Files can't go at the top level; writing to a view-only folder is 403.
 - Deleting, renaming and moving work the same as the member doing it in the UI (the same checks); top-level folders carry permissions, so Bots can neither delete nor rename them; only admins can, in the UI.
 - PDFs, images and the like only return their type; Bots can't touch the entry's disk.
@@ -272,7 +272,7 @@ To reach Company space, pass `"scope": "company"` on every call. For example, `s
 
 ### Permissions
 
-Worked out per top-level folder. Folder rules and team, department and member rules are all stored in the `permissions` table of the entry's `team.sqlite3`, one row per folder.
+Worked out per top-level folder. Folder rules and team, department and member rules are stored on the team entry server, one rule set per folder.
 
 - `read` being `null` means the whole company can see it; an array means those departments can. `write` is the departments that can edit. A department includes its sub-departments: it counts if the department of any of the member's positions, or a parent of it, is in the list.
 - Anyone who can edit can see. Admins (the main account and team accounts made admins) can see and edit everything, and only they can set folder permissions and rename or delete top-level folders.

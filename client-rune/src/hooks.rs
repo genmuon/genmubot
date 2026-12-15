@@ -29,6 +29,43 @@ pub struct TeamLink {
 /// Department token usage summary: `(rows: (depth, name, tokens), unassigned_tokens, scanning)`.
 pub type DepartmentUsage = (Vec<(usize, String, u64)>, u64, bool);
 
+/// A line rendered inside an extension-formatted approval card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalCardLine {
+    pub key: String,
+    pub text: String,
+    pub danger: bool,
+}
+
+impl ApprovalCardLine {
+    pub fn new(key: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            text: text.into(),
+            danger: false,
+        }
+    }
+
+    pub fn danger(key: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            text: text.into(),
+            danger: true,
+        }
+    }
+}
+
+/// Custom approval card layout and gating returned by [`DecoratorHooks::approval_card`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalCard {
+    pub title: String,
+    pub detail_key: String,
+    pub detail: String,
+    pub lines: Vec<ApprovalCardLine>,
+    pub ready: bool,
+    pub payload_hash: Option<String>,
+}
+
 /// Subpage back action: `(button_key, handler)`.
 pub type BackAction = (&'static str, fn(&mut State));
 
@@ -575,24 +612,12 @@ pub trait DecoratorHooks: Send + Sync {
         format!("/team/permissions?folder={encoded}")
     }
 
-    fn company_leave_kind_name(&self, _kind: &str) -> &'static str {
-        ""
+    fn approval_card(&self, _action: &Value) -> Option<ApprovalCard> {
+        None
     }
 
-    fn company_leave_days_count(&self, _days: &Value) -> String {
-        String::new()
-    }
-
-    fn company_yen(&self, amount: i64) -> String {
-        format!("¥{amount}")
-    }
-
-    fn company_tax_name(&self, _rate: &str) -> &'static str {
-        ""
-    }
-
-    fn company_invoice_asked(&self, _items: &[&Value]) -> (Vec<i64>, String) {
-        (Vec::new(), String::new())
+    fn receipt_route(&self, _id: i64) -> Option<String> {
+        None
     }
 }
 
@@ -884,6 +909,159 @@ mod tests {
         assert!(!hooks.decorators().includes_feishu_channel());
         assert!(!hooks.decorators().team_vault_available());
         assert!(!hooks.decorators().cat_account_available(&State::default()));
+        assert!(hooks.decorators().approval_card(&Value::Null).is_none());
+        assert!(hooks.decorators().receipt_route(1).is_none());
+    }
+
+    #[test]
+    fn oss_repo_hygiene_invariants_hold() {
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if matches!(
+                    name,
+                    ".git" | ".build" | "target" | "node_modules" | "dist" | "third_party"
+                ) {
+                    continue;
+                }
+                if path.is_dir() {
+                    walk(&path, out);
+                } else {
+                    out.push(path);
+                }
+            }
+        }
+
+        fn contains_han(s: &str) -> bool {
+            s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+        }
+
+        fn is_word_boundary(line: &str, pat: &str) -> bool {
+            let bytes = line.as_bytes();
+            let mut offset = 0;
+            while let Some(pos) = line[offset..].find(pat) {
+                let start = offset + pos;
+                let end = start + pat.len();
+                let left_ok = start == 0
+                    || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+                let right_ok = end == bytes.len()
+                    || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+                if left_ok && right_ok {
+                    return true;
+                }
+                offset = start + pat.len();
+            }
+            false
+        }
+
+        let oss_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("oss root");
+        let mut files = Vec::new();
+        walk(oss_root, &mut files);
+
+        let erp_route = concat!("/team/", "company/");
+        let erp_term_1 = concat!("pay", "roll");
+        let erp_term_2 = concat!("pay", "slip");
+        let erp_suite = "\u{65e5}\u{672c}\u{6cd5}\u{4eba}\u{7ecf}\u{8425}\u{5957}\u{4ef6}";
+        let int_team_entry = concat!("team", "_entry");
+        let int_workbenches = concat!("Personal", "Workbenches");
+        let int_team_db = concat!("team", ".sqlite3");
+        let int_team_env = concat!("GENMUBOT_", "TEAM_");
+
+        for path in &files {
+            let rel = path
+                .strip_prefix(oss_root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if rel == "scripts/check-hygiene.py" {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(path) else {
+                continue;
+            };
+            if !rel.starts_with("docs/") {
+                let lower = text.to_ascii_lowercase();
+                assert!(
+                    !text.contains(erp_route)
+                        && !lower.contains(erp_term_1)
+                        && !lower.contains(erp_term_2)
+                        && !text.contains(erp_suite),
+                    "SEC-A5-02 leak in {rel}"
+                );
+            }
+            assert!(
+                !is_word_boundary(&text, int_team_entry)
+                    && !text.contains(int_workbenches)
+                    && !text.contains(int_team_db),
+                "SEC-A5-03 internal symbol leak in {rel}"
+            );
+            for line in text.lines() {
+                if line.contains(int_team_env) {
+                    let allowed = (rel == "client-rune/src/view/panels.rs"
+                        && line.contains(concat!("GENMUBOT_", "TEAM_COMPANY")))
+                        || (rel == "server/src/hooks.rs"
+                            && (line.contains(concat!("GENMUBOT_", "TEAM_TENANTS"))
+                                || line.contains(concat!("GENMUBOT_", "TEAM_RUN"))));
+                    assert!(allowed, "SEC-A5-03 env leak in {rel}: {line}");
+                }
+            }
+            let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+            if matches!(ext, "rs" | "toml" | "ps1" | "sh" | "py" | "swift")
+                && rel != "client-core/src/i18n.rs"
+            {
+                for (idx, line) in text.lines().enumerate() {
+                    let trimmed = line.trim_start_matches(['\u{feff}', ' ', '\t']);
+                    let is_comment = match ext {
+                        "rs" | "swift" => {
+                            if trimmed.starts_with("///") && rel == "server/src/cat.rs" {
+                                false
+                            } else {
+                                trimmed.starts_with("//") || trimmed.starts_with("/*")
+                            }
+                        }
+                        "toml" | "ps1" | "sh" | "py" => trimmed.starts_with('#'),
+                        _ => false,
+                    };
+                    assert!(
+                        !(is_comment && contains_han(line)),
+                        "SEC-A5-05 non-English comment in {rel}:{}",
+                        idx + 1
+                    );
+                }
+            }
+        }
+
+        let spdx = "// SPDX-License-Identifier: AGPL-3.0-only";
+        assert!(
+            std::fs::read_to_string(oss_root.join("helper/macos/Package.swift"))
+                .unwrap()
+                .contains(spdx)
+        );
+        for swift in files.iter().filter(|p| {
+            p.starts_with(oss_root.join("helper/macos"))
+                && p.extension().and_then(|s| s.to_str()) == Some("swift")
+        }) {
+            assert!(
+                std::fs::read_to_string(swift).unwrap().contains(spdx),
+                "missing SPDX header in {}",
+                swift.display()
+            );
+        }
+        assert!(
+            std::fs::read_to_string(oss_root.join("scripts/package-personal.iss"))
+                .unwrap()
+                .contains(r"LicenseFile=..\LICENSE")
+        );
+        let pkg_py = std::fs::read_to_string(oss_root.join("scripts/package-personal.py")).unwrap();
+        assert!(
+            pkg_py.contains("usr/share/doc/genmubot-personal") && pkg_py.contains("\"copyright\"")
+        );
+        let hygiene_script =
+            std::fs::read_to_string(oss_root.join("scripts/check-hygiene.py")).unwrap();
+        assert!(hygiene_script.contains("users\\.noreply\\.github\\.com"));
     }
 
     #[test]

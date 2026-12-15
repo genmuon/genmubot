@@ -59,7 +59,7 @@ fn source(request: &Request) -> Option<(&str, Result<String, String>)> {
         Request::File { bot, id, name } => (name, downloads::attachment_route(bot, id)),
         Request::WorkspaceFile { bot, path, name } => (name, downloads::workspace_route(bot, path)),
         Request::SpaceFile { path, name } => (name, Ok(crate::view::space::file_route(path))),
-        Request::Receipt { id, name } => (name, Ok(crate::desktop::content::receipt_route(*id))),
+        Request::Receipt { id, name } => (name, crate::desktop::content::receipt_route(*id)),
         Request::CompanyFile { route, name } => (name, Ok(route.clone())),
         Request::Page(_) | Request::CodePreview { .. } => return None,
     };
@@ -216,7 +216,7 @@ fn drag(s: &mut State, event: &mut Drag, tx: &mut rune::Tx) {
     tx.instant();
 }
 
-/// A company file (an identity paper, a contract's copy) is only looked at: no part of it goes
+/// A preview-only record (`Request::CompanyFile`) is only looked at: no part of it goes
 /// into a chat, so Select area and Ask Bot are not offered for it.
 fn askable(s: &State) -> bool {
     !matches!(s.content, Some(Request::CompanyFile { .. }))
@@ -636,8 +636,8 @@ mod tests {
         };
         scene(&mut s);
         s.content = Some(Request::CompanyFile {
-            route: "/team/company/people/tanaka/papers/my_number_card/front".into(),
-            name: "my-number.png".into(),
+            route: "/records/item/front".into(),
+            name: "record.png".into(),
         });
         let p = s.image_region.as_ref().unwrap();
         let cropped = crop(&p.image.as_ref().unwrap().bytes, p.selection.unwrap()).unwrap();

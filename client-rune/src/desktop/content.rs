@@ -31,8 +31,11 @@ mod html_assets;
 mod panes;
 pub(crate) use panes::place as place_mail;
 
-pub(crate) fn receipt_route(id: i64) -> String {
-    format!("/team/company/expenses/{id}/receipt")
+pub(crate) fn receipt_route(id: i64) -> Result<String, String> {
+    crate::hooks::default_hooks()
+        .decorators()
+        .receipt_route(id)
+        .ok_or_else(|| "暂不支持预览此附件。".into())
 }
 
 struct Active {
@@ -375,7 +378,7 @@ impl Manager {
                         )
                     }
                     Request::Receipt { id, name } => {
-                        (receipt_route(id), name, html_assets::AssetBase::None)
+                        (receipt_route(id)?, name, html_assets::AssetBase::None)
                     }
                     Request::CompanyFile { route, name } => {
                         (route, name, html_assets::AssetBase::None)

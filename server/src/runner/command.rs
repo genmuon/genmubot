@@ -195,8 +195,8 @@ pub(super) fn pipe_prompt(provider: &str, bridged: bool, args: &mut Vec<String>)
             args.pop();
             prompt
         }
-        // With nothing after the separator the bridge reads its own stdin. A sandbox's older
-        // bridge (`team_entry::upgrade::publish`) refuses that, rather than send an empty turn.
+        // With nothing after the separator the bridge reads its own stdin. An older packaged
+        // bridge refuses that, rather than send an empty turn.
         "codex" if bridged => args.pop(),
         // `codex exec [resume ID] -- -` reads the prompt from stdin.
         "codex" => args
