@@ -784,7 +784,7 @@ pub fn bare_scrollbars_xy(k: &Kit, viewport: El) -> El {
     viewport.scroll_bars_xy_styled(style, style)
 }
 
-fn bare_style(k: &Kit) -> rune_kit::ScrollBarStyle {
+pub(super) fn bare_style(k: &Kit) -> rune_kit::ScrollBarStyle {
     rune_kit::ScrollBarStyle::from_kit(k)
         .thumb(k.c.text_muted.alpha(0.28))
         .thumb_hover(k.c.bg_accent)

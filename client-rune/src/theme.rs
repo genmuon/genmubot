@@ -1736,8 +1736,8 @@ pub fn material(id: u32) -> Option<Material> {
         21 => Material::Frosted(Sheet, 14.0),
         // Widget panes in the dock.
         64..=127 => Material::Frosted(Sheet, 14.0),
-        // The bookmark shelf reserves 199 for Add and 200 onward for individual tabs; the pill
-        // over a message takes `MESSAGE_TOOLS` plus its entry, one lens each.
+        // One desktop rail at 199. The phone uses 199 for Add and 200 onward for tabs.
+        // Message tools use MESSAGE_TOOLS plus the entry.
         199.. => Material::Frosted(Pill, 11.0),
         _ => return None,
     })

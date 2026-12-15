@@ -26,9 +26,9 @@ pub(super) use layout::{BOT, PANEL_FLOOR, PANEL_GAP};
 use layout::{MIN_HEIGHT, Space};
 pub(super) use resize::OWNER_WIDTH;
 pub(crate) use resize::PanelBox;
-const STEP: f32 = 36.0;
-/// A bookmark on the desktop shelf: a tab on the panel's edge, lower than a key.
-const BOOKMARK: f32 = 30.0;
+pub(super) const RAIL: f32 = 48.0;
+const FLYOUT: f32 = 112.0;
+const STEP: f32 = 32.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Menu {
@@ -60,6 +60,7 @@ pub(crate) struct DockState {
     /// Fingerprinting preferences runs on every UI tick. Do not rehash each saved layout.
     pub(crate) layouts_revision: u64,
     collapsed: bool,
+    flyout: Option<String>,
     visits: HashMap<String, u32>,
     pub(crate) windows: BTreeMap<String, windows::WidgetWindow>,
     restore_pending: bool,
@@ -710,6 +711,7 @@ pub(super) fn show_widgets(s: &mut State) {
 }
 
 pub(crate) fn show(s: &mut State, id: &str) {
+    s.island_dock.flyout = None;
     close_popup(s);
     if let Some(window) = s
         .island_dock
@@ -843,6 +845,7 @@ pub(crate) fn reset(s: &mut State) {
     s.island_dock.close_windows();
     s.island_dock.pulling = None;
     s.island_dock.carry = None;
+    s.island_dock.flyout = None;
     s.island_dock.feedback.clear();
     s.island_dock.visits.clear();
     s.island_dock.layouts.clear();
@@ -1196,15 +1199,72 @@ fn bookmark_mark(s: &State, k: &Kit, item: &Bookmark<'_>, size: f32) -> El {
     }
 }
 
+/// Only the button grows. The rail and the space beside the conversation stay fixed.
+fn rail_key(s: &State, k: &Kit, key: &str, name: &str, mark: El) -> El {
+    let expanded = s.island_dock.flyout.as_deref() == Some(key);
+    let hover = key.to_owned();
+    let focus = key.to_owned();
+    let mut button = row()
+        .key(key.to_owned())
+        .role("button")
+        .focusable(true)
+        .hover_group()
+        .on_hover_change(move |s: &mut State, inside, tx| {
+            if inside {
+                s.island_dock.flyout = Some(hover.clone());
+            } else if s.island_dock.flyout.as_ref() == Some(&hover) {
+                s.island_dock.flyout = None;
+            }
+            tx.instant();
+        })
+        .on_focus_change(move |s: &mut State, focused, tx| {
+            if focused && tx.focus_visible() {
+                s.island_dock.flyout = Some(focus.clone());
+            } else if !focused
+                && s.island_dock.flyout.as_ref() == Some(&focus)
+                && !tx.is_hovered(&focus)
+            {
+                s.island_dock.flyout = None;
+            }
+        })
+        .self_start()
+        .size(if expanded { FLYOUT } else { RAIL }, STEP)
+        .center_y()
+        .pl(10.0)
+        .gap(if expanded { 7.0 } else { 4.0 })
+        .radius(crate::theme::radius::MD)
+        .press(k.c.pressed)
+        .children(expanded.then(|| {
+            el().absolute(4.0, 2.0)
+                .size(FLYOUT - 8.0, STEP - 4.0)
+                .radius(crate::theme::radius::SM)
+                .fill(crate::theme::hover_fill(k))
+        }))
+        .child(el().size(16.0, 16.0).center().child(mark));
+    if expanded {
+        button = button
+            .pr(10.0)
+            .fill(crate::theme::sheet(s, k))
+            .shadow(2.0, 8.0, Color::BLACK.alpha(0.12))
+            .child(
+                text(name.to_owned())
+                    .font(font(k, 12.0, 500.0))
+                    .color(k.c.text_base)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            );
+    }
+    crate::theme::focus_ring(k, button, crate::theme::radius::MD)
+}
+
 pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
-    let mut list = if narrow { row() } else { col().items_stretch() }.gap(6.0);
-    // Beside an open panel the bookmarks tuck under its edge; with none, they float whole.
     if !narrow && s.island_dock.collapsed {
         let restore = icon_button(
             "island-restore-all",
             tr("恢复挂件"),
             &icons::LAYOUT_DASHBOARD,
-            BOOKMARK,
+            STEP,
             k,
             |s| {
                 s.island_dock.collapsed = false;
@@ -1224,8 +1284,15 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             !(narrow && item.id == BOT || shown.iter().any(|ids| ids.contains(&item.id)))
         })
         .collect::<Vec<_>>();
-    let natural_height = (visible.len() as f32 + 1.0) * STEP - 6.0;
-    for (at, item) in visible.into_iter().enumerate() {
+    // One extra row for Add, 4pt at each end and a 1pt divider with 2pt on either side.
+    let natural_height = (visible.len() as f32 + 1.0) * STEP + 8.0 + 5.0;
+    let scrolling = !narrow && natural_height > height;
+    let mut list = if narrow {
+        row().gap(6.0)
+    } else {
+        col().py(4.0)
+    };
+    for (at, item) in visible.iter().enumerate() {
         let id = item.id.to_owned();
         let open = id.clone();
         let key_name = if id == BOT {
@@ -1233,7 +1300,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         } else {
             format!("island-bookmark-{id}")
         };
-        let mark = bookmark_mark(s, k, &item, if narrow { 16.0 } else { 15.0 });
+        let mark = bookmark_mark(s, k, item, if narrow { 16.0 } else { 15.0 });
         let spoken = match item.id {
             BOT => tr("打开 Bot 列表"),
             SPACE => tr("打开资料空间"),
@@ -1242,49 +1309,75 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             }
             _ => genmubot_client_core::i18n::t("打开挂件 {0}", &[&item.name]),
         };
-        let mut key = row()
-            .key(key_name)
-            .role("button")
-            .label(spoken)
-            // The name below is cut at 64pt; the pointer can still read it whole.
-            .help(item.name.clone())
-            .focusable(true)
-            .h(if narrow { 36.0 } else { BOOKMARK })
-            .pl(if narrow {
-                10.0
-            } else if tucked {
-                9.0 + TUCK
-            } else {
-                9.0
-            })
-            .pr(if narrow { 10.0 } else { 12.0 })
-            .gap(if narrow { 6.0 } else { 7.0 })
-            .center_y()
-            .min_w(0.0)
-            .radius(crate::theme::radius::MD)
-            .hover_group()
-            .hover(crate::theme::hover_fill(k))
-            .press(k.c.pressed)
-            .child(mark)
-            .child(
-                text(item.name)
-                    .font(font(k, if narrow { 13.0 } else { 12.0 }, 500.0))
-                    .max_lines(1)
-                    .max_w(if narrow { 100.0 } else { 64.0 })
-                    .color(k.c.text_base),
-            )
-            .children(
-                item.team
-                    .and_then(|island| super::connector_widget::team_mark(island, k)),
-            )
-            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                if !gesture::ends_drag(s, &open, tx) {
-                    show(s, &open);
-                }
+        let team = item
+            .team
+            .and_then(|it| super::connector_widget::team_mark(it, k));
+        let mut key = if narrow {
+            let button = row()
+                .key(key_name)
+                .role("button")
+                .focusable(true)
+                .h(36.0)
+                .px(10.0)
+                .gap(6.0)
+                .center_y()
+                .min_w(0.0)
+                .radius(crate::theme::radius::MD)
+                .hover_group()
+                .hover(crate::theme::hover_fill(k))
+                .press(k.c.pressed)
+                .child(mark)
+                .child(
+                    text(item.name.clone())
+                        .font(font(k, 13.0, 500.0))
+                        .max_lines(1)
+                        .max_w(100.0)
+                        .color(k.c.text_base),
+                )
+                .children(team)
+                .children(shelf_badge(s, &id, k, false));
+            crate::theme::focus_ring(k, button, crate::theme::radius::MD)
+        } else {
+            let scope = team.or_else(|| {
+                let brand = item.brand?;
+                visible
+                    .iter()
+                    .any(|other| other.id != item.id && other.brand == Some(brand))
+                    .then(|| {
+                        rune::icon(&icons::USER, 13.0)
+                            .role("img")
+                            .label(tr("个人连接器"))
+                    })
             });
-        key = crate::theme::focus_ring(k, key, crate::theme::radius::MD);
-        key = key.children(shelf_badge(s, &id, k, false));
-        if !matches!(id.as_str(), BOT | SPACE) {
+            let compact = s.island_dock.flyout.as_deref() != Some(&key_name);
+            let badge = if compact && item.id == BOT {
+                super::sidebar::news_dot(s, k)
+            } else {
+                shelf_badge(s, &id, k, false)
+            };
+            let mut button = rail_key(s, k, &key_name, &item.name, mark);
+            if compact && item.mail && badge.is_some() {
+                // Reserve 24pt for a tabular 99+ while the name is hidden.
+                button = button.pl(6.0).gap(2.0);
+            }
+            button
+                .children(scope.map(|m| m.color(k.c.text_muted)))
+                .children(badge.map(|b| {
+                    if item.mail || item.id == BOT && !compact {
+                        b
+                    } else {
+                        b.size(7.0, 7.0).absolute(22.0, 4.0)
+                    }
+                }))
+        }
+        .label(spoken)
+        .help(item.name.clone())
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+            if !gesture::ends_drag(s, &open, tx) {
+                show(s, &open)
+            }
+        });
+        if !matches!(item.id, BOT | SPACE) {
             let context = id.clone();
             key = key
                 .on_secondary_press(move |s: &mut State, at, _| open_menu(s, &context, Some(at)));
@@ -1298,20 +1391,15 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                 );
             }
         }
-        let scrolling_shelf = !narrow && natural_height > height.max(30.0);
-        if !scrolling_shelf && !narrow {
+        if !scrolling && !narrow {
             key = key.wheel_passes_below();
         }
-        // Each bookmark is its own glass pill.
-        key = if narrow {
+        let key = if narrow {
             crate::theme::surface(key, s, k, 200 + at as u32)
         } else {
-            let tab =
-                crate::theme::surface(gesture::bind(s, key, &id, true), s, k, 200 + at as u32)
-                    .radius(crate::theme::radius::MD);
-            let carried = gesture::carried(s, &id);
-            let tab = if carried {
-                // Dragged: lifted off the shelf, tilted and larger.
+            let tab = gesture::bind(s, key, &id, true);
+            if gesture::carried(s, &id) {
+                let tab = tab.fill(crate::theme::sheet(s, k));
                 gesture::lift(
                     s,
                     &id,
@@ -1323,82 +1411,99 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                 )
             } else {
                 tab
-            };
-            // A lifted bookmark keeps its place in the tree, so the drag holds, but is not cut.
-            if tucked {
-                tuck(tab, !carried).key(format!("shelf-tab-{id}"))
-            } else {
-                tab
             }
         };
         list = list.child(key);
     }
-    let add = icon_button(
-        "island-add",
-        tr("新建挂件"),
-        &icons::PLUS,
-        if narrow { 36.0 } else { BOOKMARK },
-        k,
-        open_new_widget,
-    );
-    let add = if narrow {
-        add
-    } else {
-        add.on_secondary_press(|s, _, _| open_layouts(s))
-    };
-    let add = if !narrow && natural_height <= height.max(30.0) {
-        add.wheel_passes_below()
-    } else {
-        add
-    };
-    list = list.child(if narrow {
-        crate::theme::surface(add.size(36.0, 36.0), s, k, 199)
-    } else if tucked {
-        let add = add.w(BOOKMARK + TUCK).pl(TUCK);
-        tuck(
-            crate::theme::surface(add, s, k, 199).radius(crate::theme::radius::MD),
-            true,
-        )
-        .key("shelf-add")
-        .self_start()
-    } else {
-        crate::theme::surface(add.self_start(), s, k, 199).radius(crate::theme::radius::MD)
-    });
     if narrow {
-        row()
+        let add = icon_button(
+            "island-add",
+            tr("新建挂件"),
+            &icons::PLUS,
+            36.0,
+            k,
+            open_new_widget,
+        );
+        return row()
             .key("island-shelf")
             .role("toolbar")
             .label(tr("挂件"))
             .h(height)
             .w_full()
             .scroll_x()
-            .child(list)
-    } else {
-        let shelf = col()
-            .key("island-shelf")
-            .role("toolbar")
-            .label(tr("挂件"))
-            .max_w(if tucked { 112.0 + SHADOW } else { 112.0 })
-            .h(natural_height.min(height.max(30.0)))
-            .min_h(0.0)
-            .child(list);
-        // A scroll view clips what it holds, the bookmark being dragged included, so the shelf
-        // scrolls only when its bookmarks don't fit.
-        if natural_height > height.max(30.0) {
-            super::parts::scrollbar(
-                k,
-                shelf.scroll(ScrollSpec {
-                    stick_bottom: false,
-                }),
-            )
-        } else {
-            shelf.wheel_passes_below()
-        }
+            .child(list.child(crate::theme::surface(add.size(36.0, 36.0), s, k, 199)));
     }
-}
 
-/// How far a tucked bookmark runs under the panel: its rounded left corners.
-const TUCK: f32 = crate::theme::radius::MD;
+    let add = rail_key(
+        s,
+        k,
+        "island-add",
+        &tr("新建挂件"),
+        rune::icon(&icons::PLUS, 16.0).color(k.c.text_muted),
+    )
+    .label(tr("新建挂件"))
+    .on_press(open_new_widget)
+    .on_secondary_press(|s, _, _| open_layouts(s));
+    list = list
+        .child(
+            el().size(RAIL - 20.0, 1.0)
+                .ml(10.0)
+                .my(2.0)
+                .fill(k.c.border_base),
+        )
+        .child(if scrolling {
+            add
+        } else {
+            add.wheel_passes_below()
+        });
+
+    let h = natural_height.min(height.max(STEP));
+    // The glass shader uses a uniform corner radius. Tuck its left corners
+    // under the panel, clipping only the background, never the buttons.
+    let inset = if tucked {
+        crate::theme::radius::LG
+    } else {
+        0.0
+    };
+    let glass = crate::theme::surface(el().key("island-shelf-glass"), s, k, 199)
+        .absolute(-inset, 0.0)
+        .size(RAIL + inset, h)
+        .radius(crate::theme::radius::LG)
+        .wheel_passes_below();
+    let glass = if tucked {
+        el().absolute(0.0, 0.0)
+            .size(RAIL + 20.0, h)
+            .clip_x()
+            .child(glass)
+    } else {
+        glass
+    };
+    if scrolling {
+        // A vertical scroll viewport clips both axes. Only its transparent clip
+        // needs room for the flyout; the glass stays at the rail's width.
+        let w = if s.island_dock.flyout.is_some() {
+            FLYOUT
+        } else {
+            RAIL
+        };
+        // Keep the scrollbar's entire hit strip beyond the clickable row.
+        use rune_kit::ScrollBar;
+        let bar = super::parts::bare_style(k).scroll_only();
+        list = list
+            .size(w + bar.strip(), h)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .scroll_bar_styled(bar);
+    }
+    col()
+        .key("island-shelf")
+        .role("toolbar")
+        .label(tr("挂件"))
+        .size(RAIL, h)
+        .child(glass)
+        .child(list)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GithubAttention {
@@ -1518,7 +1623,18 @@ fn shelf_badge(s: &State, id: &str, k: &Kit, island_mode: bool) -> Option<El> {
                 } else {
                     unread.to_string()
                 };
-                super::badge::badge(count, super::badge::Tone::Iris, k)
+                let compact = !island_mode
+                    && !narrow(s)
+                    && s.island_dock.flyout.as_deref() != Some(&format!("island-bookmark-{id}"));
+                let badge = if compact {
+                    text(count)
+                        .font(crate::theme::tnum(font(k, 12.0, 600.0)))
+                        .color(k.c.text_accent)
+                        .role("status")
+                } else {
+                    super::badge::badge(count, super::badge::Tone::Iris, k)
+                };
+                badge
                     .key(format!("island-badge-{id}"))
                     .label(genmubot_client_core::i18n::t(
                         "{0} 封未读邮件",
@@ -1546,32 +1662,6 @@ fn shelf_badge(s: &State, id: &str, k: &Kit, island_mode: bool) -> Option<El> {
         "calendar" | "team-calendar" => calendar_upcoming(s, kind, chrono::Utc::now())
             .then(|| super::badge::dot(tr("即将有日程"), k).key(format!("island-badge-{id}"))),
         _ => None,
-    }
-}
-
-/// Room a tucked bookmark's clip leaves for its shadow.
-const SHADOW: f32 = 20.0;
-
-/// A bookmark slid under the panel's edge: what lies left of the shelf is cut off, so its left
-/// side runs straight into the panel as a tab does. The clip leaves room for its shadow.
-fn tuck(tab: El, cut: bool) -> El {
-    let shelf = col()
-        .items_stretch()
-        .pt(SHADOW)
-        .pr(SHADOW)
-        .pb(SHADOW)
-        .my(-SHADOW)
-        // Its own layer slides it under the panel, so a lifted tab's drag offset stays its own.
-        .child(
-            col()
-                .items_stretch()
-                .offset(if cut { -TUCK } else { 0.0 }, 0.0)
-                .child(tab),
-        );
-    if cut {
-        shelf.clip_corners([0.0; 4])
-    } else {
-        shelf
     }
 }
 
@@ -2922,29 +3012,88 @@ mod tests {
     }
 
     #[test]
-    fn bookmarks_beside_a_panel_run_under_its_edge() {
-        let mut rt = Runtime::new(
-            workbench(),
-            crate::view::view,
-            (1180.0, 800.0),
-            Env::new(false, 1.0),
-        );
-        rt.frame(0.0);
-        let ([shelf, ..], _) = rt.presented("island-shelf").unwrap();
-        let ([tab, ..], _) = rt.presented("island-bookmark-one").unwrap();
-        assert!(width(&rt.state) > 0.0);
-        assert_eq!(tab, shelf - TUCK);
-        // Its name is cut short at 64pt; the pointer still reads it whole.
-        let help = rt
-            .elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some("island-bookmark-one"))
-            .and_then(|e| e.help);
-        assert_eq!(help.as_deref(), Some("日历"));
+    fn desktop_bookmark_opens_from_its_flyout_even_on_a_scrolling_shelf() {
+        for count in [0, 36] {
+            let mut s = workbench();
+            s.fixture = true;
+            s.islands
+                .extend((0..count).map(|i| json!({"id":format!("extra-{i}"),"name":"Extra"})));
+            let mut rt = Runtime::new(s, crate::view::view, (1180.0, 800.0), Env::new(false, 1.0));
+            rt.frame(0.0);
+            let key = "island-bookmark-one";
+            let bounds = |rt: &mut Runtime<State>, key| rt.presented(key).unwrap().0;
+            let [left, top, width, height] = bounds(&mut rt, key);
+            let shelf = bounds(&mut rt, "island-shelf");
+            assert_eq!((left, width), (shelf[0], 48.0));
+            assert_eq!(shelf[2], width);
+            let y = top + height * 0.5;
+            let move_to = |rt: &mut Runtime<State>, x| {
+                rt.pointer_move(x, y);
+                rt.frame(0.0);
+                rt.settle_all();
+                rt.frame(0.0);
+            };
+            move_to(&mut rt, left + 18.0);
+            assert!(bounds(&mut rt, key)[2] >= 112.0);
+            assert_eq!(bounds(&mut rt, "island-shelf"), shelf);
+            assert_eq!(bounds(&mut rt, "island-bookmark-two")[2], width);
+            // Dwell near the far edge long enough to reveal an overlay scroll bar.
+            let end = left + 106.0;
+            move_to(&mut rt, end);
+            rt.frame(0.25);
+            assert!(bounds(&mut rt, key)[2] >= 112.0);
+            let help = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .and_then(|e| e.help);
+            assert_eq!(help.as_deref(), Some("日历"));
+            rt.pointer_down(end, y);
+            rt.pointer_up(end, y);
+            rt.frame(0.0);
+            assert!(is_shown(&rt.state, "one"));
+        }
     }
 
     #[test]
-    fn a_dragged_tucked_bookmark_follows_the_pointer() {
+    fn tab_reveals_one_desktop_bookmark_at_a_time() {
+        let mut rt = Runtime::new(
+            workbench(),
+            |s, cx| {
+                let k = crate::theme::with_system(s, cx.system_dark());
+                col().child(shelf(s, &k, false, 500.0))
+            },
+            (640.0, 520.0),
+            Env::new(false, 1.0),
+        );
+        rt.set_full_keyboard_access(true);
+        rt.frame(0.0);
+        for _ in 0..2 {
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Tab,
+                mods: rune::Mods::default(),
+            });
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let buttons = rt
+                .elements()
+                .into_iter()
+                .filter(|e| {
+                    e.key.as_deref().is_some_and(|key| {
+                        key.starts_with("island-bookmark-") || key == "sidebar-restore"
+                    })
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(buttons.iter().filter(|e| e.focused).count(), 1);
+            for button in buttons {
+                assert_eq!(button.rect[2], if button.focused { FLYOUT } else { RAIL });
+            }
+        }
+    }
+
+    #[test]
+    fn a_dragged_bookmark_follows_the_pointer() {
         let mut s = workbench();
         s.fixture = true;
         let mut rt = Runtime::new(s, crate::view::view, (1180.0, 800.0), Env::new(false, 1.0));
