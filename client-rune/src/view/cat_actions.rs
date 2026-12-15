@@ -69,7 +69,7 @@ impl CatTarget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum CatAction {
     Open { target: CatTarget, label: String },
-    TryMain { label: String, prompt: String },
+    TryMain { prompt: String },
 }
 
 fn valid_label(raw: Option<&str>) -> Option<String> {
@@ -85,9 +85,14 @@ fn valid_label(raw: Option<&str>) -> Option<String> {
 
 fn valid_prompt(raw: Option<&str>) -> Option<String> {
     let trimmed = raw?.trim();
+    let hidden = |c: char| {
+        (c.is_control() && c != '\n')
+            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+    };
     if trimmed.is_empty()
         || trimmed.chars().count() > MAX_PROMPT_CHARS
-        || trimmed.chars().any(|c| c.is_control() && c != '\n')
+        || trimmed.chars().any(hidden)
+        || crate::composition::protected_chat_text(trimmed)
     {
         return None;
     }
@@ -108,9 +113,8 @@ fn parse_one(item: &Value) -> Option<CatAction> {
             Some(CatAction::Open { target, label })
         }
         "try_main" => {
-            let label = valid_label(obj.get("label").and_then(Value::as_str))?;
             let prompt = valid_prompt(obj.get("prompt").and_then(Value::as_str))?;
-            Some(CatAction::TryMain { label, prompt })
+            Some(CatAction::TryMain { prompt })
         }
         _ => None,
     }
@@ -249,11 +253,10 @@ fn execute(s: &mut State, action: &CatAction) {
             if s.panel.is_some() {
                 super::panels::close(s);
             }
-            if s.selected.as_deref() != Some(id.as_str()) {
-                s.select_bot(id);
+            s.select_main(id.clone());
+            if s.selected.as_ref() == Some(&id) && s.thread.is_none() {
+                super::quick_action::ask(s, prompt, None);
             }
-            s.ask_in_composer(prompt);
-            s.composer.focused = true;
         }
     }
 }
@@ -274,10 +277,28 @@ pub(super) fn render(s: &State, k: &Kit, segment_index: usize, raw: &str) -> Opt
         .gap(6.0)
         .pt(2.0);
     for (i, action) in actions.into_iter().enumerate() {
-        let (glyph, label, accent) = match &action {
-            CatAction::Open { target, label } => (target.icon(), label.clone(), false),
-            CatAction::TryMain { label, .. } => (&super::icons::SPARKLES, label.clone(), true),
+        // A model-generated label must never hide the request the click will send.
+        let (glyph, label, displayed_target) = match &action {
+            CatAction::Open { target, label } => (target.icon(), label.clone(), None),
+            CatAction::TryMain { prompt } => {
+                let target = main_bot_id(s)?;
+                let name = s
+                    .bots
+                    .iter()
+                    .find(|b| b["id"] == target)?
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| tr("主 Bot"));
+                let send = genmubot_client_core::i18n::t("交给 {0}", &[&name]);
+                (
+                    &super::icons::SPARKLES,
+                    format!("{send} · {prompt}"),
+                    Some(target),
+                )
+            }
         };
+        let accent = displayed_target.is_some();
         let ink = if accent {
             k.c.text_accent
         } else {
@@ -288,17 +309,24 @@ pub(super) fn render(s: &State, k: &Kit, segment_index: usize, raw: &str) -> Opt
         } else {
             k.c.text_weak
         };
+        let radius = if accent {
+            crate::theme::radius::MD
+        } else {
+            crate::theme::radius::PILL
+        };
         let pill = row()
             .key(format!("cat-action-{segment_index}-{i}"))
             .role("button")
             .label(label.clone())
             .focusable(true)
-            .focus_halo(k, crate::theme::radius::PILL)
-            .h(28.0)
+            .focus_halo(k, radius)
+            .min_h(28.0)
+            .min_w(0.0)
+            .py(5.0)
             .px(10.0)
             .gap(5.0)
             .center_y()
-            .radius(crate::theme::radius::PILL)
+            .radius(radius)
             .fill(if accent {
                 crate::theme::accent_wash(k, crate::theme::face_fill(k))
             } else {
@@ -320,9 +348,17 @@ pub(super) fn render(s: &State, k: &Kit, segment_index: usize, raw: &str) -> Opt
                 text(label)
                     .font(font(k, 12.0, 500.0))
                     .color(ink)
-                    .max_lines(1),
+                    .min_w(0.0)
+                    .shrink()
+                    .wrap_anywhere(),
             )
-            .on_press(move |s: &mut State| execute(s, &action));
+            .on_press(move |s: &mut State| {
+                if displayed_target.is_some() && displayed_target != main_bot_id(s) {
+                    s.error = Some(tr("找不到这个 Bot，请刷新后再试。"));
+                    return;
+                }
+                execute(s, &action);
+            });
         strip = strip.child(pill);
     }
     Some(strip)
@@ -355,7 +391,6 @@ mod tests {
                     label: "打开模型设置".into(),
                 },
                 CatAction::TryMain {
-                    label: "让主 Bot 试试".into(),
                     prompt: "帮我做个天气挂件\n支持北京和东京".into(),
                 },
                 CatAction::Open {
@@ -372,7 +407,7 @@ mod tests {
     }
 
     #[test]
-    fn try_main_switches_to_main_bot_and_prefills_without_sending() {
+    fn try_main_shows_the_actual_request_and_sends_only_on_press() {
         let s = State {
             ready: true,
             backend_session: Some(1),
@@ -396,6 +431,17 @@ mod tests {
             Env::new(false, 1.0),
         );
         rt.frame(0.0);
+        assert!(rt.elements().iter().any(|e| {
+            e.label
+                .as_deref()
+                .is_some_and(|label| label.contains("帮我写个日报挂件") && label.contains("主助手"))
+        }));
+        assert!(
+            !rt.state
+                .actions
+                .iter()
+                .any(|a| matches!(a, Action::Send { .. }))
+        );
         let (x, y) = rt
             .find("cat-action-0-0")
             .expect("try_main pill should render");
@@ -404,14 +450,11 @@ mod tests {
         rt.frame(0.0);
 
         assert_eq!(rt.state.selected.as_deref(), Some("main-1"));
-        assert_eq!(rt.state.composer.text, "帮我写个日报挂件");
-        assert!(
-            !rt.state
-                .actions
-                .iter()
-                .any(|action| matches!(action, Action::Send { .. })),
-            "try_main must NEVER auto-send without user confirmation"
-        );
+        assert!(rt.state.composer.text.is_empty());
+        assert!(rt.state.actions.iter().any(|a| matches!(
+            a, Action::Send { bot, thread: None, sent, .. }
+                if bot == "main-1" && sent == "帮我写个日报挂件"
+        )));
     }
 
     #[test]
@@ -491,7 +534,6 @@ mod tests {
             "try_main fallback must never pick a shared Team Bot"
         );
         let try_main = CatAction::TryMain {
-            label: "试试".into(),
             prompt: "私人问题".into(),
         };
         assert!(!visible(&s, &try_main));

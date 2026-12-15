@@ -532,7 +532,7 @@ impl Sessions {
     pub fn flush(&self) {
         let open: Vec<_> = self.open.lock().unwrap().values().cloned().collect();
         for session in open {
-            session.save(true);
+            session.flush();
         }
     }
 
@@ -545,10 +545,26 @@ impl Sessions {
         text: &str,
         write: impl FnOnce() -> Result<T, E>,
     ) -> Result<T, E> {
+        self.replace_checked(key, text, None, write)
+    }
+
+    /// A slow model response must also match any unsaved edits in the live document.
+    pub(crate) fn replace_checked<T, E>(
+        &self,
+        key: &str,
+        text: &str,
+        expected: Option<(&str, E)>,
+        write: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
         let Some(session) = self.get(key) else {
             return write();
         };
         let mut state = session.state.lock().unwrap();
+        if let Some((base, error)) = expected {
+            if collab::text(&state.doc, session.kind) != base {
+                return Err(error);
+            }
+        }
         let result = write()?;
         if let Ok(update) = collab::set(&state.doc, session.kind, text) {
             state.saved_text = text.to_owned();
@@ -664,6 +680,10 @@ impl Session {
             .entry(key)
             .or_default()
             .insert(ChangeAuthor::Other);
+    }
+
+    pub(crate) fn flush(&self) {
+        self.save(true);
     }
 
     /// Writes the document back when it changed and typing paused, or at once with `now`.

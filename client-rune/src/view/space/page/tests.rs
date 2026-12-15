@@ -445,13 +445,145 @@ fn memory_page_shows_capacity_warning_compaction_and_inline_history_drawer() {
         matches!(unwrap(action), Action::ReadPanel(p) if p == &expected_history)
     }));
 
-    // Compaction CTA closes Space card, selects Bot b1, and stages the compaction prompt.
-    rt.update(|s, _| scene(s, PATH, &big_memory, &[]));
+    // Both memory actions run in place, even with an unrelated draft open.
+    rt.update(|s, _| {
+        scene(s, PATH, &big_memory, &[]);
+        s.space.begin(s.backend_session);
+        s.space.live = Some(PATH.into());
+        s.actions.clear();
+        s.composer = TextEdit::new("未发的消息");
+    });
     click(&mut rt, "memory-compact-banner");
+    assert_eq!(rt.state.composer.text, "未发的消息");
+    assert_eq!(rt.state.panel.as_deref(), Some(super::super::CARD));
+    assert_eq!(rt.state.selected, None);
+    assert!(
+        rt.state
+            .actions
+            .iter()
+            .any(|a| matches!(unwrap(a), Action::Space(_)))
+    );
+}
 
-    assert!(rt.state.panel.is_none());
-    assert_eq!(rt.state.selected.as_deref(), Some("b1"));
-    assert!(rt.state.composer.text.contains("MEMORY.md"));
+#[test]
+fn compact_waits_for_the_saved_live_page_without_overwriting_a_new_edit() {
+    use super::super::{Op, Reply, receive};
+    use rune::{Env, Runtime};
+    let mut s = State {
+        ready: true,
+        backend_session: Some(9),
+        bots_loaded: true,
+        bots: vec![json!({"id":"first","main":true}), json!({"id":"other"})],
+        selected: Some("other".into()),
+        composer: TextEdit::new("unfinished"),
+        ..State::default()
+    };
+    let path = "shared";
+    s.space.begin(s.backend_session);
+    scene(&mut s, path, "abc abc", &[]);
+    s.space.live = Some(path.into());
+    let mut rt = Runtime::new(
+        s,
+        |s, _| view(s, &crate::theme::kit(false), "shared"),
+        (390.0, 500.0),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    let (x, y) = rt.find("memory-compact").unwrap();
+    let (_, meter_y) = rt.find("memory-capacity-meter").unwrap();
+    assert!(
+        y - meter_y >= 24.0,
+        "the narrow toolbar must clear the capacity label"
+    );
+    let history_pos = rt.find("memory-history-toggle").unwrap();
+    let copy_pos = rt.find("page-copy").unwrap();
+    assert!(
+        [x, history_pos.0, copy_pos.0]
+            .into_iter()
+            .all(|center| (16.0..374.0).contains(&center))
+    );
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert!(compacting(&rt.state, path));
+    assert_eq!(rt.find("memory-compact"), Some((x, y)));
+    assert_eq!(rt.find("memory-history-toggle"), Some(history_pos));
+    assert_eq!(rt.find("page-copy"), Some(copy_pos));
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.label.as_deref() == Some(&tr("正在处理")))
+    );
+    let s = &mut rt.state;
+    compact_memory(s, path);
+    assert_eq!(s.space.pending.len(), 1);
+    let request = s.space.pending[0].clone();
+    assert!(matches!(&request.op, Op::CompactMemory { path, bot, base }
+            if path == "shared" && bot == "first" && &**base == "abc abc"));
+    assert!(!s.actions.iter().any(|a| matches!(a, Action::Send { .. })));
+    let history = memory_history_path("shared");
+    s.panel_cache.insert(history.clone(), json!({}));
+    let reply = || Ok(Reply::Json(json!({"ok":true,"changed":true})));
+    assert!(receive(s, request.clone(), reply()));
+    assert!(!s.panel_cache.contains_key(&history));
+    assert!(compacting(s, path));
+    assert_eq!(s.pages[path].edit.text, "abc abc");
+    others(
+        s.documents[path]
+            .shared
+            .lock()
+            .unwrap()
+            .replica
+            .as_ref()
+            .unwrap(),
+        "abc",
+    );
+    poll(s);
+    assert!(!compacting(s, path));
+    assert_eq!(s.pages[path].edit.text, "abc");
+    assert!(!receive(s, request, reply()));
+    // The live update may also arrive before the HTTP response.
+    compact_memory(s, path);
+    let request = s.space.pending[0].clone();
+    others(
+        s.documents[path]
+            .shared
+            .lock()
+            .unwrap()
+            .replica
+            .as_ref()
+            .unwrap(),
+        "newer",
+    );
+    poll(s);
+    assert!(receive(s, request, reply()));
+    assert!(!compacting(s, path));
+    assert_eq!(s.pages[path].edit.text, "newer");
+    // A failed live connection replaces the pending indicator with a retryable error.
+    compact_memory(s, path);
+    let request = s.space.pending[0].clone();
+    assert!(receive(s, request, reply()));
+    assert!(compacting(s, path));
+    s.documents[path].shared.lock().unwrap().error = Some("offline".into());
+    assert!(poll(s));
+    assert!(!compacting(s, path));
+    compact_memory(s, path);
+    assert!(s.space.pending.is_empty());
+    s.documents[path].shared.lock().unwrap().error = None;
+    compact_memory(s, path);
+    let request = s.space.pending[0].clone();
+    assert!(receive(s, request, Err("retry".into())));
+    assert!(!compacting(s, path));
+    assert_eq!(s.space.error.as_deref(), Some("retry"));
+    assert_eq!(s.pages[path].edit.text, "newer");
+    assert_eq!(s.selected.as_deref(), Some("other"));
+    assert_eq!(s.composer.text, "unfinished");
+    compact_memory(s, path);
+    assert!(s.space.error.is_none());
+    let request = s.space.pending[0].clone();
+    s.space.begin(Some(10));
+    assert!(!receive(s, request, reply()));
+    assert!(!compacting(s, path));
 }
 
 #[test]

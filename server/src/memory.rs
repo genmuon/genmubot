@@ -1,5 +1,8 @@
 //! What a bot remembers, where the owner can read and change it, and what every bot shares.
 use super::*;
+
+mod compact;
+pub use compact::compact;
 use rusqlite::OptionalExtension;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -1297,7 +1300,7 @@ mod tests {
         crate::bot_config::seed_workspace(dir, &language).unwrap();
         std::fs::write(dir.join(".guide"), guide("小助手", None)).unwrap();
     }
-    fn fixture(project: &str) -> App {
+    pub(super) fn fixture(project: &str) -> App {
         let c = Connection::open_in_memory().unwrap();
         init_db(&c).unwrap();
         c.execute(
