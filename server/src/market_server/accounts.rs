@@ -18,7 +18,7 @@ pub(super) fn signed_in(m: &Market, headers: &HeaderMap) -> Result<Option<String
     let Some(token) = cookie(headers) else {
         return Ok(None);
     };
-    Ok(m.db()
+    Ok(m.read_db()
         .query_row(
             "SELECT account FROM sessions WHERE hash=?1 AND expires_at>?2",
             params![sha(&token), now()],
@@ -61,7 +61,7 @@ pub(super) fn device(m: &Market, headers: &HeaderMap) -> Result<String, Failure>
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .ok_or_else(|| Failure(StatusCode::UNAUTHORIZED, "先连接市场".into()))?;
-    m.db()
+    m.read_db()
         .query_row(
             "SELECT account FROM tokens WHERE hash=?1",
             [sha(token)],
@@ -201,7 +201,7 @@ pub(super) async fn sign_out_device(State(m): State<Market>, headers: HeaderMap)
 }
 pub(super) async fn me(State(m): State<Market>, headers: HeaderMap) -> Api {
     let account = device(&m, &headers)?;
-    let c = m.db();
+    let c = m.read_db();
     let (name, avatar, links): (String, String, String) = c.query_row(
         "SELECT name,avatar,links FROM accounts WHERE id=?1",
         [&account],

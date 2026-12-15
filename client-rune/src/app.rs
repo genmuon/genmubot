@@ -9,8 +9,58 @@ use desktop::{configuration::Arguments, instance::Claim};
 use model::State;
 use rune::{App, Chrome, Tx};
 
+fn can_defer_business_poll(state: &State, time: f64, motion_changed: bool) -> bool {
+    if motion_changed
+        || state
+            .motion
+            .should_run_business_poll(time, rune::commit_generation())
+    {
+        return false;
+    }
+    let now = std::time::Instant::now();
+    if !state.actions.is_empty()
+        || state.onboarding.active()
+        || state.panel.is_some()
+        || state.content.is_some()
+        || state.popouts.top().is_some()
+        || state.key_name.is_some()
+        || state.copied_wake().is_some()
+        || state.startup_update
+        || state.update_command.is_some()
+        || state.account_request.is_some()
+        || state.widgets.has_live()
+        || !state.mail.effects.is_empty()
+        || state.mail.notice.is_some()
+        || state.island_dock.has_mail_window(&state.islands)
+        || state.waiting_retry.is_some_and(|(at, _)| now >= at)
+        || state.old_data_due.is_some_and(|due| now >= due)
+    {
+        return false;
+    }
+    if !state.fixture {
+        let Some(bridge) = state.bridge.as_ref() else {
+            return false;
+        };
+        if bridge.has_pending_events() || bridge.has_pending_draft_flush() {
+            return false;
+        }
+        if desktop::downloads::has_pending() || desktop::content::has_active() {
+            return false;
+        }
+    }
+    true
+}
+
 fn poll(state: &mut State, time: f64, tx: &mut Tx) -> bool {
     let motion = view::poll_motion(state, time, tx);
+    if can_defer_business_poll(state, time, motion) {
+        // Keep character idle/blink animations on their own internal deadline without running
+        // the 20+ business pollers, OS focus queries, or preferences hashing at 15 Hz.
+        return crate::art::poll(state, time, tx);
+    }
+    state
+        .motion
+        .note_business_poll(time, rune::commit_generation());
     let data = controller::poll(state, time, tx);
     let cards = view::popout::poll(state, time, tx);
     let content = if desktop::content::bind(state, tx) {
@@ -455,5 +505,74 @@ mod tests {
         assert!(state.panel_cache.contains_key("/genmu/plan"));
         assert!(!state.panel_cache.contains_key("/storage"));
         assert!(!state.panel_cache.contains_key("/market"));
+    }
+
+    #[test]
+    fn aurora_ticks_defer_idle_business_polls_and_wake_on_actions_or_commits() {
+        let state = State {
+            fixture: true,
+            ready: true,
+            glass_mode: "flow".into(),
+            selected: Some("alpha".into()),
+            bots: vec![json!({"id": "alpha", "name": "Alpha", "provider": "codex"})],
+            boot: json!({"_rune_fixture_animation": true}),
+            ..State::default()
+        };
+        state.motion.observe(1180.0, true, false);
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::view::view,
+            (1180.0, 800.0),
+            rune::Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+
+        // Simulate 15 Hz Flow aurora ticks for 1.0 second while completely idle.
+        for step in 0..15 {
+            let t = step as f64 / 15.0;
+            rt.update_if(move |s, tx| poll(s, t, tx));
+        }
+        let idle_business_polls = rt.state.motion.business_polls;
+        assert!(
+            idle_business_polls <= 3,
+            "15 Hz idle aurora must defer business pollers to <= 3 runs/sec (2 Hz heartbeat), got {idle_business_polls}"
+        );
+
+        // Queuing an Action wakes business pollers immediately on the very next tick.
+        rt.state.actions.push(crate::model::Action::Refresh);
+        rt.update_if(|s, tx| poll(s, 1.01, tx));
+        assert_eq!(
+            rt.state.motion.business_polls,
+            idle_business_polls + 1,
+            "queued Action must bypass aurora deferral immediately"
+        );
+
+        // Connected Bridge with loaded preferences skips redundant preferences_fingerprint()
+        // hashing on unchanged commits within the 500 ms window.
+        let (mut connected, _mock) = controller::test_support::connected();
+        connected.glass_mode = "flow".into();
+        connected.bots = vec![json!({"id": "alpha", "name": "Alpha", "provider": "codex"})];
+        if let Some(bridge) = connected.bridge.as_mut() {
+            bridge.set_preferences_loaded_for_test();
+        }
+        let mut live_rt = rune::Runtime::new(
+            connected,
+            crate::view::view,
+            (1180.0, 800.0),
+            rune::Env::new(false, 1.0),
+        );
+        live_rt.frame(0.0);
+        controller::reset_prefs_fingerprint_calls_for_test();
+        for step in 0..10 {
+            let t = step as f64 / 30.0; // 0.00s..0.30s (< 0.50s), same commit_generation
+            live_rt.update_if(move |s, tx| controller::poll(s, t, tx));
+        }
+        assert_eq!(
+            controller::prefs_fingerprint_calls(),
+            1,
+            "unchanged idle controller::poll ticks within 500 ms must hash preferences only once"
+        );
     }
 }

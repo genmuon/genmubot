@@ -247,7 +247,7 @@ pub async fn get_bot(
     headers: HeaderMap,
 ) -> ApiResult {
     check_bot_allowed(&a, &headers, &bot)?;
-    let path = hidden(&a.db.lock().unwrap(), &bot, false)?;
+    let path = hidden(&a.read_db(), &bot, false)?;
     let text = read(&path);
     let bytes = text.len();
     Ok(Json(json!({
@@ -304,7 +304,7 @@ pub async fn get_soul(
     headers: HeaderMap,
 ) -> ApiResult {
     check_bot_allowed(&a, &headers, &bot)?;
-    let path = hidden(&a.db.lock().unwrap(), &bot, true)?;
+    let path = hidden(&a.read_db(), &bot, true)?;
     Ok(Json(json!({"text":read(&path)})))
 }
 pub async fn set_soul_route(
@@ -329,7 +329,7 @@ pub async fn set_soul(
     write(&c, &bot, &path, &edit)
 }
 pub async fn get_shared(State(a): State<App>) -> ApiResult {
-    let text = shared_text(&a.db.lock().unwrap())?;
+    let text = shared_text(&a.read_db())?;
     let bytes = text.len();
     Ok(Json(json!({
         "text": text,
@@ -393,7 +393,7 @@ pub async fn history(
     Query(q): Query<HistoryQuery>,
 ) -> ApiResult {
     let (parsed, shared_bytes, snapshots) = {
-        let c = a.db.lock().unwrap();
+        let c = a.read_db();
         let parsed = parse_scope(&c, &q.scope)?;
         if let MemoryScope::BotFile { bot, .. } = &parsed {
             check_bot_allowed(&a, &headers, bot)?;

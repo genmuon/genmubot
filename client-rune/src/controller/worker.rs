@@ -294,7 +294,7 @@ fn spawn_sync_waiter(
 
 use crate::onboarding::{self, Request as SetupRequest, Response as SetupResponse};
 
-const MAX_PARKED: usize = 4;
+const MAX_PARKED: usize = 12;
 const MAX_PARKED_ENTRIES: usize = 200;
 
 #[derive(Default)]
@@ -3203,12 +3203,10 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                 self.chat_view = view;
                 self.chat_failures = 0;
                 self.next_chat = Instant::now();
-                if self.sync_wait_active() && self.cached_lists.is_some() {
-                    self.pending_list_domains.bots = true;
-                } else {
+                if !self.sync_wait_active() || self.cached_lists.is_none() {
                     self.pending_list_domains = ListDomains::all();
+                    self.next_lists = Instant::now();
                 }
-                self.next_lists = Instant::now();
             }
             Action::DeselectBot => {
                 self.chat_poll = None;

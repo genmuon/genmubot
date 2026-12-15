@@ -8,6 +8,7 @@
 use rusqlite::{Connection, OpenFlags};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 const MAX_IDLE_READERS_SERVER: usize = 4;
@@ -21,7 +22,11 @@ pub struct ReadDbPool {
 struct ReadDbPoolInner {
     path: Option<PathBuf>,
     max_idle: usize,
-    idle: Mutex<(u64, Vec<Connection>)>,
+    generation: AtomicU64,
+    idle: Mutex<Vec<Connection>>,
+    /// Dedicated read-only connection used only for O(1) `PRAGMA data_version` checks on WAL DBs.
+    version_conn: Mutex<Option<Connection>>,
+    fallback_seq: AtomicU64,
 }
 
 impl Default for ReadDbPoolInner {
@@ -29,7 +34,10 @@ impl Default for ReadDbPoolInner {
         Self {
             path: None,
             max_idle: MAX_IDLE_READERS_SERVER,
-            idle: Mutex::new((0, Vec::new())),
+            generation: AtomicU64::new(0),
+            idle: Mutex::new(Vec::new()),
+            version_conn: Mutex::new(None),
+            fallback_seq: AtomicU64::new(1),
         }
     }
 }
@@ -64,7 +72,10 @@ impl ReadDbPool {
             inner: Arc::new(ReadDbPoolInner {
                 path,
                 max_idle,
-                idle: Mutex::new((0, Vec::new())),
+                generation: AtomicU64::new(0),
+                idle: Mutex::new(Vec::new()),
+                version_conn: Mutex::new(None),
+                fallback_seq: AtomicU64::new(1),
             }),
         }
     }
@@ -96,12 +107,50 @@ impl ReadDbPool {
     /// Closes all idle read-only connections and invalidates in-flight guards so they drop
     /// instead of repopulating the idle cache (used on shutdown or DB replacement).
     pub fn reset(&self) {
-        let mut state = self.lock_idle();
-        state.0 = state.0.wrapping_add(1);
-        state.1.clear();
+        self.inner.generation.fetch_add(1, Ordering::SeqCst);
+        self.lock_idle().clear();
+        let mut vc = self.inner.version_conn.lock().unwrap_or_else(|poisoned| {
+            self.inner.version_conn.clear_poison();
+            poisoned.into_inner()
+        });
+        *vc = None;
     }
 
-    fn lock_idle(&self) -> MutexGuard<'_, (u64, Vec<Connection>)> {
+    /// Returns a monotonic `(pool_generation, change_counter)` token that advances on every
+    /// committed SQLite write without contending on the writer lock for WAL file databases.
+    pub fn db_change_token(&self, writer: &Mutex<Connection>) -> (u64, u64) {
+        let generation = self.inner.generation.load(Ordering::SeqCst);
+        let Some(path) = self.inner.path.as_deref() else {
+            let guard = lock_writer(writer);
+            return (generation, guard.total_changes());
+        };
+        let mut slot = self.inner.version_conn.lock().unwrap_or_else(|poisoned| {
+            self.inner.version_conn.clear_poison();
+            poisoned.into_inner()
+        });
+        if slot.is_none() {
+            if let Ok(conn) = open_version_reader(path) {
+                *slot = Some(conn);
+            }
+        }
+        if let Some(conn) = slot.as_ref() {
+            if let Ok(version) =
+                conn.pragma_query_value(None, "data_version", |r| r.get::<_, i64>(0))
+            {
+                let after_gen = self.inner.generation.load(Ordering::SeqCst);
+                if after_gen == generation {
+                    return (generation, version as u64);
+                }
+            } else {
+                *slot = None;
+            }
+        }
+        // On transient error or concurrent reset, return a unique token so callers never false-hit.
+        let seq = self.inner.fallback_seq.fetch_add(1, Ordering::SeqCst);
+        (u64::MAX, seq)
+    }
+
+    fn lock_idle(&self) -> MutexGuard<'_, Vec<Connection>> {
         self.inner.idle.lock().unwrap_or_else(|poisoned| {
             self.inner.idle.clear_poison();
             poisoned.into_inner()
@@ -109,9 +158,9 @@ impl ReadDbPool {
     }
 
     fn take_idle(&self) -> (u64, Option<Connection>) {
-        let mut state = self.lock_idle();
-        let generation = state.0;
-        let conn = state.1.pop();
+        let mut idle = self.lock_idle();
+        let generation = self.inner.generation.load(Ordering::SeqCst);
+        let conn = idle.pop();
         (generation, conn)
     }
 
@@ -119,9 +168,11 @@ impl ReadDbPool {
         if !conn.is_autocommit() {
             return;
         }
-        let mut state = self.lock_idle();
-        if state.0 == generation && state.1.len() < self.inner.max_idle {
-            state.1.push(conn);
+        let mut idle = self.lock_idle();
+        if self.inner.generation.load(Ordering::SeqCst) == generation
+            && idle.len() < self.inner.max_idle
+        {
+            idle.push(conn);
         }
     }
 }
@@ -168,6 +219,13 @@ fn lock_writer(writer: &Mutex<Connection>) -> MutexGuard<'_, Connection> {
         writer.clear_poison();
         poisoned.into_inner()
     })
+}
+
+fn open_version_reader(path: &Path) -> rusqlite::Result<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)?;
+    conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;")?;
+    Ok(conn)
 }
 
 fn open_reader(path: &Path) -> rusqlite::Result<Connection> {
@@ -320,7 +378,7 @@ mod tests {
         drop(stale);
 
         assert!(
-            app.read_db.inner.idle.lock().unwrap().1.is_empty(),
+            app.read_db.inner.idle.lock().unwrap().is_empty(),
             "guard checked out before reset() must drop instead of repopulating idle"
         );
 
@@ -328,7 +386,7 @@ mod tests {
         assert!(matches!(fresh, ReadGuard::Pooled { .. }));
         drop(fresh);
         assert_eq!(
-            app.read_db.inner.idle.lock().unwrap().1.len(),
+            app.read_db.inner.idle.lock().unwrap().len(),
             1,
             "guard checked out after reset() should return to idle cache"
         );
@@ -350,5 +408,43 @@ mod tests {
             matches!(pool.acquire(&writer), ReadGuard::Writer(_)),
             "non-WAL file DB should fall back to writer lock"
         );
+    }
+
+    #[test]
+    fn db_change_token_tracks_wal_commits_and_resets_without_blocking_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token-test.sqlite3");
+        let conn = Connection::open(&path).unwrap();
+        crate::init_db(&conn).unwrap();
+        let app = crate::app(conn);
+
+        let t1 = app.read_db.db_change_token(&app.db);
+        let t1_again = app.read_db.db_change_token(&app.db);
+        assert_eq!(t1, t1_again, "token must stay stable with no writes");
+
+        // Holding writer lock must not block db_change_token on a WAL file DB.
+        let writer = app.db();
+        let app_clone = app.clone();
+        let while_locked =
+            std::thread::spawn(move || app_clone.read_db.db_change_token(&app_clone.db))
+                .join()
+                .unwrap();
+        assert_eq!(while_locked, t1);
+
+        writer
+            .execute(
+                "INSERT INTO app_settings(key, value) VALUES('tok', 'v1')",
+                [],
+            )
+            .unwrap();
+        drop(writer);
+
+        let t2 = app.read_db.db_change_token(&app.db);
+        assert_ne!(t1, t2, "committed WAL write must advance db_change_token");
+        assert_eq!(t2, app.read_db.db_change_token(&app.db));
+
+        app.read_db.reset();
+        let t3 = app.read_db.db_change_token(&app.db);
+        assert_ne!(t2, t3, "reset() must advance pool generation");
     }
 }

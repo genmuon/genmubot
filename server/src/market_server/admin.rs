@@ -46,7 +46,7 @@ pub(super) async fn admin_page(State(m): State<Market>, headers: HeaderMap) -> P
     }
     let language = settings::browser_language(&headers);
     let t = |key| settings::translated(language, "ui", key);
-    let c = m.db();
+    let c = m.read_db();
     let mut html = format!("<h2>{}</h2>", e(t("待审核")));
     let mut q = c.prepare(
         "SELECT v.id,l.name,a.name,v.package FROM versions v JOIN listings l ON l.id=v.listing JOIN accounts a ON a.id=l.seller WHERE v.status='pending' ORDER BY v.created_at",

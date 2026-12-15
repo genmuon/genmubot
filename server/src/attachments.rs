@@ -276,7 +276,9 @@ pub async fn upload(
     Query(file): Query<Upload>,
     bytes: axum::body::Bytes,
 ) -> ApiResult {
-    save_draft(&a, bot, file, &bytes)
+    tokio::task::spawn_blocking(move || save_draft(&a, bot, file, &bytes))
+        .await
+        .map_err(|_| bad("没能把文件存进 Bot 的工作目录"))?
 }
 
 // Keep the stored digest format while using the same accelerated SHA-256 path for every handoff.
@@ -421,7 +423,7 @@ pub async fn list(
     if !["draft", "sent"].contains(&status) {
         return Err(bad("附件状态只能是 draft 或 sent"));
     }
-    let c = a.db.lock().unwrap();
+    let c = a.read_db();
     let owner = bot_workbench::bot(&a, &c, &bot)?;
     // What was sent is the library; a draft is still in the owner's composer.
     if status == "sent" {
@@ -461,36 +463,44 @@ pub async fn delete(
     headers: HeaderMap,
 ) -> ApiResult {
     check_central_bot_allowed(&a, &headers, &bot)?;
-    let c = a.db.lock().unwrap();
-    let file = get(&c, &bot, &id)?;
-    mine(&a, &c, &headers, &id)?;
-    if file["status"] != "draft" {
-        return Err(conflict("已发送的附件会保留，不能删除"));
-    }
-    let project = bot_workbench::bot(&a, &c, &bot)?;
-    if let Some(path) = file["stored_path"].as_str() {
-        let filename = file["filename"].as_str().unwrap();
-        let thread = attachment_thread(&c, &id)?;
-        if attachment_home(&a, &thread)?.is_none() && a.hooks.execution().returning(&a, &c, &bot)? {
-            return Err(conflict(hooks::WORK_COPYING));
+    tokio::task::spawn_blocking(move || -> ApiResult {
+        let c = a.db.lock().unwrap();
+        let file = get(&c, &bot, &id)?;
+        mine(&a, &c, &headers, &id)?;
+        if file["status"] != "draft" {
+            return Err(conflict("已发送的附件会保留，不能删除"));
         }
-        let dir = attachment_parent(&a, project["project"].as_str().unwrap(), &thread)?.join(&id);
-        let relative = stored_relative(&a, &thread, path)?;
-        if relative != FsPath::new(ATTACHMENTS).join(&id).join(filename) {
-            return Err(bad("附件路径无效"));
+        let project = bot_workbench::bot(&a, &c, &bot)?;
+        if let Some(path) = file["stored_path"].as_str() {
+            let filename = file["filename"].as_str().unwrap();
+            let thread = attachment_thread(&c, &id)?;
+            if attachment_home(&a, &thread)?.is_none()
+                && a.hooks.execution().returning(&a, &c, &bot)?
+            {
+                return Err(conflict(hooks::WORK_COPYING));
+            }
+            let dir =
+                attachment_parent(&a, project["project"].as_str().unwrap(), &thread)?.join(&id);
+            let relative = stored_relative(&a, &thread, path)?;
+            if relative != FsPath::new(ATTACHMENTS).join(&id).join(filename) {
+                return Err(bad("附件路径无效"));
+            }
+            let dir =
+                workspace_files::PinnedPath::entry(&dir).map_err(|_| bad("没能删除附件文件"))?;
+            match std::fs::remove_dir_all(dir.as_path()) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(bad("没能删除附件文件")),
+            }
         }
-        let dir = workspace_files::PinnedPath::entry(&dir).map_err(|_| bad("没能删除附件文件"))?;
-        match std::fs::remove_dir_all(dir.as_path()) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return Err(bad("没能删除附件文件")),
-        }
-    }
-    c.execute(
-        "DELETE FROM attachments WHERE bot_id=?1 AND id=?2 AND status='draft'",
-        params![bot, id],
-    )?;
-    Ok(Json(json!({"deleted":true,"id":id})))
+        c.execute(
+            "DELETE FROM attachments WHERE bot_id=?1 AND id=?2 AND status='draft'",
+            params![bot, id],
+        )?;
+        Ok(Json(json!({"deleted":true,"id":id})))
+    })
+    .await
+    .map_err(|_| bad("没能删除附件文件"))?
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -561,7 +571,7 @@ pub async fn download(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     check_central_bot_allowed(&a, &headers, &bot)?;
-    mine(&a, &a.db(), &headers, &id)?;
+    mine(&a, &a.read_db(), &headers, &id)?;
     let (filename, bytes) = load(&a, &bot, &id, false).await?;
     Ok(file_response(bytes, &filename, query.inline))
 }
@@ -570,7 +580,7 @@ pub async fn bytes(a: &App, bot: &str, id: &str) -> Result<Vec<u8>, ApiError> {
 }
 async fn load(a: &App, bot: &str, id: &str, for_chat: bool) -> Result<(String, Vec<u8>), ApiError> {
     let (file, project, thread, content) = {
-        let c = a.db.lock().unwrap();
+        let c = a.read_db();
         let file = get(&c, bot, id)?;
         let project = bot_workbench::bot(a, &c, bot)?["project"]
             .as_str()
@@ -629,15 +639,17 @@ pub async fn read_stored(
     thread: &str,
     path: &str,
 ) -> Result<Vec<u8>, ApiError> {
-    let relative = stored_relative(a, thread, path)?;
+    let relative = stored_relative(a, thread, path)?.to_owned();
     let root = if FsPath::new(path).is_absolute() {
         attachment_home(a, thread)?.ok_or_else(missing)?
     } else {
-        inside(a, project, "")?
+        let a = a.clone();
+        let project = project.to_owned();
+        tokio::task::spawn_blocking(move || inside(&a, &project, ""))
+            .await
+            .map_err(|_| missing())??
     };
-    Ok(workspace_files::read_under(root, relative.to_owned())
-        .await?
-        .1)
+    Ok(workspace_files::read_under(root, relative).await?.1)
 }
 
 /// The bot's folder, for the library. A special bot's holds who it is and what it remembers, so
@@ -677,7 +689,7 @@ pub(super) async fn check_for_message(
         return Ok(());
     }
     {
-        let c = a.db();
+        let c = a.read_db();
         let bot = bot_workbench::bot(a, &c, bot_id)?;
         bot_workbench::validate_thread(&c, bot_id, thread)?;
         if member {

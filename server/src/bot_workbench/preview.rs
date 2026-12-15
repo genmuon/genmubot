@@ -1,6 +1,12 @@
 //! The recent words a Bot said while working, for the Bot list.
 use super::*;
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
+};
 
 const TEXT_BYTES: usize = 1024;
 
@@ -121,6 +127,136 @@ pub(super) struct ListPreviews {
 }
 
 impl ListPreviews {
+    fn resolve_row(
+        &self,
+        content: Option<String>,
+        output_data: Option<String>,
+        event_id: Option<i64>,
+    ) -> Option<String> {
+        if let Some(content) = content {
+            if let Some(text) = preview_text_line(&content) {
+                return Some(text);
+            }
+        }
+        let output = output_data
+            .and_then(|data| serde_json::from_str::<Value>(&data).ok())
+            .filter(|output| output["truncated"] != true && !output_failed(output))?;
+        if output["type"] == "stream_event" {
+            let event = event_id?;
+            return self.by_event.get(&event).cloned();
+        }
+        message_line(&output)
+    }
+
+    /// Batched preview resolution for all active bots in one index-seeking query, falling back
+    /// per-bot only when a bot's newest candidate row yields no visible preview text.
+    pub(super) fn latest_messages_all(
+        &self,
+        c: &Connection,
+    ) -> rusqlite::Result<HashMap<String, String>> {
+        let mut query = c.prepare_cached(
+            "SELECT b.id,
+               CASE WHEN ce.kind='user_message' THEN
+                 COALESCE(NULLIF(TRIM(COALESCE(json_extract(m.payload,'$.display_content'),ce.content)), ''),
+                    (SELECT a.filename FROM task_attachments ta JOIN attachments a ON a.id=ta.attachment_id
+                     WHERE ta.task_id=ce.task_id ORDER BY ta.position LIMIT 1))
+               WHEN e.kind='bot_file' THEN json_extract(e.data,'$.file.filename') END,
+               CASE WHEN e.kind='output' THEN e.data END,
+               ce.event_id,
+               ce.id
+             FROM bots b
+             LEFT JOIN bot_metadata bm ON bm.bot_id=b.id
+             LEFT JOIN bot_chat_entries ce ON ce.id = (
+                 SELECT ce2.id
+                 FROM bot_chat_entries ce2
+                 LEFT JOIN bot_messages m2 ON m2.task_id=ce2.task_id
+                 LEFT JOIN events e2 ON e2.id=ce2.event_id
+                 LEFT JOIN thread_tasks x2 ON x2.task_id=ce2.task_id
+                 WHERE ce2.bot_id=b.id AND json_extract(m2.payload,'$.hidden') IS NULL
+                   AND COALESCE(x2.thread_id,'') NOT LIKE 'bg:%'
+                   AND NOT EXISTS(SELECT 1 FROM closed_bot_threads WHERE thread_id=x2.thread_id)
+                   AND ((ce2.kind='user_message' AND COALESCE(m2.origin,'user') IN ('user','notice','room'))
+                        OR e2.kind='bot_file'
+                        OR (e2.kind='output' AND (json_extract(e2.data,'$.type') IN ('assistant','result')
+                            OR (?1 IS NOT NULL AND ce2.event_id IN (SELECT value FROM json_each(?1))
+                                AND json_extract(e2.data,'$.type')='stream_event' AND EXISTS(
+                                SELECT 1 FROM tasks WHERE id=ce2.task_id AND status='running'))
+                            OR (json_extract(e2.data,'$.type') IN ('item.started','item.updated','item.completed')
+                                AND json_extract(e2.data,'$.item.type')='agent_message'))))
+                 ORDER BY ce2.id DESC LIMIT 1
+             )
+             LEFT JOIN bot_messages m ON m.task_id=ce.task_id
+             LEFT JOIN events e ON e.id=ce.event_id
+             WHERE bm.deleted_at IS NULL",
+        )?;
+        let mut results = HashMap::new();
+        let mut fallback_bots = Vec::new();
+        let mut rows = query.query(params![self.event_ids])?;
+        while let Some(row) = rows.next()? {
+            let bot_id: String = row.get(0)?;
+            let entry_id: Option<i64> = row.get(4)?;
+            let Some(entry_id) = entry_id else {
+                results.insert(bot_id, String::new());
+                continue;
+            };
+            let content: Option<String> = row.get(1)?;
+            let output_data: Option<String> = row.get(2)?;
+            let event_id: Option<i64> = row.get(3)?;
+            if let Some(text) = self.resolve_row(content, output_data, event_id) {
+                results.insert(bot_id, text);
+            } else {
+                fallback_bots.push((bot_id, entry_id));
+            }
+        }
+        drop(rows);
+        for (bot_id, before_id) in fallback_bots {
+            let text = self.latest_message_before(c, &bot_id, before_id)?;
+            results.insert(bot_id, text);
+        }
+        Ok(results)
+    }
+
+    fn latest_message_before(
+        &self,
+        c: &Connection,
+        bot: &str,
+        before_id: i64,
+    ) -> rusqlite::Result<String> {
+        let mut query = c.prepare_cached(
+            "SELECT
+               CASE WHEN ce.kind='user_message' THEN
+                 COALESCE(NULLIF(TRIM(COALESCE(json_extract(m.payload,'$.display_content'),ce.content)), ''),
+                    (SELECT a.filename FROM task_attachments ta JOIN attachments a ON a.id=ta.attachment_id
+                     WHERE ta.task_id=ce.task_id ORDER BY ta.position LIMIT 1))
+               WHEN e.kind='bot_file' THEN json_extract(e.data,'$.file.filename') END,
+               CASE WHEN e.kind='output' THEN e.data END,
+               ce.event_id
+             FROM bot_chat_entries ce
+             LEFT JOIN bot_messages m ON m.task_id=ce.task_id
+             LEFT JOIN events e ON e.id=ce.event_id
+             LEFT JOIN thread_tasks x ON x.task_id=ce.task_id
+             WHERE ce.bot_id=?1 AND ce.id<?2 AND json_extract(m.payload,'$.hidden') IS NULL
+               AND COALESCE(x.thread_id,'') NOT LIKE 'bg:%'
+               AND NOT EXISTS(SELECT 1 FROM closed_bot_threads WHERE thread_id=x.thread_id)
+               AND ((ce.kind='user_message' AND COALESCE(m.origin,'user') IN ('user','notice','room'))
+                    OR e.kind='bot_file'
+                    OR (e.kind='output' AND (json_extract(e.data,'$.type') IN ('assistant','result')
+                        OR (?3 IS NOT NULL AND ce.event_id IN (SELECT value FROM json_each(?3))
+                            AND json_extract(e.data,'$.type')='stream_event' AND EXISTS(
+                            SELECT 1 FROM tasks WHERE id=ce.task_id AND status='running'))
+                        OR (json_extract(e.data,'$.type') IN ('item.started','item.updated','item.completed')
+                            AND json_extract(e.data,'$.item.type')='agent_message'))))
+             ORDER BY ce.id DESC",
+        )?;
+        let mut rows = query.query(params![bot, before_id, self.event_ids])?;
+        while let Some(row) = rows.next()? {
+            if let Some(text) = self.resolve_row(row.get(0)?, row.get(1)?, row.get(2)?) {
+                return Ok(text);
+            }
+        }
+        Ok(String::new())
+    }
+
     /// Seek from the newest entry for this bot and stop on the first visible message.
     /// Ranking every entry first makes each live update proportional to the entire history.
     pub(super) fn latest_message(
@@ -174,24 +310,8 @@ impl ListPreviews {
             self.event_ids
         ])?;
         while let Some(row) = rows.next()? {
-            if let Some(content) = row.get::<_, Option<String>>(0)? {
-                if let Some(text) = preview_text_line(&content) {
-                    return Ok(text);
-                }
-            }
-            let output = row
-                .get::<_, Option<String>>(1)?
-                .and_then(|data| serde_json::from_str::<Value>(&data).ok())
-                .filter(|output| output["truncated"] != true && !output_failed(output));
-            if let Some(output) = output {
-                if output["type"] == "stream_event" {
-                    let event: i64 = row.get(2)?;
-                    if let Some(line) = self.by_event.get(&event) {
-                        return Ok(line.clone());
-                    }
-                } else if let Some(line) = message_line(&output) {
-                    return Ok(line);
-                }
+            if let Some(text) = self.resolve_row(row.get(0)?, row.get(1)?, row.get(2)?) {
+                return Ok(text);
             }
         }
         Ok(String::new())
@@ -209,7 +329,10 @@ fn one_line(text: &str) -> Option<String> {
 }
 
 #[derive(Default)]
-pub struct LivePreviews(Mutex<HashMap<String, Option<PreviewUpdate>>>);
+pub struct LivePreviews {
+    entries: Mutex<HashMap<String, Option<PreviewUpdate>>>,
+    rev: AtomicU64,
+}
 
 #[derive(Clone)]
 struct PreviewUpdate {
@@ -218,24 +341,35 @@ struct PreviewUpdate {
 }
 
 impl LivePreviews {
+    pub fn revision(&self) -> u64 {
+        self.rev.load(Ordering::SeqCst)
+    }
+
     pub fn register(&self, task: &str) {
-        self.0.lock().unwrap().insert(task.into(), None);
+        self.entries.lock().unwrap().insert(task.into(), None);
+        self.rev.fetch_add(1, Ordering::SeqCst);
     }
 
     pub fn finish(&self, task: &str) {
-        self.0
+        if self
+            .entries
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(task);
+            .remove(task)
+            .is_some()
+        {
+            self.rev.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     pub fn publish(&self, task: &str, event: i64, line: &str) {
         // A late writer after its worker died must not put a finished registration back.
-        if let Some(slot) = self.0.lock().unwrap().get_mut(task) {
+        if let Some(slot) = self.entries.lock().unwrap().get_mut(task) {
             *slot = Some(PreviewUpdate {
                 event,
                 line: line.into(),
             });
+            self.rev.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -245,7 +379,7 @@ impl LivePreviews {
         c: &Connection,
     ) -> rusqlite::Result<ListPreviews> {
         let previews: Vec<_> = self
-            .0
+            .entries
             .lock()
             .unwrap()
             .iter()

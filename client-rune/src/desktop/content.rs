@@ -192,6 +192,13 @@ impl Drop for Manager {
 
 thread_local! { static MANAGER: RefCell<Manager> = RefCell::new(Manager::default()); }
 
+pub(crate) fn has_active() -> bool {
+    MANAGER.with(|slot| {
+        let m = slot.borrow();
+        m.active.is_some() || m.worker.is_some() || m.waiting.is_some() || m.look_dirty
+    })
+}
+
 pub(crate) fn file_path(bot: &str, id: &str) -> Result<String, String> {
     fn encoded(value: &str) -> Result<String, String> {
         if value.is_empty()

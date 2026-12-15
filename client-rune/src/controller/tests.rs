@@ -811,10 +811,13 @@ pub(crate) fn connected() -> (State, mpsc::Receiver<Command>, mpsc::Sender<Event
     state.bridge = Some(Bridge {
         commands: Arc::new(commands),
         events: incoming,
+        events_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         profile: None,
         last_snapshot_saved: Cell::new(None),
         last_preferences: Value::Null,
         last_preferences_fingerprint: None,
+        last_prefs_check_commit: 0,
+        next_prefs_check_time: 0.0,
         pending_draft_flush: None,
         chat_read_sent: None,
         mail_draft_revision: None,

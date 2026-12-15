@@ -62,8 +62,22 @@ fn localized_assets() {
     println!("cargo:rerun-if-changed=src/browser_words.json");
 }
 
+/// Paths relative to `server/` whose contents affect the `genmubot-server` build.
+/// Watching only these avoids invalidating release builds on edits in unrelated directories
+/// (such as `web/`, `docs/`, `mobile/`, `client-*`, or `enterprise-*`).
+const SERVER_INPUT_PATHS: &[&str] = &[
+    ".",
+    "../shared",
+    "../widget",
+    "../collab",
+    "../helper/windows",
+    "../Cargo.toml",
+    "../Cargo.lock",
+];
+
 fn main() {
     println!("cargo:rerun-if-env-changed=GENMUBOT_EMBED_GIT_STAMP");
+    println!("cargo:rerun-if-changed=../shared/packed.rs");
     let embed_git_stamp = env::var("PROFILE").as_deref() == Ok("release")
         || env::var("GENMUBOT_EMBED_GIT_STAMP").is_ok_and(|v| !v.is_empty() && v != "0");
     if embed_git_stamp {
@@ -78,14 +92,17 @@ fn main() {
                 println!("cargo:rerun-if-changed={path}");
             }
         }
-        if let Some(files) = git(&["ls-files", ".."]) {
+        let mut ls_args = vec!["ls-files", "--"];
+        ls_args.extend_from_slice(SERVER_INPUT_PATHS);
+        if let Some(files) = git(&ls_args) {
             for file in files.lines() {
                 println!("cargo:rerun-if-changed={file}");
             }
         }
         let revision = git(&["rev-parse", "HEAD"]).unwrap_or_else(|| "unknown".into());
-        let dirty = git(&["status", "--porcelain", "--untracked-files=normal"])
-            .is_none_or(|status| !status.is_empty());
+        let mut status_args = vec!["status", "--porcelain", "--untracked-files=normal", "--"];
+        status_args.extend_from_slice(SERVER_INPUT_PATHS);
+        let dirty = git(&status_args).is_none_or(|status| !status.is_empty());
         println!("cargo:rustc-env=GENMUBOT_REVISION={revision}");
         println!("cargo:rustc-env=GENMUBOT_DIRTY={dirty}");
     } else {

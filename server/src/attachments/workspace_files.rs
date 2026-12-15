@@ -23,57 +23,64 @@ pub async fn files(
     Query(query): Query<FileQuery>,
 ) -> ApiResult {
     check_central_bot_allowed(&a, &headers, &bot)?;
-    let project = workspace(&a, &a.db(), &bot)?;
-    let dir = inside(&a, &project, &query.path)?;
-    #[cfg(target_os = "linux")]
-    let directory = if a.hooks.policy().member(&a).is_some() {
-        Some(open_workspace_root(
-            &FsPath::new(&project).join(&query.path),
-        )?)
-    } else {
-        None
-    };
-    #[cfg(target_os = "linux")]
-    let dir = {
-        use std::os::fd::AsRawFd;
-        directory.as_ref().map_or(dir, |directory| {
-            PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()))
-        })
-    };
-    // Both clients use `/` to navigate. On Unix, `\` can be part of a file name.
-    let api_path = |path: &str| path.replace(std::path::MAIN_SEPARATOR, "/");
-    let mut entries = Vec::new();
-    for entry in std::fs::read_dir(dir).map_err(|_| missing())?.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let Ok(kind) = entry.file_type() else {
-            continue;
+    tokio::task::spawn_blocking(move || -> ApiResult {
+        let project = workspace(&a, &a.read_db(), &bot)?;
+        let dir = inside(&a, &project, &query.path)?;
+        #[cfg(target_os = "linux")]
+        let directory = if a.hooks.policy().member(&a).is_some() {
+            Some(open_workspace_root(
+                &FsPath::new(&project).join(&query.path),
+            )?)
+        } else {
+            None
         };
-        if name.starts_with('.') || name == "node_modules" || name == "target" || kind.is_symlink()
-        {
-            continue;
+        #[cfg(target_os = "linux")]
+        let dir = {
+            use std::os::fd::AsRawFd;
+            directory.as_ref().map_or(dir, |directory| {
+                PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()))
+            })
+        };
+        // Both clients use `/` to navigate. On Unix, `\` can be part of a file name.
+        let api_path = |path: &str| path.replace(std::path::MAIN_SEPARATOR, "/");
+        let mut entries = Vec::new();
+        for entry in std::fs::read_dir(dir).map_err(|_| missing())?.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if name.starts_with('.')
+                || name == "node_modules"
+                || name == "target"
+                || kind.is_symlink()
+            {
+                continue;
+            }
+            let meta = entry.metadata().ok();
+            entries.push(json!({
+                "name": name,
+                "path": api_path(&FsPath::new(&query.path).join(&name).to_string_lossy()),
+                "directory": kind.is_dir(),
+                "size_bytes": meta.as_ref().map(|m| m.len()),
+                "modified_at": meta
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+            }));
         }
-        let meta = entry.metadata().ok();
-        entries.push(json!({
-            "name": name,
-            "path": api_path(&FsPath::new(&query.path).join(&name).to_string_lossy()),
-            "directory": kind.is_dir(),
-            "size_bytes": meta.as_ref().map(|m| m.len()),
-            "modified_at": meta
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-        }));
-    }
-    entries.sort_by_key(|e| {
-        (
-            !e["directory"].as_bool().unwrap_or(false),
-            e["name"].as_str().unwrap_or("").to_lowercase(),
-        )
-    });
-    entries.truncate(LISTING_LIMIT);
-    Ok(Json(
-        json!({"path":api_path(&query.path),"entries":entries}),
-    ))
+        entries.sort_by_key(|e| {
+            (
+                !e["directory"].as_bool().unwrap_or(false),
+                e["name"].as_str().unwrap_or("").to_lowercase(),
+            )
+        });
+        entries.truncate(LISTING_LIMIT);
+        Ok(Json(
+            json!({"path":api_path(&query.path),"entries":entries}),
+        ))
+    })
+    .await
+    .map_err(|_| missing())?
 }
 pub async fn file_download(
     State(a): State<App>,
@@ -82,14 +89,14 @@ pub async fn file_download(
     Query(query): Query<FileQuery>,
 ) -> Result<Response, ApiError> {
     check_central_bot_allowed(&a, &headers, &bot)?;
-    let project = workspace(&a, &a.db(), &bot)?;
-    let root = inside(&a, &project, "")?;
-    let root = if a.hooks.policy().member(&a).is_some() {
-        PathBuf::from(project)
-    } else {
-        root
-    };
     tokio::task::spawn_blocking(move || {
+        let project = workspace(&a, &a.read_db(), &bot)?;
+        let root = inside(&a, &project, "")?;
+        let root = if a.hooks.policy().member(&a).is_some() {
+            PathBuf::from(project)
+        } else {
+            root
+        };
         let (file, name) = open_under(
             open_workspace_root(&root)?,
             FsPath::new(&query.path),
@@ -117,12 +124,12 @@ pub async fn draft_from_workspace(
     Query(query): Query<WorkspaceAttachment>,
 ) -> ApiResult {
     check_central_bot_allowed(&a, &headers, &bot)?;
-    let project = workspace(&a, &a.db.lock().unwrap(), &bot)?;
-    if project.is_empty() {
-        return Err(missing());
-    }
-    inside(&a, &project, "")?;
     tokio::task::spawn_blocking(move || {
+        let project = workspace(&a, &a.read_db(), &bot)?;
+        if project.is_empty() {
+            return Err(missing());
+        }
+        inside(&a, &project, "")?;
         let root = open_workspace_root(FsPath::new(&project))?;
         save_workspace_draft(&a, bot, query, root)
     })
@@ -1522,33 +1529,40 @@ fn workspace_root_accepts_absolute_and_canonical_windows_paths() {
 /// bot changes or removes the original.
 pub async fn share(a: &App, bot: &str, task: &str, path: &str) -> Result<Value, String> {
     let (project, thread, filename, bytes) = read_for_bot(a, bot, task, path).await?;
-    check_chat_file(&filename, &bytes).map_err(|error| error.1)?;
-    let hash = content_sha256(&bytes);
-    // Codex's pictures go in by themselves, and the bot often sends the same one again.
-    // Looked up and saved under one lock, so two at once still make one.
-    let c = a.db.lock().unwrap();
-    if let Some(file) = sent(&c, bot, task, &hash) {
-        return Ok(file);
-    }
-    let id = Uuid::new_v4().to_string();
-    let stored = store(a, &project, &thread, &id, &filename, &bytes).map_err(|e| e.1)?;
-    let tx = c.unchecked_transaction().map_err(|e| e.to_string())?;
-    tx.execute(
-        "INSERT INTO attachments(id,bot_id,filename,content,size_bytes,sha256,status,stored_path) VALUES(?1,?2,?3,x'',?4,?5,'sent',?6)",
-        params![id, bot, filename, bytes.len() as i64, hash, stored],
-    )
-    .map_err(|e| e.to_string())?;
-    if !thread.is_empty() {
+    let a = a.clone();
+    let bot = bot.to_owned();
+    let task = task.to_owned();
+    tokio::task::spawn_blocking(move || {
+        check_chat_file(&filename, &bytes).map_err(|error| error.1)?;
+        let hash = content_sha256(&bytes);
+        // Codex's pictures go in by themselves, and the bot often sends the same one again.
+        // Looked up and saved under one lock, so two at once still make one.
+        let c = a.db.lock().unwrap();
+        if let Some(file) = sent(&c, &bot, &task, &hash) {
+            return Ok(file);
+        }
+        let id = Uuid::new_v4().to_string();
+        let stored = store(&a, &project, &thread, &id, &filename, &bytes).map_err(|e| e.1)?;
+        let tx = c.unchecked_transaction().map_err(|e| e.to_string())?;
         tx.execute(
-            "INSERT INTO attachment_threads(attachment_id,thread_id) VALUES(?1,?2)",
-            params![id, thread],
+            "INSERT INTO attachments(id,bot_id,filename,content,size_bytes,sha256,status,stored_path) VALUES(?1,?2,?3,x'',?4,?5,'sent',?6)",
+            params![id, bot, filename, bytes.len() as i64, hash, stored],
         )
         .map_err(|e| e.to_string())?;
-    }
-    let file = get(&tx, bot, &id).map_err(|e| e.1)?;
-    event(&tx, task, "bot_file", json!({ "file": file })).map_err(|e| e.to_string())?;
-    tx.commit().map_err(|e| e.to_string())?;
-    Ok(file)
+        if !thread.is_empty() {
+            tx.execute(
+                "INSERT INTO attachment_threads(attachment_id,thread_id) VALUES(?1,?2)",
+                params![id, thread],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let file = get(&tx, &bot, &id).map_err(|e| e.1)?;
+        event(&tx, &task, "bot_file", json!({ "file": file })).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(file)
+    })
+    .await
+    .map_err(|_| "Cannot share file".to_owned())?
 }
 
 /// A file this run made or was sent, read where `share` reads it: the Bot's folder, its tab's

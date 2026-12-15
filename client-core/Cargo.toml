@@ -22,7 +22,7 @@ uuid = { version = "1", features = ["v4"] }
 flate2 = "1"
 
 [dev-dependencies]
-base64 = "0.22"
+base64 = "0.23"
 syn = { version = "2", default-features = false, features = ["parsing"] }
 
 [workspace]

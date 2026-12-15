@@ -391,69 +391,122 @@ fn action_pending(action: &Value) -> bool {
 }
 
 /// Some reviewers can decide an approval here but cannot open its author's private thread.
-fn approval_outside_chat(s: &State, action: &Value) -> bool {
+fn approval_outside_chat_bot(action: &Value, bot: Option<&Value>) -> bool {
     !action["author"].is_null()
-        && s.bots.iter().any(|bot| {
-            bot["id"] == action["bot_id"]
-                && bot["team"]["private"] == true
-                && crate::model::chat_only(bot)
-        })
+        && bot.is_some_and(|bot| bot["team"]["private"] == true && crate::model::chat_only(bot))
+}
+
+fn approval_outside_chat(s: &State, action: &Value) -> bool {
+    let bot = action["bot_id"]
+        .as_str()
+        .and_then(|id| s.bots.iter().find(|bot| bot["id"] == id));
+    approval_outside_chat_bot(action, bot)
 }
 
 pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
     let desktop = island_dock::detached(s, BOT);
-    let (mut bots, mut pinned, mut asleep, mut hidden) = (vec![], vec![], vec![], vec![]);
+    let mut personal_waiting = Vec::new();
+    let mut personal_normal = Vec::new();
+    let mut pinned = Vec::new();
+    let mut team_pinned = Vec::new();
+    let mut team: Vec<(usize, bool)> = Vec::new();
+    let mut asleep = Vec::new();
+    let mut hidden = Vec::new();
+    let mut bot_by_id: std::collections::HashMap<&str, &Value> = if !s.waiting.is_empty() {
+        std::collections::HashMap::with_capacity(s.bots.len())
+    } else {
+        std::collections::HashMap::new()
+    };
+    let mut visible = 0usize;
+    let mut team_asleep_count = 0usize;
     for (i, bot) in s.bots.iter().enumerate() {
+        let id = bot["id"].as_str().unwrap_or_default();
+        if !s.waiting.is_empty() && !id.is_empty() {
+            bot_by_id.insert(id, bot);
+        }
         if bot["hidden"] == true {
             hidden.push(i);
-        } else if super::quota::sleeping(s, bot["id"].as_str().unwrap_or_default()) {
-            asleep.push(i);
-        } else if bot["pinned"] == true {
-            pinned.push(i);
+            continue;
+        }
+        let is_team = bot["team"].is_object();
+        if super::quota::sleeping(s, id) {
+            if is_team {
+                team_asleep_count += 1;
+                team.push((i, true));
+            } else {
+                asleep.push(i);
+            }
+            continue;
+        }
+        visible += 1;
+        if bot["pinned"] == true {
+            if is_team {
+                team_pinned.push(i);
+            } else {
+                pinned.push(i);
+            }
+        } else if is_team {
+            team.push((i, false));
         } else {
-            bots.push(i);
+            let needs = match bot_status(bot) {
+                Some(BotStatus::Waiting) => true,
+                Some(BotStatus::Failed) => bot["unread"] == true,
+                _ => false,
+            };
+            if needs {
+                personal_waiting.push(i);
+            } else {
+                personal_normal.push(i);
+            }
         }
     }
-    let visible = bots.len() + pinned.len();
-    let empty = visible == 0 && asleep.is_empty();
-    for group in [&mut bots, &mut pinned] {
-        group.sort_by_key(|i| s.bots[*i]["main"] != true);
-    }
-    super::motion::observe_pins(s, pinned.iter().filter_map(|&i| s.bots[i]["id"].as_str()));
-    let needs = |i: &usize| match bot_status(&s.bots[*i]) {
-        Some(BotStatus::Waiting) => true,
-        Some(BotStatus::Failed) => s.bots[*i]["unread"] == true,
-        _ => false,
+    let empty = visible == 0 && asleep.is_empty() && team_asleep_count == 0;
+    // Keep main Bots first (stable partition) while preserving relative order.
+    let prioritize_main = |list: &mut Vec<usize>| {
+        if list.len() > 1 && list[1..].iter().any(|&i| s.bots[i]["main"] == true) {
+            list.sort_by_key(|&i| s.bots[i]["main"] != true);
+        }
     };
-    let is_team = |i: &usize| s.bots[*i]["team"].is_object();
-    let (team_pinned, pinned): (Vec<_>, Vec<_>) = pinned.into_iter().partition(is_team);
-    let (team_asleep, asleep): (Vec<_>, Vec<_>) = asleep.into_iter().partition(is_team);
-    let (mut team, personal): (Vec<_>, Vec<_>) = bots.into_iter().partition(is_team);
-    team.extend(team_asleep.iter().copied());
-    let (waiting, normal): (Vec<_>, Vec<_>) = personal.into_iter().partition(needs);
-    let mut contacts_rows = Vec::new();
+    prioritize_main(&mut personal_waiting);
+    prioritize_main(&mut personal_normal);
+    prioritize_main(&mut pinned);
+    prioritize_main(&mut team_pinned);
+    // Keep active team bots (main first) ahead of sleeping team bots, matching the prior order.
+    if team.len() > 1 {
+        team.sort_by_key(|&(i, sleeping)| (sleeping, s.bots[i]["main"] != true));
+    }
+    super::motion::observe_pins(
+        s,
+        team_pinned
+            .iter()
+            .chain(pinned.iter())
+            .filter_map(|&i| s.bots[i]["id"].as_str()),
+    );
+    let waiting = personal_waiting;
+    let normal = personal_normal;
+    let mut contacts_rows = Vec::with_capacity(s.bots.len() + s.groups.len() + 8);
     // A phone decides where it lands: each waiting approval sits under the Bot whose row leads
     // to it. If its Bot is elsewhere in the list, the card comes first and names the Bot.
     let home = |n: usize| waiting_home(&s.waiting[n]);
-    let rowed = |n: usize| waiting.iter().any(|i| s.bots[*i]["id"] == home(n));
     let mut cards = Vec::new();
     let mut tray_items = Vec::new();
     for (i, action) in s.waiting.iter().enumerate() {
         if !action_pending(action) {
             continue;
         }
-        let outside = approval_outside_chat(s, action);
+        let action_bot = action["bot_id"]
+            .as_str()
+            .and_then(|id| bot_by_id.get(id).copied());
+        let outside = approval_outside_chat_bot(action, action_bot);
         // A reviewer with no access to the conversation still needs the standalone approval.
         // A question is only ever answered in its source conversation.
         if (narrow || outside) && action["connector"] != "question" {
             cards.push(i);
         } else if !outside
-            && s.bots.iter().any(|b| {
-                b["id"] == home(i)
-                    && b["hidden"] != true
-                    && b["deleted"] != true
-                    && !super::quota::sleeping(s, home(i))
-            })
+            && let Some(home_bot) = bot_by_id.get(home(i)).copied()
+            && home_bot["hidden"] != true
+            && home_bot["deleted"] != true
+            && !super::quota::sleeping(s, home(i))
         {
             tray_items.push(i);
         }
@@ -463,36 +516,55 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
         if !tray_items.is_empty() {
             contacts_rows.push(Contact::WaitingTray(tray_items));
         }
-        contacts_rows.extend(
-            cards
+        if cards.is_empty() {
+            contacts_rows.extend(waiting.iter().copied().map(Contact::Bot));
+        } else {
+            let waiting_ids: std::collections::HashSet<&str> = waiting
                 .iter()
-                .filter(|n| !rowed(**n))
-                .map(|n| Contact::Card(*n, false)),
-        );
-        for i in &waiting {
-            contacts_rows.push(Contact::Bot(*i));
-            contacts_rows.extend(
-                cards
-                    .iter()
-                    .filter(|n| s.bots[*i]["id"] == home(**n))
-                    .map(|n| Contact::Card(*n, true)),
-            );
+                .filter_map(|&i| s.bots[i]["id"].as_str())
+                .collect();
+            let mut cards_by_home: std::collections::HashMap<&str, Vec<usize>> =
+                std::collections::HashMap::new();
+            for &n in &cards {
+                let h = home(n);
+                if waiting_ids.contains(h) {
+                    cards_by_home.entry(h).or_default().push(n);
+                } else {
+                    contacts_rows.push(Contact::Card(n, false));
+                }
+            }
+            for &i in &waiting {
+                contacts_rows.push(Contact::Bot(i));
+                if let Some(id) = s.bots[i]["id"].as_str()
+                    && let Some(bot_cards) = cards_by_home.remove(id)
+                {
+                    contacts_rows.extend(bot_cards.into_iter().map(|n| Contact::Card(n, true)));
+                }
+            }
         }
     }
     // Team Bots stay above personal groups. With multiple scopes, Whole company comes first
     // and Not shared (admins only) comes last.
     if !team.is_empty() || !team_pinned.is_empty() {
-        let unread = |members: &[usize]| members.iter().any(|i| s.bots[*i]["unread"] == true);
-        let pending = |members: &[usize]| {
+        let unread_pairs =
+            |members: &[(usize, bool)]| members.iter().any(|&(i, _)| s.bots[i]["unread"] == true);
+        let unread_idx = |members: &[usize]| members.iter().any(|&i| s.bots[i]["unread"] == true);
+        let pending_pairs = |members: &[(usize, bool)]| {
             members
                 .iter()
-                .map(|i| pending_count(&s.bots[*i]))
+                .map(|&(i, _)| pending_count(&s.bots[i]))
+                .sum::<u64>()
+        };
+        let pending_idx = |members: &[usize]| {
+            members
+                .iter()
+                .map(|&i| pending_count(&s.bots[i]))
                 .sum::<u64>()
         };
         let folded = s.folded_groups.contains(TEAM_GROUP);
-        let news = folded && (unread(&team) || unread(&team_pinned));
+        let news = folded && (unread_pairs(&team) || unread_idx(&team_pinned));
         let approvals = if folded {
-            pending(&team) + pending(&team_pinned)
+            pending_pairs(&team) + pending_idx(&team_pinned)
         } else {
             0
         };
@@ -504,12 +576,12 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
         )];
         let mut departments = std::collections::BTreeMap::new();
         if !folded {
-            for i in team {
+            for (i, is_sleeping) in team {
                 let id = s.bots[i]["team"]["department"].as_str();
                 departments
                     .entry((id.is_none(), id))
                     .or_insert_with(Vec::new)
-                    .push(i);
+                    .push((i, is_sleeping));
             }
         }
         let headed = departments.len() > 1;
@@ -517,7 +589,7 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
             let id = format!("{TEAM_GROUP}-{}", department.unwrap_or("none"));
             let folded = headed && s.folded_groups.contains(&id);
             if headed {
-                let name = s.bots[members[0]]["team"]["department_name"]
+                let name = s.bots[members[0].0]["team"]["department_name"]
                     .as_str()
                     .unwrap_or_default();
                 let name = match department {
@@ -525,17 +597,17 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
                     Some(_) if !name.is_empty() => name.to_owned(),
                     _ => tr("不共享"),
                 };
-                let approvals = if folded { pending(&members) } else { 0 };
+                let approvals = if folded { pending_pairs(&members) } else { 0 };
                 rows.push(Contact::Group(
                     id,
                     name,
-                    folded && unread(&members),
+                    folded && unread_pairs(&members),
                     approvals,
                 ));
             }
             if !folded {
-                rows.extend(members.into_iter().map(|i| {
-                    if team_asleep.contains(&i) {
+                rows.extend(members.into_iter().map(|(i, is_sleeping)| {
+                    if is_sleeping {
                         Contact::Sleeping(i)
                     } else {
                         Contact::Bot(i)
@@ -548,30 +620,36 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
             pinned: team_pinned,
         });
     }
-    let mut groups = vec![(None, tr("未分组"))];
-    groups.extend(s.groups.iter().filter_map(|g| {
+    // Single-pass grouping of normal personal bots by group_id (O(B) instead of O(G × B)).
+    let mut by_group: std::collections::HashMap<Option<&str>, Vec<usize>> =
+        std::collections::HashMap::with_capacity(s.groups.len() + 1);
+    for &i in &normal {
+        let gid = s.bots[i]["group_id"].as_str().filter(|v| !v.is_empty());
+        by_group.entry(gid).or_default().push(i);
+    }
+    let carrying = s.bot_carried.is_some();
+    let group_iter = std::iter::once((None, None)).chain(s.groups.iter().filter_map(|g| {
         Some((
-            Some(g["id"].as_str()?.to_owned()),
-            g["name"].as_str().unwrap_or("").to_owned(),
+            Some(g["id"].as_str()?),
+            Some(g["name"].as_str().unwrap_or("")),
         ))
     }));
-    for (id, name) in groups {
-        let members: Vec<usize> = normal
-            .iter()
-            .copied()
-            .filter(|i| s.bots[*i]["group_id"].as_str().filter(|v| !v.is_empty()) == id.as_deref())
-            .collect();
-        let carrying = s.bot_carried.is_some();
+    for (gid, gname) in group_iter {
+        let members = by_group.remove(&gid).unwrap_or_default();
         if members.is_empty() && !carrying {
             continue;
         }
-        let id = id.unwrap_or_else(|| "none".into());
+        let id = gid.unwrap_or("none");
         // Only under a heading: without one there would be nothing to open them again with.
         let headed = carrying || id != "none" || members.len() < visible;
-        let folded = headed && s.folded_groups.contains(&id);
+        let folded = headed && s.folded_groups.contains(id);
         if headed {
-            let news = folded && members.iter().any(|i| s.bots[*i]["unread"] == true);
-            contacts_rows.push(Contact::Group(id, name, news, 0));
+            let news = folded && members.iter().any(|&i| s.bots[i]["unread"] == true);
+            let name = match gname {
+                Some(n) => n.to_owned(),
+                None => tr("未分组"),
+            };
+            contacts_rows.push(Contact::Group(id.to_owned(), name, news, 0));
         }
         if !folded {
             contacts_rows.extend(members.into_iter().map(Contact::Bot));
@@ -1088,6 +1166,11 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize]) -> El {
     if !open {
         return col().w_full().pr(HEADING_END).pb(4.0).child(card);
     }
+    let bot_by_id: std::collections::HashMap<&str, &Value> = s
+        .bots
+        .iter()
+        .filter_map(|b| Some((b["id"].as_str()?, b)))
+        .collect();
     let mut decidable_reject_items = Vec::new();
     let mut decidable_approve_items = Vec::new();
     for &idx in indices {
@@ -1101,10 +1184,9 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize]) -> El {
             .as_str()
             .filter(|b| !b.is_empty())
             .unwrap_or(&home);
-        let team_bot = s
-            .bots
-            .iter()
-            .any(|b| b["id"] == action_bot && b["team"].is_object())
+        let team_bot = bot_by_id
+            .get(action_bot)
+            .is_some_and(|b| b["team"].is_object())
             .then(|| action_bot.to_owned());
         if !payload_hash.is_empty() && action["connector"] != "question" {
             let item = crate::model::BatchActionItem {
@@ -1121,10 +1203,8 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize]) -> El {
             .as_str()
             .filter(|t| !t.is_empty())
             .map(str::to_owned);
-        let bot_name = s
-            .bots
-            .iter()
-            .find(|b| b["id"] == home.as_str())
+        let bot_name = bot_by_id
+            .get(home.as_str())
             .and_then(|b| b["name"].as_str())
             .unwrap_or("Bot")
             .to_owned();

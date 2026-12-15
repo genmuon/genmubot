@@ -22,8 +22,14 @@ const SCHEDULE_ERROR_LIMIT: usize = 240;
 
 /// Latest scrubbed runtime error from each widget's background `schedule`, in memory only.
 #[derive(Default)]
-pub struct ScheduleErrors(Mutex<HashMap<String, String>>);
+pub struct ScheduleErrors {
+    errors: Mutex<HashMap<String, String>>,
+    rev: std::sync::atomic::AtomicU64,
+}
 impl ScheduleErrors {
+    pub fn revision(&self) -> u64 {
+        self.rev.load(std::sync::atomic::Ordering::SeqCst)
+    }
     pub fn record(&self, id: &str, error: &str) {
         let scrubbed: String = if crate::chat_secrets::contains(error.as_bytes()) {
             "[redacted]".to_owned()
@@ -33,19 +39,25 @@ impl ScheduleErrors {
         if scrubbed.is_empty() {
             return;
         }
-        self.0
+        self.errors
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(id.to_owned(), scrubbed);
+        self.rev.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
     pub fn clear(&self, id: &str) {
-        self.0
+        if self
+            .errors
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(id);
+            .remove(id)
+            .is_some()
+        {
+            self.rev.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
     }
     pub fn get(&self, id: &str) -> Option<String> {
-        self.0
+        self.errors
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(id)
@@ -78,6 +90,10 @@ impl Reminders {
         while held.1.len() > REMINDERS_HELD {
             held.1.pop_front();
         }
+    }
+    /// True when no pending reminders are queued.
+    pub fn is_empty(&self) -> bool {
+        self.0.lock().unwrap().1.is_empty()
     }
     /// Those still worth showing.
     pub fn fresh(&self, now: i64) -> Vec<Value> {

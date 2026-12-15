@@ -171,6 +171,7 @@ fn virtual_column() -> El {
 }
 
 pub(crate) fn clear_render_caches() {
+    crate::theme::clear_cache();
     markdown::clear_cache();
     widget::clear_cache();
     diff::clear_cache();

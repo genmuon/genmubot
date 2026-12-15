@@ -8,16 +8,122 @@ use std::sync::Arc;
 
 #[derive(Debug, PartialEq)]
 enum Segment {
-    Markdown(String),
+    Markdown { text: Arc<str>, hash: u64 },
     Code(CodeBlock),
+}
+
+impl Segment {
+    fn markdown(source: String) -> Self {
+        let text: Arc<str> = Arc::from(source);
+        let hash = hash_str(&text);
+        Self::Markdown { text, hash }
+    }
+}
+
+#[inline]
+fn hash_str(s: &str) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut hasher);
+    hasher.finish()
 }
 
 const SEGMENTS_CACHE_CAP: usize = 128;
 const SEGMENTS_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024;
 const SEGMENTS_ENTRY_MAX_BYTES: usize = 1024 * 1024;
+const RENDERED_CACHE_CAP: usize = 384;
+const RENDERED_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 type SegmentsCacheKey = (u64, usize);
 type SegmentsCacheEntry = (Arc<str>, Arc<[Segment]>);
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct RenderedCacheKey {
+    source_hash: u64,
+    source_len: usize,
+    style_hash: u64,
+    typed: bool,
+    from_hash: u64,
+    block_keys_hash: u64,
+}
+
+struct RenderedCacheEntry {
+    source: Arc<str>,
+    from: Option<Arc<str>>,
+    block_keys: Vec<(usize, String)>,
+    el: El,
+}
+
+impl RenderedCacheEntry {
+    fn matches(
+        &self,
+        source: &Arc<str>,
+        from: Option<&str>,
+        block_keys: &[(usize, String)],
+    ) -> bool {
+        (Arc::ptr_eq(&self.source, source) || self.source.as_ref() == source.as_ref())
+            && self.from.as_deref() == from
+            && self.block_keys.as_slice() == block_keys
+    }
+}
+
+#[derive(Default)]
+struct RenderedMarkdownCache {
+    entries: HashMap<RenderedCacheKey, RenderedCacheEntry>,
+    order: VecDeque<RenderedCacheKey>,
+    total_bytes: usize,
+}
+
+impl RenderedMarkdownCache {
+    fn get(
+        &self,
+        key: &RenderedCacheKey,
+        source: &Arc<str>,
+        from: Option<&str>,
+        block_keys: &[(usize, String)],
+    ) -> Option<El> {
+        self.entries
+            .get(key)
+            .filter(|entry| entry.matches(source, from, block_keys))
+            .map(|entry| entry.el.clone())
+    }
+
+    fn insert(
+        &mut self,
+        key: RenderedCacheKey,
+        source: &Arc<str>,
+        from: Option<&str>,
+        block_keys: Vec<(usize, String)>,
+        el: &El,
+    ) {
+        let bytes = source.len();
+        if bytes > SEGMENTS_ENTRY_MAX_BYTES {
+            return;
+        }
+        let entry = RenderedCacheEntry {
+            source: Arc::clone(source),
+            from: from.map(Arc::from),
+            block_keys,
+            el: el.clone(),
+        };
+        if let Some(old) = self.entries.insert(key, entry) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.source.len());
+            self.total_bytes += bytes;
+        } else {
+            self.order.push_back(key);
+            self.total_bytes += bytes;
+        }
+        while self.entries.len() > RENDERED_CACHE_CAP
+            || (self.total_bytes > RENDERED_CACHE_MAX_BYTES && self.entries.len() > 1)
+        {
+            let Some(evict_key) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(old) = self.entries.remove(&evict_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.source.len());
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 struct SegmentsCache {
@@ -68,11 +174,33 @@ thread_local! {
     // evict settled messages from SEGMENTS_CACHE.
     static STREAMING_SEGMENTS_CACHE: RefCell<Option<(SegmentsCacheKey, SegmentsCacheEntry)>> =
         const { RefCell::new(None) };
+    // Bounded cache of rendered `Segment::Markdown` `El` subtrees. `rune-kit`'s internal memo
+    // skips caching whenever `on_link` / `on_link_secondary` handlers are attached; caching the
+    // rendered `El` here lets unchanged chat messages skip `pulldown-cmark` and tree rebuilds.
+    static RENDERED_MARKDOWN_CACHE: RefCell<RenderedMarkdownCache> =
+        RefCell::new(RenderedMarkdownCache::default());
+    static STREAMING_RENDERED_CACHE: RefCell<Option<(RenderedCacheKey, RenderedCacheEntry)>> =
+        const { RefCell::new(None) };
+    #[cfg(test)]
+    static MARKDOWN_RENDER_MISSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) fn clear_cache() {
     SEGMENTS_CACHE.with(|cache| *cache.borrow_mut() = SegmentsCache::default());
     STREAMING_SEGMENTS_CACHE.with(|cache| *cache.borrow_mut() = None);
+    RENDERED_MARKDOWN_CACHE.with(|cache| *cache.borrow_mut() = RenderedMarkdownCache::default());
+    STREAMING_RENDERED_CACHE.with(|cache| *cache.borrow_mut() = None);
+}
+
+#[cfg(test)]
+pub(crate) fn reset_render_cache_stats_for_test() {
+    clear_cache();
+    MARKDOWN_RENDER_MISSES.with(|n| n.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn markdown_render_misses() -> usize {
+    MARKDOWN_RENDER_MISSES.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]
@@ -216,7 +344,7 @@ fn segments(source: &str) -> Vec<Segment> {
             }
         } else if let Some((marker, count)) = fence_opens(line) {
             if !prose.trim().is_empty() {
-                out.push(Segment::Markdown(breakable(std::mem::take(&mut prose))));
+                out.push(Segment::markdown(breakable(std::mem::take(&mut prose))));
             } else {
                 prose.clear();
             }
@@ -240,7 +368,7 @@ fn segments(source: &str) -> Vec<Segment> {
         ));
     }
     if !prose.trim().is_empty() {
-        out.push(Segment::Markdown(breakable(prose)));
+        out.push(Segment::markdown(breakable(prose)));
     }
     out
 }
@@ -303,9 +431,9 @@ pub(super) fn render_in<S: 'static>(
             continue;
         }
         body = body.child(match segment {
-            Segment::Markdown(source) => {
+            Segment::Markdown { text: source, .. } => {
                 let on_link = on_link.clone();
-                Markdown::new(source.clone())
+                Markdown::new(source.as_ref())
                     .streaming(streaming)
                     .selectable(true)
                     .on_link_tx(move |s: &mut S, url, tx| on_link(s, url.to_owned(), tx))
@@ -435,7 +563,7 @@ enum Prose<'a> {
 fn reply_headings(segments: &[Segment]) -> Vec<(usize, usize, &str)> {
     let mut items = Vec::new();
     for (index, segment) in segments.iter().enumerate() {
-        let Segment::Markdown(source) = segment else {
+        let Segment::Markdown { text: source, .. } = segment else {
             continue;
         };
         let mut offset = 0;
@@ -466,6 +594,17 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
         Prose::Plain | Prose::Typed => (false, None, false, None),
     };
     let style = style(size, k, reply);
+    let style_hash = {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        style.hash(&mut hasher);
+        hasher.finish()
+    };
+    let from_hash = {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        from.hash(&mut hasher);
+        hasher.finish()
+    };
+    let typed = matches!(prose, Prose::Typed);
     let mut body = col().min_w(0.0).gap(if reply { 12.0 } else { size * 0.7 });
     let parsed = cached_segments_for(source, streaming);
     let mut marks = HashMap::<usize, Vec<(usize, String)>>::new();
@@ -532,27 +671,93 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
             continue;
         }
         body = body.child(match segment {
-            Segment::Markdown(source) => Markdown::new(if matches!(prose, Prose::Typed) {
-                // Two spaces before a line's end are Markdown's hard break.
-                source.replace('\n', "  \n")
-            } else {
-                source.clone()
-            })
-            .streaming(streaming)
-            .block_keys(marks.remove(&index).unwrap_or_default())
-            .selectable(true)
-            .on_link({
-                let from = from.map(str::to_owned);
-                move |s: &mut State, url: &str| super::open_link_from(s, url, from.as_deref())
-            })
-            .on_link_secondary({
-                let from = from.map(str::to_owned);
-                move |s: &mut State, url: &str, at, _| {
-                    let target = super::context_menu::Target::Link(url.to_owned(), from.clone());
-                    super::context_menu::open(s, target, at)
+            Segment::Markdown {
+                text: source,
+                hash: source_hash,
+            } => {
+                let block_keys = marks.remove(&index).unwrap_or_default();
+                let block_keys_hash = if block_keys.is_empty() {
+                    0
+                } else {
+                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                    block_keys.hash(&mut hasher);
+                    hasher.finish()
+                };
+                let cache_key = RenderedCacheKey {
+                    source_hash: *source_hash,
+                    source_len: source.len(),
+                    style_hash,
+                    typed,
+                    from_hash,
+                    block_keys_hash,
+                };
+                let cached = if streaming {
+                    STREAMING_RENDERED_CACHE.with(|slot| {
+                        slot.borrow()
+                            .as_ref()
+                            .filter(|(k, entry)| {
+                                *k == cache_key && entry.matches(source, from, &block_keys)
+                            })
+                            .map(|(_, entry)| entry.el.clone())
+                    })
+                } else {
+                    RENDERED_MARKDOWN_CACHE
+                        .with(|cache| cache.borrow().get(&cache_key, source, from, &block_keys))
+                };
+                if let Some(el) = cached {
+                    el
+                } else {
+                    #[cfg(test)]
+                    MARKDOWN_RENDER_MISSES.with(|n| n.set(n.get() + 1));
+                    let md_src = if typed && source.contains('\n') {
+                        // Two spaces before a line's end are Markdown's hard break.
+                        source.replace('\n', "  \n")
+                    } else {
+                        source.to_string()
+                    };
+                    let built = Markdown::new(md_src)
+                        .streaming(streaming)
+                        .block_keys(block_keys.clone())
+                        .selectable(true)
+                        .on_link({
+                            let from = from.map(str::to_owned);
+                            move |s: &mut State, url: &str| {
+                                super::open_link_from(s, url, from.as_deref())
+                            }
+                        })
+                        .on_link_secondary({
+                            let from = from.map(str::to_owned);
+                            move |s: &mut State, url: &str, at, _| {
+                                let target =
+                                    super::context_menu::Target::Link(url.to_owned(), from.clone());
+                                super::context_menu::open(s, target, at)
+                            }
+                        })
+                        .render(&style);
+                    if streaming {
+                        if source.len() <= SEGMENTS_ENTRY_MAX_BYTES {
+                            STREAMING_RENDERED_CACHE.with(|slot| {
+                                *slot.borrow_mut() = Some((
+                                    cache_key,
+                                    RenderedCacheEntry {
+                                        source: Arc::clone(source),
+                                        from: from.map(Arc::from),
+                                        block_keys,
+                                        el: built.clone(),
+                                    },
+                                ));
+                            });
+                        }
+                    } else {
+                        RENDERED_MARKDOWN_CACHE.with(|cache| {
+                            cache
+                                .borrow_mut()
+                                .insert(cache_key, source, from, block_keys, &built);
+                        });
+                    }
+                    built
                 }
-            })
-            .render(&style),
+            }
             // A Bot's chart or figures, drawn with the widget parts; JSON that is not a card yet
             // waits while it streams and shows as code once it is done.
             Segment::Code(code) if reply && code.language == super::widget::REPLY_CARD => {
@@ -578,9 +783,9 @@ mod tests {
         assert_eq!(
             segments("正文\n\n```html\n<script>literal</script>\n```\n后文"),
             vec![
-                Segment::Markdown("正文\n\n".into()),
+                Segment::markdown("正文\n\n".into()),
                 Segment::Code(CodeBlock::new("1", "<script>literal</script>").language("html")),
-                Segment::Markdown("后文".into())
+                Segment::markdown("后文".into())
             ]
         );
     }

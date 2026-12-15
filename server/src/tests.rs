@@ -2659,3 +2659,283 @@ async fn conditional_etag_works_for_bots_islands_groups_and_chat_with_zero_stale
         .to_owned();
     assert_ne!(chat_etag1, chat_etag2);
 }
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn conditional_etag_short_circuits_304_on_wal_and_isolates_scopes() {
+    let d = tempfile::tempdir().unwrap();
+    let db_path = d.path().join("etag-wal.sqlite3");
+    let c = Connection::open(&db_path).unwrap();
+    init_db(&c).unwrap();
+    for i in 0..20 {
+        let bot_id = format!("b{i}");
+        let project = d.path().join(&bot_id);
+        std::fs::create_dir_all(&project).unwrap();
+        c.execute(
+            "INSERT INTO bots(id,name,provider,project) VALUES(?1,?2,'codex',?3)",
+            params![&bot_id, format!("Bot {i}"), project.to_string_lossy()],
+        )
+        .unwrap();
+        c.execute("INSERT INTO bot_metadata(bot_id) VALUES(?1)", [&bot_id])
+            .unwrap();
+        let task_id = format!("t{i}");
+        c.execute(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES(?1,?2,?3,'completed',?1)",
+            params![&task_id, &bot_id, format!("Hello from bot {i}")],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason) VALUES(?1,?2,?1,?1,'{}','fresh','')",
+            params![&task_id, &bot_id],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO bot_chat_entries(bot_id,task_id,source_key,kind,content,created_at) VALUES(?1,?2,?3,'user_message',?4,'2026-01-01T00:00:00Z')",
+            params![&bot_id, &task_id, format!("prompt:{task_id}"), format!("Hello from bot {i}")],
+        )
+        .unwrap();
+    }
+    let a = app(c);
+    let app_router = router(a.clone());
+
+    let req = |uri: &str, inm: Option<&str>, extra_header: Option<(&str, &str)>| {
+        let mut b = Request::builder()
+            .method("GET")
+            .uri(uri)
+            .header("host", "127.0.0.1:4317");
+        if let Some(tag) = inm {
+            b = b.header(axum::http::header::IF_NONE_MATCH, tag);
+        }
+        if let Some((k, v)) = extra_header {
+            b = b.header(k, v);
+        }
+        b.body(axum::body::Body::empty()).unwrap()
+    };
+
+    // Prime cache for all 4 routes.
+    let mut tags = Vec::new();
+    for uri in [
+        "/api/bots",
+        "/api/islands",
+        "/api/bot-groups",
+        "/api/bots/b0/chat",
+    ] {
+        let r = app_router
+            .clone()
+            .oneshot(req(uri, None, None))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "prime failed for {uri}");
+        let tag = r
+            .headers()
+            .get(axum::http::header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        tags.push((uri, tag));
+    }
+
+    // Hold the writer Mutex while hitting 304 short-circuit on every route.
+    {
+        let _writer_guard = a.db();
+        for (uri, tag) in &tags {
+            let r = app_router
+                .clone()
+                .oneshot(req(uri, Some(tag), None))
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::NOT_MODIFIED, "304 failed for {uri}");
+            assert_eq!(
+                r.headers()
+                    .get(axum::http::header::ETAG)
+                    .and_then(|v| v.to_str().ok()),
+                Some(tag.as_str())
+            );
+            assert_eq!(
+                r.headers()
+                    .get(axum::http::header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store")
+            );
+        }
+    }
+
+    // Query string & header scope isolation: different query must NOT short-circuit with b0's tag.
+    let chat_tag = &tags[3].1;
+    let diff_query = app_router
+        .clone()
+        .oneshot(req("/api/bots/b0/chat?after=999999", Some(chat_tag), None))
+        .await
+        .unwrap();
+    assert_eq!(diff_query.status(), StatusCode::OK);
+
+    // In-memory schedule error mutation invalidates /api/islands immediately with zero DB writes.
+    a.db()
+        .execute(
+            "INSERT INTO islands(id,bot_id,name,code,version,data) VALUES('w1','b0','W','show(text(\"hi\"))','v1','{}')",
+            [],
+        )
+        .unwrap();
+    let i_prime = app_router
+        .clone()
+        .oneshot(req("/api/islands", None, None))
+        .await
+        .unwrap();
+    let i_tag = i_prime
+        .headers()
+        .get(axum::http::header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    a.schedule_errors.record("w1", "timeout");
+    let i_after_err = app_router
+        .clone()
+        .oneshot(req("/api/islands", Some(&i_tag), None))
+        .await
+        .unwrap();
+    assert_eq!(i_after_err.status(), StatusCode::OK);
+    let i_body = axum::body::to_bytes(i_after_err.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let i_json: Value = serde_json::from_slice(&i_body).unwrap();
+    assert_eq!(i_json["islands"][0]["schedule_error"], "timeout");
+}
+
+#[test]
+fn new_sqlite_indexes_are_used_by_query_planner() {
+    let c = Connection::open_in_memory().unwrap();
+    init_db(&c).unwrap();
+    let plan = |sql: &str| -> String {
+        c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .join(" | ")
+    };
+    let runs_plan = plan("SELECT task_id FROM runs WHERE node='server'");
+    assert!(
+        runs_plan.contains("idx_runs_node"),
+        "expected idx_runs_node in plan: {runs_plan}"
+    );
+    let file_id_plan =
+        plan("SELECT id FROM events WHERE kind='bot_file' AND json_extract(data,'$.file.id')='f1'");
+    assert!(
+        file_id_plan.contains("idx_events_bot_file_id"),
+        "expected idx_events_bot_file_id in plan: {file_id_plan}"
+    );
+    let file_bot_plan = plan(
+        "SELECT json_extract(data,'$.file.id') FROM events WHERE kind='bot_file' AND json_extract(data,'$.file.bot_id')='b1'",
+    );
+    assert!(
+        file_bot_plan.contains("idx_events_bot_file_bot"),
+        "expected idx_events_bot_file_bot in plan: {file_bot_plan}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "manual perf measurement"]
+async fn bench_bots_list_and_etag_304_short_circuit() {
+    let d = tempfile::tempdir().unwrap();
+    let db_path = d.path().join("bench-wal.sqlite3");
+    let c = Connection::open(&db_path).unwrap();
+    init_db(&c).unwrap();
+    for i in 0..30 {
+        let bot_id = format!("b{i}");
+        let project = d.path().join(&bot_id);
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("AGENTS.md"), "# Persona\n").unwrap();
+        c.execute(
+            "INSERT INTO bots(id,name,provider,project) VALUES(?1,?2,'codex',?3)",
+            params![&bot_id, format!("Bot {i}"), project.to_string_lossy()],
+        )
+        .unwrap();
+        c.execute("INSERT INTO bot_metadata(bot_id) VALUES(?1)", [&bot_id])
+            .unwrap();
+        c.execute(
+            "INSERT INTO managed_bot_workspaces(bot_id,project) VALUES(?1,?2)",
+            params![&bot_id, project.to_string_lossy()],
+        )
+        .unwrap();
+        for j in 0..20 {
+            let task_id = format!("t{i}_{j}");
+            c.execute(
+                "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES(?1,?2,?3,'completed',?1)",
+                params![&task_id, &bot_id, format!("Prompt {j} for bot {i}")],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason) VALUES(?1,?2,?1,?1,'{}','fresh','')",
+                params![&task_id, &bot_id],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO bot_chat_entries(bot_id,task_id,source_key,kind,content,created_at) VALUES(?1,?2,?3,'user_message',?4,'2026-01-01T00:00:00Z')",
+                params![&bot_id, &task_id, format!("prompt:{task_id}"), format!("Prompt {j} for bot {i}")],
+            )
+            .unwrap();
+        }
+    }
+    let a = app(c);
+    let app_router = router(a.clone());
+    let req = |uri: &str, inm: Option<&str>| {
+        let mut b = Request::builder()
+            .method("GET")
+            .uri(uri)
+            .header("host", "127.0.0.1:4317");
+        if let Some(tag) = inm {
+            b = b.header(axum::http::header::IF_NONE_MATCH, tag);
+        }
+        b.body(axum::body::Body::empty()).unwrap()
+    };
+
+    // Warm up & capture ETags.
+    let mut etags = Vec::new();
+    for uri in [
+        "/api/bots",
+        "/api/islands",
+        "/api/bot-groups",
+        "/api/bots/b0/chat",
+    ] {
+        let r = app_router.clone().oneshot(req(uri, None)).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let tag = r
+            .headers()
+            .get(axum::http::header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        etags.push((uri, tag));
+    }
+
+    let iters = 50;
+    for (uri, tag) in &etags {
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            let r = app_router.clone().oneshot(req(uri, None)).await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+        }
+        let full_avg = t0.elapsed() / iters;
+
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            let r = app_router
+                .clone()
+                .oneshot(req(uri, Some(tag)))
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::NOT_MODIFIED);
+        }
+        let hit_avg = t1.elapsed() / iters;
+        println!(
+            "{uri}: 200 avg={:.3}ms, 304 short-circuit avg={:.3}ms (speedup={:.1}x)",
+            full_avg.as_secs_f64() * 1000.0,
+            hit_avg.as_secs_f64() * 1000.0,
+            full_avg.as_secs_f64() / hit_avg.as_secs_f64().max(1e-9),
+        );
+    }
+}

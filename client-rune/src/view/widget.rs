@@ -146,6 +146,10 @@ pub(crate) struct Widgets {
 }
 
 impl Widgets {
+    pub(crate) fn has_live(&self) -> bool {
+        !self.live.is_empty() || !self.jobs.is_empty()
+    }
+
     fn clear_hover(&mut self, id: &str) {
         let prefix = format!("{id}\n");
         self.chart_hover.retain(|k, _| !k.starts_with(&prefix));

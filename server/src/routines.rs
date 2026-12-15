@@ -501,7 +501,7 @@ pub async fn list_route(
     if a.hooks.policy().shared(&a) && !a.hooks.policy().central_bot_allowed(&headers, &bot) {
         return Err(ApiError(StatusCode::NOT_FOUND, "找不到这个 Bot".into()));
     }
-    let c = a.db.lock().unwrap();
+    let c = a.read_db();
     bot_workbench::bot(&a, &c, &bot)?;
     Ok(Json(list(&c, &bot)?))
 }
@@ -760,7 +760,7 @@ pub async fn retry_now(
 }
 
 pub async fn runs(State(a): State<App>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
-    let c = a.db.lock().unwrap();
+    let c = a.read_db();
     let routine = get(&c, &id)?;
     let bot_id = routine["bot_id"].as_str().unwrap();
     if a.hooks.policy().shared(&a) && !a.hooks.policy().central_bot_allowed(&headers, bot_id) {

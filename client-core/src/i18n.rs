@@ -1,5 +1,14 @@
 //! The shared dictionaries. The Chinese source text is the fallback and stays the lookup key.
-use std::{borrow::Cow, collections::HashMap, io::Read, sync::RwLock};
+use std::{
+    borrow::Cow,
+    cell::RefCell,
+    collections::HashMap,
+    io::Read,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, RwLock,
+    },
+};
 
 use flate2::{read::DeflateDecoder, write::DeflateEncoder, Compression};
 use serde_json::Value;
@@ -59,6 +68,9 @@ struct Words {
     language: &'static str,
     ui: HashMap<String, String>,
     hot_ui: HashMap<String, String>,
+    /// Pre-merged `ui` + `hot_ui` when a hot text pack is active so `t()` does a single lookup.
+    /// `None` when `hot_ui` is empty (no extra memory in the common case).
+    merged_ui: Option<HashMap<String, String>>,
     server: HashMap<String, String>,
     templates_by_first: HashMap<char, Vec<CompiledTemplate>>,
     wildcard_templates: Vec<CompiledTemplate>,
@@ -98,7 +110,7 @@ impl PackedOverlay {
 }
 
 struct Localization {
-    words: Option<Words>,
+    words: Option<Arc<Words>>,
     // Keep the hot text pack compressed so switching languages keeps it applied without pinning
     // a 15-language JSON tree permanently on the heap.
     pack: Option<PackedOverlay>,
@@ -110,6 +122,42 @@ struct Localization {
 // The mobile watcher can install a pack before init. The same lock protects both the pack
 // and the words that use it, including the first publication and any language switch.
 static LOCALIZATION: RwLock<Localization> = RwLock::new(Localization::new());
+
+// Monotonic epoch bumped under LOCALIZATION's write lock whenever `words` changes.
+// Hot readers check this atomic against a thread-local snapshot to avoid touching the global RwLock.
+static LOCALIZATION_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static WORDS_CACHE: RefCell<(u64, Option<Arc<Words>>)> = const { RefCell::new((0, None)) };
+}
+
+#[inline]
+fn bump_epoch() {
+    LOCALIZATION_EPOCH.fetch_add(1, Ordering::Release);
+}
+
+#[inline]
+fn with_words<R>(f: impl FnOnce(Option<&Words>) -> R) -> R {
+    let epoch = LOCALIZATION_EPOCH.load(Ordering::Acquire);
+    WORDS_CACHE.with(|slot| {
+        {
+            let cached = slot.borrow();
+            if cached.0 == epoch {
+                return f(cached.1.as_deref());
+            }
+        }
+        let (fresh_epoch, words) = {
+            let guard = LOCALIZATION.read().unwrap();
+            (
+                LOCALIZATION_EPOCH.load(Ordering::Acquire),
+                guard.words.clone(),
+            )
+        };
+        let mut cached = slot.borrow_mut();
+        *cached = (fresh_epoch, words);
+        f(cached.1.as_deref())
+    })
+}
 
 /// The languages the apps speak, each by its code and its own name, in the order the picker
 /// lists them. A line a language has no translation for yet reads English; Traditional Chinese
@@ -165,6 +213,20 @@ fn lines<'a>(all: &'a Value, part: &str) -> impl Iterator<Item = (String, String
         .into_iter()
         .flatten()
         .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+}
+
+/// Deserializes a locale JSON directly into `(ui, server)` string maps without building an
+/// intermediate `serde_json::Value` AST. Falls back to `Value` only if a section contains
+/// non-string entries (such as test fixtures with malformed values).
+fn parse_locale_maps(json: &str) -> (HashMap<String, String>, HashMap<String, String>) {
+    if let Ok(mut sections) = serde_json::from_str::<HashMap<String, HashMap<String, String>>>(json)
+    {
+        let ui = sections.remove("ui").unwrap_or_default();
+        let server = sections.remove("server").unwrap_or_default();
+        return (ui, server);
+    }
+    let all: Value = serde_json::from_str(json).expect("locale json");
+    (lines(&all, "ui").collect(), lines(&all, "server").collect())
 }
 
 /// Opened where it is read: the words it becomes are what stays in memory.
@@ -228,13 +290,11 @@ impl Words {
         overlays: &[&'static str],
         pack: Option<&Value>,
     ) -> Self {
-        let all: Value = serde_json::from_str(json).expect("locale json");
-        let mut ui: HashMap<_, _> = lines(&all, "ui").collect();
-        let mut server: HashMap<_, _> = lines(&all, "server").collect();
+        let (mut ui, mut server) = parse_locale_maps(json);
         for overlay_json in overlays {
-            let overlay: Value = serde_json::from_str(overlay_json).expect("locale overlay json");
-            ui.extend(lines(&overlay, "ui"));
-            server.extend(lines(&overlay, "server"));
+            let (overlay_ui, overlay_server) = parse_locale_maps(overlay_json);
+            ui.extend(overlay_ui);
+            server.extend(overlay_server);
         }
         let mut hot_ui = HashMap::new();
         if let Some(pack) = pack {
@@ -248,11 +308,20 @@ impl Words {
             server.extend(lines(&pack[language], "server"));
             hot_ui.extend(lines(&pack[language], "ui"));
         }
+        let merged_ui = if hot_ui.is_empty() {
+            None
+        } else {
+            let mut merged = HashMap::with_capacity(ui.len() + hot_ui.len());
+            merged.extend(ui.iter().map(|(k, v)| (k.clone(), v.clone())));
+            merged.extend(hot_ui.iter().map(|(k, v)| (k.clone(), v.clone())));
+            Some(merged)
+        };
         let (templates_by_first, wildcard_templates) = compile_templates(&server);
         Self {
             language,
             ui,
             hot_ui,
+            merged_ui,
             server,
             templates_by_first,
             wildcard_templates,
@@ -260,10 +329,17 @@ impl Words {
     }
 
     fn apply_overlay(&mut self, overlay_json: &str) {
-        let overlay: Value = serde_json::from_str(overlay_json).expect("locale overlay json");
-        self.ui.extend(lines(&overlay, "ui"));
+        let (overlay_ui, overlay_server) = parse_locale_maps(overlay_json);
+        if let Some(merged) = &mut self.merged_ui {
+            for (key, line) in &overlay_ui {
+                if !self.hot_ui.contains_key(key) {
+                    merged.insert(key.clone(), line.clone());
+                }
+            }
+        }
+        self.ui.extend(overlay_ui);
         let mut server_changed = false;
-        for (key, line) in lines(&overlay, "server") {
+        for (key, line) in overlay_server {
             self.server.insert(key, line);
             server_changed = true;
         }
@@ -278,11 +354,10 @@ impl Words {
         self.server.is_empty() && self.ui.is_empty() && self.hot_ui.is_empty()
     }
 
+    #[inline]
     fn ui(&self, text: &str) -> Option<&str> {
-        self.hot_ui
-            .get(text)
-            .or_else(|| self.ui.get(text))
-            .map(String::as_str)
+        let map = self.merged_ui.as_ref().unwrap_or(&self.ui);
+        map.get(text).map(String::as_str)
     }
 }
 
@@ -320,7 +395,7 @@ impl Localization {
         let language = language(tag);
         let words =
             Words::load_with_overlays(language, self.overlays_for(language), decoded.as_ref());
-        self.words = Some(words);
+        self.words = Some(Arc::new(words));
     }
 
     fn register_overlay(&mut self, locale: &str, json: &'static str) {
@@ -342,8 +417,13 @@ impl Localization {
         if self.pack.is_some() {
             // Keep any active hot text pack layered on top of registered overlays.
             self.set_language(canonical);
-        } else if let Some(words) = &mut self.words {
-            words.apply_overlay(json);
+        } else if let Some(words) = self.words.as_mut() {
+            if let Some(unique) = Arc::get_mut(words) {
+                unique.apply_overlay(json);
+            } else {
+                // Another thread still holds a cached snapshot; rebuild cleanly.
+                self.set_language(canonical);
+            }
         }
     }
 
@@ -366,7 +446,7 @@ impl Localization {
                         self.overlays_for(language),
                         Some(&pack),
                     );
-                    self.words = Some(words);
+                    self.words = Some(Arc::new(words));
                 }
             }
             None => {
@@ -374,14 +454,10 @@ impl Localization {
                 if let Some(language) = self.words.as_ref().map(|words| words.language) {
                     let words =
                         Words::load_with_overlays(language, self.overlays_for(language), None);
-                    self.words = Some(words);
+                    self.words = Some(Arc::new(words));
                 }
             }
         }
-    }
-
-    fn current(&self) -> &'static str {
-        self.words.as_ref().map_or("en", |words| words.language)
     }
 
     fn hot(&self, text: &str) -> Option<&str> {
@@ -403,35 +479,49 @@ impl Localization {
 /// `{0}` server templates!) and take effect immediately if `locale` is currently active or
 /// whenever `set_language(locale)` is called later.
 pub fn register_overlay(locale: &str, json: &'static str) {
-    LOCALIZATION.write().unwrap().register_overlay(locale, json);
+    let mut guard = LOCALIZATION.write().unwrap();
+    guard.register_overlay(locale, json);
+    bump_epoch();
 }
 
 #[cfg(test)]
 pub fn clear_overlays_for_test() {
-    LOCALIZATION.write().unwrap().clear_overlays();
+    let mut guard = LOCALIZATION.write().unwrap();
+    guard.clear_overlays();
+    bump_epoch();
 }
 
 /// Puts a verified text pack over the bundled words, or takes it off again. Views read t() as
 /// they draw, so a redraw shows it.
 pub fn overlay(pack: Option<Value>) {
-    LOCALIZATION.write().unwrap().overlay(pack);
+    let mut guard = LOCALIZATION.write().unwrap();
+    guard.overlay(pack);
+    bump_epoch();
 }
 
 /// The saved choice first (Settings › General), else the system's.
 pub fn init(saved: Option<String>) {
     let tag = saved.or_else(sys_locale::get_locale).unwrap_or_default();
-    LOCALIZATION.write().unwrap().init(&tag);
+    let mut guard = LOCALIZATION.write().unwrap();
+    guard.init(&tag);
+    bump_epoch();
 }
 
 /// Switches in place; views read t() as they draw, so a redraw is enough.
 pub fn set_language(tag: &str) {
-    LOCALIZATION.write().unwrap().set_language(tag);
+    let mut guard = LOCALIZATION.write().unwrap();
+    guard.set_language(tag);
+    bump_epoch();
 }
 
 /// The line a text pack gives for this one, for screens that carry their own words instead of
 /// reading the dictionary.
 pub fn hot(text: &str) -> Option<String> {
-    LOCALIZATION.read().unwrap().hot(text).map(str::to_owned)
+    let resolved = with_words(|words| words.map(|w| w.hot_ui.get(text).cloned()));
+    match resolved {
+        Some(value) => value,
+        None => LOCALIZATION.read().unwrap().hot(text).map(str::to_owned),
+    }
 }
 
 /// The system's region, as two capital letters, whatever language the app is shown in.
@@ -491,7 +581,7 @@ fn region_from_tag(tag: &str) -> Option<String> {
 }
 
 pub fn current() -> &'static str {
-    LOCALIZATION.read().unwrap().current()
+    with_words(|words| words.map_or("en", |words| words.language))
 }
 
 /// The current language as a full tag such as zh-CN or pt-BR, for dates, numbers and the
@@ -522,10 +612,44 @@ pub fn locale_for(language: &str) -> &'static str {
 }
 
 fn fill(line: &str, values: &[&str]) -> String {
-    let mut out = line.to_string();
-    for (at, value) in values.iter().enumerate() {
-        out = out.replace(&format!("{{{at}}}"), value);
+    if values.is_empty() || !line.as_bytes().contains(&b'{') {
+        return line.to_owned();
     }
+    let extra: usize = values.iter().map(|v| v.len()).sum();
+    let mut out = String::with_capacity(line.len().saturating_add(extra));
+    let bytes = line.as_bytes();
+    let mut pos = 0;
+    let mut copied = 0;
+    while pos < bytes.len() {
+        if bytes[pos] == b'{' {
+            let start = pos + 1;
+            let mut end = start;
+            let mut index: usize = 0;
+            let mut overflow = false;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                if let Some(next) = index
+                    .checked_mul(10)
+                    .and_then(|n| n.checked_add(usize::from(bytes[end] - b'0')))
+                {
+                    index = next;
+                } else {
+                    overflow = true;
+                }
+                end += 1;
+            }
+            if !overflow && end > start && end < bytes.len() && bytes[end] == b'}' {
+                if let Some(value) = values.get(index) {
+                    out.push_str(&line[copied..pos]);
+                    out.push_str(value);
+                    pos = end + 1;
+                    copied = pos;
+                    continue;
+                }
+            }
+        }
+        pos += 1;
+    }
+    out.push_str(&line[copied..]);
     out
 }
 
@@ -600,44 +724,77 @@ fn update_error(text: &str) -> Option<&'static str> {
 }
 
 pub fn t(text: &str, values: &[&str]) -> String {
+    let key = update_error(text).unwrap_or(text);
+    with_words(|words| {
+        let line = words.and_then(|words| words.ui(key)).unwrap_or(key);
+        if values.is_empty() {
+            line.to_owned()
+        } else {
+            fill(line, values)
+        }
+    })
+}
+
+/// Zero-allocation fallback variant of [`t`] for no-placeholder UI strings.
+/// Returns `Cow::Borrowed` when the active dictionary falls back to the source string
+/// (the common path for Simplified Chinese and untranslated keys).
+pub fn t_cow<'a>(text: &'a str) -> Cow<'a, str> {
     if let Some(key) = update_error(text) {
-        return t(key, values);
+        return with_words(|words| match words.and_then(|words| words.ui(key)) {
+            Some(line) => Cow::Owned(line.to_owned()),
+            None => Cow::Borrowed(key),
+        });
     }
-    let localization = LOCALIZATION.read().unwrap();
-    let line = localization.words.as_ref().and_then(|words| words.ui(text));
-    fill(line.unwrap_or(text), values)
+    with_words(|words| match words.and_then(|words| words.ui(text)) {
+        Some(line) => Cow::Owned(line.to_owned()),
+        None => Cow::Borrowed(text),
+    })
+}
+
+/// Inspects a translated no-placeholder UI string directly from the thread-local dictionary
+/// snapshot with zero heap allocation across all languages.
+pub fn with_t<R>(text: &str, f: impl FnOnce(&str) -> R) -> R {
+    let key = update_error(text).unwrap_or(text);
+    with_words(|words| {
+        let line = words.and_then(|words| words.ui(key)).unwrap_or(key);
+        f(line)
+    })
 }
 
 /// Translates a line sent as an instruction using the dictionary shipped with this app.
 pub fn bundled_t(text: &str, values: &[&str]) -> String {
-    let localization = LOCALIZATION.read().unwrap();
-    let line = localization
-        .words
-        .as_ref()
-        .and_then(|words| words.ui.get(text));
-    fill(line.map_or(text, String::as_str), values)
+    with_words(|words| {
+        let line = words
+            .and_then(|words| words.ui.get(text))
+            .map_or(text, String::as_str);
+        if values.is_empty() {
+            line.to_owned()
+        } else {
+            fill(line, values)
+        }
+    })
 }
 
 /// For words the server wrote, which may have numbers or names filled in already.
 pub fn t_server(text: &str) -> String {
-    let localization = LOCALIZATION.read().unwrap();
-    let Some(words) = &localization.words else {
-        return text.to_string();
-    };
-    server_text(words, text)
+    with_words(|words| match words {
+        Some(words) => server_text(words, text),
+        None => text.to_string(),
+    })
 }
 
-/// Translates `server_words` string fields inside a JSON value in place, holding one read lock
-/// and skipping traversal completely when no dictionary is active.
+/// Translates `server_words` string fields inside a JSON value in place, holding no global lock
+/// on the hot path and skipping traversal completely when no dictionary is active.
 pub(crate) fn translate_server_value(value: &mut Value, server_words: &[&str]) {
-    let localization = LOCALIZATION.read().unwrap();
-    let Some(words) = &localization.words else {
-        return;
-    };
-    if words.is_empty() {
-        return;
-    }
-    translate_value_with(value, words, server_words);
+    with_words(|words| {
+        let Some(words) = words else {
+            return;
+        };
+        if words.is_empty() {
+            return;
+        }
+        translate_value_with(value, words, server_words);
+    });
 }
 
 fn translate_value_with(value: &mut Value, words: &Words, server_words: &[&str]) {
@@ -1465,7 +1622,9 @@ mod tests {
             clear_overlays_for_test();
             overlay(None);
             if reset_words {
-                LOCALIZATION.write().unwrap().words = None;
+                let mut guard = LOCALIZATION.write().unwrap();
+                guard.words = None;
+                bump_epoch();
             }
             Self { _lock: lock }
         }
@@ -1733,5 +1892,26 @@ mod tests {
         assert_eq!(words.ui("企业按钮"), Some("Enterprise Button v2"));
         assert_eq!(words.ui("企业脚注"), Some("Enterprise Footer"));
         assert_eq!(server_text(words, "企业提示 3"), "Enterprise notice 3");
+    }
+
+    #[test]
+    fn single_pass_fill_and_lockfree_cow_lookups_preserve_semantics() {
+        assert_eq!(fill("hello world", &[]), "hello world");
+        assert_eq!(fill("plain text", &["a", "b"]), "plain text");
+        assert_eq!(fill("{0} -> {1} ({0})", &["A", "B"]), "A -> B (A)");
+        assert_eq!(fill("{0} {9} {bad} {", &["ok"]), "ok {9} {bad} {");
+        // Single-pass avoids re-expanding placeholder syntax inside user-provided values.
+        assert_eq!(fill("{0} and {1}", &["{1}", "real"]), "{1} and real");
+
+        let _guard = GlobalI18nGuard::lock(false);
+        set_language("zh");
+        let borrowed = t_cow("未翻译的原文标题");
+        assert!(matches!(borrowed, Cow::Borrowed("未翻译的原文标题")));
+        set_language("en");
+        let translated = t_cow("发送");
+        assert!(matches!(translated, Cow::Owned(_)));
+        assert_eq!(translated.as_ref(), t("发送", &[]));
+        let with_len = with_t("发送", str::len);
+        assert_eq!(with_len, translated.len());
     }
 }

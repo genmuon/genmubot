@@ -2373,7 +2373,7 @@ pub fn routes(registry: &ChannelRegistry) -> Router<App> {
     fn one(kind: Kind) -> axum::routing::MethodRouter<App> {
         get(
             move |State(a): State<App>, headers: HeaderMap, Path(bot): Path<String>| async move {
-                let mut view = view(&a.channels, &a.db.lock().unwrap(), &bot, kind)?;
+                let mut view = view(&a.channels, &a.read_db(), &bot, kind)?;
                 // Telegram's code is inside its link.
                 for secret in ["code", "link"] {
                     owners_only(

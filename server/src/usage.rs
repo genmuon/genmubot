@@ -1624,7 +1624,7 @@ pub async fn route(
     })
     .await
     .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "没能读取用量".into()))??;
-    name_vendors(&a.db.lock().unwrap(), &mut report);
+    name_vendors(&a.read_db(), &mut report);
     // A desktop can also be the personal primary. A node answers with its own usage only.
     if member || node.is_some() {
         return Ok(Json(report));
@@ -1667,7 +1667,7 @@ pub async fn route(
         );
     }
     // Vendors only another desktop ran on, which this one's settings name.
-    name_vendors(&a.db.lock().unwrap(), &mut report);
+    name_vendors(&a.read_db(), &mut report);
     Ok(Json(report))
 }
 
