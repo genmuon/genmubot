@@ -19,13 +19,13 @@ pub use execution::plan_start;
 pub use execution::plan_without_cli_session;
 pub use execution::{clip, drain, handoff, last_reply, resume_waiting};
 pub(crate) use execution::{ready_bot, retry_sources};
-pub(crate) use messages::hold_after_stop;
 pub use messages::{
     cancel_queued, edit_queued, enqueue, enqueue_approval_result, enqueue_greeting, enqueue_in,
     freeze_queued_prompt, go_first, insert_from, insert_from_as, insert_from_room, receipt, remark,
     room_turn, room_turn_told, send, send_route, steer_as, supplement_target,
 };
 pub use messages::{enqueue_mail_watch, turn_compact_mode, turn_plan_mode, PLAN_MODE_PROMPT};
+pub(crate) use messages::{follow_up_at_checkpoint, hold_after_stop};
 pub use receipts::ReadRequest;
 pub use threads::{
     choice as thread_choice, close as close_thread, compact_thread, fork_thread, handoff_thread,
@@ -461,6 +461,9 @@ fn chat_entries(mut rows: rusqlite::Rows<'_>) -> rusqlite::Result<(Vec<Value>, b
             entry["event"] = event;
         }
         if kind == "user_message" {
+            if entry["continuation_reason"] == "follow_up" {
+                entry["follow_up_to"] = payload["follow_up"].clone();
+            }
             if let Some(display) = payload.get("display_content") {
                 entry["display_content"] = display.clone();
             }
@@ -758,11 +761,22 @@ async fn chat_for(
     out["has_more"] = (!back && more).into();
     out["queued"] = Value::Array(messages::queued_in(&c, &id, &q.thread, viewer)?);
     out["background"] = Value::Array(fleet::background::going(&c, &id, &q.thread, viewer)?);
-    out["supplement_task"] = json!(if room {
+    let target = if room {
         rooms::supplement_target(&c, &id, viewer)?
     } else {
         messages::supplement_target(&c, &id, &q.thread, viewer)?
-    });
+    };
+    // The running engine, not the selected vendor or a locally installed CLI,
+    // knows whether it can checkpoint. Read just its first output by task cursor.
+    let step_follow_up = match target.as_deref().filter(|_| !room) {
+        Some(task) => c.prepare_cached(
+            "SELECT json_extract(data,'$.step_follow_up') IS 1 AND (json_extract(data,'$.subtype') IS 'init' OR json_extract(data,'$.type') IS 'thread.started')
+             FROM events WHERE task_id=?1 AND kind='output' ORDER BY id LIMIT 1"
+        )?.query_row([task], |row|row.get::<_,bool>(0)).optional()?.unwrap_or(false),
+        None => false,
+    };
+    out["follow_up"] = step_follow_up.into();
+    out["supplement_task"] = json!(target);
     Ok(Json(out))
 }
 
@@ -789,6 +803,9 @@ pub struct BotMessage {
     queue: bool,
     #[serde(default)]
     supplement: Option<String>,
+    /// A non-interrupting follow-up is scoped to the turn visible at send time.
+    #[serde(default)]
+    expected_task: Option<String>,
     /// Per-turn execution mode: `"execute"` (default) or `"plan"` (read-only planning).
     #[serde(default)]
     pub mode: Option<String>,

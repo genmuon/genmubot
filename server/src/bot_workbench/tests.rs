@@ -466,6 +466,7 @@ fn request(id: &str) -> BotMessage {
         retry_of: None,
         queue: false,
         supplement: None,
+        expected_task: None,
         mode: None,
     }
 }
@@ -504,6 +505,7 @@ async fn attachments_bind_retry_and_stay_in_the_working_directory() {
         retry_of: None,
         queue: false,
         supplement: None,
+        expected_task: None,
         mode: None,
     };
     let first = send(
@@ -1050,6 +1052,304 @@ async fn deferred_text_can_be_changed_or_withdrawn_until_the_worker_claims_it() 
 }
 
 #[tokio::test]
+async fn checkpoint_preserves_stop_and_restart_semantics() {
+    for stop in [false, true] {
+        let (a, _d) = fixture();
+        let _busy = hold_busy(&a);
+        let mut ids = vec![];
+        for key in ["first", "second", "third"] {
+            let sent = send(State(a.clone()), Path("b".into()), Json(request(key)))
+                .await
+                .unwrap();
+            ids.push(sent["task"]["id"].as_str().unwrap().to_owned());
+        }
+        let offer = follow_up_at_checkpoint(&a, "b", "busy", &Value::Null).unwrap();
+        assert_eq!(
+            offer["text"],
+            "message first\n\nmessage second\n\nmessage third"
+        );
+        assert_eq!(offer["receipt"], ids[0]);
+        let waiting = messages::queued_in(&a.db(), "b", "", None).unwrap();
+        assert_eq!(waiting.len(), 3);
+        assert!(waiting.iter().all(|m| m["receiving"] == true));
+        if stop {
+            let _ = crate::stop(State(a.clone()), Path("busy".into()), HeaderMap::new())
+                .await
+                .unwrap();
+        }
+        a.stops.lock().unwrap().clear();
+        let c = a.db();
+        init_db(&c).unwrap();
+        for id in &ids {
+            assert_eq!(task(&c, id).unwrap()["status"], "queued");
+        }
+        let next = execution::next_run(&a, &c, "b").unwrap();
+        assert!(next.is_none());
+        let held = messages::queued_in(&c, "b", "", None).unwrap();
+        assert_eq!(held.len(), 3);
+        assert!(held.iter().all(|m| m["held"] == true));
+    }
+}
+
+#[tokio::test]
+async fn late_card_or_different_author_prevents_checkpoint_takeover() {
+    let (a, _d) = fixture();
+    let _busy = hold_busy(&a);
+    let sent = send(State(a.clone()), Path("b".into()), Json(request("extra")))
+        .await
+        .unwrap();
+    let id = sent["task"]["id"].as_str().unwrap();
+    a.db()
+        .execute(
+            "UPDATE bot_messages SET author='different' WHERE task_id=?1",
+            [id],
+        )
+        .unwrap();
+    assert!(follow_up_at_checkpoint(&a, "b", "busy", &Value::Null)
+        .unwrap()
+        .is_null());
+    a.db()
+        .execute("UPDATE bot_messages SET author=NULL WHERE task_id=?1", [id])
+        .unwrap();
+    a.db().execute(
+        "INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,expires_at)
+         VALUES('card','b','busy','permission','{}','h','pending',?1)",
+        [approvals::now()+600]
+    ).unwrap();
+    assert!(follow_up_at_checkpoint(&a, "b", "busy", &Value::Null)
+        .unwrap()
+        .is_null());
+    assert_eq!(
+        messages::queued_in(&a.db(), "b", "", None).unwrap()[0]["task"],
+        id
+    );
+}
+
+#[tokio::test]
+async fn chat_only_reports_step_follow_up_for_an_engine_that_offered_it() {
+    for supported in [false, true] {
+        let (a, _d) = fixture();
+        let _busy = hold_busy(&a);
+        let mut init = json!({"type":"system","subtype":"init"});
+        if supported {
+            init["step_follow_up"] = true.into();
+        }
+        event(&a.db(), "busy", "output", init).unwrap();
+        let history = chat(
+            State(a.clone()),
+            Path("b".into()),
+            Query(ChatQuery::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(history["follow_up"], supported);
+        assert_eq!(history["supplement_task"], "busy");
+    }
+}
+
+#[tokio::test]
+async fn live_input_waits_without_occupying_tools_and_a_decline_preserves_one_editable_message() {
+    use crate::tool_proxy::{ToolLease, TurnInput};
+    use std::time::Duration;
+    use tokio::time::timeout;
+    let (a, _d) = fixture();
+    let busy = hold_busy(&a);
+    let exec = crate::bot_tools::executor(
+        a.clone(),
+        "b".into(),
+        "busy".into(),
+        crate::runner::Access::Workspace,
+        None,
+        false,
+        None,
+    );
+    let lease = ToolLease::start(json!([]), exec, None).await.unwrap();
+    let mut live = TurnInput::new(Some(lease.config().clone()));
+    let input = {
+        let read = live.next();
+        tokio::pin!(read);
+        assert!(timeout(Duration::from_millis(20), &mut read).await.is_err());
+        assert_eq!(
+            timeout(Duration::from_secs(2), lease.config().list())
+                .await
+                .unwrap()
+                .unwrap(),
+            json!([])
+        );
+        let _ = a.sync.follow_ups.send("different".into());
+        assert!(timeout(Duration::from_millis(20), &mut read).await.is_err());
+        let _ = send(
+            State(a.clone()),
+            Path("b".into()),
+            Json(request("edit-while-running")),
+        )
+        .await
+        .unwrap();
+        timeout(Duration::from_secs(2), &mut read).await.unwrap()
+    };
+    assert_eq!(input.text, "message edit-while-running");
+    let queue = || messages::queued_in(&a.db(), "b", "", None).unwrap();
+    assert_eq!(queue()[0]["receiving"], true);
+    live.finish(false).await;
+    let q = queue();
+    assert_eq!(q.len(), 1);
+    assert_eq!(q[0]["task"], input.receipt);
+    assert!(q[0]["receiving"].is_null() && q[0]["held"].is_null() && q[0]["follow_up"].is_null());
+    assert!(!*busy.borrow());
+    assert!(follow_up_at_checkpoint(&a, "b", "busy", &Value::Null)
+        .unwrap()
+        .is_null());
+}
+
+#[tokio::test]
+async fn checkpoint_takes_one_follow_up_without_interrupting_or_claiming_the_explicit_queue() {
+    let (a, _d) = fixture();
+    let busy = hold_busy(&a);
+    let stopped = busy.subscribe();
+    let post = |id: &str, queue: bool| {
+        let mut msg = request(id);
+        msg.queue = queue;
+        send(State(a.clone()), Path("b".into()), Json(msg))
+    };
+    let checkpoint =
+        |id: &str, receipt: &Value| follow_up_at_checkpoint(&a, "b", id, receipt).unwrap();
+    let later = post("later", true).await.unwrap();
+    assert!(checkpoint("busy", &Value::Null).is_null());
+    let sent = post("extra", false).await.unwrap();
+    let id = sent["task"]["id"].as_str().unwrap();
+    assert!(checkpoint("other", &Value::Null).is_null());
+    let offered = checkpoint("busy", &Value::Null);
+    assert_eq!(offered["text"], "message extra");
+    assert!(checkpoint("busy", &Value::Null).is_null());
+    let ack = json!({"received":offered["receipt"]});
+    assert_eq!(checkpoint("other", &ack), false);
+    assert_eq!(checkpoint("busy", &ack), true);
+    assert_eq!(checkpoint("busy", &ack), true);
+    assert!(checkpoint("busy", &Value::Null).is_null());
+    assert!(!*stopped.borrow());
+    assert_eq!(post("extra", false).await.unwrap()["task"]["id"], id);
+    let history = chat(
+        State(a.clone()),
+        Path("b".into()),
+        Query(ChatQuery::default()),
+    )
+    .await
+    .unwrap();
+    assert!(history["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry["task_id"] == id
+            && entry["kind"] == "user_message"
+            && entry["follow_up_to"] == "busy"));
+    let c = a.db();
+    let queue = messages::queued_in(&c, "b", "", None).unwrap();
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0]["task"], later["task"]["id"]);
+    assert_eq!(task(&c, id).unwrap()["status"], "completed");
+    assert_eq!(c.query_row("SELECT count(*) FROM bot_chat_entries WHERE task_id=?1 AND kind='user_message' AND content='message extra'", [id], |r| r.get::<_,i64>(0)).unwrap(), 1);
+    assert_eq!(task(&c, "busy").unwrap()["status"], "running");
+}
+
+#[tokio::test]
+async fn a_follow_up_never_interrupts_a_command_and_its_receipt_survives_the_turn() {
+    let (a, _d) = fixture();
+    let busy = hold_busy(&a);
+    let stopped = busy.subscribe();
+    let post = || send(State(a.clone()), Path("b".into()), Json(request("extra")));
+    let sent = post().await.unwrap();
+    let id = sent["task"]["id"].as_str().unwrap();
+    assert!(!*stopped.borrow());
+    {
+        let c = a.db();
+        assert_eq!(task(&c, "busy").unwrap()["status"], "running");
+        assert_eq!(
+            messages::queued_in(&c, "b", "", None).unwrap()[0]["task"],
+            id
+        );
+        c.execute("UPDATE tasks SET status='completed' WHERE id='busy'", [])
+            .unwrap();
+    }
+    assert_eq!(post().await.unwrap()["task"]["id"], id);
+    assert_eq!(
+        messages::queued_in(&a.db(), "b", "", None).unwrap().len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn promoting_a_queued_message_is_atomic_and_preserves_the_receipt_and_files() {
+    let (a, _d) = fixture();
+    let busy = hold_busy(&a);
+    let stopped = busy.subscribe();
+    let file = upload(&a, "brief.txt", "notes").await;
+    let post = || {
+        let mut msg = request("later");
+        msg.queue = true;
+        msg.attachment_ids = vec![file.clone()];
+        send(State(a.clone()), Path("b".into()), Json(msg))
+    };
+    let sent = post().await.unwrap();
+    let id = sent["task"]["id"].as_str().unwrap();
+    let promote = |target: &str, text: &str| {
+        edit_queued(
+            State(a.clone()),
+            Path(("b".into(), id.into())),
+            Query(serde_json::from_value(json!({})).unwrap()),
+            HeaderMap::new(),
+            Ok(Json(
+                serde_json::from_value(json!({
+                    "expected":text, "content":text, "supplement":target
+                }))
+                .unwrap(),
+            )),
+        )
+    };
+    for (target, text) in [("old", "message later"), ("busy", "stale")] {
+        assert_eq!(
+            promote(target, text).await.unwrap_err().0,
+            StatusCode::CONFLICT
+        );
+    }
+    a.db()
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_stop BEFORE UPDATE OF status ON tasks
+        WHEN OLD.id='busy' BEGIN SELECT RAISE(ABORT,'fail stop'); END;",
+        )
+        .unwrap();
+    assert!(promote("busy", "message later").await.is_err());
+    assert!(!*stopped.borrow());
+    assert_eq!(
+        messages::queued_in(&a.db(), "b", "", None).unwrap()[0]["task"],
+        id
+    );
+    a.db().execute_batch("DROP TRIGGER fail_stop").unwrap();
+    let promoted = promote("busy", "message later").await.unwrap();
+    assert_eq!(promoted["task"], id);
+    assert!(*stopped.borrow());
+    assert!(messages::queued_in(&a.db(), "b", "", None)
+        .unwrap()
+        .is_empty());
+    assert_eq!(post().await.unwrap()["task"]["id"], id);
+    let c = a.db();
+    let tx = c.unchecked_transaction().unwrap();
+    freeze_queued_prompt(&tx, id).unwrap();
+    tx.commit().unwrap();
+    let prompt: String = c
+        .query_row(
+            "SELECT prompt FROM task_execution_prompts WHERE task_id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(prompt.contains("中断前在做：busy") && prompt.contains("message later"));
+    assert_eq!(
+        attachments::for_tasks(&c, &[id]).unwrap()[id][0]["id"],
+        file
+    );
+}
+
+#[tokio::test]
 async fn immediate_supplement_requires_that_the_visible_task_is_still_running() {
     let (a, _d) = fixture();
     let busy = hold_busy(&a);
@@ -1066,11 +1366,13 @@ async fn immediate_supplement_requires_that_the_visible_task_is_still_running() 
     assert!(*watched.borrow_and_update());
 }
 #[tokio::test]
-async fn a_message_takes_over_from_the_run_but_not_from_a_routine() {
+async fn only_an_explicit_interruption_takes_over_from_the_run() {
     let (a, _d) = fixture();
     let busy = hold_busy(&a);
     let mut stopped = busy.subscribe();
-    let sent = send(State(a.clone()), Path("b".into()), Json(request("one")))
+    let mut msg = request("one");
+    msg.supplement = Some("busy".into());
+    let sent = send(State(a.clone()), Path("b".into()), Json(msg))
         .await
         .unwrap();
     assert!(*stopped.borrow_and_update());

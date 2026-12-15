@@ -7,6 +7,34 @@ use std::{
     time::Instant,
 };
 
+/// Insert only at a complete, saved tool boundary. Keep a failed or edited
+/// offer on the ordinary queue, and never expose the receipt to the model.
+pub(crate) async fn follow_up<T>(
+    proxy: Option<&crate::tool_proxy::ProxyConfig>,
+    history: &mut Vec<T>,
+    user: impl FnOnce(String) -> T,
+    save: impl Fn(&[T]) -> Result<(), String>,
+) -> Result<bool, String> {
+    let Some(proxy) = proxy else { return Ok(false) };
+    let Some(input) = proxy.follow_up(false).await else {
+        return Ok(false);
+    };
+    history.push(user(input.text));
+    if save(history).is_err() {
+        history.pop();
+        let _ = proxy.acknowledge(&input.receipt, false).await;
+        return Ok(false);
+    }
+    // A lost reply can follow a successful commit. Only an explicit rejection
+    // can undo an input already saved in the native conversation.
+    if proxy.acknowledge(&input.receipt, true).await == Some(false) {
+        history.pop();
+        save(history)?;
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 const CHANGE: &str = "No progress: identical operations keep returning the same observation. Change the approach and revise any active task plan. If blocked, describe the blocker. Do not repeat a write.";
 pub(crate) const STOP: &str = "No progress after repeated identical tool results. Stopped to avoid more calls. Check the last result before continuing.";
 const REVISE: &str = "A tool failed. Check what actually completed, revise any active task plan, and use a different approach if necessary. Verify uncertain writes before retrying.";
@@ -157,6 +185,49 @@ pub(crate) fn observation(summary: &mut String, text: &str) {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[tokio::test]
+    async fn only_an_explicit_rejection_can_undo_an_already_saved_follow_up() {
+        use crate::tool_proxy::{ToolLease, CHECKPOINT};
+        for (ack, accepted) in [
+            (json!(false), false),
+            (json!(true), true),
+            (Value::Null, true),
+        ] {
+            let lease = ToolLease::start(
+                json!([]),
+                std::sync::Arc::new(move |name, body| {
+                    assert_eq!(name, CHECKPOINT);
+                    let response = if body["wait"] == false {
+                        json!({"receipt":"input","text":"extra"})
+                    } else {
+                        assert_eq!(body["received"], "input");
+                        ack.clone()
+                    };
+                    Box::pin(async move { Ok(response) })
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+            let mut history = vec![String::from("initial")];
+            let saved = std::cell::RefCell::new(Vec::new());
+            let included = follow_up(
+                Some(lease.config()),
+                &mut history,
+                |text| text,
+                |next| {
+                    *saved.borrow_mut() = next.to_vec();
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(included, accepted);
+            assert_eq!(history.len(), 1 + usize::from(accepted));
+            assert_eq!(history, saved.into_inner());
+        }
+    }
 
     proptest! {
         #[test]

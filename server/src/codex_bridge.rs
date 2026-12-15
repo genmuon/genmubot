@@ -178,6 +178,7 @@ struct Bridge {
     next_id: u64,
     turn_acked: bool,
     active_turn_id: Option<String>,
+    steer_id: Option<u64>,
 }
 #[derive(Default, Debug)]
 struct Step {
@@ -247,6 +248,7 @@ impl Bridge {
             next_id: 5,
             turn_acked: false,
             active_turn_id: None,
+            steer_id: None,
         }
     }
     fn new_warm(ask: &Ask, cwd: &std::path::Path) -> Self {
@@ -263,6 +265,7 @@ impl Bridge {
         self.ids.turn = None;
         self.turn_acked = false;
         self.active_turn_id = None;
+        self.steer_id = None;
     }
     fn alloc_id(&mut self, fallback: u64) -> u64 {
         if self.monotonic {
@@ -420,9 +423,42 @@ impl Bridge {
         self.ids.turn = Some(id);
         self.turn_acked = false;
         self.active_turn_id = None;
-        step.print
-            .push(json!({"type":"thread.started","thread_id":thread}));
+        let mut started = json!({"type":"thread.started","thread_id":thread});
+        if self.lease.is_some() {
+            started["step_follow_up"] = true.into();
+        }
+        step.print.push(started);
         step.send.push(json!({"id":id,"method":"turn/start","params":{"threadId":thread,"input":[{"type":"text","text":self.prompt}]}}));
+    }
+    fn steering_ready(&self) -> bool {
+        self.id.is_some() && self.active_turn_id.is_some() && self.steer_id.is_none()
+    }
+    fn steer(&mut self, text: String) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.steer_id = Some(id);
+        json!({"id":id,"method":"turn/steer","params":{
+            "threadId":self.id, "expectedTurnId":self.active_turn_id,
+            "input":[{"type":"text","text":text}]
+        }})
+    }
+    async fn live_step(
+        &mut self,
+        message: &Value,
+        inputs: &mut crate::tool_proxy::TurnInput,
+    ) -> Step {
+        if message.get("method").is_none() && self.steer_id.is_some_and(|id| message["id"] == id) {
+            self.steer_id = None;
+            // An unsupported method or a turn that just ended leaves the
+            // follow-up on the queue. It does not fail the original task.
+            if message.get("error").is_some() {
+                inputs.finish(false).await;
+            } else if self.active_turn_id.as_deref() == message["result"]["turnId"].as_str() {
+                inputs.finish(true).await;
+            }
+            return Step::default();
+        }
+        self.step(message)
     }
     fn failed(step: &mut Step, message: &Value) {
         step.print
@@ -782,19 +818,32 @@ pub async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut input = child.stdin.take().ok_or("No app server stdin")?;
     let mut lines = BufReader::new(child.stdout.take().ok_or("No app server stdout")?).lines();
     let mut out = std::io::stdout();
+    let mut inputs = crate::tool_proxy::TurnInput::new(
+        bridge
+            .lease
+            .as_deref()
+            .and_then(|path| crate::tool_proxy::ProxyConfig::from_lease(path).ok()),
+    );
     let mut pending = vec![bridge.hello()];
     loop {
         for message in pending.drain(..) {
             input.write_all(format!("{message}\n").as_bytes()).await?;
         }
         input.flush().await?;
-        let Some(line) = lines.next_line().await? else {
+        let next = tokio::select! {
+            line = lines.next_line() => line?,
+            input = inputs.next(), if bridge.steering_ready() => {
+                pending.push(bridge.steer(input.text));
+                continue;
+            }
+        };
+        let Some(line) = next else {
             return Err("Codex app server closed before the turn ended".into());
         };
         let Ok(message) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        let step = bridge.step(&message);
+        let step = bridge.live_step(&message, &mut inputs).await;
         for line in &step.print {
             writeln!(out, "{line}")?;
         }
@@ -1170,6 +1219,9 @@ impl WarmCodex {
         let _stdout_detach = StdoutDetach(self.stdout_state.clone());
 
         self.bridge.reset_turn(prompt);
+        let mut inputs = crate::tool_proxy::TurnInput::new(
+            crate::tool_proxy::ProxyConfig::from_lease(self.lease.lease_path()).ok(),
+        );
         let _turn_guard = self.lease.arm(tools, execute, stop.clone());
         let (err_tx, mut err_rx) = tokio::sync::mpsc::channel(STDERR_CHANNEL_CAPACITY);
         *self.stderr_sink.lock().unwrap() = Some(err_tx);
@@ -1201,7 +1253,7 @@ impl WarmCodex {
             vec![self.bridge.hello()]
         };
 
-        loop {
+        'send: loop {
             for message in pending.drain(..) {
                 cancellable_io(
                     self.stdin.write_all(format!("{message}\n").as_bytes()),
@@ -1238,6 +1290,10 @@ impl WarmCodex {
                             Err(e) => return Err(e),
                         }
                     }
+                    input = inputs.next(), if self.bridge.steering_ready() => {
+                        pending.push(self.bridge.steer(input.text));
+                        continue 'send;
+                    }
                     next = stdout_rx.recv() => {
                         match next {
                             Some(Ok(Some(line))) => break line,
@@ -1254,7 +1310,7 @@ impl WarmCodex {
             let Ok(message) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
-            let step = self.bridge.step(&message);
+            let step = self.bridge.live_step(&message, &mut inputs).await;
             if !self.initialized
                 && self.bridge.id.is_some()
                 && self.bridge.mcp_check.is_none()
@@ -1859,6 +1915,56 @@ mod tests {
             last.print[0]["message"],
             "unexpected status 401 Unauthorized"
         );
+    }
+
+    #[tokio::test]
+    async fn steering_is_bound_to_one_active_turn_and_requires_an_exact_receipt() {
+        for result in [
+            json!({"result":{"turnId":"active"}}),
+            json!({"error":{"message":"turn finished"}}),
+            json!({"result":{"turnId":"other"}}),
+        ] {
+            let (lease, mut calls) = crate::tool_proxy::tests::live_input().await;
+            let mut updates = crate::tool_proxy::TurnInput::new(Some(lease.config().clone()));
+            let ask = parse(&args(&["exec", "--", "first"])).unwrap();
+            let mut bridge = Bridge::new_warm(&ask, std::path::Path::new("/p"));
+            bridge.id = Some("thread".to_owned());
+            let mut start = Step::default();
+            bridge.start_turn(&mut start, &json!("thread"));
+            assert!(!bridge.steering_ready());
+            bridge.step(&json!({"id":start.send[0]["id"],"result":{"turn":{"id":"active"}}}));
+            assert!(bridge.steering_ready());
+            let input = tokio::time::timeout(std::time::Duration::from_secs(3), updates.next())
+                .await
+                .unwrap();
+            assert_eq!(calls.try_recv().unwrap(), json!({"wait":true}));
+            let steer = bridge.steer(input.text);
+            assert!(!bridge.steering_ready());
+            assert_eq!(steer["method"], "turn/steer");
+            assert_eq!(
+                steer["params"],
+                json!({"threadId":"thread","expectedTurnId":"active","input":[{"type":"text","text":"second"}]})
+            );
+            let mut answer = result.clone();
+            answer["id"] = steer["id"].clone();
+            let step = bridge.live_step(&answer, &mut updates).await;
+            assert!(step.done.is_none() && step.print.is_empty() && step.send.is_empty());
+            if result["result"]["turnId"] == "other" {
+                assert!(updates.pending().is_some() && calls.try_recv().is_err());
+            } else {
+                let key = if result.get("error").is_some() {
+                    "declined"
+                } else {
+                    "received"
+                };
+                assert_eq!(calls.try_recv().unwrap(), json!({(key):input.receipt}));
+                assert!(updates.pending().is_none());
+            }
+            bridge.reset_turn("new");
+            assert!(!bridge.steering_ready());
+            bridge.live_step(&answer, &mut updates).await;
+            assert!(calls.try_recv().is_err());
+        }
     }
 
     #[test]

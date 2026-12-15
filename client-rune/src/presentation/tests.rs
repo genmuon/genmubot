@@ -1502,6 +1502,43 @@ fn bubbles(entries: &[Value], active: &[&str]) -> Vec<Value> {
     reply_bubbles(rows, &thinking, &models)
 }
 
+#[test]
+fn acknowledged_follow_ups_keep_the_single_live_reply_below_the_new_instructions() {
+    let follow_up = |id: i64, text: &str| {
+        let mut update = prompt(id, &format!("q-{id}"), text);
+        update["continuation_reason"] = "follow_up".into();
+        update["follow_up_to"] = "t".into();
+        update
+    };
+    let mut entries = vec![
+        prompt(1, "t", "first"),
+        assistant(2, "t", "before"),
+        follow_up(3, "extra"),
+        event(4, "q-3", "completed", json!({"follow_up":"t"})),
+        follow_up(5, "also"),
+        event(6, "q-5", "completed", json!({"follow_up":"t"})),
+    ];
+    for live in [true, false] {
+        if !live {
+            entries.extend([
+                assistant(7, "t", "after"),
+                event(8, "t", "completed", json!({})),
+            ]);
+        }
+        let rows = bubbles(&entries, if live { &["t"] } else { &[] });
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert_eq!(rows[0]["text"], "first");
+        assert_eq!(rows[1]["text"], "extra");
+        assert_eq!(rows[2]["text"], "also");
+        assert_eq!(rows[3]["id"], "reply:t:0");
+        assert_eq!(rows[3]["streaming"], live);
+        assert!(rows[3].to_string().contains("before"));
+        if !live {
+            assert!(rows[3].to_string().contains("after"));
+        }
+    }
+}
+
 fn prompt(id: i64, task: &str, text: &str) -> Value {
     json!({"id":id,"task_id":task,"kind":"user_message","origin":"user","content":text})
 }

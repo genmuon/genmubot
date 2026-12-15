@@ -257,6 +257,7 @@ fn plan(
         "SELECT t.id, e.id IS NOT NULL AS ephemeral, m.continuation IS 'native' AS native,
                 m.origin IS 'compact' AND t.status='completed' AS compacted, t.status IN ('failed','completed') AS needs_checkpoint,
                 t.status='interrupted' AND json_extract(m.payload,'$.retried') IS NOT 1 AS interrupted,
+                m.continuation_reason IS 'follow_up' AS follow_up,
                 {} OR CASE WHEN m.continuation='handoff' THEN
                     EXISTS(SELECT 1 FROM json_each(m.payload,'$.handed_off') j WHERE {})
                 ELSE 0 END AS deleted
@@ -285,6 +286,11 @@ fn plan(
         if row.get::<_, bool>("deleted")? {
             resume_id = None;
             break;
+        }
+        // A follow-up lives in its parent's native history. Respect deletion
+        // above, but do not look for a separate session or count it as a run.
+        if row.get::<_, bool>("follow_up")? {
+            continue;
         }
         let native = row.get::<_, bool>("native")?;
         if resume_id.is_some() {

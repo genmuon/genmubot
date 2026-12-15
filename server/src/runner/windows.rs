@@ -100,8 +100,14 @@ pub async fn native_bridge(
     args: &[String],
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut stdin = await_launch().await?;
+    let streaming = provider == "claude"
+        && args
+            .windows(2)
+            .any(|pair| pair[0] == "--input-format" && pair[1] == "stream-json");
     let mut prompt = Vec::new();
-    stdin.read_to_end(&mut prompt).await?;
+    if !streaming {
+        stdin.read_to_end(&mut prompt).await?;
+    }
     let executable = match provider {
         "opencode" => crate::readiness::windows_opencode(),
         "claude" => crate::readiness::windows_claude(),
@@ -119,7 +125,9 @@ pub async fn native_bridge(
     let mut child = command
         .args(args)
         .creation_flags(CREATE_NO_WINDOW)
-        .stdin(if reads_prompt {
+        .stdin(if streaming {
+            Stdio::from(stdin.into_std().await)
+        } else if reads_prompt {
             Stdio::piped()
         } else {
             Stdio::null()
@@ -128,7 +136,7 @@ pub async fn native_bridge(
         .stderr(Stdio::inherit())
         .kill_on_drop(true)
         .spawn()?;
-    if reads_prompt {
+    if reads_prompt && !streaming {
         let mut input = child.stdin.take().ok_or("Missing CLI stdin")?;
         input.write_all(&prompt).await?;
     }
