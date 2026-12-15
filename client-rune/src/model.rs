@@ -593,6 +593,7 @@ pub(crate) const LONG_MESSAGE_FILE: &str = "message.txt";
 pub enum SendOrigin {
     Composer,
     QueuedComposer,
+    FollowUpComposer(String),
     SupplementComposer(String),
     Widget,
 }
@@ -602,6 +603,10 @@ pub(crate) struct QueuedMessage {
     pub task: String,
     pub text: String,
     pub has_attachments: bool,
+    #[serde(default)]
+    pub follow_up: Option<String>,
+    #[serde(default)]
+    pub receiving: bool,
     #[serde(default)]
     pub held: bool,
 }
@@ -861,6 +866,7 @@ pub enum Action {
         expected: String,
     },
     PromoteQueued {
+        target: String,
         scope: crate::composition::Scope,
         task: String,
         expected: String,
@@ -1345,6 +1351,7 @@ pub struct State {
     pub snapshot_scope: Option<genmubot_client_core::PreferenceScope>,
     pub groups: Vec<Value>,
     pub islands: Vec<Value>,
+    pub(crate) popouts: crate::view::popout::Cards,
     pub(crate) island_dock: crate::view::island_dock::DockState,
     pub(crate) widgets: crate::view::widget::Widgets,
     pub messages: Vec<Value>,
@@ -1352,6 +1359,9 @@ pub struct State {
     pub(crate) queued_messages: Option<Vec<QueuedMessage>>,
     pub(crate) queue_editor: Option<QueueEditor>,
     pub(crate) supplement_task: Option<String>,
+    /// Whether the live turn supports a checkpoint. Older hosts omit this field
+    /// and only have explicit queueing and interruption.
+    pub(crate) follow_up: Option<bool>,
     pub(crate) background: Vec<BackgroundRun>,
     pub(crate) chat_view: u64,
     pub(crate) chat_loading: bool,
@@ -1389,7 +1399,7 @@ pub struct State {
     pub composer_height: Option<f32>,
     pub(crate) composer_drag_height: Option<f32>,
     pub(crate) composer_drag_scroll: crate::view::composer_drag_scroll::DragScrollState,
-    /// A manual adjustment sets the exact height until the next edit, then becomes a minimum.
+    /// A manual adjustment holds the exact height until the next edit or chat change.
     pub(crate) composer_hold_height: bool,
     /// The width the one-line composer gave its words in each shape it has had (with the Input
     /// options key or not, times with words or not), and the composer's width then; past it the
@@ -1486,7 +1496,7 @@ pub struct State {
     pub tab_hover: Option<(String, String)>,
     /// An icon key's name, said at the finger that rested on it: the words, where in window
     /// points, and until when (`view::key_name`). A phone has no hover to read it from.
-    pub(crate) key_name: Option<(String, [f32; 2], std::time::Instant)>,
+    pub(crate) key_name: Option<(String, [f32; 2], std::time::Instant, Option<String>)>,
     pub(crate) message_menu: Option<MessageMenu>,
     pub panel_data: Value,
     pub panel_cache: PanelCache,
@@ -1682,6 +1692,7 @@ impl Default for State {
             snapshot_scope: None,
             groups: vec![],
             islands: vec![],
+            popouts: Default::default(),
             island_dock: Default::default(),
             widgets: Default::default(),
             messages: vec![],
@@ -1689,6 +1700,7 @@ impl Default for State {
             queued_messages: None,
             queue_editor: None,
             supplement_task: None,
+            follow_up: None,
             background: Vec::new(),
             chat_view: 0,
             chat_loading: false,
@@ -1969,6 +1981,7 @@ impl State {
         self.queued_messages = None;
         self.queue_editor = None;
         self.supplement_task = None;
+        self.follow_up = None;
         self.background.clear();
     }
     pub(crate) fn begin_chat_view(&mut self) -> u64 {
@@ -1977,9 +1990,7 @@ impl State {
         self.edits.retain(|key, _| !key.starts_with("checklist-"));
         self.chat_view = self.chat_view.wrapping_add(1);
         self.reset_chat_read();
-        if !self.composer.text.is_empty() {
-            self.composer_hold_height = false;
-        }
+        self.composer_hold_height = false;
         self.chat_view
     }
 
@@ -2285,8 +2296,36 @@ impl State {
             !runners.is_empty() && runners.iter().all(|runner| runner["enabled"] == false)
         })
     }
+    pub(crate) fn follow_up_target(&self) -> Option<&str> {
+        let task = self.supplement_task.as_deref()?;
+        if self.follow_up != Some(true)
+            || !self.selected_attachments().is_empty()
+            || !self.selected_repositories().is_empty()
+            || crate::composition::too_long(&self.composer.text)
+            || self.selected_references() != crate::composition::References::default()
+        {
+            return None;
+        }
+        Some(task)
+    }
+
     pub fn queue_send(&mut self) {
-        self.send_with(SendOrigin::Composer);
+        let origin = if self.running
+            && self.queued_messages.is_some()
+            && self.supplement_task.is_some()
+            && !self.is_room_selected()
+            && !self.composer.text.trim().eq_ignore_ascii_case("/compact")
+        {
+            // Older hosts interpret an ordinary send as Stop. Ask explicitly
+            // for their queue; never turn an answer to a card into a follow-up.
+            match self.follow_up_target() {
+                Some(task) => SendOrigin::FollowUpComposer(task.to_owned()),
+                None => SendOrigin::QueuedComposer,
+            }
+        } else {
+            SendOrigin::Composer
+        };
+        self.send_with(origin);
     }
     pub(crate) fn send_with(&mut self, origin: SendOrigin) {
         if origin != SendOrigin::Widget && crate::composition::capture_vault_draft(self) {

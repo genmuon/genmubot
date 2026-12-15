@@ -844,7 +844,42 @@ impl Usage {
         self.report_with_prices(days, after)
             .map(|(report, _)| report)
     }
-    /// `days` counts back from the start of today on this computer; 0 means everything.
+    /// Estimate a single reported model call with the same catalog and token
+    /// accounting as the usage report. Traces never add rows to that ledger.
+    pub(crate) fn trace_estimator(&self) -> impl FnMut(&Value, &Value) -> Option<Value> + '_ {
+        let mut prices = None;
+        move |launch, usage| {
+            let (input, cached, write, output) = parse_run_tokens("result", "", usage)?;
+            let mut tally = Tally {
+                requests: 1,
+                input,
+                cached,
+                write,
+                output,
+                cost: None,
+            };
+            if let Some(model) = launch["model"].as_str().filter(|model| !model.is_empty()) {
+                let table = prices.get_or_insert_with(|| {
+                    Connection::open_with_flags(
+                        &self.path,
+                        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                    )
+                    .map(|c| load_prices(&c))
+                    .unwrap_or_default()
+                });
+                tally.cost = cost_for_vendor(
+                    table,
+                    &tally,
+                    model,
+                    launch["speed"].as_str().unwrap_or_default(),
+                    launch["vendor"].as_str(),
+                );
+            }
+            Some(tally.json(false))
+        }
+    }
+
+    /// `days` counts back from the start of today on this computer. Zero means everything.
     fn report_with_prices(
         &self,
         days: u32,

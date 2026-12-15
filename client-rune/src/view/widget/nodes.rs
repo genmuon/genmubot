@@ -1148,7 +1148,7 @@ fn select(cx: &Cx, node: &Value, key: &str) -> El {
     let open = super::super::select_open(cx.s, &mine);
     row().w_full().child(super::super::select_field(
         cx.k,
-        &format!("{key}-trigger"),
+        &format!("{mine}-trigger"),
         &shown,
         &shown,
         open,
@@ -1163,10 +1163,12 @@ pub(in crate::view) fn overlays(s: &State, k: &Kit) -> Vec<El> {
 }
 
 pub(in crate::view) fn overlays_for(s: &State, k: &Kit, owner: Option<&str>) -> Vec<El> {
-    let Some((id, key)) = s
-        .edits
-        .get(super::super::SELECT_OPEN)
-        .and_then(|e| e.text.strip_prefix(SELECT_PREFIX))
+    let Some(open) = s.edits.get(super::super::SELECT_OPEN) else {
+        return Vec::new();
+    };
+    let Some((id, key)) = open
+        .text
+        .strip_prefix(SELECT_PREFIX)
         .and_then(|rest| rest.split_once('\n'))
     else {
         return Vec::new();
@@ -1200,7 +1202,7 @@ pub(in crate::view) fn overlays_for(s: &State, k: &Kit, owner: Option<&str>) -> 
     super::super::select_menu(
         s,
         k,
-        key,
+        &open.text,
         shown,
         &labels,
         current_index,
@@ -2468,37 +2470,61 @@ mod tests {
         let mut s = State {
             ready: true,
             fixture: true,
-            islands: vec![json!({"id":"w", "name":"Select Test", "version":"v1"})],
+            islands: vec![
+                json!({"id":"w", "name":"Left", "version":"v1"}),
+                json!({"id":"v", "name":"Right", "version":"v1"}),
+            ],
             ..State::default()
         };
         super::fixture_load(&mut s, "w", code, json!({}));
+        super::fixture_load(&mut s, "v", code, json!({}));
         let mut rt = rune::Runtime::new(
             s,
             |s, _| {
                 let k = crate::theme::kit(false);
                 el().w_full()
                     .h_full()
-                    .child(super::body(s, &k, "w"))
+                    .child(
+                        row()
+                            .w_full()
+                            .child(el().w(320.).child(super::body(s, &k, "w")))
+                            .child(el().w(320.).child(super::body(s, &k, "v"))),
+                    )
                     .children(overlays(s, &k))
             },
-            (320.0, 320.0),
+            (640.0, 320.0),
             rune::Env::new(false, 1.0),
         );
-        rt.frame(0.0);
-        rt.settle_all();
-        rt.frame(0.0);
-        let (x, y) = rt.find("widget-select-r-trigger").unwrap();
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(0.0);
-        rt.settle_all();
-        rt.frame(0.0);
-        // Pick the second option even though both options share the label "Same Label".
-        let (ox, oy) = rt.find("option1").unwrap();
-        rt.pointer_down(ox, oy);
-        rt.pointer_up(ox, oy);
-        rt.frame(0.0);
-        assert_eq!(rt.state.widgets.live["w"].kept, json!({"picked": "second"}));
+        // Both widgets have the same select at the same path in their trees.
+        for (id, left) in [("v", 320.), ("w", 0.)] {
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            let [x, y, w, h] = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.role == "combobox" && (left..left + 320.).contains(&e.rect[0]))
+                .unwrap()
+                .rect;
+            rt.pointer_down(x + w / 2., y + h / 2.);
+            rt.pointer_up(x + w / 2., y + h / 2.);
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            // Pick the second value even though both options share the same label.
+            let (ox, oy) = rt.find("option1").unwrap();
+            assert!(
+                (x..x + w).contains(&ox) && oy > y + h,
+                "{id}: {ox} {oy} vs {x} {y} {w} {h}"
+            );
+            rt.pointer_down(ox, oy);
+            rt.pointer_up(ox, oy);
+            rt.frame(0.);
+            assert_eq!(rt.state.widgets.live[id].kept, json!({"picked": "second"}));
+            if id == "v" {
+                assert!(rt.state.widgets.live["w"].kept.get("picked").is_none());
+            }
+        }
     }
 
     #[test]

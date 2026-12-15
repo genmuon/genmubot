@@ -24,7 +24,7 @@ const IN: f32 = 2.0;
 const CORNER: f32 = 10.0;
 
 /// Which card a panel opens, and that card's size in the reference window; `None` for dialogs.
-fn base(s: &State, panel: &str) -> Option<(&'static str, [f32; 2])> {
+pub(super) fn base(s: &State, panel: &str) -> Option<(&'static str, [f32; 2])> {
     Some(if panels::is_settings_page(panel) {
         ("settings", [760.0, 560.0])
     } else if panel == mail::CARD {
@@ -60,7 +60,7 @@ fn base(s: &State, panel: &str) -> Option<(&'static str, [f32; 2])> {
 }
 
 /// The least a card can be, when the window has the room.
-fn floor(panel: &str) -> [f32; 2] {
+pub(super) fn floor(panel: &str) -> [f32; 2] {
     if panels::is_settings_page(panel)
         || matches!(panel, super::stage::CARD | super::stage::MARKET_CARD)
     {

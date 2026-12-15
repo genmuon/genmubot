@@ -3,6 +3,7 @@
 //! RS256 JWT OAuth2) over SSE streaming, runs the local workspace + Genmubot MCP agentic tool loop,
 //! persists multi-turn sessions, and emits Claude-compatible `stream-json` events on stdout.
 
+use crate::bridge_extras::progress::{self, ModelCall, Progress};
 use base64::{
     engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD},
     Engine as _,
@@ -1822,26 +1823,6 @@ fn load_session(dir: &Path, id: &str) -> Result<Vec<Value>, String> {
     Ok(contents)
 }
 
-fn trim_history(contents: &mut Vec<Value>) {
-    if contents.len() <= MAX_HISTORY_TURNS {
-        return;
-    }
-    let start = contents.len() - MAX_HISTORY_TURNS;
-    contents.drain(..start);
-    // Ensure history starts on a genuine user text turn, never an orphaned model turn or
-    // functionResponse whose preceding functionCall was trimmed.
-    while let Some(first) = contents.first() {
-        let is_user = first["role"] == "user";
-        let is_func_resp = first["parts"]
-            .as_array()
-            .is_some_and(|parts| parts.iter().any(|p| p.get("functionResponse").is_some()));
-        if is_user && !is_func_resp {
-            break;
-        }
-        contents.remove(0);
-    }
-}
-
 fn strip_inline_data_for_persistence(contents: &mut [Value]) {
     for turn in contents.iter_mut() {
         let Some(parts) = turn.get_mut("parts").and_then(Value::as_array_mut) else {
@@ -1877,7 +1858,6 @@ fn build_user_content(workspace_root: &Path, prompt: &str) -> Value {
 }
 
 const COMPACT_FUNC_RESPONSE_THRESHOLD_BYTES: usize = 600;
-const COMPACT_FUNC_RESPONSE_EXCERPT_BYTES: usize = 240;
 fn entry_first_text(entry: &Value) -> Option<&str> {
     entry
         .get("parts")
@@ -1940,7 +1920,10 @@ fn append_gemini_entries(entries: &[Value], summary: &mut String, mut model: Opt
             if let Some(text) = part.get("text").and_then(Value::as_str) {
                 let text = text.trim();
                 if !text.is_empty() {
-                    texts.push(utf8_prefix(text, 240));
+                    texts.push(crate::bridge_extras::compact_tool_output(
+                        text,
+                        if entry["role"] == "user" { 1024 } else { 240 },
+                    ));
                 }
             } else if let Some(name) = part.pointer("/functionCall/name").and_then(Value::as_str) {
                 remember_tool_name(&mut calls, name);
@@ -1955,7 +1938,18 @@ fn append_gemini_entries(entries: &[Value], summary: &mut String, mut model: Opt
             if model.is_some() && !texts.is_empty() {
                 let _ = write!(summary, "\n- User: {}", texts.join(" "));
             } else if !responses.is_empty() {
+                let summary = model.as_deref_mut().unwrap_or(summary);
                 let _ = write!(summary, "\n- Tool results: {}", responses.join(", "));
+                for result in parts
+                    .iter()
+                    .filter_map(|p| p.pointer("/functionResponse/response"))
+                {
+                    if result["compacted"] == true {
+                        progress::observation(summary, result["excerpt"].as_str().unwrap_or(""));
+                    } else if result.get("error").is_none() {
+                        progress::observation(summary, &result.to_string());
+                    }
+                }
             }
         } else if entry["role"] == "model" && (!calls.is_empty() || !texts.is_empty()) {
             let out = if let Some(out) = model.as_deref_mut() {
@@ -1976,6 +1970,24 @@ fn append_gemini_entries(entries: &[Value], summary: &mut String, mut model: Opt
     }
 }
 
+fn latest_plan(entries: &[Value]) -> Option<Value> {
+    entries
+        .iter()
+        .rev()
+        .filter(|e| e["role"] == "model")
+        .find_map(|e| {
+            e["parts"]
+                .as_array()?
+                .iter()
+                .rev()
+                .filter(|p| p["thought"] != true)
+                .find_map(|p| {
+                    let call = &p["functionCall"];
+                    crate::bot_workbench::reported_plan(call["name"].as_str()?, &call["args"])
+                })
+        })
+}
+
 fn summarize_gemini_prefix(prefix: &[Value]) -> (String, String) {
     let (prev_user, prev_model, entries) = match prefix {
         [user, model, rest @ ..] if is_compacted_summary_entry(user) => {
@@ -1985,12 +1997,14 @@ fn summarize_gemini_prefix(prefix: &[Value]) -> (String, String) {
     };
     let (mut user, mut model) = start_conversation_summary(prev_user, prev_model);
     append_gemini_entries(entries, &mut user, Some(&mut model));
+    progress::pin_plan(&mut model, latest_plan(entries));
     finish_conversation_summary(user, model)
 }
 
 fn summarize_gemini_tool_steps(entries: &[Value], existing_summary: Option<&str>) -> String {
     let mut summary = start_summary(COMPACT_STEP_SUMMARY_PREFIX, existing_summary);
     append_gemini_entries(entries, &mut summary, None);
+    progress::pin_plan(&mut summary, latest_plan(entries));
     finish_summary(
         summary,
         COMPACT_STEP_SUMMARY_PREFIX,
@@ -2066,7 +2080,7 @@ fn compact_gemini_contents_inner(
             let serialized = resp.to_string();
             if serialized.len() > COMPACT_FUNC_RESPONSE_THRESHOLD_BYTES {
                 let orig_len = serialized.len();
-                let excerpt = utf8_prefix(&serialized, COMPACT_FUNC_RESPONSE_EXCERPT_BYTES);
+                let excerpt = progress::excerpt(&serialized);
                 *resp = json!({
                     "compacted": true,
                     "original_bytes": orig_len,
@@ -2250,13 +2264,31 @@ async fn execute_builtin_tool_scrubbed(
 }
 
 fn save_session(dir: &Path, session_id: &str, contents: &[Value]) -> Result<(), String> {
-    let mut trimmed = contents.to_vec();
-    trim_history(&mut trimmed);
-    if trimmed.is_empty() {
-        return Err(crate::bridge_extras::NO_HISTORY.into());
+    use std::borrow::Cow;
+    let tail = &contents[contents.len().saturating_sub(MAX_HISTORY_TURNS)..];
+    let mut history = if let Some(start) = tail.iter().position(is_real_user_turn) {
+        Cow::Borrowed(&tail[start..])
+    } else {
+        // A single long turn can exceed the whole window. Preserve its prompt
+        // and latest tool pairs with the same compactor used for requests.
+        let start = contents
+            .iter()
+            .rposition(is_real_user_turn)
+            .ok_or(crate::bridge_extras::NO_HISTORY)?;
+        let mut active = contents[start..].to_vec();
+        compact_gemini_contents_emergency(&mut active);
+        Cow::Owned(active)
+    };
+    if history.iter().any(|turn| {
+        turn["parts"].as_array().is_some_and(|parts| {
+            parts
+                .iter()
+                .any(|p| p.get("inlineData").is_some() || p.get("inline_data").is_some())
+        })
+    }) {
+        strip_inline_data_for_persistence(history.to_mut());
     }
-    strip_inline_data_for_persistence(&mut trimmed);
-    crate::bridge_extras::persist_session(dir, session_id, &trimmed)
+    crate::bridge_extras::persist_session(dir, session_id, &history)
 }
 
 fn build_request_body(
@@ -2440,14 +2472,6 @@ fn run_bridge_inner<'a>(
             Vec::new()
         };
 
-        emit(&json!({
-            "type": "system",
-            "subtype": "init",
-            "session_id": session_id,
-            "model": cli.model,
-        }))
-        .map_err(|e| e.to_string())?;
-
         // Build tool declarations: built-in workspace tools + dynamic Genmubot MCP tools via lease.
         let mut declarations = builtin_tool_declarations_with_options(
             cli.access,
@@ -2482,8 +2506,10 @@ fn run_bridge_inner<'a>(
                 },
             }
         };
+        let mut can_follow_up = false;
         if let Some(proxy) = resolved_proxy {
-            if let Ok(Value::Array(tools)) = proxy.list().await {
+            if let Ok((Value::Array(tools), supported)) = proxy.bridge_tools().await {
+                can_follow_up = supported;
                 for tool in tools {
                     let Some(name) = tool["name"].as_str().filter(|n| !n.is_empty()) else {
                         continue;
@@ -2514,6 +2540,15 @@ fn run_bridge_inner<'a>(
             mcp_client = Some(proxy);
         }
 
+        emit(&json!({
+            "type": "system",
+            "subtype": "init",
+            "session_id": session_id,
+            "model": cli.model,
+            "step_follow_up": persist_session && can_follow_up,
+        }))
+        .map_err(|e| e.to_string())?;
+
         contents.push(build_user_content(&workspace_root, &prompt));
 
         let mut usage = UsageTotals::default();
@@ -2523,7 +2558,11 @@ fn run_bridge_inner<'a>(
         let mut subagent_calls_total: usize = 0;
         let mut subagent_tasks_total: usize = 0;
 
+        let mut progress = Progress::default();
+        let mut checkpointed = false;
+        let mut stalled = false;
         for iteration in 1..=max_iterations {
+            let mut model_call = ModelCall::start();
             compact_gemini_contents_inner(&mut contents, context_budget, declaration_bytes, false);
             let mut emergency_compacted = false;
             let msg_id = format!("gemini-{iteration}");
@@ -2545,16 +2584,21 @@ fn run_bridge_inner<'a>(
                             "type": "result",
                             "subtype": "error_during_execution",
                             "is_error": true,
-                            "session_id": "",
+                            "session_id": if checkpointed {session_id.as_str()} else {""},
                             "result": err_text,
+                            "runtime": model_call.metrics(None),
                             "usage": usage.to_json(),
                         }));
                         return Err(err_text);
                     }
                 };
 
-                let body =
+                let mut body =
                     build_request_body(&contents, &declarations, &cli.model, cli.effort.as_deref());
+                if let Some(hint) = progress.hint {
+                    body["systemInstruction"] = json!({"parts":[{"text":hint}]});
+                }
+                model_call.requests += 1;
                 let mut resp = match client
                     .post(&endpoint)
                     .header(hdr_name, hdr_val)
@@ -2570,8 +2614,9 @@ fn run_bridge_inner<'a>(
                             "type": "result",
                             "subtype": "error_during_execution",
                             "is_error": true,
-                            "session_id": "",
+                            "session_id": if checkpointed {session_id.as_str()} else {""},
                             "result": err_text,
+                            "runtime": model_call.metrics(None),
                             "usage": usage.to_json(),
                         }));
                         return Err(err_text);
@@ -2605,8 +2650,9 @@ fn run_bridge_inner<'a>(
                         "type": "result",
                         "subtype": "error_during_execution",
                         "is_error": true,
-                        "session_id": "",
+                        "session_id": if checkpointed {session_id.as_str()} else {""},
                         "result": err_text,
+                        "runtime": model_call.metrics(None),
                         "usage": usage.to_json(),
                     }));
                     return Err(err_text);
@@ -2668,8 +2714,13 @@ fn run_bridge_inner<'a>(
                 break assembler;
             };
 
-            if let Some(meta) = &assembler.last_usage {
-                usage.add_metadata(meta);
+            let turn_usage = assembler.last_usage.as_ref().map(|meta| {
+                let mut one = UsageTotals::default();
+                one.add_metadata(meta);
+                one
+            });
+            if let Some(one) = &turn_usage {
+                usage.add(one);
                 if let Some(acc) = &usage_acc {
                     *acc.lock().unwrap() = usage.clone();
                 }
@@ -2682,8 +2733,9 @@ fn run_bridge_inner<'a>(
                     "type": "result",
                     "subtype": "error_during_execution",
                     "is_error": true,
-                    "session_id": "",
+                    "session_id": if checkpointed {session_id.as_str()} else {""},
                     "result": err_text,
+                    "runtime": model_call.metrics(turn_usage.as_ref().map(UsageTotals::to_json)),
                     "usage": usage.to_json(),
                 }));
                 return Err(err_text);
@@ -2720,6 +2772,7 @@ fn run_bridge_inner<'a>(
             if !content_blocks.is_empty() {
                 emit(&json!({
                     "type": "assistant",
+                    "runtime": model_call.metrics(turn_usage.as_ref().map(UsageTotals::to_json)),
                     "message": {
                         "id": msg_id,
                         "role": "assistant",
@@ -2753,12 +2806,16 @@ fn run_bridge_inner<'a>(
                         None
                     };
                     if let Some(err_text) = reason_msg {
+                        let failure_trace = content_blocks.is_empty().then(|| {
+                            model_call.metrics(turn_usage.as_ref().map(UsageTotals::to_json))
+                        });
                         let _ = emit(&json!({
                             "type": "result",
                             "subtype": "error_during_execution",
                             "is_error": true,
-                            "session_id": "",
+                            "session_id": if checkpointed {session_id.as_str()} else {""},
                             "result": err_text,
+                            "runtime": failure_trace,
                             "usage": usage.to_json(),
                         }));
                         return Err(err_text);
@@ -2798,7 +2855,7 @@ fn run_bridge_inner<'a>(
                         },
                     );
                     reads = futures_util::future::join_all(batch.iter().map(|c| {
-                        execute_builtin_tool_scrubbed(
+                        progress::timed(execute_builtin_tool_scrubbed(
                             &workspace_root,
                             &c.name,
                             &c.args,
@@ -2806,14 +2863,17 @@ fn run_bridge_inner<'a>(
                             cli.offline_commands,
                             &[],
                             &local,
-                        )
+                        ))
                     }))
                     .await
                     .into_iter();
                 }
                 let is_subagent_call =
                     call.name == "spawn_subagent" && !mcp_tools.contains(&call.name);
-                let outcome = if let Some(reply) = reads.next() {
+                let started = Instant::now();
+                let mut measured = None;
+                let outcome = if let Some((reply, elapsed)) = reads.next() {
+                    measured = Some(elapsed);
                     reply
                 } else if !call.args.is_object() {
                     Err(format!(
@@ -2926,8 +2986,17 @@ fn run_bridge_inner<'a>(
                     }
                 };
 
+                let duration = measured.unwrap_or_else(|| progress::elapsed_ms(started));
+                progress.observe(
+                    &call.name,
+                    &call.args,
+                    &display_content,
+                    is_error,
+                    !mcp_tools.contains(&call.name),
+                );
                 result_blocks.push(json!({
                     "type": "tool_result",
+                    "duration_ms": duration,
                     "tool_use_id": call.id,
                     "content": display_content,
                     "is_error": is_error,
@@ -2940,26 +3009,40 @@ fn run_bridge_inner<'a>(
                 }));
             }
 
+            stalled = progress.stalled();
+            contents.push(json!({
+                "role": "user",
+                "parts": response_parts,
+            }));
+            checkpointed = persist_session
+                && save_session(&cli.sessions_dir, &session_id, &contents)
+                    .map_err(|error| eprintln!("{error}"))
+                    .is_ok();
             emit(&json!({
                 "type": "user",
+                "checkpoint_saved": checkpointed,
                 "message": {
                     "role": "user",
                     "content": result_blocks,
                 }
             }))
             .map_err(|e| e.to_string())?;
-
-            contents.push(json!({
-                "role": "user",
-                "parts": response_parts,
-            }));
-            if persist_session {
-                if let Err(error) = save_session(&cli.sessions_dir, &session_id, &contents) {
-                    eprintln!("{error}");
-                    if iteration == max_iterations {
-                        session_id.clear();
-                    }
-                }
+            if !stalled
+                && iteration < max_iterations
+                && checkpointed
+                && can_follow_up
+                && progress::follow_up(
+                    mcp_client.as_ref(),
+                    &mut contents,
+                    |text| json!({"role":"user","parts":[{"text":text}]}),
+                    |history| save_session(&cli.sessions_dir, &session_id, history),
+                )
+                .await?
+            {
+                progress = Progress::default();
+            }
+            if stalled {
+                break;
             }
         }
 
@@ -2967,10 +3050,10 @@ fn run_bridge_inner<'a>(
         let scrubbed_final = scrub_multiline(&final_text, &secrets);
         emit(&json!({
             "type": "result",
-            "subtype": "error_max_turns",
+            "subtype": if stalled {"error_no_progress"} else {"error_max_turns"},
             "is_error": true,
-            "session_id": session_id,
-            "result": if scrubbed_final.is_empty() {
+            "session_id": if checkpointed {session_id.as_str()} else {""},
+            "result": if stalled { progress::STOP.to_owned() } else if scrubbed_final.is_empty() {
                 format!("Reached maximum tool-call iterations ({max_iterations})")
             } else {
                 scrubbed_final
@@ -2978,9 +3061,11 @@ fn run_bridge_inner<'a>(
             "usage": usage.to_json(),
         }))
         .map_err(|e| e.to_string())?;
-        Err(format!(
-            "Reached maximum tool-call iterations ({max_iterations})"
-        ))
+        Err(if stalled {
+            progress::STOP.to_owned()
+        } else {
+            format!("Reached maximum tool-call iterations ({max_iterations})")
+        })
     })
 }
 
@@ -3387,6 +3472,24 @@ dK0Hj/rEB9f6KPUBp4Kys8U=
             global_auth.stream_endpoint("gemini-3-pro").unwrap(),
             "https://aiplatform.googleapis.com/v1/projects/genmu-test-proj/locations/global/publishers/google/models/gemini-3-pro:streamGenerateContent?alt=sse"
         );
+    }
+
+    #[test]
+    fn gemini_long_turns_keep_the_user_and_last_complete_tool_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut history = vec![json!({"role":"user","parts":[{"text":"original constraint"}]})];
+        for n in 1..=MAX_ITERATIONS + 1 {
+            history.push(json!({"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"index":n}}}]}));
+            history.push(json!({"role":"user","parts":[{"functionResponse":{"name":"read_file","response":{"id":n}}}]}));
+            if history.len() < MAX_HISTORY_TURNS - 1 {
+                continue;
+            }
+            save_session(dir.path(), "long", &history).unwrap();
+            let restored = load_session(dir.path(), "long").unwrap();
+            assert_eq!(restored[0], history[0]);
+            assert!(restored.len() <= MAX_HISTORY_TURNS);
+            assert!(restored.ends_with(&history[history.len() - 2..]));
+        }
     }
 
     #[test]
@@ -4188,6 +4291,29 @@ dK0Hj/rEB9f6KPUBp4Kys8U=
                 format!("- Model: [calls: read, edit] first {text}\n- Model: [calls: last] "),
             )
         );
+    }
+
+    #[test]
+    fn gemini_compaction_preserves_revised_plan_and_keeps_observations_out_of_user_instructions() {
+        let plan = |next: &str| {
+            json!({"role":"model","parts":[
+                {"functionCall":{"name":"task_plan","args":{"steps":[{"text":next,"status":"in_progress"}]}}},
+                {"thought":true,"functionCall":{"name":"task_plan","args":{"steps":[{"text":"hidden","status":"in_progress"}]}}}
+            ]})
+        };
+        let result = json!({"role":"user","parts":[{"functionResponse":{"name":"read_file","response":{"receipt":"check-42"}}}]});
+        let first = summarize_gemini_tool_steps(&[plan("old"), result.clone()], None);
+        let summary = summarize_gemini_tool_steps(&[plan("revised"), result.clone()], Some(&first));
+        assert!(summary.contains("revised") && summary.contains("check-42"));
+        assert!(!summary.contains("old") && !summary.contains("hidden"));
+        let (user, model) = summarize_gemini_prefix(&[
+            json!({"role":"user","parts":[{"text":format!("{} preserve files","x".repeat(2000))}]}),
+            plan("remaining items"),
+            result,
+        ]);
+        assert!(user.contains("preserve files") && !user.contains("check-42"));
+        assert!(model.contains("check-42") && model.contains("remaining items"));
+        assert!(!user.contains("remaining items") && !model.contains("hidden"));
     }
 
     #[test]

@@ -108,12 +108,23 @@ pub fn open(s: &mut State, target: Target, at: PointerPress) {
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-pub(crate) fn open_popup(s: &mut State, request: PopupMenuRequest, _: &mut Tx) {
-    s.text_menu = Some(TextMenu::new(request));
+pub(crate) fn open_popup(s: &mut State, request: PopupMenuRequest, tx: &mut Tx) {
+    let mut menu = TextMenu::new(request);
+    menu.source = tx
+        .window_key()
+        .filter(|key| *key != "main")
+        .map(str::to_owned);
+    s.text_menu = Some(menu);
 }
 
 pub(crate) fn is_standard_open(s: &State) -> bool {
     s.text_menu.as_ref().is_some_and(TextMenu::is_open)
+}
+
+pub(super) fn standard_open_in(s: &State, source: Option<&str>) -> bool {
+    s.text_menu
+        .as_ref()
+        .is_some_and(|m| m.source.as_deref() == source && m.is_open())
 }
 
 pub(crate) fn dismiss_standard(s: &mut State) -> bool {
@@ -127,8 +138,12 @@ pub(super) fn text_layer(
     view: [f32; 2],
     zoom: f32,
     origin: [f32; 2],
+    source: Option<&str>,
 ) -> Option<El> {
-    let menu = s.text_menu.as_ref().filter(|menu| menu.is_open())?;
+    let menu = s
+        .text_menu
+        .as_ref()
+        .filter(|menu| menu.source.as_deref() == source && menu.is_open())?;
     let [x, y] = menu.at();
     menu.layer(
         s,
@@ -159,12 +174,16 @@ fn popup_item_label(item: &PopupItem) -> String {
 /// The in-window pop-up menu for a live Rune editor or read-only selection in either window.
 pub(crate) struct TextMenu {
     request: PopupMenuRequest,
+    source: Option<String>,
 }
 
 impl TextMenu {
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub(crate) fn new(request: PopupMenuRequest) -> Self {
-        Self { request }
+        Self {
+            request,
+            source: None,
+        }
     }
 
     pub(crate) fn is_open(&self) -> bool {
@@ -207,10 +226,7 @@ impl TextMenu {
         if index == 0 {
             return None;
         }
-        let anchor = super::menu::Anchor::Point(at);
-        let size = menu.size(k);
-        let size = [size[0].min(view[0]), super::menu::room(anchor, size, view)];
-        let [left, top] = super::menu::place(anchor, size, view, false);
+        let [left, top, width, height] = super::menu::pointer_frame(at, menu.size(k), view);
         let radius = [crate::theme::corner(look, 10); 4];
         let cancel = move |s: &mut S, tx: &mut Tx| {
             dismiss(s);
@@ -228,7 +244,7 @@ impl TextMenu {
                         .role("menu")
                         .label(tr("菜单"))
                         .absolute(left, top)
-                        .size(size[0], size[1]),
+                        .size(width, height),
                 ),
         )
     }

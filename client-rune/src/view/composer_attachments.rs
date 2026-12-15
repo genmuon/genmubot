@@ -283,14 +283,17 @@ pub fn dialog_with<T: Send + 'static>(
             return;
         }
         let _ = photos;
-        let mut picker = rfd::AsyncFileDialog::new().set_title(title);
-        if let Some((name, extensions)) = filter {
-            picker = picker.add_filter(name, extensions);
-        }
+        let configure = |picker: rfd::AsyncFileDialog| {
+            let picker = picker.set_title(&title);
+            match &filter {
+                Some((name, extensions)) => picker.add_filter(name, extensions),
+                None => picker,
+            }
+        };
         // rfd starts its Cocoa sheet when this future is created. Keep creation on
         // the UI thread; only waiting for the answer (and running `prepare`) moves off-thread.
         if many {
-            let future = picker.pick_files();
+            let future = super::file_dialog(s, tx, |picker| configure(picker).pick_files());
             let paths = |files: Vec<rfd::FileHandle>| {
                 files.iter().map(|f| f.path().to_path_buf()).collect()
             };
@@ -301,7 +304,7 @@ pub fn dialog_with<T: Send + 'static>(
                 apply,
             );
         } else {
-            let future = picker.pick_file();
+            let future = super::file_dialog(s, tx, |picker| configure(picker).pick_file());
             let path = |file: rfd::FileHandle| vec![file.path().to_path_buf()];
             native_picker_with(
                 s,

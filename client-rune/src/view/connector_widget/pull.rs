@@ -403,7 +403,7 @@ fn show(s: &mut State, mut pull: Pull) {
     s.panel_cache
         .retain(|key, _| key != &detail_path && key != &preview && !key.starts_with(&files_prefix));
     s.connector_widgets.pull = Some(pull);
-    s.panel = Some(CARD.into());
+    crate::view::popout::show(s, CARD);
     super::read(s);
 }
 
@@ -417,6 +417,9 @@ pub(crate) fn close(s: &mut State) {
 }
 
 fn close_to_chat(s: &mut State) {
+    if s.popouts.has_panel() && !s.fixture {
+        crate::desktop::return_to_window();
+    }
     clear_drafts(s);
     s.connector_widgets.pull = None;
     s.panel = None;
@@ -1175,8 +1178,10 @@ fn tabs_bar(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
     };
     const STRIP: &str = "pull-card-tabs";
     let win_w = crate::view::island_dock::window_width(s);
-    let pane_w = crate::view::card_window::frame(s, CARD, [win_w, 760.0], crate::theme::zoom(s))
-        .map_or(win_w, |[_, _, w, _]| w);
+    let pane_w = s.popouts.width.get().unwrap_or_else(|| {
+        crate::view::card_window::frame(s, CARD, [win_w, 760.0], crate::theme::zoom(s))
+            .map_or(win_w, |[_, _, w, _]| w)
+    });
     let iconic = pane_w < 300.0 + (s.font_size - 14.0).max(0.0) * 10.0;
     let mut strip = super::super::tabs::choices(k, STRIP, "PR 视图");
     for (tab, key, label, glyph) in [

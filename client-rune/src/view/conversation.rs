@@ -8,6 +8,7 @@ pub(super) mod mentions;
 pub(crate) const CLOSE_THREAD_PANEL: &str = "close-thread";
 pub(super) const CLOSE_THREAD_TITLE: &str = "关掉这个对话？";
 const CLOSE_THREAD_DETAILS: &str = "这段对话会从聊天里消失，Bot 的记忆还在。";
+pub(super) const SEND_MODE: &str = "composer-queue-send";
 pub(super) const SEND_MENU: &str = "composer-send-options";
 pub(crate) const THREAD_MENU: &str = "chat-thread-picker";
 pub(crate) const MORE_MENU: &str = "chat-more";
@@ -52,29 +53,48 @@ fn stop_reply(s: &mut State) {
 pub(super) fn send_menu(s: &State) -> menu::Menu {
     use crate::model::SendOrigin;
     let send = s.running && composer_send_enabled(s) && s.composer.preedit().is_none();
-    menu::Menu::new(220.0)
-        .item("composer-supplement", tr("立即补充"), |s| {
-            super::panels::close(s);
-            if let Some(task) = s.supplement_task.clone() {
-                s.send_with(SendOrigin::SupplementComposer(task));
-            }
-        })
-        .icon(&icons::ARROW_UP_SEND)
-        .disabled(!send || s.supplement_task.is_none())
-        .item("composer-queue", tr("排队发送"), |s| {
-            super::panels::close(s);
-            s.send_with(SendOrigin::QueuedComposer);
-        })
-        .icon(&super::panels::icons::FILE_TEXT)
-        .disabled(!send || s.queued_messages.is_none())
-        .sep()
-        .item("composer-stop", tr("停止当前任务"), |s| {
-            super::panels::close(s);
-            stop_reply(s);
-        })
-        .icon(&icons::SQUARE)
-        .danger()
-        .disabled(!s.ready || !s.running || !s.may_stop())
+    let room = s.is_room_selected();
+    let mut menu = menu::Menu::new(292.0);
+    if !room && s.follow_up_target().is_some() {
+        menu = menu
+            .item("composer-follow-up", tr("补充当前任务"), |s| {
+                super::panels::close(s);
+                if s.running && s.follow_up_target().is_some() {
+                    s.queue_send();
+                }
+            })
+            .detail(tr("来不及补充时自动排队"))
+            .icon(&icons::ARROW_UP_SEND)
+            .disabled(!send);
+    }
+    menu.item("composer-queue", tr("排队发送"), |s| {
+        super::panels::close(s);
+        s.send_with(SendOrigin::QueuedComposer);
+    })
+    .detail(if cfg!(any(target_os = "ios", target_os = "android")) {
+        tr("当前任务完成后再发送")
+    } else {
+        format!("{} · Alt+Enter", tr("当前任务完成后再发送"))
+    })
+    .icon(&super::panels::icons::FILE_TEXT)
+    .disabled(!send || s.queued_messages.is_none())
+    .sep()
+    .item("composer-supplement", tr("打断并补充"), |s| {
+        super::panels::close(s);
+        if let Some(task) = s.supplement_task.clone() {
+            s.send_with(SendOrigin::SupplementComposer(task));
+        }
+    })
+    .detail(tr("会停止正在执行的命令"))
+    .icon(&icons::ARROW_UP_SEND)
+    .disabled(!send || s.supplement_task.is_none())
+    .item("composer-stop", tr("停止当前任务"), |s| {
+        super::panels::close(s);
+        stop_reply(s);
+    })
+    .icon(&icons::SQUARE)
+    .danger()
+    .disabled(!s.ready || !s.running || !s.may_stop())
 }
 
 fn open_send_menu(s: &mut State, at: [f32; 2]) {
@@ -171,19 +191,26 @@ fn can_promote_queued(s: &State, message: &crate::model::QueuedMessage) -> bool 
         && s.selected
             .as_deref()
             .is_some_and(|bot| !s.send_waits_for_computer(bot) && !s.node_model_unavailable(bot))
-        && !message.text.trim().is_empty()
-        && !message.has_attachments
+        && s.running
+        && s.follow_up.is_some()
+        && s.supplement_task.is_some()
+        && !message.held
+        && !message.receiving
+        && (!message.text.trim().is_empty() || message.has_attachments)
+        && s.queue_editor
+            .as_ref()
+            .is_none_or(|edit| edit.task != message.task)
 }
 
 fn promote_queued_message(s: &mut State, task: &str, expected: &str) {
-    if !s.ready
-        || s.busy
-        || s.chat_loading
-        || archived(s)
-        || s.local_execution_unavailable()
-        || s.conversation_model_status().is_some()
-        || expected.trim().is_empty()
-    {
+    let Some(target) = s.supplement_task.clone() else {
+        return;
+    };
+    if !s.queued_messages.as_ref().is_some_and(|messages| {
+        messages
+            .iter()
+            .any(|m| m.task == task && m.text == expected && can_promote_queued(s, m))
+    }) {
         return;
     }
     let already_pending = s.actions.iter().any(|action| match action {
@@ -206,31 +233,22 @@ fn promote_queued_message(s: &mut State, task: &str, expected: &str) {
     let Some(scope) = s.composition_scope() else {
         return;
     };
-    if s.send_waits_for_computer(&scope.conversation.bot)
-        || s.node_model_unavailable(&scope.conversation.bot)
-    {
-        return;
-    }
-    if let Err(error) = crate::composition::SendSnapshot::capture(
-        scope.clone(),
-        expected,
-        &[],
-        crate::composition::References::default(),
-        crate::composition::ReferenceVersion::default(),
-    ) {
-        s.error = Some(error);
-        return;
-    }
-    if s.queue_editor
-        .as_ref()
-        .is_some_and(|edit| edit.task == task)
-    {
-        s.queue_editor = None;
-    }
     s.dispatch(Action::PromoteQueued {
+        target,
         scope,
         task: task.to_owned(),
         expected: expected.to_owned(),
+    });
+}
+
+fn edit_queued(s: &mut State, task: &str, expected: &str) {
+    let mut text = rune::TextEdit::new(expected);
+    s.composer.focused = false;
+    text.focused = true;
+    s.queue_editor = Some(crate::model::QueueEditor {
+        task: task.to_owned(),
+        expected: expected.to_owned(),
+        text,
     });
 }
 
@@ -247,12 +265,14 @@ fn save_queue_editor(s: &mut State) -> bool {
     if edit.text.preedit().is_some() || edit.text.text == edit.expected {
         return false;
     }
-    let has_attachments = s
-        .queued_messages
-        .as_ref()
-        .and_then(|items| items.iter().find(|row| row.task == edit.task))
-        .is_some_and(|row| row.has_attachments);
-    if edit.text.text.trim().is_empty() && !has_attachments {
+    let Some(message) = s.queued_messages.as_ref().and_then(|items| {
+        items
+            .iter()
+            .find(|row| row.task == edit.task && row.text == edit.expected && !row.receiving)
+    }) else {
+        return false;
+    };
+    if edit.text.text.trim().is_empty() && !message.has_attachments {
         return false;
     }
     if crate::composition::protected_chat_text(&edit.text.text) {
@@ -421,10 +441,10 @@ fn latest_editable_turn(s: &State) -> Option<String> {
 }
 
 fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
-    let messages = s
-        .queued_messages
-        .as_ref()
-        .filter(|items| !items.is_empty())?;
+    let messages = s.queued_messages.as_deref().unwrap_or_default();
+    if messages.is_empty() && s.queue_editor.is_none() {
+        return None;
+    }
     let disabled = !s.ready || s.busy || s.chat_loading;
     let look = super::icon_key::Look::default().disabled(disabled);
     let size = if narrow { 36.0 } else { 26.0 };
@@ -435,8 +455,16 @@ fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
         let task = &message.task;
         let expected = &message.text;
         let label = queued_row_label(s, message);
-        let label = if message.held {
+        let look = look.disabled(disabled || message.receiving);
+        let label = if message.receiving {
+            format!("{} · {label}", tr("正在发送"))
+        } else if message.held {
             format!("{} · {label}", tr("已暂停"))
+        } else if s.follow_up == Some(true)
+            && message.follow_up.is_some()
+            && message.follow_up == s.supplement_task
+        {
+            format!("{} · {label}", tr("待补充"))
         } else {
             label
         };
@@ -471,10 +499,15 @@ fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
                 link_capsule(
                     k,
                     &format!("queue-promote-{task}"),
-                    &tr("立即补充"),
+                    &if narrow {
+                        tr("打断")
+                    } else {
+                        tr("打断并补充")
+                    },
                     k.c.text_accent,
                     None,
                 )
+                .label(tr("打断并补充"))
                 .on_press(move |s: &mut State| promote_queued_message(s, &task, &expected))
             })
         };
@@ -484,19 +517,11 @@ fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
             &super::panels::icons::PENCIL,
             size,
             k,
-            look,
+            look.disabled(disabled || message.receiving || s.queue_editor.is_some()),
             {
                 let task = task.clone();
                 let expected = expected.clone();
-                move |s| {
-                    let mut text = rune::TextEdit::new(&expected);
-                    text.focused = true;
-                    s.queue_editor = Some(crate::model::QueueEditor {
-                        task: task.clone(),
-                        expected: expected.clone(),
-                        text,
-                    });
-                }
+                move |s| edit_queued(s, &task, &expected)
             },
         );
         let cancel = super::icon_key::icon_key(
@@ -569,16 +594,16 @@ fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
         .px(12.0)
         .pt(10.0)
         .gap(4.0)
-        .child(
+        .children((!messages.is_empty()).then(|| {
             text(if card_waiting && messages.iter().any(|m| !m.held) {
                 tr("Bot 在等你批准，这些消息排在后面")
             } else {
                 tr("已排队")
             })
             .font(font(k, 12.0, 500.0))
-            .color(k.c.text_muted),
-        )
-        .child(
+            .color(k.c.text_muted)
+        }))
+        .children((!messages.is_empty()).then(|| {
             col()
                 .key("composer-queue-scroll")
                 .w_full()
@@ -586,14 +611,21 @@ fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
-                .child(list),
-        );
-    if let Some(edit) = &s.queue_editor
-        && let Some(message) = messages.iter().find(|row| row.task == edit.task)
-    {
+                .child(list)
+        }));
+    if let Some(edit) = &s.queue_editor {
+        let message = messages.iter().find(|row| row.task == edit.task);
+        let changed = message.is_none_or(|m| m.text != edit.expected);
         let valid = edit.text.preedit().is_none()
-            && edit.text.text != edit.expected
-            && (!edit.text.text.trim().is_empty() || message.has_attachments);
+            && if changed {
+                !edit.text.text.trim().is_empty() && s.composer.preedit().is_none()
+            } else {
+                message.is_some_and(|m| {
+                    !m.receiving
+                        && edit.text.text != edit.expected
+                        && (!edit.text.text.trim().is_empty() || m.has_attachments)
+                })
+            };
         let input = rune::text_input(&edit.text, font(k, 14.0, 400.0))
             .key("queued-input")
             .label(tr("编辑排队消息"))
@@ -651,6 +683,11 @@ fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
                 .padding(8.0)
                 .radius(crate::theme::radius::MD)
                 .fill(k.c.text_base.alpha(0.05))
+                .children(changed.then(|| {
+                    text(tr("原消息已变化，修改尚未发送"))
+                        .font(font(k, 12.0, 500.0))
+                        .color(k.c.text_muted)
+                }))
                 .child(rune::auto_grow(input, 1, 3))
                 .child(
                     row()
@@ -665,15 +702,30 @@ fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
                                 .key("queue-edit-dismiss"),
                         )
                         .child(
-                            crate::theme::Button::new(tr("保存"))
-                                .variant(rune_kit::ButtonVariant::Submit)
-                                .control_size(rune_kit::ControlSize::Small)
-                                .disabled(disabled || !valid)
-                                .on_press(|s| {
+                            crate::theme::Button::new(if changed {
+                                tr("加入草稿")
+                            } else {
+                                tr("保存")
+                            })
+                            .variant(rune_kit::ButtonVariant::Submit)
+                            .control_size(rune_kit::ControlSize::Small)
+                            .disabled(disabled || !valid)
+                            .on_press(move |s| {
+                                if changed {
+                                    if let Some(edit) = s.queue_editor.take() {
+                                        let end = s.composer.text.len();
+                                        s.composer.anchor = end;
+                                        s.composer.focus = end;
+                                        let gap = if end == 0 { "" } else { "\n\n" };
+                                        s.composer.insert(&format!("{gap}{}", edit.text.text));
+                                        s.composer_edited();
+                                    }
+                                } else {
                                     save_queue_editor(s);
-                                })
-                                .build(k)
-                                .key("queue-edit-save"),
+                                }
+                            })
+                            .build(k)
+                            .key("queue-edit-save"),
                         ),
                 ),
         );
@@ -3236,6 +3288,7 @@ fn composer(s: &State, k: &Kit, narrow: bool, width: f32, height: f32, sidebar_w
         && references.reply.is_none()
         && references.mentions.is_none()
         && s.queued_messages.as_ref().is_none_or(Vec::is_empty)
+        && s.queue_editor.is_none()
         && !composer_panel;
     let empty = s.composer.text.is_empty() && s.composer.preedit().is_none();
     let idle = only_words && empty;
@@ -3314,7 +3367,7 @@ fn composer(s: &State, k: &Kit, narrow: bool, width: f32, height: f32, sidebar_w
             if mentions::slash_key(s, event, tx) {
                 return true;
             }
-            // Up arrow in an empty idle composer starts editing the latest editable user message.
+            // Prefer editing a pending message without taking it off the server queue.
             if event.key == rune::Key::Up
                 && event.mods == rune::Mods::default()
                 && s.composer.text.is_empty()
@@ -3322,14 +3375,23 @@ fn composer(s: &State, k: &Kit, narrow: bool, width: f32, height: f32, sidebar_w
                 && s.selected_attachments().is_empty()
                 && s.selected_repositories().is_empty()
                 && !s.chat_loading
-                && !s.running
                 && !s.is_room_selected()
                 && !s.editing_current_turn()
-                && let Some(task) = latest_editable_turn(s)
+                && s.queue_editor.is_none()
             {
-                s.begin_edit_turn(&task);
-                s.composer.focused = true;
-                return true;
+                if let Some(last) = s.queued_messages.as_deref().and_then(<[_]>::last) {
+                    if s.ready && !s.busy && !last.receiving {
+                        let (task, text) = (last.task.clone(), last.text.clone());
+                        edit_queued(s, &task, &text);
+                        return true;
+                    }
+                } else if !s.running
+                    && let Some(task) = latest_editable_turn(s)
+                {
+                    s.begin_edit_turn(&task);
+                    s.composer.focused = true;
+                    return true;
+                }
             }
             // Escape lets go of the message being answered, or cancels editing the latest turn.
             if event.key == rune::Key::Escape {
@@ -3451,6 +3513,11 @@ fn composer(s: &State, k: &Kit, narrow: bool, width: f32, height: f32, sidebar_w
         (Some(editor.w_full()), None)
     };
     let active = composer_send_enabled(s);
+    let options = s.running && !room && active && !editing_this && s.queued_messages.is_some();
+    // With a send mode and a draft, the model and the three other settings
+    // cannot share the shortest row. Reuse the existing input options key.
+    let fold_settings = disclose && options;
+    let show_settings = show_controls && (!fold_settings || options_open);
     let tools_open = s.panel.as_deref() == Some("composer-tools");
     let tools_ink = if clay {
         k.c.text_accent
@@ -3549,16 +3616,16 @@ fn composer(s: &State, k: &Kit, narrow: bool, width: f32, height: f32, sidebar_w
         .gap(4.0)
         .center_y()
         .children(
-            show_controls
+            show_settings
                 .then(|| super::panels::composer_speed(s, k, key))
                 .flatten(),
         )
         .children(
-            show_controls
+            show_settings
                 .then(|| super::bot_details::composer_approval(s, k, key))
                 .flatten(),
         )
-        .children((show_controls && plan_available).then(|| {
+        .children((show_settings && plan_available).then(|| {
             let ink = if !enabled {
                 k.c.text_faint
             } else if plan_active {
@@ -3616,23 +3683,31 @@ fn composer(s: &State, k: &Kit, narrow: bool, width: f32, height: f32, sidebar_w
                 pill = pill.border(0.5, k.c.bg_accent.alpha(0.38));
             }
             pill
-        }))
-        .children((disclose && (compact || options_open)).then(|| {
-            super::icon_key::icon_key(
-                "composer-options",
-                tr("输入选项"),
-                &icons::SLIDERS_HORIZONTAL,
-                key,
-                k,
-                if options_open {
-                    super::icon_key::Look::secondary()
-                } else {
-                    super::icon_key::Look::default()
-                },
-                |s: &mut State| s.composer_options_open = !s.composer_options_open,
-            )
-            .expanded(options_open)
         }));
+    let (actions, settings) = if fold_settings && options_open {
+        (
+            row().gap(4.0).center_y(),
+            Some(actions.w_full().justify_end()),
+        )
+    } else {
+        (actions, None)
+    };
+    let actions = actions.children((disclose && (compact || options_open || options)).then(|| {
+        super::icon_key::icon_key(
+            "composer-options",
+            tr("输入选项"),
+            &icons::SLIDERS_HORIZONTAL,
+            key,
+            k,
+            if options_open {
+                super::icon_key::Look::secondary()
+            } else {
+                super::icon_key::Look::default()
+            },
+            |s: &mut State| s.composer_options_open = !s.composer_options_open,
+        )
+        .expanded(options_open)
+    }));
     let voice_enabled = enabled
         && cfg!(any(
             target_os = "macos",
@@ -3694,24 +3769,33 @@ fn composer(s: &State, k: &Kit, narrow: bool, width: f32, height: f32, sidebar_w
     // Codex and Claude); a word or a file turns it back, so the next message can still go.
     let stopping = s.running && s.may_stop() && !draft;
     let allowed = if stopping { s.ready } else { active };
-    let show_queue_send =
-        s.running && !room && active && !editing_this && s.queued_messages.is_some();
+    let follow = options && s.follow_up_target().is_some();
     let (id, label, glyph, glyph_size) = if stopping {
         ("stop", "停止", &icons::SQUARE_BOLD, STOP_MARK)
-    } else if s.running && !room && !editing_this {
-        ("send", "立即补充", &icons::ARROW_UP_SEND, SEND_GLYPH)
+    } else if follow {
+        ("send", "补充当前任务", &icons::ARROW_UP_SEND, SEND_GLYPH)
+    } else if options && s.supplement_task.is_some() {
+        ("send", "排队发送", &icons::ARROW_UP_SEND, SEND_GLYPH)
     } else {
         ("send", "发送", &icons::ARROW_UP_SEND, SEND_GLYPH)
     };
-    let queue_send = show_queue_send.then(|| {
-        row()
-            .key("composer-queue-send")
+    let queue_send = options.then(|| {
+        let mode = if follow {
+            tr("补充")
+        } else if s.supplement_task.is_some() {
+            tr("排队")
+        } else {
+            tr("发送")
+        };
+        let button = row()
+            .key(SEND_MODE)
             .role("button")
-            .label(tr("排队发送"))
+            .label(tr("发送选项"))
             .focusable(true)
             .focus_halo(k, crate::theme::radius::PILL)
-            .h(if narrow { 32.0 } else { 28.0 })
-            .px(10.0)
+            .h(if narrow { 36.0 } else { 28.0 })
+            .px(8.0)
+            .gap(3.0)
             .center()
             .radius(crate::theme::radius::PILL)
             .fill(crate::theme::face_fill(k))
@@ -3720,20 +3804,19 @@ fn composer(s: &State, k: &Kit, narrow: bool, width: f32, height: f32, sidebar_w
             .press(k.c.pressed)
             .press_scale(0.96)
             .child(
-                text(tr("排队"))
+                text(mode)
                     .font(font(k, 12.0, 500.0))
                     .color(k.c.text_base)
                     .max_lines(1),
             )
+            .child(rune::icon(&icons::CHEVRON_DOWN, 13.0).color(k.c.text_muted))
             .on_press(|s: &mut State| {
-                if s.running
-                    && composer_send_enabled(s)
-                    && s.composer.preedit().is_none()
-                    && s.queued_messages.is_some()
-                {
-                    s.send_with(crate::model::SendOrigin::QueuedComposer);
+                if s.running && composer_send_enabled(s) && s.composer.preedit().is_none() {
+                    open_panel(s, SEND_MENU, None);
+                    s.menu_at = None;
                 }
-            })
+            });
+        s.motion.track_anchor(button, SEND_MODE)
     });
     // Inset the visible circle inside the existing pointer and touch target.
     let diameter = key - 4.0;
@@ -3796,11 +3879,13 @@ fn composer(s: &State, k: &Kit, narrow: bool, width: f32, height: f32, sidebar_w
         primary
     };
     // An empty one-line box has nothing to send, but a run to stop; a word there does.
-    let controls = controls.child(
-        actions
-            .children(queue_send)
-            .children((!compact || !idle || stopping).then_some(primary)),
-    );
+    let controls = controls
+        .child(
+            actions
+                .children(queue_send)
+                .children((!compact || !idle || stopping).then_some(primary)),
+        )
+        .children(settings);
     s.motion.mark_mounted_anchor("composer");
     let mut zone = col()
         .key("composer-zone")
@@ -4344,16 +4429,18 @@ fn thinking_rows(s: &State, k: &Kit) -> El {
                 )
                 .key("thinking-avatar")
             });
+            let narrow = super::island_dock::narrow(s);
+            let mut status = working(s, k, task);
             let head = super::timeline::reply_head(
                 s,
                 (Some(who), who["name"].as_str().unwrap_or("Bot")),
                 face,
                 false,
-                working(s, k, task),
+                if narrow { None } else { status.take() },
                 None,
                 k,
             );
-            said = said.child(head);
+            said = said.child(head).children(status);
         }
         rows = rows.child(said);
     }
@@ -6170,6 +6257,8 @@ mod tests {
             backend_session: Some(1),
             bots: vec![json!({"id": "b1", "name": "Dev"})],
             selected: Some("b1".into()),
+            supplement_task: Some("running".into()),
+            follow_up: Some(true),
             composer: TextEdit::new("正在写的草稿"),
             messages: vec![
                 json!({
@@ -6192,20 +6281,26 @@ mod tests {
             ],
             queued_messages: Some(vec![
                 QueuedMessage {
+                    receiving: false,
                     task: "q-text".into(),
                     text: "稍后执行这条".into(),
+                    follow_up: None,
                     has_attachments: false,
                     held: false,
                 },
                 QueuedMessage {
+                    receiving: false,
                     task: "q-files".into(),
                     text: String::new(),
+                    follow_up: None,
                     has_attachments: true,
                     held: false,
                 },
                 QueuedMessage {
+                    receiving: false,
                     task: "q-count".into(),
                     text: String::new(),
+                    follow_up: None,
                     has_attachments: true,
                     held: false,
                 },
@@ -6231,7 +6326,7 @@ mod tests {
             .into_iter()
             .find(|e| e.key.as_deref() == Some("send"))
             .expect("send button should render");
-        assert_eq!(send_el.label.as_deref(), Some(tr("立即补充").as_str()));
+        assert_eq!(send_el.label.as_deref(), Some(tr("补充当前任务").as_str()));
 
         // Attachment filenames and fallback count render on queued rows.
         let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
@@ -6246,13 +6341,10 @@ mod tests {
         rt.pointer_down(qx, qy);
         rt.pointer_up(qx, qy);
         rt.frame(0.0);
-        assert!(matches!(
-            rt.state.actions.pop(),
-            Some(Action::Send {
-                origin: SendOrigin::QueuedComposer,
-                ..
-            })
-        ));
+        assert_eq!(rt.state.panel.as_deref(), Some(SEND_MENU));
+        assert!(rt.state.actions.is_empty());
+        super::super::panels::close(&mut rt.state);
+        rt.frame(0.0);
 
         // Alt+Enter in composer also queues immediately when running.
         let (ix, iy) = rt.find("input").unwrap();
@@ -6332,7 +6424,7 @@ mod tests {
         rt.frame(0.0);
 
         assert!(rt.find("queue-promote-q-text").is_some());
-        assert!(rt.find("queue-promote-q-files").is_none());
+        assert!(rt.find("queue-promote-q-files").is_some());
         let (px, py) = rt.find("queue-promote-q-text").unwrap();
         rt.pointer_down(px, py);
         rt.pointer_up(px, py);

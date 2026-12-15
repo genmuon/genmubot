@@ -17,15 +17,15 @@ pub use execution::ephemeral_cli;
 pub use execution::personal_chat;
 pub use execution::plan_start;
 pub use execution::plan_without_cli_session;
-pub(crate) use execution::ready_bot;
 pub use execution::{clip, drain, handoff, last_reply, resume_waiting};
-pub(crate) use messages::hold_after_stop;
+pub(crate) use execution::{ready_bot, retry_sources};
 pub use messages::{
     cancel_queued, edit_queued, enqueue, enqueue_approval_result, enqueue_greeting, enqueue_in,
     freeze_queued_prompt, go_first, insert_from, insert_from_as, insert_from_room, receipt, remark,
     room_turn, room_turn_told, send, send_route, steer_as, supplement_target,
 };
 pub use messages::{enqueue_mail_watch, turn_compact_mode, turn_plan_mode, PLAN_MODE_PROMPT};
+pub(crate) use messages::{follow_up_at_checkpoint, hold_after_stop};
 pub use receipts::ReadRequest;
 pub use threads::{
     choice as thread_choice, close as close_thread, compact_thread, fork_thread, handoff_thread,
@@ -461,6 +461,9 @@ fn chat_entries(mut rows: rusqlite::Rows<'_>) -> rusqlite::Result<(Vec<Value>, b
             entry["event"] = event;
         }
         if kind == "user_message" {
+            if entry["continuation_reason"] == "follow_up" {
+                entry["follow_up_to"] = payload["follow_up"].clone();
+            }
             if let Some(display) = payload.get("display_content") {
                 entry["display_content"] = display.clone();
             }
@@ -758,11 +761,22 @@ async fn chat_for(
     out["has_more"] = (!back && more).into();
     out["queued"] = Value::Array(messages::queued_in(&c, &id, &q.thread, viewer)?);
     out["background"] = Value::Array(fleet::background::going(&c, &id, &q.thread, viewer)?);
-    out["supplement_task"] = json!(if room {
+    let target = if room {
         rooms::supplement_target(&c, &id, viewer)?
     } else {
         messages::supplement_target(&c, &id, &q.thread, viewer)?
-    });
+    };
+    // The running engine, not the selected vendor or a locally installed CLI,
+    // knows whether it can checkpoint. Read just its first output by task cursor.
+    let step_follow_up = match target.as_deref().filter(|_| !room) {
+        Some(task) => c.prepare_cached(
+            "SELECT json_extract(data,'$.step_follow_up') IS 1 AND (json_extract(data,'$.subtype') IS 'init' OR json_extract(data,'$.type') IS 'thread.started')
+             FROM events WHERE task_id=?1 AND kind='output' ORDER BY id LIMIT 1"
+        )?.query_row([task], |row|row.get::<_,bool>(0)).optional()?.unwrap_or(false),
+        None => false,
+    };
+    out["follow_up"] = step_follow_up.into();
+    out["supplement_task"] = json!(target);
     Ok(Json(out))
 }
 
@@ -789,6 +803,9 @@ pub struct BotMessage {
     queue: bool,
     #[serde(default)]
     supplement: Option<String>,
+    /// A non-interrupting follow-up is scoped to the turn visible at send time.
+    #[serde(default)]
+    expected_task: Option<String>,
     /// Per-turn execution mode: `"execute"` (default) or `"plan"` (read-only planning).
     #[serde(default)]
     pub mode: Option<String>,
@@ -998,6 +1015,99 @@ pub mod run_results;
 #[cfg(test)]
 mod tests;
 
+pub(crate) fn plan_tool(name: &str) -> bool {
+    matches!(name.rsplit("__").next(), Some("task_plan" | "TodoWrite"))
+}
+
+/// Project the plan from the same public fields the chat uses. Never copy the
+/// tool arguments, output, or hidden reasoning into a handoff.
+pub(crate) fn reported_plan(name: &str, input: &Value) -> Option<Value> {
+    if !plan_tool(name) && name != "todo_list" {
+        return None;
+    }
+    let decoded;
+    let input = if let Some(text) = input.as_str() {
+        decoded = serde_json::from_str::<Value>(text).ok()?;
+        &decoded
+    } else {
+        input
+    };
+    let list = if name == "todo_list" {
+        &input["items"]
+    } else {
+        input.get("steps").unwrap_or(&input["todos"])
+    };
+    let steps = list.as_array()?;
+    if steps.is_empty() || (name.ends_with("task_plan") && !valid_plan(list)) {
+        return None;
+    }
+    let mut shown = plan_steps(list);
+    let steps = shown.as_array_mut()?;
+    if steps.is_empty() {
+        return None;
+    }
+    let mut next = None;
+    let mut pending = None;
+    for (at, step) in steps.iter_mut().enumerate() {
+        let key = if step["text"].is_string() {
+            "text"
+        } else {
+            "content"
+        };
+        step[key] = json!(clip(
+            &crate::upgrade::without_secrets(step[key].as_str()?),
+            240
+        ));
+        if step["status"] == "in_progress" {
+            next.get_or_insert(at);
+        } else if step["status"] != "completed" && step["completed"] != true {
+            pending.get_or_insert(at);
+        }
+    }
+    Some(json!({"steps": shown, "next_index": next.or(pending)}))
+}
+
+pub(crate) fn valid_plan(list: &Value) -> bool {
+    list.as_array().is_some_and(|steps| {
+        (1..=12).contains(&steps.len())
+            && steps.iter().all(|step| {
+                step["text"]
+                    .as_str()
+                    .is_some_and(|text| !text.trim().is_empty())
+                    && matches!(
+                        step["status"].as_str(),
+                        Some("pending" | "in_progress" | "completed")
+                    )
+            })
+    })
+}
+
+pub(crate) fn event_plan(event: &Value) -> Option<Value> {
+    match event["type"].as_str()? {
+        "assistant" => event["message"]["content"]
+            .as_array()?
+            .iter()
+            .rev()
+            .find_map(|b| {
+                if !matches!(b["type"].as_str(), Some("tool_use" | "server_tool_use")) {
+                    return None;
+                }
+                reported_plan(b["name"].as_str()?, &b["input"])
+            }),
+        "item.completed" | "item.updated" | "item.started" => {
+            let item = &event["item"];
+            match item["type"].as_str()? {
+                "todo_list" => reported_plan("todo_list", item),
+                "mcp_tool_call" if item["status"] != "failed" && item["error"].is_null() => {
+                    reported_plan(item["tool"].as_str()?, &item["arguments"])
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 fn plan_steps(list: &Value) -> Value {
     list.as_array()
         .into_iter()
@@ -1081,7 +1191,7 @@ fn slim_output(data: Value) -> Value {
                 for key in ["name", "tool"] {
                     if let Some(name) = v.get(key).and_then(Value::as_str) {
                         block[key] = json!(name);
-                        plan |= matches!(name.rsplit("__").next(), Some("task_plan" | "TodoWrite"));
+                        plan |= plan_tool(name);
                     }
                 }
                 for key in ["input", "arguments"] {

@@ -3702,7 +3702,7 @@ fn batch_actions_partition_by_bot_chunk_at_twenty_and_localize_error_detail() {
 }
 
 #[test]
-fn promote_queued_runs_delete_then_send_atomically_and_recovers_on_errors() {
+fn promotion_is_one_targeted_patch_even_on_a_conflict_or_lost_reply() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     let (tw, listener) = TestWorker::launch();
@@ -3730,25 +3730,21 @@ fn promote_queued_runs_delete_then_send_atomically_and_recovers_on_errors() {
                 continue;
             }
             let req = request(&mut stream);
-            if req.method == "DELETE" && req.path == "/api/bots/alpha/queued/q-ok?thread=" {
-                respond(&mut stream, 200, &json!({"ok":true}));
-                continue;
-            }
-            if req.method == "DELETE" && req.path == "/api/bots/alpha/queued/q-fail-del?thread=" {
-                respond(&mut stream, 409, &json!({"error":"queued already started"}));
-                continue;
-            }
-            if req.method == "DELETE" && req.path == "/api/bots/alpha/queued/q-fail-send?thread=" {
-                respond(&mut stream, 200, &json!({"ok":true}));
-                continue;
-            }
-            if req.method == "POST" && req.path == "/api/bots/alpha/messages" {
+            assert_ne!(req.method, "DELETE");
+            assert_ne!(req.path, "/api/bots/alpha/messages");
+            if req.method == "PATCH" && req.path.starts_with("/api/bots/alpha/queued/") {
                 server_send_calls.fetch_add(1, Ordering::SeqCst);
                 *server_last_send_body.lock().unwrap() = req.body.clone();
-                if req.body["content"] == "发送失败的那条" {
-                    respond(&mut stream, 500, &json!({"error":"send failed"}));
-                } else {
-                    respond(&mut stream, 200, &json!({"task_id":"promoted"}));
+                assert_eq!(req.body["supplement"], "active");
+                assert_eq!(req.body["expected"], req.body["content"]);
+                match req.path.as_str() {
+                    "/api/bots/alpha/queued/q-ok?thread=" => {
+                        respond(&mut stream, 200, &json!({"task":"q-ok"}))
+                    }
+                    "/api/bots/alpha/queued/claimed?thread=" => {
+                        respond(&mut stream, 409, &json!({"error":"queued already started"}))
+                    }
+                    _ => respond(&mut stream, 500, &json!({"error":"request failed"})),
                 }
                 continue;
             }
@@ -3778,69 +3774,41 @@ fn promote_queued_runs_delete_then_send_atomically_and_recovers_on_errors() {
 
     let scope = Scope::new(session, "alpha", None);
 
-    // 1) Happy path: DELETE succeeds, then POST /messages succeeds with no queue:true.
-    tw.mutate(
-        1,
-        session,
-        Action::PromoteQueued {
-            scope: scope.clone(),
-            task: "q-ok".into(),
-            expected: "立刻发这条".into(),
-        },
-    );
-    tw.wait_for(
-        "queued promoted event",
-        |e| matches!(e, Event::QueuedPromoted { scope: s } if s == &scope),
-    );
-    let done = tw.wait_for("promote op 1 finished", |e| {
-        matches!(e, Event::Finished { operation: 1, .. })
-    });
-    assert!(matches!(done, Event::Finished { reply: Ok(()), .. }));
-    assert_eq!(send_calls.load(Ordering::SeqCst), 1);
-    let sent_body = last_send_body.lock().unwrap().clone();
-    assert_eq!(sent_body["content"], "立刻发这条");
-    assert!(sent_body.get("queue").is_none());
-
-    // 2) DELETE fails: must NOT call POST /messages and must NOT emit Unsent.
-    tw.mutate(
-        2,
-        session,
-        Action::PromoteQueued {
-            scope: scope.clone(),
-            task: "q-fail-del".into(),
-            expected: "已开始跑的那条".into(),
-        },
-    );
-    let del_err = tw.wait_for("promote op 2 finished", |e| {
-        matches!(
-            e,
-            Event::Finished { operation: 2, .. } | Event::Unsent { .. }
-        )
-    });
-    assert!(
-        matches!(del_err, Event::Finished { reply: Err(msg), .. } if msg == "queued already started")
-    );
-    assert_eq!(send_calls.load(Ordering::SeqCst), 1);
-
-    // 3) DELETE succeeds but POST fails: must emit Event::Unsent to restore text + Finished(Err).
-    tw.mutate(
-        3,
-        session,
-        Action::PromoteQueued {
-            scope: scope.clone(),
-            task: "q-fail-send".into(),
-            expected: "发送失败的那条".into(),
-        },
-    );
-    tw.wait_for(
-        "unsent recovery event",
-        |e| matches!(e, Event::Unsent { text, .. } if text == "发送失败的那条"),
-    );
-    let send_err = tw.wait_for("promote op 3 finished", |e| {
-        matches!(e, Event::Finished { operation: 3, .. })
-    });
-    assert!(matches!(send_err, Event::Finished { reply: Err(msg), .. } if msg == "send failed"));
-    assert_eq!(send_calls.load(Ordering::SeqCst), 2);
+    for (operation, task, text, error) in [
+        (1, "q-ok", "now", None),
+        (2, "claimed", "stale", Some("queued already started")),
+        (3, "failed", "", Some("request failed")),
+    ] {
+        tw.mutate(
+            operation,
+            session,
+            Action::PromoteQueued {
+                scope: scope.clone(),
+                task: task.into(),
+                target: "active".into(),
+                expected: text.into(),
+            },
+        );
+        if error.is_none() {
+            tw.wait_for(
+                "queued promoted event",
+                |e| matches!(e, Event::QueuedPromoted { scope: s } if s == &scope),
+            );
+        }
+        let finished = tw.wait_for(
+            "promotion completion without restoring a duplicate draft",
+            |e| {
+                matches!(e, Event::Finished{operation:id,..} if *id==operation)
+                    || matches!(e, Event::Unsent { .. } | Event::QueuedPromoted { .. })
+            },
+        );
+        let Event::Finished { reply, .. } = finished else {
+            panic!("unexpected send or restore")
+        };
+        assert_eq!(reply.as_ref().err().map(String::as_str), error);
+        assert_eq!(send_calls.load(Ordering::SeqCst), operation as usize);
+        assert_eq!(last_send_body.lock().unwrap()["content"], text);
+    }
 
     stop.store(true, Ordering::Release);
     tw.quit(false, false);

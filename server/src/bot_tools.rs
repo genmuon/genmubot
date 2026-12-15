@@ -540,7 +540,41 @@ pub fn executor(
     };
     Arc::new(move |name, arguments| -> ToolFuture {
         let scope = scope.clone();
-        Box::pin(async move { scope.call(&name, arguments).await })
+        Box::pin(async move {
+            if name == crate::tool_proxy::CHECKPOINT {
+                let app = &scope.app;
+                let offer = || {
+                    crate::bot_workbench::follow_up_at_checkpoint(
+                        app,
+                        &scope.bot,
+                        &scope.task,
+                        &arguments,
+                    )
+                    .map_err(|err| err.1)
+                };
+                if arguments["wait"] != true {
+                    return offer();
+                }
+                // Register before looking, otherwise a send between the read
+                // and the await would sleep until a second message arrived.
+                let wait = async {
+                    let mut updates = app.sync.follow_ups.subscribe();
+                    loop {
+                        let input = offer()?;
+                        if !input.is_null() {
+                            return Ok(input);
+                        }
+                        // Another task's input needs no database read. On lag,
+                        // recheck our own durable queue, which owns the message.
+                        while matches!(updates.recv().await, Ok(id) if id != scope.task) {}
+                    }
+                };
+                return tokio::time::timeout(std::time::Duration::from_secs(60), wait)
+                    .await
+                    .unwrap_or(Ok(Value::Null));
+            }
+            scope.call(&name, arguments).await
+        })
     })
 }
 /// What the Bot read below `from` is known at `to` now, so its next write there still keeps
@@ -1415,22 +1449,12 @@ impl Scope {
                 })
                 .await
             }
-            // The chat draws the list from this call's own arguments, so nothing is stored.
+            // The tool call in the event log is the plan, including after a restart.
             "task_plan" => {
-                let fine = |step: &Value| {
-                    step["text"]
-                        .as_str()
-                        .is_some_and(|text| !text.trim().is_empty())
-                        && matches!(
-                            step["status"].as_str(),
-                            Some("pending" | "in_progress" | "completed")
-                        )
-                };
-                match arguments["steps"].as_array() {
-                    Some(steps) if (1..=12).contains(&steps.len()) && steps.iter().all(fine) => {
-                        Ok(json!({"status":"shown"}))
-                    }
-                    _ => Err("Give 1 to 12 steps, each with text and a status of pending, in_progress or completed".into()),
+                if crate::bot_workbench::valid_plan(&arguments["steps"]) {
+                    Ok(json!({"status":"shown"}))
+                } else {
+                    Err("Give 1 to 12 steps, each with text and a status of pending, in_progress or completed".into())
                 }
             }
             "space_list" => {

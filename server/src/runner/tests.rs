@@ -2037,6 +2037,7 @@ async fn a_key_the_vendor_refuses_is_told_apart_from_other_failures() {
         let (_stop_tx, mut stop) = watch::channel(false);
         watch_child(
             &mut child,
+            None,
             "codex",
             vendor,
             Vec::new(),
@@ -2571,6 +2572,7 @@ async fn a_run_ends_when_the_model_is_done_though_its_background_shell_is_not() 
         Duration::from_secs(20),
         watch_child(
             &mut child,
+            None,
             "claude",
             false,
             Vec::new(),
@@ -3253,6 +3255,7 @@ async fn upstream_error_triggers_failover_from_stream_summary_and_watch_child() 
             let (_stop_tx, mut stop) = watch::channel(false);
             watch_child(
                 &mut child,
+                None,
                 "claude",
                 true,
                 Vec::new(),
@@ -3441,4 +3444,77 @@ proptest::proptest! {
             }
         }
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_keeps_the_pipe_for_follow_ups_and_drains_a_late_replay_before_ending() {
+    let (lease, mut calls) = crate::tool_proxy::tests::live_input().await;
+    let mut child = Command::new("python3")
+        .args([
+            "-u",
+            "-c",
+            r#"
+import json, sys
+first = json.loads(input())
+assert first["message"]["content"] == "first"
+print(json.dumps(dict(type="system", subtype="init", session_id="s")))
+second = json.loads(input())
+assert second["message"] == dict(role="user", content="second")
+assert second["uuid"] != first["uuid"]
+print(json.dumps(dict(first, isReplay=True)))
+print(json.dumps(dict(type="result",subtype="success",result="early")))
+assert sys.stdin.read() == ""
+print(json.dumps(dict(second, isReplay=True)))
+print(json.dumps(dict(type="assistant",message=dict(content=[dict(type="text", text="done")]))))
+print(json.dumps(dict(type="result",subtype="success",result="done")))
+"#,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let input = ClaudeInput::new(
+        lease.config().clone(),
+        child.stdin.take().unwrap(),
+        "first".into(),
+    );
+    let (tx, mut events) = mpsc::channel(24);
+    let (_hold, mut stop) = watch::channel(false);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        watch_child(
+            &mut child,
+            Some(input),
+            "claude",
+            false,
+            Vec::new(),
+            None,
+            tx,
+            &mut stop,
+            std::future::pending(),
+            || {},
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(calls.try_recv().unwrap(), json!({"wait":true}));
+    assert_eq!(
+        calls.try_recv().unwrap(),
+        json!({"received":"674f1c80-e5d2-4331-88f9-bfc23a1d6cf8"})
+    );
+    let mut results = Vec::new();
+    let mut enabled = false;
+    while let Ok((_, event)) = events.try_recv() {
+        assert_ne!(event["isReplay"], true);
+        enabled |= event["step_follow_up"] == true;
+        if event["type"] == "result" {
+            results.push(event["result"].clone());
+        }
+    }
+    assert!(enabled);
+    assert_eq!(results, vec![json!("done")]);
 }

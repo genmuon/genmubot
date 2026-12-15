@@ -197,15 +197,8 @@ fn insert(a: &crate::App, tx: &Connection, m: NewMessage) -> Result<String, ApiE
     )?;
     Ok(message_id)
 }
-/// A message from the user takes over from the run in progress instead of waiting behind it, and
-/// the new run picks the same conversation up. Routines finish first: nothing would resume them.
-/// Neither does a job another bot handed out, whose reply is owed back.
-// Known limit: the CLIs can't take input mid-run, so this ends the running command too; Codex's
-// app-server has `turn/steer` if that ever costs real work. A message sent in the moment between
-// two runs still waits for the next one.
-/// Only ordinary chat in the same tab: workflows and other tabs finish first.
-/// In the team Bots' workbench a message only takes over a turn its own author started;
-/// someone else's waits behind it and runs next. Returns the prompt and the turn it stopped.
+/// Only an explicit takeover or a direct answer may stop the current command.
+/// Other tabs, workflows, and another member's tasks always finish first.
 pub fn steer_as(
     a: &App,
     c: &Connection,
@@ -218,11 +211,14 @@ pub fn steer_as(
         return Ok((prompt.to_owned(), None));
     };
     halt(a, c, &task)?;
-    let prompt = format!(
+    Ok((steering_prompt(&doing, prompt), Some(task)))
+}
+
+fn steering_prompt(doing: &str, prompt: &str) -> String {
+    format!(
         "（用户在你工作途中发来下面这条消息，运行因此中断，正在跑的命令可能没跑完。中断前在做：{}\n把这条消息当作补充或调整，接着做完；用户要你停才停。）\n\n{prompt}",
-        clip(&doing, 2000)
-    );
-    Ok((prompt, Some(task)))
+        clip(doing, 2000)
+    )
 }
 
 /// A run waiting on an approval card is not cut short: that would throw the card away.
@@ -236,19 +232,6 @@ fn interruption_target(
         return Ok(None);
     };
     Ok((!awaits_card(c, &task)?).then_some((task, doing)))
-}
-
-/// The run of this tab a message could take over is waiting on a card someone has to answer.
-pub(super) fn waits_on_card(
-    c: &Connection,
-    bot: &str,
-    thread: &str,
-    author: Option<&str>,
-) -> rusqlite::Result<bool> {
-    match running_turn(c, bot, thread, author)? {
-        Some((task, _)) => awaits_card(c, &task),
-        None => Ok(false),
-    }
 }
 
 /// An approval card (not a question, which a typed reply answers) still open for the run or the
@@ -611,6 +594,15 @@ pub(super) fn retried(c: &Connection, bot: &str, thread: &str, old: &str) -> rus
     }
     Ok(())
 }
+// Server-added delivery state isn't part of the original request. Explicit queue
+// choices, by contrast, distinguish two requests with the same id.
+fn remove_delivery_state(fields: &mut serde_json::Map<String, Value>) {
+    fields.remove("queued_prompt");
+    if fields.remove("follow_up").is_some() {
+        fields.remove("queue");
+    }
+}
+
 /// Only a resend of a failed user message in the same conversation may drop missing widgets.
 fn recover_widget_mentions(
     c: &Connection,
@@ -637,6 +629,7 @@ fn recover_widget_mentions(
         fields.remove("widget_context");
         fields.remove("retry_of");
         fields.remove("retry_mentions");
+        remove_delivery_state(fields);
     }
     let mut request = payload.clone();
     request.as_object_mut().unwrap().remove("retry_of");
@@ -833,6 +826,18 @@ async fn send_as(
         if let Some(task) = &m.supplement {
             payload["supplement"] = json!(task);
         }
+        if let Some(expected) = &m.expected_task {
+            if m.queue
+                || m.supplement.is_some()
+                || room
+                || m.retry_of.is_some()
+                || m.display_content.is_some()
+                || crate::channels::outside(&a, &m.request_id)
+            {
+                return Err(bad("发送选项无效。"));
+            }
+            payload["expected_task"] = json!(expected);
+        }
         // A team Bot gives an admin's turns its whole toolset (`team::central::member_turn`).
         if admin && author.is_some() {
             payload["team_admin"] = true.into();
@@ -870,13 +875,9 @@ async fn send_as(
             let mut previous: Value = serde_json::from_str(&previous).unwrap_or_default();
             if let Some(fields) = previous.as_object_mut() {
                 fields.remove("widget_context");
-                fields.remove("queued_prompt");
+                remove_delivery_state(fields);
                 fields.remove("personal_node_author");
                 fields.remove("workbench_guest");
-                // Queued by the server, not by the request.
-                if fields.remove("behind_card").is_some() {
-                    fields.remove("queue");
-                }
                 fields.remove("handed_off");
                 fields.remove("retried");
                 if let Some(original) = fields.remove("queued_original_content") {
@@ -965,7 +966,7 @@ async fn send_as(
                 return Err(conflict("当前任务已变化，消息仍保留在草稿中。"));
             }
         }
-        let answered = if m.queue || m.supplement.is_some() {
+        let answered = if m.queue || m.supplement.is_some() || m.expected_task.is_some() {
             approvals::ChatQuestion::None
         } else {
             approvals::answer_in_chat(&tx, &bot_id, &m.thread, by)?
@@ -975,24 +976,40 @@ async fn send_as(
         } else {
             None
         };
-        // A run waiting on an approval card keeps it and goes on: a message sent meanwhile
-        // ("ok, go on") waits behind it in the queue, where it can still be edited or withdrawn.
-        // Text the queue can't show just waits behind the run.
+        // A normal follow-up must never kill a command. Use the existing editable
+        // queue until the engine can continue at a complete step, or the turn ends.
         if !room
             && !m.queue
             && m.supplement.is_none()
             && matches!(answered, approvals::ChatQuestion::None)
             && m.display_content.is_none()
+            && m.retry_of.is_none()
             && !crate::channels::outside(&a, &m.request_id)
-            && waits_on_card(&tx, &bot_id, &m.thread, by)?
         {
-            m.queue = true;
-            payload["queue"] = true.into();
-            payload["behind_card"] = true.into();
+            let active = running_turn(&tx, &bot_id, &m.thread, by)?;
+            if active.is_some() || m.expected_task.is_some() {
+                m.queue = true;
+                payload["queue"] = true.into();
+                // Rich messages need a fresh execution scope. A late send must
+                // never become an answer or an instruction to a different run.
+                payload["follow_up"] = Value::Null;
+                if let Some((active, _)) = active {
+                    if m.expected_task.as_ref().is_none_or(|id| id == &active)
+                        && attached.is_empty()
+                        && mentioned.is_none()
+                        && m.reply.is_none()
+                        && !awaits_card(&tx, &active)?
+                        && turn_plan_mode(&tx, &active) == (payload["mode"] == "plan")
+                    {
+                        payload["follow_up"] = active.into();
+                    }
+                }
+            }
         }
         // Do not interrupt an ordinary run with a pending question if the reply was ambiguous.
         let (prompt, halted) = if room
             || m.queue
+            || m.retry_of.is_some()
             || pull_answer.is_some()
             || matches!(answered, approvals::ChatQuestion::Ambiguous)
         {
@@ -1018,6 +1035,7 @@ async fn send_as(
                 halted.as_deref(),
                 m.retry_of.as_deref(),
                 m.supplement.as_deref(),
+                payload["follow_up"].as_str(),
             ]
             .into_iter()
             .flatten()
@@ -1073,6 +1091,9 @@ async fn send_as(
             )?;
         }
         tx.commit()?;
+        if let Some(target) = payload["follow_up"].as_str() {
+            let _ = a.sync.follow_ups.send(target.to_owned());
+        }
         (id, matches!(answered, approvals::ChatQuestion::Answered(_)))
     };
     let (message_id, answered_question) = message_id;
@@ -1105,6 +1126,146 @@ async fn send_as(
     message_result(&c, &message_id)
 }
 
+/// Reserve the existing queue slot. Keep queued_prompt until the worker claims
+/// it so the normal restart recovery and Stop still apply during the hand-off.
+fn take_next(
+    tx: &rusqlite::Transaction<'_>,
+    active: &str,
+    next: &str,
+    prefix: &str,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "UPDATE bot_messages SET payload=json_set(payload,'$.queued_prompt.takeover',?2)
+                WHERE task_id=?1",
+        [next, prefix],
+    )?;
+    go_first(tx, active, next)?;
+    Ok(())
+}
+
+/// Only one in-flight delivery per engine. Use the first message ID as the
+/// receipt, and the existing Stop hold while accepting it. A crash after sending
+/// but before acknowledgement must not automatically repeat a real write.
+pub(crate) fn follow_up_at_checkpoint(
+    a: &App,
+    bot: &str,
+    active: &str,
+    request: &Value,
+) -> Result<Value, ApiError> {
+    let c = a.db();
+    let tx = c.unchecked_transaction()?;
+    if let Some(receipt) = request["received"]
+        .as_str()
+        .or_else(|| request["declined"].as_str())
+    {
+        let received = request["received"].is_string();
+        let ids = tx
+            .prepare_cached(
+                "SELECT q.id FROM tasks q INDEXED BY tasks_bot_status
+             CROSS JOIN bot_messages m ON m.task_id=q.id
+             WHERE q.status='queued' AND q.bot_id=?1 AND m.continuation_reason='held'
+             AND json_extract(m.payload,'$.follow_up')=?2
+             AND json_extract(m.payload,'$.queued_prompt.receipt')=?3
+             ORDER BY q.created_at,q.rowid",
+            )?
+            .query_map(params![bot, active, receipt], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if ids.is_empty() {
+            return Ok(tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM bot_messages WHERE task_id=?1 AND bot_id=?2
+                 AND continuation_reason='follow_up' AND json_extract(payload,'$.follow_up')=?3)",
+                    params![receipt, bot, active],
+                    |r| r.get::<_, bool>(0),
+                )?
+                .into());
+        }
+        let thread = thread_of(&tx, active)?;
+        for id in ids {
+            if !received {
+                tx.execute("UPDATE bot_messages SET continuation_reason='',
+                    payload=json_set(json_remove(payload,'$.queued_prompt.receipt'),'$.follow_up',NULL)
+                    WHERE task_id=?1",[&id])?;
+                continue;
+            }
+            tx.execute(
+                "UPDATE bot_messages SET continuation='native',continuation_reason='follow_up',
+                payload=json_remove(payload,'$.queued_prompt') WHERE task_id=?1",
+                [&id],
+            )?;
+            tx.execute("UPDATE tasks SET status='completed',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",[&id])?;
+            event(&tx, &id, "completed", json!({"follow_up":active}))?;
+        }
+        tx.commit()?;
+        drop(c);
+        crate::sync_hub::bump_chat_for_thread(a, bot, &thread);
+        a.sync.bump_bots();
+        return Ok(true.into());
+    }
+    let mut ids = Vec::<String>::new();
+    let mut text = String::new();
+    let mut author = None::<String>;
+    {
+        let mut query = tx.prepare_cached(&format!(
+            "SELECT q.id, m.author, json_extract(m.payload,'$.queued_prompt.before') || q.prompt
+                    || json_extract(m.payload,'$.queued_prompt.after')
+             FROM tasks q INDEXED BY tasks_bot_status CROSS JOIN bot_messages m ON m.task_id=q.id
+             JOIN tasks t ON t.id=?2 AND t.bot_id=q.bot_id AND t.status='running'
+             JOIN bot_messages prev ON prev.task_id=t.id AND prev.author IS m.author
+             WHERE q.bot_id=?1 AND q.status='queued' AND m.origin='user' AND prev.origin='user'
+             AND m.continuation='queued' AND m.continuation_reason<>'held'
+             AND json_extract(m.payload,'$.follow_up')=?2
+             AND json_type(m.payload,'$.queued_prompt')='object'
+             AND json_type(m.payload,'$.queued_prompt.takeover') IS NULL
+             AND json_extract(m.payload,'$.mode') IS json_extract(prev.payload,'$.mode')
+             AND json_extract(m.payload,'$.team_admin') IS json_extract(prev.payload,'$.team_admin')
+             AND json_extract(m.payload,'$.workbench_guest') IS json_extract(prev.payload,'$.workbench_guest')
+             AND json_extract(m.payload,'$.personal_node_author') IS json_extract(prev.payload,'$.personal_node_author')
+             AND {}={} ORDER BY q.created_at,q.rowid", threads::of("q.id"), threads::of("t.id")
+        ))?;
+        let mut rows = query.query(params![bot, active])?;
+        while let Some(row) = rows.next()? {
+            let message: String = row.get(2)?;
+            if text.len() + message.len() + usize::from(!ids.is_empty()) * 2 > 32000 {
+                break;
+            }
+            if !ids.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(&message);
+            ids.push(row.get(0)?);
+            author = row.get(1)?;
+        }
+    }
+    if ids.is_empty() {
+        return Ok(Value::Null);
+    }
+    let thread = thread_of(&tx, active)?;
+    if supplement_target(&tx, bot, &thread, author.as_deref())?.as_deref() != Some(active) {
+        return Ok(Value::Null);
+    }
+    a.hooks.policy().require_admission(a)?;
+    a.hooks.policy().require_policy(a)?;
+    let receipt = &ids[0];
+    for id in &ids {
+        tx.execute(
+            "UPDATE bot_messages SET continuation_reason='held',
+            payload=json_set(payload,'$.queued_prompt.receipt',?2) WHERE task_id=?1",
+            params![id, receipt],
+        )?;
+    }
+    tx.commit()?;
+    drop(c);
+    crate::sync_hub::bump_chat_for_thread(a, bot, &thread);
+    Ok(json!({"text":text,"receipt":receipt}))
+}
+
+/// An input being delivered cannot be edited out from under its receiver. If
+/// that receiver has gone away, the ordinary held row is editable again.
+const RECEIVING: &str = "json_type(m.payload,'$.queued_prompt.receipt') IS NOT NULL AND EXISTS(
+    SELECT 1 FROM tasks owner WHERE owner.id=json_extract(m.payload,'$.follow_up')
+    AND owner.status='running')";
+
 /// Only a user stop pauses deferred messages. Steering, cancelling a queued
 /// message and a late stop of a finished task must leave other work alone.
 pub(crate) fn hold_after_stop(c: &Connection, bot: &str, task: &str) -> rusqlite::Result<()> {
@@ -1113,7 +1274,8 @@ pub(crate) fn hold_after_stop(c: &Connection, bot: &str, task: &str) -> rusqlite
     }
     c.execute(
         &format!(
-            "UPDATE bot_messages SET continuation_reason='held' WHERE task_id IN (
+            "UPDATE bot_messages SET continuation_reason='held',
+              payload=json_remove(payload,'$.queued_prompt.takeover','$.queued_prompt.receipt') WHERE task_id IN (
               SELECT q.id FROM tasks t JOIN bot_messages current ON current.task_id=t.id
               JOIN tasks q ON q.bot_id=t.bot_id AND q.status='queued'
               JOIN bot_messages m ON m.task_id=q.id AND m.author IS current.author
@@ -1136,17 +1298,23 @@ pub(super) fn queued_in(
 ) -> rusqlite::Result<Vec<Value>> {
     // Prefer the few active rows over scanning this Bot's entire history in date order.
     c.prepare_cached(&format!(
-        "SELECT t.id,t.prompt,coalesce(json_array_length(m.payload,'$.attachments'),0)>0,m.continuation_reason='held'
+        "SELECT t.id,t.prompt,coalesce(json_array_length(m.payload,'$.attachments'),0)>0,
+                m.continuation_reason='held',json_extract(m.payload,'$.follow_up'),({RECEIVING})
          FROM tasks t INDEXED BY tasks_bot_status CROSS JOIN bot_messages m ON m.task_id=t.id
          WHERE t.bot_id=?1 AND {}=?2 AND m.author IS ?3 AND t.status='queued'
          AND m.continuation='queued' AND json_type(m.payload,'$.queued_prompt')='object'
+         AND json_type(m.payload,'$.queued_prompt.takeover') IS NULL
          ORDER BY t.created_at,t.rowid",
         threads::of("t.id"),
     ))?
     .query_map(params![bot, thread, author], |row| {
         let mut item = json!({"task":row.get::<_,String>(0)?,"text":row.get::<_,String>(1)?,"has_attachments":row.get::<_,bool>(2)?});
-        if row.get::<_,bool>(3)? {
+        if row.get::<_,bool>(5)? {
+            item["receiving"] = true.into();
+        } else if row.get::<_,bool>(3)? {
             item["held"] = true.into();
+        } else if let Some(id) = row.get::<_,Option<String>>(4)? {
+            item["follow_up"] = id.into();
         }
         Ok(item)
     })?
@@ -1166,6 +1334,9 @@ pub struct QueueEdit {
     content: String,
     #[serde(default)]
     resume: bool,
+    /// Explicitly take over exactly the turn shown when the action was chosen.
+    #[serde(default)]
+    supplement: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1186,7 +1357,7 @@ fn queue_row(
     let author = a.hooks.policy().author(a, headers).map(|(user, _)| user);
     let found: Option<(String, String, String)> = c.query_row(
         &format!(
-            "SELECT t.status,m.continuation,m.payload FROM tasks t JOIN bot_messages m ON m.task_id=t.id
+            "SELECT t.status,CASE WHEN {RECEIVING} THEN 'sending' ELSE m.continuation END,m.payload FROM tasks t JOIN bot_messages m ON m.task_id=t.id
              WHERE t.id=?1 AND t.bot_id=?2 AND {}=?3 AND m.author IS ?4",
             threads::of("t.id"),
         ),
@@ -1204,7 +1375,11 @@ fn queue_row(
 }
 
 fn require_waiting(status: &str, continuation: &str, payload: &Value) -> Result<(), ApiError> {
-    if status == "queued" && continuation == "queued" && payload["queued_prompt"].is_object() {
+    if status == "queued"
+        && continuation == "queued"
+        && payload["queued_prompt"].is_object()
+        && payload["queued_prompt"]["takeover"].is_null()
+    {
         Ok(())
     } else {
         Err(conflict("这条消息已开始处理。"))
@@ -1235,12 +1410,59 @@ pub async fn edit_queued(
         return Err(bad("消息太长，请缩短，或把文字放进附件"));
     }
     let current = payload["content"].as_str().unwrap_or_default();
-    if edit.resume {
+    let mut woken = Vec::new();
+    let mut stopped = Vec::new();
+    if let Some(target) = &edit.supplement {
+        if edit.resume || edit.expected != current || edit.content != current {
+            return Err(conflict("排队消息已在别处修改，请重新打开。"));
+        }
+        let policy = a.hooks.policy();
+        policy.require_admission(&a)?;
+        policy.require_policy(&a)?;
+        let author = policy.author(&a, &headers).map(|(user, _)| user);
+        let by = author.as_deref();
+        policy.central_watch_only(&a, (by, policy.admin(&headers)), &bot, &scope.thread)?;
+        let room = rooms::is_room(&tx, &bot)?;
+        let active = if room {
+            rooms::supplement_target(&tx, &bot, by)?
+        } else {
+            supplement_target(&tx, &bot, &scope.thread, by)?
+        };
+        let held: bool = tx.query_row(
+            "SELECT continuation_reason='held' FROM bot_messages WHERE task_id=?1",
+            [&task],
+            |row| row.get(0),
+        )?;
+        if held || active.as_ref() != Some(target) {
+            return Err(conflict("当前任务已变化，排队消息未改动。"));
+        }
+        if let Some(guest) = policy.workbench_guest(&a, &headers) {
+            if guest || policy.workbench_guest_for_task(&tx, target)? != Some(false) {
+                tx.execute("UPDATE bot_messages SET payload=json_set(payload,'$.workbench_guest',json('true')) WHERE task_id=?1", [&task])?;
+            }
+        }
+        // The original task owns the validated attachments, mentions and reply. Keep them
+        // and the request receipt together, even if the client misses the PATCH response.
+        if room {
+            freeze_queued_prompt(&tx, &task)?;
+            woken = rooms::supplement(&a, &tx, &bot, &task, by)?;
+        } else {
+            let doing: String = tx.query_row(
+                "SELECT prompt FROM task_execution_prompts WHERE task_id=?1",
+                [target],
+                |row| row.get(0),
+            )?;
+            take_next(&tx, target, &task, &steering_prompt(&doing, ""))?;
+            crate::halt_tasks(&tx, target, crate::STOP_REQUESTED, |id| {
+                stopped.push(id.to_owned())
+            })?;
+        }
+    } else if edit.resume {
         if edit.expected != current || edit.content != current {
             return Err(conflict("排队消息已在别处修改，请重新打开。"));
         }
         tx.execute(
-            "UPDATE bot_messages SET continuation_reason='' WHERE task_id=?1 AND continuation_reason='held'",
+            "UPDATE bot_messages SET continuation_reason='',payload=json_remove(payload,'$.queued_prompt.receipt') WHERE task_id=?1 AND continuation_reason='held'",
             [&task],
         )?;
     } else if edit.content != current {
@@ -1267,7 +1489,14 @@ pub async fn edit_queued(
     drop(c);
     crate::sync_hub::bump_chat_for_thread(&a, &bot, &scope.thread);
     a.sync.bump_bots();
-    if edit.resume {
+    for id in stopped {
+        crate::signal_stop(&a, &id);
+    }
+    for member in woken {
+        a.sync.bump_chat(&member);
+        drain(&a, &member);
+    }
+    if edit.resume || edit.supplement.is_some() {
         drain(&a, &bot);
     }
     Ok(Json(json!({"task":task})))
@@ -1314,7 +1543,8 @@ pub async fn cancel_queued(
 pub fn freeze_queued_prompt(tx: &rusqlite::Transaction<'_>, task: &str) -> rusqlite::Result<()> {
     if tx.execute(
         "INSERT INTO task_execution_prompts(task_id,prompt)
-         SELECT m.task_id,json_extract(m.payload,'$.queued_prompt.before') || t.prompt
+         SELECT m.task_id,coalesce(json_extract(m.payload,'$.queued_prompt.takeover'),'')
+                  || json_extract(m.payload,'$.queued_prompt.before') || t.prompt
                   || json_extract(m.payload,'$.queued_prompt.after')
          FROM bot_messages m JOIN tasks t ON t.id=m.task_id
          WHERE m.task_id=?1 AND json_type(m.payload,'$.queued_prompt')='object'",

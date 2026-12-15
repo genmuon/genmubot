@@ -178,7 +178,7 @@ pub fn definitions_with_provider(
                 "arguments":{"type":"object","description":"工具参数"}
             }
         })),
-        tool("task_plan", "活要分三步以上时，先用这个工具列出步骤，用户会在聊天里看到一张任务清单。每次调用都给完整的清单：开始做哪一步就把它标成 in_progress，做完标成 completed，同一时间只有一步 in_progress，全部做完再调用一次都标成 completed。一两步就能答完的不用列。", json!({
+        tool("task_plan", "活要分三步以上时，先用这个工具列出步骤，用户会在聊天里看到一张任务清单。每次调用都给完整的清单：开始做哪一步就把它标成 in_progress，做完标成 completed，同一时间只有一步 in_progress，全部做完再调用一次都标成 completed。失败后先核实结果，再更新剩余步骤和做法，保留已完成步骤。一两步就能答完的不用列。", json!({
             "type":"object",
             "required":["steps"],
             "additionalProperties":false,

@@ -91,6 +91,11 @@ jobs:
         run: |
           cargo clippy --locked --manifest-path server/Cargo.toml --all-targets -- -D warnings
           cargo test --locked --manifest-path server/Cargo.toml
+      - name: Check agent outcomes and interruption recovery offline
+        run: |
+          python3 scripts/test-eval-runtime.py
+          cargo build --locked --manifest-path server/Cargo.toml --bin genmubot
+          python3 scripts/eval-runtime.py target/debug/genmubot --runs 1 --require-trace
 
   client-rune-ubuntu:
     name: Client Rune (ubuntu-latest)

@@ -553,6 +553,69 @@ async fn a_card_pins_the_verified_account_and_replacing_a_login_retires_only_its
         assert_eq!(get(&a, &c, id).unwrap()["status"], status);
     }
 }
+#[test]
+fn only_a_real_retry_inherits_an_identical_connector_receipt() {
+    for status in [
+        "executed",
+        "approved",
+        "unknown",
+        "pending",
+        "failed",
+        "cancelled",
+    ] {
+        let a = fixture();
+        let action = make(&a);
+        {
+            let c = a.db();
+            c.execute_batch(r#"
+                UPDATE tasks SET status='interrupted' WHERE id='t';
+                INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES
+                 ('again','b','send mail','failed','k2'),('last','b','send mail','running','k3');
+                INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason) VALUES
+                 ('m1','b','one','t','{"retried":true}','fresh',''),
+                 ('m2','b','two','again','{"retried":true,"retry_of":"t"}','fresh',''),
+                 ('m3','b','three','last','{"retry_of":"again"}','fresh','');
+                INSERT INTO task_access(task_id,access,connectors,computer_use) VALUES('last','workspace',NULL,0);
+            "#).unwrap();
+            c.execute(
+                "UPDATE connector_actions SET status=?1,result='private-result'",
+                [status],
+            )
+            .unwrap();
+        }
+        let submit = || submit_prepared(&a, "b", "last", &request(), || Ok(())).unwrap();
+        let reply = submit();
+        let protected = !matches!(status, "failed" | "cancelled");
+        assert_eq!(
+            reply["action_id"] == action["id"],
+            protected,
+            "{status}: {reply}"
+        );
+        assert!(!reply.to_string().contains("private-result"));
+        if protected {
+            assert_eq!(
+                reply["status"],
+                if status == "pending" {
+                    "pending_approval"
+                } else {
+                    status
+                }
+            );
+            a.db()
+                .execute(
+                    "UPDATE bot_messages SET payload='{}' WHERE task_id='last'",
+                    [],
+                )
+                .unwrap();
+            assert_ne!(
+                submit()["action_id"],
+                action["id"],
+                "a fresh request is independent"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn approval_runs_the_stored_request_once_and_reports_back() {
     let a = fixture();

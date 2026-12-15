@@ -535,9 +535,7 @@ pub fn pick_folder(
 ) {
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     if !s.fixture && s.file_picker.is_none() {
-        let future = rfd::AsyncFileDialog::new()
-            .set_title(tr(title))
-            .pick_folder();
+        let future = super::file_dialog(s, tx, |picker| picker.set_title(tr(title)).pick_folder());
         crate::view::composer_attachments::native_picker(
             s,
             tx,
@@ -596,7 +594,7 @@ pub fn close(s: &mut State) {
     match s.panel.as_deref() {
         Some("emoji-picker") => return super::emoji_picker::close(s),
         Some("room") => return super::room::close(s),
-        Some("repository-picker") => return super::repositories::reset(s),
+        Some(super::repositories::PICKER) => return super::repositories::reset(s),
         Some("composer-model") => s.model_menu = Default::default(),
         Some("mail") => s.mail.hide(),
         Some(super::mail::CARD) => return super::mail::close_card(s),
@@ -660,6 +658,11 @@ pub fn close(s: &mut State) {
             s.edits.remove(super::SELECT_OPEN);
         }
         _ => {}
+    }
+    // A widget menu does not own the card's pending edits or confirmation.
+    if s.panel.is_some() && s.popouts.top().is_some() && !super::popout::has_sheet(s) {
+        s.panel = None;
+        return;
     }
     // A question left open goes with the sheet, so Escape never has a hidden one to put away.
     {
@@ -998,7 +1001,7 @@ pub fn open(s: &mut State, panel: &str, path: Option<&str>) {
     }
     choose_owned_team_settings(s, None);
     super::bot_pulls::dismiss(s);
-    s.panel = Some(panel.to_string());
+    super::popout::show(s, panel);
     s.panel_data = Value::Null;
     // What went wrong on the last page is not this one's to show.
     s.error = None;
@@ -1111,9 +1114,6 @@ pub fn panel(s: &State, k: &Kit, width: f32) -> El {
     }
     if page == super::quota::KEEP {
         return super::quota::keep_panel(s, k);
-    }
-    if page == "repository-picker" {
-        return super::repositories::panel(s, k);
     }
     if page == "new-bot" {
         return new_bot(s, k);
@@ -2057,6 +2057,9 @@ pub(in crate::view) fn stacked_w(
     view: [f32; 2],
     close: fn(&mut State),
 ) -> El {
+    if super::popout::in_prompt(s) {
+        return sheet.role("dialog").w_full().h_full().window_drag();
+    }
     let w = width.min(view[0] - 40.0);
     let h = height.min(760.0).min(view[1] - 32.0);
     crate::theme::shade(

@@ -70,8 +70,10 @@ fn a_held_message_can_resume_with_attachments_without_sending_the_draft() {
     let mut s = state();
     s.composer = TextEdit::new("keep draft");
     s.queued_messages = Some(vec![crate::model::QueuedMessage {
+        receiving: false,
         task: "held".into(),
         text: String::new(),
+        follow_up: None,
         has_attachments: true,
         held: true,
     }]);
@@ -91,11 +93,14 @@ fn composer_send_options_preserve_the_draft_and_allow_pending_message_changes() 
     let mut s = state();
     s.running = true;
     s.supplement_task = Some("running".into());
+    s.follow_up = Some(true);
     s.thinking = vec![("running".into(), "b".into(), String::new())];
     s.composer = TextEdit::new("保留这段草稿");
     s.queued_messages = Some(vec![crate::model::QueuedMessage {
+        receiving: false,
         task: "pending".into(),
         text: "原来的正文".into(),
+        follow_up: None,
         has_attachments: false,
         held: false,
     }]);
@@ -106,6 +111,24 @@ fn composer_send_options_preserve_the_draft_and_allow_pending_message_changes() 
         settle_rt(rt);
         assert_eq!(rt.panel(), Some("composer-send-options"));
     };
+    settle_rt(&mut rt);
+    rt.tap_key("composer-queue-send");
+    settle_rt(&mut rt);
+    assert_eq!(rt.panel(), Some("composer-send-options"));
+    let [x, y, w, _] = rect(&rt, "composer-queue-send");
+    let [mx, my, mw, _] = rect(&rt, "composer-follow-up");
+    assert!(
+        mx <= x + w && mx + mw >= x && my < y,
+        "{mx} {my} {mw} vs {x} {y} {w}"
+    );
+    rt.tap_key("composer-follow-up");
+    assert!(matches!(
+        rt.state.actions.pop(),
+        Some(Action::Send {
+            origin: SendOrigin::FollowUpComposer(task),
+            ..
+        }) if task == "running"
+    ));
     open(&mut rt);
     rt.tap_key("composer-stop");
     assert!(matches!(rt.state.actions.pop(), Some(Action::Stop(task)) if task == "running"));
@@ -153,6 +176,78 @@ fn composer_send_options_preserve_the_draft_and_allow_pending_message_changes() 
     assert_eq!(rt.state.composer.text, "保留这段草稿");
 }
 
+#[test]
+fn enter_respects_the_running_engines_capability_and_up_edits_only_a_pending_draft() {
+    for (supported, attachment) in [
+        (None, false),
+        (Some(false), false),
+        (Some(true), true),
+        (Some(true), false),
+    ] {
+        let mut s = state();
+        s.running = true;
+        s.supplement_task = Some("running".into());
+        s.follow_up = supported;
+        s.thinking = vec![("running".into(), "b".into(), String::new())];
+        s.queued_messages = Some(vec![crate::model::QueuedMessage {
+            receiving: false,
+            task: "pending".into(),
+            text: "再补充一句".into(),
+            follow_up: None,
+            has_attachments: false,
+            held: false,
+        }]);
+        s.composer = TextEdit::new("保留输入");
+        if attachment {
+            s.draft_attachments.insert(
+                s.draft_key(),
+                vec![json!({"id":"attachment","filename":"file.pdf"})],
+            );
+        }
+        let mut rt = runtime(s, (390., 810.));
+        rt.tap_key("input");
+        settle_rt(&mut rt);
+        assert!(
+            rt.state.composer.focused,
+            "focus {supported:?} {attachment}"
+        );
+        key_press(&mut rt, Key::Up);
+        assert!(rt.state.queue_editor.is_none());
+        key_press(&mut rt, Key::Enter);
+        let Some(Action::Send { origin, .. }) = rt.state.actions.pop() else {
+            panic!(
+                "no send {supported:?} {attachment} focused={} error={:?} text={}",
+                rt.state.composer.focused, rt.state.error, rt.state.composer.text
+            )
+        };
+        if supported == Some(true) && !attachment {
+            assert!(matches!(origin, SendOrigin::FollowUpComposer(task) if task=="running"));
+        } else {
+            assert!(matches!(origin, SendOrigin::QueuedComposer));
+        }
+        rt.upd(|s| {
+            s.draft_attachments.clear();
+            s.composer = TextEdit::new("");
+            s.composer.focused = true;
+        });
+        rt.tap_key("input");
+        rt.ime(Ime::Preedit("xie".into(), Some((0, 3)), Vec::new()));
+        rt.frame(0.0);
+        assert!(rt.state.composer.preedit().is_some());
+        key_press(&mut rt, Key::Up);
+        key_press(&mut rt, Key::Enter);
+        assert!(rt.state.queue_editor.is_none() && rt.state.actions.is_empty());
+        rt.ime(Ime::Commit(String::new()));
+        settle_rt(&mut rt);
+        key_press(&mut rt, Key::Up);
+        assert_eq!(
+            rt.state.queue_editor.as_ref().unwrap().text.text,
+            "再补充一句"
+        );
+        assert!(rt.state.composer.text.is_empty() && rt.state.actions.is_empty());
+    }
+}
+
 /// A group takes Queue message while its round goes on, and Steer now only while the host names
 /// a member's turn to add to. What waits shows in the same list as in a chat.
 #[test]
@@ -165,8 +260,10 @@ fn a_group_offers_queue_and_supplement_while_its_members_speak() {
     s.supplement_task = Some("speaking".into());
     s.composer = TextEdit::new("补一句");
     s.queued_messages = Some(vec![crate::model::QueuedMessage {
+        receiving: false,
         task: "pending".into(),
         text: "等大家说完再问".into(),
+        follow_up: None,
         has_attachments: false,
         held: false,
     }]);
@@ -230,6 +327,41 @@ fn a_background_run_shows_a_card_with_its_own_stop_beside_a_free_composer() {
 }
 
 #[test]
+fn a_narrow_follow_up_keeps_the_model_separate_from_the_send_and_settings_keys() {
+    let mut s = state();
+    fixtures::models(&mut s);
+    s.running = true;
+    s.thinking = vec![("running".into(), "b".into(), String::new())];
+    s.follow_up = Some(true);
+    s.queued_messages = Some(Vec::new());
+    s.supplement_task = Some("running".into());
+    s.composer = TextEdit::new("one\ntwo");
+    let mut rt = runtime(s, (350., 720.));
+    for expanded in [false, true, false] {
+        settle_rt(&mut rt);
+        let mut previous = 0.;
+        for key in [
+            "composer-plus",
+            "composer-model",
+            "composer-options",
+            "composer-voice",
+            "composer-queue-send",
+            "send",
+        ] {
+            let [x, _, w, _] = rect(&rt, key);
+            assert!(
+                x + 0.5 >= previous && x + w <= 350.,
+                "{key} overlaps or overflows at {x} + {w} after {previous}"
+            );
+            previous = x + w;
+        }
+        assert_eq!(rt.has("composer-approval"), expanded);
+        rt.tap_key("composer-options");
+    }
+    assert!(rt.state.actions.is_empty());
+}
+
+#[test]
 fn the_composer_keeps_attachments_and_the_model_to_the_left_of_actions() {
     for size in [(1180.0, 800.0), (375.0, 812.0)] {
         let mut s = state();
@@ -289,6 +421,43 @@ fn a_wider_window_lets_the_opened_composer_fold_back_to_one_line() {
         "{} vs {line}",
         height(&rt)
     );
+}
+
+#[test]
+fn an_empty_composer_opens_on_one_line_even_with_a_saved_height() {
+    for width in [390.0, 1180.0] {
+        let size = (width, 800.0);
+        let line = rect(&runtime(state(), size), "composer")[3];
+        for saved in [34.0, 180.0] {
+            let mut rt = open_rt(size, |s| {
+                crate::controller::apply_shared_preferences(s, &json!({"composerHeight": saved}));
+                s.begin_chat_view();
+            });
+            let empty = rect(&rt, "composer")[3];
+            rt.tap_key("composer-input/scroll/input");
+            rt.ime(Ime::Preedit("zi".into(), Some((0, 2)), Vec::new()));
+            rt.frame(0.0);
+            settle_rt(&mut rt);
+            let composing = rect(&rt, "composer")[3];
+            commit_ime(&mut rt, "字");
+            settle_rt(&mut rt);
+            let first = rect(&rt, "composer")[3];
+            assert_eq!(rt.state.composer.text, "字");
+            key_press(&mut rt, Key::Backspace);
+            settle_rt(&mut rt);
+            assert!(rt.state.composer.text.is_empty());
+            let cleared = rect(&rt, "composer")[3];
+            assert_eq!(
+                [empty, composing, first, cleared],
+                [line; 4],
+                "{width}pt, saved {saved}pt"
+            );
+
+            commit_ime(&mut rt, "One\nTwo");
+            settle_rt(&mut rt);
+            assert!(rect(&rt, "composer")[3] > line.max(saved));
+        }
+    }
 }
 
 #[test]
@@ -826,6 +995,8 @@ fn github_widget_can_pick_and_filter_the_last_of_a_thousand_repositories() {
     // Switching between a long list and filtered results keeps the sheet's touch target.
     rt.set_viewport((390.0, 750.0), 1.0);
     settle_rt(&mut rt);
+    let [mx, my, mw, mh] = rect(&rt, "workbench-menu");
+    assert!((mx - 8.).abs() < 1. && (mw - 374.).abs() < 1. && (my + mh - 742.).abs() < 1.);
     let short_height = rect(&rt, first)[3];
     assert!(short_height >= 44.0);
     rt.upd(|s| s.connector_widgets.repo_query = TextEdit::new(""));
@@ -868,6 +1039,14 @@ fn the_github_menu_slider_sets_how_many_prs_each_repository_reads() {
     rt.upd(|s| s.panel = None);
     rt.clicks(&["composer-plus", "attach-repository"]);
     assert_eq!(rt.panel(), Some("repository-picker"));
+    settle_rt(&mut rt);
+    let [x, y, ..] = rect(&rt, "composer");
+    let [mx, my, _, mh] = rect(&rt, "workbench-menu");
+    assert!(
+        (x - mx).abs() < 1. && (y - my - mh - 6.).abs() < 1.,
+        "picker {mx} {my} {mh} vs {x} {y}"
+    );
+    assert!(!super::popout::has_sheet(&rt.state));
     assert_eq!(rt.state.repositories.pr_count, Some(1));
     let Some(Action::ReadRepositories(read)) = last_act(&rt).cloned() else {
         panic!("expected repository read");

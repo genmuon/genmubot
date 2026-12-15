@@ -400,7 +400,11 @@ fn the_model_menu_stays_put_while_the_thinking_level_changes() {
     rt.update(|s, _| s.bots[0]["effort"] = json!("max"));
     settle_rt(&mut rt);
     let moved = rect(&rt, "workbench-menu");
-    assert_eq!(moved[0] + moved[2], menu[0] + menu[2]);
+    let grown = rect(&rt, "composer-model");
+    assert!(
+        (moved[0] + moved[2] - grown[0] - grown[2]).abs() < 0.5,
+        "{moved:?} {grown:?}"
+    );
     assert_eq!(moved[1], menu[1]);
 }
 

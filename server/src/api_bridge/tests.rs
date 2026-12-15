@@ -1115,7 +1115,7 @@ fn session_persistence_trims_cleanly_to_max_saved_turns() {
             }],
         })
         .collect();
-    save_session(Some(dir.path()), "sess-trim", turns).unwrap();
+    save_session(Some(dir.path()), "sess-trim", &turns).unwrap();
     let loaded = load_session(Some(dir.path()), "sess-trim").unwrap();
     assert_eq!(loaded.len(), MAX_SAVED_TURNS);
     assert_eq!(loaded.first().unwrap().user, "turn-20");
@@ -1538,6 +1538,7 @@ async fn sse_retries_only_non_context_400s_and_scrubs_final_errors() {
         let err = send_sse(
             "test-token",
             &mut retries,
+            &mut ModelCall::start(),
             |_| (client.post(format!("{url}/{path}")), ()),
             |count, (), _| {
                 *count += 1;
@@ -2778,6 +2779,51 @@ fn folded_summaries_preserve_step_and_turn_formats() {
     let capped = summarize_folded_steps(&[], Some(&large));
     assert!(capped.starts_with(COMPACT_STEP_SUMMARY_PREFIX));
     assert!(capped.contains("omitted") && capped.len() <= 6 * 1024);
+}
+
+#[test]
+fn successive_compactions_retain_only_the_current_plan_and_keep_original_constraints() {
+    let action = |name: &str, input: Value| Step {
+        assistant: vec![ContentBlock::ToolUse {
+            id: "step".into(),
+            name: name.into(),
+            input,
+        }],
+        tool_results: vec![],
+    };
+    let plan = |text: &str| {
+        action(
+            "task_plan",
+            json!({"steps":[{"text":"read","status":"completed"},{"text":text,"status":"in_progress"}],"debug":"private"}),
+        )
+    };
+    let first = summarize_folded_steps(&[plan("old approach")], None);
+    let second = summarize_folded_steps(&[plan("revised approach")], Some(&first));
+    let mut many = Vec::new();
+    for i in 0..85 {
+        let mut step = action("read_file", json!({"path":i}));
+        step.tool_results.push(ToolResultBlock {
+            tool_use_id: "step".into(),
+            content: "notes ".repeat(100),
+            is_error: false,
+        });
+        many.push(step);
+    }
+    let summary = summarize_folded_steps(&many, Some(&second));
+    assert!(summary.len() <= COMPACT_SUMMARY_MAX_BYTES / 2);
+    assert!(summary.contains("revised approach") && summary.contains("completed"));
+    assert!(!summary.contains("old approach") && !summary.contains("private"));
+    many.insert(0, plan("check remaining items"));
+    let turn = Turn {
+        user: format!("{} keep originals", "x".repeat(2000)),
+        attachments: vec![],
+        steps: many,
+    };
+    let folded = summarize_folded_turns(&[turn]);
+    assert!(folded.user.contains("keep originals"));
+    assert!(
+        matches!(&folded.steps[0].assistant[0], ContentBlock::Text { text } if text.contains("check remaining items"))
+    );
 }
 
 #[test]

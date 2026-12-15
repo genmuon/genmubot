@@ -993,7 +993,9 @@ pub(crate) fn chat_gallery_page(s: &mut State, page: Option<&str>) {
         Some("4") => {
             s.running = true;
             s.supplement_task = Some("t3".into());
+            s.follow_up = Some(true);
             s.queued_messages = Some(vec![crate::model::QueuedMessage {
+                receiving: false,
                 task: "t4".into(),
                 text: t(
                     "选好后整理成一张表",
@@ -1001,6 +1003,7 @@ pub(crate) fn chat_gallery_page(s: &mut State, page: Option<&str>) {
                     "決まったら表にまとめて",
                 )
                 .into(),
+                follow_up: None,
                 has_attachments: false,
                 held: false,
             }]);
@@ -1024,10 +1027,25 @@ pub(crate) fn chat_gallery_page(s: &mut State, page: Option<&str>) {
                 ],
             );
             // GENMUBOT_SCENE_DRAFT=none: the same run with nothing typed, where send is stop.
-            if std::env::var("GENMUBOT_SCENE_DRAFT").as_deref() == Ok("none") {
-                s.composer = TextEdit::default();
+            if let Ok(mode @ ("none" | "text")) = std::env::var("GENMUBOT_SCENE_DRAFT").as_deref() {
+                if mode == "none" {
+                    s.composer = TextEdit::default();
+                }
                 s.draft_attachments.clear();
+                s.clear_reply();
             }
+            let mut active = said(
+                3,
+                "user",
+                t(
+                    "看看哪家周五晚上还有位",
+                    "Check which ones still have seats Friday evening",
+                    "金曜の夜に空席があるか確認して",
+                ),
+                18,
+                2,
+            );
+            active["activity"] = json!({"started_ms":chrono::Utc::now().timestamp_millis()-12000});
             vec![
                 said(1, "user", dinner_ask, 18, 0),
                 json!({"id":"plan:t2","role":"plan","task_id":"t2","created_at":at(18, 0),"steps":[
@@ -1036,17 +1054,7 @@ pub(crate) fn chat_gallery_page(s: &mut State, page: Option<&str>) {
                     [t("挑出三家", "Pick top three options", "3 軒を厳選"),"completed",3,[]]
                 ]}),
                 said(2, "assistant", dinner_spots, 18, 1),
-                said(
-                    3,
-                    "user",
-                    t(
-                        "看看哪家周五晚上还有位",
-                        "Check which ones still have seats Friday evening",
-                        "金曜の夜に空席があるか確認して",
-                    ),
-                    18,
-                    2,
-                ),
+                active,
             ]
         }
         Some("5") => {

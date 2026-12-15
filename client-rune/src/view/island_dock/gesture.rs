@@ -7,6 +7,7 @@ const NEEDS_BESIDE: f32 = 600.0;
 
 pub(super) struct Carry {
     id: String,
+    preview: Option<windows::Preview>,
     moved: bool,
     /// Where a shelf sort would put it: a 2pt accent line between two keys.
     sort: Option<[f32; 4]>,
@@ -18,6 +19,13 @@ pub(super) struct Carry {
     owner: Option<String>,
 }
 
+pub(super) fn preview_id<'a>(s: &'a State, key: Option<&str>) -> Option<&'a String> {
+    let carry = s.island_dock.carry.as_ref()?;
+    (carry.session == s.backend_session && carry.preview.as_ref()?.follows(key?))
+        .then_some(&carry.id)
+}
+
+#[derive(PartialEq)]
 enum Drop {
     Place {
         to: String,
@@ -151,7 +159,9 @@ pub(super) fn bind(s: &State, element: El, id: &str, shelf: bool) -> El {
     };
     element
         .on_drawn_layout_tx(move |s: &mut State, rect, tx| {
-            s.island_dock.drag_rects.insert(measured.clone(), rect);
+            if preview_id(s, tx.window_key()).is_none() {
+                s.island_dock.drag_rects.insert(measured.clone(), rect);
+            }
             tx.live_only();
         })
         .on_drag(move |s: &mut State, drag, tx| {
@@ -160,6 +170,7 @@ pub(super) fn bind(s: &State, element: El, id: &str, shelf: bool) -> El {
                 if let Some(rect) = s.island_dock.drag_rects.get(&id) {
                     s.island_dock.carry = Some(Carry {
                         id: id.clone(),
+                        preview: None,
                         moved: false,
                         sort: None,
                         start: [rect[0] + drag.start_x * zoom, rect[1] + drag.start_y * zoom],
@@ -175,7 +186,11 @@ pub(super) fn bind(s: &State, element: El, id: &str, shelf: bool) -> El {
             let Some(mut carry) = s.island_dock.carry.take() else {
                 return;
             };
-            let moved = drag.dx.hypot(drag.dy) >= SLOP && !drag.cancelled();
+            if carry.session != s.backend_session || carry.id != id || drag.cancelled() {
+                tx.instant();
+                return;
+            }
+            let moved = drag.dx.hypot(drag.dy) >= SLOP;
             // A maximized window may fill the display. Accept the last few
             // points at the edge too, without previewing a conflicting dock drop.
             let [x, y] = drag.window_point();
@@ -185,7 +200,6 @@ pub(super) fn bind(s: &State, element: El, id: &str, shelf: bool) -> El {
                     || y < SLOP
                     || x >= space.width * zoom - SLOP
                     || y >= space.height * zoom - SLOP)
-                && carry.session == s.backend_session
                 && windows::allowed(s, &id);
             let offset = ((drag.y - drag.start_y) / STEP).round() as isize;
             let sorting =
@@ -199,7 +213,7 @@ pub(super) fn bind(s: &State, element: El, id: &str, shelf: bool) -> El {
                     let [x, y, w, h] = s.island_dock.drag_rects.get(&to)?.map(|v| v / zoom);
                     Some([x, if after { y + h + 2.0 } else { y - 4.0 }, w, 2.0])
                 });
-            carry.over = if moved && !sorting && !detach {
+            let over = if moved && !sorting && !detach {
                 let point = [
                     (carry.start[0] + drag.dx) / zoom,
                     (carry.start[1] + drag.dy) / zoom,
@@ -208,9 +222,31 @@ pub(super) fn bind(s: &State, element: El, id: &str, shelf: bool) -> El {
             } else {
                 None
             };
+            let mut only_position = false;
+            if moved
+                && !sorting
+                && windows::allowed(s, &id)
+                && !detached(s, &id)
+                && let Some(point) = drag.screen_point()
+            {
+                if let Some(preview) = &mut carry.preview {
+                    preview.follow(point, tx.scale());
+                    only_position = carry.over == over;
+                } else if drag.phase == Phase::Move || detach {
+                    carry.preview = Some(windows::Preview::begin(s, &id, carry.start, point, tx));
+                }
+            } else {
+                carry.preview = None;
+            }
+            carry.over = over;
             if drag.phase == Phase::Move {
                 s.island_dock.carry = Some(carry);
-                tx.instant();
+                // The native surface moved. Only a changed drop marker requires layout.
+                if only_position {
+                    tx.live_only();
+                } else {
+                    tx.instant();
+                }
                 return;
             }
             // Let go: the piece glides from under the pointer into its new place (or back home),
@@ -220,7 +256,7 @@ pub(super) fn bind(s: &State, element: El, id: &str, shelf: bool) -> El {
                 s.island_dock.dropped = Some(id.clone());
             }
             if detach {
-                windows::tear_off(s, &id, drag.screen_point(), tx);
+                windows::tear_off(s, &id, carry.preview, tx);
             } else if moved && sorting {
                 move_bookmark(s, &id, offset);
             } else if let Some(destination) = carry.over {
@@ -253,7 +289,7 @@ pub(super) fn bind(s: &State, element: El, id: &str, shelf: bool) -> El {
 }
 
 /// While carried, the piece rides on the pointer above everything else.
-pub(super) fn lift(s: &State, id: &str, element: El) -> El {
+pub(super) fn lift(s: &State, id: &str, bounds: Option<PanelBox>, element: El) -> El {
     let Some(carry) = s
         .island_dock
         .carry
@@ -262,7 +298,18 @@ pub(super) fn lift(s: &State, id: &str, element: El) -> El {
     else {
         return element;
     };
-    let [x, y] = carry.shift;
+    if carry.preview.as_ref().is_some_and(windows::Preview::live) {
+        // Keep the original hit target mounted to retain pointer capture.
+        return element.opacity(0.0).cursor(rune::Cursor::Grabbing);
+    }
+    let [mut x, mut y] = carry.shift;
+    // Wayland controls global placement. Hold the intact pane at the edge
+    // while the real pointer continues to decide the drop.
+    if let Some(pane) = bounds {
+        let area = s.island_dock.space.get();
+        x = x.clamp(-pane.left, (area.width - pane.right).max(-pane.left));
+        y = y.clamp(-pane.top, pane.bottom.max(-pane.top));
+    }
     element
         .offset(x, y)
         .offset_motion(rune::Anim::INSTANT)

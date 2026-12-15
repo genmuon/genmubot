@@ -40,7 +40,15 @@ workspace for follow-up tasks. Clone and use a different feature branch in each 
 develop in parallel. The task's results show its workspace changes, observed checks, and the PR
 with the project's existing preview when one is configured.
 
-`POST /messages` saves the message before anything runs, so a failed or disabled engine keeps it. Each message is one task. A personal Bot runs one task at a time. A message the owner sends while the Bot is running ordinary chat in the same tab can stop that run and pick up where it left off (`steer_as` in `server/src/bot_workbench/messages.rs`). Connector results and routine runs arrive as messages too, with their own `origin`.
+`POST /messages` saves every message with its own request ID before work starts. A personal Bot runs one task at a time. Connector results and routine runs have their own `origin`.
+
+During a one-on-one task, the send key shows what happens next.
+
+- **Add to this task** offers plain text to the active run in the same chat. The server checks the task ID, sender, and execution scope. The single reply follows the last acknowledged addition. If the run finishes before the input is picked up, it stays in the normal queue.
+- **Queue message** (Alt+Enter on desktop) waits for a separate turn. Attachments, references and engines without live input also use this path. Edit or remove pending messages above the composer. With an empty input, Up edits the latest pending message.
+- **Interrupt and add** stops the current command. Promoting an existing message does this in a single transaction that preserves the original attachments and request ID. **Stop** pauses that sender’s pending messages in the same chat. Resume them individually.
+
+An open approval stays actionable. A direct answer to an open question keeps its usual behavior. Unconfirmed deliveries stay paused for review after a disconnect or restart. This prevents automatic replay of an input the engine may have received.
 
 In a personal workbench group chat, a member can propose another Bot with `room_invite {bot}`. Only the workbench owner can approve that invitation. The invited Bot joins last, within the 2–6 a room holds, and receives recent messages and shared attachments when called into the discussion.
 
@@ -80,7 +88,7 @@ The Telegram bot wears the Bot's name and avatar. Telegram takes only a JPEG and
 
 When the Worker can't be reached, the same place falls back to a token from `@BotFather` and a one-use pairing link. The token sits in the credentials file, never in the database or the logs. Genmubot has no public address, so `server/src/channels/telegram.rs` long-polls `getUpdates` and sends over the same outbound connection. `GENMUBOT_TELEGRAM_API` and `GENMUBOT_TELEGRAM_RELAY` replace the Telegram and Worker addresses for tests.
 
-The pairing link carries a one-time code; the private chat that opens it becomes the only one heard, and everything else is dropped without an answer. A message there runs `bot_workbench::send` as if typed in the app, so it steers a running reply and answers an open question.
+The pairing link carries a one-time code; the private chat that opens it becomes the only one heard, and everything else is dropped without an answer. A message there goes through `bot_workbench::send` and can answer an open question. External channels keep their own interruption behavior.
 
 What goes back comes from reading `events` from a saved cursor, so nothing is lost across a restart: final replies to Telegram's own messages, files, questions as numbered text, a line when an action waits for approval, and what routines found. Work started in the app stays in the app. Approval itself happens in the app.
 

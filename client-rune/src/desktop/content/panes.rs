@@ -45,8 +45,13 @@ pub(super) fn poll(
     api: Option<Api>,
 ) -> bool {
     let requests = island_dock::requests(state);
-    let window_hidden = !crate::desktop::window_open();
-    let covered = !crate::desktop::visible() || crate::view::content::mail_covered(state);
+    let window_hidden = !window
+        .as_ref()
+        .is_some_and(crate::desktop::window_not_minimized);
+    let covered = !window
+        .as_ref()
+        .is_some_and(crate::desktop::window_on_screen)
+        || crate::view::content::mail_covered(state);
     SLOTS.with(|slots| {
         let mut slots = slots.borrow_mut();
         for slot in slots.values_mut() {

@@ -36,6 +36,8 @@ pub struct SyncHub {
     waiting: AtomicU64,
     chat_rev: RwLock<HashMap<String, u64>>,
     notify: Notify,
+    // Subscribers are idle while a model streams. Wake them only on a new input.
+    pub(crate) follow_ups: tokio::sync::broadcast::Sender<String>,
     wait_permits: Semaphore,
     closed: AtomicBool,
     shutdown: Notify,
@@ -58,6 +60,7 @@ impl SyncHub {
             waiting: AtomicU64::new(1),
             chat_rev: RwLock::new(HashMap::new()),
             notify: Notify::new(),
+            follow_ups: tokio::sync::broadcast::channel(16).0,
             wait_permits: Semaphore::new(MAX_WAITERS),
             closed: AtomicBool::new(false),
             shutdown: Notify::new(),

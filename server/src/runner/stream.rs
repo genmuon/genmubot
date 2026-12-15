@@ -732,6 +732,7 @@ fn redact_strings(value: &mut Value, tokens: &[String], position: &str, mask_sca
                                         "success"
                                             | "error_during_execution"
                                             | "error_max_turns"
+                                            | "error_no_progress"
                                             | "error_max_budget_usd"
                                             | "error_max_structured_output_retries"
                                     )
@@ -871,8 +872,61 @@ impl Allowance {
         fits
     }
 }
+/// Claude acknowledges stdin messages by replaying their UUID. Keep these
+/// envelopes out of history; the workbench owns the original user messages.
+pub(super) struct ClaudeInput {
+    stdin: Option<tokio::process::ChildStdin>,
+    initial: Option<String>,
+    updates: crate::tool_proxy::TurnInput,
+    ready: bool,
+}
+impl ClaudeInput {
+    pub(super) fn new(
+        proxy: crate::tool_proxy::ProxyConfig,
+        stdin: tokio::process::ChildStdin,
+        initial: String,
+    ) -> Self {
+        Self {
+            stdin: Some(stdin),
+            initial: Some(initial),
+            updates: crate::tool_proxy::TurnInput::new(Some(proxy)),
+            ready: false,
+        }
+    }
+    async fn send(&mut self, id: &str, text: String) -> Result<(), String> {
+        let message = json!({"type":"user","uuid":id,"parent_tool_use_id":null,
+            "message":{"role":"user","content":text}});
+        self.stdin
+            .as_mut()
+            .ok_or("Claude input closed")?
+            .write_all(format!("{message}\n").as_bytes())
+            .await
+            .map_err(|_| "Claude input closed".to_owned())
+    }
+    async fn read<R: AsyncRead + Unpin>(
+        &mut self,
+        output: &mut R,
+        buf: &mut [u8],
+    ) -> Result<usize, String> {
+        if let Some(prompt) = self.initial.take() {
+            self.send(&uuid::Uuid::new_v4().to_string(), prompt).await?;
+        }
+        loop {
+            tokio::select! {
+                line = output.read(buf) => return line.map_err(|_|"CLI output read failed".to_owned()),
+                input = self.updates.next(), if self.ready && self.stdin.is_some() => {
+                    if self.send(&input.receipt, input.text).await.is_err() {
+                        self.stdin = None;
+                        self.updates.finish(false).await;
+                    }
+                }
+            }
+        }
+    }
+}
 /// Where each finished line of a CLI's output goes, within the limits.
 struct Sink {
+    claude: Option<ClaudeInput>,
     summary: StreamSummary,
     kind: &'static str,
     tx: mpsc::Sender<(String, Value)>,
@@ -927,6 +981,40 @@ impl Sink {
             .then(|| serde_json::from_slice::<Value>(&line).ok())
             .flatten();
         if let Some(value) = &mut value {
+            if self.provider == "claude" && value["type"] == "user" && value["isReplay"] == true {
+                if let Some(claude) = &mut self.claude {
+                    if claude
+                        .updates
+                        .pending()
+                        .is_some_and(|id| value["uuid"] == id)
+                    {
+                        claude.updates.finish(true).await;
+                    }
+                }
+                return;
+            }
+            if let Some(claude) = &mut self.claude {
+                if value["type"] == "command_lifecycle" {
+                    return;
+                }
+                if value["type"] == "system" && value["subtype"] == "init" {
+                    claude.ready = true;
+                    value["step_follow_up"] =
+                        (claude.stdin.is_some() && claude.updates.enabled()).into();
+                    line = value.to_string().into_bytes();
+                }
+                if value["type"] == "result" {
+                    // Claude can finish the original answer just as input arrives.
+                    // EOF drains accepted input. Do not end before its reply.
+                    claude.stdin.take();
+                    if claude.updates.pending().is_some() && value["subtype"] == "success" {
+                        if let Some(usage) = terminal_usage(value) {
+                            self.send(("output".into(), usage)).await;
+                        }
+                        return;
+                    }
+                }
+            }
             if thinking_counter(value) {
                 return;
             }
@@ -1001,10 +1089,11 @@ pub(super) async fn pump<R: AsyncRead + Unpin>(
     redact: Vec<String>,
     kept: Option<u64>,
 ) -> Result<StreamSummary, String> {
-    pump_noting(stream, kind, tx, provider, redact, kept, None).await
+    pump_noting(stream, kind, tx, provider, redact, kept, None, None).await
 }
 /// [`pump`], telling `ended` when the model has finished its turn, which the CLI says before it
 /// exits.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn pump_noting<R: AsyncRead + Unpin>(
     mut stream: R,
     kind: &'static str,
@@ -1013,8 +1102,10 @@ pub(super) async fn pump_noting<R: AsyncRead + Unpin>(
     redact: Vec<String>,
     kept: Option<u64>,
     ended: Option<std::sync::Arc<tokio::sync::Notify>>,
+    claude: Option<ClaudeInput>,
 ) -> Result<StreamSummary, String> {
     let mut sink = Sink {
+        claude,
         ended,
         summary: StreamSummary::default(),
         kind,
@@ -1034,10 +1125,14 @@ pub(super) async fn pump_noting<R: AsyncRead + Unpin>(
     let mut line = Vec::new();
     let mut truncated = false;
     loop {
-        let n = stream
-            .read(&mut chunk)
-            .await
-            .map_err(|_| "CLI output read failed")?;
+        let n = if let Some(claude) = &mut sink.claude {
+            claude.read(&mut stream, &mut chunk).await?
+        } else {
+            stream
+                .read(&mut chunk)
+                .await
+                .map_err(|_| "CLI output read failed")?
+        };
         if n == 0 && line.is_empty() {
             break;
         }
@@ -1216,6 +1311,7 @@ async fn a_codex_terminal_event_keeps_its_usage_after_the_output_limit() {
         warned: false,
         denials_shown: Default::default(),
         bundle: None,
+        claude: None,
         ended: None,
     };
     let terminal = json!({
@@ -1316,6 +1412,94 @@ async fn a_native_command_denial_explains_the_reason_even_if_the_turn_finishes()
         Some(SANDBOX_UNAVAILABLE)
     );
     assert_eq!(rejection("HTTP 403 from the model provider"), None);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn closed_stdin_declines_follow_up_and_drains_final_result() {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let (lease, mut calls) = crate::tool_proxy::tests::live_input().await;
+    let mut child = tokio::process::Command::new("python3")
+        .args([
+            "-u",
+            "-c",
+            "import os, sys; sys.stdin.readline(); os.close(0); print('closed', flush=True)",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut child_stdout = BufReader::new(child.stdout.take().unwrap());
+    let input = ClaudeInput::new(
+        lease.config().clone(),
+        child.stdin.take().unwrap(),
+        "first".into(),
+    );
+    let (mut out_writer, out_reader) = tokio::io::duplex(4096);
+    let (tx, mut events) = mpsc::channel(16);
+    let pump_task = tokio::spawn(pump_noting(
+        out_reader,
+        "output",
+        tx,
+        "claude".into(),
+        vec![],
+        None,
+        None,
+        Some(input),
+    ));
+
+    // Wait until the child has read the initial prompt and closed stdin.
+    let mut marker = String::new();
+    child_stdout.read_line(&mut marker).await.unwrap();
+    assert_eq!(marker.trim(), "closed");
+    let _ = child.wait().await;
+
+    // Signal init so ClaudeInput polls for the follow-up against the closed stdin pipe.
+    let init = json!({"type":"system","subtype":"init","session_id":"s"});
+    out_writer
+        .write_all(format!("{init}\n").as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), calls.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        json!({"wait":true})
+    );
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), calls.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        json!({"declined":"674f1c80-e5d2-4331-88f9-bfc23a1d6cf8"})
+    );
+
+    // Emit the final result after the failed follow-up write and close stdout.
+    let result = json!({"type":"result","subtype":"success","result":"final answer"});
+    out_writer
+        .write_all(format!("{result}\n").as_bytes())
+        .await
+        .unwrap();
+    drop(out_writer);
+
+    let summary = tokio::time::timeout(std::time::Duration::from_secs(5), pump_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(summary.terminal_success);
+    let mut results = Vec::new();
+    while let Some((_, event)) = events.recv().await {
+        if event["type"] == "result" {
+            results.push(event["result"].clone());
+        }
+    }
+    assert_eq!(results, vec![json!("final answer")]);
 }
 
 #[cfg(test)]

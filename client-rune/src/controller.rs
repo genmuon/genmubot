@@ -261,6 +261,7 @@ pub(crate) struct PreparedChat {
     pub(super) heard: HashMap<String, i64>,
     pub(super) queued: Option<Vec<crate::model::QueuedMessage>>,
     pub(super) supplement: Option<String>,
+    pub(super) follow_up: Option<bool>,
     pub(super) background: Vec<crate::model::BackgroundRun>,
     pub(super) older: Option<i64>,
     pub(super) chat_read_point: Option<ChatReadPoint>,
@@ -2061,6 +2062,10 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                 let signature = match &origin {
                     SendOrigin::QueuedComposer => {
                         body["queue"] = true.into();
+                        body.to_string()
+                    }
+                    SendOrigin::FollowUpComposer(task) => {
+                        body["expected_task"] = task.clone().into();
                         body.to_string()
                     }
                     SendOrigin::SupplementComposer(task) => {
@@ -4122,6 +4127,7 @@ pub(super) fn prepare_chat_from_parts(
     let messages = presentation::reply_bubbles(messages, &thinking, &models);
     let queued =
         serde_json::from_value::<Vec<crate::model::QueuedMessage>>(body["queued"].take()).ok();
+    let follow_up = body["follow_up"].as_bool();
     let supplement = body["supplement_task"].as_str().map(str::to_owned);
     let background =
         serde_json::from_value::<Vec<crate::model::BackgroundRun>>(body["background"].take())
@@ -4151,6 +4157,7 @@ pub(super) fn prepare_chat_from_parts(
             }
         }
         supplement.hash(&mut h);
+        follow_up.hash(&mut h);
         background.len().hash(&mut h);
         for run in &background {
             run.task_id.hash(&mut h);
@@ -4235,6 +4242,7 @@ pub(super) fn prepare_chat_from_parts(
         heard,
         queued,
         supplement,
+        follow_up,
         background,
         older,
         chat_read_point,
@@ -4418,11 +4426,25 @@ fn apply_prepared_chat(
         }
     }
     if state.queue_editor.as_ref().is_some_and(|edit| {
-        prepared
+        let item = prepared
             .queued
             .as_deref()
-            .and_then(|messages| messages.iter().find(|message| message.task == edit.task))
-            .is_none_or(|message| message.text == edit.text.text && message.text != edit.expected)
+            .and_then(|messages| messages.iter().find(|m| m.task == edit.task));
+        // A remote claim may race a local edit. Close on our saved text,
+        // otherwise keep unsent changes separate from the composer's draft.
+        match item {
+            Some(message) => message.text == edit.text.text && message.text != edit.expected,
+            None => {
+                edit.text.preedit().is_none()
+                    && (edit.text.text == edit.expected
+                        || edit.text.text.trim().is_empty()
+                        || prepared.messages.iter().any(|m| {
+                            m["role"] == "user"
+                                && m["task_id"] == edit.task
+                                && m["text"] == edit.text.text
+                        }))
+            }
+        }
     }) {
         state.queue_editor = None;
     }
@@ -4435,6 +4457,7 @@ fn apply_prepared_chat(
             || state.messages != prepared.messages
             || state.queued_messages != prepared.queued
             || state.supplement_task != prepared.supplement
+            || state.follow_up != prepared.follow_up
             || state.background != prepared.background
             || state.threads != prepared.threads
             || state.main_pending_approvals != prepared.main_pending_approvals
@@ -4468,6 +4491,7 @@ fn apply_prepared_chat(
     }
     state.queued_messages = prepared.queued;
     state.supplement_task = prepared.supplement;
+    state.follow_up = prepared.follow_up;
     state.background = prepared.background;
     state.threads = prepared.threads;
     state.main_pending_approvals = prepared.main_pending_approvals;

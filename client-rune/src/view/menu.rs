@@ -50,13 +50,6 @@ pub struct Menu<S: 'static = State> {
     linger: Option<Hook<S>>,
 }
 
-/// Where a menu hangs: under (or over) an element, or at a right-click.
-#[derive(Clone, Copy)]
-pub enum Anchor {
-    Rect([f32; 4]),
-    Point([f32; 2]),
-}
-
 impl Menu {
     /// `cap` is Menu's `width` prop: the widest it may grow (200 unless the caller says).
     pub fn new(cap: f32) -> Self {
@@ -243,19 +236,11 @@ impl<S: 'static> Menu<S> {
         self
     }
 
-    /// How far down the menu an item's row starts, for a submenu beside it.
-    pub fn row_top(&self, wanted: &str) -> Option<f32> {
-        let mut y = PAD;
-        for entry in &self.entries {
-            let h = match entry {
-                Entry::Item { key, .. } if key == wanted => return Some(y),
-                Entry::Item { detail, .. } => item_height(self.row, detail),
-                Entry::Sep => SEP,
-                Entry::Raw(_, _, h) => *h,
-            };
-            y += h + self.gap;
-        }
-        None
+    #[cfg(test)]
+    pub(super) fn contains(&self, wanted: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|item| matches!(item, Entry::Item { key, .. } if key == wanted))
     }
 
     pub fn size(&self, k: &Kit) -> [f32; 2] {
@@ -517,44 +502,17 @@ pub fn sunken(k: &Kit) -> Color {
     }
 }
 
-/// Menu.tsx place(): under an element with a 6pt gap (over it when there is more room above),
-/// or with its corner at the pointer; kept 8pt inside the view. `end` lines up right edges, as a
-/// start-aligned one under an element also does when it would run off the right side.
-pub fn place(anchor: Anchor, size: [f32; 2], view: [f32; 2], end: bool) -> [f32; 2] {
-    let ([left, right, top, bottom], gap) = match anchor {
-        Anchor::Rect([x, y, w, h]) => ([x, x + w, y, y + h], 6.0),
-        Anchor::Point([x, y]) => ([x, x, y, y], 0.0),
-    };
-    let below = view[1] - bottom - gap - EDGE;
-    let above = top - gap - EDGE;
-    let up = size[1] > below && above > below;
-    // Under an element, start-aligned flips to end-aligned when it would run off the right side.
-    let flip = matches!(anchor, Anchor::Rect(_)) && left + size[0] > view[0] - EDGE;
-    let x = if end || flip { right - size[0] } else { left };
-    let x = x.min(view[0] - size[0] - EDGE).max(EDGE);
-    let y = if up {
-        top - gap - size[1]
-    } else {
-        bottom + gap
-    };
-    [x, y.max(EDGE)]
-}
-
-/// Menu.tsx --menu-room: the tallest the menu may be on the side `place` puts it, so a long one
-/// scrolls inside instead of running off the window.
-pub fn room(anchor: Anchor, size: [f32; 2], view: [f32; 2]) -> f32 {
-    let ([top, bottom], gap) = match anchor {
-        Anchor::Rect([_, y, _, h]) => ([y, y + h], 6.0),
-        Anchor::Point([_, y]) => ([y, y], 0.0),
-    };
-    let below = view[1] - bottom - gap - EDGE;
-    let above = top - gap - EDGE;
-    let room = if size[1] > below && above > below {
-        above
-    } else {
-        below
-    };
-    size[1].min(room.max(ROW + 2.0 * PAD))
+/// A context menu starts at the pointer, flipping above it when there is more room.
+/// Button menus use Rune's live layout instead.
+pub(super) fn pointer_frame([x, y]: [f32; 2], [w, h]: [f32; 2], view: [f32; 2]) -> [f32; 4] {
+    let w = w.min((view[0] - 2.0 * EDGE).max(0.0));
+    let y = y.clamp(EDGE, (view[1] - EDGE).max(EDGE));
+    let below = view[1] - EDGE - y;
+    let above = y - EDGE;
+    let up = h > below && above > below;
+    let h = h.min(if up { above } else { below }.max(0.0));
+    let x = x.min(view[0] - EDGE - w).max(EDGE);
+    [x, if up { y - h } else { y }, w, h]
 }
 
 /// Menu.css [data-sheet]: 8pt in from the window's sides and bottom, at most 70% of its height.
@@ -564,65 +522,23 @@ pub fn sheet_frame(size: [f32; 2], view: [f32; 2]) -> [f32; 4] {
     [EDGE, view[1] - EDGE - h, w, h]
 }
 
-/// A submenu beside its row, its first item level with it; on the left when the right is full.
-pub fn place_beside(row: [f32; 4], size: [f32; 2], view: [f32; 2]) -> [f32; 2] {
-    let right = row[0] + row[2] + 2.0;
-    let x = if right + size[0] + EDGE <= view[0] {
-        right
-    } else {
-        row[0] - 2.0 - size[0]
-    };
-    let y = (row[1] - PAD).min(view[1] - size[1] - EDGE);
-    [x.max(EDGE), y.max(EDGE)]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn a_menu_hangs_under_its_anchor_and_flips_when_the_room_is_above() {
+    fn pointer_menus_stay_at_the_click_and_fit_the_window() {
         assert_eq!(
-            place(
-                Anchor::Rect([222.0, 16.0, 28.0, 28.0]),
-                [132.0, 65.0],
-                [1280.0, 860.0],
-                false
-            ),
-            [222.0, 50.0]
-        );
-        // The composer's menu: little room below, so it sits over the composer.
-        assert_eq!(
-            place(
-                Anchor::Rect([378.0, 763.0, 810.0, 83.0]),
-                [132.0, 36.0],
-                [1280.0, 860.0],
-                false
-            ),
-            [378.0, 721.0]
+            pointer_frame([1270., 100.], [132., 65.], [1280., 860.]),
+            [1140., 100., 132., 65.]
         );
         assert_eq!(
-            place(
-                Anchor::Point([1270.0, 100.0]),
-                [132.0, 65.0],
-                [1280.0, 860.0],
-                false
-            ),
-            [1140.0, 100.0]
-        );
-        // A chip near the right side: no room to the right, so right edges meet.
-        assert_eq!(
-            place(
-                Anchor::Rect([1010.0, 744.0, 132.0, 34.0]),
-                [296.0, 40.0],
-                [1280.0, 860.0],
-                false
-            ),
-            [846.0, 784.0]
+            pointer_frame([8., 708.], [132., 80.], [1280., 720.]),
+            [8., 628., 132., 80.]
         );
         assert_eq!(
-            place_beside([150.0, 255.0, 124.0, 28.0], [220.0, 100.0], [1280.0, 860.0]),
-            [276.0, 251.0]
+            pointer_frame([170., 120.], [320., 300.], [180., 200.]),
+            [8., 8., 164., 112.]
         );
     }
 }
