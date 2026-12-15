@@ -345,7 +345,7 @@ fn safe_file(file: &Value, secrets: &[String]) -> Option<Value> {
     if string(file, "id").is_empty() || string(file, "filename").is_empty() {
         return None;
     }
-    Some(Value::Object(copy_fields(
+    let mut display = copy_fields(
         file,
         &[
             "id",
@@ -358,7 +358,18 @@ fn safe_file(file: &Value, secrets: &[String]) -> Option<Value> {
             "from",
         ],
         secrets,
-    )))
+    );
+    if file["mail"].is_object() {
+        display.insert(
+            "mail".into(),
+            Value::Object(copy_fields(
+                &file["mail"],
+                &["subject", "from", "date"],
+                secrets,
+            )),
+        );
+    }
+    Some(Value::Object(display))
 }
 
 pub(crate) fn valid_receipt_skill(name: &str) -> bool {
@@ -1378,11 +1389,23 @@ pub(crate) fn dialogue_with_models_and_tasks(
                 .unwrap_or_else(|| string(entry, "content"));
             let mut row = base_row(entry, role, content, &secrets);
             if entry["reply"].is_object() {
-                row["reply"] = Value::Object(copy_fields(
-                    &entry["reply"],
-                    &["entry", "from", "name", "text"],
-                    &secrets,
-                ));
+                let reply = &entry["reply"];
+                let mut visible = copy_fields(reply, &["entry", "from", "name", "text"], &secrets);
+                if reply["card"].is_object()
+                    && let Ok(mut card) = serde_json::from_value::<crate::composition::WidgetCard>(
+                        safe_value(&reply["card"], &secrets, 0),
+                    )
+                {
+                    // A redacted URL must never turn into a different click target.
+                    let quote = visible.get("text").and_then(Value::as_str).unwrap_or("");
+                    if reply["card"]["target"] != card.target || !card.matches_row(quote) {
+                        card.target.clear();
+                    }
+                    if reply["from"] == "island" && card.valid_for(quote) {
+                        visible.insert("card".into(), json!(card));
+                    }
+                }
+                row["reply"] = Value::Object(visible);
             }
             if entry["mentions"].is_object() {
                 let source = &entry["mentions"];

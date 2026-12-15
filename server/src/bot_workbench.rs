@@ -814,6 +814,8 @@ pub struct BotMessage {
 #[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Reply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    card: Option<WidgetCard>,
     entry: i64,
     from: String,
     text: String,
@@ -821,6 +823,10 @@ struct Reply {
     #[serde(default)]
     name: Option<String>,
 }
+
+#[path = "../../shared/widget_card.rs"]
+mod widget_card;
+use widget_card::WidgetCard;
 
 /// Takes a turn out of the chat and its search: the message and what the run said back. Output
 /// still on its way stays out too. The bot forgets it: later handoffs leave it out, a session

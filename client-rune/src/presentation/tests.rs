@@ -805,6 +805,27 @@ fn pending_cards_without_a_visible_anchor_remain_actionable_once() {
 }
 
 #[test]
+fn quoted_widget_sources_keep_only_display_fields_and_the_exact_link() {
+    let row = json!({"id":1,"task_id":"t","kind":"user_message","content":"Review",
+    "reply":{"entry":0,"from":"island","name":"GitHub","text":"- [Docs](https://github.com/example/test/pull/27)",
+        "card":{"kind":"github","title":"Docs","meta":"#27","target":"https://github.com/example/test/pull/27"}},
+    "attachments":[{"id":"a","bot_id":"b","filename":"letter.eml","mail":{
+        "from":"Alice","subject":"Meeting","date":"2026-12-15T02:00:00Z","bcc":"never visible","identity":"internal id"
+    }}]});
+    let shown = &dialogue(std::slice::from_ref(&row))[0];
+    assert_eq!(shown["reply"]["card"], row["reply"]["card"]);
+    assert_eq!(
+        shown["attachments"][0]["mail"],
+        json!({"from":"Alice","subject":"Meeting","date":"2026-12-15T02:00:00Z"})
+    );
+    let mut changed = row;
+    changed["reply"]["card"]["target"] = json!("https://github.com/example/test/pull/2");
+    let shown = &dialogue(&[changed])[0];
+    assert_eq!(shown["reply"]["card"]["target"], "");
+    assert_eq!(shown["reply"]["card"]["title"], "Docs");
+}
+
+#[test]
 fn files_expose_metadata_without_server_paths_and_user_replies_keep_their_quotes() {
     let rows = dialogue(&[
         json!({"id":1,"task_id":"t","kind":"user_message","content":"请看","reply":{"entry":0,"from":"island","name":"计划","text":"明天"},"attachments":[{"id":"f","bot_id":"b","filename":"说明.pdf","size_bytes":123,"stored_path":"/private/hidden"}]}),

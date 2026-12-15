@@ -1297,6 +1297,7 @@ pub struct State {
     pub content: Option<crate::desktop::content::Request>,
     pub content_status: Option<String>,
     pub content_link: Option<String>,
+    pub(crate) source_preview: Option<crate::view::source_card::Preview>,
     pub(crate) image_region: Option<crate::view::content::image_region::Preview>,
     pub notify: bool,
     pub notification_preview: bool,
@@ -1655,6 +1656,7 @@ impl Default for State {
             content: None,
             content_status: None,
             content_link: None,
+            source_preview: None,
             image_region: None,
             notify: false,
             notification_preview: false,
@@ -2908,6 +2910,7 @@ impl State {
         let clean = quote_text.replace('\0', "");
         let clipped = crate::view::diff::clip_utf8(clean.trim(), max_quote_bytes).to_owned();
         let reply = crate::composition::MessageReply {
+            card: None,
             entry: 0,
             from: crate::composition::ReplyFrom::Selection,
             text: clipped,

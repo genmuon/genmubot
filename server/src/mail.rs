@@ -455,6 +455,31 @@ fn summarize(
         "flagged": flagged,
     })
 }
+/// Only the display fields of a letter exported by the mailbox belong in the timeline.
+/// Reading a conversation never opens the mailbox or reads a file from a Bot's workspace.
+pub(super) fn attachment_summary(bytes: &[u8]) -> Option<Value> {
+    if !bytes.starts_with(b"X-Genmubot-Mail: 1\r\n") {
+        return None;
+    }
+    let header = summary(
+        String::new(),
+        &bytes[..bytes.len().min(32 * 1024)],
+        None,
+        None,
+    );
+    let field = |name: &str| {
+        header[name].as_str().map(|text| {
+            text.chars()
+                .filter(|ch| !ch.is_control())
+                .take(256)
+                .collect::<String>()
+        })
+    };
+    let summary =
+        json!({"subject": field("subject"), "from": field("from"), "date": field("date")});
+    (!crate::chat_secrets::contains(summary.to_string().as_bytes())).then_some(summary)
+}
+
 fn whole(id: &str, raw: &[u8], seen: Option<bool>) -> Result<Value, String> {
     let m = MessageParser::default()
         .parse(raw)

@@ -762,7 +762,7 @@ fn small(words: impl Into<String>, k: &Kit) -> El {
 }
 
 /// The name in a From or To, without its `<address>`.
-fn display_name(raw: &str) -> String {
+pub(super) fn display_name(raw: &str) -> String {
     let name = raw.split('<').next().unwrap_or("").trim().trim_matches('"');
     if name.is_empty() {
         raw.trim_matches(['<', '>', ' ']).to_owned()
@@ -2923,7 +2923,7 @@ fn quote_mails_to_chat(s: &mut State, island: &str, ids: &[String]) {
             lines.push(meta);
         }
         if let Some(l) = letter {
-            let (raw, _) = shown_text(l, !PAGES);
+            let (raw, _) = l.shown_text(!PAGES);
             let snippet: String = raw
                 .split_whitespace()
                 .collect::<Vec<_>>()
@@ -2942,7 +2942,13 @@ fn quote_mails_to_chat(s: &mut State, island: &str, ids: &[String]) {
     }
     let name = island_name(s, island);
     super::island_dock::show_workbench(s, island);
-    super::widget::stage_quote(s, &name, &blocks.join("\n\n"));
+    let mut lines = blocks[0].lines();
+    let card = super::source_card::summary(
+        "mail",
+        lines.next().unwrap_or(&name),
+        lines.next().unwrap_or(&name),
+    );
+    super::widget::stage_card(s, &name, &blocks.join("\n\n"), Some(card));
 }
 
 fn mail_row(s: &View<'_>, k: &Kit, item: &Summary) -> El {
@@ -3413,7 +3419,7 @@ fn render_parsed_letter_text(parsed: &ParsedLetterText, k: &Kit, color: rune::Co
 }
 
 /// Mail dates arrive in UTC; the list shows today's time or the day, the letter both.
-fn when(raw: Option<&str>, language: &str, full: bool) -> String {
+pub(super) fn when(raw: Option<&str>, language: &str, full: bool) -> String {
     let raw = raw.unwrap_or("");
     let Ok(at) = chrono::DateTime::parse_from_rfc3339(raw) else {
         return raw.to_owned();
@@ -3465,17 +3471,13 @@ fn people(l: &Letter, k: &Kit) -> El {
     facts
 }
 
-fn letter(s: &View<'_>, k: &Kit) -> El {
-    let b = s.mail.mailbox().unwrap();
-    let l = b.letter.as_ref().unwrap();
-    let blocked = s.mail.busy || !s.ready || s.mail.session.is_none();
+fn letter_heading(l: &Letter, language: &str, star: Option<El>, k: &Kit) -> El {
     let subject = l
         .subject
         .clone()
         .filter(|subject| !subject.is_empty())
         .unwrap_or_else(|| tr("（无主题）"));
-    let mut truncated = l.truncated;
-    let mut body = col()
+    col()
         .w_full()
         .gap(12.0)
         .key(format!("mail-letter-{}", l.id))
@@ -3489,20 +3491,89 @@ fn letter(s: &View<'_>, k: &Kit) -> El {
                     .wrap_anywhere(),
                 None,
             )
-            .child(small(when(l.date.as_deref(), &s.language, true), k))
-            .children((!b.pop()).then(|| {
-                star_button(
-                    s,
-                    k,
-                    "mail-letter-star".into(),
-                    l.id.clone(),
-                    b.is_flagged(&l.id),
-                    blocked,
-                )
-            }))
+            .child(small(when(l.date.as_deref(), language, true), k))
+            .children(star)
             .key("mail-head"),
         )
-        .child(people(l, k));
+        .child(people(l, k))
+}
+
+fn letter_text(
+    l: &Letter,
+    shown: &str,
+    expanded: bool,
+    toggle: impl Fn(&mut State) + 'static,
+    k: &Kit,
+) -> El {
+    let parsed =
+        LETTER_TEXT_CACHE.with(|cache| cache.borrow_mut().get_or_parse(&l.id, expanded, shown));
+    let mut letter = col()
+        .key("mail-letter")
+        .w_full()
+        .gap(8.0)
+        .child(render_parsed_letter_text(&parsed.plain, k, k.c.text_base));
+    if parsed.has_quote {
+        letter = letter.child(
+            super::quiet_disclosure(k, "mail-toggle-quote", tr("引用的原文"), expanded)
+                .on_press(toggle),
+        );
+        if let Some(quoted) = &parsed.quoted {
+            letter = letter.child(render_parsed_letter_text(quoted, k, k.c.text_muted));
+        }
+    }
+    letter
+}
+
+fn part_row(part: &Part, k: &Kit) -> El {
+    list_line_static(
+        32.0,
+        Some(file_mark(&part.name, k)),
+        row_title(part.name.clone(), k, false),
+        Some(row_subtitle(size_label(part.size), k, false)),
+    )
+}
+
+/// A saved letter can be read without binding a view to the currently active mailbox.
+pub(super) fn chat_letter(l: &Letter, language: &str, expanded: bool, k: &Kit) -> El {
+    let mut body = letter_heading(l, language, None, k).child(letter_text(
+        l,
+        &l.text,
+        expanded,
+        |s| {
+            if let Some(p) = &mut s.source_preview {
+                p.toggle_quote();
+            }
+        },
+        k,
+    ));
+    if l.truncated {
+        body = body.child(note(tr("邮件正文过长，当前只显示部分内容。"), k));
+    }
+    if !l.attachments.is_empty() {
+        body = body.child(super::divided(
+            k,
+            l.attachments.iter().map(|p| part_row(p, k)).collect(),
+        ));
+    }
+    body
+}
+
+fn letter(s: &View<'_>, k: &Kit) -> El {
+    let b = s.mail.mailbox().unwrap();
+    let l = b.letter.as_ref().unwrap();
+    let blocked = s.mail.busy || !s.ready || s.mail.session.is_none();
+    let mut truncated = l.truncated;
+    let star = (!b.pop()).then(|| {
+        star_button(
+            s,
+            k,
+            "mail-letter-star".into(),
+            l.id.clone(),
+            b.is_flagged(&l.id),
+            blocked,
+        )
+    });
+    let mut body = letter_heading(l, &s.language, star, k);
     let inline_html = l.html && PAGES;
     if inline_html {
         body = body.grow(1.0).min_h(0.0).child(super::content::mail(
@@ -3512,28 +3583,18 @@ fn letter(s: &View<'_>, k: &Kit) -> El {
         ));
     } else {
         let shown;
-        (shown, truncated) = shown_text(l, !PAGES);
-        let parsed = LETTER_TEXT_CACHE
-            .with(|cache| cache.borrow_mut().get_or_parse(&l.id, b.show_quote, shown));
-        let mut letter = col()
-            .key("mail-letter")
-            .w_full()
-            .gap(8.0)
-            .child(render_parsed_letter_text(&parsed.plain, k, k.c.text_base));
-        if parsed.has_quote {
-            letter = letter.child(
-                super::quiet_disclosure(k, "mail-toggle-quote", tr("引用的原文"), b.show_quote)
-                    .on_press(s.action(|s: &mut State| {
-                        if let Some(b) = s.mail.mailbox_mut() {
-                            b.show_quote = !b.show_quote;
-                        }
-                    })),
-            );
-            if let Some(quoted) = &parsed.quoted {
-                letter = letter.child(render_parsed_letter_text(quoted, k, k.c.text_muted));
-            }
-        }
-        body = body.child(letter);
+        (shown, truncated) = l.shown_text(!PAGES);
+        body = body.child(letter_text(
+            l,
+            shown,
+            b.show_quote,
+            s.action(|s: &mut State| {
+                if let Some(b) = s.mail.mailbox_mut() {
+                    b.show_quote = !b.show_quote;
+                }
+            }),
+            k,
+        ));
     }
     if truncated {
         body = body.child(note(tr("邮件正文过长，当前只显示部分内容。"), k));
@@ -3545,12 +3606,7 @@ fn letter(s: &View<'_>, k: &Kit) -> El {
             .enumerate()
             .map(|(index, part)| {
                 let id = l.id.clone();
-                let mut line = list_line_static(
-                    32.0,
-                    Some(file_mark(&part.name, k)),
-                    row_title(part.name.clone(), k, false),
-                    Some(row_subtitle(size_label(part.size), k, false)),
-                );
+                let mut line = part_row(part, k);
                 {
                     let id = id.clone();
                     let name = part.name.clone();
@@ -4112,15 +4168,6 @@ pub(super) fn to_chat(s: &mut State, reference: MailRef) {
     s.mail.transfer(reference, target);
 }
 
-/// Without a page, read the words of the letter a page would lay out: the plain part beside it
-/// can be junk (spam pads it to slip past filters).
-fn shown_text(l: &Letter, no_page: bool) -> (&str, bool) {
-    l.html_text
-        .as_deref()
-        .filter(|text| no_page && !text.trim().is_empty())
-        .map_or((&l.text, l.truncated), |text| (text, l.html_truncated))
-}
-
 pub(super) fn split_quote(text: &str) -> (String, String) {
     let lines = text.lines().collect::<Vec<_>>();
     let quoted = lines.iter().position(|line| {
@@ -4197,21 +4244,21 @@ mod tests {
             html_text: Some("ドメイン名有効期限".into()),
             ..Default::default()
         };
-        assert_eq!(shown_text(&letter, true), ("ドメイン名有効期限", false));
-        assert_eq!(shown_text(&letter, false), ("092054R29u2804405F", false));
+        assert_eq!(letter.shown_text(true), ("ドメイン名有効期限", false));
+        assert_eq!(letter.shown_text(false), ("092054R29u2804405F", false));
         let plain = Letter {
             text: "你好。".into(),
             html_text: Some(" ".into()),
             ..Default::default()
         };
-        assert_eq!(shown_text(&plain, true), ("你好。", false));
+        assert_eq!(plain.shown_text(true), ("你好。", false));
         let long = Letter {
             text: "hi".into(),
             html_text: Some("…".into()),
             html_truncated: true,
             ..Default::default()
         };
-        assert_eq!(shown_text(&long, true), ("…", true));
+        assert_eq!(long.shown_text(true), ("…", true));
     }
 
     fn view(s: &State, _: &mut Cx<State>) -> El {

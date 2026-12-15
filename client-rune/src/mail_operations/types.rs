@@ -108,6 +108,18 @@ pub struct Letter {
     pub in_reply_to: Option<String>,
     pub message_id: Option<String>,
 }
+impl Letter {
+    /// Without a page, read the words of the letter a page would lay out: the plain part beside it
+    /// can be junk (spam pads it to slip past filters).
+    pub(crate) fn shown_text(&self, no_page: bool) -> (&str, bool) {
+        self.html_text
+            .as_deref()
+            .filter(|text| no_page && !text.trim().is_empty())
+            .map_or((&self.text, self.truncated), |text| {
+                (text, self.html_truncated)
+            })
+    }
+}
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub struct Page {
     #[serde(rename = "messages", default)]

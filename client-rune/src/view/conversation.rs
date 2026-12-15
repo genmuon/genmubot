@@ -150,14 +150,21 @@ fn queued_row_label(s: &State, message: &crate::model::QueuedMessage) -> String 
         .iter()
         .find(|m| m["role"] == "user" && m["task_id"] == message.task)
         .and_then(|m| m["attachments"].as_array());
-    let names: Vec<&str> = attachments
+    let names: Vec<String> = attachments
         .into_iter()
         .flatten()
         .filter_map(|file| {
-            file["filename"]
+            let name = file["filename"]
                 .as_str()
                 .or_else(|| file["name"].as_str())
-                .filter(|name| !name.is_empty())
+                .filter(|name| !name.is_empty())?;
+            Some(
+                if crate::attachments::attachment_kind(name) == Some("mail") {
+                    super::source_card::mail_title(file)
+                } else {
+                    name.to_owned()
+                },
+            )
         })
         .collect();
     let attachment_label = if !names.is_empty() {
@@ -4051,7 +4058,7 @@ fn composer(s: &State, k: &Kit, narrow: bool, width: f32, height: f32, sidebar_w
             }))
             // What is being answered rides in the box with the answer.
             .children(references.reply.map(|reply| {
-                super::timeline::message_quote(&reply, name, true, k)
+                super::timeline::message_quote(s, &reply, name, true, k)
                     .pl(16.0)
                     .pr(8.0)
                     .pt(8.0)

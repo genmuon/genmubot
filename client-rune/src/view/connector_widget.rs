@@ -310,7 +310,11 @@ pub(super) fn kind(item: &Value) -> Option<&'static str> {
 /// The mark a widget reading through the team Bots' connectors carries on its bookmark and its
 /// pane, so it is told from the owner's own widget of the same app.
 pub(super) fn team_mark(item: &Value, k: &Kit) -> Option<El> {
-    kind(item).filter(|kind| team(kind)).map(|_| {
+    kind(item).and_then(|kind| team_icon(kind, k))
+}
+
+pub(super) fn team_icon(kind: &str, k: &Kit) -> Option<El> {
+    team(kind).then(|| {
         rune::icon(&super::panels::icons::USERS_GROUP, 13.0)
             .color(k.c.text_accent)
             .role("img")
@@ -1063,6 +1067,61 @@ pub(crate) fn open(s: &mut State, id: &str, row: &Value) -> bool {
     false
 }
 
+/// Resolve only within the source connector, using the same access checks as a widget
+/// press. In particular, a team link never falls through to the personal connector.
+pub(super) fn open_reference(s: &mut State, card: &crate::composition::WidgetCard) -> bool {
+    let Some(item) = s
+        .islands
+        .iter()
+        .find(|item| item["kind"] == card.kind && visible(s, item))
+    else {
+        return false;
+    };
+    let (Some(kind), Some(id)) = (kind(item), item["id"].as_str().map(str::to_owned)) else {
+        return false;
+    };
+    if super::quota::frozen(s, &id) {
+        return false;
+    }
+    match app(kind) {
+        "github" => pull::open_reference(s, kind, &card.target, read_only(item)),
+        "notion" => {
+            // A different search may have replaced the sidebar. The page endpoint
+            // validates the page ID and reads it through this connector, never a browser.
+            let page = url::Url::parse(&card.target).is_ok_and(|url| {
+                url.scheme() == "https"
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.port().is_none()
+                    && url.host_str().is_some_and(|host| {
+                        host == "notion.so"
+                            || host.ends_with(".notion.so")
+                            || host.ends_with(".notion.com")
+                    })
+            });
+            page && notion::open(s, &id, &card.target)
+        }
+        "calendar" => {
+            let event = s
+                .panel_cache
+                .get(&calendar_path(s, kind))
+                .and_then(|v| v["events"].as_array())
+                .and_then(|events| {
+                    let mut matching = events.iter().filter(|event| event["url"] == card.target);
+                    let event = matching.next()?;
+                    matching.next().is_none().then_some(event)
+                })
+                .cloned();
+            if let Some(event) = event {
+                calendar::open(s, kind, &event);
+                return true;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 fn row_of(title: &str, meta: &str, open: Option<&str>) -> Value {
     json!({"t": "row", "p": {"title": title, "meta": meta, "open": open.unwrap_or("")}})
 }
@@ -1226,7 +1285,12 @@ pub(super) fn quote(s: &mut State, id: &str) {
         .map(super::widget::markdown)
         .collect::<Vec<_>>()
         .join("\n\n");
-    super::widget::stage_quote(s, &name, &text);
+    let card = super::source_card::summary(
+        kind,
+        &name,
+        text.lines().next().unwrap_or("").trim_matches('*'),
+    );
+    super::widget::stage_card(s, &name, &text, Some(card));
 }
 
 /// The GitHub widget whose repository menu is open: the team one's while `TEAM_MENU` is.

@@ -1547,7 +1547,7 @@ fn transfer_respects_room_and_does_not_read_oversized_parts() {
     assert!(t.bytes.borrow().is_empty());
     let uploads = t.uploads.borrow();
     assert_eq!(uploads.len(), 1);
-    assert_eq!(uploads[0].0, "a subject.md");
+    assert_eq!(uploads[0].0, "a subject.eml");
     assert_eq!(uploads[0].1, "req-0");
     assert!(String::from_utf8_lossy(&uploads[0].2).contains("没有带上的附件"));
 }

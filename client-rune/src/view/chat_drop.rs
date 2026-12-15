@@ -15,6 +15,7 @@ pub(crate) enum Item {
         island: String,
         name: String,
         quote: String,
+        card: crate::composition::WidgetCard,
     },
 }
 
@@ -30,10 +31,17 @@ impl Item {
                     && !s.mail.transfer_needs_retry
             }
             Self::File { .. } => s.space.session.is_some() && s.space.session == s.backend_session,
-            Self::Card { island, quote, .. } => {
+            Self::Card {
+                island,
+                quote,
+                card,
+                ..
+            } => {
                 !crate::composition::trim_js(quote).is_empty()
-                    && widget::island(s, island)
-                        .is_some_and(|item| !connector_widget::read_only(item))
+                    && widget::island(s, island).is_some_and(|item| {
+                        !connector_widget::read_only(item)
+                            && connector_widget::kind(item).unwrap_or("widget") == card.kind
+                    })
             }
         }
     }
@@ -45,7 +53,9 @@ impl Item {
         match self {
             Self::Letter(reference, _) => mail::to_chat(s, reference),
             Self::File { path, name, folder } => space::to_chat(s, &path, &name, folder),
-            Self::Card { name, quote, .. } => widget::stage_quote(s, &name, &quote),
+            Self::Card {
+                name, quote, card, ..
+            } => widget::stage_card(s, &name, &quote, Some(card)),
         }
     }
 }

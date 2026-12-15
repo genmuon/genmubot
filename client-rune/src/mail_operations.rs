@@ -4,6 +4,7 @@
 mod executor;
 #[path = "mail_operations/runtime.rs"]
 mod runtime;
+pub(crate) mod snapshot;
 #[path = "mail_operations/types.rs"]
 mod types;
 pub use executor::MailTransport;

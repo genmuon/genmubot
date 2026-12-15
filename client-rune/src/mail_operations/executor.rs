@@ -600,13 +600,6 @@ fn transfer_files(
         })
         .take(60)
         .collect::<String>();
-    let mut lines = vec![
-        format!("# {}", letter.subject.as_deref().unwrap_or("（无主题）")),
-        String::new(),
-        format!("- 发件人：{}", letter.from.as_deref().unwrap_or("")),
-        format!("- 收件人：{}", letter.to.join(", ")),
-        format!("- 时间：{}", letter.date.as_deref().unwrap_or("")),
-    ];
     for (n, part) in letter.attachments.iter().enumerate() {
         if prepared.len() + 1 >= target.room || part.size > FILE_LIMIT as u64 {
             skipped.push(part.name.clone());
@@ -630,13 +623,10 @@ fn transfer_files(
         }
         prepared.push((name, bytes));
     }
-    if !skipped.is_empty() {
-        lines.push(format!("- 没有带上的附件：{}", skipped.join("、")));
-    }
-    lines.push(String::new());
-    lines.push(letter.text);
-    let markdown = lines.join("\n").into_bytes();
-    prepared.insert(0, (format!("{name}.md"), markdown));
+    let mail = super::snapshot::encode(&letter, &prepared, &skipped);
+    let name = name.trim_matches(['.', ' ']);
+    let name = if name.is_empty() { "邮件" } else { name };
+    prepared.insert(0, (format!("{name}.eml"), mail));
     // Read all mailbox bytes before exporting any of them. A re-login during
     // those reads must not carry another account's same UID into this chat.
     account(t, scope)?;

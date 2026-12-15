@@ -245,9 +245,17 @@ pub enum ReplyFrom {
     Edit,
     Selection,
 }
+#[path = "../../shared/widget_card.rs"]
+mod widget_card;
+pub use widget_card::WidgetCard;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MessageReply {
+    /// Only display text and the public row target. Never serialize a widget node, its
+    /// callbacks, a calendar guest list or the current connection's credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<Box<WidgetCard>>,
     pub entry: i64,
     pub from: ReplyFrom,
     pub text: String,
@@ -269,6 +277,7 @@ impl MessageReply {
             return Err(protected_chat_notice());
         }
         let reply = Self {
+            card: None,
             entry,
             from,
             text: excerpt(text),
@@ -287,6 +296,17 @@ impl MessageReply {
         serde_json::to_value(self).expect("typed reply")
     }
     fn validate(&self) -> Result<(), String> {
+        if let Some(card) = &self.card {
+            if self.from != ReplyFrom::Island || self.entry != 0 || !card.valid_for(&self.text) {
+                return Err("回复引用信息无效。".into());
+            }
+            if [&card.title, &card.meta, &card.target]
+                .iter()
+                .any(|value| protected_chat_text(value))
+            {
+                return Err(protected_chat_notice());
+            }
+        }
         if protected_chat_text(&self.text) || self.name.as_deref().is_some_and(protected_chat_text)
         {
             return Err(protected_chat_notice());

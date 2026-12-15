@@ -1415,8 +1415,17 @@ pub(crate) fn fixture_press_first(s: &mut State, id: &str) {
     }
 }
 
-/// Puts a dragged card in the chat as a quote of its text.
+/// Drag sources outside the widget renderer can still stage a plain quote.
 pub fn stage_quote(s: &mut State, name: &str, text: &str) {
+    stage_card(s, name, text, None);
+}
+
+pub(super) fn stage_card(
+    s: &mut State,
+    name: &str,
+    text: &str,
+    mut card: Option<crate::composition::WidgetCard>,
+) {
     if trim_js(text).is_empty() || s.backend_session.is_none() && !s.fixture {
         return;
     }
@@ -1429,10 +1438,16 @@ pub fn stage_quote(s: &mut State, name: &str, text: &str) {
     {
         s.select_bot(main.to_owned());
     }
+    if let Some(card) = &mut card
+        && !card.matches_row(text)
+    {
+        card.target.clear();
+    }
     if let Some(scope) = s.composition_scope()
         && let Err(error) = s.composition.set_reply(
             scope.conversation,
             Some(MessageReply {
+                card: card.map(Box::new),
                 entry: 0,
                 from: ReplyFrom::Island,
                 text: text.to_owned(),

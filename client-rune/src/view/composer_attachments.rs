@@ -486,9 +486,11 @@ pub(super) fn chips(s: &State, k: &Kit) -> El {
         let fallback = tr("附件");
         let name = file["filename"].as_str().unwrap_or(&fallback);
         let remove_id = id.to_owned();
+        let mail = (crate::attachments::attachment_kind(name) == Some("mail"))
+            .then(|| source_card::mail_title(file));
         let remove = icon_button_off(
             format!("attachment-remove-{id}"),
-            format!("{} {name}", tr("移除附件")),
+            format!("{} {}", tr("移除附件"), mail.as_deref().unwrap_or(name)),
             &icons::X,
             24.0,
             k,
@@ -499,6 +501,13 @@ pub(super) fn chips(s: &State, k: &Kit) -> El {
                     .is_some_and(|ids| ids.contains(id)),
             move |s| s.queue_remove_attachment(remove_id.clone()),
         );
+        if mail.is_some() {
+            list = list.child(
+                source_card::mail_card(s, file, k, 300.0, Some(remove))
+                    .key(format!("attachment-{id}")),
+            );
+            continue;
+        }
         list = list.child(
             chip(
                 name,
@@ -609,7 +618,7 @@ fn chip(
     // In the box a picture is a small square, its name only in the label.
     let picture = open
         .as_ref()
-        .filter(|(_, _, name)| crate::attachments::file_kind(name) == Some("image"));
+        .filter(|(_, _, name)| crate::attachments::attachment_kind(name) == Some("image"));
     let thumb = picture.and_then(|(bot, id, _)| crate::desktop::downloads::thumbnail(bot, id));
     let want = picture.map(|(bot, id, _)| (bot.clone(), id.clone()));
     let mut body = if let Some(image) = &thumb {
@@ -642,7 +651,7 @@ fn chip(
         );
     }
     if let Some((bot, id, name)) =
-        open.filter(|(_, _, name)| crate::attachments::file_kind(name).is_some())
+        open.filter(|(_, _, name)| crate::attachments::attachment_kind(name).is_some())
     {
         body = body
             .key(format!("attachment-open-{id}"))

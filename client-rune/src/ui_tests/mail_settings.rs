@@ -1292,7 +1292,7 @@ fn svg_attachment_never_opens_an_inline_preview() {
 #[test]
 fn a_long_file_name_stays_inside_its_message() {
     let mut s = state();
-    // A letter dragged into the chat is a file named after its subject.
+    // A long, ordinary Markdown filename still gets the file controls.
     let name = "关于第三季度销售汇总以及明年预算调整的几点说明和后续安排".repeat(4) + ".md";
     s.messages = vec![
         json!({"id":"sent-file","entry":8,"role":"user","text":"","attachments":[
@@ -1307,6 +1307,70 @@ fn a_long_file_name_stays_inside_its_message() {
     assert!(download[0] + download[2] <= bubble[0] + bubble[2]);
     let line = rect(&rt, "message-line");
     assert!(bubble[0] >= line[0] && bubble[0] + bubble[2] <= line[0] + line[2]);
+}
+
+fn chat_mail(id: &str) -> Value {
+    json!({"id":id,"bot_id":"alpha","filename":"meeting.eml","size_bytes":516,
+        "mail":{"subject":"Re: 週報 / 项目评审","from":"Mika <mika@example.test>","date":"2026-12-15T01:30:00Z"}})
+}
+
+#[test]
+fn a_mail_drop_opens_as_mail_in_the_composer_and_in_the_sent_bubble() {
+    for size in [(1180.0, 800.0), (390.0, 810.0), (320.0, 710.0)] {
+        for draft in [true, false] {
+            let mut s = state();
+            if draft {
+                s.draft_attachments
+                    .insert(s.draft_key(), vec![chat_mail("letter")]);
+            } else {
+                s.messages = vec![
+                    json!({"id":"source","entry":8,"role":"user","text":"","attachments":[chat_mail("letter")]}),
+                ];
+            }
+            let mut rt = runtime(s, size);
+            let key = if draft {
+                "attachment-open-letter"
+            } else {
+                "file-open-letter"
+            };
+            assert!(!has_text(&rt, "meeting.eml"));
+            assert!(has_text(&rt, "Re: 週報 / 项目评审"));
+            let [x, _, w, _] = rect(&rt, key);
+            let outer = rect(
+                &rt,
+                if draft {
+                    "composer-attachments"
+                } else {
+                    "message-bubble"
+                },
+            );
+            assert!(
+                x >= outer[0] - 0.5 && x + w <= outer[0] + outer[2] + 0.5,
+                "{size:?} {key}: {x} {w} in {outer:?}"
+            );
+            click(&mut rt, key);
+            assert_eq!(rt.state.panel.as_deref(), Some("content"));
+            assert!(rt.state.source_preview.is_some());
+            assert_eq!(rt.state.selected_attachments().len(), usize::from(draft));
+            assert!(rt.state.actions.is_empty());
+        }
+    }
+}
+
+#[test]
+fn removing_a_mail_card_does_not_open_it_or_send_its_draft() {
+    let mut s = state();
+    s.composer = TextEdit::new("My notes");
+    s.draft_attachments
+        .insert(s.draft_key(), vec![chat_mail("letter")]);
+    let mut rt = runtime(s, (390.0, 810.0));
+    click(&mut rt, "attachment-remove-letter");
+    assert!(rt.state.source_preview.is_none());
+    assert_eq!(rt.state.composer.text, "My notes");
+    assert!(matches!(
+        last_act(&rt),
+        Some(Action::RemoveAttachment { .. })
+    ));
 }
 
 #[test]

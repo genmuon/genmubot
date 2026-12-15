@@ -250,6 +250,7 @@ pub(crate) fn quote(
         return;
     };
     let reply = MessageReply {
+        card: None,
         entry: 0,
         from: ReplyFrom::Selection,
         text: words.to_owned(),
@@ -465,6 +466,7 @@ pub(crate) fn ask_aside(
         .ok_or_else(|| tr("现在发不出去，稍后再试"))?;
     let references = References {
         reply: attach_quote.then(|| MessageReply {
+            card: None,
             entry: 0,
             from: ReplyFrom::Selection,
             text: words.clone(),
