@@ -1951,6 +1951,19 @@ pub fn flow_light(s: &crate::model::State) -> Option<[Color; 3]> {
     Some([a, b, mix_srgb(a, b, 0.5)])
 }
 
+/// Keep the same backdrop under panels whether they live on the workbench or in their own window.
+pub(crate) fn desktop_canvas(
+    canvas: El,
+    s: &crate::model::State,
+    k: &Kit,
+    [width, height]: [f32; 2],
+) -> El {
+    canvas
+        .fill(k.c.page)
+        .child(aurora(s, k, width, height))
+        .child(page_probe(s).key("page"))
+}
+
 pub fn aurora(s: &crate::model::State, k: &Kit, width: f32, height: f32) -> El {
     let mut layers = el()
         .key("aurora")

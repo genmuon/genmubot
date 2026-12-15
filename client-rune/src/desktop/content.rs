@@ -485,21 +485,43 @@ impl Manager {
     }
 }
 
-/// Each callback describes a new native window lifetime, including the main window.
-pub fn on_window(window: &WindowHandle) {
-    MANAGER.with(|manager| {
-        let mut manager = manager.borrow_mut();
-        manager.close_page();
-        manager.window = Some(window.clone());
-    });
-    panes::new_window();
-    crate::hooks::default_hooks().runtime().close_pay();
+/// Attach native child views to the window that actually lays out the card. The workbench
+/// may close and reopen without disturbing that window. Wait for the native handle before
+/// opening a web view (a newly requested Rune host does not have one until the next turn).
+pub(crate) fn bind(state: &State, tx: &mut Tx) -> bool {
+    if state.fixture {
+        return true;
+    }
+    super::NATIVE_WINDOW.with_borrow(|primary| {
+        let target = state.popouts.top().or(primary.as_ref());
+        if MANAGER.with_borrow(|manager| {
+            manager.window.as_ref().map(WindowHandle::key) == target.map(WindowHandle::key)
+        }) {
+            return true;
+        }
+        close_window();
+        let Some(window) = target else { return true };
+        if window.with_raw_handle(|_| ()).is_err() {
+            if state.popouts.top().is_some() {
+                tx.wake_after(Duration::from_millis(16));
+            }
+            return false;
+        }
+        MANAGER.with_borrow_mut(|manager| manager.window = Some(window.clone()));
+        true
+    })
 }
 
 /// The window native child views attach to.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub fn window() -> Option<WindowHandle> {
     MANAGER.with(|manager| manager.borrow().window.clone())
+}
+
+/// Whether the host of the embedded document is visible, independent of the chat.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub fn visible() -> bool {
+    MANAGER.with_borrow(|m| m.window.as_ref().is_some_and(super::window_on_screen))
 }
 
 /// Called by the controller when its managed transport is connected (after CSRF load).
@@ -726,9 +748,12 @@ pub fn poll(state: &mut State, tx: &mut Tx) -> bool {
             }
             return false;
         };
-        manager.window_hidden = !crate::desktop::window_open();
-        manager.covered =
-            !crate::desktop::visible() || crate::view::island_dock::covers_content(state);
+        manager.window_hidden = !manager
+            .window
+            .as_ref()
+            .is_some_and(super::window_not_minimized);
+        manager.covered = !manager.window.as_ref().is_some_and(super::window_on_screen)
+            || crate::view::island_dock::covers_content(state);
         let mut feedback = Feedback {
             status: state.content_status.take(),
             link: state.content_link.take(),

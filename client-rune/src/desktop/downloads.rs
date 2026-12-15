@@ -776,9 +776,9 @@ pub fn save_bytes(
     };
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     let dialog = use_dialog.then(|| {
-        rfd::AsyncFileDialog::new()
-            .set_file_name(filename(name))
-            .save_file()
+        crate::view::file_dialog(state, tx, |picker| {
+            picker.set_file_name(filename(name)).save_file()
+        })
     });
     #[cfg(any(target_os = "ios", target_os = "android"))]
     let (direct, use_dialog) = (
@@ -863,9 +863,9 @@ fn request_file(
     };
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     let dialog = use_dialog.then(|| {
-        rfd::AsyncFileDialog::new()
-            .set_file_name(filename(name))
-            .save_file()
+        crate::view::file_dialog(state, tx, |picker| {
+            picker.set_file_name(filename(name)).save_file()
+        })
     });
     #[cfg(any(target_os = "ios", target_os = "android"))]
     let (direct, use_dialog) = (

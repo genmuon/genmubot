@@ -292,6 +292,43 @@ fn a_wider_window_lets_the_opened_composer_fold_back_to_one_line() {
 }
 
 #[test]
+fn an_empty_composer_opens_on_one_line_even_with_a_saved_height() {
+    for width in [390.0, 1180.0] {
+        let size = (width, 800.0);
+        let line = rect(&runtime(state(), size), "composer")[3];
+        for saved in [34.0, 180.0] {
+            let mut rt = open_rt(size, |s| {
+                crate::controller::apply_shared_preferences(s, &json!({"composerHeight": saved}));
+                s.begin_chat_view();
+            });
+            let empty = rect(&rt, "composer")[3];
+            rt.tap_key("composer-input/scroll/input");
+            rt.ime(Ime::Preedit("zi".into(), Some((0, 2)), Vec::new()));
+            rt.frame(0.0);
+            settle_rt(&mut rt);
+            let composing = rect(&rt, "composer")[3];
+            commit_ime(&mut rt, "字");
+            settle_rt(&mut rt);
+            let first = rect(&rt, "composer")[3];
+            assert_eq!(rt.state.composer.text, "字");
+            key_press(&mut rt, Key::Backspace);
+            settle_rt(&mut rt);
+            assert!(rt.state.composer.text.is_empty());
+            let cleared = rect(&rt, "composer")[3];
+            assert_eq!(
+                [empty, composing, first, cleared],
+                [line; 4],
+                "{width}pt, saved {saved}pt"
+            );
+
+            commit_ime(&mut rt, "One\nTwo");
+            settle_rt(&mut rt);
+            assert!(rect(&rt, "composer")[3] > line.max(saved));
+        }
+    }
+}
+
+#[test]
 fn the_composer_stays_one_line_until_the_words_outgrow_it_then_reflows_the_same_editor() {
     for size in [(1180.0, 800.0), (390.0, 812.0)] {
         let mut rt = open_rt(size, fixtures::models);
@@ -826,6 +863,8 @@ fn github_widget_can_pick_and_filter_the_last_of_a_thousand_repositories() {
     // Switching between a long list and filtered results keeps the sheet's touch target.
     rt.set_viewport((390.0, 750.0), 1.0);
     settle_rt(&mut rt);
+    let [mx, my, mw, mh] = rect(&rt, "workbench-menu");
+    assert!((mx - 8.).abs() < 1. && (mw - 374.).abs() < 1. && (my + mh - 742.).abs() < 1.);
     let short_height = rect(&rt, first)[3];
     assert!(short_height >= 44.0);
     rt.upd(|s| s.connector_widgets.repo_query = TextEdit::new(""));
@@ -868,6 +907,14 @@ fn the_github_menu_slider_sets_how_many_prs_each_repository_reads() {
     rt.upd(|s| s.panel = None);
     rt.clicks(&["composer-plus", "attach-repository"]);
     assert_eq!(rt.panel(), Some("repository-picker"));
+    settle_rt(&mut rt);
+    let [x, y, ..] = rect(&rt, "composer");
+    let [mx, my, _, mh] = rect(&rt, "workbench-menu");
+    assert!(
+        (x - mx).abs() < 1. && (y - my - mh - 6.).abs() < 1.,
+        "picker {mx} {my} {mh} vs {x} {y}"
+    );
+    assert!(!super::popout::has_sheet(&rt.state));
     assert_eq!(rt.state.repositories.pr_count, Some(1));
     let Some(Action::ReadRepositories(read)) = last_act(&rt).cloned() else {
         panic!("expected repository read");

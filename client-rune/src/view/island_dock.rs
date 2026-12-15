@@ -12,8 +12,9 @@ mod layout;
 mod prompts;
 mod resize;
 mod windows;
+pub(super) use windows::desktop_keys;
 pub(crate) use windows::poll_windows;
-pub(super) use windows::shrink_key;
+pub use windows::workbench_point;
 
 #[cfg(test)]
 pub(crate) fn fixture_detach(s: &mut State, id: &str, tx: &mut rune::Tx) {
@@ -256,7 +257,10 @@ pub(super) fn on_bots_tab(s: &State) -> bool {
 
 /// The window's width as last measured.
 pub fn window_width(s: &State) -> f32 {
-    s.island_dock.space.get().width
+    s.popouts
+        .width
+        .get()
+        .unwrap_or_else(|| s.island_dock.space.get().width)
 }
 
 pub(super) fn width(s: &State) -> f32 {
@@ -415,7 +419,8 @@ pub(super) fn panels(s: &State, k: &Kit, narrow: bool, width: f32) -> Option<El>
             } else {
                 cell.grow(1.0)
             };
-            lane = lane.child(gesture::lift(s, id, cell));
+            let bounds = sizes.as_ref().map(|lanes| lanes[index][at].box_);
+            lane = lane.child(gesture::lift(s, id, bounds, cell));
         }
         dock = dock.child(lane);
     }
@@ -459,8 +464,7 @@ pub(super) fn detached(s: &State, id: &str) -> bool {
     s.island_dock.window(id).is_some() && windows::allowed(s, id)
 }
 
-/// Menus and detail dialogs belong to the workbench, even when their button
-/// is in a separate window.
+/// Only an explicit trip to chat or a different workbench raises the main window.
 pub(super) fn show_workbench(s: &State, id: &str) {
     if !s.fixture && detached(s, id) {
         crate::desktop::return_to_window();
@@ -499,7 +503,7 @@ pub(super) fn open_new_widget(s: &mut State) {
 }
 
 pub(super) fn minimize(s: &mut State, id: &str) {
-    s.island_dock.remove_window(id);
+    windows::remove(s, id);
     if s.mail.current.as_deref() == Some(id) {
         s.mail.cancel_assistant();
     }
@@ -754,7 +758,7 @@ pub(crate) fn sync(s: &mut State) {
     s.island_dock.visits.retain(|id, _| exists(id));
     s.island_dock.drag_rects.retain(|id, _| exists(id));
     if matches!(&s.island_dock.popup, Some(Popup::Bookmark { id, menu, .. }) if
-        island(s, id).is_none_or(|item| *menu != Menu::Actions && super::connector_widget::read_only(item)))
+        !exists(id) || (*menu != Menu::Actions && island(s, id).is_none_or(super::connector_widget::read_only)))
     {
         if s.panel.as_deref() == Some(MENU) {
             s.panel = None;
@@ -835,6 +839,7 @@ pub(crate) fn open_saved(s: &mut State, id: &str) {
 }
 
 pub(crate) fn reset(s: &mut State) {
+    s.popouts = Default::default();
     close_popup(s);
     s.island_dock.close_windows();
     s.island_dock.pulling = None;
@@ -871,9 +876,21 @@ fn open_menu(s: &mut State, id: &str, at: Option<rune::PointerPress>) {
     }
 }
 
-/// The open widget header's `⋯` overflow menu: exposes Pin, Rename, Change Icon, Ask, Clear, Delete.
+pub(super) fn more_key(k: &Kit, id: &str, size: f32, disabled: bool) -> El {
+    let id = id.to_owned();
+    icon_button_off(
+        format!("island-more-{id}"),
+        tr("更多操作"),
+        &icons::DOTS,
+        size,
+        k,
+        disabled,
+        move |s| open_header_menu(s, &id),
+    )
+}
+
+/// The detached Bot list and Space use the same header menu as other widgets.
 pub(super) fn open_header_menu(s: &mut State, id: &str) {
-    show_workbench(s, id);
     if s.panel.as_deref() == Some(MENU)
         && matches!(
             &s.island_dock.popup,
@@ -890,7 +907,7 @@ pub(super) fn open_header_menu(s: &mut State, id: &str) {
         close_popup(s);
         return;
     }
-    if island(s, id).is_some() {
+    if island(s, id).is_some() || detached(s, id) {
         close_popup(s);
         s.error = None;
         s.island_dock.popup = Some(Popup::Bookmark {
@@ -900,13 +917,25 @@ pub(super) fn open_header_menu(s: &mut State, id: &str) {
             from_header: true,
         });
         s.panel = Some(MENU.into());
-        let anchor = format!("island-more-{id}");
-        s.menu_at = if detached(s, id) {
-            None
-        } else {
-            s.motion.anchor(&anchor).map(|[x, y, w, h]| [x + w, y + h])
-        };
+        s.menu_at = None;
     }
+}
+
+/// Header buttons move with their pane. The workbench bookmark stays on the workbench.
+pub(super) fn menu_widget(s: &State) -> Option<&str> {
+    match &s.island_dock.popup {
+        Some(Popup::Bookmark {
+            id,
+            from_header: true,
+            ..
+        }) => Some(id),
+        _ => None,
+    }
+}
+
+pub(super) fn menu_window<'a>(s: &'a State, id: &str) -> Option<&'a str> {
+    // Keep the anchor until removal dismisses its menu, even on a native close.
+    s.island_dock.window(id).map(rune::WindowHandle::key)
 }
 
 /// The control whose Menu is open, which takes focus back when it closes.
@@ -935,6 +964,17 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
         return None;
     };
     let from_header = *from_header;
+    let desktop = from_header && detached(s, id);
+    let dock = |list: super::menu::Menu| {
+        list.item_tx("widget-dock", tr("放回侧边栏"), windows::dock_current)
+    };
+    if desktop {
+        match id.as_str() {
+            BOT => return Some(dock(super::sidebar::add_menu(s).sep())),
+            SPACE => return Some(dock(super::space::desktop_menu(s))),
+            _ => {}
+        }
+    }
     let item = island(s, id)?;
     let blocked = s.busy || !s.ready;
     let pinned = item["pinned"] == true;
@@ -951,7 +991,30 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
         }
     };
     let mut list = super::menu::Menu::new(200.0);
-    if !narrow(s) && windows::allowed(s, id) {
+    if desktop {
+        if mail {
+            return Some(dock(super::mail::desktop_menu(s, id)));
+        }
+        if super::connector_widget::read_only(item) {
+            return Some(dock(list));
+        }
+        if let Some(kind) = super::connector_widget::kind(item)
+            && super::connector_widget::app(kind) == "github"
+        {
+            list = list
+                .item(
+                    format!("island-repositories-{id}"),
+                    tr("选择仓库"),
+                    move |s| {
+                        super::panels::close(s);
+                        super::connector_widget::open_menu(s, kind);
+                    },
+                )
+                .disabled(!s.ready);
+        }
+        list = dock(list).sep();
+    }
+    if !narrow(s) && !detached(s, id) && windows::allowed(s, id) {
         let target = id.clone();
         let session = s.backend_session;
         list = list.item_tx(
@@ -1065,7 +1128,6 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
 /// The open widget's own Delete: the same confirmation as its
 /// bookmark menu.
 pub(super) fn open_delete(s: &mut State, id: &str) {
-    show_workbench(s, id);
     manage(s, id);
     edit(s, id, Menu::Delete);
 }
@@ -1254,6 +1316,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                 gesture::lift(
                     s,
                     &id,
+                    None,
                     tab.scale(1.06).rotate(-2f32.to_radians()).shadow(
                         10.0,
                         24.0,
@@ -1578,7 +1641,6 @@ fn begin_edit(s: &mut State, id: &str) {
 }
 
 pub(super) fn open_ask(s: &mut State, id: &str) {
-    show_workbench(s, id);
     if super::quota::frozen(s, id) {
         return super::quota::open_upgrade(s);
     }
@@ -2059,7 +2121,30 @@ fn layouts_dialog(s: &State, k: &Kit, width: f32, height: f32) -> El {
     )
 }
 
-fn dismiss(s: &mut State) {
+pub(super) fn dialog_size(s: &State) -> Option<(&'static str, [f32; 2])> {
+    Some(match s.island_dock.popup.as_ref()? {
+        Popup::Add => ("widget-add", [400., 410.]),
+        Popup::Layouts => (
+            "widget-layouts",
+            [
+                400.,
+                (176. + 42. * s.island_dock.layouts.len() as f32).min(760.),
+            ],
+        ),
+        Popup::Bookmark { id, menu, .. } => {
+            island(s, id)?;
+            match menu {
+                Menu::Actions => return None,
+                Menu::Icon => ("widget-icon", [344., 480.]),
+                Menu::Ask => ("widget-ask", [360., 220.]),
+                Menu::Rename => ("widget-rename", [360., 150.]),
+                Menu::Clear | Menu::Delete => ("widget-confirm", [400., 220.]),
+            }
+        }
+    })
+}
+
+pub(super) fn dismiss(s: &mut State) {
     if popup_dismissible(s) {
         close_popup(s);
     }
@@ -2097,6 +2182,13 @@ fn confirm(s: &State, k: &Kit, width: f32, height: f32, id: &str, menu: Menu, ti
             mutate(s, &id, Menu::Delete, Action::DeleteIsland(id.clone()));
         }
     });
+    if super::popout::in_prompt(s) {
+        return dialog
+            .key("island-popup")
+            .role("alertdialog")
+            .label(title)
+            .window_drag();
+    }
     let radius = crate::theme::glass_radius(s);
     let w = 400.0_f32.min(width - 32.0).max(1.0);
     let h = super::confirm_dialog::height(s, k, title, &details, w)
@@ -2278,6 +2370,20 @@ pub(super) fn popup(s: &State, k: &Kit, width: f32, height: f32) -> Option<El> {
             close_popup,
         ))
     });
+    if super::popout::in_prompt(s) {
+        return Some(
+            super::parts::bare_scrollbar(
+                k,
+                page.child(footer).w_full().h_full().scroll(ScrollSpec {
+                    stick_bottom: false,
+                }),
+            )
+            .key("island-popup")
+            .role("dialog")
+            .label(action_title)
+            .window_drag(),
+        );
+    }
     let icon = matches!(
         popup,
         Popup::Bookmark {
@@ -3253,7 +3359,7 @@ mod tests {
         manage(&mut s, ID);
         let menu = bookmark_menu(&s).unwrap();
         for allowed in ["island-earlier", "island-later"] {
-            assert!(menu.row_top(allowed).is_some());
+            assert!(menu.contains(allowed));
         }
         for hidden in [
             "island-rename",
@@ -3262,7 +3368,7 @@ mod tests {
             "island-delete",
             "island-ask",
         ] {
-            assert!(menu.row_top(hidden).is_none());
+            assert!(!menu.contains(hidden));
         }
         s.actions.clear();
         mutate(
@@ -3858,10 +3964,10 @@ mod tests {
             "island-clear",
             "island-delete",
         ] {
-            assert!(menu.row_top(expected).is_some(), "missing {expected}");
+            assert!(menu.contains(expected), "missing {expected}");
         }
-        assert!(menu.row_top("island-earlier").is_none());
-        assert!(menu.row_top("island-later").is_none());
+        assert!(!menu.contains("island-earlier"));
+        assert!(!menu.contains("island-later"));
 
         fn unwrapped(a: &Action) -> &Action {
             match a {

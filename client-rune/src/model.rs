@@ -1344,6 +1344,7 @@ pub struct State {
     pub snapshot_scope: Option<genmubot_client_core::PreferenceScope>,
     pub groups: Vec<Value>,
     pub islands: Vec<Value>,
+    pub(crate) popouts: crate::view::popout::Cards,
     pub(crate) island_dock: crate::view::island_dock::DockState,
     pub(crate) widgets: crate::view::widget::Widgets,
     pub messages: Vec<Value>,
@@ -1388,7 +1389,7 @@ pub struct State {
     pub composer_height: Option<f32>,
     pub(crate) composer_drag_height: Option<f32>,
     pub(crate) composer_drag_scroll: crate::view::composer_drag_scroll::DragScrollState,
-    /// A manual adjustment sets the exact height until the next edit, then becomes a minimum.
+    /// A manual adjustment holds the exact height until the next edit or chat change.
     pub(crate) composer_hold_height: bool,
     /// The width the one-line composer gave its words in each shape it has had (with the Input
     /// options key or not, times with words or not), and the composer's width then; past it the
@@ -1485,7 +1486,7 @@ pub struct State {
     pub tab_hover: Option<(String, String)>,
     /// An icon key's name, said at the finger that rested on it: the words, where in window
     /// points, and until when (`view::key_name`). A phone has no hover to read it from.
-    pub(crate) key_name: Option<(String, [f32; 2], std::time::Instant)>,
+    pub(crate) key_name: Option<(String, [f32; 2], std::time::Instant, Option<String>)>,
     pub(crate) message_menu: Option<MessageMenu>,
     pub panel_data: Value,
     pub panel_cache: PanelCache,
@@ -1680,6 +1681,7 @@ impl Default for State {
             snapshot_scope: None,
             groups: vec![],
             islands: vec![],
+            popouts: Default::default(),
             island_dock: Default::default(),
             widgets: Default::default(),
             messages: vec![],
@@ -1975,9 +1977,7 @@ impl State {
         self.edits.retain(|key, _| !key.starts_with("checklist-"));
         self.chat_view = self.chat_view.wrapping_add(1);
         self.reset_chat_read();
-        if !self.composer.text.is_empty() {
-            self.composer_hold_height = false;
-        }
+        self.composer_hold_height = false;
         self.chat_view
     }
 

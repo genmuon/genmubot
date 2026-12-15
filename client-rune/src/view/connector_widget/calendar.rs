@@ -116,7 +116,7 @@ pub(crate) fn open(s: &mut State, kind: &'static str, event: &Value) {
         mode: Mode::Detail(event.clone()),
         ..Card::default()
     };
-    s.panel = Some(CARD.into());
+    crate::view::popout::show(s, CARD);
 }
 
 /// Opens the quick-create event card.
@@ -126,7 +126,7 @@ pub(crate) fn create(s: &mut State, kind: &'static str) {
         mode: Mode::Create(Box::new(CreateForm::default_now())),
         ..Card::default()
     };
-    s.panel = Some(CARD.into());
+    crate::view::popout::show(s, CARD);
 }
 
 /// The open event's address in Google Calendar.
