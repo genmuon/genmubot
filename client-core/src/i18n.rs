@@ -109,6 +109,21 @@ impl PackedOverlay {
     }
 }
 
+#[derive(Clone, Copy)]
+enum OverlaySource {
+    Static(&'static str),
+    Lazy(fn() -> Cow<'static, str>),
+}
+
+impl OverlaySource {
+    fn open(self) -> Cow<'static, str> {
+        match self {
+            Self::Static(text) => Cow::Borrowed(text),
+            Self::Lazy(load) => load(),
+        }
+    }
+}
+
 struct Localization {
     words: Option<Arc<Words>>,
     // Keep the hot text pack compressed so switching languages keeps it applied without pinning
@@ -116,7 +131,7 @@ struct Localization {
     pack: Option<PackedOverlay>,
     // Layered locale overlays registered by plugin/enterprise crates, keyed by canonical
     // language code in registration order. Stays `None` when unused (OSS fast path).
-    overlays: Option<HashMap<&'static str, Vec<&'static str>>>,
+    overlays: Option<HashMap<&'static str, Vec<OverlaySource>>>,
 }
 
 // The mobile watcher can install a pack before init. The same lock protects both the pack
@@ -274,7 +289,7 @@ impl Words {
         Self::load_with_overlays(tag, &[], pack)
     }
 
-    fn load_with_overlays(tag: &str, overlays: &[&'static str], pack: Option<&Value>) -> Self {
+    fn load_with_overlays(tag: &str, overlays: &[OverlaySource], pack: Option<&Value>) -> Self {
         let language = language(tag);
         Self::from_json_with_overlays(language, &bundled_json(language), overlays, pack)
     }
@@ -287,12 +302,13 @@ impl Words {
     fn from_json_with_overlays(
         language: &'static str,
         json: &str,
-        overlays: &[&'static str],
+        overlays: &[OverlaySource],
         pack: Option<&Value>,
     ) -> Self {
         let (mut ui, mut server) = parse_locale_maps(json);
-        for overlay_json in overlays {
-            let (overlay_ui, overlay_server) = parse_locale_maps(overlay_json);
+        for overlay_source in overlays {
+            let overlay_json = overlay_source.open();
+            let (overlay_ui, overlay_server) = parse_locale_maps(&overlay_json);
             ui.extend(overlay_ui);
             server.extend(overlay_server);
         }
@@ -370,7 +386,7 @@ impl Localization {
         }
     }
 
-    fn overlays_for(&self, language: &'static str) -> &[&'static str] {
+    fn overlays_for(&self, language: &'static str) -> &[OverlaySource] {
         self.overlays
             .as_ref()
             .and_then(|map| map.get(language))
@@ -398,7 +414,12 @@ impl Localization {
         self.words = Some(Arc::new(words));
     }
 
+    #[cfg(test)]
     fn register_overlay(&mut self, locale: &str, json: &'static str) {
+        self.register_overlay_source(locale, OverlaySource::Static(json));
+    }
+
+    fn register_overlay_source(&mut self, locale: &str, source: OverlaySource) {
         let Some(canonical) = canonical_language(locale) else {
             return;
         };
@@ -406,7 +427,7 @@ impl Localization {
             .get_or_insert_with(HashMap::new)
             .entry(canonical)
             .or_default()
-            .push(json);
+            .push(source);
         let is_active = self
             .words
             .as_ref()
@@ -419,7 +440,8 @@ impl Localization {
             self.set_language(canonical);
         } else if let Some(words) = self.words.as_mut() {
             if let Some(unique) = Arc::get_mut(words) {
-                unique.apply_overlay(json);
+                let json = source.open();
+                unique.apply_overlay(&json);
             } else {
                 // Another thread still holds a cached snapshot; rebuild cleanly.
                 self.set_language(canonical);
@@ -480,7 +502,16 @@ impl Localization {
 /// whenever `set_language(locale)` is called later.
 pub fn register_overlay(locale: &str, json: &'static str) {
     let mut guard = LOCALIZATION.write().unwrap();
-    guard.register_overlay(locale, json);
+    guard.register_overlay_source(locale, OverlaySource::Static(json));
+    bump_epoch();
+}
+
+/// Register a lazy locale dictionary overlay loader. The loader is only called when `locale`
+/// is active or later selected via `set_language`, avoiding upfront decompression and permanent
+/// memory leaks for unused languages.
+pub fn register_overlay_loader(locale: &str, load: fn() -> Cow<'static, str>) {
+    let mut guard = LOCALIZATION.write().unwrap();
+    guard.register_overlay_source(locale, OverlaySource::Lazy(load));
     bump_epoch();
 }
 
@@ -1913,5 +1944,47 @@ mod tests {
         assert_eq!(translated.as_ref(), t("发送", &[]));
         let with_len = with_t("发送", str::len);
         assert_eq!(with_len, translated.len());
+    }
+
+    #[test]
+    fn lazy_overlay_loader_only_invokes_for_active_language() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static EN_LOADS: AtomicUsize = AtomicUsize::new(0);
+        static JA_LOADS: AtomicUsize = AtomicUsize::new(0);
+
+        fn load_en() -> Cow<'static, str> {
+            EN_LOADS.fetch_add(1, Ordering::SeqCst);
+            Cow::Owned(r#"{"ui":{"懒加载键":"Lazy EN"}}"#.to_owned())
+        }
+        fn load_ja() -> Cow<'static, str> {
+            JA_LOADS.fetch_add(1, Ordering::SeqCst);
+            Cow::Owned(r#"{"ui":{"懒加载键":"Lazy JA"}}"#.to_owned())
+        }
+
+        let mut state = Localization::new();
+        state.register_overlay_source("en", OverlaySource::Lazy(load_en));
+        state.register_overlay_source("ja", OverlaySource::Lazy(load_ja));
+        // Registration alone must not inflate any locale.
+        assert_eq!(EN_LOADS.load(Ordering::SeqCst), 0);
+        assert_eq!(JA_LOADS.load(Ordering::SeqCst), 0);
+
+        state.init("zh");
+        assert_eq!(EN_LOADS.load(Ordering::SeqCst), 0);
+        assert_eq!(JA_LOADS.load(Ordering::SeqCst), 0);
+
+        state.set_language("ja");
+        assert_eq!(EN_LOADS.load(Ordering::SeqCst), 0);
+        assert_eq!(JA_LOADS.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            state.words.as_ref().unwrap().ui("懒加载键"),
+            Some("Lazy JA")
+        );
+
+        state.set_language("en");
+        assert_eq!(EN_LOADS.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            state.words.as_ref().unwrap().ui("懒加载键"),
+            Some("Lazy EN")
+        );
     }
 }

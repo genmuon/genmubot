@@ -2064,7 +2064,8 @@ impl State {
             || self
                 .messages
                 .iter()
-                .zip(&messages)
+                .rev()
+                .zip(messages.iter().rev())
                 .any(|(old, new)| old["id"] != new["id"]);
         if keys_changed {
             self.message_keys_revision = self.message_keys_revision.wrapping_add(1);

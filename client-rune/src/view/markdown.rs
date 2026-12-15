@@ -12,6 +12,7 @@ enum Segment {
     Code(CodeBlock),
 }
 
+#[cfg(test)]
 impl Segment {
     fn markdown(source: String) -> Self {
         let text: Arc<str> = Arc::from(source);
@@ -32,6 +33,10 @@ const SEGMENTS_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024;
 const SEGMENTS_ENTRY_MAX_BYTES: usize = 1024 * 1024;
 const RENDERED_CACHE_CAP: usize = 384;
 const RENDERED_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+const STREAMING_RENDERED_CACHE_CAP: usize = 32;
+const STREAMING_RENDERED_CACHE_MAX_BYTES: usize = 512 * 1024;
+const BREAKABLE_CACHE_CAP: usize = 128;
+const BREAKABLE_CACHE_MAX_BYTES: usize = 512 * 1024;
 
 type SegmentsCacheKey = (u64, usize);
 type SegmentsCacheEntry = (Arc<str>, Arc<[Segment]>);
@@ -66,14 +71,25 @@ impl RenderedCacheEntry {
     }
 }
 
-#[derive(Default)]
 struct RenderedMarkdownCache {
     entries: HashMap<RenderedCacheKey, RenderedCacheEntry>,
     order: VecDeque<RenderedCacheKey>,
     total_bytes: usize,
+    cap: usize,
+    max_bytes: usize,
 }
 
 impl RenderedMarkdownCache {
+    fn new(cap: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            total_bytes: 0,
+            cap,
+            max_bytes,
+        }
+    }
+
     fn get(
         &self,
         key: &RenderedCacheKey,
@@ -112,14 +128,58 @@ impl RenderedMarkdownCache {
             self.order.push_back(key);
             self.total_bytes += bytes;
         }
-        while self.entries.len() > RENDERED_CACHE_CAP
-            || (self.total_bytes > RENDERED_CACHE_MAX_BYTES && self.entries.len() > 1)
+        while self.entries.len() > self.cap
+            || (self.total_bytes > self.max_bytes && self.entries.len() > 1)
         {
             let Some(evict_key) = self.order.pop_front() else {
                 break;
             };
             if let Some(old) = self.entries.remove(&evict_key) {
                 self.total_bytes = self.total_bytes.saturating_sub(old.source.len());
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct BreakableCache {
+    entries: HashMap<(u64, usize), (Arc<str>, Arc<str>)>,
+    order: VecDeque<(u64, usize)>,
+    total_bytes: usize,
+}
+
+impl BreakableCache {
+    fn get(&self, key: (u64, usize), raw: &str) -> Option<Arc<str>> {
+        self.entries
+            .get(&key)
+            .filter(|(cached_raw, _)| cached_raw.as_ref() == raw)
+            .map(|(_, out)| Arc::clone(out))
+    }
+
+    fn insert(&mut self, key: (u64, usize), raw: Arc<str>, out: Arc<str>) {
+        let bytes = raw.len() + out.len();
+        if bytes > BREAKABLE_CACHE_MAX_BYTES {
+            return;
+        }
+        if let Some((old_raw, old_out)) = self.entries.insert(key, (raw, out)) {
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(old_raw.len() + old_out.len());
+            self.total_bytes += bytes;
+        } else {
+            self.order.push_back(key);
+            self.total_bytes += bytes;
+        }
+        while self.entries.len() > BREAKABLE_CACHE_CAP
+            || (self.total_bytes > BREAKABLE_CACHE_MAX_BYTES && self.entries.len() > 1)
+        {
+            let Some(evict_key) = self.order.pop_front() else {
+                break;
+            };
+            if let Some((old_raw, old_out)) = self.entries.remove(&evict_key) {
+                self.total_bytes = self
+                    .total_bytes
+                    .saturating_sub(old_raw.len() + old_out.len());
             }
         }
     }
@@ -174,13 +234,24 @@ thread_local! {
     // evict settled messages from SEGMENTS_CACHE.
     static STREAMING_SEGMENTS_CACHE: RefCell<Option<(SegmentsCacheKey, SegmentsCacheEntry)>> =
         const { RefCell::new(None) };
+    // Bounded cache for `breakable()` prose segments containing inline code so settled prose
+    // before fenced code blocks does not re-run pulldown-cmark on every streaming token.
+    static BREAKABLE_CACHE: RefCell<BreakableCache> = RefCell::new(BreakableCache::default());
     // Bounded cache of rendered `Segment::Markdown` `El` subtrees. `rune-kit`'s internal memo
     // skips caching whenever `on_link` / `on_link_secondary` handlers are attached; caching the
     // rendered `El` here lets unchanged chat messages skip `pulldown-cmark` and tree rebuilds.
-    static RENDERED_MARKDOWN_CACHE: RefCell<RenderedMarkdownCache> =
-        RefCell::new(RenderedMarkdownCache::default());
-    static STREAMING_RENDERED_CACHE: RefCell<Option<(RenderedCacheKey, RenderedCacheEntry)>> =
-        const { RefCell::new(None) };
+    static RENDERED_MARKDOWN_CACHE: RefCell<RenderedMarkdownCache> = RefCell::new(
+        RenderedMarkdownCache::new(RENDERED_CACHE_CAP, RENDERED_CACHE_MAX_BYTES),
+    );
+    // Multi-slot streaming rendered cache so multi-segment streaming replies (prose -> code ->
+    // prose) keep settled earlier prose segments cached while isolating transient tail chunks
+    // from RENDERED_MARKDOWN_CACHE.
+    static STREAMING_RENDERED_CACHE: RefCell<RenderedMarkdownCache> = RefCell::new(
+        RenderedMarkdownCache::new(
+            STREAMING_RENDERED_CACHE_CAP,
+            STREAMING_RENDERED_CACHE_MAX_BYTES,
+        ),
+    );
     #[cfg(test)]
     static MARKDOWN_RENDER_MISSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -188,8 +259,17 @@ thread_local! {
 pub(super) fn clear_cache() {
     SEGMENTS_CACHE.with(|cache| *cache.borrow_mut() = SegmentsCache::default());
     STREAMING_SEGMENTS_CACHE.with(|cache| *cache.borrow_mut() = None);
-    RENDERED_MARKDOWN_CACHE.with(|cache| *cache.borrow_mut() = RenderedMarkdownCache::default());
-    STREAMING_RENDERED_CACHE.with(|cache| *cache.borrow_mut() = None);
+    BREAKABLE_CACHE.with(|cache| *cache.borrow_mut() = BreakableCache::default());
+    RENDERED_MARKDOWN_CACHE.with(|cache| {
+        *cache.borrow_mut() =
+            RenderedMarkdownCache::new(RENDERED_CACHE_CAP, RENDERED_CACHE_MAX_BYTES);
+    });
+    STREAMING_RENDERED_CACHE.with(|cache| {
+        *cache.borrow_mut() = RenderedMarkdownCache::new(
+            STREAMING_RENDERED_CACHE_CAP,
+            STREAMING_RENDERED_CACHE_MAX_BYTES,
+        );
+    });
 }
 
 #[cfg(test)]
@@ -327,6 +407,20 @@ fn breakable(source: String) -> String {
     out
 }
 
+fn breakable_cached(source: String) -> Arc<str> {
+    if !source.contains('`') {
+        return Arc::from(source);
+    }
+    let key = (hash_str(&source), source.len());
+    if let Some(hit) = BREAKABLE_CACHE.with(|cache| cache.borrow().get(key, &source)) {
+        return hit;
+    }
+    let raw: Arc<str> = Arc::from(source.as_str());
+    let out: Arc<str> = Arc::from(breakable(source));
+    BREAKABLE_CACHE.with(|cache| cache.borrow_mut().insert(key, raw, Arc::clone(&out)));
+    out
+}
+
 fn segments(source: &str) -> Vec<Segment> {
     let mut out = Vec::new();
     let mut prose = String::new();
@@ -344,7 +438,9 @@ fn segments(source: &str) -> Vec<Segment> {
             }
         } else if let Some((marker, count)) = fence_opens(line) {
             if !prose.trim().is_empty() {
-                out.push(Segment::markdown(breakable(std::mem::take(&mut prose))));
+                let text = breakable_cached(std::mem::take(&mut prose));
+                let hash = hash_str(&text);
+                out.push(Segment::Markdown { text, hash });
             } else {
                 prose.clear();
             }
@@ -368,7 +464,9 @@ fn segments(source: &str) -> Vec<Segment> {
         ));
     }
     if !prose.trim().is_empty() {
-        out.push(Segment::markdown(breakable(prose)));
+        let text = breakable_cached(prose);
+        let hash = hash_str(&text);
+        out.push(Segment::Markdown { text, hash });
     }
     out
 }
@@ -692,14 +790,8 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                     block_keys_hash,
                 };
                 let cached = if streaming {
-                    STREAMING_RENDERED_CACHE.with(|slot| {
-                        slot.borrow()
-                            .as_ref()
-                            .filter(|(k, entry)| {
-                                *k == cache_key && entry.matches(source, from, &block_keys)
-                            })
-                            .map(|(_, entry)| entry.el.clone())
-                    })
+                    STREAMING_RENDERED_CACHE
+                        .with(|cache| cache.borrow().get(&cache_key, source, from, &block_keys))
                 } else {
                     RENDERED_MARKDOWN_CACHE
                         .with(|cache| cache.borrow().get(&cache_key, source, from, &block_keys))
@@ -735,19 +827,11 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                         })
                         .render(&style);
                     if streaming {
-                        if source.len() <= SEGMENTS_ENTRY_MAX_BYTES {
-                            STREAMING_RENDERED_CACHE.with(|slot| {
-                                *slot.borrow_mut() = Some((
-                                    cache_key,
-                                    RenderedCacheEntry {
-                                        source: Arc::clone(source),
-                                        from: from.map(Arc::from),
-                                        block_keys,
-                                        el: built.clone(),
-                                    },
-                                ));
-                            });
-                        }
+                        STREAMING_RENDERED_CACHE.with(|cache| {
+                            cache
+                                .borrow_mut()
+                                .insert(cache_key, source, from, block_keys, &built);
+                        });
                     } else {
                         RENDERED_MARKDOWN_CACHE.with(|cache| {
                             cache
@@ -1081,6 +1165,29 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("code-fold-1").is_some());
         assert!(rt.find("code-expand-1").is_none());
+    }
+
+    #[test]
+    fn streaming_multi_segment_reply_caches_settled_prefix_prose() {
+        reset_render_cache_stats_for_test();
+        let state = State::default();
+        let kit = crate::theme::kit(false);
+        let prefix = "第一段包含 `inline_code()` 的说明文字。\n\n```rust\nfn demo() {}\n```\n\n";
+        let mut tail = String::from("第二段开始流式输出");
+        // Chunk 1: both prose segment 0 and prose segment 1 miss once (2 misses).
+        let md1 = format!("{prefix}{tail}");
+        let _ = reply(&state, &md1, true, &kit, None, false, None);
+        let after_first = markdown_render_misses();
+        assert_eq!(after_first, 2);
+
+        // Chunks 2..=6: only the growing tail segment should miss (1 miss per chunk);
+        // the settled first prose segment must stay cached in STREAMING_RENDERED_CACHE.
+        for i in 0..5 {
+            tail.push_str(&format!(" 追加内容{i}"));
+            let md = format!("{prefix}{tail}");
+            let _ = reply(&state, &md, true, &kit, None, false, None);
+        }
+        assert_eq!(markdown_render_misses(), after_first + 5);
     }
 
     proptest::proptest! {

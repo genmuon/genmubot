@@ -1314,6 +1314,14 @@ pub fn lease_file(a: &App) -> std::path::PathBuf {
         .join("leases")
         .join(format!("{}.json", uuid::Uuid::new_v4()))
 }
+const STREAM_BATCH_MAX_EVENTS: usize = 128;
+const STREAM_BATCH_WINDOW: std::time::Duration = std::time::Duration::from_millis(50);
+
+#[inline]
+fn is_coalescible_stream_delta((kind, data): &(String, Value)) -> bool {
+    kind == "output" && data["type"] == "stream_event"
+}
+
 pub async fn persist_output(
     a: &App,
     id: &str,
@@ -1325,7 +1333,39 @@ pub async fn persist_output(
     let mut task_targets: Option<(Option<String>, Option<String>, String)> = None;
     let mut last_stream_bots_bump: Option<std::time::Instant> = None;
     let mut pending_stream_bots_bump = false;
-    while rx.recv_many(&mut batch, 128).await > 0 {
+    let mut last_stream_commit: Option<tokio::time::Instant> = None;
+    while rx.recv_many(&mut batch, STREAM_BATCH_MAX_EVENTS).await > 0 {
+        // Leading-edge coalescing: the first stream delta (or any delta after >=50ms quiet)
+        // flushes immediately for 0ms TTFT, while rapid bursts within 50ms of the previous
+        // commit batch together so SQLite isn't hammered on every token. Non-delta events
+        // (tool calls, final assistant text, status, EOF) always flush immediately.
+        let pure_stream = batch.iter().all(is_coalescible_stream_delta);
+        if pure_stream && batch.len() < STREAM_BATCH_MAX_EVENTS {
+            if let Some(prev) = last_stream_commit {
+                let deadline = prev + STREAM_BATCH_WINDOW;
+                while batch.len() < STREAM_BATCH_MAX_EVENTS {
+                    let Some(remaining) =
+                        deadline.checked_duration_since(tokio::time::Instant::now())
+                    else {
+                        break;
+                    };
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    match tokio::time::timeout(remaining, rx.recv()).await {
+                        Ok(Some(item)) => {
+                            let is_delta = is_coalescible_stream_delta(&item);
+                            batch.push(item);
+                            if !is_delta {
+                                break;
+                            }
+                        }
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+            }
+        }
+        let batch_was_stream = batch.iter().any(is_coalescible_stream_delta);
         let (bot, room, thread, remote, preview_changed, preview_non_delta) = {
             let c = a.db.lock().unwrap();
             let tx = c.unchecked_transaction()?;
@@ -1439,6 +1479,11 @@ pub async fn persist_output(
                 preview_event.is_some(),
                 preview_non_delta,
             )
+        };
+        last_stream_commit = if batch_was_stream {
+            Some(tokio::time::Instant::now())
+        } else {
+            None
         };
         if let Some(bot_id) = &bot {
             sync_hub::bump_chat_for_thread(a, bot_id, &thread);
@@ -4826,7 +4871,117 @@ pub fn business_router(a: &App, extra: Router<App>) -> Router<App> {
             post(market::import).layer(DefaultBodyLimit::max(bot_package::PACKAGE_LIMIT + 4096)),
         )
         .layer(middleware::from_fn_with_state(a.clone(), conditional_etag))
+        .layer(middleware::from_fn(gzip_response))
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
+}
+
+const GZIP_MIN_BYTES: usize = 1024;
+
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(axum::http::header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|part| {
+            let mut pieces = part.trim().split(';');
+            let Some(encoding) = pieces.next().map(str::trim) else {
+                return false;
+            };
+            if !encoding.eq_ignore_ascii_case("gzip") {
+                return false;
+            }
+            for param in pieces {
+                if let Some((k, v)) = param.trim().split_once('=') {
+                    if k.trim().eq_ignore_ascii_case("q")
+                        && v.trim().parse::<f32>().ok().is_some_and(|q| q <= 0.0)
+                    {
+                        return false;
+                    }
+                }
+            }
+            true
+        })
+}
+
+/// Compresses buffered `application/json` responses >= 1 KiB with gzip when the client
+/// advertises `Accept-Encoding: gzip`. Uses `Body::size_hint().exact()` so streaming/SSE
+/// responses and tiny payloads bypass with zero buffering or allocation overhead.
+pub async fn gzip_response(req: Request<axum::body::Body>, next: Next) -> Response {
+    use axum::body::Body;
+    use axum::http::{header, HeaderValue};
+
+    let want_gzip = accepts_gzip(req.headers());
+    let response = next.run(req).await;
+    if !want_gzip || !response.status().is_success() {
+        return response;
+    }
+    if response.headers().contains_key(header::CONTENT_ENCODING)
+        || response.headers().contains_key(header::CONTENT_RANGE)
+    {
+        return response;
+    }
+    let is_json = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            ct.split(';')
+                .next()
+                .map(str::trim)
+                .is_some_and(|mime| mime.eq_ignore_ascii_case("application/json"))
+        });
+    if !is_json {
+        return response;
+    }
+    let Some(exact_len) = axum::body::HttpBody::size_hint(response.body()).exact() else {
+        return response;
+    };
+    let Ok(exact_len) = usize::try_from(exact_len) else {
+        return response;
+    };
+    if exact_len < GZIP_MIN_BYTES {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let Ok(raw) = axum::body::to_bytes(body, exact_len.saturating_add(1)).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let mut encoder = flate2::write::GzEncoder::new(
+        Vec::with_capacity(raw.len() / 4),
+        flate2::Compression::fast(),
+    );
+    let compressed = if std::io::Write::write_all(&mut encoder, &raw).is_ok() {
+        encoder.finish().ok()
+    } else {
+        None
+    };
+    if let Some(gz) = compressed {
+        if gz.len() < raw.len() {
+            parts
+                .headers
+                .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            if let Ok(len) = HeaderValue::from_str(&gz.len().to_string()) {
+                parts.headers.insert(header::CONTENT_LENGTH, len);
+            } else {
+                parts.headers.remove(header::CONTENT_LENGTH);
+            }
+            let has_vary_ae = parts
+                .headers
+                .get_all(header::VARY)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .flat_map(|v| v.split(','))
+                .any(|tok| tok.trim().eq_ignore_ascii_case("accept-encoding"));
+            if !has_vary_ae {
+                parts
+                    .headers
+                    .append(header::VARY, HeaderValue::from_static("accept-encoding"));
+            }
+            return Response::from_parts(parts, Body::from(gz));
+        }
+    }
+    Response::from_parts(parts, Body::from(raw))
 }
 
 /// Loopback only. Lets a test instance run beside the one in use.

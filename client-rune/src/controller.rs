@@ -4063,36 +4063,66 @@ pub(super) fn prepare_chat_from_parts(
                 action_by_id.entry(id).or_insert(action);
             }
         }
-        let mut owned = raw_entries.to_vec();
-        let mut attached_ids: HashSet<String> = HashSet::with_capacity(actions.len());
-        for entry in &mut owned {
+        // Fast check: avoid deep-cloning the entire raw_entries Vec on every streaming
+        // poll when all actions are already identically attached to their entries.
+        let mut needs_clone = false;
+        let mut attached_ids: HashSet<&str> = HashSet::with_capacity(actions.len());
+        for entry in raw_entries {
             let id = entry["event"]["data"]["action_id"]
                 .as_str()
                 .or(entry["action_id"].as_str());
-            if let Some(action) = id.and_then(|id| action_by_id.get(id).copied()) {
-                entry["action"] = action.clone();
+            if let Some(action) = id.and_then(|id| action_by_id.get(id).copied())
+                && &entry["action"] != action
+            {
+                needs_clone = true;
+                break;
             }
             if let Some(id) = entry["action"]["id"].as_str() {
-                attached_ids.insert(id.to_owned());
+                attached_ids.insert(id);
             }
         }
-        for action in &actions {
-            let already = match action["id"].as_str() {
-                Some(id) => attached_ids.contains(id),
-                None => owned.iter().any(|e| e["action"]["id"] == action["id"]),
-            };
-            if !already {
-                if let Some(id) = action["id"].as_str() {
-                    attached_ids.insert(id.to_owned());
+        if !needs_clone {
+            needs_clone = actions.iter().any(|action| match action["id"].as_str() {
+                Some(id) => !attached_ids.contains(id),
+                None => !raw_entries
+                    .iter()
+                    .any(|e| e["action"]["id"] == action["id"]),
+            });
+        }
+        if !needs_clone {
+            std::borrow::Cow::Borrowed(raw_entries)
+        } else {
+            let mut owned = raw_entries.to_vec();
+            let mut owned_attached: HashSet<String> = HashSet::with_capacity(actions.len());
+            for entry in &mut owned {
+                let id = entry["event"]["data"]["action_id"]
+                    .as_str()
+                    .or(entry["action_id"].as_str());
+                if let Some(action) = id.and_then(|id| action_by_id.get(id).copied()) {
+                    entry["action"] = action.clone();
                 }
-                owned.push(json!({
-                    "id": format!("action-{}", action["id"]),
-                    "kind": "action",
-                    "action": action.clone(),
-                }));
+                if let Some(id) = entry["action"]["id"].as_str() {
+                    owned_attached.insert(id.to_owned());
+                }
             }
+            for action in &actions {
+                let already = match action["id"].as_str() {
+                    Some(id) => owned_attached.contains(id),
+                    None => owned.iter().any(|e| e["action"]["id"] == action["id"]),
+                };
+                if !already {
+                    if let Some(id) = action["id"].as_str() {
+                        owned_attached.insert(id.to_owned());
+                    }
+                    owned.push(json!({
+                        "id": format!("action-{}", action["id"]),
+                        "kind": "action",
+                        "action": action.clone(),
+                    }));
+                }
+            }
+            std::borrow::Cow::Owned(owned)
         }
-        std::borrow::Cow::Owned(owned)
     };
     let (mut messages, models) = presentation::dialogue_with_models_and_tasks(&entries, tasks);
     let reactions: Vec<Value> = array(&body, "reactions")
@@ -4520,13 +4550,18 @@ fn apply_prepared_chat(
     }) {
         state.queue_editor = None;
     }
-    let changed = if state.chat_ui_fingerprint == Some((view, prepared.ui_fingerprint))
-        && state.messages.len() == prepared.messages.len()
-    {
+    let fingerprint_matched = state.chat_ui_fingerprint == Some((view, prepared.ui_fingerprint))
+        && state.messages.len() == prepared.messages.len();
+    // Compare messages from the tail so streaming updates detect the modified last message
+    // in O(1) instead of deep-comparing hundreds of settled historical messages first.
+    let messages_differ = |old: &[Value], new: &[Value]| {
+        old.len() != new.len() || old.iter().rev().zip(new.iter().rev()).any(|(a, b)| a != b)
+    };
+    let changed = if fingerprint_matched {
         read_changed
     } else {
         read_changed
-            || state.messages != prepared.messages
+            || messages_differ(&state.messages, &prepared.messages)
             || state.queued_messages != prepared.queued
             || state.supplement_task != prepared.supplement
             || state.follow_up != prepared.follow_up
@@ -4546,8 +4581,10 @@ fn apply_prepared_chat(
     state.thinking = prepared.thinking;
     state.plans = prepared.plans;
     state.task_heard = prepared.heard;
-    state.replace_messages(prepared.messages);
-    state.chat_ui_fingerprint = Some((view, prepared.ui_fingerprint));
+    if !fingerprint_matched {
+        state.replace_messages(prepared.messages);
+        state.chat_ui_fingerprint = Some((view, prepared.ui_fingerprint));
+    }
     // Queue edits land on the next server snapshot. Only a change of rows in
     // this conversation should move the list, never a first load or a text edit.
     if !first_load
