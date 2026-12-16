@@ -1660,6 +1660,15 @@ async fn non_sse_json_refusal_and_empty_eof_emit_error_instead_of_success() {
                                 _ => "data: {\"choices\":[{\"delta\":{\"content\":\"half\"},\"finish_reason\":\"cancelled\"}]}\n\ndata: [DONE]\n\n",
                             }),
                         ).into_response(),
+                        6..=8 => {
+                            let call = json!({"type":"function_call","call_id":"same","name":"read_file","arguments":"{}"});
+                            let event = match m {
+                                6 => json!({"type":"response.failed","response":{"error":{"message":"upstream refused"}}}),
+                                7 => json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}),
+                                _ => json!({"type":"response.completed","response":{"status":"completed","output":[call,call]}}),
+                            };
+                            ([("content-type","text/event-stream")], format!("data: {event}\n\n")).into_response()
+                        }
                         // 2: premature empty EOF
                         _ => (
                             StatusCode::OK,
@@ -1671,10 +1680,12 @@ async fn non_sse_json_refusal_and_empty_eof_emit_error_instead_of_success() {
             }
         }
     };
-    let app = Router::new().route("/v1/chat/completions", post(handler));
+    let app = Router::new()
+        .route("/v1/chat/completions", post(handler.clone()))
+        .route("/v1/responses", post(handler));
     let (base_url, server_handle) = spawn_mock_server(app).await;
     let ws = tempfile::tempdir().unwrap();
-    let config = Config {
+    let mut config = Config {
         protocol: Protocol::OpenAi,
         base_url: format!("{base_url}/v1"),
         model: "gpt-test".into(),
@@ -1697,16 +1708,33 @@ async fn non_sse_json_refusal_and_empty_eof_emit_error_instead_of_success() {
         (3, "incomplete"),
         (4, "upstream abort"),
         (5, "cancelled"),
+        (6, "upstream refused"),
+        (7, "max_output_tokens"),
+        (8, "duplicate tool call"),
     ] {
+        if case >= 6 {
+            config.protocol = Protocol::Responses;
+        }
         *mode.lock().unwrap() = case;
         let mut out = Vec::new();
-        let err = execute_run(&config, ws.path(), "Hi", "k", None, client, &mut out)
-            .await
-            .unwrap_err();
+        let err = execute_run(
+            &config,
+            ws.path(),
+            "Hi",
+            "sk-test-fixture",
+            None,
+            client,
+            &mut out,
+        )
+        .await
+        .unwrap_err();
         assert!(
             err.contains(expected_substr),
             "case={case} err={err:?} expected={expected_substr:?}"
         );
+        assert!(!std::str::from_utf8(&out)
+            .unwrap()
+            .contains("\"tool_result\""));
         let last: Value = String::from_utf8(out)
             .unwrap()
             .lines()
@@ -2094,6 +2122,24 @@ async fn anthropic_multimodal_and_400_fallback_order_pdf_thinking_cache_control(
         .any(|b| b["type"] == "image"));
 
     server_handle.abort();
+}
+
+#[test]
+fn responses_files_and_images_have_native_input_shapes() {
+    let mut parts = [
+        json!({"type":"text","text":"describe"}),
+        json!({"type":"image_url","image_url":{"url":"data:image/png;base64,aW1n"}}),
+        json!({"type":"file","file":{"filename":"note.pdf","file_data":"data:application/pdf;base64,cGRm"}}),
+    ];
+    responses::input_parts(&mut parts);
+    assert_eq!(
+        parts,
+        [
+            json!({"type":"input_text","text":"describe"}),
+            json!({"type":"input_image","image_url":"data:image/png;base64,aW1n"}),
+            json!({"type":"input_file","filename":"note.pdf","file_data":"data:application/pdf;base64,cGRm"}),
+        ]
+    );
 }
 
 #[tokio::test]

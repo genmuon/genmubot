@@ -120,6 +120,7 @@ def exercise(binary, work, upstream):
         headers["x-csrf-token"] = wait_for(bootstrap, "server")["csrf_token"]
         first = vendor("primary", "codex", "/v1/chat/completions")
         second = vendor("backup", "claude", "/v1/messages")
+
         def installed(engine="claude"):
             return next(r["installed"] for r in api("bootstrap")["runners"] if r["id"] == engine)
 

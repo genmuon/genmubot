@@ -2320,10 +2320,48 @@ enum AnthropicBlockAcc {
     },
 }
 
+#[derive(Default)]
 struct StepOutcome {
     blocks: Vec<ContentBlock>,
     usage: UsageTotals,
     malformed_tools: BTreeMap<String, String>,
+}
+
+impl StepOutcome {
+    fn tool(&mut self, id: String, name: String, raw: &str, initial: Option<Value>) {
+        let parsed = if raw.trim().is_empty() {
+            Ok(initial.unwrap_or_else(|| json!({})))
+        } else {
+            serde_json::from_str::<Value>(raw)
+        };
+        let input = match parsed {
+            Ok(value) if value.is_object() => value,
+            other => {
+                let reason = match other {
+                    Ok(_) => format!("Invalid tool arguments for '{name}': expected a JSON object"),
+                    Err(err) => format!("Invalid JSON arguments for tool '{name}': {err}"),
+                };
+                self.malformed_tools.insert(id.clone(), reason);
+                json!({})
+            }
+        };
+        self.blocks.push(ContentBlock::ToolUse { id, name, input });
+    }
+
+    // Reject ambiguous tool results before publishing or executing any call in a batch.
+    fn checked(self) -> Result<Self, CallError> {
+        if self.blocks.len() > 1 {
+            let mut ids = HashSet::new();
+            for block in &self.blocks {
+                if let ContentBlock::ToolUse { id, .. } = block {
+                    if !ids.insert(id) {
+                        return Err(CallError::Other("API Error: duplicate tool call ID".into()));
+                    }
+                }
+            }
+        }
+        Ok(self)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3020,8 +3058,10 @@ async fn call_anthropic<W: AsyncWrite + Unpin>(
         )));
     }
 
-    let mut content_blocks = Vec::new();
-    let mut malformed_tools = BTreeMap::new();
+    let mut outcome = StepOutcome {
+        usage,
+        ..Default::default()
+    };
     for (_, acc) in blocks {
         match acc {
             AnthropicBlockAcc::Thinking {
@@ -3029,7 +3069,7 @@ async fn call_anthropic<W: AsyncWrite + Unpin>(
                 signature,
             } => {
                 if !thinking.is_empty() || !signature.is_empty() {
-                    content_blocks.push(ContentBlock::Thinking {
+                    outcome.blocks.push(ContentBlock::Thinking {
                         thinking,
                         signature: (!signature.is_empty()).then_some(signature),
                     });
@@ -3037,7 +3077,7 @@ async fn call_anthropic<W: AsyncWrite + Unpin>(
             }
             AnthropicBlockAcc::Text(text) => {
                 if !text.is_empty() {
-                    content_blocks.push(ContentBlock::Text { text });
+                    outcome.blocks.push(ContentBlock::Text { text });
                 }
             }
             AnthropicBlockAcc::ToolUse {
@@ -3045,44 +3085,10 @@ async fn call_anthropic<W: AsyncWrite + Unpin>(
                 name,
                 json_buf,
                 initial_input,
-            } => {
-                let parsed = if !json_buf.trim().is_empty() {
-                    match serde_json::from_str::<Value>(&json_buf) {
-                        Ok(v) if v.is_object() => v,
-                        Ok(_) => {
-                            malformed_tools.insert(
-                                id.clone(),
-                                format!(
-                                    "Invalid tool arguments for '{name}': expected a JSON object"
-                                ),
-                            );
-                            json!({})
-                        }
-                        Err(err) => {
-                            malformed_tools.insert(
-                                id.clone(),
-                                format!("Invalid JSON arguments for tool '{name}': {err}"),
-                            );
-                            json!({})
-                        }
-                    }
-                } else {
-                    initial_input.unwrap_or_else(|| json!({}))
-                };
-                content_blocks.push(ContentBlock::ToolUse {
-                    id,
-                    name,
-                    input: parsed,
-                });
-            }
+            } => outcome.tool(id, name, &json_buf, initial_input),
         }
     }
-
-    Ok(StepOutcome {
-        blocks: content_blocks,
-        usage,
-        malformed_tools,
-    })
+    outcome.checked()
 }
 
 #[derive(Default)]
@@ -3309,16 +3315,18 @@ async fn call_openai<W: AsyncWrite + Unpin>(
         )));
     }
 
-    let mut content_blocks = Vec::new();
-    let mut malformed_tools = BTreeMap::new();
+    let mut outcome = StepOutcome {
+        usage,
+        ..Default::default()
+    };
     if !reasoning_buf.is_empty() {
-        content_blocks.push(ContentBlock::Thinking {
+        outcome.blocks.push(ContentBlock::Thinking {
             thinking: reasoning_buf,
             signature: None,
         });
     }
     if !text_buf.is_empty() {
-        content_blocks.push(ContentBlock::Text { text: text_buf });
+        outcome.blocks.push(ContentBlock::Text { text: text_buf });
     }
     for (_, tc) in tool_calls {
         let id = if tc.id.is_empty() {
@@ -3326,42 +3334,9 @@ async fn call_openai<W: AsyncWrite + Unpin>(
         } else {
             tc.id
         };
-        let input = if tc.arguments.trim().is_empty() {
-            json!({})
-        } else {
-            match serde_json::from_str::<Value>(&tc.arguments) {
-                Ok(v) if v.is_object() => v,
-                Ok(_) => {
-                    malformed_tools.insert(
-                        id.clone(),
-                        format!(
-                            "Invalid tool arguments for '{}': expected a JSON object",
-                            tc.name
-                        ),
-                    );
-                    json!({})
-                }
-                Err(err) => {
-                    malformed_tools.insert(
-                        id.clone(),
-                        format!("Invalid JSON arguments for tool '{}': {err}", tc.name),
-                    );
-                    json!({})
-                }
-            }
-        };
-        content_blocks.push(ContentBlock::ToolUse {
-            id,
-            name: tc.name,
-            input,
-        });
+        outcome.tool(id, tc.name, &tc.arguments, None);
     }
-
-    Ok(StepOutcome {
-        blocks: content_blocks,
-        usage,
-        malformed_tools,
-    })
+    outcome.checked()
 }
 
 fn assistant_event_blocks(blocks: &[ContentBlock]) -> Vec<Value> {
