@@ -1117,7 +1117,14 @@ pub(super) fn message_row_indexed(
     let mut editable = false;
     // A picture, a file or a reply still on its way is answered and marked like any other.
     if let Some(id) = tools_entry(s, m) {
-        let excerpt = crate::composition::excerpt(body);
+        // Read the displayed message only on a press. Quoting already builds its
+        // own excerpt, and a reused row must never target a different conversation.
+        let chat = s.chat_view;
+        let action_text = move |s: &State| {
+            let message = s.messages.get(i)?;
+            (s.chat_view == chat && tools_entry(s, message) == Some(id))
+                .then(|| message["text"].as_str().unwrap_or_default().to_owned())
+        };
         let from = if user {
             ReplyFrom::User
         } else {
@@ -1129,7 +1136,6 @@ pub(super) fn message_row_indexed(
                 .unwrap_or(bot_name)
                 .to_owned()
         });
-        let copied = body.to_owned();
         let open = s.panel.as_deref() == Some("message-tools")
             && s.message_menu.as_ref().is_some_and(|menu| menu.entry == id);
         let copy_key = format!("message-copy-{id}");
@@ -1187,8 +1193,13 @@ pub(super) fn message_row_indexed(
             .children(before)
             .children(edit)
             .child(
-                tool_key(format!("message-reply-{id}"), "回复", &icons::REPLY, k)
-                    .on_press(move |s: &mut State| s.queue_reply(id, from, &excerpt, name.clone())),
+                tool_key(format!("message-reply-{id}"), "回复", &icons::REPLY, k).on_press(
+                    move |s: &mut State| {
+                        if let Some(text) = action_text(s) {
+                            s.queue_reply(id, from, &text, name.clone());
+                        }
+                    },
+                ),
             )
             .children((!body.is_empty()).then(|| {
                 tool_key(
@@ -1198,8 +1209,10 @@ pub(super) fn message_row_indexed(
                     k,
                 )
                 .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                    tx.copy(copied.clone());
-                    s.mark_copied(&copy_key);
+                    if let Some(text) = action_text(s) {
+                        tx.copy(text);
+                        s.mark_copied(&copy_key);
+                    }
                 })
             }))
             .children(regenerate)
