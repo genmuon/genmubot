@@ -9,7 +9,9 @@ esac
 [ "$(uname -s)" = Darwin ] || { echo "macOS required" >&2; exit 1; }
 revision=$(git rev-parse HEAD)
 check_source() {
-  [ "$(git rev-parse HEAD)" = "$revision" ] && [ -z "$(git status --porcelain)" ] ||
+  current=$(git rev-parse HEAD) || exit 1
+  changes=$(git status --porcelain) || exit 1
+  [ "$current" = "$revision" ] && [ -z "$changes" ] ||
     { echo "Use a clean checkout of $revision" >&2; exit 1; }
 }
 check_source
