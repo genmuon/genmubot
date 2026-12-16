@@ -4663,6 +4663,7 @@
     "请填写标题。": "Wpisz tytuł.",
     "请按当前 Bot 的审批设置修改批准方式": "Zmień metodę zatwierdzania zgodnie z ustawieniami zatwierdzania tego Bota",
     "请改选另一个主 Bot，不能直接取消": "Zamiast czyścić Głównego Bota, wybierz innego",
+    "请更新主服务器镜像后再管理 CLI。": "Zaktualizuj obraz serwera głównego, aby zarządzać interfejsami CLI.",
     "请求 ID 用了保留前缀": "Identyfikator żądania używa zarezerwowanego prefiksu",
     "请求太频繁，稍后再试": "Zbyt wiele żądań. Spróbuj później",
     "请求过于频繁，请稍后重试。": "Zbyt wiele żądań. Spróbuj ponownie później.",

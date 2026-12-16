@@ -414,8 +414,9 @@ fn checked_version(
         None => Err("升级后无法回读 CLI 版本。".into()),
     }
 }
-fn opencode_upgrade_needed(current: Option<&[u64]>, target: &[u64]) -> bool {
-    current.is_some_and(|current| is_update("opencode", current, target))
+// The user may have updated or switched the active CLI since the last poll.
+fn upgrade_needed(provider: &str, current: Option<&[u64]>, target: &[u64]) -> bool {
+    current.is_some_and(|current| is_update(provider, current, target))
 }
 
 /// Every CLI that has a newer version, one after another: two npm installs at once trip on each other.
@@ -456,12 +457,8 @@ pub fn upgrade_shared(a: &App, peers: &[App]) -> ApiResult {
         let _held = held;
         let last = &a.cli.2;
         for ((id, binary, expected), job) in due.into_iter().zip(reserved) {
-            let still_due = if id == "opencode" {
-                let installed = current(&a, binary).await;
-                opencode_upgrade_needed(installed.as_deref(), &expected)
-            } else {
-                true
-            };
+            let installed = current(&a, binary).await;
+            let still_due = upgrade_needed(&id, installed.as_deref(), &expected);
             let command = still_due
                 .then(|| upgrade_command(&a, &id, binary, &expected))
                 .flatten();
@@ -472,8 +469,9 @@ pub fn upgrade_shared(a: &App, peers: &[App]) -> ApiResult {
                         Err(error) => Err(format!("升级没有完成：{error}")),
                     }
                 }
-                // The installed version or distribution changed after the last check.
-                None if id == "opencode" => Ok(()),
+                // A completed terminal update invalidates the offer. An unavailable
+                // version check must not silently install over the selected program.
+                None if !still_due && installed.is_some() => Ok(()),
                 None => Err("无法启动此 CLI 的官方升级程序。".into()),
             };
             // What was just upgraded is no longer due, before the client sees the job end.
@@ -594,16 +592,22 @@ mod tests {
         assert_eq!(update_package("opencode", &two), Some("@opencode/cli"));
         assert_eq!(update_package("opencode", &[3, 0, 0]), None);
         // The installer checks again in case the executable changed since discovery.
-        assert!(!opencode_upgrade_needed(Some(&one), &two));
-        assert!(!opencode_upgrade_needed(Some(&two), &one));
-        assert!(!opencode_upgrade_needed(None, &one));
-        assert!(!opencode_upgrade_needed(Some(&one), &one));
-        assert!(opencode_upgrade_needed(Some(&[1, 19, 5]), &one));
+        assert!(!upgrade_needed("opencode", Some(&one), &two));
+        assert!(!upgrade_needed("opencode", Some(&two), &one));
+        assert!(!upgrade_needed("opencode", None, &one));
+        assert!(!upgrade_needed("opencode", Some(&one), &one));
+        assert!(upgrade_needed("opencode", Some(&[1, 19, 5]), &one));
         assert!(!is_update("opencode", &one, &two));
         assert!(!is_update("opencode", &one, &one));
         assert!(is_update("opencode", &[1, 19, 5], &one));
         assert!(is_update("opencode", &[2, 4, 3], &two));
         assert!(is_update("claude", &one, &two));
+        for provider in ["claude", "codex"] {
+            assert!(upgrade_needed(provider, Some(&one), &two));
+            assert!(!upgrade_needed(provider, Some(&two), &two));
+            assert!(!upgrade_needed(provider, Some(&two), &one));
+            assert!(!upgrade_needed(provider, None, &two));
+        }
     }
 
     #[cfg(not(windows))]
