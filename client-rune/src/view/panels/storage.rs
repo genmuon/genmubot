@@ -492,8 +492,7 @@ fn confirm(s: &State, k: &Kit, picked: String) -> El {
         .key("space-folder-dialog")
         .role("alertdialog")
         .label(question)
-        .clip_rounded(crate::theme::radius::MD)
-        .child(dialog)
+        .child(dialog.clip_rounded(crate::theme::radius::MD))
 }
 
 fn copy_row(s: &State, k: &Kit, key: &str, title: &str, value: &str) -> El {

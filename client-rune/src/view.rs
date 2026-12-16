@@ -1790,9 +1790,7 @@ pub fn disclosure(
         );
     }
     bar = bar.child(disclosure_chevron(k, open)).on_press(toggle);
-    let mut block = crate::theme::card(k)
-        .clip_rounded(crate::theme::radius::MD)
-        .child(bar);
+    let mut block = col().w_full().child(bar);
     if open {
         block = block.child(crate::theme::hairline(k)).child(
             col()
@@ -1804,7 +1802,7 @@ pub fn disclosure(
                 .child(content()),
         );
     }
-    block
+    crate::theme::card(k).child(block.clip_rounded(crate::theme::radius::MD))
 }
 
 /// Disclosure quiet: a 24pt caption with its chevron turning down when open.

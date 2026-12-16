@@ -262,9 +262,7 @@ pub(crate) fn list_box(k: &Kit, key: &str, shown: f32, lines: impl IntoIterator<
         }
         list = list.child(line.w_full().min_h(32.0).px(10.0));
     }
-    crate::theme::card(k)
-        .clip_rounded(crate::theme::radius::MD)
-        .child(scrollbar(k, list))
+    crate::theme::card(k).child(scrollbar(k, list).clip_rounded(crate::theme::radius::MD))
 }
 
 /// A tooltip: a raised surface, 6 by 8 inside, caption type in tabular figures, with the

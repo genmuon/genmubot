@@ -592,8 +592,7 @@ fn confirming(s: &State, k: &Kit, bot: &Value, sheet: El) -> El {
                 .px(14.0)
                 .child(
                     crate::theme::card(k)
-                        .clip_rounded(crate::theme::radius::MD)
-                        .child(dialog)
+                        .child(dialog.clip_rounded(crate::theme::radius::MD))
                         // ConfirmDialog is locked while its action is in flight.
                         .modal(true, |s: &mut State| {
                             if !locked(s) {
