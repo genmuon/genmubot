@@ -19,9 +19,14 @@ env:
 jobs:
   checks:
     name: Format, Metadata & Localization
+    outputs:
+      version_only: ${{ steps.scope.outputs.version_only }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -37,10 +42,20 @@ jobs:
           cargo fmt --manifest-path client-rune/Cargo.toml -- --check
       - name: Check version sync
         run: python3 scripts/bump.py --check
+      - name: Test version-only detection
+        run: python3 scripts/test-version-only.py
+      - name: Identify an exact version bump
+        if: github.event_name == 'pull_request'
+        id: scope
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: python3 scripts/version_only.py "$BASE" >> "$GITHUB_OUTPUT"
       - name: Check server error localization
         run: node --test shared/server-errors.test.mjs
 
   widget-collab-ubuntu:
+    needs: checks
+    if: needs.checks.outputs.version_only != 'true'
     name: Widget, Collab & Client-Core (ubuntu-latest)
     runs-on: ubuntu-latest
     steps:
@@ -51,9 +66,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
-            widget -> widget/target
-            collab -> collab/target
-            client-core -> client-core/target
+            widget -> target
+            collab -> target
+            client-core -> target
       - name: Install lld on Linux
         run: |
           sudo apt-get update
@@ -72,6 +87,8 @@ jobs:
           cargo clippy --locked --manifest-path client-core/Cargo.toml --all-targets -- -D warnings
 
   server-ubuntu:
+    needs: checks
+    if: needs.checks.outputs.version_only != 'true'
     name: Server (ubuntu-latest)
     runs-on: ubuntu-latest
     steps:
@@ -99,6 +116,8 @@ jobs:
           python3 scripts/test-provider-routing.py target/debug/genmubot
 
   client-rune-ubuntu:
+    needs: checks
+    if: needs.checks.outputs.version_only != 'true'
     name: Client Rune (ubuntu-latest)
     runs-on: ubuntu-latest
     steps:
@@ -109,7 +128,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
-            client-rune -> client-rune/target
+            client-rune -> target
       - name: Install Linux desktop build dependencies
         run: |
           sudo apt-get update
@@ -125,6 +144,8 @@ jobs:
           cargo test --locked --manifest-path client-rune/Cargo.toml --lib localization_tests -- --ignored --test-threads=1
 
   msrv:
+    needs: checks
+    if: needs.checks.outputs.version_only != 'true'
     name: Minimum Rust 1.98 (ubuntu-latest)
     runs-on: ubuntu-latest
     steps:
@@ -134,7 +155,7 @@ jobs:
         with:
           workspaces: |
             . -> target
-            client-rune -> client-rune/target
+            client-rune -> target
       - name: Install Linux desktop build dependencies
         run: |
           sudo apt-get update
@@ -159,11 +180,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
-            widget -> widget/target
-            collab -> collab/target
-            client-core -> client-core/target
+            widget -> target
+            collab -> target
+            client-core -> target
             . -> target
-            client-rune -> client-rune/target
+            client-rune -> target
       - name: Test widget, collab & client-core
         run: |
           cargo test --locked --manifest-path widget/Cargo.toml
@@ -180,8 +201,22 @@ jobs:
           cargo test --locked --manifest-path client-rune/Cargo.toml --lib localization_tests -- --ignored --test-threads=1
 
   windows-check:
-    name: Windows Clippy Check (windows-latest)
+    needs: checks
+    if: needs.checks.outputs.version_only != 'true'
+    name: Windows ${{ matrix.check }} (windows-latest)
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - check: Clippy Check
+            workspaces: |
+              . -> target
+              client-rune -> target
+          - check: Server Tests
+            workspaces: . -> target
+          - check: Desktop Tests
+            workspaces: client-rune -> target
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -189,9 +224,8 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: |
-            . -> target
-            client-rune -> client-rune/target
+          key: ${{ matrix.check }}
+          workspaces: ${{ matrix.workspaces }}
       # build.rs compiles the app icon with rc.exe, which a plain runner shell has no path to.
       - name: Put the Windows resource compiler on PATH
         shell: pwsh
@@ -200,11 +234,15 @@ jobs:
             Sort-Object FullName -Descending | Select-Object -First 1
           if (-not $rc) { throw "rc.exe not found in the Windows SDK" }
           Add-Content $env:GITHUB_PATH $rc.DirectoryName
-      - name: Clippy server & client-rune on Windows
-        run: |
-          cargo clippy --locked --manifest-path server/Cargo.toml --all-targets -- -D warnings
-          cargo clippy --locked --manifest-path client-rune/Cargo.toml --all-targets -- -D warnings
+      - name: Clippy server on Windows
+        if: matrix.check == 'Clippy Check'
+        run: cargo clippy --locked --manifest-path server/Cargo.toml --all-targets -- -D warnings
+      - name: Clippy client-rune on Windows
+        if: matrix.check == 'Clippy Check'
+        run: cargo clippy --locked --manifest-path client-rune/Cargo.toml --all-targets -- -D warnings
       - name: Test installed CLI detection and setup on Windows
+        if: matrix.check == 'Server Tests'
         run: cargo test --locked --manifest-path server/Cargo.toml --lib -- 'readiness::tests::' 'cli_setup::windows::tests::setup_worker_receives_the_initiating_apps_cli_paths' 'cli_setup::tests::a_stale_install_request'
       - name: Test desktop widget regions and dragging on Windows
+        if: matrix.check == 'Desktop Tests'
         run: cargo test --locked --manifest-path client-rune/Cargo.toml --lib -- 'desktop::windows_chrome::' 'view::island_dock::windows::tests::' 'onboarding::tests::first_login_reuses_a_verified_cli'
