@@ -1055,13 +1055,13 @@ pub fn vendor_name(c: &Connection, id: &str) -> Option<String> {
 async fn with_key(
     request: reqwest::RequestBuilder,
     key: &str,
-    anthropic: bool,
+    anthropic_url: Option<&str>,
 ) -> Result<reqwest::Response, String> {
     let mut request = request
         .timeout(Duration::from_secs(10))
         .header(reqwest::header::USER_AGENT, "genmubot/0.1");
-    if anthropic {
-        request = crate::api_bridge::anthropic_headers(request, key);
+    if let Some(url) = anthropic_url {
+        request = crate::api_bridge::anthropic_headers(request, key, url);
     } else if !key.is_empty() {
         request = request.bearer_auth(key);
     }
@@ -1072,7 +1072,7 @@ async fn with_key(
     }
 }
 async fn model_list(url: &str, key: &str, anthropic: bool) -> Result<Value, String> {
-    let response = with_key(vendor_client().get(url), key, anthropic).await?;
+    let response = with_key(vendor_client().get(url), key, anthropic.then_some(url)).await?;
     match response.status().as_u16() {
         200..=299 => {}
         404 => return Err("这个地址没有模型列表".into()),
@@ -1431,8 +1431,8 @@ pub(super) async fn find_region(
         // Anthropic's own model list is authenticated. Relay catalogues can be public.
         if claude && preset.id != "anthropic" {
             let messages = crate::api_bridge::anthropic_messages_url(base);
-            let request = vendor_client().post(messages).json(&json!({}));
-            if let Err(error) = with_key(request, key, true).await {
+            let request = vendor_client().post(&messages).json(&json!({}));
+            if let Err(error) = with_key(request, key, Some(&messages)).await {
                 refused = Err(error);
                 continue;
             }

@@ -1862,6 +1862,30 @@ async fn keyless_remote_https_and_blocked_loopback_ports_are_rejected() {
 }
 
 #[test]
+fn openrouter_uses_bearer_for_messages_without_changing_other_anthropic_endpoints() {
+    let client = reqwest::Client::new();
+    for (host, bearer) in [
+        ("openrouter.ai", true),
+        ("api.anthropic.com", false),
+        ("openrouter.ai.example.org", false),
+    ] {
+        let url = format!("https://{host}/api/v1/messages");
+        let request = anthropic_headers(client.post(&url), "fixture-key", &url)
+            .build()
+            .unwrap();
+        let headers = request.headers();
+        assert_eq!(headers["anthropic-version"], ANTHROPIC_VERSION);
+        if bearer {
+            assert_eq!(headers["authorization"], "Bearer fixture-key");
+            assert!(!headers.contains_key("x-api-key"));
+        } else {
+            assert_eq!(headers["x-api-key"], "fixture-key");
+            assert!(!headers.contains_key("authorization"));
+        }
+    }
+}
+
+#[test]
 fn anthropic_request_body_applies_and_disables_prompt_caching_cleanly() {
     let turns = vec![Turn {
         user: "Hello Claude".into(),

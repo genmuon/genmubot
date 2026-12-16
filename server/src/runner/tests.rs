@@ -576,6 +576,15 @@ fn windows_claude_vendor_has_only_its_key_and_no_personal_account_or_key_file() 
         .as_std()
         .get_envs()
         .any(|(key, value)| key == "ANTHROPIC_API_KEY" && value == Some(OsStr::new("none"))));
+    vendor.base_url = "https://openrouter.ai/api".into();
+    vendor.key = "synthetic-gateway-key".into();
+    windows_claude_vendor_environment(&mut command, &vendor, &lease).unwrap();
+    let env: std::collections::HashMap<_, _> = command.as_std().get_envs().collect();
+    assert_eq!(env[OsStr::new("ANTHROPIC_API_KEY")], Some(OsStr::new("")));
+    assert_eq!(
+        env[OsStr::new("ANTHROPIC_AUTH_TOKEN")],
+        Some(OsStr::new(vendor.key.as_str()))
+    );
     vendor.id = "../owner".into();
     assert!(windows_claude_vendor_environment(&mut command, &vendor, &lease).is_err());
 }

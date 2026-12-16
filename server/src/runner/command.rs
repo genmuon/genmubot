@@ -1437,6 +1437,9 @@ pub(super) fn claude_vendor_profile(command: &mut Command, vendor: &Vendor, prof
     ] {
         command.env_remove(key);
     }
+    if crate::api_bridge::is_openrouter(&vendor.base_url) {
+        command.env("ANTHROPIC_API_KEY", "");
+    }
     command
         .env("CLAUDE_CONFIG_DIR", profile)
         .env("ANTHROPIC_CONFIG_DIR", profile.join("anthropic"))
@@ -1463,7 +1466,11 @@ pub(super) fn windows_claude_vendor_environment(
     std::fs::create_dir_all(&profile).map_err(|_| "Cannot create the vendor's Claude profile")?;
     claude_vendor_profile(command, vendor, &profile);
     command.env(
-        "ANTHROPIC_API_KEY",
+        if crate::api_bridge::is_openrouter(&vendor.base_url) {
+            "ANTHROPIC_AUTH_TOKEN"
+        } else {
+            "ANTHROPIC_API_KEY"
+        },
         if vendor.key.is_empty() {
             "none"
         } else {

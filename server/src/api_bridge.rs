@@ -325,13 +325,21 @@ pub(crate) fn anthropic_root(base_url: &str) -> &str {
         .unwrap_or(base)
 }
 
+// OpenRouter implements Messages but authenticates as a Bearer gateway.
+pub(crate) fn is_openrouter(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|url| url.host_str() == Some("openrouter.ai"))
+}
+
 pub(crate) fn anthropic_headers(
     request: reqwest::RequestBuilder,
     api_key: &str,
+    url: &str,
 ) -> reqwest::RequestBuilder {
     let request = request.header("anthropic-version", ANTHROPIC_VERSION);
     if api_key.is_empty() {
         request
+    } else if is_openrouter(url) {
+        request.bearer_auth(api_key)
     } else {
         request.header("x-api-key", api_key)
     }
@@ -2706,7 +2714,7 @@ async fn call_anthropic<W: AsyncWrite + Unpin>(
                 *compat,
             );
             (
-                anthropic_headers(client.post(&url), api_key).json(&body),
+                anthropic_headers(client.post(&url), api_key, &url).json(&body),
                 meta,
             )
         },
