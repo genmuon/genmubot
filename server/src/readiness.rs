@@ -373,10 +373,43 @@ pub fn windows_external(binary: &str) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
+pub fn windows_program(provider: &str) -> Option<PathBuf> {
+    match provider {
+        "claude" => windows_claude(),
+        "codex" => windows_codex(),
+        "opencode" => windows_opencode(),
+        "cursor" => windows_cursor(),
+        "antigravity" => windows_antigravity(),
+        _ => None,
+    }
+}
+
+/// Managed binaries may themselves have been added to PATH. Their location,
+/// not just membership in PATH, selects the installer.
+#[cfg(windows)]
+pub fn windows_managed_target(provider: &str, selected: &Path) -> Option<PathBuf> {
+    let target = match provider {
+        "claude" => windows_claude_path(),
+        "codex" => windows_managed_codex_root(),
+        "opencode" => windows_opencode_path(),
+        "cursor" => windows_managed_cursor_root(),
+        "antigravity" => windows_antigravity_path(),
+        _ => None,
+    }?;
+    let expected = target.canonicalize().ok()?;
+    let active = selected.canonicalize().ok()?;
+    let matches = if matches!(provider, "codex" | "cursor") {
+        active.starts_with(expected.join("versions"))
+    } else {
+        active == expected
+    };
+    matches.then_some(target)
+}
+
+#[cfg(windows)]
 pub fn external_provider(provider: &str) -> bool {
-    crate::runner::ENGINES
-        .iter()
-        .any(|&(id, _, binary)| provider == id && windows_external(binary).is_some())
+    windows_program(provider)
+        .is_some_and(|selected| windows_managed_target(provider, &selected).is_none())
 }
 
 #[cfg(windows)]
@@ -500,12 +533,19 @@ pub fn configure_windows_opencode(
     app_profile: &crate::service::Profile,
     executable: &Path,
 ) {
-    if windows_opencode_path().as_deref() == Some(executable) {
-        let profile = windows_opencode_profile(
-            &app_profile.home,
-            app_profile.history.as_deref(),
-            executable,
-        );
+    let profile = windows_opencode_profile(
+        &app_profile.home,
+        app_profile.history.as_deref(),
+        executable,
+    );
+    let home = app_profile.cli_home();
+    if windows_opencode_path().as_deref() == Some(executable)
+        && profile.is_dir()
+        && !home.join(".local/share/opencode").is_dir()
+        && !home.join(".config/opencode").is_dir()
+        && !home.join(".opencode").is_dir()
+    {
+        // Keep only an existing legacy profile. Never create another per-app login.
         configure_windows_opencode_profile(command, &profile);
     } else {
         command

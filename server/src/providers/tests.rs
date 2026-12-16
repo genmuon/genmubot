@@ -1219,10 +1219,9 @@ fn the_page_shows_the_last_answers_and_asks_again_only_when_due() {
         ),
     ]);
     assert!(keep(&mut heard, 3, &answers, start));
-    let (found, due) = reuse(&heard, &ids, start + RECHECK / 2).unwrap();
+    let found = reuse(&heard, &ids, start + RECHECK / 2).unwrap();
     assert_eq!(found["claude"].signed_in, Some(true));
-    assert!(!due);
-    assert!(reuse(&heard, &ids, start + RECHECK).unwrap().1);
+    assert!(reuse(&heard, &ids, start + RECHECK).is_none());
     // A CLI that can answer now and was never asked is asked, not shown as nothing.
     assert!(reuse(&heard, &["cursor".to_owned()], start).is_none());
     // Answers asked for before a sign-in moved the era on are dropped.

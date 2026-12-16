@@ -1,11 +1,12 @@
 //! One-click install and sign-in for the CLIs. Commands and arguments are fixed here.
 //! Login links and codes stay in memory.
+mod packages;
 mod updates;
 #[cfg(windows)]
 mod windows;
 
-pub use updates::upgrade_now;
 pub use updates::version as cli_version;
+pub use updates::{hold_cli_users, upgrade_now, upgrade_shared};
 pub use updates::{updates, upgrade};
 #[cfg(windows)]
 pub use windows::setup as windows_setup;
@@ -508,7 +509,22 @@ mv -f -- "$binary" "$dir/opencode"
         #[cfg(windows)]
         let (mut command, _stage) = windows::managed_install(a, provider)?;
         #[cfg(not(windows))]
-        let mut command = shell_installer(providers::cli(a, "bash"), provider)?;
+        let mut command = if let Some(root) = a.hooks.execution().cli_install_root(a) {
+            if let Some(name) = updates::package(provider) {
+                let mut command = providers::cli(a, "npm");
+                command
+                    .args(["install", "--global", "--prefix"])
+                    .arg(root)
+                    .arg(name);
+                command
+            } else {
+                let mut command = shell_installer(providers::cli(a, "bash"), provider)?;
+                command.env("HOME", root);
+                command
+            }
+        } else {
+            shell_installer(providers::cli(a, "bash"), provider)?
+        };
         crate::service::add_system_proxy(&mut command).await;
         run(a, provider, job, command, INSTALL_LIMIT, false)
             .await
@@ -516,6 +532,10 @@ mv -f -- "$binary" "$dir/opencode"
         readiness::clear_installed_cache();
         if !installed(a, provider) {
             return Err("安装跑完了，但服务的 PATH 里找不到它".into());
+        }
+        // Installing for the server must never start sign-in as its administrator.
+        if a.hooks.execution().cli_install_root(a).is_some() {
+            return Ok(());
         }
     }
     if install && provider == "opencode" {
@@ -1436,16 +1456,6 @@ pub async fn logout_for(
 }
 
 #[cfg(not(windows))]
-fn uninstall_packages(provider: &str) -> &'static [&'static str] {
-    match provider {
-        "claude" => &["@anthropic-ai/claude-code"],
-        "codex" => &["@openai/codex"],
-        "opencode" => &["opencode-ai", "@opencode/cli"],
-        _ => &[],
-    }
-}
-
-#[cfg(not(windows))]
 fn standalone_data_parts(provider: &str) -> Option<&'static [&'static str]> {
     match provider {
         "claude" => Some(&[".local", "share", "claude"]),
@@ -1457,16 +1467,14 @@ fn standalone_data_parts(provider: &str) -> Option<&'static [&'static str]> {
     }
 }
 
-/// What uninstalling will remove, settled before anything (sign-out included) is touched.
-#[cfg(not(windows))]
+/// Removing a program and signing out of a provider are independent actions.
 enum UninstallPlan {
-    TeamOpencode(std::path::PathBuf),
-    Npm {
-        link: std::path::PathBuf,
-        prefix: std::path::PathBuf,
-        pkg: &'static str,
-    },
-    Standalone(Vec<std::path::PathBuf>),
+    Package(packages::Package, std::path::PathBuf),
+    Files(Vec<std::path::PathBuf>),
+}
+
+fn unknown_install() -> ApiError {
+    conflict("无法确认此 CLI 的安装来源，未更改任何文件。")
 }
 
 #[cfg(not(windows))]
@@ -1478,43 +1486,55 @@ fn plan_uninstall_unix(
     binary: &str,
 ) -> Result<UninstallPlan, ApiError> {
     if provider == "opencode" && a.hooks.policy().shared(a) {
-        let Some(target) = updates::safe_target_under(home, &[".opencode-team", "opencode"]) else {
-            return Err(conflict("这个 CLI 还没有安装"));
-        };
-        return Ok(UninstallPlan::TeamOpencode(target));
+        let target = updates::safe_target_under(home, &[".opencode-team", "opencode"])
+            .ok_or_else(|| conflict("这个 CLI 还没有安装"))?;
+        return Ok(UninstallPlan::Files(vec![target]));
     }
-    let Some(link) = readiness::executable_on_path(binary, path_env) else {
-        return Err(conflict("这个 CLI 还没有安装"));
-    };
-    // A launcher inside HOME can still point to a system installation.
-    let real = std::fs::canonicalize(&link).map_err(|_| conflict("这个 CLI 还没有安装"))?;
-    let external = || conflict("该 CLI 由系统或包管理器安装，请在终端中卸载。");
-    let home_canon = std::fs::canonicalize(home).map_err(|_| external())?;
-    let parent = link.parent().and_then(|dir| dir.canonicalize().ok());
-    if !parent.is_some_and(|dir| dir.starts_with(&home_canon)) || !real.starts_with(&home_canon) {
-        return Err(external());
+    let link = readiness::executable_on_path(binary, path_env)
+        .ok_or_else(|| conflict("这个 CLI 还没有安装"))?;
+    let real = link.canonicalize().map_err(|_| unknown_install())?;
+    let root = a.hooks.execution().cli_install_root(a);
+    let home = root
+        .as_deref()
+        .unwrap_or(home)
+        .canonicalize()
+        .map_err(|_| unknown_install())?;
+    let in_home = link
+        .parent()
+        .and_then(|dir| dir.canonicalize().ok())
+        .is_some_and(|dir| dir.starts_with(&home))
+        && real.starts_with(&home);
+    if !in_home && a.hooks.execution().cli_home(a).is_some() {
+        return Err(conflict("请由管理员管理主服务器上的 CLI。"));
     }
-    let npm_match = uninstall_packages(provider).iter().find_map(|&pkg| {
-        let prefix = updates::npm_global_prefix(&real, pkg)?;
-        prefix
-            .starts_with(&home_canon)
-            .then(|| (prefix.to_path_buf(), pkg))
-    });
-    if let Some((prefix, pkg)) = npm_match {
-        return Ok(UninstallPlan::Npm { link, prefix, pkg });
+    if let Some(package) = packages::identify(provider, &link, &real) {
+        // A missing npm executable can be repaired by removing *only* the verified
+        // package and launcher in this user's own prefix. Never unlink global files.
+        if let packages::Package::Npm { prefix, name } = &package {
+            if in_home && package.command(a, path_env, None).is_none() {
+                let mut parts = vec!["lib", "node_modules"];
+                parts.extend(name.split('/'));
+                let dir = updates::safe_target_under(prefix, &parts).ok_or_else(unknown_install)?;
+                return Ok(UninstallPlan::Files(vec![link, dir]));
+            }
+        }
+        return Ok(UninstallPlan::Package(package, link));
+    }
+    if !in_home {
+        return Err(unknown_install());
     }
     let mut targets = vec![link.clone()];
     if let Some(parts) = standalone_data_parts(provider) {
-        if let Some(data_dir) = updates::safe_target_under(&home_canon, parts) {
+        if let Some(data_dir) = updates::safe_target_under(&home, parts) {
             if real.starts_with(&data_dir) && data_dir != link {
                 targets.push(data_dir);
             }
         }
     }
-    Ok(UninstallPlan::Standalone(targets))
+    Ok(UninstallPlan::Files(targets))
 }
 
-// Only the installation selected before sign-out is in scope. A different program
+// Only the installation selected for removal is in scope. A different program
 // further down PATH can legitimately become visible as soon as this one is removed.
 fn confirm_removed(target: &std::path::Path) -> Result<(), ApiError> {
     match std::fs::symlink_metadata(target) {
@@ -1523,69 +1543,28 @@ fn confirm_removed(target: &std::path::Path) -> Result<(), ApiError> {
     }
 }
 
-#[cfg(not(windows))]
-async fn run_uninstall_unix(
+async fn run_uninstall(
     a: &App,
     path_env: Option<&std::ffi::OsStr>,
     plan: UninstallPlan,
 ) -> Result<(), ApiError> {
-    let targets = match plan {
-        UninstallPlan::Npm { link, prefix, pkg } => {
-            uninstall_npm(a, path_env, &link, &prefix, pkg).await?;
-            return confirm_removed(&link);
+    match plan {
+        UninstallPlan::Package(package, link) => {
+            let cmd = package.command(a, path_env, None).ok_or_else(|| {
+                conflict("软件包管理器未能卸载此 CLI。请检查所选电脑的安装权限。")
+            })?;
+            packages::uninstall(cmd).await?;
+            confirm_removed(&link)
         }
-        UninstallPlan::TeamOpencode(target) => vec![target],
-        UninstallPlan::Standalone(targets) => targets,
-    };
-    if !remove_paths(a, &targets).await {
-        return Err(conflict("卸载 CLI 没有完成，请重试。"));
+        UninstallPlan::Files(targets) => {
+            if !remove_paths(a, &targets).await {
+                return Err(conflict("卸载 CLI 没有完成，请重试。"));
+            }
+            targets.iter().try_for_each(|path| confirm_removed(path))
+        }
     }
-    targets.iter().try_for_each(|path| confirm_removed(path))
 }
 
-#[cfg(not(windows))]
-async fn uninstall_npm(
-    a: &App,
-    path_env: Option<&std::ffi::OsStr>,
-    link: &std::path::Path,
-    prefix: &std::path::Path,
-    pkg: &str,
-) -> Result<(), ApiError> {
-    let search = std::env::join_paths(
-        std::iter::once(prefix.join("bin"))
-            .chain(path_env.into_iter().flat_map(std::env::split_paths)),
-    )
-    .ok();
-    if let Some(npm) = readiness::executable_on_path("npm", search.as_deref()) {
-        let mut command = providers::cli(a, npm);
-        command
-            .args(["uninstall", "--global", "--prefix"])
-            .arg(prefix)
-            .arg(pkg)
-            .env("NO_COLOR", "1");
-        if let Some(ref search) = search {
-            command.env("PATH", search);
-        }
-        let _ = timeout(Duration::from_secs(60), command.status()).await;
-    }
-    // Fallback if npm is unavailable or left the launcher/package behind inside HOME.
-    let mut leftover = Vec::new();
-    if std::fs::symlink_metadata(link).is_ok() {
-        leftover.push(link.to_path_buf());
-    }
-    let mut pkg_parts = vec!["lib", "node_modules"];
-    pkg_parts.extend(pkg.split('/'));
-    if let Some(pkg_dir) = updates::safe_target_under(prefix, &pkg_parts) {
-        leftover.push(pkg_dir);
-    }
-    if !leftover.is_empty() && !remove_paths(a, &leftover).await {
-        return Err(conflict("卸载 CLI 没有完成，请重试。"));
-    }
-    Ok(())
-}
-
-/// Checks the install can be removed before signing out, so a refused uninstall (system or
-/// package-manager install) leaves the sign-in alone.
 #[cfg(not(windows))]
 async fn uninstall_unix_in(
     a: &App,
@@ -1596,71 +1575,48 @@ async fn uninstall_unix_in(
     still_allowed: &impl Fn() -> Result<(), ApiError>,
 ) -> Result<(), ApiError> {
     let plan = plan_uninstall_unix(a, home, path_env, provider, binary)?;
-    // Best-effort sign-out before removing the binary so stored credentials do not linger.
-    if !matches!(plan, UninstallPlan::TeamOpencode(_)) {
-        let _ = perform_logout(a, provider, still_allowed).await;
-    }
     still_allowed()?;
-    run_uninstall_unix(a, path_env, plan).await
+    run_uninstall(a, path_env, plan).await
 }
 
 #[cfg(windows)]
-fn windows_install_still_present(provider: &str) -> bool {
-    match provider {
-        "claude" => readiness::windows_claude().is_some(),
-        "codex" => readiness::windows_codex().is_some(),
-        "opencode" => readiness::windows_opencode().is_some(),
-        "cursor" => readiness::windows_cursor().is_some(),
-        "antigravity" => readiness::windows_antigravity().is_some(),
-        _ => false,
+fn plan_uninstall_windows(provider: &str) -> Result<UninstallPlan, ApiError> {
+    let selected =
+        readiness::windows_program(provider).ok_or_else(|| conflict("这个 CLI 还没有安装"))?;
+    let real = selected.canonicalize().map_err(|_| unknown_install())?;
+    if let Some(package) = packages::identify(provider, &selected, &real) {
+        return Ok(UninstallPlan::Package(package, selected));
     }
-}
-
-/// The managed install Genmubot may remove; anything else is refused before signing out.
-#[cfg(windows)]
-fn plan_uninstall_windows(provider: &str) -> Result<std::path::PathBuf, ApiError> {
-    let target = match provider {
-        "claude" => readiness::windows_claude_path(),
-        "codex" => readiness::windows_managed_codex_root(),
-        "opencode" => readiness::windows_opencode_path(),
-        "cursor" => readiness::windows_managed_cursor_root(),
-        "antigravity" => readiness::windows_antigravity_path(),
-        _ => None,
-    };
-    let Some(target) = target else {
-        return Err(conflict("该 CLI 由系统或包管理器安装，请在终端中卸载。"));
-    };
-    if readiness::external_provider(provider)
-        || (std::fs::symlink_metadata(&target).is_err() && windows_install_still_present(provider))
+    if let Some(target) = readiness::windows_managed_target(provider, &selected) {
+        return Ok(UninstallPlan::Files(vec![target]));
+    }
+    let binary = runner::ENGINES
+        .iter()
+        .find(|&&(id, _, _)| id == provider)
+        .ok_or_else(unknown_install)?
+        .2;
+    let known = [
+        std::env::var_os("USERPROFILE")
+            .map(|root| std::path::PathBuf::from(root).join(".local/bin")),
+        std::env::var_os("USERPROFILE")
+            .filter(|_| provider == "opencode")
+            .map(|root| std::path::PathBuf::from(root).join(".opencode/bin")),
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|_| provider == "codex")
+            .map(|root| std::path::PathBuf::from(root).join("Programs/OpenAI/Codex/bin")),
+    ];
+    if known
+        .into_iter()
+        .flatten()
+        .any(|bin| bin.is_absolute() && selected == bin.join(format!("{binary}.exe")))
     {
-        return Err(conflict("该 CLI 由系统或包管理器安装，请在终端中卸载。"));
+        return Ok(UninstallPlan::Files(vec![selected]));
     }
-    Ok(target)
-}
-
-#[cfg(windows)]
-async fn uninstall_windows(provider: &str, target: std::path::PathBuf) -> Result<(), ApiError> {
-    if let Ok(meta) = std::fs::symlink_metadata(&target) {
-        let removed = if meta.is_dir() && !meta.file_type().is_symlink() {
-            std::fs::remove_dir_all(&target)
-        } else {
-            std::fs::remove_file(&target)
-        };
-        if removed.is_err() {
-            return Err(conflict("卸载 CLI 没有完成，请重试。"));
-        }
-        // Codex and Cursor remove their own root; the rest the folder holding their executable.
-        if !matches!(provider, "codex" | "cursor") {
-            if let Some(parent) = target.parent() {
-                let _ = std::fs::remove_dir(parent);
-            }
-        }
-    }
-    confirm_removed(&target)
+    Err(unknown_install())
 }
 
 /// The same check used at removal time. Only the reason goes over the wire.
-pub(crate) fn uninstall_reason(a: &App, provider: &str) -> Option<String> {
+pub fn uninstall_reason(a: &App, provider: &str) -> Option<String> {
     #[cfg(not(windows))]
     let plan = {
         let (_, _, binary) = runner::ENGINES.iter().find(|(id, _, _)| *id == provider)?;
@@ -1718,13 +1674,9 @@ pub async fn uninstall_for(
     #[cfg(windows)]
     let result = {
         let _ = binary;
-        // Refuse a system or package-manager install before signing out.
         let target = plan_uninstall_windows(id)?;
-        if !team_opencode {
-            let _ = perform_logout(a, id, &still_allowed).await;
-        }
         still_allowed()?;
-        uninstall_windows(id, target).await
+        run_uninstall(a, crate::service::resolved_path().as_deref(), target).await
     };
     if result.is_ok() {
         a.cli.0.lock().unwrap().jobs.remove(id);
@@ -1736,7 +1688,7 @@ pub async fn uninstall_for(
             .1
             .retain(|update| update["id"] != id);
     }
-    // An unsuccessful removal may still have signed out. Refresh both caches.
+    // A manager may report failure after changing the active installation.
     clear_provider_state(a, id);
     still_allowed()?;
     result?;
@@ -2542,7 +2494,7 @@ mod tests {
         provider: &str,
     ) -> Result<(), ApiError> {
         let plan = plan_uninstall_unix(a, home, Some(path_env), provider, provider)?;
-        run_uninstall_unix(a, Some(path_env), plan).await
+        run_uninstall(a, Some(path_env), plan).await
     }
 
     #[cfg(unix)]
@@ -2718,9 +2670,10 @@ exit 2
         assert_eq!(other["installed"], true);
         assert_eq!(
             other["uninstall_reason"],
-            "该 CLI 由系统或包管理器安装，请在终端中卸载。"
+            "无法确认此 CLI 的安装来源，未更改任何文件。"
         );
-        fs::remove_file(home.join("out")).unwrap();
+        assert!(!home.join("out").exists());
+        assert_eq!(other["signed_in"], true);
         assert!(uninstall_now(&a, "claude").await.is_err());
         assert!(!home.join("out").exists());
     }

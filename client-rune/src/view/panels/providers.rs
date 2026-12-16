@@ -1604,20 +1604,20 @@ fn cli_row(s: &State, k: &Kit, provider: &Value, job: Option<&Value>, wide: bool
     )];
     if let Some(reason) = reason {
         hero_rows.push(
-            row().w_full().px(16.0).py(10.0).child(
+            col().w_full().px(16.0).py(10.0).child(
                 label(genmubot_client_core::i18n::t_server(reason), k)
-                    .wrap_anywhere()
+                    .w_full()
                     .key("provider-machine-unavailable"),
             ),
         );
     }
     if free_check_failed && let Some(error) = job.and_then(|job| job["error"].as_str()) {
         hero_rows.push(
-            row()
+            col()
                 .w_full()
                 .px(16.0)
                 .py(10.0)
-                .child(label(genmubot_client_core::i18n::t_server(error), k)),
+                .child(label(genmubot_client_core::i18n::t_server(error), k).w_full()),
         );
     }
     if key_open {
@@ -1806,7 +1806,7 @@ fn cli_confirmations(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
         format!("{} {name}", tr("退出登录"))
     };
     let details = tr(if uninstall {
-        "只卸载所选电脑上当前使用的这份 CLI，并尝试退出登录。其他安装会保留。"
+        "只卸载所选电脑上当前使用的这份 CLI。保留登录状态和其他安装。"
     } else {
         "退出所选电脑上的 CLI 会影响共用这次登录的 Bot 和终端。可随时重新登录。"
     });
@@ -2000,10 +2000,14 @@ mod tests {
     }
 
     fn render_providers(s: State) -> rune::Runtime<State> {
+        render_providers_at(s, (1180.0, 900.0))
+    }
+
+    fn render_providers_at(s: State, size: (f32, f32)) -> rune::Runtime<State> {
         let mut rt = rune::Runtime::new(
             s,
             |s: &State, _: &mut rune::Cx<State>| providers(s, &crate::theme::kit(false), false),
-            (1180.0, 900.0),
+            size,
             rune::Env::new(false, 1.0),
         );
         rt.frame(0.0);
@@ -2543,7 +2547,7 @@ mod tests {
             panel: Some("providers".into()),
             ..Default::default()
         };
-        let reason = "该 CLI 由系统或包管理器安装，请在终端中卸载。";
+        let reason = "无法确认此 CLI 的安装来源，未更改任何文件。";
         let mut provider = json!({"id":"claude","name":"Claude Code","installed":true,
             "enabled":true,"signed_in":true,"uninstall_reason":reason,"models":[]});
         let actions = cli_management(&s, &provider, None);
@@ -2562,8 +2566,21 @@ mod tests {
         );
         let k = crate::theme::kit(false);
         assert!(cli_confirmations(&s, &k, [920.0, 720.0]).is_empty());
-        let rt = render_providers(s);
-        assert!(rt.find("provider-machine-unavailable").is_some());
+        // A longer localized message needs to fit inside the narrow card.
+        s.panel_cache.get_mut("/providers").unwrap()["providers"][0]["uninstall_reason"] =
+            reason.repeat(2).into();
+        let rt = render_providers_at(s, (390.0, 760.0));
+        let info = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("provider-machine-unavailable"))
+            .unwrap();
+        let [x, _, width, height] = info.rect;
+        assert!(
+            x >= 0.0 && x + width <= 390.0 && height > 30.0,
+            "{:?}",
+            info.rect
+        );
         assert!(rt.find("provider-more-trigger").is_none());
         assert!(rt.find("provider-login-claude").is_some());
     }

@@ -10,10 +10,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     process::Stdio,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Mutex,
-    },
+    sync::Mutex,
     time::{Duration, Instant},
 };
 use tokio::{
@@ -136,7 +133,6 @@ pub struct Probes {
     /// Per-vendor monotonic config version, bumped whenever a vendor's row or key changes.
     /// Kept outside `Heard` so `forget()` never resets it; guards `key_outcome` against stale runs.
     vendor_versions: Mutex<BTreeMap<String, u64>>,
-    asking: AtomicBool,
     /// One round of asking at a time. A listing with nothing to show waits for the round already
     /// asking (the one at startup) instead of starting another: Codex asks one at a time, so a
     /// second round would wait for the first one's time limit and then for its own.
@@ -260,12 +256,12 @@ async fn ask(a: &App, id: &str) -> Found {
         subscription: None,
     }
 }
-/// A foreground read fills only gaps. The background pass refreshes every enabled CLI.
+/// Reuse recent answers only while the last check is fresh.
 /// Called holding `round`. An intervening sign-in invalidates either kind of pass.
 async fn ask_all(a: &App, ids: &[String], refresh: bool) -> Option<BTreeMap<String, Found>> {
     let (era, mut found, previous) = {
         let heard = a.probes.heard.lock().unwrap();
-        if refresh || heard.at.is_none() {
+        if refresh || heard.at.is_none_or(|at| at.elapsed() >= RECHECK) {
             (heard.era, BTreeMap::new(), None)
         } else {
             (heard.era, heard.found.clone(), heard.at)
@@ -294,46 +290,26 @@ fn keep(heard: &mut Heard, era: u64, found: &BTreeMap<String, Found>, now: Insta
     heard.at = Some(now);
     true
 }
-/// The last answers when they cover every CLI that can answer now, and whether they are due again.
-fn reuse(heard: &Heard, ids: &[String], now: Instant) -> Option<(BTreeMap<String, Found>, bool)> {
-    let at = heard.at?;
-    ids.iter()
-        .all(|id| heard.found.contains_key(id))
-        .then(|| (heard.found.clone(), now.duration_since(at) >= RECHECK))
+fn reuse(heard: &Heard, ids: &[String], now: Instant) -> Option<BTreeMap<String, Found>> {
+    (now.duration_since(heard.at?) < RECHECK && ids.iter().all(|id| heard.found.contains_key(id)))
+        .then(|| heard.found.clone())
 }
-/// Asks in the background, one round at a time.
-fn recheck(a: &App, ids: Vec<String>) {
-    if a.probes.asking.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    let a = a.clone();
-    tokio::spawn(async move {
-        let _round = a.probes.round.lock().await;
-        let _ = ask_all(&a, &ids, true).await;
-        a.probes.asking.store(false, Ordering::SeqCst);
-    });
-}
-/// What every CLI that can answer said: the last answers when they cover all of them, asking
-/// again in the background once they are due; otherwise after any round already asking, whose
-/// answers may be all that is needed.
+/// A remote page may be read only once after a node switch. Share a live
+/// check with other readers instead of returning the expired result to the first.
 async fn answers(a: &App, ids: &[String]) -> BTreeMap<String, Found> {
     let p = &a.probes;
-    let reused = reuse(&p.heard.lock().unwrap(), ids, Instant::now());
-    if let Some((found, due)) = reused {
-        if due {
-            recheck(a, ids.to_vec());
-        }
+    let fresh = || reuse(&p.heard.lock().unwrap(), ids, Instant::now());
+    if let Some(found) = fresh() {
         return found;
     }
     let _round = p.round.lock().await;
-    let reused = reuse(&p.heard.lock().unwrap(), ids, Instant::now());
-    match reused {
-        Some((found, _)) => found,
-        None => match ask_all(a, ids, false).await {
-            Some(found) => found,
-            // Sign-in or installation finished while the first round was still asking.
-            None => ask_all(a, ids, false).await.unwrap_or_default(),
-        },
+    if let Some(found) = fresh() {
+        return found;
+    }
+    match ask_all(a, ids, false).await {
+        Some(found) => found,
+        // Sign-in or installation finished while the first round was still asking.
+        None => ask_all(a, ids, true).await.unwrap_or_default(),
     }
 }
 /// Whether each CLI said it was signed in when last asked, without asking again.
