@@ -95,6 +95,7 @@ pub(crate) struct Edge {
     /// The main window's usage page data, which the card draws as the main window would, and
     /// the page's height as it laid out.
     view: State,
+    page_revision: u64,
     body: f32,
     /// How far the card's page is scrolled and can go, as last laid out or a wheel turn since
     /// asked: Rune's overlays drop the wheel, so the system's is fed to [`Edge::wheel`].
@@ -539,6 +540,8 @@ impl Bar {
                         edge.computer = shown.computer.clone();
                         tx.wake_after(Duration::ZERO);
                     }
+                    // Only a changed snapshot invalidates the page, never the moving clip.
+                    edge.page_revision = edge.page_revision.wrapping_add(1);
                     let view = &mut edge.view;
                     if edge.open && view.usage.today_open != shown.today_open {
                         tx.animated();
@@ -632,7 +635,8 @@ impl Edge {
             #[cfg(target_os = "windows")]
             hwnd: None,
             view: State::default(),
-            body: 0.0,
+            page_revision: 0,
+            body: PAGE,
             scrolled: Rc::default(),
             open: false,
             grow: 0.0,
@@ -718,19 +722,22 @@ impl Edge {
         self.geo = next;
     }
 
+    fn show_grip(&self) -> bool {
+        self.hover && !self.open && self.grow == 0.0
+    }
+
     fn set_open(&mut self, open: bool) {
         self.pending = None;
         if self.open != open {
             self.open = open;
             self.press_watch.reset();
             self.from = Some((self.grow, Instant::now()));
-            // The main window reads and keeps refreshing the page's data while the card shows it.
-            self.main.update(move |s, _| {
-                s.usage.edge = open;
-                if open {
+            if open {
+                self.main.update(|s, _| {
+                    s.usage.edge = true;
                     s.read_usage_panel();
-                }
-            });
+                });
+            }
         }
     }
 
@@ -790,7 +797,7 @@ impl Edge {
         };
         let to = if self.open { 1.0 } else { 0.0 };
         let span = GROW.as_secs_f32() * (to - from).abs();
-        let t = if span == 0.0 {
+        let t = if span == 0.0 || self.view.motion.reduced_motion() {
             1.0
         } else {
             (start.elapsed().as_secs_f32() / span).min(1.0)
@@ -798,6 +805,10 @@ impl Edge {
         self.grow = lerp(from, to, t);
         if t >= 1.0 {
             self.from = None;
+            // Releasing the report earlier swaps in the loading row mid-fold.
+            if !self.open {
+                self.main.update(|s, _| s.usage.edge = false);
+            }
         }
         true
     }
@@ -890,8 +901,9 @@ fn tick(edge: &mut Edge, _: f64, tx: &mut rune::Tx) -> bool {
     }
     let moving = edge.advance();
     if moving {
+        // The native mask and the view already follow the same eased position.
+        tx.instant();
         edge.place(bottom_margin);
-        tx.wake_after(Duration::from_millis(8));
     }
     // A press anywhere but the card folds it: other apps' windows don't tell this one. The
     // first look after opening only baselines the count, ignoring the click that opened it too.
@@ -902,8 +914,12 @@ fn tick(edge: &mut Edge, _: f64, tx: &mut rune::Tx) -> bool {
     } else {
         edge.press_watch.reset();
     }
+    // Ask for the next display frame, including when the outside press just started a fold.
+    if edge.from.is_some() {
+        tx.wake_after(Duration::ZERO);
+    }
     if edge.visible {
-        let shape = (edge.geo, edge.hover && !edge.open);
+        let shape = (edge.geo, cfg!(target_os = "windows") && edge.show_grip());
         #[cfg(target_os = "macos")]
         let done = match edge.window.get() {
             Some((generation, window)) => {
@@ -942,7 +958,7 @@ fn tick(edge: &mut Edge, _: f64, tx: &mut rune::Tx) -> bool {
                         if win::cut(
                             hwnd,
                             &polygon(edge.geo),
-                            (edge.hover && !edge.open).then(|| key_at(edge.geo)),
+                            edge.show_grip().then(|| key_at(edge.geo)),
                             scale,
                         ) {
                             edge.shaped = Some((id, shape));
@@ -1059,7 +1075,106 @@ fn drag(edge: &mut Edge, drag: &mut rune::Drag, _: &mut rune::Tx) {
     }
 }
 
+fn usage_page(edge: &Edge, k: &rune_kit::Kit, width: f32) -> El {
+    // The main window's usage sheet: its header, ranges and page, scrolling when the screen is
+    // short. Its close key folds the card.
+    use crate::view::panels::usage;
+    let header = row()
+        .key("usage-edge-header")
+        .w_full()
+        .h(44.0)
+        .pl(20.0)
+        .pr(8.0)
+        .gap(4.0)
+        .center_y()
+        .child(
+            text(crate::theme::tr("用量"))
+                .font(crate::theme::title_font(&edge.view, k))
+                .color(k.c.text_base)
+                .grow(1.0),
+        )
+        .children(usage::scan_status(&edge.view, k))
+        .child({
+            let (label, glyph) = usage::wide_key(&edge.view);
+            crate::view::icon_key::icon_key_in(
+                "usage-edge-wide",
+                label,
+                glyph,
+                28.0,
+                k,
+                Default::default(),
+                usage::toggle_wide::<Edge>,
+                |base| base,
+            )
+        })
+        .child(crate::view::icon_key::icon_key_in(
+            "usage-edge-close",
+            crate::theme::tr("收起用量"),
+            &crate::view::icons::X,
+            28.0,
+            k,
+            Default::default(),
+            |edge: &mut Edge| edge.set_open(false),
+            |base| base,
+        ));
+    col()
+        .w_full()
+        .child(header)
+        .children(usage::ranges(edge, k))
+        .child(
+            col()
+                .w_full()
+                .pt(2.0)
+                .px(20.0)
+                .pb(20.0)
+                .child(usage::panel(edge, k, width - 40.0)),
+        )
+        .on_layout(|edge: &mut Edge, [.., height]| {
+            if (edge.body - height).abs() > 0.5 {
+                edge.body = height;
+                edge.place(bottom_margin);
+            }
+        })
+}
+
+fn usage_card(edge: &Edge, k: &rune_kit::Kit, w: f32, opacity: f32) -> El {
+    let width = edge.card();
+    let version = (
+        edge.page_revision,
+        width.to_bits(),
+        genmubot_client_core::i18n::locale(),
+    );
+    let page = rune::memo("usage-edge-page", version, || usage_page(edge, k, width));
+    let card = crate::view::parts::scrollbar(
+        k,
+        col()
+            .key("usage-edge-card")
+            .size(width, edge.page(bottom_margin))
+            .absolute(0.0, FILLET + INSET)
+            .scroll(rune::ScrollSpec {
+                stick_bottom: false,
+            })
+            .on_scroll_offset({
+                let scrolled = edge.scrolled.clone();
+                move |at: rune::ScrollPos| scrolled.set([at.offset[1], at.max[1]])
+            })
+            .child(page),
+    );
+    // Reveal from the leading edge. Keep the right strip for the rings until they fade.
+    let visible = w - WIDTH * (2.0 * (1.0 - opacity)).min(1.0);
+    let clip = col()
+        .size(visible, edge.geo.slab[3])
+        .absolute(0.0, 0.0)
+        .clip_fade_x_edges(0.0, (width - visible).clamp(0.0, CORNER))
+        .opacity(opacity)
+        .child(card);
+    if opacity < 0.5 { clip.inert() } else { clip }
+}
+
 fn view(edge: &Edge, cx: &mut Cx<Edge>) -> El {
+    edge.view
+        .motion
+        .observe(edge.geo.size.0, false, cx.is_reduced_motion());
     let k = crate::theme::with_system(&edge.view, cx.system_dark());
     let Geo {
         size,
@@ -1067,8 +1182,8 @@ fn view(edge: &Edge, cx: &mut Cx<Edge>) -> El {
         ..
     } = edge.geo;
     let e = ease(edge.grow);
-    // The rings fade as the slab grows and the card's words come in after, both held to the
-    // bezel so the slab uncovers them.
+    // Crossfade over the middle of the travel so the glass never flashes empty.
+    let detail = ease(e);
     let bar = edge.rings.iter().fold(
         col()
             .size(WIDTH, height(&edge.rings))
@@ -1077,7 +1192,7 @@ fn view(edge: &Edge, cx: &mut Cx<Edge>) -> El {
             .pb(FILLET + FOOT)
             .gap(GAP)
             .items_center()
-            .opacity((1.0 - 2.0 * e).max(0.0)),
+            .opacity((1.0 - 2.0 * detail).max(0.0)),
         |bar, shown| bar.child(ring(&k, shown)),
     );
     // The computer the wheel just moved to, over the top of the rings for a moment.
@@ -1107,89 +1222,13 @@ fn view(edge: &Edge, cx: &mut Cx<Edge>) -> El {
     } else {
         bar
     };
-    // The main window's usage sheet: its header, ranges and page, scrolling when the screen is
-    // short. Its close key folds the card.
-    use crate::view::panels::usage;
-    let header = row()
-        .key("usage-edge-header")
-        .w_full()
-        .h(44.0)
-        .pl(20.0)
-        .pr(8.0)
-        .gap(4.0)
-        .center_y()
-        .child(
-            text(crate::theme::tr("用量"))
-                .font(crate::theme::title_font(&edge.view, &k))
-                .color(k.c.text_base)
-                .grow(1.0),
-        )
-        .children(usage::scan_status(&edge.view, &k))
-        .child({
-            let (label, glyph) = usage::wide_key(&edge.view);
-            crate::view::icon_key::icon_key_in(
-                "usage-edge-wide",
-                label,
-                glyph,
-                28.0,
-                &k,
-                Default::default(),
-                usage::toggle_wide::<Edge>,
-                |base| base,
-            )
-        })
-        .child(crate::view::icon_key::icon_key_in(
-            "usage-edge-close",
-            crate::theme::tr("收起用量"),
-            &crate::view::icons::X,
-            28.0,
-            &k,
-            Default::default(),
-            |edge: &mut Edge| edge.set_open(false),
-            |base| base,
-        ));
-    let page = col()
-        .key("usage-edge-page")
-        .w_full()
-        .child(header)
-        .children(usage::ranges(edge, &k))
-        .child(col().w_full().pt(2.0).px(20.0).pb(20.0).child(usage::panel(
-            edge,
-            &k,
-            edge.card() - 40.0,
-        )))
-        .on_layout(|edge: &mut Edge, [.., height]| {
-            if (edge.body - height).abs() > 0.5 {
-                edge.body = height;
-                edge.place(bottom_margin);
-            }
-        });
-    let mut card = crate::view::parts::scrollbar(
-        &k,
-        col()
-            .key("usage-edge-card")
-            .size(edge.card(), edge.page(bottom_margin))
-            .absolute(w - edge.card(), FILLET + INSET)
-            .scroll(rune::ScrollSpec {
-                stick_bottom: false,
-            })
-            .on_scroll_offset({
-                let scrolled = edge.scrolled.clone();
-                move |at: rune::ScrollPos| scrolled.set([at.offset[1], at.max[1]])
-            })
-            .child(page),
-    )
-    .opacity((2.0 * e - 1.0).max(0.0));
-    if e < 0.5 {
-        card = card.a11y_hidden();
-    }
     let slab = col()
         .key("usage-edge")
         .size(w, h)
         .absolute(x, y)
         .clip_corners([CORNER, 0.0, 0.0, CORNER])
         .child(bar)
-        .child(card)
+        .children((edge.open || edge.grow > 0.0).then(|| usage_card(edge, &k, w, detail)))
         .hit()
         .role("button")
         .label(crate::theme::tr("用量"))
@@ -1253,7 +1292,7 @@ fn view(edge: &Edge, cx: &mut Cx<Edge>) -> El {
         .absolute(0.0, 0.0)
         .child(slab)
         .on_hover_change(|edge: &mut Edge, inside, _| edge.hover = inside);
-    root.child(if edge.hover && !edge.open {
+    root.child(if edge.show_grip() {
         hovered.child(zoom)
     } else {
         hovered
@@ -1927,6 +1966,58 @@ mod tests {
             #[cfg(target_os = "macos")]
             Rc::new(Cell::new(None)),
         )
+    }
+
+    #[test]
+    fn the_folded_bar_drops_the_report_and_reduced_motion_skips_the_zoom() {
+        let app = App::new(crate::app_spec::workbench(|_, _, _| false));
+        let mut e = edge(&app, 100.0);
+        crate::fixtures::usage(&mut e.view);
+        e.set_rings(rings(&board()), bottom_margin);
+        let mut rt = rune::Runtime::new(e, view, (LEFT + CARD, 900.0), rune::Env::new(false, 1.0));
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        assert!(rt.presented("usage-edge-page").is_none());
+        for open in [true, false] {
+            rt.update(|edge, tx| {
+                edge.set_open(open);
+                assert!(tick(edge, 0.0, tx));
+                assert!(edge.from.is_none());
+                assert_eq!(edge.grow, if open { 1.0 } else { 0.0 });
+            });
+            rt.frame(0.0);
+            assert_eq!(rt.presented("usage-edge-page").is_some(), open);
+            assert_eq!(rt.presented("usage-report").is_some(), open);
+        }
+    }
+
+    #[test]
+    fn the_usage_card_keeps_its_leading_edge_and_contents_on_reversal() {
+        let app = App::new(crate::app_spec::workbench(|_, _, _| false));
+        let mut e = edge(&app, 100.0);
+        crate::fixtures::usage(&mut e.view);
+        e.view.usage.wide = false;
+        e.open = true;
+        e.grow = 0.5;
+        e.set_rings(rings(&board()), bottom_margin);
+        let mut rt = rune::Runtime::new(e, view, (LEFT + CARD, 900.0), rune::Env::new(false, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let (card, opacity) = rt.presented("usage-edge-card").unwrap();
+        let (slab, _) = rt.presented("usage-edge").unwrap();
+        assert_eq!(card[0], slab[0]);
+        assert!(opacity > 0.0 && opacity < 1.0);
+        rt.update(|edge, tx| {
+            edge.hover = true;
+            edge.set_open(false);
+            edge.place(bottom_margin);
+            tx.instant();
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.presented("usage-edge-card"), Some((card, opacity)));
+        assert!(rt.presented("usage-report").is_some());
+        assert!(rt.presented("usage-edge-zoom").is_none());
     }
 
     #[test]

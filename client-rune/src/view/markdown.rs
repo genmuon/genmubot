@@ -47,6 +47,7 @@ struct RenderedCacheKey {
     source_len: usize,
     style_hash: u64,
     typed: bool,
+    reveal: bool,
     from_hash: u64,
     block_keys_hash: u64,
 }
@@ -703,6 +704,7 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
         hasher.finish()
     };
     let typed = matches!(prose, Prose::Typed);
+    let reveal = streaming && reply && !s.motion.reduced_motion();
     let mut body = col().min_w(0.0).gap(if reply { 12.0 } else { size * 0.7 });
     let parsed = cached_segments_for(source, streaming);
     let mut marks = HashMap::<usize, Vec<(usize, String)>>::new();
@@ -786,6 +788,7 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                     source_len: source.len(),
                     style_hash,
                     typed,
+                    reveal,
                     from_hash,
                     block_keys_hash,
                 };
@@ -801,14 +804,23 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                 } else {
                     #[cfg(test)]
                     MARKDOWN_RENDER_MISSES.with(|n| n.set(n.get() + 1));
+                    let hard_breaks;
                     let md_src = if typed && source.contains('\n') {
                         // Two spaces before a line's end are Markdown's hard break.
-                        source.replace('\n', "  \n")
+                        hard_breaks = source.replace('\n', "  \n");
+                        hard_breaks.as_str()
                     } else {
-                        source.to_string()
+                        source.as_ref()
                     };
-                    let built = Markdown::new(md_src)
-                        .streaming(streaming)
+                    // Paint the incoming suffix in graphemes, including unspaced CJK and
+                    // joined emoji. Layout and selection always see the entire message.
+                    let md = Markdown::borrowed().streaming(streaming);
+                    let md = if reveal {
+                        md.reveal_graphemes(0.11)
+                    } else {
+                        md.streaming_motion(false)
+                    };
+                    let built = md
                         .block_keys(block_keys.clone())
                         .selectable(true)
                         .on_link({
@@ -825,7 +837,7 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                                 super::context_menu::open(s, target, at)
                             }
                         })
-                        .render(&style);
+                        .render_str(&style, md_src);
                     if streaming {
                         STREAMING_RENDERED_CACHE.with(|cache| {
                             cache

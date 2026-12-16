@@ -1982,13 +1982,16 @@ fn long_replies_keep_the_speaker_above_and_actions_below_on_both_widths() {
         assert!(actions_y >= top + height - 0.5 && actions_y > speaker_y);
         assert!(actions_w <= width && left + width <= size.0);
         assert!(rt.no("message-hover"));
+        let clipboard = rune::clipboard::memory();
+        rt.use_clipboard(&clipboard);
         rt.tap_key("message-copy-7");
         assert!(rt.state.copied("message-copy-7"));
+        assert_eq!(clipboard.text().as_deref().map(String::as_str), Some(body));
         rt.tap_key("message-reply-7");
-        assert_eq!(
-            rt.state.selected_references().reply.as_ref().unwrap().entry,
-            7
-        );
+        let refs = rt.state.selected_references();
+        let reply = refs.reply.as_ref().unwrap();
+        assert_eq!(reply.entry, 7);
+        assert_eq!(reply.text, crate::composition::excerpt(body));
     }
 }
 

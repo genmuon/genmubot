@@ -74,6 +74,7 @@ pub struct MotionState {
     pub(crate) landing: HashMap<String, (usize, f64)>,
     pub offsets: [Live<[f32; 2]>; 2],
     settings: PageSlide,
+    chat_mount: Cell<Option<(u64, u64)>>,
     pins: RefCell<PinArrivals>,
     width: Cell<f32>,
     enabled: Cell<bool>,
@@ -97,6 +98,7 @@ impl Default for MotionState {
             landing: HashMap::new(),
             offsets: [Live::new([0.0, 0.0]), Live::new([0.0, 0.0])],
             settings: PageSlide::default(),
+            chat_mount: Cell::default(),
             pins: RefCell::new(PinArrivals::default()),
             width: Cell::new(0.0),
             enabled: Cell::new(false),
@@ -339,6 +341,23 @@ pub(super) fn settings_page(s: &State, page: &str, content: El, desktop: bool) -
     } else {
         content
     }
+}
+
+/// Land the whole viewport on a conversation switch, including its scrollbar wrapper.
+/// Layout may build it more than once in that commit. Later steps keep their entrances.
+pub(super) fn chat_viewport(s: &State, viewport: El) -> El {
+    let commit = rune::commit_generation();
+    if let Some((view, mounted)) = s.motion.chat_mount.get()
+        && view == s.chat_view
+        && mounted != commit
+    {
+        return viewport;
+    }
+    // The placeholder can precede the first page by several commits.
+    if !s.messages.is_empty() {
+        s.motion.chat_mount.set(Some((s.chat_view, commit)));
+    }
+    viewport.instant_entrances()
 }
 
 pub(super) fn clear_pins(s: &State) {
