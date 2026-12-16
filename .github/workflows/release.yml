@@ -27,6 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version_only: ${{ steps.scope.outputs.version_only }}
+      platforms: ${{ steps.targets.outputs.platforms }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -40,6 +41,17 @@ jobs:
             version=$(python3 -c 'import tomllib; print(tomllib.load(open("server/Cargo.toml", "rb"))["package"]["version"])')
             [[ "$GITHUB_REF_NAME" == "v$version" ]] || { echo "Expected tag v$version"; exit 1; }
           fi
+      - name: Select package targets
+        id: targets
+        shell: python
+        run: |
+          import json, os
+          targets = {"windows-x64": "windows-latest", "linux-x64": "ubuntu-22.04", "linux-arm64": "ubuntu-22.04-arm"}
+          if os.environ["GITHUB_EVENT_NAME"] == "push":
+              targets.update({"macos-arm64": "macos-26", "macos-x64": "macos-26-intel"})
+          matrix = [{"platform": platform, "os": runner} for platform, runner in targets.items()]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("platforms=" + json.dumps(matrix), file=output)
       - name: Identify an exact version bump
         if: github.event_name == 'pull_request'
         id: scope
@@ -54,17 +66,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: macos-arm64
-            os: macos-26
-          - platform: macos-x64
-            os: macos-26-intel
-          - platform: windows-x64
-            os: windows-latest
-          - platform: linux-x64
-            os: ubuntu-22.04
-          - platform: linux-arm64
-            os: ubuntu-22.04-arm
+        include: ${{ fromJSON(needs.version.outputs.platforms) }}
     runs-on: ${{ matrix.os }}
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
@@ -158,9 +160,12 @@ jobs:
         with:
           pattern: personal-*
           merge-multiple: true
-      - name: Check all platforms and write SHA256SUMS
+      - name: Check selected platforms and write SHA256SUMS
         run: |
-          files=(Genmubot-Personal-{macos-arm64.dmg,macos-x64.dmg,windows-x64.{zip,exe},linux-{x64,arm64}.{tar.gz,deb}})
+          files=(Genmubot-Personal-{windows-x64.{zip,exe},linux-{x64,arm64}.{tar.gz,deb}})
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            files+=(Genmubot-Personal-macos-{arm64,x64}.dmg)
+          fi
           for file in "${files[@]}"; do test -s "$file"; done
           unzip -q Genmubot-Personal-windows-x64.zip -d windows
           test -s "windows/Genmubot Personal/GenmubotRune.exe"
