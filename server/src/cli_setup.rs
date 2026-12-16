@@ -513,7 +513,15 @@ mv -f -- "$binary" "$dir/opencode"
     // Installing can finish with an already usable CLI. An explicit Antigravity login
     // must authenticate even if a different credential already makes its models available.
     let signed_in = || providers::setup_signed_in(a, provider, machine);
-    if (install || provider != "antigravity") && signed_in().await == Some(true) {
+    // A local account check can stay positive after the service rejected a turn.
+    // In that case the new authorization command itself must finish.
+    let previous = if install || provider != "antigravity" {
+        signed_in().await
+    } else {
+        None
+    };
+    let reconfirm = previous != Some(false) && a.probes.login_unconfirmed(provider);
+    if !reconfirm && previous == Some(true) {
         return Ok(());
     }
     a.cli.with(provider, job, |j| {
@@ -567,7 +575,7 @@ mv -f -- "$binary" "$dir/opencode"
             .ok_or_else(|| "这次登录已经结束".to_owned())?;
         exchange(login, rx, Duration::from_secs(35)).await
     };
-    let early = if matches!(provider, "claude" | "codex" | "cursor") {
+    let early = if !reconfirm && matches!(provider, "claude" | "codex" | "cursor") {
         signed_in_early(login, signed_in, Duration::from_secs(2)).await
     } else {
         login.await.map(|()| false)
@@ -617,7 +625,8 @@ fn settle(a: &App, provider: &str, job: &str, outcome: Result<(), String>) {
     if a.cli
         .with(provider, job, |j| {
             // Invalidate before a remote reader can see the terminal job.
-            a.probes.forget_cli(provider);
+            a.probes
+                .finish_setup(provider, outcome.is_ok() && j.stage == "signing_in");
             j.stdin = None;
             j.exchange = None;
             j.confirming = false;
@@ -1744,6 +1753,66 @@ mod tests {
         assert!(exchange(std::future::ready(Ok(())), rx, limit)
             .await
             .is_ok());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unconfirmed_login_requires_the_authorization_command_to_finish() {
+        use std::os::unix::fs::PermissionsExt;
+        // Give the child only these two commands. Never change PATH for concurrent tests.
+        const CHILD: &str = "GENMUBOT_TEST_AUTHORIZE";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            for id in ["claude", "codex"] {
+                let cli = dir.path().join(id);
+                std::fs::write(
+                    &cli,
+                    r#"#!/bin/sh
+case "$*" in
+  "auth status") echo '{"loggedIn":true}' ;;
+  "login status") exit 0 ;;
+  "auth login"|"login --device-auth") /bin/sleep 0.15; test -f accepted ;;
+  *) exit 7 ;;
+esac
+"#,
+                )
+                .unwrap();
+                std::fs::set_permissions(cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "cli_setup::tests::an_unconfirmed_login_requires_the_authorization_command_to_finish"])
+                .current_dir(dir.path()).env_clear().env(CHILD, "1")
+                .env("HOME", dir.path()).env("TMPDIR", dir.path()).env("PATH", dir.path())
+                .output().unwrap();
+            assert!(
+                child.status.success(),
+                "{}",
+                String::from_utf8_lossy(&child.stdout)
+            );
+            return;
+        }
+        assert_eq!(std::env::var_os("PATH"), std::env::var_os("TMPDIR"));
+        let app = crate::solo_app();
+        for id in ["claude", "codex"] {
+            assert_eq!(
+                providers::setup_signed_in(&app, id, false).await,
+                Some(true)
+            );
+            assert!(app.probes.record_login(id, 0, true));
+            for accepted in [false, true] {
+                if accepted {
+                    std::fs::write("accepted", []).unwrap();
+                }
+                let job = app.cli.begin(id, "signing_in").unwrap();
+                let outcome = timeout(Duration::from_secs(5), steps(&app, id, &job, false, false))
+                    .await
+                    .unwrap();
+                assert_eq!(outcome.is_ok(), accepted, "{id}: {outcome:?}");
+                settle(&app, id, &job, outcome);
+                assert_eq!(app.probes.login_unconfirmed(id), !accepted);
+            }
+            std::fs::remove_file("accepted").unwrap();
+        }
     }
 
     #[tokio::test]

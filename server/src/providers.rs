@@ -128,6 +128,22 @@ struct Heard {
     at: Option<Instant>,
     found: BTreeMap<String, Found>,
     models: BTreeMap<&'static str, (Instant, Vec<Value>)>,
+    logins: BTreeMap<String, CliLogin>,
+}
+
+/// A CLI may still report an account or list cached models after a turn could not authenticate.
+#[derive(Default, Clone, Copy)]
+struct CliLogin {
+    generation: u64,
+    unconfirmed: bool,
+}
+
+impl Heard {
+    fn invalidate_cli(&mut self, id: &str) {
+        self.era += 1;
+        self.found.remove(id);
+        self.models.remove(id);
+    }
 }
 /// What one person's CLIs said and who is asking them now. Each person has their own.
 #[derive(Default)]
@@ -173,11 +189,50 @@ impl Probes {
     }
     /// A change to one CLI must not make sign-in wait for every other program again.
     pub(crate) fn forget_cli(&self, provider: &str) {
-        let mut heard = self.heard.lock().unwrap();
-        heard.era += 1;
-        heard.found.remove(provider);
-        heard.models.remove(provider);
+        self.finish_setup(provider, true);
     }
+
+    pub(crate) fn finish_setup(&self, id: &str, confirmed: bool) {
+        let mut heard = self.heard.lock().unwrap();
+        heard.invalidate_cli(id);
+        let login = heard.logins.entry(id.to_owned()).or_default();
+        login.generation += 1;
+        if confirmed {
+            login.unconfirmed = false;
+        }
+    }
+
+    fn login(&self, id: &str) -> CliLogin {
+        self.heard
+            .lock()
+            .unwrap()
+            .logins
+            .get(id)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn login_generation(&self, id: &str) -> u64 {
+        self.login(id).generation
+    }
+
+    pub(crate) fn login_unconfirmed(&self, id: &str) -> bool {
+        self.login(id).unconfirmed
+    }
+
+    /// Ignore a turn that started before a new login. Ordinary background probes cannot
+    /// dismiss a failed authentication. A successful turn can, including after a terminal login.
+    pub(crate) fn record_login(&self, id: &str, generation: u64, unconfirmed: bool) -> bool {
+        let mut heard = self.heard.lock().unwrap();
+        let login = heard.logins.entry(id.to_owned()).or_default();
+        if login.generation != generation || login.unconfirmed == unconfirmed {
+            return false;
+        }
+        login.unconfirmed = unconfirmed;
+        heard.invalidate_cli(id);
+        true
+    }
+
     pub fn forget(&self) {
         let mut heard = self.heard.lock().unwrap();
         heard.era += 1;
@@ -338,12 +393,12 @@ async fn answers(a: &App, ids: &[String]) -> BTreeMap<String, Found> {
 }
 /// Whether each CLI said it was signed in when last asked, without asking again.
 pub fn signed_in_lately(p: &Probes, id: &str) -> Option<bool> {
-    p.heard
-        .lock()
-        .unwrap()
-        .found
-        .get(id)
-        .and_then(|found| found.signed_in)
+    let heard = p.heard.lock().unwrap();
+    let signed_in = heard.found.get(id)?.signed_in;
+    if signed_in == Some(true) && heard.logins.get(id).is_some_and(|login| login.unconfirmed) {
+        return None;
+    }
+    signed_in
 }
 /// At startup, so the first time the page opens it does not wait either.
 pub fn warm(a: &App) {
@@ -1045,7 +1100,18 @@ async fn engines(a: &App, machine: bool) -> Value {
         let Found {
             account, models, ..
         } = answer;
-        let account = account.filter(|_| !machine || signed_in == Some(true));
+        let (signed_in, account) = if signed_in != Some(false)
+            && provider["installed"] == true
+            && a.probes.login_unconfirmed(id)
+        {
+            provider["login_unconfirmed"] = json!(true);
+            (None, None)
+        } else {
+            (
+                signed_in,
+                account.filter(|_| !machine || signed_in == Some(true)),
+            )
+        };
         // Running on its free models with no account: usable, and still offered a sign-in.
         provider["free"] =
             json!(provider["id"] == "opencode" && signed_in == Some(true) && account.is_none());

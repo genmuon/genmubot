@@ -2189,6 +2189,8 @@ fn cli_authentication_errors_point_to_the_device_without_printing_the_response()
         json!({"type":"error","error":{"type":"authentication_error","message":"fixture-private-body"}}),
         json!({"type":"error","error":{"code":"invalid_api_key","message":"fixture-private-body"}}),
         json!({"type":"error","error":"authentication_error: fixture-private-body"}),
+        json!({"type":"result","subtype":"error","is_error":true,"result":"Not logged in · Please run /login"}),
+        json!({"type":"result","subtype":"error","is_error":true,"result":"authentication failed or timed out"}),
     ] {
         let records = [
             output(1, "t", reason),

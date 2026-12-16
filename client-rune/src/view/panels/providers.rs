@@ -655,6 +655,7 @@ fn can_be_default(provider: &Value) -> bool {
     provider["installed"] == true
         && provider["enabled"] == true
         && provider["signed_in"] != false
+        && provider["login_unconfirmed"] != true
         && provider["team_console"] != true
         && provider["bots_unavailable"]
             .as_str()
@@ -701,6 +702,9 @@ fn cli_status(provider: &Value, job: Option<&Value>) -> String {
     }
     if provider["installed"] == false {
         return tr("未安装");
+    }
+    if provider["login_unconfirmed"] == true {
+        return tr("登录未完成");
     }
     let account = provider["account"].as_str().filter(|a| !a.is_empty());
     if provider["signed_in"] == true {
@@ -1544,7 +1548,11 @@ fn cli_row(s: &State, k: &Kit, provider: &Value, job: Option<&Value>, wide: bool
             s,
             k,
             &format!("provider-login-{id}"),
-            "登录",
+            if provider["login_unconfirmed"] == true {
+                "重新登录"
+            } else {
+                "登录"
+            },
             move |s| request(s, &target, "login", json!({})),
         ));
     }
@@ -1935,6 +1943,13 @@ fn active_login<'a>(s: &'a State, provider: &str, id: &str) -> Option<&'a Value>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_turn_does_not_offer_an_unconfirmed_cli_as_the_default() {
+        let row = json!({"id": "antigravity", "installed": true, "enabled": true, "signed_in": null, "login_unconfirmed": true});
+        assert!(!can_be_default(&row));
+        assert_eq!(cli_status(&row, None), tr("登录未完成"));
+    }
 
     #[test]
     fn isolated_primary_cli_choices_require_installable_provider() {

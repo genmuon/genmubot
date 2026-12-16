@@ -512,6 +512,7 @@ fn plain_cause(text: &str, vendor: bool, http_status: Option<u16>) -> String {
     let cause = if !vendor && http_status == Some(403) {
         "模型供应商拒绝了访问，请确认账号有权使用这个模型，或切换模型"
     } else if matches!(http_status, Some(401 | 403))
+        || (!vendor && lower.contains("authentication failed or timed out"))
         || any(&[
             "authentication_failed",
             "authentication_error",

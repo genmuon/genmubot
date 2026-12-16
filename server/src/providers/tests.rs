@@ -1121,14 +1121,62 @@ fn a_local_key_login_never_becomes_a_machine_subscription() {
     }
 }
 
+#[tokio::test]
+async fn a_listing_cannot_overrule_a_failed_turn_with_a_cached_account_or_models() {
+    let mut a = crate::solo_app();
+    a.catalog_override = Some(json!([
+        {"id":"claude","installed":true,"enabled":true},
+        {"id":"codex","installed":true,"enabled":true}
+    ]));
+    let probes = &a.probes;
+    let reply = |id: &str| {
+        (
+            id.to_owned(),
+            Found {
+                signed_in: Some(true),
+                subscription: Some(true),
+                account: Some("fixture".into()),
+                models: vec![json!({"id":"fixture"})],
+            },
+        )
+    };
+    let found = BTreeMap::from([reply("claude"), reply("codex")]);
+    let answer = |era| {
+        keep(
+            &mut probes.heard.lock().unwrap(),
+            era,
+            &found,
+            Instant::now(),
+        )
+    };
+    assert!(answer(0));
+    assert!(probes.record_login("claude", 0, true));
+    assert!(!answer(0));
+    assert_eq!(signed_in_lately(probes, "codex"), Some(true));
+    for machine in [false, true] {
+        assert!(answer(1));
+        let rows = engines(&a, machine).await;
+        assert!(rows[0]["signed_in"].is_null() && rows[0]["account"].is_null());
+        assert_eq!(rows[0]["login_unconfirmed"], true);
+        assert_eq!(rows[1]["signed_in"], true);
+        assert_eq!(signed_in_lately(probes, "claude"), None);
+    }
+    probes.finish_setup("claude", false);
+    assert!(probes.login_unconfirmed("claude"));
+    probes.finish_setup("claude", true);
+    assert!(!probes.record_login("claude", 0, true));
+    assert!(answer(3));
+    let rows = engines(&a, false).await;
+    assert_eq!(rows[0]["signed_in"], true);
+    assert!(rows[0]["login_unconfirmed"].is_null());
+}
+
 #[test]
 fn the_page_shows_the_last_answers_and_asks_again_only_when_due() {
     let start = Instant::now();
     let mut heard = Heard {
         era: 3,
-        at: None,
-        found: BTreeMap::new(),
-        models: BTreeMap::new(),
+        ..Default::default()
     };
     let ids = vec!["claude".to_owned(), "codex".to_owned()];
     // Nothing heard yet: the first listing waits for the CLIs.
@@ -1172,9 +1220,7 @@ fn the_page_shows_the_last_answers_and_asks_again_only_when_due() {
 async fn a_model_lookup_discarded_by_sign_in_cannot_populate_the_new_cache() {
     let cache = Mutex::new(Heard {
         era: 0,
-        at: None,
-        found: BTreeMap::new(),
-        models: BTreeMap::new(),
+        ..Default::default()
     });
     let old = remembered_in(&cache, "claude", async {
         cache.lock().unwrap().era += 1;

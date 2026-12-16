@@ -142,6 +142,8 @@ The direct runners ask for a revised approach after three identical observations
 
 ## Checking task outcomes
 
+If a CLI cannot authenticate during a turn, open the provider settings from that turn to check the computer that ran it. A local account or model list can still appear after a rejected request. Genmubot keeps that login unconfirmed until a new authorization completes or the CLI successfully runs a turn. It leaves other computers and API vendors unchanged.
+
 Expand a tool in developer mode to see its duration and the associated model request, when available. The existing `GET /api/bots/{id}/turns/{task}/steps` response includes `plan`, `steps` and `model_calls`. A step's `model_call_id` refers to one request, even when it launched multiple tools. Sum estimates over requests once. Retries count additional transport attempts within that request. The usage report remains authoritative for recorded totals. Older events and external CLIs may lack timing, pricing or usage.
 
 Run the real engine and workspace tools against repeatable local model responses and a simulated delivery service. No model account is required.
