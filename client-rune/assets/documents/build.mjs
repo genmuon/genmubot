@@ -1,4 +1,4 @@
-// npm run build:documents: writes viewer.js, pdf.js and pdf.cmaps.json beside this file.
+// npm run build:documents: writes viewer.js, viewer_enhanced.js, code_preview.js, pdf.js and pdf.cmaps.json beside this file.
 import { build } from "esbuild";
 import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -26,17 +26,24 @@ const decoders = {
   },
 };
 
-const bundle = (name, plugins = []) =>
+const bundle = (name, plugins = [], mangleIdentifiers = true) =>
   build({
     entryPoints: [path.join(here, `${name}.ts`)],
     outfile: path.join(here, `${name}.js`),
     bundle: true,
-    minify: true,
+    minifyWhitespace: true,
+    minifySyntax: true,
+    minifyIdentifiers: mangleIdentifiers,
     format: "iife",
     target: "es2022",
     plugins,
   });
-await Promise.all([bundle("viewer"), bundle("pdf", [decoders])]);
+await Promise.all([
+  bundle("viewer"),
+  bundle("viewer_enhanced"),
+  bundle("code_preview", [], false),
+  bundle("pdf", [decoders]),
+]);
 
 const cmaps = path.join(pdfjs, "cmaps");
 writeFileSync(

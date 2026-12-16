@@ -26,6 +26,7 @@ const MAX_DIR_DEPTH: usize = 64;
 const DIR_SIZE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_SIZE_CACHE: usize = 256;
 pub const ROUTE: &str = "/api/backups";
+pub(crate) const WORK_ELSEWHERE: &str = "computer-folders";
 
 static BACKUP_LOCK: Mutex<()> = Mutex::new(());
 type DirSizeCache = HashMap<PathBuf, (Option<SystemTime>, u64)>;
@@ -221,7 +222,7 @@ fn take_locked(
         // The Bots' folders on the owner's other desktops, as last fetched (work computers): in
         // the daily backup, to a primary taking this one's place, and kept before a move replaces
         // them.
-        let elsewhere = crate::hooks::WORK_ELSEWHERE;
+        let elsewhere = WORK_ELSEWHERE;
         if matches!(scope, Scope::BeforeMove) && data.join(elsewhere).exists() {
             copy_tree(&data.join(elsewhere), &partial.join(elsewhere))?;
         }
@@ -470,7 +471,7 @@ pub fn put_back(
             restore_space()?;
             restore_into(copy, data, space, workspaces, None)?;
             // It had none of its own: the incoming ones go.
-            if !copy.join(crate::hooks::WORK_ELSEWHERE).exists() {
+            if !copy.join(WORK_ELSEWHERE).exists() {
                 remove_elsewhere(data)?;
             }
         }
@@ -502,7 +503,7 @@ pub fn put_back(
 }
 
 fn remove_elsewhere(data: &Path) -> Result<(), Box<dyn Error>> {
-    match fs::remove_dir_all(data.join(crate::hooks::WORK_ELSEWHERE)) {
+    match fs::remove_dir_all(data.join(WORK_ELSEWHERE)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
         _ => Ok(()),
     }
@@ -628,9 +629,9 @@ fn restore_into(
         _ => {}
     }
     copy_tree(&from.join(WORKSPACES), workspaces)?;
-    let elsewhere = from.join(crate::hooks::WORK_ELSEWHERE);
+    let elsewhere = from.join(WORK_ELSEWHERE);
     if elsewhere.exists() {
-        let here = data.join(crate::hooks::WORK_ELSEWHERE);
+        let here = data.join(WORK_ELSEWHERE);
         match fs::remove_dir_all(&here) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
             _ => {}

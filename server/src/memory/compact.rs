@@ -47,7 +47,7 @@ impl Compact {
             return Err(bad("找不到这个 Bot"));
         }
         if a.hooks.execution().returning(a, c, bot)? {
-            return Err(conflict(hooks::WORK_COPYING));
+            return Err(conflict(bot_workbench::WORK_COPYING));
         }
         let (path, current) = if self.shared {
             (None, shared_text(c)?)

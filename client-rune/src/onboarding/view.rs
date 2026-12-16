@@ -1,0 +1,2385 @@
+use super::protocol::{Call, Request};
+use super::providers;
+use super::state::{
+    BotStage, NAMES, Onboarding, PRIVACY_URL, Phase, TERMS_URL, auth_url, color, connected_cli,
+    random_index, valid_code, valid_email,
+};
+use crate::model::State;
+use crate::theme::FocusHalo as _;
+use crate::theme::tr;
+use crate::view::checkbox::Checkbox;
+use crate::view::quota::PHONE;
+use crate::view::steps;
+use rune::{Color, El, TextEdit, col, el, icon, row, text};
+use rune_kit::{ButtonVariant, ControlSize, Kit, TextInput};
+use serde_json::{Value, json};
+
+pub fn consent_checkbox(
+    k: &Kit,
+    key: &str,
+    accepted: bool,
+    hide_label: bool,
+    on_toggle: impl Fn(&mut State) + 'static,
+) -> El {
+    let mut box_el = Checkbox::new(accepted)
+        .label(tr("我同意使用条款和隐私政策"))
+        .on_toggle(on_toggle);
+    if hide_label {
+        box_el = box_el.hide_label();
+    }
+    box_el.build(k).key(key)
+}
+
+/// Expandable policy disclosures shared by GenmuID onboarding and account sign-in.
+pub fn policy_disclosures<'a>(
+    k: &Kit,
+    prefix: &'static str,
+    policies: impl IntoIterator<Item = (&'a str, &'a str)>,
+    is_open: impl Fn(usize, &str) -> bool,
+    on_toggle: impl Fn(&mut State, usize, String) + Copy + 'static,
+) -> Vec<El> {
+    let mut out = Vec::new();
+    for (index, (title, body)) in policies.into_iter().enumerate() {
+        let key = format!("{prefix}-{index}");
+        let open = is_open(index, &key);
+        let toggle_key = key.clone();
+        out.push(
+            crate::view::quiet_disclosure(k, key, title.to_owned(), open)
+                .on_press(move |s: &mut State| on_toggle(s, index, toggle_key.clone())),
+        );
+        if open {
+            out.push(
+                text(body.to_owned())
+                    .font(crate::theme::font(k, 12.0, 400.0))
+                    .color(k.c.text_muted)
+                    .wrap_anywhere()
+                    .selectable(true),
+            );
+        }
+    }
+    out
+}
+
+/// A bundled picture, kept alive in the artwork cache: the image cache holds handles weakly,
+/// so one rebuilt every frame decodes again and blinks out for that frame.
+pub(super) fn picture(s: &State, key: &str, bytes: &'static [u8], size: f32) -> El {
+    let picture = el().size(size, size).a11y_hidden();
+    let Some(cache) = &s.images else {
+        return picture;
+    };
+    let mut kept = s.artwork.borrow_mut();
+    let pixels = kept
+        .entry(key.into())
+        .or_insert_with(|| cache.load(bytes))
+        .pixels();
+    picture.pixels_fit(pixels, rune::SurfaceFit::Fit)
+}
+
+/// A phone's notch, home indicator and keyboard, in points: top, right, bottom, left.
+pub(super) fn safe_area() -> [f32; 4] {
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    return crate::hooks::default_hooks().mobile().insets();
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    [0.0; 4]
+}
+
+impl Onboarding {
+    pub(crate) fn setup_index(&self) -> Option<u8> {
+        if self.quiet {
+            return None;
+        }
+        match self.phase {
+            Phase::Servers => Some(1),
+            Phase::Models => Some(2),
+            Phase::Look => Some(3),
+            Phase::Bot => Some(4),
+            _ => None,
+        }
+    }
+
+    pub(super) fn setup_steps(&self) -> Vec<Phase> {
+        let mut path = Vec::with_capacity(5);
+        if !self.local_only {
+            path.push(Phase::Login);
+        }
+        if self.phase == Phase::Servers || self.showed_servers && !self.local_only {
+            path.push(Phase::Servers);
+        }
+        let joining = self.phase == Phase::Servers && self.primary.is_some();
+        if self.phase == Phase::Models || !self.skipped_models && !joining {
+            path.push(Phase::Models);
+        }
+        if self.phase != Phase::Servers {
+            if self.customize || self.phase == Phase::Look {
+                path.push(Phase::Look);
+            }
+            if self.customize || self.phase == Phase::Bot || self.needs_file_consent() {
+                path.push(Phase::Bot);
+            }
+        }
+        path
+    }
+
+    pub(super) fn step_avatar(&self) -> Value {
+        if self.phase == Phase::Bot {
+            self.look.preview("🤖")
+        } else {
+            crate::view::bot_avatar::Look::from_bot(&self.main).preview("🤖")
+        }
+    }
+}
+
+pub(super) fn setup_counter(k: &Kit, path: &[Phase], done: usize) -> El {
+    use crate::view::{icons, panels::icons as panel};
+    let slots = path.iter().enumerate().map(|(i, phase)| {
+        if i > done {
+            return steps::dot(k, false);
+        }
+        let (id, glyph) = match phase {
+            Phase::Servers => ("server", &panel::SERVER),
+            Phase::Models => ("models", &panel::BOXES),
+            Phase::Look => ("look", &panel::PALETTE),
+            Phase::Bot => ("bot", &panel::BOT),
+            _ => ("login", &icons::USER),
+        };
+        // The active dot becomes the completed icon within the same progress strip.
+        if i == done {
+            steps::dot(k, true)
+                .key(format!("setup-{id}-active"))
+                .matched(format!("setup-{id}"))
+        } else {
+            steps::token(
+                k,
+                (i + 1 == done).then(|| format!("setup-{id}")),
+                glyph,
+                true,
+                true,
+            )
+        }
+    });
+    steps::counter(k, done, path.len(), slots)
+        .key("setup-progress")
+        .role("progressbar")
+        .range_value(done as f64, 0.0, path.len() as f64)
+        .label(format!("{done}/{}", path.len()))
+}
+
+pub(super) fn header(s: &State, k: &Kit, heading: El) -> El {
+    let o = &s.onboarding;
+    let path = o.setup_steps();
+    let done = path.iter().position(|phase| *phase == o.phase).unwrap_or(0);
+    let editable = o.phase == Phase::Bot && o.stage == BotStage::Details;
+    let mut avatar = o.step_avatar();
+    if editable {
+        avatar["name"] = json!(o.bot_name.text);
+    }
+    let face = crate::art::picker_avatar(s, &avatar, 36.0, k.dark, false);
+    let face = if editable {
+        let button = el()
+            .key("onboarding-avatar")
+            .role("button")
+            .label(tr("换个头像"))
+            .size(48.0, 48.0)
+            .center()
+            .radius(crate::theme::radius::PILL)
+            .focusable(!o.busy)
+            .disabled(o.busy)
+            .focus_halo(k, crate::theme::radius::PILL)
+            .press_on_return()
+            .on_press(|s: &mut State| s.onboarding.look.begin_edit())
+            .child(face);
+        if o.busy {
+            button
+        } else {
+            button.hover(crate::theme::hover_fill(k))
+        }
+    } else {
+        face.opacity(0.55 + 0.45 * done as f32 / path.len() as f32)
+    };
+    row()
+        .key("setup-header")
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .child(steps::face(k, face, 48.0, done, path.len()).key("setup-avatar"))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(4.0)
+                .child(heading)
+                .child(setup_counter(k, &path, done).self_start()),
+        )
+}
+
+pub(crate) fn completion(s: &State, k: &Kit) -> Option<El> {
+    let result = s.onboarding.completed.as_ref()?;
+    let done = result.progress.len();
+    let avatar = crate::art::picker_avatar(s, &result.avatar, 32.0, k.dark, true);
+    Some(
+        row()
+            .key("setup-completed")
+            .role("status")
+            .label(tr("已完成"))
+            .gap(12.0)
+            .center_y()
+            .py(8.0)
+            .px(14.0)
+            .radius(crate::theme::radius::PILL)
+            .fill(k.c.bg_base)
+            .border(1.0, crate::theme::separator(k))
+            .child(steps::face(k, avatar, 42.0, done, done))
+            .child(setup_counter(k, &result.progress, done)),
+    )
+}
+
+pub(super) fn title(k: &Kit, value: &str) -> El {
+    text(value.to_owned())
+        .font(crate::theme::font(k, 20.0, 600.0).lh(crate::theme::line(k, 26.0)))
+        .color(k.c.text_base)
+        .role("heading")
+        .wrap_anywhere()
+}
+
+/// The ring round the account's mark while the browser has the owner, and the disc inside it.
+pub(super) const WAIT_RING: f32 = 64.0;
+pub(super) const WAIT_DISC: f32 = 48.0;
+
+pub(super) fn label(k: &Kit, value: &str) -> El {
+    text(value.to_owned())
+        .font(crate::theme::font(k, 13.0, 400.0).lh(20.0))
+        .color(k.c.text_muted)
+        .wrap_anywhere()
+}
+
+pub(super) const CARD_MARGIN: f32 = 16.0;
+pub(super) const CARD_PADDING: f32 = 28.0;
+pub(super) const INPUT_INSET: f32 = 12.0;
+
+/// The Genmu Account Centre field: a 48pt white well with a hairline edge that turns ink
+/// while focused (auth.css `.auth-web .auth-field input`).
+pub(super) fn input(
+    k: &Kit,
+    key: &str,
+    label: &str,
+    value: &TextEdit,
+    edit: fn(&mut Onboarding) -> &mut TextEdit,
+    // Enter does what the step's main button does, while that button can be pressed.
+    submit: Option<fn(&mut State)>,
+) -> El {
+    input_with(k, key, label, value, edit, std::convert::identity, submit)
+}
+
+pub(super) fn input_with(
+    k: &Kit,
+    key: &str,
+    label: &str,
+    value: &TextEdit,
+    edit: fn(&mut Onboarding) -> &mut TextEdit,
+    configure: impl FnOnce(TextInput) -> TextInput,
+    submit: Option<fn(&mut State)>,
+) -> El {
+    let edge = if value.focused {
+        (2.0, k.c.text_base)
+    } else {
+        (1.0, k.c.text_base.alpha(0.16))
+    };
+    let field = TextInput::new(value)
+        .label(label)
+        .placeholder(label)
+        .width(None)
+        .height(46.0)
+        .text_style(crate::theme::font(k, 15.0, 400.0).lh(crate::theme::line(k, 22.0)))
+        .on_edit(move |s: &mut State| edit(&mut s.onboarding))
+        .on_submit(move |s: &mut State, _| {
+            if let Some(submit) = submit {
+                submit(s);
+            }
+        })
+        .plain();
+    el().key(key)
+        .w_full()
+        .h(48.0)
+        .radius(crate::theme::radius::MD)
+        .pl(INPUT_INSET)
+        .center_y()
+        .fill(if k.dark {
+            crate::theme::tint(k)
+        } else {
+            Color::WHITE
+        })
+        .border(edge.0, edge.1)
+        .child(configure(field).build(k).w_full())
+}
+
+/// Keep the address recognizable on narrow screens without changing the delivery target.
+pub(super) fn code_hint(recipient: &str, style: rune::TextStyle, width: f32) -> String {
+    use genmubot_client_core::i18n::t;
+    let prefix = t("验证码已发送到 {0}", &[""]);
+    let remaining = width - rune::text::measure(&prefix, &[], style, None).0;
+    let fit = rune::text::fit_middle(recipient, style, remaining, &rune::MiddleTruncate::DEFAULT);
+    t("验证码已发送到 {0}", &[&fit.format(recipient, "…")])
+}
+
+pub(super) fn styled_button(
+    k: &Kit,
+    key: &str,
+    label: &str,
+    disabled: bool,
+    variant: ButtonVariant,
+    press: impl Fn(&mut State) + 'static,
+) -> El {
+    crate::theme::Button::new(label)
+        .variant(variant)
+        .control_size(ControlSize::Large)
+        .disabled(disabled)
+        .on_press(press)
+        .build(k)
+        .key(key)
+}
+
+/// `input`'s Enter: the step's main action, only while its button could be pressed.
+pub(super) fn when(ready: bool, submit: fn(&mut State)) -> Option<fn(&mut State)> {
+    ready.then_some(submit)
+}
+
+pub(super) fn sub_heading(k: &Kit, value: impl rune::el::IntoTextStr) -> El {
+    text(value)
+        .font(crate::theme::font(k, 16.0, 600.0).lh(22.0))
+        .color(k.c.text_base)
+        .role("heading")
+}
+
+/// The step's main action: the app's own Submit key, full width.
+pub(super) fn primary(
+    k: &Kit,
+    key: &str,
+    label: &str,
+    disabled: bool,
+    press: impl Fn(&mut State) + 'static,
+) -> El {
+    styled_button(k, key, label, disabled, ButtonVariant::Submit, press)
+        .w_full()
+        .h(48.0)
+        .radius(crate::theme::radius::PILL)
+}
+
+pub(super) fn pill_button(
+    k: &Kit,
+    key: &str,
+    label: &str,
+    disabled: bool,
+    press: impl Fn(&mut State) + 'static,
+) -> El {
+    styled_button(k, key, label, disabled, ButtonVariant::Neutral, press)
+        .w_full()
+        .h(48.0)
+        .radius(crate::theme::radius::PILL)
+}
+
+/// "Hello" in each of [`LANGUAGES`](genmubot_client_core::i18n::LANGUAGES), said by the page
+/// in the language picked.
+pub(super) fn hello(code: &str) -> &'static str {
+    match code {
+        "id" => "Halo",
+        "de" | "nl" => "Hallo",
+        "es" => "Hola",
+        "fr" => "Bonjour",
+        "it" => "Ciao",
+        "pl" => "Cześć",
+        "pt" => "Olá",
+        "tr" => "Merhaba",
+        "ru" => "Привет",
+        "ja" => "こんにちは",
+        "zh" | "zh-Hant" => "你好",
+        "ko" => "안녕하세요",
+        _ => "Hello",
+    }
+}
+
+/// The first run's first card: every language by its own name. A pick switches the page at
+/// once, so it greets and reads in the language chosen before Continue leads to sign-in.
+pub(super) const LANGUAGE_SELECT: &str = "onboarding-language";
+
+/// A greeting, language and colour choices, then Continue.
+/// The open list goes into `layer`, over the page.
+pub(super) fn language_card(s: &State, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
+    use genmubot_client_core::i18n::{LANGUAGES, current};
+    let now = current();
+    let names: Vec<String> = LANGUAGES
+        .iter()
+        .map(|(_, name)| (*name).to_owned())
+        .collect();
+    let current_idx = LANGUAGES.iter().position(|(code, _)| *code == now);
+    let shown = current_idx.map_or("", |i| LANGUAGES[i].1);
+    let open = crate::view::select_open(s, LANGUAGE_SELECT);
+    if open {
+        let min_width = rune::memo::layout("onboarding-language-trigger")
+            .map_or(280.0, |[_, _, width, _]| width);
+        layer.extend(crate::view::select_menu(
+            s,
+            k,
+            LANGUAGE_SELECT,
+            &tr("选择你的语言"),
+            &names,
+            current_idx,
+            min_width,
+            |s, index, _| {
+                if let Some((code, _)) = LANGUAGES.get(index) {
+                    s.dispatch(crate::model::Action::SetLanguage((*code).to_owned()));
+                }
+            },
+        ));
+    }
+    let button_label = tr("按键颜色");
+    let label_font = crate::theme::font(k, 15.0, 500.0);
+    let swatches = crate::view::tabs::swatch_strip_width(crate::theme::FLOW_PALETTES.len());
+    // Two insets, the palette icon and two gaps share the row with the label.
+    let label_space = width - 2.0 * 12.0 - 16.0 - 2.0 * 8.0 - swatches;
+    let button_label = if rune::text::measure(&button_label, &[], label_font, None)
+        .0
+        .ceil()
+        > label_space
+    {
+        tr("颜色")
+    } else {
+        button_label
+    };
+    let field = row()
+        .key("onboarding-language-trigger")
+        .role("combobox")
+        .label(tr("选择你的语言"))
+        .a11y_value(shown)
+        .expanded(open)
+        .focusable(true)
+        .focus_halo(k, crate::theme::radius::MD)
+        .w_full()
+        .h(44.0)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .radius(crate::theme::radius::MD)
+        // Open, it keeps its hover fill: the list takes the pointer the moment it is pressed.
+        .fill(if open {
+            crate::theme::hover_fill(k)
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(crate::theme::hover_fill(k))
+        .child(icon(&crate::view::icons::GLOBE, 16.0).color(k.c.text_muted))
+        .child(
+            text(shown)
+                .font(crate::theme::font(k, 15.0, 500.0))
+                .color(k.c.text_base)
+                .grow(1.0)
+                .min_w(0.0)
+                .max_lines(1),
+        )
+        .child(
+            icon(
+                if open {
+                    k.glyph.chevron_up
+                } else {
+                    k.glyph.chevron_down
+                },
+                16.0,
+            )
+            .color(k.c.text_muted),
+        )
+        .on_press(|s: &mut State| crate::view::toggle_select(s, LANGUAGE_SELECT));
+    col()
+        .w_full()
+        .gap(16.0)
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .center()
+                .pb(8.0)
+                .child(
+                    // Keyed by language, so each pick says hello anew.
+                    text(hello(now))
+                        .key(format!("onboarding-hello-{now}"))
+                        .font(crate::theme::font(k, 32.0, 700.0))
+                        .color(k.c.text_base)
+                        .role("heading")
+                        .transition(
+                            rune::Transition::offset(0.0, 8.0)
+                                .combined(rune::Transition::opacity()),
+                        ),
+                )
+                .child(
+                    text(tr("选择你的语言"))
+                        .font(crate::theme::font(k, 14.0, 400.0))
+                        .color(k.c.text_muted),
+                ),
+        )
+        .child(
+            crate::theme::card(k)
+                .child(field)
+                .child(crate::theme::hairline(k))
+                .child(
+                    row()
+                        .w_full()
+                        .min_h(44.0)
+                        .px(12.0)
+                        .py(6.0)
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            icon(&crate::view::panels::icons::PALETTE, 16.0).color(k.c.text_muted),
+                        )
+                        .child(
+                            text(button_label)
+                                .key("onboarding-palette-label")
+                                .font(label_font)
+                                .color(k.c.text_base)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .max_lines(1),
+                        )
+                        .child(crate::view::panels::appearance::palette_bar(s, k, false)),
+                ),
+        )
+        .child(primary(
+            k,
+            "onboarding-language-continue",
+            &tr("继续"),
+            false,
+            move |s| {
+                // Accepting the displayed system language never fires a menu selection.
+                s.language = now.into();
+                s.onboarding.language_chosen();
+            },
+        ))
+}
+
+/// "GENMU ID" as the Account Centre signs its card: heavy type, an aurora highlighter
+/// under "ID", the letters rising in one after another (AuthSignature.tsx).
+pub(super) fn wordmark(k: &Kit) -> El {
+    let style = crate::theme::font(k, 44.0, 900.0).lh(48.0).tracking(-2.0);
+    let letter = |index: usize, value: &str| {
+        text(value.to_owned())
+            .font(style)
+            .color(k.c.text_base)
+            .transition(rune::Transition::offset(0.0, 10.0).combined(rune::Transition::opacity()))
+            .enter_delay(index as f32 * 0.04)
+    };
+    // The highlighter is the "ID" box's own background, so it always sits under the letters.
+    let band = color("#b5a5ef").alpha(0.8);
+    let clear = band.alpha(0.0);
+    let id = letter(5, "ID")
+        .px(2.0)
+        .radius(crate::theme::radius::XS)
+        .linear_gradient(
+            0.0,
+            [
+                (0.0, clear),
+                (0.12, clear),
+                (0.12, band),
+                (0.46, band),
+                (0.46, clear),
+                (1.0, clear),
+            ],
+        );
+    row()
+        .w_full()
+        .center()
+        .pb(24.0)
+        .role("heading")
+        .label(tr("登录 GenmuID"))
+        .children(
+            "GENMU"
+                .chars()
+                .enumerate()
+                .map(|(i, c)| letter(i, &c.to_string()).a11y_hidden()),
+        )
+        .child(id.ml(10.0).a11y_hidden())
+}
+
+pub(super) fn button(
+    k: &Kit,
+    key: &str,
+    label: &str,
+    disabled: bool,
+    press: impl Fn(&mut State) + 'static,
+) -> El {
+    styled_button(k, key, label, disabled, ButtonVariant::GhostMuted, press)
+}
+
+pub(super) fn external(k: &Kit, key: &str, title: &str, url: String) -> El {
+    text(title.to_owned())
+        .font(crate::theme::font(k, 12.0, 600.0))
+        .color(k.c.text_base)
+        .key(key)
+        .role("link")
+        .label(title)
+        .focusable(true)
+        .focus_ring(1.5, 1.0, k.c.border_focus)
+        .on_press(move |s: &mut State| s.dispatch(crate::model::Action::OpenUrl(url.clone())))
+}
+
+pub(super) fn actions(children: impl IntoIterator<Item = El>) -> El {
+    row()
+        .w_full()
+        .gap(4.0)
+        .center()
+        .flex_wrap()
+        .children(children)
+}
+
+/// The "or" between the email form and the account buttons.
+pub(super) fn or_line(k: &Kit) -> El {
+    let line = || el().h(1.0).grow(1.0).fill(crate::theme::separator(k));
+    row()
+        .w_full()
+        .gap(10.0)
+        .center_y()
+        .child(line())
+        .child(label(k, &tr("或")))
+        .child(line())
+        .a11y_hidden()
+}
+
+pub(super) fn provider_button(
+    s: &State,
+    k: &Kit,
+    provider: &'static str,
+    name: &'static str,
+    busy: bool,
+) -> El {
+    let logo = providers::logo(s, provider);
+    let title = genmubot_client_core::i18n::t("使用 {0} 继续", &[name]);
+    // Account Centre `.auth-method`: a white pill, the mark and the name, ink on white in
+    // both themes so the Google and Apple marks keep their own colours.
+    let ink = color("#17171c");
+    crate::theme::Button::new(&title)
+        .variant(ButtonVariant::Neutral)
+        .control_size(ControlSize::Large)
+        .disabled(busy)
+        .label_with(move |style, _| {
+            row()
+                .gap(8.0)
+                .center()
+                .child(logo)
+                .child(text(name).font(style).color(ink))
+        })
+        .on_press(move |s: &mut State| {
+            let locale = genmubot_client_core::i18n::current().to_owned();
+            if s.onboarding.terms {
+                s.onboarding.browser_via = Some(provider);
+                s.onboarding.call(Call::BrowserStart { provider, locale });
+            } else {
+                s.onboarding.error = Some(tr("请先同意用户协议和隐私政策。"));
+            }
+        })
+        .build(k)
+        .key(format!("onboarding-{provider}"))
+        .w(0.0)
+        .grow(1.0)
+        .h(48.0)
+        .radius(crate::theme::radius::PILL)
+        .fill(Color::WHITE)
+        .border(1.0, ink.alpha(0.16))
+}
+
+/// One consent checkbox beside the policy links; the privacy policy covers error reports, which
+/// can be turned off in general settings.
+pub(super) fn terms(k: &Kit, accepted: bool) -> El {
+    let words = |value: &str| {
+        text(value.to_owned())
+            .font(crate::theme::font(k, 12.0, 400.0))
+            .color(k.c.text_muted)
+    };
+    // Each language places the two links itself (Japanese puts both before the verb):
+    // splitting at the braces leaves text at even places and the blank's number at odd ones.
+    let link = |key, title: String, url: &str| external(k, key, &title, url.into());
+    let line = tr("我同意{0}和{1}");
+    let pieces = line.split(['{', '}']).enumerate().filter_map(|(i, piece)| {
+        Some(match (i % 2, piece.trim()) {
+            (0, "") => return None,
+            (0, piece) => words(piece),
+            (_, "0") => link("onboarding-terms-link", tr("用户协议"), TERMS_URL),
+            _ => link("onboarding-privacy-link", tr("隐私政策"), PRIVACY_URL),
+        })
+    });
+    row()
+        .w_full()
+        .min_h(32.0)
+        .gaps(2.0, 4.0)
+        .flex_wrap()
+        .center()
+        .child(consent_checkbox(
+            k,
+            "onboarding-terms",
+            accepted,
+            true,
+            |s| s.onboarding.terms = !s.onboarding.terms,
+        ))
+        .children(pieces)
+}
+
+/// One place to work in: its mark, name and state, opened with a press.
+pub(super) fn choice(
+    k: &Kit,
+    key: &str,
+    mark: &'static rune::Icon,
+    name: String,
+    state: Option<(Color, String)>,
+    disabled: bool,
+    press: impl Fn(&mut State) + 'static,
+) -> El {
+    choice_card(k, key, mark, name, state, None, disabled, press)
+}
+
+/// [`choice`] with a line under its name.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn choice_card(
+    k: &Kit,
+    key: &str,
+    mark: &'static rune::Icon,
+    name: String,
+    state: Option<(Color, String)>,
+    below: Option<String>,
+    disabled: bool,
+    press: impl Fn(&mut State) + 'static,
+) -> El {
+    let label = match (&state, &below) {
+        (Some((_, state)), _) => format!("{name} · {state}"),
+        (None, Some(below)) => format!("{name} · {below}"),
+        (None, None) => name.clone(),
+    };
+    let (ink, muted, accent) = (k.c.text_base, k.c.text_muted, k.c.text_accent);
+    let wash = k.c.bg_accent.alpha(0.16);
+    let title = crate::theme::font(k, 15.0, 600.0);
+    let note = crate::theme::font(k, 12.0, 500.0);
+    crate::theme::Button::new(label)
+        .variant(ButtonVariant::GhostMuted)
+        .control_size(ControlSize::Large)
+        .disabled(disabled)
+        .label_with(move |_, _| {
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(12.0)
+                .center_y()
+                .child(
+                    el().size(36.0, 36.0)
+                        .radius(crate::theme::radius::MD)
+                        .fill(wash)
+                        .center()
+                        .child(icon(mark, 20.0).color(accent))
+                        .a11y_hidden(),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(name)
+                                .font(title)
+                                .color(ink)
+                                .min_w(0.0)
+                                .max_lines(1)
+                                .truncate(),
+                        )
+                        .children(below.map(|below| {
+                            // Two lines at most, the second ending in "…" if it still overflows.
+                            text(below).font(note).color(muted).max_lines(2).min_w(0.0)
+                        })),
+                )
+                .children(state.map(|(color, state)| text(state).font(note).color(color)))
+                .child(icon(&crate::view::icons::CHEVRON_RIGHT, 16.0).color(muted))
+        })
+        .on_press(press)
+        .build(k)
+        .key(key)
+        .w_full()
+        .min_h(60.0)
+        .px(12.0)
+        // A two-line note under the name still clears the edges.
+        .py(6.0)
+        .radius(crate::theme::radius::LG)
+}
+
+/// Compact expandable quick API Key entry for the models step (zero-CLI path).
+pub(super) fn vendor_quick_entry(k: &Kit, o: &Onboarding, busy: bool) -> Option<El> {
+    if o.presets.is_empty() {
+        return None;
+    }
+    let toggle = crate::view::quiet_disclosure(
+        k,
+        "onboarding-vendor-toggle",
+        tr("或直接使用 API Key（无需安装 CLI）"),
+        o.vendor_open,
+    )
+    .on_press(|s: &mut State| {
+        if !s.onboarding.busy {
+            s.onboarding.toggle_vendor_entry();
+        }
+    });
+    let mut section = col()
+        .w_full()
+        .gap(10.0)
+        .child(row().w_full().center().child(toggle));
+    if !o.vendor_open {
+        return Some(section);
+    }
+    let active_id = o
+        .selected_preset()
+        .and_then(|preset| preset["id"].as_str())
+        .unwrap_or("");
+    let mut chips = row()
+        .w_full()
+        .gap(6.0)
+        .flex_wrap()
+        .role("radiogroup")
+        .label(tr("API Key"));
+    for preset in &o.presets {
+        let Some(id) = preset["id"].as_str() else {
+            continue;
+        };
+        let name = preset["name"].as_str().unwrap_or(id).to_owned();
+        let selected = id == active_id;
+        let pick_id = id.to_owned();
+        let chip = row()
+            .key(format!("onboarding-vendor-preset-{id}"))
+            .role("radio")
+            .label(&name)
+            .checked(selected)
+            .focusable(!busy)
+            .focus_halo(k, crate::theme::radius::PILL)
+            .h(28.0)
+            .px(10.0)
+            .center()
+            .radius(crate::theme::radius::PILL)
+            .fill(if selected {
+                k.c.bg_accent.alpha(0.16)
+            } else {
+                k.c.text_base.alpha(0.04)
+            })
+            .border(
+                1.0,
+                if selected {
+                    k.c.bg_accent
+                } else {
+                    k.c.text_base.alpha(0.10)
+                },
+            )
+            .hover(crate::theme::hover_fill(k))
+            .child(
+                text(name)
+                    .font(crate::theme::font(k, 12.0, 500.0))
+                    .color(if selected {
+                        k.c.text_accent
+                    } else {
+                        k.c.text_base
+                    }),
+            )
+            .on_press(move |s: &mut State| {
+                if !s.onboarding.busy {
+                    s.onboarding.pick_vendor_preset(pick_id.clone());
+                }
+            });
+        chips = chips.child(chip);
+    }
+    let key_optional = o
+        .selected_preset()
+        .is_some_and(crate::composition::models::is_key_optional_vendor);
+    let ready = !busy
+        && o.selected_preset().is_some()
+        && (key_optional || !o.vendor_key.text.trim().is_empty());
+    let keys_page = o
+        .selected_preset()
+        .filter(|_| !key_optional)
+        .and_then(|preset| preset["keys_page"].as_str())
+        .filter(|raw| {
+            url::Url::parse(raw).is_ok_and(|url| {
+                url.scheme() == "https" && url.username().is_empty() && url.password().is_none()
+            })
+        })
+        .map(str::to_owned);
+    let mut drawer = col()
+        .key("onboarding-vendor-drawer")
+        .w_full()
+        .gap(4.5)
+        .px(12.0)
+        .py(12.0)
+        .radius(crate::theme::radius::LG)
+        .fill(k.c.text_base.alpha(0.03))
+        .border(1.0, k.c.text_base.alpha(0.08))
+        .child(chips);
+    if key_optional {
+        let guidance = match active_id {
+            "ollama" => {
+                "本地运行 Ollama，无需 API Key；请先在本机启动 Ollama，点击连接即可自动拉取已下载模型。"
+            }
+            "lmstudio" => {
+                "本地运行 LM Studio，无需 API Key；请在 LM Studio 开启本地服务后点击连接。"
+            }
+            _ => "",
+        };
+        if !guidance.is_empty() {
+            drawer = drawer.child(
+                text(tr(guidance))
+                    .key("onboarding-vendor-local-guidance")
+                    .font(crate::theme::font(k, 13.0, 400.0))
+                    .color(k.c.text_muted)
+                    .wrap_anywhere(),
+            );
+        }
+    } else {
+        drawer = drawer.child(crate::theme::hairline(k)).child(input_with(
+            k,
+            "onboarding-vendor-key",
+            &tr("粘贴 API Key"),
+            &o.vendor_key,
+            |o| &mut o.vendor_key,
+            |field| field.on_change(|s: &mut State, _| s.onboarding.vendor_error = None),
+            when(ready, |s| s.onboarding.submit_vendor_key()),
+        ));
+    }
+    if let Some(error) = &o.vendor_error {
+        drawer = drawer.child(
+            text(genmubot_client_core::i18n::t_server(error))
+                .key("onboarding-vendor-error")
+                .font(crate::theme::font(k, 13.0, 400.0))
+                .color(crate::theme::danger(k))
+                .wrap_anywhere(),
+        );
+    }
+    if let Some(url) = keys_page {
+        drawer = drawer.child(row().w_full().child(external(
+            k,
+            "onboarding-vendor-keys-page",
+            &tr("获取 API Key"),
+            url,
+        )));
+    }
+    let save_caption = if key_optional {
+        tr("连接本地模型")
+    } else {
+        tr("保存并开始使用")
+    };
+    drawer = drawer.child(crate::theme::hairline(k)).child(primary(
+        k,
+        "onboarding-vendor-save",
+        &save_caption,
+        !ready,
+        |s| s.onboarding.submit_vendor_key(),
+    ));
+    section = section.child(drawer);
+    Some(section)
+}
+
+/// One provider in the model form: its logo, name and state, ticked like a checkbox.
+pub(super) fn model_row(
+    k: &Kit,
+    item: &Value,
+    platform: &str,
+    selected: bool,
+    busy: bool,
+) -> Option<El> {
+    let id = item["id"].as_str()?.to_owned();
+    let name = if platform == "windows" && id == "opencode" {
+        "OpenCode · DeepSeek V4.1 Flash Free".to_owned()
+    } else {
+        item["name"].as_str().unwrap_or(&id).to_owned()
+    };
+    let state = if item["installed"] != true {
+        tr("未安装")
+    } else if item["signed_in"] != true {
+        tr("需要登录")
+    } else {
+        tr("已连接")
+    };
+    let connected = connected_cli(item);
+    let mut row = row()
+        .key(format!("onboarding-provider-{id}"))
+        .role("checkbox")
+        .label(&name)
+        .checked(selected)
+        .focusable(!busy)
+        .focus_halo(k, crate::theme::radius::MD)
+        .w_full()
+        .min_h(52.0)
+        .px(12.0)
+        .gap(12.0)
+        .radius(crate::theme::radius::MD)
+        .center_y()
+        .hover(crate::theme::hover_fill(k))
+        .child(
+            el().size(32.0, 32.0)
+                .radius(crate::theme::radius::SM)
+                .fill(crate::theme::tint(k))
+                .center()
+                .child(crate::view::panels::provider_mark(&id, k))
+                .a11y_hidden(),
+        )
+        .child(
+            text(name)
+                .font(crate::theme::font(k, 15.0, 600.0))
+                .color(k.c.text_base)
+                .grow(1.0)
+                .min_w(0.0)
+                .max_lines(1)
+                .truncate(),
+        )
+        .child(
+            text(state)
+                .font(crate::theme::font(k, 12.0, 500.0))
+                .color(if connected {
+                    k.c.success.fg
+                } else {
+                    k.c.text_muted
+                }),
+        )
+        .child(
+            el().size(20.0, 20.0)
+                .radius(crate::theme::radius::PILL)
+                .center()
+                .border(if selected { 0.0 } else { 1.5 }, k.c.border_base)
+                .fill(if selected {
+                    k.c.bg_accent
+                } else {
+                    Color::TRANSPARENT
+                })
+                .children(
+                    selected.then(|| icon(&crate::view::icons::CHECK, 14.0).color(k.c.submit_fg)),
+                )
+                .a11y_hidden(),
+        );
+    if selected {
+        row = crate::theme::chosen(k, row);
+    }
+    if !busy {
+        row = row.on_press(move |s: &mut State| s.onboarding.toggle_model(id.clone()));
+    }
+    Some(row)
+}
+
+/// Rises and fades in, `delay` seconds after it mounts; leaves at once, so the shot it
+/// belongs to never overlaps the next one.
+pub(super) fn arrive(element: El, delay: f32) -> El {
+    element
+        .transition(rune::Transition::asymmetric(
+            rune::Transition::offset(0.0, 14.0).combined(rune::Transition::opacity()),
+            rune::Transition::none(),
+        ))
+        .enter_delay(delay)
+}
+
+/// The greeting behind the avatar dialog, then the Main Bot form.
+pub(super) fn bot_view(s: &State, k: &Kit, frame: El, notes: Vec<El>) -> El {
+    let o = &s.onboarding;
+    let busy = o.busy;
+    let save_bot = when(!busy && o.bot_ready(), |s| s.onboarding.save_bot());
+    if o.stage != BotStage::Details {
+        let hello = title(k, &tr("一起设置你的主 Bot 吧！"))
+            .key("onboarding-hello")
+            .focusable(o.stage == BotStage::Hello)
+            .focus_ring(1.5, 1.0, k.c.border_focus)
+            .on_press(|s: &mut State| s.onboarding.stage = BotStage::Look);
+        return col()
+            .w_full()
+            .center()
+            .min_h(320.0)
+            .child(arrive(header(s, k, hello).max_w(300.0), 0.0));
+    }
+    let identity = row()
+        .w_full()
+        .padding(12.0)
+        .gap(8.0)
+        .center_y()
+        .child(el().grow(1.0).min_w(0.0).child(input(
+            k,
+            "onboarding-bot-name",
+            &tr("名字"),
+            &o.bot_name,
+            |o| &mut o.bot_name,
+            save_bot,
+        )))
+        .child(crate::view::icon_button_off(
+            "onboarding-random-name",
+            tr("随机名字"),
+            &crate::view::icons::REFRESH,
+            28.0,
+            k,
+            busy,
+            |s: &mut State| {
+                if let Some(i) = random_index(NAMES.len()) {
+                    s.onboarding.bot_name = TextEdit::new(NAMES[i]);
+                }
+            },
+        ));
+    let developer = crate::theme::Toggle::new(s.developer)
+        .label(tr("开发者模式"))
+        .disabled(busy)
+        .on_toggle(|s: &mut State| s.developer = !s.developer)
+        .build(k)
+        .w_full()
+        .px(12.0)
+        .min_h(46.0)
+        .key("onboarding-developer");
+    let panel = crate::theme::card(k);
+    let panel = if crate::theme::is_solid(k) || crate::theme::is_clay(k) {
+        panel
+    } else {
+        panel
+            .fill(crate::theme::mix_srgb(
+                k.c.bg_base,
+                Color::WHITE,
+                if k.dark { 0.055 } else { 0.92 },
+            ))
+            .border(1.0, crate::theme::separator(k))
+    };
+    let mut form = panel
+        .role("group")
+        .label(tr("主 Bot"))
+        .key("onboarding-bot-form")
+        .child(header(s, k, title(k, &tr("主 Bot"))).padding(12.0))
+        .child(crate::theme::hairline(k))
+        .child(identity)
+        .child(crate::theme::hairline(k))
+        .child(developer);
+    if o.needs_file_consent() {
+        let full_label = if o.local_only {
+            "允许此 Bot 读写这台电脑上的文件"
+        } else {
+            "允许此 Bot 读写主服务器上的所有文件"
+        };
+        let mut consent = col().w_full().gap(4.0).padding(12.0).child(
+            Checkbox::new(o.allow_full)
+                .label(genmubot_client_core::i18n::t(full_label, &[]))
+                .on_toggle(|s: &mut State| s.onboarding.allow_full = !s.onboarding.allow_full)
+                .build(k)
+                .key("onboarding-full"),
+        );
+        // Done stays off until the box is ticked, so say why.
+        if !o.allow_full {
+            consent = consent.child(
+                label(
+                    k,
+                    &tr("在 Windows 上，Bot 需要这项权限才能工作。勾选后才能完成。"),
+                )
+                .key("onboarding-full-hint"),
+            );
+        }
+        form = form.child(crate::theme::hairline(k)).child(consent);
+    }
+    let mut card = col()
+        .w_full()
+        .gap(16.0)
+        .key("onboarding-shot-details")
+        .child(arrive(form, 0.04))
+        .child(arrive(
+            primary(
+                k,
+                "onboarding-open",
+                &tr("完成"),
+                busy || !o.bot_ready(),
+                |s| s.onboarding.save_bot(),
+            ),
+            0.10,
+        ));
+    if o.needs_file_consent() && !o.customize {
+        card = card.child(models_back(k, busy));
+    }
+    frame.child(card).children(notes)
+}
+
+pub(super) fn models_back(k: &Kit, busy: bool) -> El {
+    actions([button(
+        k,
+        "onboarding-appearance-back",
+        &tr("返回模型设置"),
+        busy,
+        back_to_models,
+    )])
+}
+
+pub(super) fn back_to_models(s: &mut State) {
+    crate::view::panels::appearance::close_colour_card(s);
+    let o = &mut s.onboarding;
+    if !o.busy {
+        o.look.cancel_edit();
+        o.phase = Phase::Models;
+        o.skipped_models = false;
+        o.call(Call::Providers);
+    }
+}
+
+pub(super) fn back_to_look(s: &mut State) {
+    let o = &mut s.onboarding;
+    if !o.busy {
+        o.look.cancel_edit();
+        o.look_step();
+    }
+}
+
+pub(super) fn avatar_dialog(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
+    use crate::view::{bot_avatar, panels};
+
+    let o = &s.onboarding;
+    bot_avatar::Dialog {
+        look: &o.look,
+        choices: bot_avatar::Choices::Appearance,
+        disabled: o.busy,
+        edit: |s| &mut s.onboarding.look,
+        use_robot: |_| {},
+        close: |s| {
+            if s.onboarding.stage == BotStage::Look {
+                back_to_look(s);
+            } else {
+                s.onboarding.look.cancel_edit();
+            }
+        },
+        buttons: [
+            panels::action(k, "onboarding-back-look", "返回", o.busy, back_to_look),
+            panels::primary(
+                k,
+                "onboarding-look-done",
+                "继续",
+                o.busy || !o.look.valid(),
+                |s| {
+                    s.onboarding.look.finish_edit();
+                    s.onboarding.stage = BotStage::Details;
+                },
+            ),
+        ],
+        error: s.error.as_deref(),
+    }
+    .build(s, k, view)
+}
+
+/// What to do while the account's primary is offline: the page joins it once it answers.
+pub(super) fn offline_hint(o: &Onboarding) -> Option<String> {
+    if !o.primary_offline() || o.workbenches() {
+        return None;
+    }
+    let name = o
+        .hosts
+        .iter()
+        .find(|host| o.primary.as_deref().is_some_and(|id| host["id"] == id))
+        .and_then(|host| host["name"].as_str())
+        .filter(|name| !name.is_empty() && *name != "Genmubot");
+    Some(match name {
+        Some(name) => genmubot_client_core::i18n::t(
+            "在「{0}」上打开 Genmubot，连上后这里会自动进入。",
+            &[name],
+        ),
+        None => tr("在主服务器那台电脑上打开 Genmubot，连上后这里会自动进入。"),
+    })
+}
+
+pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32)) -> Option<El> {
+    let o = &s.onboarding;
+    if s.snapshot_preview
+        && !s.startup_update
+        && s.fatal.is_none()
+        && s.error.is_none()
+        && (!o.active() || o.is_quiet_startup())
+    {
+        return None;
+    }
+    // Signed in, but the workbench's appearance is still loading: keep the bouncing Bots.
+    let holding = !o.active()
+        && !s.settled
+        && !s.snapshot_preview
+        && s.error.is_none()
+        && crate::controller::settling(s);
+    if !o.active() && !holding {
+        return None;
+    }
+    let dark = k.dark;
+    let [top, right, bottom, left] = safe_area();
+    let window_width = width - left - right;
+    let window_height = height - top - bottom;
+    // Its own asking about an offline primary leaves the page as it is.
+    let busy = o.busy && !o.polling;
+    let heading = match o.phase {
+        Phase::Starting => tr("正在启动…"),
+        Phase::Login => tr("登录 GenmuID"),
+        Phase::Browser => tr("在浏览器中登录"),
+        Phase::Verify => String::new(),
+        Phase::Consent => tr("使用条款与隐私政策"),
+        Phase::Team => tr("团队登录"),
+        Phase::Servers if o.workbenches() => tr("工作台"),
+        Phase::Servers => tr("选择服务器"),
+        Phase::Models => tr("连接模型"),
+        Phase::Look => tr("外观"),
+        Phase::Bot => tr("设置你的主 Bot"),
+        Phase::Inactive => String::new(),
+    };
+    let standard_width = (window_width * 0.34).clamp(400.0, 460.0);
+    let look_width = (window_width * 0.44).clamp(440.0, 540.0);
+    // Leave space for the swatches even on a narrow phone.
+    let padding = if window_width < 360.0 && (o.language_first || o.phase == Phase::Look) {
+        CARD_MARGIN
+    } else {
+        CARD_PADDING
+    };
+    let inner = |width: f32| width.min(window_width - 2.0 * CARD_MARGIN) - 2.0 * padding;
+    let base = || {
+        let card = col()
+            .key("onboarding-card")
+            .w_full()
+            .padding(padding)
+            .gap(12.0);
+        if o.phase == Phase::Look {
+            return crate::theme::surface(card, s, k, 21);
+        }
+        card.radius(crate::theme::radius::XL)
+            .fill(k.c.bg_base)
+            .border(0.5, k.c.border_muted)
+            .shadow(
+                24.0,
+                64.0,
+                Color::BLACK.alpha(if dark { 0.4 } else { 0.14 }),
+            )
+    };
+    // Signing in is the Account Centre's card: its wordmark, no app header.
+    let account = matches!(
+        o.phase,
+        Phase::Starting | Phase::Login | Phase::Browser | Phase::Verify | Phase::Consent
+    );
+    let mut card = if o.phase == Phase::Bot {
+        base()
+    } else if o.phase == Phase::Team {
+        base().child(team_heading(k, &heading, busy))
+    } else if account {
+        // A phone signs in on GenmuSDK's page, which carries the wordmark: one is enough.
+        let card = if PHONE {
+            base()
+        } else {
+            base().child(wordmark(k))
+        };
+        if matches!(o.phase, Phase::Login | Phase::Browser | Phase::Verify) {
+            card
+        } else {
+            // Under the wordmark a full-size heading competes with it.
+            card.child(sub_heading(k, heading.clone()).wrap_anywhere())
+        }
+    } else {
+        let heading = header(s, k, title(k, &heading));
+        let heading = if o.phase == Phase::Servers && !o.server_lookup_failed {
+            heading.child(
+                crate::view::icon_key::icon_key_in(
+                    "onboarding-refresh",
+                    tr("刷新"),
+                    &crate::view::icons::REFRESH,
+                    28.0,
+                    k,
+                    crate::view::icon_key::Look::default().disabled(busy),
+                    |s: &mut State| {
+                        if !s.onboarding.busy {
+                            s.onboarding.call(Call::Hosts);
+                        }
+                    },
+                    |base| base,
+                )
+                .help(tr("刷新")),
+            )
+        } else {
+            heading
+        };
+        base().child(heading)
+    };
+    let back = || {
+        if o.local_only {
+            button(k, "onboarding-skip-models", &tr("跳过"), busy, |s| {
+                s.onboarding.skip_models();
+            })
+        } else {
+            button(
+                k,
+                "onboarding-servers",
+                &tr("返回服务器选择"),
+                busy,
+                |s| s.onboarding.show_servers(),
+            )
+        }
+    };
+    let customize = || {
+        Checkbox::new(o.customize)
+            .label(tr("自定义外观和主 Bot"))
+            .disabled(busy)
+            .on_toggle(|s: &mut State| s.onboarding.customize = !s.onboarding.customize)
+            .build(k)
+            .key("onboarding-customize")
+    };
+    match o.phase {
+        Phase::Starting => {
+            if o.error.is_some() || s.error.is_some() {
+                card = card.child(primary(
+                    k,
+                    "onboarding-retry-session",
+                    &tr("重试"),
+                    busy,
+                    |s| {
+                        if s.onboarding.local_only {
+                            s.onboarding.call(Call::ConnectLocal);
+                        } else {
+                            s.onboarding.queue(Request::Session { restore: true });
+                        }
+                    },
+                ));
+            } else {
+                card = card.child(label(k, &genmubot_client_core::i18n::t_server(&s.status)));
+            }
+        }
+        Phase::Browser => {
+            // The account's mark in a white disc, a ring turning round it while the browser
+            // has the owner; then where they went.
+            let mark = o
+                .browser_via
+                .map_or_else(|| el().a11y_hidden(), |via| providers::logo(s, via));
+            let waiting = el()
+                .size(WAIT_RING, WAIT_RING)
+                .center()
+                .child(crate::view::parts::spinner(k, WAIT_RING).absolute(0.0, 0.0))
+                .child(
+                    el().size(WAIT_DISC, WAIT_DISC)
+                        .center()
+                        .radius(crate::theme::radius::PILL)
+                        .fill(Color::WHITE)
+                        .border(1.0, color("#17171c").alpha(0.12))
+                        .child(mark),
+                );
+            card = card.child(
+                col()
+                    .w_full()
+                    .gap(6.0)
+                    .center()
+                    .child(waiting.mb(10.0))
+                    .child(sub_heading(k, heading.clone()).align(rune::Align::Center)),
+            );
+            if let Some((id, url)) = &o.browser {
+                let (id, url) = (id.clone(), url.clone());
+                card = card.child(
+                    actions([
+                        styled_button(
+                            k,
+                            "onboarding-reopen-browser",
+                            &tr("重新打开"),
+                            false,
+                            ButtonVariant::Neutral,
+                            move |s| s.onboarding.browser_open = Some(url.clone()),
+                        ),
+                        button(
+                            k,
+                            "onboarding-cancel-browser",
+                            &tr("取消"),
+                            busy,
+                            move |s| s.onboarding.call(Call::BrowserCancel(id.clone())),
+                        ),
+                    ])
+                    .pt(8.0),
+                );
+            }
+        }
+        // GenmuSDK's page is open while busy; the button brings it back once it was closed.
+        Phase::Login if PHONE => {
+            if !busy {
+                card = card.child(primary(
+                    k,
+                    "onboarding-auth",
+                    &tr("登录 Genmu 账号"),
+                    false,
+                    |s| s.onboarding.call(Call::Login),
+                ));
+                card = card.child(pill_button(
+                    k,
+                    "onboarding-team",
+                    &tr("团队登录"),
+                    false,
+                    |s| s.onboarding.open_team(None),
+                ));
+            }
+        }
+        Phase::Login => {
+            let invalid = !valid_email(&o.email.text);
+            card = card
+                .child(input(
+                    k,
+                    "onboarding-email",
+                    &tr("邮箱地址"),
+                    &o.email,
+                    |o| &mut o.email,
+                    when(!(busy || invalid), |s| s.onboarding.submit_email()),
+                ))
+                .child(primary(
+                    k,
+                    "onboarding-auth",
+                    &tr("登录 / 注册"),
+                    busy || invalid,
+                    |s| s.onboarding.submit_email(),
+                ))
+                // A sub-account's company agreed to the terms; its page has no tick.
+                .child(pill_button(
+                    k,
+                    "onboarding-team",
+                    &tr("团队登录"),
+                    busy,
+                    |s| s.onboarding.open_team(None),
+                ))
+                .child(or_line(k))
+                .child(
+                    row().w_full().gap(8.0).children(
+                        [("google", "Google"), ("apple", "Apple")]
+                            .into_iter()
+                            .map(|(id, name)| provider_button(s, k, id, name, busy)),
+                    ),
+                )
+                .child(terms(k, o.terms))
+                .child(label(
+                    k,
+                    &tr(
+                        "登录后，同一账号的其他设备可访问这台电脑上的 Bot 和文件。退出登录即断开。",
+                    ),
+                ));
+        }
+        Phase::Team => card = team_page(k, card, o),
+        Phase::Verify => {
+            let valid = valid_code(o.code.text.trim());
+            card = card
+                .child(input_with(
+                    k,
+                    "onboarding-code",
+                    &tr("六位验证码"),
+                    &o.code,
+                    |o| &mut o.code,
+                    |field| {
+                        let Some(recipient) = &o.code_recipient else {
+                            return field;
+                        };
+                        let field = field.description(genmubot_client_core::i18n::t(
+                            "验证码已发送到 {0}",
+                            &[recipient],
+                        ));
+                        if !o.code.text.is_empty() {
+                            return field;
+                        }
+                        let card = standard_width.min(window_width - 2.0 * CARD_MARGIN);
+                        let padding = k
+                            .metrics
+                            .field
+                            .unwrap_or_else(|| rune_kit::FieldMetrics::kit(k))
+                            .padding_x;
+                        let room =
+                            card - 2.0 * CARD_PADDING - INPUT_INSET - padding.max(6.0) - padding;
+                        let hint =
+                            crate::theme::font(k, 13.0, 400.0).lh(crate::theme::line(k, 22.0));
+                        field
+                            .placeholder(code_hint(recipient, hint, room))
+                            .text_style(hint)
+                    },
+                    when(!(busy || !valid), |s| s.onboarding.verify()),
+                ))
+                .child(primary(
+                    k,
+                    "onboarding-auth",
+                    &tr("继续"),
+                    busy || !valid,
+                    |s| s.onboarding.verify(),
+                ))
+                .child(actions([
+                    button(
+                        k,
+                        "onboarding-resend",
+                        &tr("重新发送"),
+                        busy || !o.can_resend(),
+                        |s| s.onboarding.resend_code(),
+                    ),
+                    change_email(k, busy),
+                ]));
+        }
+        Phase::Consent => {
+            let open_index = o.policy_open;
+            card = card
+                .children(policy_disclosures(
+                    k,
+                    "onboarding-policy",
+                    o.policies.iter().map(|(n, b)| (n.as_str(), b.as_str())),
+                    |index, _| open_index == Some(index),
+                    |s, index, _| {
+                        let o = &mut s.onboarding;
+                        o.policy_open = (o.policy_open != Some(index)).then_some(index);
+                    },
+                ))
+                .child(terms(k, o.terms))
+                .child(primary(
+                    k,
+                    "onboarding-auth",
+                    &tr("继续"),
+                    busy || !o.terms || o.consent_attempt.is_none(),
+                    |s| {
+                        if let Some(attempt) = s.onboarding.consent_attempt.clone() {
+                            s.onboarding.call(Call::Consent(attempt));
+                        }
+                    },
+                ))
+                .child(actions([change_email(k, busy)]));
+        }
+        Phase::Servers => 'servers: {
+            use crate::view::panels::{
+                confirm_offline_team_removal, owned_team_rows, owned_team_server_settings,
+            };
+
+            if o.server_lookup_failed {
+                card = card
+                    .child(label(k, &tr("GenmuID 已登录，主服务器连接未完成。")))
+                    .child(actions([
+                        button(k, "onboarding-refresh", &tr("重试"), busy, |s| {
+                            s.onboarding.call(Call::Session)
+                        }),
+                        button(k, "onboarding-signout", &tr("换个账号"), busy, |s| {
+                            s.onboarding.call(Call::SignOut)
+                        }),
+                    ]));
+                break 'servers;
+            }
+
+            if let Some(id) = &o.offline_team_deletion
+                && let Some(team) = o.owned_teams["teams"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|team| team["id"] == id.as_str() && team["deleting"] == true)
+            {
+                let id = id.clone();
+                let name = team["name"].as_str().unwrap_or_default();
+                card = card.child(confirm_offline_team_removal(
+                    s,
+                    k,
+                    name,
+                    |s| s.onboarding.offline_team_deletion = None,
+                    move |s| {
+                        s.onboarding.offline_team_deletion = None;
+                        s.onboarding.call(Call::RetryTeamDeletion {
+                            id: id.clone(),
+                            erase_nas: false,
+                        });
+                    },
+                ));
+                break 'servers;
+            }
+            if let Some(settings) = owned_team_server_settings(s, k, &o.owned_teams, busy, |s| {
+                s.onboarding.call(Call::Hosts);
+            }) {
+                card = card.child(settings);
+                break 'servers;
+            }
+            let mut list = col().w_full().gap(8.0);
+            let presence = |online: bool| {
+                if online {
+                    (k.c.success.fg, tr("在线"))
+                } else {
+                    (k.c.text_muted, tr("离线"))
+                }
+            };
+            list = list.children(
+                o.owned_teams["teams"]
+                    .as_array()
+                    .filter(|teams| !teams.is_empty())
+                    .map(|_| {
+                        owned_team_rows(
+                            k,
+                            &o.owned_teams,
+                            busy,
+                            |s, id| s.onboarding.call(Call::ResumeOwnedTeam(id)),
+                            |s, id, online| {
+                                if online {
+                                    s.onboarding.call(Call::RetryTeamDeletion {
+                                        id,
+                                        erase_nas: true,
+                                    });
+                                } else {
+                                    s.onboarding.offline_team_deletion = Some(id);
+                                }
+                            },
+                        )
+                    }),
+            );
+            for host in &o.hosts {
+                let Some(id) = host["id"].as_str().map(str::to_owned) else {
+                    continue;
+                };
+                let online = host["online"] == true;
+                let personal = host["workbench"] == true;
+                let name = host["name"].as_str().unwrap_or_default();
+                let title = if personal && !name.is_empty() {
+                    name.to_owned()
+                } else if name.is_empty() || name == "Genmubot" {
+                    tr("主服务器")
+                } else {
+                    format!("{} · {name}", tr("主服务器"))
+                };
+                let glyph = if personal && host["cloud"] != true {
+                    &crate::view::icons::MONITOR_BOLD
+                } else {
+                    &crate::view::icons::SERVER_BOLD
+                };
+                let detail = if host["local"] == true {
+                    (k.c.text_muted, tr("这台电脑"))
+                } else if host["expired"] == true {
+                    (k.c.text_muted, tr("已到期"))
+                } else {
+                    presence(online)
+                };
+                list = list.child(choice(
+                    k,
+                    &format!("onboarding-host-{id}"),
+                    glyph,
+                    title,
+                    Some(detail),
+                    busy || !online
+                        || (!personal && o.primary.as_ref().is_some_and(|primary| primary != &id)),
+                    move |s| s.onboarding.select(Some(id.clone())),
+                ));
+            }
+            let sign_out = || {
+                choice(
+                    k,
+                    "onboarding-signout",
+                    &crate::view::icons::LOG_OUT_BOLD,
+                    tr("换个账号"),
+                    None,
+                    busy,
+                    |s| s.onboarding.call(Call::SignOut),
+                )
+            };
+            if PHONE {
+                // A phone can open a personal workbench but cannot host one.
+                if o.hosts.is_empty() {
+                    card = card.child(label(
+                        k,
+                        &tr("先在电脑上打开 Genmubot，用同一账号登录并保持在线，再回到这里刷新。"),
+                    ));
+                }
+                card = card.child(list.child(sign_out()));
+                if let Some(hint) = offline_hint(o) {
+                    card = card.child(label(k, &hint));
+                }
+            } else {
+                if !o.workbenches() && o.primary.is_none() {
+                    list = list.child(choice_card(
+                        k,
+                        "onboarding-local",
+                        &crate::view::icons::MONITOR_BOLD,
+                        tr("使用本设备"),
+                        None,
+                        Some(tr("这台电脑成为主服务器，你的 Bot 在这里运行")),
+                        busy || o.moving["state"] == "working",
+                        |s| s.onboarding.select(None),
+                    ));
+                } else if o.can_take_over() {
+                    // Not a second primary: the relay hands this one's role over, and the old
+                    // one stops taking work if it ever comes back (`view::panels::primary_server`).
+                    list = list.child(choice(
+                        k,
+                        "onboarding-replace",
+                        &crate::view::icons::MONITOR_BOLD,
+                        tr("换成这台电脑"),
+                        None,
+                        busy || o.moving["state"] == "working",
+                        |s| {
+                            let onboarding = &mut s.onboarding;
+                            if onboarding.recovering.take().is_none() {
+                                onboarding.recovering = onboarding.primary.clone();
+                            }
+                        },
+                    ));
+                }
+                card = card.child(list.child(sign_out()));
+                if let Some(hint) = offline_hint(o) {
+                    card = card.child(label(k, &hint));
+                }
+                if let Some(words) = s.hooks.navigation().primary_server_words(&o.moving) {
+                    card = card.child(label(k, &words));
+                } else if o.recovering.is_some() && o.can_take_over() {
+                    card = card
+                        .child(label(
+                            k,
+                            &tr("原来的主服务器会被换下，以后开机也不再接活。Bot、对话和文件从它的备份文件夹恢复；没有备份就从空开始。"),
+                        ))
+                        .child(actions([
+                            crate::theme::Button::new(tr("从备份恢复"))
+                                .variant(ButtonVariant::GhostMuted)
+                                .control_size(ControlSize::Large)
+                                .disabled(busy)
+                                .on_press_tx(|s: &mut State, tx: &mut rune::Tx| {
+                                    crate::view::panels::pick_folder(
+                                        s,
+                                        tx,
+                                        "选择备份文件夹",
+                                        |s, folder| s.onboarding.take_over(json!({"from": folder})),
+                                    )
+                                })
+                                .build(k)
+                                .key("onboarding-move-backup"),
+                            button(k, "onboarding-move-empty", &tr("从空开始"), busy, |s| {
+                                s.onboarding.take_over(json!({"empty": true}))
+                            }),
+                        ]));
+                }
+            }
+        }
+        Phase::Models if o.job.is_some() => {
+            let waiting = o.job_status["stage"] == "signing_in";
+            let confirming = o.job_status["confirming"] == true;
+            card = card.child(label(
+                k,
+                &if confirming {
+                    tr("已提交，等 CLI 确认…")
+                } else if waiting {
+                    tr("等待授权…")
+                } else {
+                    tr("正在安装或检查模型…")
+                },
+            ));
+            if let Some(url) = o.job_status["url"]
+                .as_str()
+                .and_then(|raw| auth_url(o.provider.as_deref().unwrap_or(""), raw))
+            {
+                card = card.child(
+                    styled_button(
+                        k,
+                        "onboarding-browser",
+                        &tr("在浏览器授权"),
+                        false,
+                        ButtonVariant::Submit,
+                        move |s| s.dispatch(crate::model::Action::OpenUrl(url.clone())),
+                    )
+                    .w_full(),
+                );
+            }
+            if let Some(code) = o.job_status["code"].as_str() {
+                card = card.child(
+                    text(code.to_owned())
+                        .font(crate::theme::font(k, 20.0, 700.0))
+                        .color(k.c.text_base)
+                        .selectable(true),
+                );
+            }
+            if waiting && o.job_status["takes_code"] == true {
+                card = card
+                    .child(input(
+                        k,
+                        "onboarding-cli-code",
+                        &tr("授权码"),
+                        &o.cli_code,
+                        |o| {
+                            o.cli_revision = o.cli_revision.saturating_add(1);
+                            &mut o.cli_code
+                        },
+                        when(!(busy || !providers::valid_code(&o.cli_code.text)), |s| {
+                            s.onboarding.submit_cli_code()
+                        }),
+                    ))
+                    .child(primary(
+                        k,
+                        "onboarding-cli-code-submit",
+                        &tr("提交授权码"),
+                        busy || !providers::valid_code(&o.cli_code.text),
+                        |s| s.onboarding.submit_cli_code(),
+                    ));
+            }
+            if !confirming && let Some(answer) = o.cli_feedback() {
+                card = card.child(label(k, &answer));
+            }
+            card = card.child(actions([button(
+                k,
+                "onboarding-cancel",
+                &tr("取消"),
+                busy,
+                |s| {
+                    if let Some(provider) = s.onboarding.provider.clone() {
+                        s.onboarding.call(Call::Cancel(provider));
+                    }
+                },
+            )]));
+        }
+        Phase::Models if o.own_models.is_none() && o.offers_free() => {
+            let mut footer = vec![back()];
+            if !o.local_only {
+                footer.push(button(
+                    k,
+                    "onboarding-skip-models",
+                    &tr("稍后配置"),
+                    busy,
+                    |s| s.onboarding.skip_models(),
+                ));
+            }
+            card = card
+                .child(choice_card(
+                    k,
+                    "onboarding-models-free",
+                    &crate::view::icons::GIFT,
+                    tr("使用免费模型"),
+                    None,
+                    Some(tr("无需 AI 订阅")),
+                    busy,
+                    |s| s.onboarding.choose_free(),
+                ))
+                .child(choice_card(
+                    k,
+                    "onboarding-models-own",
+                    &crate::view::icons::CARD,
+                    tr("使用我的 AI 订阅"),
+                    None,
+                    Some(tr("Codex、Claude Code、Grok Build 或 Antigravity")),
+                    busy,
+                    |s| s.onboarding.choose_own(),
+                ))
+                .children(vendor_quick_entry(k, o, busy))
+                .child(customize())
+                .child(actions(footer));
+        }
+        Phase::Models => {
+            let mut rows = Vec::new();
+            // Chosen to use their own subscription, the owner is not shown the free one.
+            let own = o.own_models == Some(false);
+            for item in o
+                .providers
+                .iter()
+                .filter(|item| !(own && item["id"] == "opencode"))
+            {
+                let selected = o.picked.iter().any(|id| item["id"] == *id);
+                rows.extend(model_row(k, item, &o.platform, selected, busy));
+            }
+            let form = crate::view::divided(k, rows)
+                .gap(0.5)
+                .role("group")
+                .label(tr("模型"));
+            card = card.child(form).child(customize());
+            if let Some(provider) = o.next_model() {
+                let installed = provider["installed"] == true;
+                let connected = connected_cli(provider);
+                let name = provider["name"].as_str().unwrap_or("");
+                let action = if connected && !o.customize && !o.needs_file_consent() {
+                    tr("完成")
+                } else if connected {
+                    tr("继续")
+                } else if !installed {
+                    genmubot_client_core::i18n::t("安装并连接 {0}", &[name])
+                } else if o.platform == "windows" && provider["id"] == "opencode" {
+                    tr("检查免费模型")
+                } else {
+                    genmubot_client_core::i18n::t("登录 {0}", &[name])
+                };
+                card = card.child(primary(k, "onboarding-model-action", &action, busy, |s| {
+                    s.onboarding.model_action()
+                }));
+            } else {
+                card = card.child(primary(
+                    k,
+                    "onboarding-model-refresh",
+                    &tr("重新检查"),
+                    busy,
+                    |s| s.onboarding.call(Call::Providers),
+                ));
+            }
+            card = card.children(vendor_quick_entry(k, o, busy));
+            // Back to free or own, where that was asked.
+            let first = if o.offers_free() {
+                button(k, "onboarding-models-back", &tr("返回"), busy, |s| {
+                    s.onboarding.own_models = None;
+                    s.onboarding.vendor_open = false;
+                    s.onboarding.clear_vendor_draft();
+                })
+            } else {
+                back()
+            };
+            let mut footer = vec![first];
+            if !o.local_only {
+                footer.push(button(
+                    k,
+                    "onboarding-skip-models",
+                    &tr("稍后配置"),
+                    busy,
+                    |s| s.onboarding.skip_models(),
+                ));
+            }
+            card = card.child(actions(footer));
+        }
+        Phase::Look => {
+            let compact_width = (window_width < 560.0).then(|| inner(look_width));
+            card = card
+                .child(crate::view::panels::appearance::colour_controls(
+                    s,
+                    k,
+                    compact_width,
+                    false,
+                ))
+                // Like every other step: the main action first, the way back under it.
+                .child(primary(
+                    k,
+                    "onboarding-appearance-next",
+                    &tr("继续"),
+                    busy,
+                    |s| {
+                        crate::view::panels::appearance::close_colour_card(s);
+                        s.onboarding.bot_step();
+                    },
+                ))
+                .child(models_back(k, busy));
+        }
+        Phase::Bot => {}
+        Phase::Inactive => {}
+    }
+    // Desktops have the account switcher; a phone has no other way off a team it cannot reach.
+    if PHONE && o.kept_team && matches!(o.phase, Phase::Login | Phase::Team) {
+        card = card.child(button(
+            k,
+            "onboarding-signout",
+            &tr("换个账号"),
+            busy,
+            |s| s.onboarding.call(Call::SignOut),
+        ));
+    }
+    if !PHONE && matches!(o.phase, Phase::Starting | Phase::Login) {
+        let locked = busy && o.phase == Phase::Login;
+        card = card
+            .children(s.accounts.iter().flatten().map(|(number, name, _)| {
+                let number = *number;
+                pill_button(
+                    k,
+                    &format!("onboarding-account-{number}"),
+                    &genmubot_client_core::i18n::t("切换到 {0}", &[name]),
+                    locked,
+                    move |s| s.account_request = Some(crate::model::AccountRequest::Switch(number)),
+                )
+            }))
+            .children(s.signed_out_accounts.iter().map(|(number, name)| {
+                let number = *number;
+                pill_button(
+                    k,
+                    &format!("onboarding-relogin-{number}"),
+                    &format!("{} · {name}", tr("重新登录")),
+                    locked,
+                    move |s| {
+                        s.account_request = Some(crate::model::AccountRequest::Relogin(number))
+                    },
+                )
+            }));
+        if s.recovering_account && s.accounts.is_some() {
+            card = card.child(pill_button(
+                k,
+                "onboarding-add-account",
+                &tr("添加账号"),
+                locked,
+                |s| s.account_request = Some(crate::model::AccountRequest::Add),
+            ));
+        }
+    }
+    let mut notes = Vec::new();
+    if let Some(error) = o
+        .error
+        .as_ref()
+        .or_else(|| {
+            (o.phase == Phase::Starting)
+                .then_some(s.error.as_ref())
+                .flatten()
+        })
+        // The primary's own row already says it is offline.
+        // Server errors arrive already translated, so compare in the reader's language.
+        .filter(|error| {
+            !(o.phase == Phase::Servers
+                && genmubot_client_core::i18n::t_server(error)
+                    == genmubot_client_core::i18n::t_server("主服务器离线"))
+        })
+    {
+        notes.push(
+            text(genmubot_client_core::i18n::t_server(error))
+                .font(crate::theme::font(k, 13.0, 400.0))
+                .color(crate::theme::danger(k))
+                .wrap_anywhere(),
+        );
+    }
+    let quiet = (o.quiet || holding) && o.error.is_none() && s.error.is_none();
+    let mut language_layer = Vec::new();
+    let card = if o.language_first && o.phase == Phase::Login {
+        base().child(language_card(
+            s,
+            k,
+            inner(standard_width),
+            &mut language_layer,
+        ))
+    } else if quiet && let Some(result) = completion(s, k) {
+        result
+    } else if quiet {
+        col()
+            .w_full()
+            .center()
+            .child(crate::view::parts::bot_dots(s, k, reduced))
+    } else if o.phase == Phase::Bot {
+        bot_view(s, k, card, notes)
+    } else {
+        card.children(notes)
+    };
+    let look_phase = o.phase == Phase::Look && !quiet;
+    let card_width = if look_phase {
+        look_width
+    } else {
+        standard_width
+    };
+    let page = col()
+        .w_full()
+        .min_h(window_height)
+        .center()
+        .px(CARD_MARGIN)
+        .py(32.0)
+        .child(col().w_full().max_w(card_width).child(card));
+    // Only the incoming page fades. The advancing icon flies independently.
+    let page = if let Some(step) = o.setup_index() {
+        page.key(format!("setup-page-{step}"))
+            .transition(rune::Transition::opacity())
+            .transition_motion(
+                rune::Curve::tween(0.16, rune::Easing::EASE_OUT),
+                rune::Anim::INSTANT,
+            )
+    } else {
+        page
+    };
+    let mut root = col()
+        .key("onboarding-viewport")
+        .transition(rune::Transition::none())
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .fill(k.c.page);
+    if look_phase {
+        root = root
+            .child(crate::theme::aurora(s, k, width, height))
+            .child(crate::theme::page_probe(s).key("page"));
+    }
+    root = root.child(crate::view::parts::bare_scrollbar(
+        k,
+        col()
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            // The backdrop runs under the system bars; the card keeps clear of them.
+            .pt(top)
+            .pr(right)
+            .pb(bottom)
+            .pl(left)
+            .scroll(rune::ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(page),
+    ));
+    if o.phase == Phase::Bot && (o.stage == BotStage::Look || o.look.editing()) {
+        root = root.child(
+            el().pin(Some(left), Some(top), Some(right), Some(bottom))
+                .children(avatar_dialog(s, k, [window_width, window_height])),
+        );
+    }
+    if !look_phase {
+        root = root.child(crate::theme::page_probe(s).key("page"));
+    }
+    if look_phase {
+        let colour_layer = crate::view::panels::appearance::colour_card(s, k);
+        if !colour_layer.is_empty() {
+            root = root.child(
+                el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .children(colour_layer),
+            );
+        }
+    }
+    if !language_layer.is_empty() {
+        root = root.child(
+            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .children(language_layer),
+        );
+    }
+    Some(root)
+}
+
+/// Counts non-deleting owned teams and collects IDs of those whose host is currently online.
+pub(super) fn owned_team_counts(directory: &Value) -> (usize, Vec<String>) {
+    let mut total_active = 0usize;
+    let mut online = Vec::new();
+    if let Some(teams) = directory["teams"].as_array() {
+        for team in teams {
+            if team["deleting"] == true {
+                continue;
+            }
+            total_active += 1;
+            if team["host"]["online"] == true
+                && let Some(id) = team["id"].as_str()
+            {
+                online.push(id.to_owned());
+            }
+        }
+    }
+    (total_active, online)
+}
+
+/// The team page's title bar: the way back to the sign-in card, then its name.
+pub(super) fn team_heading(k: &Kit, heading: &str, busy: bool) -> El {
+    row()
+        .w_full()
+        .gap(4.0)
+        .center_y()
+        .child(
+            el().key("onboarding-team-back")
+                .role("button")
+                .label(tr("返回"))
+                .focusable(!busy)
+                .size(28.0, 28.0)
+                .radius(crate::theme::radius::SM)
+                .hover(crate::theme::hover_fill(k))
+                .focus_halo(k, crate::theme::radius::SM)
+                .center()
+                .child(icon(&crate::view::panels::icons::CHEVRON_LEFT, 16.0).color(k.c.text_muted))
+                .on_press(|s: &mut State| {
+                    if !s.onboarding.busy {
+                        s.onboarding.leave_team();
+                    }
+                }),
+        )
+        .child(sub_heading(k, heading.to_owned()).wrap_anywhere())
+}
+
+pub(super) fn team_page(k: &Kit, card: El, o: &Onboarding) -> El {
+    let busy = o.busy;
+    if o.account.is_some() {
+        let message = if o.error.is_some() {
+            tr("团队账号已登录，工作台连接未完成。")
+        } else {
+            tr("团队账号已登录，正在连接工作台…")
+        };
+        return card.child(label(k, &message)).child(actions([
+            button(k, "onboarding-team-retry", &tr("重试"), busy, |s| {
+                s.onboarding.call(Call::TeamResume)
+            }),
+            button(
+                k,
+                "onboarding-team-relogin",
+                &tr("重新登录"),
+                busy,
+                |s| {
+                    s.onboarding.account = None;
+                    s.onboarding.error = None;
+                },
+            ),
+        ]));
+    }
+    let f = &o.team;
+    if let Some(code) = &f.pending {
+        return card.child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .py(12.0)
+                .center()
+                .child(
+                    text(code.clone())
+                        .key("onboarding-team-code")
+                        .font(crate::theme::font(k, 32.0, 700.0).tracking(2.0))
+                        .color(k.c.text_base)
+                        .selectable(true),
+                )
+                .child(label(k, &tr("等管理员批准这台设备")).align(rune::Align::Center))
+                .child(
+                    label(k, &tr("把上面的数字告诉管理员，批准后这里会自动继续"))
+                        .align(rune::Align::Center),
+                ),
+        );
+    }
+    let hooks = crate::hooks::default_hooks();
+    let ready = f.names(hooks.as_ref()).is_some() && f.secret().is_some();
+    let submit = when(!busy && ready, |s| s.onboarding.team_submit());
+    // A field filled in (from a team link, say) has lost its placeholder, so every field keeps its
+    // name above it; always drawn, so the card does not grow on the first keystroke. The field
+    // already carries the name for screen readers.
+    let named = |name: &str, field: El| {
+        col()
+            .w_full()
+            .gap(4.0)
+            .child(label(k, name).a11y_hidden())
+            .child(field)
+    };
+    let company = tr("团队 ID 或主账号 GenmuID");
+    let user = tr("子账号");
+    let password = tr("密码");
+    card.gap(5.5)
+        .child(named(
+            &company,
+            input(
+                k,
+                "onboarding-team-company",
+                &company,
+                &f.company,
+                |o| &mut o.team.company,
+                submit,
+            ),
+        ))
+        .children(
+            hooks
+                .session()
+                .team_login()
+                .is_some_and(|t| t.company_invalid(&f.company.text))
+                .then(|| label(k, &tr("填管理员给你的团队 ID，或主账号的 GenmuID"))),
+        )
+        .child(crate::theme::hairline(k))
+        .child(named(
+            &user,
+            input(
+                k,
+                "onboarding-team-user",
+                &user,
+                &f.user,
+                |o| &mut o.team.user,
+                submit,
+            ),
+        ))
+        .children(
+            hooks
+                .session()
+                .team_login()
+                .is_some_and(|t| t.user_invalid(&f.user.text))
+                .then(|| label(k, &tr("子账号是 2 到 32 位字母或数字，或邮箱"))),
+        )
+        .child(crate::theme::hairline(k))
+        .child(named(
+            &password,
+            input(
+                k,
+                "onboarding-team-password",
+                &password,
+                &f.password,
+                |o| &mut o.team.password,
+                submit,
+            ),
+        ))
+        .child(crate::theme::hairline(k))
+        .child(primary(
+            k,
+            "onboarding-team-submit",
+            &tr("登录"),
+            busy || !ready,
+            |s| s.onboarding.team_submit(),
+        ))
+}
+
+pub(super) fn change_email(k: &Kit, busy: bool) -> El {
+    button(
+        k,
+        "onboarding-email-change",
+        &tr("换个邮箱"),
+        busy,
+        |s| {
+            s.onboarding.phase = Phase::Login;
+            s.onboarding.code_recipient = None;
+            s.onboarding.error = None;
+            s.onboarding.terms = false;
+            s.onboarding.consent_attempt = None;
+            s.onboarding.restart_email_attempt = false;
+            s.onboarding.code = TextEdit::default();
+        },
+    )
+}

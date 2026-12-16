@@ -44,7 +44,6 @@ enum OwnerStream {
 
     static let header = 18
     static let flagAudio: UInt8 = 4
-    static let audioFormatPcm: UInt8 = 0
     static let audioFormatImaAdpcm: UInt8 = 1
 
     static func frame(_ payload: Data, key: Bool, hevc: Bool, width: Int, height: Int, micros: UInt64) -> Data {

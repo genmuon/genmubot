@@ -62,6 +62,11 @@ fn main() {
         "assets/progress-lines.json",
         "assets/documents/pdf.js",
         "assets/documents/pdf.cmaps.json",
+        "assets/documents/viewer.js",
+        "assets/documents/viewer_enhanced.js",
+        "assets/documents/code_preview.js",
+        "assets/documents/viewer.css",
+        "assets/documents/code_preview.css",
         "../shared/emoji/catalog.json",
     ] {
         packed::pack(file);

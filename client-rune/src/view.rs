@@ -384,7 +384,13 @@ pub fn window_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> b
         return true;
     }
     if s.panel.is_none() && stage::shows(s, stage::COMPANY) {
-        if s.hooks.navigation().company_management_page(s).is_none() || !panels::step_back(s) {
+        if s.hooks
+            .navigation()
+            .company_stage()
+            .and_then(|c| c.management_page(s))
+            .is_none()
+            || !panels::step_back(s)
+        {
             stage::close(s);
         }
         return true;
@@ -440,7 +446,11 @@ pub fn append_company_link(words: &mut String, s: &State, path: &str) {
 
 fn open_company_record(s: &mut State, path: &str) {
     let hooks = std::sync::Arc::clone(&s.hooks);
-    if !hooks.navigation().open_company_record(s, path) {
+    if !hooks
+        .navigation()
+        .company_stage()
+        .is_some_and(|c| c.open_record(s, path))
+    {
         company_link_notice(s, tr("无法打开这条公司单据链接。"));
     }
 }
@@ -2677,7 +2687,7 @@ fn open_panel(s: &mut State, panel: &str, path: Option<&str>) {
     if panel == "settings" {
         s.edits.remove("settings-mobile-reading");
         let hooks = std::sync::Arc::clone(&s.hooks);
-        hooks.navigation().on_mobile_settings_opened(s);
+        hooks.navigation().on_surface_opened(s, "mobile-settings");
     }
     if panel == "providers" && s.moves_bots() {
         // Opened on the primary's CLIs, with a tab for each of the owner's other computers.

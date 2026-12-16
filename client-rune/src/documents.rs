@@ -9,11 +9,26 @@ use std::fmt::Write as _;
 const MAX_BYTES: usize = 25 * 1024 * 1024;
 const MAX_CODE_PREVIEW_BYTES: usize = 512 * 1024;
 const MAX_HTML_FILE_PREVIEW_BYTES: usize = 4 * 1024 * 1024;
-const SCRIPT: &str = include_str!("../assets/documents/viewer.js");
-const ENHANCED_SCRIPT: &str = include_str!("../assets/documents/viewer_enhanced.js");
-const CSS: &str = include_str!("../assets/documents/viewer.css");
-const CODE_PREVIEW_SCRIPT: &str = include_str!("../assets/documents/code_preview.js");
-const CODE_PREVIEW_CSS: &str = include_str!("../assets/documents/code_preview.css");
+
+fn viewer_js() -> String {
+    packed!("viewer.js")
+}
+
+fn viewer_enhanced_js() -> String {
+    packed!("viewer_enhanced.js")
+}
+
+fn viewer_css() -> String {
+    packed!("viewer.css")
+}
+
+fn code_preview_js() -> String {
+    packed!("code_preview.js")
+}
+
+fn code_preview_css() -> String {
+    packed!("code_preview.css")
+}
 
 /// pdf.js with its worker and picture decoders. Decompressed on demand so ~2.2 MB does not
 /// stay resident when no PDF is being opened.
@@ -45,7 +60,6 @@ fn escape_script_json(raw: &str) -> String {
 #[derive(Clone, Copy)]
 pub struct Options {
     pub dark: bool,
-    pub peek: bool,
     pub font_size: f32,
 }
 
@@ -53,7 +67,6 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             dark: false,
-            peek: false,
             font_size: 14.0,
         }
     }
@@ -79,7 +92,6 @@ pub fn page(name: &str, bytes: &[u8], options: Options) -> Result<SandboxedPage,
         &json!({
             "name": name,
             "kind": kind,
-            "peek": options.peek,
             "labels": {
                 "failed": t("打不开这个文件", &[]),
                 "empty": t("空表格", &[]),
@@ -128,19 +140,16 @@ pub fn page(name: &str, bytes: &[u8], options: Options) -> Result<SandboxedPage,
     } else {
         "--ui-ink:#202026;--ui-ink-2:#62626b;--ui-ink-3:#85858e;--gm-raised-fill:#ffffff;--gm-well-fill:#f2f2f6;--gm-separator:#00000018;--gm-tint:#00000004;--ui-accent-ink:#4c5dd6;--ui-error:#c62828;--ui-shimmer-base:#f6f7fa;--ui-shimmer-hi:#eceff5;--ui-glass:rgba(255,255,255,0.82);--ui-glass-border:rgba(0,0,0,0.09);--ui-glass-shadow:0 4px 18px rgba(0,0,0,0.08),0 1px 2px rgba(0,0,0,0.04);--ui-paper-shadow:0 2px 10px rgba(0,0,0,0.07),0 0 0 1px rgba(0,0,0,0.06);--ui-find-bg:rgba(255,213,79,0.48);--ui-find-active:rgba(255,152,0,0.72);--ui-zebra:rgba(0,0,0,0.022);"
     };
+    let css = viewer_css();
+    let enhanced_script = viewer_enhanced_js();
+    let viewer_script = (kind != "pdf").then(viewer_js);
     let base64_len = bytes.len().div_ceil(3).saturating_mul(4);
     let pdf_reserve = if kind == "pdf" { 4 * 1024 * 1024 } else { 0 };
-    let script_reserve = if options.peek {
-        SCRIPT.len()
-    } else if kind == "pdf" {
-        ENHANCED_SCRIPT.len()
-    } else {
-        SCRIPT.len() + ENHANCED_SCRIPT.len()
-    };
+    let script_reserve = viewer_script.as_ref().map_or(0, String::len) + enhanced_script.len();
     let mut html = String::with_capacity(
         2048 + policy.len()
             + palette.len()
-            + CSS.len()
+            + css.len()
             + meta_prefix.len()
             + base64_len
             + pdf_reserve
@@ -149,7 +158,7 @@ pub fn page(name: &str, bytes: &[u8], options: Options) -> Result<SandboxedPage,
     // The title and payload are text, never markup. The only executable source is bundled.
     let _ = write!(
         html,
-        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"Content-Security-Policy\" content=\"{policy}\"><meta name=\"referrer\" content=\"no-referrer\"><style>:root{{{palette}--ui-radius-xs:4px;--ui-radius-sm:6px;--ui-radius-md:8px;--ui-radius-lg:12px;--ui-font-mono:ui-monospace,monospace;--gm-font-size-card-title:16px;--gm-font-size-control:13px;--gm-font-size-caption:12px;--ui-raise:0 1px 3px #0000000c;}}*{{box-sizing:border-box}}body{{margin:0;padding:20px 31px 32px;color:var(--ui-ink);background:transparent;font:{font_size}px/1.6 system-ui,'Noto Sans SC',sans-serif;overflow-wrap:anywhere}}button{{font:inherit;color:inherit;cursor:pointer;border:0;border-radius:6px;background:var(--gm-well-fill);padding:4px 8px}}.ui-tabs{{display:flex;gap:4px;overflow-x:auto;margin-bottom:8px}}.ui-tabs [aria-selected=true]{{box-shadow:inset 0 0 0 1px var(--ui-accent-ink)}}.ui-note{{color:var(--ui-ink-3);font-size:12px}}.ui-error{{color:var(--ui-error)}}video,audio{{max-width:100%}}{CSS}</style></head><body><main id=\"document\" aria-live=\"polite\" data-state=\"loading\"></main><script id=\"payload\" type=\"application/json\">{meta_prefix},\"data\":\""
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"Content-Security-Policy\" content=\"{policy}\"><meta name=\"referrer\" content=\"no-referrer\"><style>:root{{{palette}--ui-radius-xs:4px;--ui-radius-sm:6px;--ui-radius-md:8px;--ui-radius-lg:12px;--ui-font-mono:ui-monospace,monospace;--gm-font-size-card-title:16px;--gm-font-size-control:13px;--gm-font-size-caption:12px;--ui-raise:0 1px 3px #0000000c;}}*{{box-sizing:border-box}}body{{margin:0;padding:20px 31px 32px;color:var(--ui-ink);background:transparent;font:{font_size}px/1.6 system-ui,'Noto Sans SC',sans-serif;overflow-wrap:anywhere}}button{{font:inherit;color:inherit;cursor:pointer;border:0;border-radius:6px;background:var(--gm-well-fill);padding:4px 8px}}.ui-tabs{{display:flex;gap:4px;overflow-x:auto;margin-bottom:8px}}.ui-tabs [aria-selected=true]{{box-shadow:inset 0 0 0 1px var(--ui-accent-ink)}}.ui-note{{color:var(--ui-ink-3);font-size:12px}}.ui-error{{color:var(--ui-error)}}video,audio{{max-width:100%}}{css}</style></head><body><main id=\"document\" aria-live=\"polite\" data-state=\"loading\"></main><script id=\"payload\" type=\"application/json\">{meta_prefix},\"data\":\""
     );
     STANDARD.encode_string(bytes, &mut html);
     html.push_str("\"}</script>");
@@ -162,16 +171,10 @@ pub fn page(name: &str, bytes: &[u8], options: Options) -> Result<SandboxedPage,
         html.push_str(&pdf_js());
         html.push_str("</script>");
     }
-    if options.peek {
-        let _ = write!(html, "<script nonce=\"{nonce}\">{SCRIPT}</script>");
-    } else if kind == "pdf" {
-        let _ = write!(html, "<script nonce=\"{nonce}\">{ENHANCED_SCRIPT}</script>");
-    } else {
-        let _ = write!(
-            html,
-            "<script nonce=\"{nonce}\">{SCRIPT}</script><script nonce=\"{nonce}\">{ENHANCED_SCRIPT}</script>"
-        );
+    if let Some(script) = &viewer_script {
+        let _ = write!(html, "<script nonce=\"{nonce}\">{script}</script>");
     }
+    let _ = write!(html, "<script nonce=\"{nonce}\">{enhanced_script}</script>");
     html.push_str("</body></html>");
     Ok(SandboxedPage {
         headers: vec![
@@ -917,16 +920,14 @@ fn build_code_preview(
     } else {
         ""
     };
+    let css = code_preview_css();
+    let script = code_preview_js();
     let mut html = String::with_capacity(
-        2048 + policy.len()
-            + palette.len()
-            + CODE_PREVIEW_CSS.len()
-            + payload.len()
-            + CODE_PREVIEW_SCRIPT.len(),
+        2048 + policy.len() + palette.len() + css.len() + payload.len() + script.len(),
     );
     let _ = write!(
         html,
-        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"Content-Security-Policy\" content=\"{policy}\"><meta name=\"referrer\" content=\"no-referrer\"><style>:root{{{palette}}}*{{box-sizing:border-box}}body{{margin:0;color:var(--ui-ink);background:transparent;font:{font_size}px/1.6 system-ui,'Noto Sans SC',sans-serif}}{CODE_PREVIEW_CSS}</style></head><body><main id=\"preview-root\" class=\"cp-shell\">{html_frame}</main><script id=\"preview-payload\" type=\"application/json\">{payload}</script><script nonce=\"{nonce}\">{CODE_PREVIEW_SCRIPT}</script></body></html>"
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"Content-Security-Policy\" content=\"{policy}\"><meta name=\"referrer\" content=\"no-referrer\"><style>:root{{{palette}}}*{{box-sizing:border-box}}body{{margin:0;color:var(--ui-ink);background:transparent;font:{font_size}px/1.6 system-ui,'Noto Sans SC',sans-serif}}{css}</style></head><body><main id=\"preview-root\" class=\"cp-shell\">{html_frame}</main><script id=\"preview-payload\" type=\"application/json\">{payload}</script><script nonce=\"{nonce}\">{script}</script></body></html>"
     );
     Ok(SandboxedPage {
         headers: vec![
@@ -996,6 +997,11 @@ mod tests {
     fn packed_pdf_reader_opens_as_the_files_it_was() {
         assert!(pdf_js() == include_str!("../assets/documents/pdf.js"));
         assert!(pdf_cmaps() == include_str!("../assets/documents/pdf.cmaps.json"));
+        assert!(viewer_js() == include_str!("../assets/documents/viewer.js"));
+        assert!(viewer_enhanced_js() == include_str!("../assets/documents/viewer_enhanced.js"));
+        assert!(viewer_css() == include_str!("../assets/documents/viewer.css"));
+        assert!(code_preview_js() == include_str!("../assets/documents/code_preview.js"));
+        assert!(code_preview_css() == include_str!("../assets/documents/code_preview.css"));
     }
 
     #[test]
@@ -1072,17 +1078,17 @@ mod tests {
             assert!(csp.contains(rule), "missing CSP rule: {rule}");
         }
         let html = String::from_utf8(built.body).unwrap();
+        let enhanced = viewer_enhanced_js();
+        let script = viewer_js();
         assert!(html.contains("id=\"pdf-cmaps\""));
         assert!(html.contains("pdfjsWorker"));
-        assert!(html.contains(&format!(
-            "<script nonce=\"{nonce}\">{ENHANCED_SCRIPT}</script>"
-        )));
+        assert!(html.contains(&format!("<script nonce=\"{nonce}\">{enhanced}</script>")));
         // Full PDF view runs viewer_enhanced.js directly without viewer.js's bare canvas stack.
-        assert!(!html.contains(SCRIPT));
+        assert!(!html.contains(&script));
 
         let payload = extract_payload_json(&html);
         assert_eq!(payload["kind"].as_str(), Some("pdf"));
-        assert_eq!(payload["peek"].as_bool(), Some(false));
+        assert!(payload.get("peek").is_none());
         let labels = payload["labels"].as_object().unwrap();
         for key in [
             "fitWidth",
@@ -1108,27 +1114,9 @@ mod tests {
     }
 
     #[test]
-    fn peek_mode_keeps_lightweight_viewer_without_enhanced_toolbar() {
-        let opts = Options {
-            peek: true,
-            ..Options::default()
-        };
-        for (name, bytes) in [
-            ("card.pdf", b"%PDF-1.4\n".as_slice()),
-            ("notes.md", b"# Hello\n".as_slice()),
-        ] {
-            let built = page(name, bytes, opts).unwrap();
-            let (_, nonce) = extract_csp_nonce(&built);
-            let html = String::from_utf8(built.body).unwrap();
-            assert!(html.contains(&format!("<script nonce=\"{nonce}\">{SCRIPT}</script>")));
-            assert!(!html.contains(ENHANCED_SCRIPT));
-            let payload = extract_payload_json(&html);
-            assert_eq!(payload["peek"].as_bool(), Some(true));
-        }
-    }
-
-    #[test]
     fn full_non_pdf_previews_include_enhanced_script_and_localized_labels() {
+        let script = viewer_js();
+        let enhanced = viewer_enhanced_js();
         let cases = [
             ("doc.docx", "word"),
             ("sheet.xlsx", "sheet"),
@@ -1144,7 +1132,7 @@ mod tests {
             let html = String::from_utf8(built.body).unwrap();
             assert!(
                 html.contains(&format!(
-                    "<script nonce=\"{nonce}\">{SCRIPT}</script><script nonce=\"{nonce}\">{ENHANCED_SCRIPT}</script>"
+                    "<script nonce=\"{nonce}\">{script}</script><script nonce=\"{nonce}\">{enhanced}</script>"
                 )),
                 "expected viewer.js + viewer_enhanced.js for {name}"
             );
@@ -1467,7 +1455,8 @@ mod tests {
         assert!(dark_cp.contains("--cp-grid-bg:#1e1e24;"));
         assert!(light_cp.contains("--cp-grid-tile:#dcdce4;"));
         assert!(dark_cp.contains("--cp-grid-tile:#2c2c36;"));
-        let frame_rule = CODE_PREVIEW_CSS
+        let css = code_preview_css();
+        let frame_rule = css
             .split(".cp-frame")
             .nth(1)
             .and_then(|rest| rest.split('}').next())

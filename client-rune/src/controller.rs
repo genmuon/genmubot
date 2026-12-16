@@ -212,19 +212,30 @@ impl Drop for Bridge {
     }
 }
 
-pub(crate) struct UiApply(crate::hooks::UiApplyFn);
+pub(crate) struct UiApply(Option<crate::hooks::UiApplyFn>);
 
 impl UiApply {
+    pub(crate) fn noop() -> Self {
+        Self(None)
+    }
+
+    pub(crate) fn is_noop(&self) -> bool {
+        self.0.is_none()
+    }
+
     pub(crate) fn new(f: impl FnOnce(&mut State, &mut Tx) -> bool + Send + 'static) -> Self {
-        Self(Box::new(f))
+        Self(Some(Box::new(f)))
     }
 
     pub(crate) fn state(f: impl FnOnce(&mut State) -> bool + Send + 'static) -> Self {
-        Self(Box::new(move |state, _| f(state)))
+        Self(Some(Box::new(move |state, _| f(state))))
     }
 
     pub(crate) fn run(self, state: &mut State, tx: &mut Tx) -> bool {
-        (self.0)(state, tx)
+        match self.0 {
+            Some(f) => f(state, tx),
+            None => false,
+        }
     }
 }
 
@@ -234,13 +245,18 @@ impl std::fmt::Debug for UiApply {
     }
 }
 
-type AsyncRunFn = Box<dyn FnOnce(Result<genmubot_client_core::Api, String>) -> UiApply + Send>;
+type AsyncRunFn =
+    Box<dyn FnOnce(Result<genmubot_client_core::Api, String>, &dyn Fn(UiApply)) -> UiApply + Send>;
+type AsyncFailFn = Box<dyn FnOnce(&mut State, &str) -> bool + Send>;
 
-pub(super) struct AsyncJob {
+pub(crate) struct AsyncJob {
     pub(super) session: u32,
     #[cfg(test)]
     pub(super) background: Option<crate::view::bot_details::background::Read>,
+    #[cfg(test)]
+    pub(crate) chat_models: Option<(String, u64)>,
     pub(super) run: AsyncRunFn,
+    on_fail: Option<AsyncFailFn>,
 }
 
 impl AsyncJob {
@@ -252,8 +268,39 @@ impl AsyncJob {
             session,
             #[cfg(test)]
             background: None,
-            run: Box::new(run),
+            #[cfg(test)]
+            chat_models: None,
+            run: Box::new(move |api, _| run(api)),
+            on_fail: None,
         }
+    }
+
+    fn streaming(
+        session: u32,
+        run: impl FnOnce(Result<genmubot_client_core::Api, String>, &dyn Fn(UiApply)) -> UiApply
+        + Send
+        + 'static,
+    ) -> Self {
+        Self {
+            session,
+            #[cfg(test)]
+            background: None,
+            #[cfg(test)]
+            chat_models: None,
+            run: Box::new(run),
+            on_fail: None,
+        }
+    }
+
+    fn with_fail(mut self, f: impl FnOnce(&mut State, &str) -> bool + Send + 'static) -> Self {
+        self.on_fail = Some(Box::new(f));
+        self
+    }
+
+    fn fail(&mut self, state: &mut State, message: &str) -> bool {
+        self.on_fail
+            .take()
+            .is_some_and(|on_fail| on_fail(state, message))
     }
 
     fn background(read: crate::view::bot_details::background::Read) -> Self {
@@ -264,13 +311,1112 @@ impl AsyncJob {
             session,
             #[cfg(test)]
             background,
-            run: Box::new(move |api| {
+            #[cfg(test)]
+            chat_models: None,
+            run: Box::new(move |api, _| {
                 let result = api
                     .and_then(|client| crate::view::bot_details::background::fetch(&client, &read));
                 UiApply::state(move |state| {
                     crate::view::bot_details::background::receive(state, read, result)
                 })
             }),
+            on_fail: None,
+        }
+    }
+
+    fn try_from_action(session: u32, action: Action) -> Result<Self, Box<Action>> {
+        use crate::composition::encode;
+        match action {
+            Action::ExportUsageCsv { days } => Ok(Self::new(session, move |api| {
+                let reply = api.and_then(|c| c.get(&format!("/usage/export?days={days}")));
+                UiApply::new(move |s, tx| apply_usage_csv_exported(s, tx, session, reply))
+            })
+            .with_fail(|s, _| {
+                s.usage.export_busy = false;
+                true
+            })),
+            Action::ConnectorWrite(path, body) => Ok(Self::new(session, move |api| {
+                let reply = api.and_then(|c| c.post_slow(&path, body, 60));
+                UiApply::state(move |s| apply_connector_widget_read(s, session, path, reply))
+            })),
+            Action::ReadVaultItem { path, ticket } => Ok(Self::new(session, move |api| {
+                let reply = api.and_then(|c| c.get_slow(&path, 30));
+                UiApply::state(move |s| {
+                    s.backend_session == Some(session)
+                        && crate::view::vault::detail_answered(s, &path, &ticket, reply)
+                })
+            })),
+            Action::ReadGithubPreview(read) if crate::view::github_ci_read(&read.path) => {
+                Ok(Self::new(session, move |api| {
+                    let reply = api.and_then(|c| c.get_slow(&read.path, 30));
+                    UiApply::new(move |s, tx| {
+                        apply_github_preview_read(s, tx, session, read, reply)
+                    })
+                }))
+            }
+            Action::ReadChatModels { path, read } => {
+                #[cfg(test)]
+                let meta = Some((path.clone(), read));
+                let job = Self::new(session, move |api| {
+                    let reply = api.and_then(|c| c.get_slow(&path, 55));
+                    UiApply::state(move |s| apply_chat_models(s, session, path, read, reply))
+                });
+                #[cfg(test)]
+                let job = {
+                    let mut job = job;
+                    job.chat_models = meta;
+                    job
+                };
+                Ok(job)
+            }
+            Action::ReadRepositories(read) => Ok(Self::new(session, move |api| {
+                let reply = api.and_then(|c| crate::view::repositories::fetch(&c, &read));
+                UiApply::state(move |s| crate::view::repositories::apply(s, read, reply))
+            })),
+            Action::ReadConnectorRepositories(read) => Ok(Self::new(read.session, move |api| {
+                let reply = api.and_then(|c| c.get_slow(read.path, 30));
+                UiApply::state(move |s| {
+                    crate::view::panels::connections::repositories_read(s, read, reply)
+                })
+            })),
+            Action::ReadBotPulls(read) => Ok(Self::streaming(session, move |api, emit| {
+                let reply = api.and_then(|client| {
+                    crate::view::bot_pulls::fetch(&client, &read, |links| {
+                        let partial = read.clone();
+                        emit(UiApply::state(move |s| {
+                            crate::view::bot_pulls::apply(s, partial, Ok(links))
+                        }));
+                    })
+                });
+                UiApply::state(move |s| crate::view::bot_pulls::apply(s, read, reply))
+            })),
+            Action::Screen(request) => Ok(Self::new(session, move |api| {
+                let reply = api.and_then(|c| crate::view::panels::screen::fetch(&c, &request));
+                UiApply::state(move |s| crate::view::panels::screen::apply(s, request, reply))
+            })),
+            Action::ConnectorWait(request) => {
+                let fail_scope = request.scope.clone();
+                Ok(Self::new(request.scope.session, move |api| {
+                    let reply = api.and_then(|c| request.execute(&c));
+                    UiApply::state(move |s| {
+                        crate::view::panels::connections::finish(
+                            s,
+                            &request.scope,
+                            reply,
+                            Instant::now(),
+                        )
+                    })
+                })
+                .with_fail(move |s, msg| {
+                    crate::view::panels::connections::fail_scope(s, &fail_scope, msg)
+                }))
+            }
+            Action::SearchChats(read) => Ok(Self::new(read.session, move |api| {
+                let reply = api
+                    .map_err(|_| "搜索会话已经改变。".to_owned())
+                    .and_then(|c| c.get(&format!("/search?q={}&scope=all", encode(&read.words))))
+                    .and_then(worker::parse_search_results);
+                UiApply::state(move |s| search::receive(s, read, reply))
+            })),
+            Action::ReadLocalChats(read) => {
+                let fail_read = read.clone();
+                Ok(Self::new(read.session, move |api| {
+                    let reply = api.and_then(|c| crate::view::local_chats::fetch(&c, &read));
+                    UiApply::state(move |s| crate::view::local_chats::read_finished(s, read, reply))
+                })
+                .with_fail(move |s, msg| {
+                    crate::view::local_chats::read_finished(s, fail_read, Err(msg.into()))
+                }))
+            }
+            Action::ExportThreadCopy { bot, thread } => {
+                let mut path = format!("/bots/{}/export", encode(&bot));
+                if let Some(thread) = thread.as_deref().filter(|t| !t.is_empty()) {
+                    path.push_str(&format!("?thread={}", encode(thread)));
+                }
+                Ok(Self::new(session, move |api| {
+                    let reply = api.and_then(|c| {
+                        c.get_slow(&path, 30).and_then(|v| {
+                            v["markdown"]
+                                .as_str()
+                                .filter(|md| !md.is_empty())
+                                .map(str::to_owned)
+                                .ok_or_else(|| genmubot_client_core::i18n::t("导出内容为空。", &[]))
+                        })
+                    });
+                    UiApply::new(move |s, tx| apply_thread_export_copied(s, tx, session, reply))
+                }))
+            }
+            other => Err(Box::new(other)),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum MutationSlot {
+    Blocking,
+    Model(ModelTarget),
+    Tuning(ModelTarget),
+    ComputerMove(String),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct WorkerRefresh {
+    pub(super) lists: bool,
+    pub(super) chat: bool,
+    pub(super) waiting: bool,
+}
+
+impl WorkerRefresh {
+    const NONE: Self = Self {
+        lists: false,
+        chat: false,
+        waiting: false,
+    };
+    const CHAT_ONLY: Self = Self {
+        lists: false,
+        chat: true,
+        waiting: false,
+    };
+    const LISTS_ONLY: Self = Self {
+        lists: true,
+        chat: false,
+        waiting: false,
+    };
+    const LISTS_AND_CHAT: Self = Self {
+        lists: true,
+        chat: true,
+        waiting: false,
+    };
+    const WAITING: Self = Self {
+        lists: true,
+        chat: true,
+        waiting: true,
+    };
+}
+
+type MutationExecFn =
+    Box<dyn FnOnce(&mut worker::MutationContext<'_>) -> Result<UiApply, String> + Send>;
+type MutationFailFn = Box<dyn FnOnce(&mut State, &str) -> bool + Send>;
+
+pub(crate) struct MutationJob {
+    pub(super) slot: MutationSlot,
+    pub(super) refresh: WorkerRefresh,
+    pub(super) invalidate_in_flight_lists: bool,
+    pub(super) poll_after: bool,
+    pub(super) orders_after_send: bool,
+    pub(super) after_finished: bool,
+    pub(super) flush_preferences_first: bool,
+    pub(super) sign_out: bool,
+    surfaces_dispatch_error: bool,
+    pub(super) execute: MutationExecFn,
+    on_fail: MutationFailFn,
+}
+
+impl MutationJob {
+    fn base(
+        slot: MutationSlot,
+        refresh: WorkerRefresh,
+        execute: impl FnOnce(&mut worker::MutationContext<'_>) -> Result<UiApply, String>
+        + Send
+        + 'static,
+    ) -> Self {
+        Self {
+            slot,
+            refresh,
+            invalidate_in_flight_lists: true,
+            poll_after: true,
+            orders_after_send: false,
+            after_finished: false,
+            flush_preferences_first: false,
+            sign_out: false,
+            surfaces_dispatch_error: false,
+            execute: Box::new(execute),
+            on_fail: Box::new(|_, _| false),
+        }
+    }
+
+    fn with_fail(mut self, f: impl FnOnce(&mut State, &str) -> bool + Send + 'static) -> Self {
+        self.on_fail = Box::new(f);
+        self
+    }
+
+    fn direct(mut self) -> Self {
+        self.poll_after = false;
+        self
+    }
+
+    fn surfaces_error(mut self) -> Self {
+        self.surfaces_dispatch_error = true;
+        self
+    }
+
+    pub(crate) fn rollback(self, state: &mut State, message: &str) -> bool {
+        (self.on_fail)(state, message)
+    }
+
+    pub(crate) fn fail(self, state: &mut State, message: &str, surface_all: bool) -> bool {
+        let mut changed = (self.on_fail)(state, message);
+        if surface_all || self.surfaces_dispatch_error {
+            state.error = Some(message.to_owned());
+            changed = true;
+        }
+        changed
+    }
+
+    pub(crate) fn from_action(state: Option<&State>, session: u32, action: Action) -> Self {
+        let model_op = state.and_then(|s| s.model_operation(&action));
+        let model_slot = match &model_op {
+            Some((target, true)) => MutationSlot::Model(target.clone()),
+            Some((target, false)) => MutationSlot::Tuning(target.clone()),
+            None => MutationSlot::Blocking,
+        };
+        let model_rollback = move |s: &mut State, _: &str| {
+            let mut changed = false;
+            if let Some((target, switches)) = model_op {
+                changed |= s.pending_composer_speeds.remove(&target).is_some();
+                if switches {
+                    s.model_changes.insert(target, ModelChangeStatus::Failed);
+                    changed = true;
+                }
+            }
+            changed
+        };
+        match action {
+            Action::BotOperation(op)
+                if matches!(op, crate::bot_operations::BotAction::SetComputer { .. }) =>
+            {
+                let bot = op.target_bot().unwrap().to_owned();
+                let fail_op = op.clone();
+                Self::base(
+                    MutationSlot::ComputerMove(bot),
+                    WorkerRefresh::NONE,
+                    move |ctx| ctx.defer(worker::MutationLifecycle::MoveComputer(op)),
+                )
+                .direct()
+                .with_fail(move |s, msg| {
+                    crate::view::bot_details::apply_error(
+                        s,
+                        &fail_op,
+                        &crate::bot_operations::BotError {
+                            message: msg.to_owned(),
+                            mutation_attempted: false,
+                            readback: None,
+                        },
+                    );
+                    true
+                })
+            }
+            Action::BotOperation(op) => {
+                let fail_op = op.clone();
+                Self::base(
+                    MutationSlot::Blocking,
+                    WorkerRefresh::LISTS_AND_CHAT,
+                    move |ctx| {
+                        let result = match ctx.api() {
+                            Ok(api) => crate::bot_operations::execute(api, &op),
+                            Err(message) => Err(crate::bot_operations::BotError {
+                                message,
+                                mutation_attempted: false,
+                                readback: None,
+                            }),
+                        };
+                        let reply = result
+                            .as_ref()
+                            .map(|_| UiApply::noop())
+                            .map_err(|e| e.message.clone());
+                        ctx.emit(Event::BotOperation {
+                            action: CapturedBotAction(op),
+                            result,
+                            move_receipt: None,
+                        });
+                        reply
+                    },
+                )
+                .direct()
+                .with_fail(move |s, msg| {
+                    crate::view::bot_details::apply_error(
+                        s,
+                        &fail_op,
+                        &crate::bot_operations::BotError {
+                            message: msg.to_owned(),
+                            mutation_attempted: false,
+                            readback: None,
+                        },
+                    );
+                    true
+                })
+            }
+            Action::Ext(ext) => {
+                let fail_ext = ext.clone();
+                Self::base(MutationSlot::Blocking, WorkerRefresh::NONE, move |ctx| {
+                    ctx.defer(worker::MutationLifecycle::RunExt(ext.payload))
+                })
+                .direct()
+                .with_fail(move |s, msg| {
+                    let wrapped = Action::Ext(fail_ext);
+                    let hooks = Arc::clone(&s.hooks);
+                    hooks.runtime().on_action_dispatch_error(s, &wrapped, msg)
+                })
+            }
+            Action::RetrySnapshot(snapshot) => {
+                let mut job = Self::base(MutationSlot::Blocking, WorkerRefresh::NONE, move |ctx| {
+                    ctx.defer(worker::MutationLifecycle::RetrySnapshot(Box::new(snapshot)))
+                });
+                job.invalidate_in_flight_lists = false;
+                job.orders_after_send = true;
+                job
+            }
+            Action::PromoteQueued {
+                scope,
+                task,
+                expected,
+                target,
+            } => {
+                let mut job = Self::base(
+                    MutationSlot::Blocking,
+                    WorkerRefresh::CHAT_ONLY,
+                    move |ctx| {
+                        let api = ctx.api()?;
+                        if scope.session != session {
+                            return Err("后台已经重启，请检查当前状态后再试。".into());
+                        }
+                        api.patch(
+                            &worker::queued_path(&scope.conversation, &task),
+                            json!({
+                                "expected": expected,
+                                "content": expected,
+                                "supplement": target,
+                            }),
+                        )?;
+                        Ok(UiApply::new(move |s, tx| {
+                            apply_queued_promoted(s, scope, tx)
+                        }))
+                    },
+                );
+                job.invalidate_in_flight_lists = false;
+                job.orders_after_send = true;
+                job
+            }
+            Action::TakeMailApproval {
+                id,
+                payload_hash,
+                island,
+                draft,
+            } => Self::base(
+                MutationSlot::Blocking,
+                WorkerRefresh::LISTS_AND_CHAT,
+                move |ctx| {
+                    worker::reject_mail_for_edit(ctx.api()?, &id, &payload_hash)?;
+                    Ok(UiApply::state(move |s| {
+                        apply_mail_approval_rejected(s, session, island, draft)
+                    }))
+                },
+            )
+            .direct()
+            .surfaces_error(),
+            Action::UpgradeLocalChats(request) => {
+                let fail_session = request.session;
+                let fail_seq = request.sequence;
+                Self::base(
+                    MutationSlot::Blocking,
+                    WorkerRefresh::LISTS_ONLY,
+                    move |ctx| {
+                        let sequence = request.sequence;
+                        let reply = ctx
+                            .api()
+                            .and_then(|c| crate::view::local_chats::execute(c, &request));
+                        Ok(UiApply::state(move |s| {
+                            crate::view::local_chats::upgrade_finished(s, session, sequence, reply)
+                        }))
+                    },
+                )
+                .direct()
+                .with_fail(move |s, msg| {
+                    crate::view::local_chats::upgrade_finished(
+                        s,
+                        fail_session,
+                        fail_seq,
+                        Err(msg.into()),
+                    )
+                })
+            }
+            Action::Connector(request) => {
+                let fail_scope = request.scope.clone();
+                Self::base(
+                    MutationSlot::Blocking,
+                    WorkerRefresh::LISTS_ONLY,
+                    move |ctx| {
+                        let scope = request.scope.clone();
+                        let reply = ctx.api().and_then(|api| request.execute(api));
+                        Ok(UiApply::state(move |s| {
+                            crate::view::panels::connections::finish(
+                                s,
+                                &scope,
+                                reply,
+                                Instant::now(),
+                            )
+                        }))
+                    },
+                )
+                .direct()
+                .with_fail(move |s, msg| {
+                    crate::view::panels::connections::fail_scope(s, &fail_scope, msg)
+                })
+            }
+            Action::MarketSeller(request) => {
+                let fail_req = request.clone();
+                Self::base(
+                    MutationSlot::Blocking,
+                    WorkerRefresh::LISTS_ONLY,
+                    move |ctx| {
+                        let reply = ctx.api().and_then(|api| request.execute(api));
+                        Ok(UiApply::state(move |s| {
+                            crate::view::market::seller_result(s, &request, reply)
+                        }))
+                    },
+                )
+                .direct()
+                .with_fail(move |s, msg| {
+                    crate::view::market::seller_result(s, &fail_req, Err(msg.to_owned()))
+                })
+            }
+            Action::MarketPurchase(purchase) => {
+                let fail_purchase = purchase.clone();
+                Self::base(
+                    MutationSlot::Blocking,
+                    WorkerRefresh::LISTS_ONLY,
+                    move |ctx| {
+                        let reply = ctx.api().and_then(|api| purchase.execute(api));
+                        Ok(UiApply::state(move |s| {
+                            crate::view::market::purchase_result(s, &purchase, reply)
+                        }))
+                    },
+                )
+                .direct()
+                .with_fail(move |s, msg| {
+                    crate::view::market::purchase_result(s, &fail_purchase, Err(msg.to_owned()))
+                })
+            }
+            Action::CloseThread { target, confirmed } => Self::base(
+                MutationSlot::Blocking,
+                WorkerRefresh::LISTS_AND_CHAT,
+                move |ctx| {
+                    ctx.close_thread(&target, confirmed)?;
+                    Ok(UiApply::state(move |s| {
+                        apply_thread_closed(s, session, target)
+                    }))
+                },
+            )
+            .direct(),
+            Action::AccountSignOut => {
+                let mut job = Self::base(
+                    MutationSlot::Blocking,
+                    WorkerRefresh::LISTS_AND_CHAT,
+                    move |ctx| match ctx.run_mutate(Action::AccountSignOut) {
+                        Ok(_) => ctx.defer(worker::MutationLifecycle::CompleteSignOut),
+                        Err(error) => {
+                            ctx.emit(Event::SignOutFinished(false));
+                            let _ =
+                                ctx.finish_panel_mutation("/genmu/signout", &Err(error.clone()));
+                            Err(error)
+                        }
+                    },
+                )
+                .with_fail(|s, _| {
+                    s.leave_after_sign_out = None;
+                    false
+                });
+                job.flush_preferences_first = true;
+                job.sign_out = true;
+                job
+            }
+            Action::SaveSettings(body) => {
+                let avatar = body["owner_avatar"].as_str().map(str::to_owned);
+                Self::base(
+                    MutationSlot::Blocking,
+                    WorkerRefresh::LISTS_AND_CHAT,
+                    move |ctx| {
+                        let result = ctx.run_mutate(Action::SaveSettings(body));
+                        if ctx.finish_panel_mutation("/settings", &result) {
+                            return Ok(UiApply::noop());
+                        }
+                        let _ = result?;
+                        Ok(match avatar {
+                            Some(avatar) => UiApply::state(move |s| {
+                                apply_owner_avatar_saved(s, session, avatar)
+                            }),
+                            None => UiApply::noop(),
+                        })
+                    },
+                )
+            }
+            Action::OldData(import) => Self::base(
+                MutationSlot::Blocking,
+                WorkerRefresh::LISTS_AND_CHAT,
+                move |ctx| {
+                    let result = ctx.run_mutate(Action::OldData(import));
+                    if ctx.finish_panel_mutation(crate::view::old_data::PATH, &result) {
+                        return Ok(UiApply::noop());
+                    }
+                    result.map(|_| UiApply::noop())
+                },
+            ),
+            Action::MoveSpace(folder) => Self::base(
+                MutationSlot::Blocking,
+                WorkerRefresh::LISTS_AND_CHAT,
+                move |ctx| {
+                    let result = ctx.run_mutate(Action::MoveSpace(folder));
+                    if ctx.finish_panel_mutation(crate::view::panels::storage::PATH, &result) {
+                        return Ok(UiApply::noop());
+                    }
+                    result.map(|_| UiApply::noop())
+                },
+            ),
+            Action::ForgetTurn(forget) => {
+                let scope = forget.scope.clone();
+                let task = forget.task.clone();
+                Self::base(
+                    MutationSlot::Blocking,
+                    WorkerRefresh::LISTS_AND_CHAT,
+                    move |ctx| {
+                        let _ = ctx.run_mutate(Action::ForgetTurn(forget))?;
+                        ctx.emit(Event::TurnForgot { scope, task });
+                        Ok(UiApply::noop())
+                    },
+                )
+            }
+            Action::RevertTurn(rev) => {
+                let dry_run = rev.dry_run;
+                let scope = rev.scope.clone();
+                let task = rev.task.clone();
+                let fail_bot = scope.conversation.bot.clone();
+                let fail_task = task.clone();
+                Self::base(
+                    MutationSlot::Blocking,
+                    WorkerRefresh::LISTS_AND_CHAT,
+                    move |ctx| {
+                        let result = ctx.run_mutate(Action::RevertTurn(rev));
+                        if dry_run {
+                            Ok(UiApply::state(move |s| {
+                                if s.backend_session != Some(scope.session) {
+                                    return false;
+                                }
+                                crate::view::changes::apply_preview(
+                                    s,
+                                    &scope.conversation.bot,
+                                    &task,
+                                    result,
+                                );
+                                true
+                            }))
+                        } else {
+                            let _ = result?;
+                            Ok(UiApply::state(move |s| {
+                                if s.backend_session != Some(scope.session) {
+                                    return false;
+                                }
+                                crate::view::changes::clear_selection(
+                                    s,
+                                    &scope.conversation.bot,
+                                    &task,
+                                );
+                                true
+                            }))
+                        }
+                    },
+                )
+                .with_fail(move |s, msg| {
+                    if !dry_run {
+                        return false;
+                    }
+                    let key = crate::view::changes::scope_key(&fail_bot, &fail_task);
+                    if s.changes.preview.as_ref().is_some_and(|p| p.key == key) {
+                        crate::view::changes::apply_preview(
+                            s,
+                            &fail_bot,
+                            &fail_task,
+                            Err(msg.to_owned()),
+                        );
+                        return true;
+                    }
+                    false
+                })
+            }
+            action @ Action::HandoffThread { .. } => {
+                let Action::HandoffThread { ref scope, .. } = action else {
+                    unreachable!()
+                };
+                let scope = scope.clone();
+                let fail_scope = scope.clone();
+                Self::base(
+                    MutationSlot::Blocking,
+                    WorkerRefresh::LISTS_AND_CHAT,
+                    move |ctx| {
+                        let result = ctx.run_mutate(action);
+                        let err = result.as_ref().err().cloned();
+                        ctx.emit(Event::Ui(UiApply::state(move |s| {
+                            apply_thread_compact(s, scope, result)
+                        })));
+                        match err {
+                            Some(e) => Err(e),
+                            None => Ok(UiApply::noop()),
+                        }
+                    },
+                )
+                .surfaces_error()
+                .with_fail(move |s, _| {
+                    if s.handoff_in_flight.as_ref() == Some(&fail_scope) {
+                        s.handoff_in_flight = None;
+                        s.handoff_is_fork = false;
+                        return true;
+                    }
+                    false
+                })
+            }
+            action @ Action::ForkThread { .. } => {
+                let Action::ForkThread { ref scope, .. } = action else {
+                    unreachable!()
+                };
+                let scope = scope.clone();
+                let fail_scope = scope.clone();
+                Self::base(
+                    MutationSlot::Blocking,
+                    WorkerRefresh::LISTS_AND_CHAT,
+                    move |ctx| {
+                        let result = ctx.run_mutate(action);
+                        let err = result.as_ref().err().cloned();
+                        ctx.emit(Event::Ui(UiApply::state(move |s| {
+                            apply_thread_fork(s, scope, result)
+                        })));
+                        match err {
+                            Some(e) => Err(e),
+                            None => Ok(UiApply::noop()),
+                        }
+                    },
+                )
+                .surfaces_error()
+                .with_fail(move |s, _| {
+                    if s.handoff_in_flight.as_ref() == Some(&fail_scope) {
+                        s.handoff_in_flight = None;
+                        s.handoff_is_fork = false;
+                        return true;
+                    }
+                    false
+                })
+            }
+            action @ Action::BatchActions { .. } => {
+                Self::base(MutationSlot::Blocking, WorkerRefresh::WAITING, move |ctx| {
+                    ctx.run_mutate(action).map(|_| UiApply::noop())
+                })
+            }
+            action @ Action::CreateBot { .. } => Self::base(
+                MutationSlot::Blocking,
+                WorkerRefresh::LISTS_AND_CHAT,
+                move |ctx| {
+                    let bot = ctx.run_mutate(action)?;
+                    Ok(UiApply::state(move |s| apply_bot_created(s, bot)))
+                },
+            ),
+            action @ Action::ClaimCat { .. } => {
+                let Action::ClaimCat { ref question, .. } = action else {
+                    unreachable!()
+                };
+                let question = question.clone();
+                let mut job = Self::base(
+                    MutationSlot::Blocking,
+                    WorkerRefresh::LISTS_AND_CHAT,
+                    move |ctx| {
+                        let bot = ctx.run_mutate(action)?;
+                        Ok(UiApply::state(move |s| {
+                            apply_cat_claimed(s, session, bot, question)
+                        }))
+                    },
+                );
+                job.after_finished = true;
+                job
+            }
+            action @ Action::SaveRoom { .. } => Self::base(
+                MutationSlot::Blocking,
+                WorkerRefresh::LISTS_AND_CHAT,
+                move |ctx| {
+                    let room = ctx.run_mutate(action)?;
+                    Ok(UiApply::state(move |s| apply_room_saved(s, session, room)))
+                },
+            ),
+            Action::SetRoomMode { id, mode } => {
+                let fallback_mode = mode.clone();
+                let room_id = id.clone();
+                Self::base(
+                    MutationSlot::Blocking,
+                    WorkerRefresh::LISTS_AND_CHAT,
+                    move |ctx| {
+                        let reply = ctx.run_mutate(Action::SetRoomMode { id, mode })?;
+                        let saved = reply["room_mode"]
+                            .as_str()
+                            .unwrap_or(&fallback_mode)
+                            .to_owned();
+                        Ok(UiApply::state(move |s| {
+                            apply_room_mode_saved(s, session, room_id, saved)
+                        }))
+                    },
+                )
+                .surfaces_error()
+            }
+            action @ Action::SummarizeRoom { .. } => Self::base(
+                MutationSlot::Blocking,
+                WorkerRefresh::LISTS_AND_CHAT,
+                move |ctx| ctx.run_mutate(action).map(|_| UiApply::noop()),
+            )
+            .surfaces_error(),
+            Action::ClearIsland(id) => {
+                let cleared_id = id.clone();
+                Self::base(
+                    MutationSlot::Blocking,
+                    WorkerRefresh::LISTS_AND_CHAT,
+                    move |ctx| {
+                        let _ = ctx.run_mutate(Action::ClearIsland(id))?;
+                        Ok(UiApply::state(move |s| {
+                            crate::view::island_dock::clear_confirmed(s, session, &cleared_id)
+                        }))
+                    },
+                )
+            }
+            Action::SaveBot { id, body } => {
+                let bot = id.clone();
+                let avatar_saved = body
+                    .as_object()
+                    .is_some_and(|fields| fields.keys().any(|k| k.starts_with("avatar_")));
+                Self::base(
+                    MutationSlot::Blocking,
+                    WorkerRefresh::LISTS_AND_CHAT,
+                    move |ctx| {
+                        let value = ctx.run_mutate(Action::SaveBot { id, body })?;
+                        Ok(UiApply::state(move |s| {
+                            apply_bot_saved(s, session, bot, value, avatar_saved)
+                        }))
+                    },
+                )
+            }
+            Action::ChooseModel { id, body } => {
+                let bot = id.clone();
+                let avatar_saved = body
+                    .as_object()
+                    .is_some_and(|fields| fields.keys().any(|k| k.starts_with("avatar_")));
+                let mut job = Self::base(model_slot, WorkerRefresh::LISTS_AND_CHAT, move |ctx| {
+                    let value = ctx.run_mutate(Action::ChooseModel { id, body })?;
+                    Ok(UiApply::state(move |s| {
+                        apply_bot_saved(s, session, bot, value, avatar_saved)
+                    }))
+                })
+                .with_fail(model_rollback);
+                job.orders_after_send = true;
+                job
+            }
+            Action::ChooseTabModel { id, thread, body } => {
+                let bot = id.clone();
+                let tab = thread.clone();
+                let mut job = Self::base(model_slot, WorkerRefresh::LISTS_AND_CHAT, move |ctx| {
+                    let value = ctx.run_mutate(Action::ChooseTabModel { id, thread, body })?;
+                    if value["id"] == tab {
+                        Ok(UiApply::state(move |s| {
+                            apply_tab_model_saved(s, session, bot, tab, value)
+                        }))
+                    } else {
+                        Ok(UiApply::noop())
+                    }
+                })
+                .with_fail(model_rollback);
+                job.orders_after_send = true;
+                job
+            }
+            Action::ChooseCompanyModel { id, body } => {
+                let mut job = Self::base(model_slot, WorkerRefresh::LISTS_AND_CHAT, move |ctx| {
+                    let model = ctx.run_mutate(Action::ChooseCompanyModel { id, body })?;
+                    Ok(UiApply::state(move |s| {
+                        apply_company_model_saved(s, session, model)
+                    }))
+                })
+                .with_fail(model_rollback);
+                job.orders_after_send = true;
+                job
+            }
+            Action::UpdateThreadMeta {
+                bot,
+                thread,
+                title,
+                pinned,
+            } => {
+                let bot_id = bot.clone();
+                let tab = thread.clone();
+                Self::base(
+                    MutationSlot::Blocking,
+                    WorkerRefresh::LISTS_AND_CHAT,
+                    move |ctx| {
+                        let value = ctx.run_mutate(Action::UpdateThreadMeta {
+                            bot,
+                            thread,
+                            title,
+                            pinned,
+                        })?;
+                        Ok(UiApply::state(move |s| {
+                            apply_thread_meta_saved(s, session, bot_id, tab, value)
+                        }))
+                    },
+                )
+            }
+            Action::ToggleBookmark {
+                bot,
+                entry_id,
+                bookmarked,
+            } => {
+                let bot_id = bot.clone();
+                Self::base(
+                    MutationSlot::Blocking,
+                    WorkerRefresh::LISTS_AND_CHAT,
+                    move |ctx| {
+                        let _ = ctx.run_mutate(Action::ToggleBookmark {
+                            bot,
+                            entry_id,
+                            bookmarked,
+                        })?;
+                        let path = crate::model::bookmarks_path(&bot_id);
+                        let value = ctx.api().and_then(|c| c.get(&path));
+                        ctx.emit(Event::PanelFor {
+                            session,
+                            path,
+                            value,
+                        });
+                        Ok(UiApply::noop())
+                    },
+                )
+            }
+            action @ Action::ExportThreadToSpace { .. } => Self::base(
+                MutationSlot::Blocking,
+                WorkerRefresh::LISTS_AND_CHAT,
+                move |ctx| {
+                    let value = ctx.run_mutate(action)?;
+                    Ok(UiApply::state(move |s| {
+                        apply_thread_exported_to_space(s, session, value)
+                    }))
+                },
+            ),
+            Action::ProviderOperation {
+                id,
+                operation,
+                body,
+                computer,
+            } => {
+                let p_id = id.clone();
+                let p_op = operation.clone();
+                let p_comp = computer.clone();
+                let code_job = (operation == "code")
+                    .then(|| body["job"].as_str().map(str::to_owned))
+                    .flatten();
+                let read_back = crate::model::providers_on(computer.as_deref());
+                let shared_choices = operation == "choices" && body.get("team_revision").is_some();
+                Self::base(
+                    MutationSlot::Blocking,
+                    WorkerRefresh::LISTS_AND_CHAT,
+                    move |ctx| {
+                        let result = ctx.run_mutate(Action::ProviderOperation {
+                            id,
+                            operation,
+                            body,
+                            computer,
+                        });
+                        ctx.finish_provider(
+                            p_id,
+                            p_op,
+                            p_comp,
+                            code_job,
+                            read_back,
+                            shared_choices,
+                            result,
+                        )
+                    },
+                )
+            }
+            Action::SaveVendor { id, body, computer } => {
+                let p_id = id.clone().unwrap_or_else(|| "new".into());
+                let p_comp = computer.clone();
+                let read_back = crate::model::providers_on(computer.as_deref());
+                Self::base(
+                    MutationSlot::Blocking,
+                    WorkerRefresh::LISTS_AND_CHAT,
+                    move |ctx| {
+                        let result = ctx.run_mutate(Action::SaveVendor { id, body, computer });
+                        ctx.finish_provider(
+                            p_id,
+                            "vendor-save".into(),
+                            p_comp,
+                            None,
+                            read_back,
+                            false,
+                            result,
+                        )
+                    },
+                )
+            }
+            Action::DeleteVendor { id, computer } => {
+                let p_id = id.clone();
+                let p_comp = computer.clone();
+                let read_back = crate::model::providers_on(computer.as_deref());
+                Self::base(
+                    MutationSlot::Blocking,
+                    WorkerRefresh::LISTS_AND_CHAT,
+                    move |ctx| {
+                        let result = ctx.run_mutate(Action::DeleteVendor { id, computer });
+                        ctx.finish_provider(
+                            p_id,
+                            "vendor-delete".into(),
+                            p_comp,
+                            None,
+                            read_back,
+                            false,
+                            result,
+                        )
+                    },
+                )
+            }
+            Action::Team {
+                path,
+                change,
+                reply,
+            } => {
+                let inline_path = match &reply {
+                    crate::model::TeamReply::Inline(p) => Some(p.clone()),
+                    _ => None,
+                };
+                let is_inline = inline_path.is_some();
+                let team_reply = reply.clone();
+                Self::base(
+                    MutationSlot::Blocking,
+                    WorkerRefresh::LISTS_AND_CHAT,
+                    move |ctx| {
+                        let result = ctx.run_mutate(Action::Team {
+                            path,
+                            change,
+                            reply,
+                        });
+                        ctx.emit_team_reply(team_reply, is_inline, &result);
+                        if is_inline {
+                            Ok(UiApply::noop())
+                        } else {
+                            result.map(|_| UiApply::noop())
+                        }
+                    },
+                )
+                .with_fail(move |s, msg| match &inline_path {
+                    Some(reply_path) => crate::view::space::page::memory_restore_answered(
+                        s,
+                        reply_path,
+                        &Err(msg.to_owned()),
+                    ),
+                    None => false,
+                })
+            }
+            Action::Routine { bot_id, change } => {
+                let r_bot = bot_id.clone();
+                let (saved, deleted, ran) = match &change {
+                    crate::model::RoutineChange::Create(_) => (true, None, None),
+                    crate::model::RoutineChange::Update { body, .. } => {
+                        let saved = body.get("name").is_some()
+                            || body.get("prompt").is_some()
+                            || body.get("schedule").is_some()
+                            || body.get("at").is_some()
+                            || body.get("watch").is_some();
+                        (saved, None, None)
+                    }
+                    crate::model::RoutineChange::Run(id)
+                    | crate::model::RoutineChange::Retry(id) => (false, None, Some(id.clone())),
+                    crate::model::RoutineChange::Delete(id) => (false, Some(id.clone()), None),
+                };
+                Self::base(
+                    MutationSlot::Blocking,
+                    WorkerRefresh::LISTS_AND_CHAT,
+                    move |ctx| {
+                        let _ = ctx.run_mutate(Action::Routine { bot_id, change })?;
+                        let global_path = crate::view::panels::routines::PATH;
+                        ctx.emit(Event::PanelFor {
+                            session,
+                            path: global_path.into(),
+                            value: ctx.api().and_then(|c| c.get(global_path)),
+                        });
+                        if !r_bot.is_empty() {
+                            let bot_path =
+                                format!("/bots/{}/routines", crate::composition::encode(&r_bot));
+                            ctx.emit(Event::PanelFor {
+                                session,
+                                value: ctx.api().and_then(|c| c.get(&bot_path)),
+                                path: bot_path,
+                            });
+                        }
+                        if let Some(rid) = ran {
+                            let cache_path = crate::view::panels::routines::runs_path(&rid);
+                            let fetch_path = crate::view::panels::routines::runs_request_path(
+                                &rid,
+                                &r_bot,
+                                !r_bot.is_empty(),
+                            );
+                            ctx.emit(Event::PanelFor {
+                                session,
+                                value: ctx.api().and_then(|c| c.get(&fetch_path)),
+                                path: cache_path,
+                            });
+                        }
+                        Ok(UiApply::state(move |s| {
+                            apply_routine_mutated(s, session, saved, deleted)
+                        }))
+                    },
+                )
+            }
+            action @ Action::SaveUsageBudget { .. } => Self::base(
+                MutationSlot::Blocking,
+                WorkerRefresh::LISTS_AND_CHAT,
+                move |ctx| {
+                    let reply = ctx.run_mutate(action);
+                    Ok(UiApply::state(move |s| {
+                        apply_usage_budget_saved(s, session, reply)
+                    }))
+                },
+            )
+            .with_fail(|s, msg| {
+                s.usage.budget_busy = false;
+                s.usage.budget_error = Some(msg.to_owned());
+                true
+            }),
+            action @ (Action::CreateBackup { .. } | Action::DeleteBackup { .. }) => {
+                let created = matches!(action, Action::CreateBackup { .. });
+                Self::base(
+                    MutationSlot::Blocking,
+                    WorkerRefresh::LISTS_AND_CHAT,
+                    move |ctx| {
+                        let result = ctx.run_mutate(action);
+                        if result.is_ok() {
+                            let backups_path = crate::view::panels::storage::BACKUPS;
+                            ctx.emit(Event::PanelFor {
+                                session,
+                                path: backups_path.into(),
+                                value: ctx.api().and_then(|c| c.get(backups_path)),
+                            });
+                        }
+                        let reply = result.map(|_| ());
+                        Ok(UiApply::state(move |s| {
+                            apply_backup_finished(s, session, created, reply)
+                        }))
+                    },
+                )
+                .with_fail(|s, msg| {
+                    s.backup_busy = false;
+                    s.backup_error = Some(msg.to_owned());
+                    true
+                })
+            }
+            other => Self::base(
+                MutationSlot::Blocking,
+                WorkerRefresh::LISTS_AND_CHAT,
+                move |ctx| ctx.run_mutate(other).map(|_| UiApply::noop()),
+            ),
         }
     }
 }
@@ -295,7 +1441,9 @@ pub(super) enum Command {
     Mutation {
         operation: u64,
         session: u32,
+        #[cfg(any(test, feature = "fixtures"))]
         action: Action,
+        job: MutationJob,
     },
     Send {
         origin: SendOrigin,
@@ -321,6 +1469,26 @@ pub(super) enum Command {
     Quit,
 }
 
+impl Command {
+    pub(super) fn mutation(
+        state: Option<&State>,
+        operation: u64,
+        session: u32,
+        action: Action,
+    ) -> Self {
+        #[cfg(any(test, feature = "fixtures"))]
+        let captured = action.clone();
+        let job = MutationJob::from_action(state, session, action);
+        Self::Mutation {
+            operation,
+            session,
+            #[cfg(any(test, feature = "fixtures"))]
+            action: captured,
+            job,
+        }
+    }
+}
+
 #[cfg_attr(test, derive(Debug))]
 pub(super) struct PreparedUserRetry {
     pub(super) id: i64,
@@ -333,7 +1501,8 @@ pub(super) struct PreparedUserRetry {
 pub(crate) struct PreparedChat {
     pub(super) bot_id: Option<String>,
     pub(super) has_threads_array: bool,
-    #[cfg_attr(not(all(test, unix)), allow(dead_code))]
+    #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(super) next_cursor: i64,
     #[cfg(test)]
     pub(super) entries: Vec<Value>,
@@ -372,8 +1541,6 @@ pub(crate) enum Event {
     },
     ContentSession(CapturedApi),
     SignOutFinished(bool),
-    OwnedTeamChanged,
-    OwnedTeamDeleted(String),
     /// Something done that needs saying, though it worked.
     Warning(String),
     SessionReset,
@@ -389,13 +1556,6 @@ pub(crate) enum Event {
         bots: Vec<Value>,
         groups: Vec<Value>,
         islands: Vec<Value>,
-    },
-    #[cfg(test)]
-    Chat {
-        view: u64,
-        bot: String,
-        thread: Option<String>,
-        body: Value,
     },
     ChatPrepared {
         view: u64,
@@ -414,7 +1574,7 @@ pub(crate) enum Event {
         view: u64,
         bot: String,
         tab: String,
-        result: Result<Value, String>,
+        result: Result<Box<PreparedChat>, String>,
     },
     DocumentOpened {
         session: u32,
@@ -422,22 +1582,9 @@ pub(crate) enum Event {
         link: std::sync::Arc<crate::view::space::Link>,
     },
     DocumentChanged,
-    MarketPurchase {
-        purchase: crate::view::market::Purchase,
-        reply: Result<Value, String>,
-    },
-    MarketSeller {
-        request: crate::view::market::SellerRequest,
-        reply: Result<Value, String>,
-    },
-    LocalChatsUpgraded {
-        session: u32,
-        sequence: u64,
-        reply: Result<crate::view::local_chats::Upgraded, String>,
-    },
     SearchPage {
         location: SearchLocation,
-        reply: Result<Option<Value>, String>,
+        reply: Result<Option<Box<PreparedChat>>, String>,
     },
     Panel {
         path: String,
@@ -452,10 +1599,7 @@ pub(crate) enum Event {
         key: String,
         sent: String,
         attachment_ids: Vec<String>,
-        snapshot: crate::composition::SendSnapshot,
-    },
-    QueuedPromoted {
-        scope: crate::composition::Scope,
+        snapshot: Box<crate::composition::SendSnapshot>,
     },
     WidgetSent {
         scope: crate::composition::Scope,
@@ -468,10 +1612,6 @@ pub(crate) enum Event {
         key: String,
         error: String,
     },
-    IslandCleared {
-        session: u32,
-        id: String,
-    },
     MentionFiles {
         scope: crate::composition::Scope,
         path: String,
@@ -481,32 +1621,6 @@ pub(crate) enum Event {
     TurnForgot {
         scope: crate::composition::Scope,
         task: String,
-    },
-    RevertPreview {
-        scope: crate::composition::Scope,
-        task: String,
-        reply: Result<Value, String>,
-    },
-    RevertApplied {
-        scope: crate::composition::Scope,
-        task: String,
-    },
-    ThreadHandoff {
-        scope: crate::composition::Scope,
-        reply: Result<Value, String>,
-    },
-    ThreadFork {
-        scope: crate::composition::Scope,
-        reply: Result<Value, String>,
-    },
-    UsageBudgetSaved {
-        session: u32,
-        reply: Result<Value, String>,
-    },
-    BackupFinished {
-        session: u32,
-        created: bool,
-        reply: Result<(), String>,
     },
     /// A message sent again in place of its deleted turn didn't go: its words, for the composer.
     Unsent {
@@ -535,76 +1649,7 @@ pub(crate) enum Event {
         operation: u64,
         reply: Result<(), String>,
     },
-    MailApprovalRejected {
-        operation: u64,
-        session: u32,
-        island: String,
-        draft: crate::mail_operations::DraftData,
-    },
     ReadError(String),
-    Created(Value),
-    CatClaimed {
-        session: u32,
-        bot: Value,
-        question: Option<String>,
-    },
-    RoomSaved {
-        session: u32,
-        room: Value,
-    },
-    RoomModeSaved {
-        session: u32,
-        id: String,
-        mode: String,
-    },
-    BotSaved {
-        session: u32,
-        bot: String,
-        value: Value,
-        avatar_saved: bool,
-    },
-    TabModelSaved {
-        session: u32,
-        bot: String,
-        thread: String,
-        value: Value,
-    },
-    CompanyModelSaved {
-        session: u32,
-        model: Value,
-    },
-    ProviderSaved {
-        session: u32,
-        id: String,
-        operation: String,
-        another_installation: bool,
-        new_vendor: bool,
-        computer: Option<String>,
-        code_job: Option<String>,
-    },
-    OwnerAvatarSaved {
-        session: u32,
-        avatar: String,
-    },
-    ThreadClosed {
-        session: u32,
-        target: crate::composition::Conversation,
-    },
-    ThreadMetaSaved {
-        session: u32,
-        bot: String,
-        thread: String,
-        value: Value,
-    },
-    ThreadExportedToSpace {
-        session: u32,
-        value: Value,
-    },
-    RoutineMutated {
-        session: u32,
-        saved: bool,
-        deleted: Option<String>,
-    },
     Preferences {
         session: u32,
         scope: PreferenceScope,
@@ -616,18 +1661,16 @@ pub(crate) enum Event {
         expected: Value,
         value: Value,
     },
-    #[allow(dead_code)]
-    Ext(crate::hooks::ExtEvent),
 }
 
 impl From<crate::hooks::HookEvent> for Event {
     fn from(event: crate::hooks::HookEvent) -> Self {
         match event {
-            crate::hooks::HookEvent::Ext(ext) => Self::Ext(ext),
-            crate::hooks::HookEvent::Ui(apply) => Self::Ui(UiApply(apply)),
+            crate::hooks::HookEvent::Ui(apply) => Self::Ui(UiApply(Some(apply))),
             crate::hooks::HookEvent::Finished { operation, reply } => {
                 Self::Finished { operation, reply }
             }
+            crate::hooks::HookEvent::Panel { path, value } => Self::Panel { path, value },
             crate::hooks::HookEvent::PanelFor {
                 session,
                 path,
@@ -663,6 +1706,7 @@ pub mod test_support {
                     operation,
                     session,
                     action,
+                    ..
                 } => Some((operation, session, action)),
                 _ => None,
             })
@@ -1344,7 +2388,7 @@ fn interrupt_model_changes(state: &mut State) {
 }
 
 #[cfg(any(test, target_os = "ios", target_os = "android"))]
-fn apply_dictation(s: &mut State, ticket: u64, answer: &Value, session: Option<u32>) -> bool {
+pub fn apply_dictation(s: &mut State, ticket: u64, answer: &Value, session: Option<u32>) -> bool {
     let Some((_, scope)) = s
         .pending_dictation
         .take_if(|(pending, _)| *pending == ticket)
@@ -1436,14 +2480,16 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             return picker_changed | served;
         }
         for action in std::mem::take(&mut state.actions) {
-            #[cfg(any(test, target_os = "ios", target_os = "android"))]
-            if let Action::DictationFinished { ticket, ref answer } = action {
-                apply_dictation(
-                    state,
-                    ticket,
-                    answer,
-                    Some(state.backend_session.unwrap_or(0)),
-                );
+            if let Action::Ext(ref ext) = action {
+                let hooks = Arc::clone(&state.hooks);
+                let session = Some(state.backend_session.unwrap_or(0));
+                if hooks
+                    .runtime()
+                    .handle_ui_action(state, ext, session)
+                    .is_some()
+                {
+                    continue;
+                }
             }
             if matches!(action, Action::OpenUrl(_)) {
                 state.error = Some("合成场景不会打开外部链接。".into());
@@ -1451,7 +2497,7 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             if matches!(action, Action::OpenTerminal { .. }) {
                 state.error = Some("合成场景不会打开系统终端。".into());
             }
-            fail_usage_or_backup(state, &action, "后台尚未连接，请检查当前状态后再操作。");
+            rollback_unconnected_action(state, action, "后台尚未连接，请检查当前状态后再操作。");
         }
         return true;
     }
@@ -1470,18 +2516,6 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         // mail binds a pending action to the open mailbox before applying its completed result.
         fn chat_key(ev: &Event) -> Option<(u64, &str, Option<&str>, &[Value])> {
             match ev {
-                #[cfg(test)]
-                Event::Chat {
-                    view,
-                    bot,
-                    thread,
-                    body,
-                } => Some((
-                    *view,
-                    bot.as_str(),
-                    thread.as_deref(),
-                    body["actions"].as_array().map(Vec::as_slice).unwrap_or(&[]),
-                )),
                 Event::ChatPrepared {
                     view,
                     bot,
@@ -1512,9 +2546,9 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
         let sent_session = match &event {
             Event::Sent { snapshot, .. } => Some(snapshot.scope.session),
-            Event::QueuedPromoted { scope }
-            | Event::WidgetSent { scope, .. }
-            | Event::WidgetFailed { scope, .. } => Some(scope.session),
+            Event::WidgetSent { scope, .. } | Event::WidgetFailed { scope, .. } => {
+                Some(scope.session)
+            }
             _ => None,
         };
         if sent_session.is_some_and(|session| bridge.session != Some(session)) {
@@ -1624,14 +2658,6 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         if let Event::Sent { key, .. } | Event::WidgetSent { key, .. } = &event {
             bridge.attempts.remove(key);
         }
-        if let Event::MailApprovalRejected {
-            operation, session, ..
-        } = &event
-            && (bridge.session != Some(*session)
-                || !bridge.pending_operations.contains_key(operation))
-        {
-            continue;
-        }
         if let Event::Finished { operation, reply } = &event {
             let Some(pending) = bridge.pending_operations.remove(operation) else {
                 continue;
@@ -1737,35 +2763,19 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         if matches!(&event, Event::ChatReloading { view } if *view == state.chat_view) {
             bridge.chat_read_sent = None;
         }
-        if let Event::BotSaved {
-            session,
-            bot,
-            value,
-            ..
-        } = &event
-            && bridge.session == Some(*session)
-            && value["id"] == *bot
-            && state.bots.iter().any(|current| {
-                current["id"] == *bot
-                    && same_model_computer(current, value)
-                    && model_source_changed(current, value)
-            })
-        {
-            bridge
-                .attempts
-                .retain(|key, _| key != bot && !key.starts_with(&format!("{bot}#")));
-        }
         if matches!(&event, Event::SignOutFinished(true)) {
             clear_bridge_snapshot(&bridge);
         }
         let had_preview = state.snapshot_preview;
-        let snapshot_trigger = match &event {
-            Event::Snapshot { .. } | Event::ChatPrepared { .. } => true,
-            #[cfg(test)]
-            Event::Chat { .. } => true,
-            _ => false,
-        };
+        let snapshot_trigger =
+            matches!(&event, Event::Snapshot { .. } | Event::ChatPrepared { .. });
         changed |= apply(state, event, tx);
+        for bot in state.cleared_attempt_bots.drain(..) {
+            let prefix = format!("{bot}#");
+            bridge
+                .attempts
+                .retain(|key, _| key != &bot && !key.starts_with(&prefix));
+        }
         if (had_preview || state.snapshot_preview)
             && (state.error.is_some()
                 || (state.onboarding.active() && !state.onboarding.is_quiet_startup()))
@@ -1869,9 +2879,9 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                     );
                 }
                 other => {
-                    changed |= fail_usage_or_backup(
+                    changed |= rollback_unconnected_action(
                         state,
-                        &other,
+                        other,
                         "后台尚未连接，请检查当前状态后再操作。",
                     );
                 }
@@ -1950,13 +2960,15 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             Action::Scoped { session, action } => (Some(session), *action),
             action => (None, action),
         };
-        #[cfg(any(test, target_os = "ios", target_os = "android"))]
-        if let Action::DictationFinished { ticket, answer } = action {
+        if let Action::Ext(ref ext) = action {
+            let hooks = Arc::clone(&state.hooks);
             let session = bridge
                 .session
                 .filter(|session| bridge.control.session_current(*session));
-            changed |= apply_dictation(state, ticket, &answer, session);
-            continue;
+            if let Some(did_change) = hooks.runtime().handle_ui_action(state, ext, session) {
+                changed |= did_change;
+                continue;
+            }
         }
         if !state.hooks.runtime().is_current_action(state, &action) {
             continue;
@@ -1966,9 +2978,9 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             if matches!(&action, Action::ReadPanel(path) if path == USAGE_STORAGE) {
                 continue;
             }
-            changed |= fail_action_dispatch(
+            changed |= fail_stale_or_unconnected_action(
                 state,
-                &action,
+                action,
                 "后台已经重启，请检查当前状态后手动重试。",
                 true,
             );
@@ -1996,13 +3008,10 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             | Action::SaveRoom { id: Some(id), .. }
             | Action::SetRoomMode { id, .. }
             | Action::SummarizeRoom { id, .. } => state.computer_move_pending(id),
-            Action::AccountSignOut
-            | Action::TeamWorkbench(_)
-            | Action::ChooseOwnedTeam(_)
-            | Action::ChoosePersonalHost { .. }
-            | Action::DeleteOwnedTeam { .. }
-            | Action::MovePrimary(_)
-            | Action::MoveSpace(_) => !state.pending_computer_moves.is_empty(),
+            Action::AccountSignOut | Action::MoveSpace(_) => {
+                !state.pending_computer_moves.is_empty()
+            }
+            Action::Ext(ext) if ext.waits_for_computers => !state.pending_computer_moves.is_empty(),
             _ => model_operation
                 .as_ref()
                 .is_some_and(|(target, _)| state.computer_move_pending(&target.bot)),
@@ -2216,11 +3225,12 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                 let operation = bridge.next_operation;
                 if bridge
                     .commands
-                    .send(Command::Mutation {
+                    .send(Command::mutation(
+                        Some(state),
                         operation,
                         session,
-                        action: Action::BotOperation(action),
-                    })
+                        Action::BotOperation(action),
+                    ))
                     .is_ok()
                 {
                     state.pending_computer_moves.insert(bot, operation);
@@ -2353,7 +3363,8 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                     } else {
                         "后台尚未连接，请检查当前状态后再操作。"
                     };
-                    changed |= fail_action_dispatch(state, &action, reject_msg, false);
+                    changed |= MutationJob::from_action(Some(state), 0, action)
+                        .fail(state, reject_msg, false);
                     continue;
                 }
                 if mutation {
@@ -2363,9 +3374,8 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                 }
                 let command = if mutation {
                     let Some(session) = bridge.session else {
-                        changed |= fail_action_dispatch(
+                        changed |= MutationJob::from_action(Some(state), 0, action).fail(
                             state,
-                            &action,
                             "后台尚未连接，请检查当前状态后再操作。",
                             false,
                         );
@@ -2373,13 +3383,9 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                         continue;
                     };
                     #[cfg(any(test, target_os = "ios", target_os = "android"))]
-                    if matches!(
-                        action,
-                        Action::AccountSignOut
-                            | Action::TeamWorkbench(_)
-                            | Action::ChooseOwnedTeam(_)
-                            | Action::ChoosePersonalHost { .. }
-                    ) {
+                    if matches!(action, Action::AccountSignOut)
+                        || matches!(&action, Action::Ext(ext) if ext.retires_dictation)
+                    {
                         retire_dictation(state);
                     }
                     if matches!(action, Action::AccountSignOut) {
@@ -2406,39 +3412,56 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                     }
                     bridge.next_operation += 1;
                     let operation = bridge.next_operation;
-                    let pending = match model_operation {
-                        Some((target, true)) => {
-                            state
-                                .model_changes
-                                .insert(target.clone(), ModelChangeStatus::Saving(operation));
-                            PendingOperation::Model(target)
-                        }
-                        Some((target, false)) => PendingOperation::Tuning(target),
-                        None => PendingOperation::Blocking,
-                    };
-                    bridge.pending_operations.insert(operation, pending);
-                    Command::Mutation {
-                        operation,
-                        session,
-                        action,
+                    let cmd = Command::mutation(Some(state), operation, session, action);
+                    if let Command::Mutation { job, .. } = &cmd {
+                        let pending = match &job.slot {
+                            MutationSlot::Model(target) => {
+                                state
+                                    .model_changes
+                                    .insert(target.clone(), ModelChangeStatus::Saving(operation));
+                                PendingOperation::Model(target.clone())
+                            }
+                            MutationSlot::Tuning(target) => {
+                                PendingOperation::Tuning(target.clone())
+                            }
+                            MutationSlot::Blocking | MutationSlot::ComputerMove(_) => {
+                                PendingOperation::Blocking
+                            }
+                        };
+                        bridge.pending_operations.insert(operation, pending);
                     }
+                    cmd
                 } else {
                     let Some(session) = bridge.session else {
-                        changed |= fail_usage_or_backup(
+                        changed |= rollback_unconnected_action(
                             state,
-                            &action,
+                            action,
                             "后台尚未连接，请检查当前状态后再操作。",
                         );
                         continue;
                     };
-                    Command::Action(Action::Scoped {
-                        session,
-                        action: Box::new(action),
-                    })
+                    match AsyncJob::try_from_action(session, action) {
+                        Ok(job) => Command::Async(job),
+                        Err(action) => Command::Action(Action::Scoped { session, action }),
+                    }
                 };
                 if let Err(mpsc::SendError(command)) = bridge.commands.send(command) {
-                    if let Command::Mutation { action, .. } | Command::Action(action) = command {
-                        fail_action_dispatch(state, &action, "后台连接已结束。", false);
+                    match command {
+                        Command::Mutation { job, .. } => {
+                            job.fail(state, "后台连接已结束。", false);
+                        }
+                        Command::Async(mut job) => {
+                            job.fail(state, "后台连接已结束。");
+                        }
+                        Command::Action(action) => {
+                            fail_stale_or_unconnected_action(
+                                state,
+                                action,
+                                "后台连接已结束。",
+                                false,
+                            );
+                        }
+                        _ => {}
                     }
                     bridge.pending_operations.clear();
                     state.pending_computer_moves.clear();
@@ -2556,141 +3579,71 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
-pub(crate) fn fail_action_dispatch(
+pub(crate) fn fail_unconnected_mutation(state: &mut State, action: Action) -> bool {
+    MutationJob::from_action(Some(state), 0, action).fail(
+        state,
+        "后台尚未连接，请检查当前状态后再操作。",
+        true,
+    )
+}
+
+fn rollback_unconnected_action(state: &mut State, action: Action, message: &str) -> bool {
+    let inner = match action {
+        Action::Scoped { action, .. } => *action,
+        other => other,
+    };
+    if inner.is_mutation() {
+        MutationJob::from_action(Some(state), 0, inner).rollback(state, message)
+    } else if let Ok(mut job) = AsyncJob::try_from_action(0, inner) {
+        job.fail(state, message)
+    } else {
+        false
+    }
+}
+
+fn fail_stale_or_unconnected_action(
     state: &mut State,
-    action: &Action,
+    action: Action,
     message: &str,
     surface_all: bool,
 ) -> bool {
     let inner = match action {
-        Action::Scoped { action, .. } => action.as_ref(),
+        Action::Scoped { action, .. } => *action,
         other => other,
     };
-    let mut changed = false;
-    if let Some((target, switches)) = state.model_operation(inner) {
-        changed |= state.pending_composer_speeds.remove(&target).is_some();
-        if switches {
-            state
-                .model_changes
-                .insert(target, ModelChangeStatus::Failed);
-            changed = true;
+    if inner.is_mutation() {
+        return MutationJob::from_action(Some(state), 0, inner).fail(state, message, surface_all);
+    }
+    let mut changed = match AsyncJob::try_from_action(0, inner) {
+        Ok(mut job) => job.fail(state, message),
+        Err(other) => {
+            let mut handled = false;
+            if matches!(other.as_ref(), Action::Ext(_)) {
+                let hooks = Arc::clone(&state.hooks);
+                handled |= hooks
+                    .runtime()
+                    .on_action_dispatch_error(state, &other, message);
+            }
+            if let Action::Send {
+                origin: SendOrigin::Widget,
+                key,
+                ..
+            } = other.as_ref()
+            {
+                crate::view::selection_bar::outcome(state, key, Err(message.to_owned()));
+                handled = true;
+            }
+            handled
         }
-    }
-    if matches!(inner, Action::AccountSignOut) {
-        state.leave_after_sign_out = None;
-    }
-    changed |= crate::view::panels::connections::dispatch_error(state, inner, message);
-    changed |= {
-        let hooks = Arc::clone(&state.hooks);
-        hooks
-            .runtime()
-            .on_action_dispatch_error(state, inner, message)
     };
-    changed |= crate::view::local_chats::dispatch_error(state, inner, message);
-    changed |= crate::view::space::page::dispatch_error(state, inner, message);
-    changed |= fail_dev_dispatch(state, inner, message);
-    changed |= fail_usage_or_backup(state, inner, message);
-    changed |= match inner {
-        Action::MarketPurchase(purchase) => {
-            crate::view::market::purchase_result(state, purchase, Err(message.to_owned()))
-        }
-        Action::MarketSeller(request) => {
-            crate::view::market::seller_result(state, request, Err(message.to_owned()))
-        }
-        _ => false,
-    };
-    if let Action::BotOperation(op) = inner {
-        crate::view::bot_details::apply_error(
-            state,
-            op,
-            &crate::bot_operations::BotError {
-                message: message.to_owned(),
-                mutation_attempted: false,
-                readback: None,
-            },
-        );
-        changed = true;
-    }
-    if let Action::Send {
-        origin: SendOrigin::Widget,
-        key,
-        ..
-    } = inner
-    {
-        crate::view::selection_bar::outcome(state, key, Err(message.to_owned()));
-        changed = true;
-    }
-    if surface_all
-        || matches!(
-            inner,
-            Action::TakeMailApproval { .. }
-                | Action::SetRoomMode { .. }
-                | Action::SummarizeRoom { .. }
-        )
-    {
+    if surface_all {
         state.error = Some(message.to_owned());
         changed = true;
     }
     changed
 }
 
-fn fail_usage_or_backup(state: &mut State, action: &Action, message: &str) -> bool {
-    let inner = match action {
-        Action::Scoped { action, .. } => action.as_ref(),
-        other => other,
-    };
-    match inner {
-        Action::SaveUsageBudget { .. } => {
-            state.usage.budget_busy = false;
-            state.usage.budget_error = Some(message.to_owned());
-            true
-        }
-        Action::ExportUsageCsv { .. } => {
-            state.usage.export_busy = false;
-            true
-        }
-        Action::CreateBackup { .. } | Action::DeleteBackup { .. } => {
-            state.backup_busy = false;
-            state.backup_error = Some(message.to_owned());
-            true
-        }
-        _ => false,
-    }
-}
-
-fn fail_dev_dispatch(state: &mut State, action: &Action, message: &str) -> bool {
-    let inner = match action {
-        Action::Scoped { action, .. } => action.as_ref(),
-        other => other,
-    };
-    let mut changed = false;
-    match inner {
-        Action::HandoffThread { scope, .. } | Action::ForkThread { scope, .. } => {
-            if state.handoff_in_flight.as_ref() == Some(scope) {
-                state.handoff_in_flight = None;
-                state.handoff_is_fork = false;
-            }
-            state.error = Some(message.to_owned());
-            changed = true;
-        }
-        Action::RevertTurn(rev) if rev.dry_run => {
-            let key = crate::view::changes::scope_key(&rev.scope.conversation.bot, &rev.task);
-            if state.changes.preview.as_ref().is_some_and(|p| p.key == key) {
-                crate::view::changes::apply_preview(
-                    state,
-                    &rev.scope.conversation.bot,
-                    &rev.task,
-                    Err(message.to_owned()),
-                );
-                changed = true;
-            }
-        }
-        _ => {}
-    }
-    changed
-}
-
-fn apply_thread_compact(
+pub(crate) fn apply_thread_compact(
     state: &mut State,
     scope: crate::composition::Scope,
     reply: Result<Value, String>,
@@ -2714,6 +3667,14 @@ fn apply_thread_compact(
         }
         other => apply_thread_handoff_or_fork(state, scope, other, "已压缩上下文"),
     }
+}
+
+pub(crate) fn apply_thread_fork(
+    state: &mut State,
+    scope: crate::composition::Scope,
+    reply: Result<Value, String>,
+) -> bool {
+    apply_thread_handoff_or_fork(state, scope, reply, "已从此处分叉出新对话")
 }
 
 fn apply_thread_handoff_or_fork(
@@ -2969,10 +3930,6 @@ fn refresh_provider_catalogues(state: &mut State, computer: Option<&str>, settin
 fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
     match event {
         Event::Ui(apply) => apply.run(state, tx),
-        Event::Ext(payload) => {
-            let hooks = Arc::clone(&state.hooks);
-            hooks.runtime().handle_ui_event(state, payload.0)
-        }
         Event::Onboarding(response) => apply_onboarding(state, response, tx),
         Event::BotOperation {
             action,
@@ -2989,19 +3946,6 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
         }
         Event::Connected(session) => apply_connected(state, session),
         Event::SignOutFinished(success) => apply_sign_out_finished(state, success),
-        Event::OwnedTeamChanged => {
-            reset_business_state(state);
-            crate::desktop::downloads::invalidate();
-            true
-        }
-        Event::OwnedTeamDeleted(id) => {
-            if let Some(directory) = state.panel_cache.get_mut(crate::view::panels::OWNED_TEAMS) {
-                crate::view::panels::remove_owned_team_from_directory(directory, &id);
-            }
-            let hooks = Arc::clone(&state.hooks);
-            hooks.runtime().on_owned_team_deleted(state, &id);
-            true
-        }
         Event::Warning(warning) => {
             state.error = Some(warning);
             true
@@ -3018,13 +3962,6 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
             groups,
             islands,
         } => apply_snapshot(state, boot, bots, groups, islands),
-        #[cfg(test)]
-        Event::Chat {
-            view,
-            bot,
-            thread,
-            body,
-        } => apply_chat(state, view, bot, thread, body, tx),
         Event::ChatPrepared {
             view,
             bot,
@@ -3075,17 +4012,6 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
             true
         }
         Event::DocumentChanged => true,
-        Event::MarketPurchase { purchase, reply } => {
-            crate::view::market::purchase_result(state, &purchase, reply)
-        }
-        Event::MarketSeller { request, reply } => {
-            crate::view::market::seller_result(state, &request, reply)
-        }
-        Event::LocalChatsUpgraded {
-            session,
-            sequence,
-            reply,
-        } => crate::view::local_chats::upgrade_finished(state, session, sequence, reply),
         Event::SearchPage { location, reply } => apply_search_page(state, location, reply, tx),
         Event::PanelFor {
             session,
@@ -3103,15 +4029,7 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
             sent,
             attachment_ids,
             snapshot,
-        } => apply_sent(state, key, sent, attachment_ids, snapshot, tx),
-        Event::QueuedPromoted { scope } => {
-            if state.composition_scope().as_ref() == Some(&scope) {
-                state.unread_divider_after = None;
-                state.pending_unread_divider = false;
-                tx.scroll_to_bottom("chat-scroll");
-            }
-            true
-        }
+        } => apply_sent(state, key, sent, attachment_ids, *snapshot, tx),
         Event::WidgetSent {
             scope,
             key,
@@ -3145,9 +4063,6 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
             crate::view::selection_bar::outcome(state, &key, Err(error));
             true
         }
-        Event::IslandCleared { session, id } => {
-            crate::view::island_dock::clear_confirmed(state, session, &id)
-        }
         Event::MentionFiles {
             scope,
             path,
@@ -3160,76 +4075,6 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
             references,
         } => apply_unsent(state, scope, text, references),
         Event::TurnForgot { scope, task } => apply_turn_forgot(state, scope, task),
-        Event::RevertPreview { scope, task, reply } => {
-            if state.backend_session != Some(scope.session) {
-                return false;
-            }
-            crate::view::changes::apply_preview(state, &scope.conversation.bot, &task, reply);
-            true
-        }
-        Event::RevertApplied { scope, task } => {
-            if state.backend_session != Some(scope.session) {
-                return false;
-            }
-            crate::view::changes::clear_selection(state, &scope.conversation.bot, &task);
-            true
-        }
-        Event::ThreadHandoff { scope, reply } => apply_thread_compact(state, scope, reply),
-        Event::ThreadFork { scope, reply } => {
-            apply_thread_handoff_or_fork(state, scope, reply, "已从此处分叉出新对话")
-        }
-        Event::UsageBudgetSaved { session, reply } => {
-            if state.backend_session != Some(session) {
-                return false;
-            }
-            state.usage.budget_busy = false;
-            match reply {
-                Ok(value) => {
-                    state.panel_cache.insert(USAGE_BUDGET.into(), value.clone());
-                    if state.usage.report.is_object() {
-                        state.usage.report["budget"] = value;
-                    }
-                    state.usage.budget_editing = false;
-                    state.usage.budget_error = None;
-                    state.notice = Some(crate::theme::tr("预算设置已保存"));
-                }
-                Err(error) => {
-                    state.usage.budget_error = Some(error);
-                }
-            }
-            true
-        }
-        Event::BackupFinished {
-            session,
-            created,
-            reply,
-        } => {
-            if state.backend_session != Some(session) {
-                return false;
-            }
-            state.backup_busy = false;
-            state.backup_delete_confirm = None;
-            match reply {
-                Ok(()) => {
-                    state.backup_error = None;
-                    if state.panel_cache.contains_key(USAGE_STORAGE) && !state.usage.storage_pending
-                    {
-                        state.usage.storage_pending = true;
-                        state.usage.storage_error = None;
-                        state.dispatch(Action::ReadPanel(USAGE_STORAGE.into()));
-                    }
-                    state.notice = Some(crate::theme::tr(if created {
-                        "备份已创建"
-                    } else {
-                        "备份已删除"
-                    }));
-                }
-                Err(error) => {
-                    state.backup_error = Some(error);
-                }
-            }
-            true
-        }
         Event::Drafts {
             scope,
             revision,
@@ -3250,129 +4095,8 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
             }
             true
         }
-        Event::MailApprovalRejected { island, draft, .. } => {
-            if state.ready {
-                crate::view::mail::take_rejected_letter(state, island, draft);
-            } else {
-                state.error = Some("后台连接已结束。".into());
-            }
-            true
-        }
         Event::ReadError(error) => {
             state.error = Some(error);
-            true
-        }
-        Event::Created(bot) => {
-            if let Some(id) = bot["id"].as_str() {
-                state.panel = None;
-                state.local_chats.close();
-                state.new_bot_look = Default::default();
-                state.edits.retain(|key, _| !key.starts_with("new-bot-"));
-                state.select_bot(id.into());
-            }
-            true
-        }
-        Event::CatClaimed {
-            session,
-            bot,
-            question,
-        } => apply_cat_claimed(state, session, bot, question),
-        Event::RoomSaved { session, room } => apply_room_saved(state, session, room),
-        Event::RoomModeSaved { session, id, mode } => {
-            apply_room_mode_saved(state, session, id, mode)
-        }
-        Event::CompanyModelSaved { session, model } => {
-            apply_company_model_saved(state, session, model)
-        }
-        Event::BotSaved {
-            session,
-            bot,
-            value,
-            avatar_saved,
-        } => apply_bot_saved(state, session, bot, value, avatar_saved),
-        Event::TabModelSaved {
-            session,
-            bot,
-            thread,
-            value,
-        } => apply_tab_model_saved(state, session, bot, thread, value),
-        Event::ProviderSaved {
-            session,
-            id,
-            operation,
-            another_installation,
-            new_vendor,
-            computer,
-            code_job,
-        } => {
-            if another_installation
-                && state.backend_session == Some(session)
-                && state.providers_computer == computer
-            {
-                state.notice = Some(crate::theme::tr(
-                    "已卸载当前版本。这台电脑上还有另一份 CLI。",
-                ));
-            }
-            apply_provider_saved(
-                state, session, id, operation, new_vendor, computer, code_job,
-            )
-        }
-        Event::OwnerAvatarSaved { session, avatar } => {
-            if state.backend_session != Some(session) {
-                return false;
-            }
-            state.owner_avatar_saved(avatar);
-            pictured(state);
-            true
-        }
-        Event::ThreadClosed { session, target } => apply_thread_closed(state, session, target),
-        Event::ThreadMetaSaved {
-            session,
-            bot,
-            thread,
-            value,
-        } => apply_thread_meta_saved(state, session, bot, thread, value),
-        Event::ThreadExportedToSpace { session, value } => {
-            if state.backend_session != Some(session) {
-                return false;
-            }
-            if let Some(path) = value["path"].as_str().filter(|p| !p.is_empty()) {
-                crate::view::space::go_to(state, path);
-                state.notice = Some(genmubot_client_core::i18n::t(
-                    "已导出到资料空间：{0}",
-                    &[path],
-                ));
-            } else {
-                state.notice = Some(crate::theme::tr("已导出到资料空间"));
-            }
-            true
-        }
-        Event::RoutineMutated {
-            session,
-            saved,
-            deleted,
-        } => {
-            if state.backend_session != Some(session) {
-                return false;
-            }
-            if saved {
-                crate::view::panels::routines::close_bot_picker(state);
-                state.routines.form = None;
-            }
-            if let Some(rid) = deleted {
-                let runs_key = crate::view::panels::routines::runs_path(&rid);
-                state.routines.runs.remove(&rid);
-                state.routines.runs_errors.remove(&runs_key);
-                state.routines.confirm_delete = None;
-                if matches!(
-                    state.bot_details.confirm,
-                    Some(crate::view::bot_details::Confirmation::DeleteRoutine(ref id))
-                        if id == &rid
-                ) {
-                    state.bot_details.confirm = None;
-                }
-                state.panel_cache.remove(&runs_key);
-            }
             true
         }
         Event::SharedPreferences { .. } => false,
@@ -3535,7 +4259,9 @@ fn apply_connected(state: &mut State, session: u32) -> bool {
         }
         if crate::view::panels::storage::personal_desktop(state) {
             let hooks = Arc::clone(&state.hooks);
-            hooks.navigation().on_storage_panel_opened(state);
+            hooks
+                .navigation()
+                .on_surface_opened(state, crate::view::panels::storage::PAGE);
             if !hooks.policy().primary_server_always_local {
                 state.dispatch(Action::ReadPanel(crate::view::panels::storage::PATH.into()));
             }
@@ -3596,7 +4322,9 @@ fn apply_session_reset(state: &mut State) -> bool {
     crate::view::panels::connections::reset_session(state);
     {
         let hooks = Arc::clone(&state.hooks);
-        hooks.runtime().on_session_reset(state);
+        hooks
+            .runtime()
+            .on_reset(state, crate::hooks::ResetKind::Session);
     }
     state.local_chats.disconnected();
     crate::view::emoji_picker::close(state);
@@ -3640,6 +4368,7 @@ fn apply_session_reset(state: &mut State) -> bool {
     state.busy = false;
     state.waiting_batch_confirm = None;
     state.pending_computer_moves.clear();
+    state.cleared_attempt_bots.clear();
     state.running = false;
     state.reset_chat_read();
     state.last_read_entries.clear();
@@ -3720,7 +4449,9 @@ fn apply_status(state: &mut State, ready: bool, message: String) -> bool {
     if reconnect {
         state.chat_model_reads.clear();
         let hooks = Arc::clone(&state.hooks);
-        hooks.runtime().on_reconnect(state);
+        hooks
+            .runtime()
+            .on_reset(state, crate::hooks::ResetKind::Reconnect);
     }
     if reconnect && state.usage_shown() {
         state.read_usage_panel();
@@ -3772,9 +4503,13 @@ fn apply_snapshot(
         team_identity_changed || state.boot["team"]["admin"] != boot["team"]["admin"];
     if team_identity_changed || team_access_changed {
         let hooks = Arc::clone(&state.hooks);
-        hooks
-            .runtime()
-            .on_snapshot_team_before(state, team_identity_changed, team_access_changed);
+        hooks.runtime().on_reset(
+            state,
+            crate::hooks::ResetKind::SnapshotTeamBefore {
+                identity_changed: team_identity_changed,
+                access_changed: team_access_changed,
+            },
+        );
     }
     let team_changed = state.boot["team"] != boot["team"];
     let cli_jobs_changed = state.boot["cli_jobs"] != boot["cli_jobs"];
@@ -3785,9 +4520,13 @@ fn apply_snapshot(
     }
     {
         let hooks = Arc::clone(&state.hooks);
-        hooks
-            .runtime()
-            .on_snapshot_team_after(state, team_access_changed, team_changed);
+        hooks.runtime().on_reset(
+            state,
+            crate::hooks::ResetKind::SnapshotTeamAfter {
+                access_changed: team_access_changed,
+                team_changed,
+            },
+        );
     }
     if !state.bots_loaded && crate::view::old_data::asks(state) {
         read_once(state, crate::view::old_data::PATH);
@@ -3938,7 +4677,7 @@ pub(super) fn prepare_chat_from_parts(
     mut body: Value,
     live_override: Option<(bool, Vec<Value>)>,
     older_flag: bool,
-    next_cursor: i64,
+    #[cfg_attr(not(test), allow(unused_variables))] next_cursor: i64,
 ) -> PreparedChat {
     let bot_id = body["bot"]["id"].as_str().map(str::to_owned);
     let has_threads_array = body["threads"].is_array();
@@ -4227,6 +4966,7 @@ pub(super) fn prepare_chat_from_parts(
     PreparedChat {
         bot_id,
         has_threads_array,
+        #[cfg(test)]
         next_cursor,
         #[cfg(test)]
         entries: entries.into_owned(),
@@ -4255,32 +4995,6 @@ pub(super) fn prepare_chat_from_parts(
     }
 }
 
-fn prepare_chat_from_body(mut body: Value) -> PreparedChat {
-    let mut take = |key: &str| match body.get_mut(key).map(Value::take) {
-        Some(Value::Array(values)) => values,
-        _ => Vec::new(),
-    };
-    let entries = take("entries");
-    let actions = take("actions");
-    let tasks: HashMap<String, Value> = body["tasks"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|task| Some((task["id"].as_str()?.to_owned(), task.clone())))
-        .collect();
-    let older_flag = body["older"] == true;
-    let next_cursor = body["next_cursor"].as_i64().unwrap_or(0);
-    prepare_chat_from_parts(
-        &entries,
-        actions,
-        (!tasks.is_empty()).then_some(&tasks),
-        body,
-        None,
-        older_flag,
-        next_cursor,
-    )
-}
-
 fn chat_tab_missing_parts(
     body_bot_id: Option<&str>,
     has_threads_array: bool,
@@ -4294,23 +5008,7 @@ fn chat_tab_missing_parts(
         && !threads.iter().any(|thread| thread["id"] == tab)
 }
 
-fn apply_chat(
-    state: &mut State,
-    view: u64,
-    bot: String,
-    thread: Option<String>,
-    body: Value,
-    tx: &mut Tx,
-) -> bool {
-    if state.chat_view != view || state.selected.as_deref() != Some(&bot) || state.thread != thread
-    {
-        return false;
-    }
-    let prepared = prepare_chat_from_body(body);
-    apply_prepared_chat(state, view, bot, thread, prepared, tx)
-}
-
-fn apply_prepared_chat(
+pub(crate) fn apply_prepared_chat(
     state: &mut State,
     view: u64,
     bot: String,
@@ -4583,7 +5281,7 @@ fn apply_main_after_closed_tab(
     view: u64,
     bot: String,
     tab: String,
-    result: Result<Value, String>,
+    result: Result<Box<PreparedChat>, String>,
     tx: &mut Tx,
 ) -> bool {
     if state.chat_view != view
@@ -4595,9 +5293,9 @@ fn apply_main_after_closed_tab(
     }
     state.recovering_main_chat = false;
     match result {
-        Ok(body) => {
+        Ok(prepared) => {
             state.select_thread(None);
-            apply_chat(state, state.chat_view, bot, None, body, tx)
+            apply_prepared_chat(state, state.chat_view, bot, None, *prepared, tx)
         }
         Err(error) => {
             state.chat_loading = false;
@@ -4610,7 +5308,7 @@ fn apply_main_after_closed_tab(
 fn apply_search_page(
     state: &mut State,
     location: SearchLocation,
-    reply: Result<Option<Value>, String>,
+    reply: Result<Option<Box<PreparedChat>>, String>,
     tx: &mut Tx,
 ) -> bool {
     if state.search.location.as_ref() != Some(&location) {
@@ -4618,15 +5316,15 @@ fn apply_search_page(
     }
     state.search.reading_history = false;
     match reply {
-        Ok(Some(body)) => {
+        Ok(Some(prepared)) => {
             let conversation = location.scope.conversation;
             let view = state.chat_view;
-            apply_chat(
+            apply_prepared_chat(
                 state,
                 view,
                 conversation.bot,
                 Some(conversation.thread).filter(|thread| !thread.is_empty()),
-                body,
+                *prepared,
                 tx,
             )
         }
@@ -5352,7 +6050,160 @@ fn apply_attachment_removed(
     true
 }
 
-fn apply_cat_claimed(
+pub(crate) fn apply_queued_promoted(
+    state: &mut State,
+    scope: crate::composition::Scope,
+    tx: &mut Tx,
+) -> bool {
+    if state.backend_session != Some(scope.session) {
+        return false;
+    }
+    if state.composition_scope().as_ref() == Some(&scope) {
+        state.unread_divider_after = None;
+        state.pending_unread_divider = false;
+        tx.scroll_to_bottom("chat-scroll");
+    }
+    true
+}
+
+pub(crate) fn apply_mail_approval_rejected(
+    state: &mut State,
+    session: u32,
+    island: String,
+    draft: crate::mail_operations::DraftData,
+) -> bool {
+    if state.backend_session != Some(session) {
+        return false;
+    }
+    if state.ready {
+        crate::view::mail::take_rejected_letter(state, island, draft);
+    } else {
+        state.error = Some("后台连接已结束。".into());
+    }
+    true
+}
+
+fn apply_bot_created(state: &mut State, bot: Value) -> bool {
+    if let Some(id) = bot["id"].as_str() {
+        state.panel = None;
+        state.local_chats.close();
+        state.new_bot_look = Default::default();
+        state.edits.retain(|key, _| !key.starts_with("new-bot-"));
+        state.select_bot(id.into());
+    }
+    true
+}
+
+fn apply_owner_avatar_saved(state: &mut State, session: u32, avatar: String) -> bool {
+    if state.backend_session != Some(session) {
+        return false;
+    }
+    state.owner_avatar_saved(avatar);
+    pictured(state);
+    true
+}
+
+fn apply_usage_budget_saved(state: &mut State, session: u32, reply: Result<Value, String>) -> bool {
+    if state.backend_session != Some(session) {
+        return false;
+    }
+    state.usage.budget_busy = false;
+    match reply {
+        Ok(value) => {
+            state.panel_cache.insert(USAGE_BUDGET.into(), value.clone());
+            if state.usage.report.is_object() {
+                state.usage.report["budget"] = value;
+            }
+            state.usage.budget_editing = false;
+            state.usage.budget_error = None;
+            state.notice = Some(crate::theme::tr("预算设置已保存"));
+        }
+        Err(error) => {
+            state.usage.budget_error = Some(error);
+        }
+    }
+    true
+}
+
+fn apply_backup_finished(
+    state: &mut State,
+    session: u32,
+    created: bool,
+    reply: Result<(), String>,
+) -> bool {
+    if state.backend_session != Some(session) {
+        return false;
+    }
+    state.backup_busy = false;
+    state.backup_delete_confirm = None;
+    match reply {
+        Ok(()) => {
+            state.backup_error = None;
+            if state.panel_cache.contains_key(USAGE_STORAGE) && !state.usage.storage_pending {
+                state.usage.storage_pending = true;
+                state.usage.storage_error = None;
+                state.dispatch(Action::ReadPanel(USAGE_STORAGE.into()));
+            }
+            state.notice = Some(crate::theme::tr(if created {
+                "备份已创建"
+            } else {
+                "备份已删除"
+            }));
+        }
+        Err(error) => {
+            state.backup_error = Some(error);
+        }
+    }
+    true
+}
+
+fn apply_thread_exported_to_space(state: &mut State, session: u32, value: Value) -> bool {
+    if state.backend_session != Some(session) {
+        return false;
+    }
+    if let Some(path) = value["path"].as_str().filter(|p| !p.is_empty()) {
+        crate::view::space::go_to(state, path);
+        state.notice = Some(genmubot_client_core::i18n::t(
+            "已导出到资料空间：{0}",
+            &[path],
+        ));
+    } else {
+        state.notice = Some(crate::theme::tr("已导出到资料空间"));
+    }
+    true
+}
+
+fn apply_routine_mutated(
+    state: &mut State,
+    session: u32,
+    saved: bool,
+    deleted: Option<String>,
+) -> bool {
+    if state.backend_session != Some(session) {
+        return false;
+    }
+    if saved {
+        crate::view::panels::routines::close_bot_picker(state);
+        state.routines.form = None;
+    }
+    if let Some(rid) = deleted {
+        let runs_key = crate::view::panels::routines::runs_path(&rid);
+        state.routines.runs.remove(&rid);
+        state.routines.runs_errors.remove(&runs_key);
+        state.routines.confirm_delete = None;
+        if matches!(
+            state.bot_details.confirm,
+            Some(crate::view::bot_details::Confirmation::DeleteRoutine(ref id))
+                if id == &rid
+        ) {
+            state.bot_details.confirm = None;
+        }
+        state.panel_cache.remove(&runs_key);
+    }
+    true
+}
+
+pub(crate) fn apply_cat_claimed(
     state: &mut State,
     session: u32,
     bot: Value,
@@ -5379,7 +6230,7 @@ fn apply_cat_claimed(
     true
 }
 
-fn apply_room_saved(state: &mut State, session: u32, room: Value) -> bool {
+pub(crate) fn apply_room_saved(state: &mut State, session: u32, room: Value) -> bool {
     if state.backend_session != Some(session) {
         return false;
     }
@@ -5412,7 +6263,12 @@ fn apply_room_saved(state: &mut State, session: u32, room: Value) -> bool {
     changed
 }
 
-fn apply_room_mode_saved(state: &mut State, session: u32, id: String, mode: String) -> bool {
+pub(crate) fn apply_room_mode_saved(
+    state: &mut State,
+    session: u32,
+    id: String,
+    mode: String,
+) -> bool {
     if state.backend_session != Some(session) {
         return false;
     }
@@ -5424,7 +6280,7 @@ fn apply_room_mode_saved(state: &mut State, session: u32, id: String, mode: Stri
     }
 }
 
-fn apply_company_model_saved(state: &mut State, session: u32, model: Value) -> bool {
+pub(crate) fn apply_company_model_saved(state: &mut State, session: u32, model: Value) -> bool {
     if state.backend_session != Some(session) {
         return false;
     }
@@ -5468,7 +6324,7 @@ fn same_model_computer(current: &Value, receipt: &Value) -> bool {
         .is_none_or(|node| *node == current["computer"])
 }
 
-fn apply_bot_saved(
+pub(crate) fn apply_bot_saved(
     state: &mut State,
     session: u32,
     bot: String,
@@ -5494,11 +6350,14 @@ fn apply_bot_saved(
                     current[key] = saved.clone();
                 }
             }
-            if source_changed && state.selected.as_deref() == Some(&bot) {
-                for thread in state.threads.iter_mut().filter_map(Value::as_object_mut) {
-                    thread.remove("model");
+            if source_changed {
+                state.cleared_attempt_bots.push(bot.clone());
+                if state.selected.as_deref() == Some(&bot) {
+                    for thread in state.threads.iter_mut().filter_map(Value::as_object_mut) {
+                        thread.remove("model");
+                    }
+                    state.chat_ui_fingerprint = None;
                 }
-                state.chat_ui_fingerprint = None;
             }
         }
         if avatar_saved {
@@ -5567,7 +6426,7 @@ fn sort_threads(threads: &mut [Value]) {
     });
 }
 
-fn apply_thread_meta_saved(
+pub(crate) fn apply_thread_meta_saved(
     state: &mut State,
     session: u32,
     bot: String,
@@ -5609,6 +6468,30 @@ fn apply_thread_meta_saved(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_provider_saved_with_notice(
+    state: &mut State,
+    session: u32,
+    id: String,
+    operation: String,
+    another_installation: bool,
+    new_vendor: bool,
+    computer: Option<String>,
+    code_job: Option<String>,
+) -> bool {
+    if another_installation
+        && state.backend_session == Some(session)
+        && state.providers_computer == computer
+    {
+        state.notice = Some(crate::theme::tr(
+            "已卸载当前版本。这台电脑上还有另一份 CLI。",
+        ));
+    }
+    apply_provider_saved(
+        state, session, id, operation, new_vendor, computer, code_job,
+    )
+}
+
 fn apply_provider_saved(
     state: &mut State,
     session: u32,
@@ -5645,7 +6528,7 @@ fn apply_provider_saved(
     true
 }
 
-fn apply_thread_closed(
+pub(crate) fn apply_thread_closed(
     state: &mut State,
     session: u32,
     target: crate::composition::Conversation,
@@ -5835,6 +6718,13 @@ fn apply_preferences(state: &mut State, session: u32, value: Value) -> bool {
     true
 }
 
+/// Clears cross-workbench business state and invalidates cached download handles when switching
+/// between owned teams or workbenches.
+pub fn reset_for_workbench_switch(state: &mut State) {
+    reset_business_state(state);
+    crate::desktop::downloads::invalidate();
+}
+
 /// Session resets preserve unfinished work until the authenticated owner+primary
 /// is known. A different scope must start with no previous account's business data.
 fn reset_business_state(state: &mut State) {
@@ -5854,6 +6744,7 @@ fn reset_business_state(state: &mut State) {
     state.model_history.clear();
     state.model_changes.clear();
     state.pending_computer_moves.clear();
+    state.cleared_attempt_bots.clear();
     state.pending_composer_speeds.clear();
     state.chat_model_reads.clear();
     state.company_conversation_model = Value::Null;
@@ -5863,7 +6754,9 @@ fn reset_business_state(state: &mut State) {
     state.stage = Default::default();
     {
         let hooks = Arc::clone(&state.hooks);
-        hooks.runtime().on_business_reset(state);
+        hooks
+            .runtime()
+            .on_reset(state, crate::hooks::ResetKind::Business);
     }
     state.content = None;
     state.content_status = None;
@@ -6145,6 +7038,33 @@ mod composition_state_tests;
 pub(crate) mod tests;
 
 #[cfg(test)]
+pub(crate) fn prepared_fixture(mut body: Value) -> Box<PreparedChat> {
+    let mut take = |key: &str| match body.get_mut(key).map(Value::take) {
+        Some(Value::Array(values)) => values,
+        _ => Vec::new(),
+    };
+    let entries = take("entries");
+    let actions = take("actions");
+    let tasks: HashMap<String, Value> = body["tasks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|task| Some((task["id"].as_str()?.to_owned(), task.clone())))
+        .collect();
+    let older_flag = body["older"] == true;
+    let next_cursor = body["next_cursor"].as_i64().unwrap_or(0);
+    Box::new(prepare_chat_from_parts(
+        &entries,
+        actions,
+        (!tasks.is_empty()).then_some(&tasks),
+        body,
+        None,
+        older_flag,
+        next_cursor,
+    ))
+}
+
+#[cfg(test)]
 mod unread_divider_tests {
     use super::*;
 
@@ -6177,12 +7097,12 @@ mod unread_divider_tests {
             "next_cursor": 12,
             "team_read": {"tab": "", "cursor": 12, "needed": true}
         });
-        assert!(apply_chat(
+        assert!(apply_prepared_chat(
             &mut state,
             view,
             "alpha".into(),
             None,
-            body.clone(),
+            *prepared_fixture(body.clone()),
             &mut tx
         ));
         assert_eq!(state.unread_divider_after, Some(10));
@@ -6191,7 +7111,14 @@ mod unread_divider_tests {
 
         // Clearing the divider (e.g. after sending) must not be undone by a subsequent poll of the same view.
         state.unread_divider_after = None;
-        apply_chat(&mut state, view, "alpha".into(), None, body, &mut tx);
+        apply_prepared_chat(
+            &mut state,
+            view,
+            "alpha".into(),
+            None,
+            *prepared_fixture(body),
+            &mut tx,
+        );
         assert_eq!(state.unread_divider_after, None);
 
         // Switching to a read Bot clears the divider.
@@ -6229,12 +7156,12 @@ mod unread_divider_tests {
             "threads": [],
             "next_cursor": 21
         });
-        assert!(apply_chat(
+        assert!(apply_prepared_chat(
             &mut state,
             view,
             "alpha".into(),
             None,
-            body,
+            *prepared_fixture(body),
             &mut tx
         ));
         assert_eq!(state.unread_divider_after, None);
@@ -6284,7 +7211,13 @@ mod unread_divider_tests {
         };
         let scope = crate::composition::Scope::new(7, "alpha", None);
         let mut tx = Tx::default();
-        assert!(apply(&mut state, Event::QueuedPromoted { scope }, &mut tx));
+        assert!(apply(
+            &mut state,
+            Event::Ui(UiApply::new(move |s, tx| apply_queued_promoted(
+                s, scope, tx
+            ))),
+            &mut tx
+        ));
         assert_eq!(state.composer.text, "正在写的草稿");
         assert!(state.drafts.is_empty());
         assert!(state.attachment_revisions.is_empty());

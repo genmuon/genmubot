@@ -439,11 +439,7 @@ impl TestWorker {
 
     fn mutate(&self, operation: u64, session: u32, action: Action) {
         self.commands
-            .send(Command::Mutation {
-                operation,
-                session,
-                action,
-            })
+            .send(Command::mutation(None, operation, session, action))
             .unwrap();
     }
 
@@ -581,15 +577,17 @@ fn consecutive_chat_snapshots_preserve_mail_approval_transitions() {
     );
     state.mail.boxes.insert("box".into(), mailbox);
     for status in ["pending", "executed"] {
-        events.send(Event::Chat {
-            view: state.chat_view,
-            bot: "alpha".into(),
-            thread: None,
-            body: json!({"entries":[],"actions":[{
-                "id":"action","connector":"mail","status":status,
-                "request":{"method":"DELETE","path":"/box/messages/1","query":{"folder":"INBOX"}}
-            }]}),
-        }).unwrap();
+        events
+            .send(Event::ChatPrepared {
+                view: state.chat_view,
+                bot: "alpha".into(),
+                thread: None,
+                prepared: super::super::prepared_fixture(json!({"entries":[],"actions":[{
+                    "id":"action","connector":"mail","status":status,
+                    "request":{"method":"DELETE","path":"/box/messages/1","query":{"folder":"INBOX"}}
+                }]})),
+            })
+            .unwrap();
     }
     super::super::poll(&mut state, 0.0, &mut rune::Tx::default());
     crate::mail_operations::invalidate();
@@ -2268,6 +2266,7 @@ fn model_switch_gates_send_on_the_real_http_path(
                     operation,
                     session: expected,
                     action,
+                    ..
                 } => {
                     assert_eq!(expected, session);
                     assert!(matches!(
@@ -2278,11 +2277,11 @@ fn model_switch_gates_send_on_the_real_http_path(
                     ));
                     let reply = mutate_bot(&api, action, Some("alpha"));
                     if company && let Ok(model) = &reply {
+                        let saved = model.clone();
                         events
-                            .send(Event::CompanyModelSaved {
-                                session,
-                                model: model.clone(),
-                            })
+                            .send(Event::Ui(UiApply::state(move |s| {
+                                super::super::apply_company_model_saved(s, session, saved)
+                            })))
                             .unwrap();
                     }
                     (operation, reply.map(|_| ()))
@@ -2306,7 +2305,7 @@ fn model_switch_gates_send_on_the_real_http_path(
                                 key,
                                 sent,
                                 attachment_ids,
-                                snapshot,
+                                snapshot: Box::new(snapshot),
                             })
                             .unwrap();
                     }
@@ -3817,16 +3816,25 @@ fn promotion_is_one_targeted_patch_even_on_a_conflict_or_lost_reply() {
             },
         );
         if error.is_none() {
-            tw.wait_for(
-                "queued promoted event",
-                |e| matches!(e, Event::QueuedPromoted { scope: s } if s == &scope),
-            );
+            let ui_ev = tw.wait_for("queued promoted ui event", |e| matches!(e, Event::Ui(_)));
+            if let Event::Ui(apply) = ui_ev {
+                let mut probe = crate::model::State {
+                    ready: true,
+                    backend_session: Some(session),
+                    selected: Some("alpha".into()),
+                    unread_divider_after: Some(5),
+                    pending_unread_divider: true,
+                    ..Default::default()
+                };
+                assert!(apply.run(&mut probe, &mut rune::Tx::default()));
+                assert_eq!(probe.unread_divider_after, None);
+            }
         }
         let finished = tw.wait_for(
             "promotion completion without restoring a duplicate draft",
             |e| {
-                matches!(e, Event::Finished{operation:id,..} if *id==operation)
-                    || matches!(e, Event::Unsent { .. } | Event::QueuedPromoted { .. })
+                matches!(e, Event::Finished { operation: id, .. } if *id == operation)
+                    || matches!(e, Event::Unsent { .. })
             },
         );
         let Event::Finished { reply, .. } = finished else {
@@ -3950,14 +3958,26 @@ fn backups_and_usage_budget_reads_and_backup_reload_are_session_scoped() {
         }
         other => panic!("expected Event::PanelFor for backup reload, got {other:?}"),
     }
-    tw.wait_for("BackupFinished", |e| {
+    let backup_ui = tw.wait_for("backup finished ui", |e| matches!(e, Event::Ui(_)));
+    if let Event::Ui(apply) = backup_ui {
+        let mut probe = crate::model::State {
+            ready: true,
+            backend_session: Some(session),
+            backup_busy: true,
+            ..Default::default()
+        };
+        assert!(apply.run(&mut probe, &mut rune::Tx::default()));
+        assert!(!probe.backup_busy);
+        assert!(probe.backup_error.is_none());
+        assert!(probe.notice.is_some());
+    }
+    tw.wait_for("backup finished receipt", |e| {
         matches!(
             e,
-            Event::BackupFinished {
-                session: found,
-                created: true,
+            Event::Finished {
+                operation: 1,
                 reply: Ok(())
-            } if *found == session
+            }
         )
     });
 

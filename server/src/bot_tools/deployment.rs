@@ -2,10 +2,6 @@
 use super::*;
 
 pub const CONNECTOR: &str = "ssh-deploy";
-#[cfg(all(test, unix))]
-pub const METHOD: &str = "DEPLOY";
-#[cfg(all(test, unix))]
-pub const ROUTE: &str = "/deploy";
 #[cfg(unix)]
 const WRITE_METHOD: &str = "SSH";
 #[cfg(unix)]

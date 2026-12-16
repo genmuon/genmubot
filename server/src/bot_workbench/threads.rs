@@ -850,48 +850,6 @@ pub(super) fn list(a: &crate::App, c: &Connection, bot: &str) -> rusqlite::Resul
     Ok(list_with_main_pending(a, c, bot, &main, None, false, false)?.0)
 }
 
-pub async fn list_route(
-    State(a): State<App>,
-    Path(bot): Path<String>,
-    headers: axum::http::HeaderMap,
-) -> ApiResult {
-    let author = a.hooks.policy().author(&a, &headers);
-    let reader = author.as_ref().map(|(user, _)| approvals::TeamReader {
-        user,
-        admin: a.hooks.policy().admin(&headers),
-        head: a.hooks.policy().central_approver(&headers),
-    });
-    let c = a.read_db();
-    let _ = super::bot(&a, &c, &bot)?;
-    let main = {
-        let from_entry = a.hooks.policy().central_main_thread(&a, &bot)?;
-        if !from_entry.is_empty() || !a.hooks.policy().shared(&a) {
-            from_entry
-        } else {
-            a.hooks.policy().central_main_header(&headers).to_owned()
-        }
-    };
-    let (mut threads, main_pending_approvals) = list_with_main_pending(
-        &a,
-        &c,
-        &bot,
-        &main,
-        reader,
-        a.hooks.policy().central_private_enabled(&headers),
-        false,
-    )?;
-    if a.hooks.policy().shared(&a) {
-        threads.retain(|tab| {
-            tab["id"]
-                .as_str()
-                .is_some_and(|id| a.hooks.policy().central_can_see_thread(&a, &headers, id))
-        });
-    }
-    Ok(Json(json!({
-        "threads": threads,
-        "main_pending_approvals": main_pending_approvals,
-    })))
-}
 fn safe_thread_tab(thread: &str) -> bool {
     !thread.is_empty()
         && thread.len() <= 64

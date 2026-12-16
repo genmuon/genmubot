@@ -174,9 +174,8 @@ pub struct Pick {
     personality: Option<String>,
 }
 
-/// `POST /api/bots/{id}/personality`: under the checks of saving the persona
-/// (`memory::set_soul`), and in a team only an admin's, as every write to a team Bot.
-/// Answers the whole Bot.
+/// `POST /api/bots/{id}/personality`: updates the managed personality block in `AGENTS.md`,
+/// and in a team only an admin's, as every write to a team Bot. Answers the whole Bot.
 pub async fn set(
     State(a): State<App>,
     Path(bot): Path<String>,
@@ -189,7 +188,7 @@ pub async fn set(
     let c = a.db.lock().unwrap();
     let path = memory::hidden(&c, &bot, true)?;
     if a.hooks.execution().returning(&a, &c, &bot)? {
-        return Err(conflict(hooks::WORK_COPYING));
+        return Err(conflict(bot_workbench::WORK_COPYING));
     }
     let language = settings::language(&c).map_or("zh", |(code, _)| code);
     // Updating one block requires the complete existing persona, including user edits.

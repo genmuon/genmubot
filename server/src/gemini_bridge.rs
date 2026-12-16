@@ -4,21 +4,28 @@
 //! persists multi-turn sessions, and emits Claude-compatible `stream-json` events on stdout.
 
 use crate::bridge_extras::progress::{self, ModelCall};
-#[cfg(test)]
-use crate::bridge_shared::MAX_SSE_LINE_BYTES;
+pub(crate) use crate::bridge_shared::invalid_gemini_api_key as invalid_api_key;
 use crate::bridge_shared::{
-    self, decode_pkcs8_pem_bytes, read_bridge_launch, resolve_mcp_lease, run_agent_turn_loop,
-    scrub_json_value, scrub_single_line_error, scrub_with_secrets, AdapterStep, AdapterToolCall,
-    AdapterToolReply, BridgeUsage, BuiltinSchemaStyle, CallError, EventSink, FnEventSink, GrepOpts,
-    LocalBoxFuture, LoopOpts, NoopEventSink, ProviderAdapter, ReadFileOpts, SecretString,
-    SseLineBuffer, StreamBlockEmitter, COMPACT_TOOL_RESULT_THRESHOLD_BYTES,
+    self, compact_gemini_contents_emergency, compact_gemini_contents_inner, decode_pkcs8_pem_bytes,
+    extract_upstream_error_message, is_real_gemini_user_turn as is_real_user_turn,
+    read_bridge_launch, run_agent_turn_loop, scrub_json_value, scrub_single_line_error,
+    scrub_with_secrets, AdapterStep, AdapterToolCall, AdapterToolReply, BridgeToolset,
+    BuiltinOutput, BuiltinSchemaStyle, CallError, EventSink, FnEventSink, LocalBoxFuture, LoopOpts,
+    NoopEventSink, ProviderAdapter, SecretString, SseLineBuffer, StreamBlockEmitter, UsageTotals,
+};
+#[cfg(test)]
+use crate::bridge_shared::{
+    compact_gemini_contents_for_budget, gemini_entry_first_text as entry_first_text,
+    is_gemini_compacted_summary_entry as is_compacted_summary_entry,
+    is_gemini_tool_steps_continue_entry as is_tool_steps_continue_entry,
+    is_gemini_tool_steps_summary_entry as is_tool_steps_summary_entry, summarize_gemini_prefix,
+    summarize_gemini_tool_steps, ReadFileOpts, MAX_SSE_LINE_BYTES,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use ring::{rand::SystemRandom, signature};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::{
-    collections::HashSet,
     io::Write,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -26,13 +33,13 @@ use std::{
 };
 
 use crate::bridge_extras::{
-    classify_reqwest_error, finish_conversation_summary, finish_summary, read_response_capped,
-    remember_tool_name, start_conversation_summary, start_summary, zeroize_bytes, zeroize_string,
-    COMPACT_STEPS_CONTINUE, COMPACT_STEP_SUMMARY_PREFIX, COMPACT_SUMMARY_MAX_BYTES,
-    COMPACT_SUMMARY_PREFIX,
+    classify_reqwest_error, read_response_capped, zeroize_bytes, zeroize_string,
 };
 #[cfg(test)]
-use crate::bridge_extras::{is_sensitive_env_key, strip_sensitive_env};
+use crate::bridge_extras::{
+    is_sensitive_env_key, strip_sensitive_env, COMPACT_STEPS_CONTINUE, COMPACT_STEP_SUMMARY_PREFIX,
+    COMPACT_SUMMARY_PREFIX,
+};
 use crate::runner::Access;
 
 pub const CREDENTIAL_ENV: &str = "GENMUBOT_GEMINI_CREDENTIAL";
@@ -51,9 +58,8 @@ const MAX_HISTORY_TURNS: usize = 80;
 const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_HTTP_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_TOKEN_BODY_BYTES: usize = 64 * 1024;
+#[cfg(test)]
 const MAX_READ_FILE_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_LIST_ENTRIES: usize = 500;
-const MAX_GREP_MATCHES: usize = 200;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(300);
 const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(60);
 
@@ -835,26 +841,61 @@ fn builtin_tool_declarations(access: Access, offline_commands: bool) -> Vec<Valu
     builtin_tool_declarations_with_options(access, offline_commands, 0)
 }
 
+#[cfg(test)]
 fn builtin_tool_declarations_with_options(
     access: Access,
     offline_commands: bool,
     subagent_depth: u8,
 ) -> Vec<Value> {
-    bridge_shared::builtin_tool_specs(
+    BridgeToolset::builtin_defs(
         access,
         offline_commands,
+        false,
         subagent_depth,
         BuiltinSchemaStyle::Gemini,
     )
     .into_iter()
-    .map(|spec| {
+    .map(|t| {
         json!({
-            "name": spec.name,
-            "description": spec.description,
-            "parameters": spec.parameters,
+            "name": t.name,
+            "description": t.description,
+            "parameters": t.parameters,
         })
     })
     .collect()
+}
+
+fn gemini_declarations(toolset: &BridgeToolset) -> Vec<Value> {
+    toolset
+        .tools
+        .iter()
+        .map(|t| {
+            if t.mcp_name.is_none() {
+                return json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.parameters,
+                });
+            }
+            let mut decl = json!({
+                "name": t.name,
+                "description": t.description,
+            });
+            if let Some(schema) = &t.raw_schema {
+                let sanitized = sanitize_gemini_schema(schema);
+                let has_props = sanitized
+                    .get("properties")
+                    .and_then(Value::as_object)
+                    .is_some_and(|p| !p.is_empty());
+                if has_props {
+                    // MCP inputs can contain open maps (e.g. connector arguments or table rows).
+                    // Gemini's OpenAPI parameters reject objects without named fields.
+                    decl["parametersJsonSchema"] = sanitized;
+                }
+            }
+            decl
+        })
+        .collect()
 }
 
 /// Resolves a tool path strictly within `root` when `access != Access::Full`.
@@ -868,11 +909,63 @@ pub fn resolve_tool_path(
     bridge_shared::resolve_tool_path(root, raw, access, allow_missing_leaf)
 }
 
+fn format_gemini_builtin_output(out: BuiltinOutput, secrets: &[String]) -> Value {
+    use crate::bridge_extras::CommandReply;
+    match out {
+        BuiltinOutput::ReadFile(outcome) => json!({
+            "path": outcome.raw_path,
+            "total_lines": outcome.total_lines,
+            "content": outcome.content,
+        }),
+        BuiltinOutput::ListFiles { entries, truncated } => json!({
+            "entries": entries,
+            "truncated": truncated,
+        }),
+        BuiltinOutput::Grep { matches, truncated } => {
+            let matches: Vec<Value> = matches
+                .into_iter()
+                .map(|m| json!({ "file": m.file, "line": m.line, "text": m.text }))
+                .collect();
+            json!({
+                "matches": matches,
+                "truncated": truncated,
+            })
+        }
+        BuiltinOutput::Web(content) => json!({ "content": content }),
+        BuiltinOutput::WriteFile { path, bytes } => json!({
+            "path": path,
+            "bytes_written": bytes,
+        }),
+        BuiltinOutput::EditFile { path, replacements } => json!({
+            "path": path,
+            "replacements": replacements,
+        }),
+        BuiltinOutput::Command(CommandReply::State(info)) => info,
+        BuiltinOutput::Command(CommandReply::Finished(output)) => {
+            let stdout_raw = scrub_multiline(&String::from_utf8_lossy(&output.stdout), secrets);
+            let stderr_raw = scrub_multiline(&String::from_utf8_lossy(&output.stderr), secrets);
+            let stdout =
+                crate::bridge_extras::compact_tool_output(&stdout_raw, MAX_TOOL_OUTPUT_BYTES);
+            let stderr =
+                crate::bridge_extras::compact_tool_output(&stderr_raw, MAX_TOOL_OUTPUT_BYTES / 2);
+            json!({
+                "exit_code": output.exit_code,
+                "truncated": output.truncated
+                    || stdout_raw.len() > MAX_TOOL_OUTPUT_BYTES
+                    || stderr_raw.len() > MAX_TOOL_OUTPUT_BYTES / 2,
+                "stdout": stdout,
+                "stderr": stderr,
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 fn tool_read_file(root: &Path, args: &Value, access: Access) -> Result<Value, String> {
     read_versioned(root, args, access, &Default::default())
 }
 
+#[cfg(test)]
 fn read_versioned(
     root: &Path,
     args: &Value,
@@ -893,72 +986,24 @@ fn read_versioned(
             scan_limit_label: "...[truncated at 4 MiB]",
         },
     )?;
-    Ok(json!({
-        "path": outcome.raw_path,
-        "total_lines": outcome.total_lines,
-        "content": outcome.content,
-    }))
+    Ok(format_gemini_builtin_output(
+        BuiltinOutput::ReadFile(outcome),
+        &[],
+    ))
 }
 
-fn tool_list_files(root: &Path, args: &Value, access: Access) -> Result<Value, String> {
-    let (entries, truncated) =
-        bridge_shared::list_files_sync(root, access, args, 4, 8, MAX_LIST_ENTRIES, false, false)?;
-    Ok(json!({
-        "entries": entries,
-        "truncated": truncated,
-    }))
-}
-
-fn tool_grep_search(root: &Path, args: &Value, access: Access) -> Result<Value, String> {
-    let (matches, truncated) = bridge_shared::grep_search_sync(
-        root,
-        access,
-        args,
-        GrepOpts {
-            default_max_matches: 50,
-            max_matches_cap: MAX_GREP_MATCHES,
-            max_output_bytes: None,
-            rel_to_workspace: true,
-            clip_bytes: 512,
-            skip_node_modules_target: false,
-            skip_all_symlinks: false,
-            strict_utf8: false,
-        },
-    )?;
-    let matches: Vec<Value> = matches
-        .into_iter()
-        .map(|m| json!({ "file": m.file, "line": m.line, "text": m.text }))
-        .collect();
-    Ok(json!({
-        "matches": matches,
-        "truncated": truncated,
-    }))
-}
-
+#[cfg(test)]
 fn tool_write_file(
     root: &Path,
     args: &Value,
     access: Access,
     files: &crate::bridge_extras::FileVersions,
 ) -> Result<Value, String> {
-    let (raw_path, bytes_written) = bridge_shared::write_file_sync(root, access, args, files)?;
-    Ok(json!({
-        "path": raw_path,
-        "bytes_written": bytes_written,
-    }))
-}
-
-fn tool_edit_file(
-    root: &Path,
-    args: &Value,
-    access: Access,
-    files: &crate::bridge_extras::FileVersions,
-) -> Result<Value, String> {
-    let (raw_path, replacements) = bridge_shared::edit_file_sync(root, access, args, files, false)?;
-    Ok(json!({
-        "path": raw_path,
-        "replacements": replacements,
-    }))
+    let (path, bytes) = bridge_shared::write_file_sync(root, access, args, files)?;
+    Ok(format_gemini_builtin_output(
+        BuiltinOutput::WriteFile { path, bytes },
+        &[],
+    ))
 }
 
 #[cfg(test)]
@@ -968,86 +1013,33 @@ async fn tool_run_command(
     access: Access,
     offline_commands: bool,
 ) -> Result<Value, String> {
-    tool_run_command_scrubbed(
-        root,
-        args,
-        access,
-        offline_commands,
-        &[],
-        &Default::default(),
-    )
-    .await
+    execute_builtin_tool(root, "run_command", args, access, offline_commands).await
 }
 
-async fn tool_run_command_scrubbed(
-    root: &Path,
+#[cfg(test)]
+async fn execute_builtin_tool(
+    workspace_root: &Path,
+    name: &str,
     args: &Value,
     access: Access,
     offline_commands: bool,
-    secrets: &[String],
-    local: &crate::bridge_extras::WorkspaceTools,
 ) -> Result<Value, String> {
-    use crate::bridge_extras::CommandReply;
-    let output =
-        match bridge_shared::run_command_raw(root, access, offline_commands, args, local, false)
-            .await?
-        {
-            CommandReply::Finished(output) => output,
-            CommandReply::State(info) => return Ok(info),
-        };
-    let stdout_raw = scrub_multiline(&String::from_utf8_lossy(&output.stdout), secrets);
-    let stderr_raw = scrub_multiline(&String::from_utf8_lossy(&output.stderr), secrets);
-    let stdout = crate::bridge_extras::compact_tool_output(&stdout_raw, MAX_TOOL_OUTPUT_BYTES);
-    let stderr = crate::bridge_extras::compact_tool_output(&stderr_raw, MAX_TOOL_OUTPUT_BYTES / 2);
-    Ok(json!({
-        "exit_code": output.exit_code,
-        "truncated": output.truncated || stdout_raw.len()>MAX_TOOL_OUTPUT_BYTES || stderr_raw.len()>MAX_TOOL_OUTPUT_BYTES/2,
-        "stdout": stdout,
-        "stderr": stderr,
-    }))
-}
-
-#[derive(Default, Debug, Clone)]
-struct UsageTotals {
-    input_tokens: i64,
-    output_tokens: i64,
-    cache_read_input_tokens: i64,
-}
-
-impl BridgeUsage for UsageTotals {
-    fn add_from(&mut self, other: &Self) {
-        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
-        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
-        self.cache_read_input_tokens = self
-            .cache_read_input_tokens
-            .saturating_add(other.cache_read_input_tokens);
-    }
-
-    fn to_json(&self) -> Value {
-        json!({
-            "input_tokens": self.input_tokens,
-            "output_tokens": self.output_tokens,
-            "cache_read_input_tokens": self.cache_read_input_tokens,
-        })
-    }
-}
-
-impl UsageTotals {
-    fn add_metadata(&mut self, meta: &Value) {
-        let prompt = meta["promptTokenCount"].as_i64().unwrap_or(0).max(0);
-        let cached = meta["cachedContentTokenCount"]
-            .as_i64()
-            .unwrap_or(0)
-            .clamp(0, prompt);
-        let candidates = meta["candidatesTokenCount"].as_i64().unwrap_or(0).max(0);
-        let thoughts = meta["thoughtsTokenCount"].as_i64().unwrap_or(0).max(0);
-        let uncached_input = prompt - cached;
-        self.input_tokens = self.input_tokens.saturating_add(uncached_input);
-        self.cache_read_input_tokens = self.cache_read_input_tokens.saturating_add(cached);
-        self.output_tokens = self
-            .output_tokens
-            .saturating_add(candidates.saturating_add(thoughts));
-    }
+    let toolset = BridgeToolset::init(
+        workspace_root.to_path_buf(),
+        access,
+        offline_commands,
+        false,
+        0,
+        BuiltinSchemaStyle::Gemini,
+        None,
+        None,
+        None,
+    )
+    .await;
+    toolset
+        .run_builtin(name, args, BuiltinSchemaStyle::Gemini)
+        .await
+        .map(|out| format_gemini_builtin_output(out, &[]))
 }
 
 #[derive(Debug, Clone)]
@@ -1233,19 +1225,8 @@ fn scrub_error(text: &str, secrets: &[String]) -> String {
     scrub_single_line_error(text, secrets, 300)
 }
 
-pub(crate) fn invalid_api_key(error: &Value) -> bool {
-    error["details"]
-        .as_array()
-        .is_some_and(|details| details.iter().any(|d| d["reason"] == "API_KEY_INVALID"))
-}
-
 fn extract_api_error_message(body: &str, secrets: &[String]) -> String {
-    let parsed = serde_json::from_str::<Value>(body).unwrap_or_default();
-    let error = &parsed.get(0).unwrap_or(&parsed)["error"];
-    if invalid_api_key(error) {
-        return "invalid_api_key".into();
-    }
-    scrub_error(error["message"].as_str().unwrap_or(body), secrets)
+    extract_upstream_error_message(body, "", secrets, 300, true, None)
 }
 
 fn load_session(dir: &Path, id: &str) -> Result<Vec<Value>, String> {
@@ -1295,390 +1276,6 @@ fn build_user_content(workspace_root: &Path, prompt: &str) -> Value {
         "role": "user",
         "parts": parts,
     })
-}
-
-fn entry_first_text(entry: &Value) -> Option<&str> {
-    entry
-        .get("parts")
-        .and_then(Value::as_array)?
-        .iter()
-        .find_map(|p| {
-            if p["thought"] == true {
-                None
-            } else {
-                p.get("text").and_then(Value::as_str)
-            }
-        })
-}
-
-fn is_plain_user_turn(entry: &Value) -> bool {
-    if entry["role"] != "user" {
-        return false;
-    }
-    let has_func_resp = entry["parts"]
-        .as_array()
-        .is_some_and(|parts| parts.iter().any(|p| p.get("functionResponse").is_some()));
-    !has_func_resp
-}
-
-fn is_compacted_summary_entry(entry: &Value) -> bool {
-    entry["role"] == "user"
-        && entry_first_text(entry).is_some_and(|t| t.starts_with(COMPACT_SUMMARY_PREFIX))
-}
-
-fn is_tool_steps_summary_entry(entry: &Value) -> bool {
-    entry["role"] == "model"
-        && entry_first_text(entry).is_some_and(|t| t.starts_with(COMPACT_STEP_SUMMARY_PREFIX))
-}
-
-fn is_tool_steps_continue_entry(entry: &Value) -> bool {
-    entry["role"] == "user" && entry_first_text(entry) == Some(COMPACT_STEPS_CONTINUE)
-}
-
-fn is_real_user_turn(entry: &Value) -> bool {
-    is_plain_user_turn(entry) && !is_tool_steps_continue_entry(entry)
-}
-
-// Completed turns have separate user/model summaries. Active tool steps stay in entry order.
-fn append_gemini_entries(entries: &[Value], summary: &mut String, mut model: Option<&mut String>) {
-    use std::fmt::Write;
-    for entry in entries {
-        if is_tool_steps_continue_entry(entry) {
-            continue;
-        }
-        let Some(parts) = entry.get("parts").and_then(Value::as_array) else {
-            continue;
-        };
-        let mut texts = Vec::new();
-        let mut calls = Vec::new();
-        let mut responses = Vec::new();
-        for part in parts {
-            if part["thought"] == true {
-                continue;
-            }
-            if let Some(text) = part.get("text").and_then(Value::as_str) {
-                let text = text.trim();
-                if !text.is_empty() {
-                    texts.push(crate::bridge_extras::compact_tool_output(
-                        text,
-                        if entry["role"] == "user" { 1024 } else { 240 },
-                    ));
-                }
-            } else if let Some(name) = part.pointer("/functionCall/name").and_then(Value::as_str) {
-                remember_tool_name(&mut calls, name);
-            } else if let Some(name) = part
-                .pointer("/functionResponse/name")
-                .and_then(Value::as_str)
-            {
-                remember_tool_name(&mut responses, name);
-            }
-        }
-        if entry["role"] == "user" {
-            if model.is_some() && !texts.is_empty() {
-                let _ = write!(summary, "\n- User: {}", texts.join(" "));
-            } else if !responses.is_empty() {
-                let summary = model.as_deref_mut().unwrap_or(summary);
-                let _ = write!(summary, "\n- Tool results: {}", responses.join(", "));
-                for result in parts
-                    .iter()
-                    .filter_map(|p| p.pointer("/functionResponse/response"))
-                {
-                    if result["compacted"] == true {
-                        progress::observation(summary, result["excerpt"].as_str().unwrap_or(""));
-                    } else if result.get("error").is_none() {
-                        progress::observation(summary, &result.to_string());
-                    }
-                }
-            }
-        } else if entry["role"] == "model" && (!calls.is_empty() || !texts.is_empty()) {
-            let out = if let Some(out) = model.as_deref_mut() {
-                if !out.is_empty() {
-                    out.push('\n');
-                }
-                out.push_str("- Model: ");
-                out
-            } else {
-                summary.push_str("\n- Step: ");
-                &mut *summary
-            };
-            if !calls.is_empty() {
-                let _ = write!(out, "[calls: {}] ", calls.join(", "));
-            }
-            out.push_str(&texts.join(" "));
-        }
-    }
-}
-
-fn latest_plan(entries: &[Value]) -> Option<Value> {
-    entries
-        .iter()
-        .rev()
-        .filter(|e| e["role"] == "model")
-        .find_map(|e| {
-            e["parts"]
-                .as_array()?
-                .iter()
-                .rev()
-                .filter(|p| p["thought"] != true)
-                .find_map(|p| {
-                    let call = &p["functionCall"];
-                    crate::bot_workbench::reported_plan(call["name"].as_str()?, &call["args"])
-                })
-        })
-}
-
-fn summarize_gemini_prefix(prefix: &[Value]) -> (String, String) {
-    let (prev_user, prev_model, entries) = match prefix {
-        [user, model, rest @ ..] if is_compacted_summary_entry(user) => {
-            (entry_first_text(user), entry_first_text(model), rest)
-        }
-        _ => (None, None, prefix),
-    };
-    let (mut user, mut model) = start_conversation_summary(prev_user, prev_model);
-    append_gemini_entries(entries, &mut user, Some(&mut model));
-    progress::pin_plan(&mut model, latest_plan(entries));
-    finish_conversation_summary(user, model)
-}
-
-fn summarize_gemini_tool_steps(entries: &[Value], existing_summary: Option<&str>) -> String {
-    let mut summary = start_summary(COMPACT_STEP_SUMMARY_PREFIX, existing_summary);
-    append_gemini_entries(entries, &mut summary, None);
-    progress::pin_plan(&mut summary, latest_plan(entries));
-    finish_summary(
-        summary,
-        COMPACT_STEP_SUMMARY_PREFIX,
-        COMPACT_SUMMARY_MAX_BYTES,
-    )
-}
-
-/// Automatic in-loop context window compaction for Gemini `contents`.
-/// Preserves valid alternating user/model roles, `functionCall`/`functionResponse` pairing,
-/// and the active user turn prompt/instructions/attachments verbatim.
-/// Returns `true` if any compaction occurred.
-#[cfg(test)]
-fn compact_gemini_contents_for_budget(contents: &mut Vec<Value>, budget_tokens: u64) -> bool {
-    compact_gemini_contents_inner(contents, budget_tokens, 0, false)
-}
-
-/// Aggressive single-shot compaction triggered reactively on HTTP 400 context-length errors.
-fn compact_gemini_contents_emergency(contents: &mut Vec<Value>) -> bool {
-    compact_gemini_contents_inner(contents, 0, 0, true)
-}
-
-fn compact_gemini_contents_inner(
-    contents: &mut Vec<Value>,
-    budget_tokens: u64,
-    declaration_bytes: usize,
-    emergency: bool,
-) -> bool {
-    if contents.is_empty()
-        || !bridge_shared::should_start_compaction(
-            declaration_bytes.saturating_add(crate::bridge_extras::json_entries_bytes(contents)),
-            budget_tokens,
-            emergency,
-        )
-    {
-        return false;
-    }
-
-    let mut compacted = crate::memory::compact_notes(
-        contents
-            .iter_mut()
-            .rev()
-            .filter(|entry| is_real_user_turn(entry))
-            .filter_map(|entry| match entry.pointer_mut("/parts/0/text")? {
-                Value::String(s) => Some(s),
-                _ => None,
-            }),
-    );
-    let keep_tail = if emergency { 2 } else { 4 };
-
-    // Pass 1: Compact older `functionResponse.response` payloads (> 600 bytes) while strictly
-    // keeping the latest `keep_tail` entries verbatim.
-    let compact_limit = contents.len().saturating_sub(keep_tail);
-    for entry in &mut contents[..compact_limit] {
-        let Some(parts) = entry.get_mut("parts").and_then(Value::as_array_mut) else {
-            continue;
-        };
-        for part in parts {
-            let Some(fr) = part
-                .get_mut("functionResponse")
-                .and_then(Value::as_object_mut)
-            else {
-                continue;
-            };
-            let Some(resp) = fr.get_mut("response") else {
-                continue;
-            };
-            if resp.get("compacted").and_then(Value::as_bool) == Some(true) {
-                continue;
-            }
-            let serialized = resp.to_string();
-            if serialized.len() > COMPACT_TOOL_RESULT_THRESHOLD_BYTES {
-                let orig_len = serialized.len();
-                let excerpt = progress::excerpt(&serialized);
-                *resp = json!({
-                    "compacted": true,
-                    "original_bytes": orig_len,
-                    "excerpt": excerpt,
-                });
-                compacted = true;
-            }
-        }
-    }
-
-    // Pass 2: If still > 80% of budget (or in emergency recovery), fold completed older turns
-    // first (Step 2A), and if still over budget, fold middle tool steps inside the active turn
-    // (Step 2B) WITHOUT ever modifying or truncating the active user prompt (`contents[0]` in
-    // single-turn loops, or `contents[active_turn_start]` in multi-turn sessions).
-    let over_pass2 = |entries: &[Value]| -> bool {
-        bridge_shared::exceeds_pass2_budget(
-            declaration_bytes.saturating_add(crate::bridge_extras::json_entries_bytes(entries)),
-            budget_tokens,
-            emergency,
-        )
-    };
-
-    if contents.len() <= keep_tail + 2 || !over_pass2(contents) {
-        return compacted;
-    }
-
-    // Step 2A: Fold completed turns only when another real user turn exists.
-    // Replacing an existing summary must absorb at least one more entry.
-    let real_users: Vec<_> = (0..contents.len())
-        .filter(|&i| is_real_user_turn(&contents[i]))
-        .collect();
-    if real_users.len() >= 2 {
-        let min_split = if is_compacted_summary_entry(&contents[0]) {
-            3
-        } else {
-            2
-        };
-        let max_split = contents.len() - keep_tail;
-        if let Some(&split) = real_users
-            .iter()
-            .rfind(|&&i| (min_split..=max_split).contains(&i))
-        {
-            let (user, model) = summarize_gemini_prefix(&contents[..split]);
-            let replacement = [
-                json!({"role": "user", "parts": [{"text": user}]}),
-                json!({"role": "model", "parts": [{"text": model}]}),
-            ];
-            // A single turn must shrink meaningfully to justify replacement.
-            if split > 2
-                || crate::bridge_extras::json_entries_bytes(&replacement).saturating_add(256)
-                    < crate::bridge_extras::json_entries_bytes(&contents[..split])
-            {
-                contents.splice(..split, replacement);
-                compacted = true;
-                if !over_pass2(contents) {
-                    return true;
-                }
-            }
-        }
-    }
-
-    // Step 2B: Keep the active prompt with its attachments and the latest paired tool steps.
-    if !emergency && contents.len() <= 6 {
-        return compacted;
-    }
-    let active = contents.iter().rposition(is_real_user_turn).unwrap_or(0);
-    let start = active + 1;
-    let (steps_start, previous) = match &contents[start..] {
-        [summary, continuation, ..]
-            if is_tool_steps_summary_entry(summary)
-                && is_tool_steps_continue_entry(continuation) =>
-        {
-            (start + 2, entry_first_text(summary))
-        }
-        _ => (start, None),
-    };
-    // Require a new model/user pair, even when extending a previous summary.
-    let max_split = contents.len() - keep_tail;
-    if let Some(split) = (steps_start + 2..=max_split)
-        .rev()
-        .find(|&i| contents[i]["role"] == "model" && contents[i - 1]["role"] == "user")
-    {
-        let summary = summarize_gemini_tool_steps(&contents[steps_start..split], previous);
-        let replacement = [
-            json!({"role": "model", "parts": [{"text": summary}]}),
-            json!({"role": "user", "parts": [{"text": COMPACT_STEPS_CONTINUE}]}),
-        ];
-        if split - start > 2
-            || crate::bridge_extras::json_entries_bytes(&replacement)
-                < crate::bridge_extras::json_entries_bytes(&contents[start..split])
-        {
-            contents.splice(start..split, replacement);
-            compacted = true;
-        }
-    }
-
-    compacted
-}
-
-#[cfg(test)]
-async fn execute_builtin_tool(
-    workspace_root: &Path,
-    name: &str,
-    args: &Value,
-    access: Access,
-    offline_commands: bool,
-) -> Result<Value, String> {
-    execute_builtin_tool_scrubbed(
-        workspace_root,
-        name,
-        args,
-        access,
-        offline_commands,
-        &[],
-        &Default::default(),
-    )
-    .await
-}
-
-async fn execute_builtin_tool_scrubbed(
-    workspace_root: &Path,
-    name: &str,
-    args: &Value,
-    access: Access,
-    offline_commands: bool,
-    secrets: &[String],
-    local: &crate::bridge_extras::WorkspaceTools,
-) -> Result<Value, String> {
-    match name {
-        "read_file" | "list_files" | "grep_search" => {
-            let root = workspace_root.to_path_buf();
-            let args = args.clone();
-            let files = local.files.clone();
-            let name_owned = name.to_owned();
-            tokio::task::spawn_blocking(move || match name_owned.as_str() {
-                "read_file" => read_versioned(&root, &args, access, &files),
-                "list_files" => tool_list_files(&root, &args, access),
-                _ => tool_grep_search(&root, &args, access),
-            })
-            .await
-            .unwrap_or_else(|_| Err(format!("{name} task failed")))
-        }
-        "fetch_url" | "web_search" => {
-            bridge_shared::run_web_tool(name, args, access, offline_commands)
-                .await
-                .map(|content| json!({"content": content}))
-        }
-        "write_file" => tool_write_file(workspace_root, args, access, &local.files),
-        "edit_file" => tool_edit_file(workspace_root, args, access, &local.files),
-        "run_command" => {
-            tool_run_command_scrubbed(
-                workspace_root,
-                args,
-                access,
-                offline_commands,
-                secrets,
-                local,
-            )
-            .await
-        }
-        other => Err(format!("Unknown tool: {other}")),
-    }
 }
 
 fn save_session(dir: &Path, session_id: &str, contents: &[Value]) -> Result<(), String> {
@@ -1819,15 +1416,12 @@ struct GeminiHistoryStep {
 
 struct GeminiAdapter {
     cli: CliArgs,
-    workspace_root: PathBuf,
     auth: Arc<tokio::sync::Mutex<AuthState>>,
     secrets: Vec<String>,
     client: Arc<reqwest::Client>,
+    toolset: BridgeToolset,
     declarations: Vec<Value>,
     declaration_bytes: usize,
-    mcp_client: Option<crate::tool_proxy::ProxyConfig>,
-    mcp_tools: HashSet<String>,
-    local: crate::bridge_extras::WorkspaceTools,
     contents: Vec<Value>,
     effort: Option<String>,
 }
@@ -1884,7 +1478,6 @@ impl GeminiAdapter {
 }
 
 impl ProviderAdapter for GeminiAdapter {
-    type Usage = UsageTotals;
     type HistoryStep = GeminiHistoryStep;
     type ToolRecord = Value;
     type BatchReadOutput = Result<Value, String>;
@@ -1909,7 +1502,7 @@ impl ProviderAdapter for GeminiAdapter {
         suppress_stream: bool,
         model_call: &'a mut ModelCall,
         sink: &'a mut dyn EventSink,
-    ) -> bridge_shared::ModelStepFuture<'a, Self::Usage, Self::HistoryStep> {
+    ) -> bridge_shared::ModelStepFuture<'a, Self::HistoryStep> {
         let msg_id = format!("gemini-{}", iteration + 1);
         Box::pin(async move {
             let assembler = loop {
@@ -2081,7 +1674,7 @@ impl ProviderAdapter for GeminiAdapter {
             }
             let mut tool_calls = Vec::with_capacity(assembler.function_calls.len());
             for call in assembler.function_calls {
-                let display_name = if self.mcp_tools.contains(&call.name) {
+                let display_name = if self.toolset.is_mcp(&call.name) {
                     format!("mcp__genmubot__{}", call.name)
                 } else {
                     call.name.clone()
@@ -2131,7 +1724,7 @@ impl ProviderAdapter for GeminiAdapter {
 
     fn check_final_turn(
         &self,
-        step: &AdapterStep<Self::Usage, Self::HistoryStep>,
+        step: &AdapterStep<Self::HistoryStep>,
         final_text: &str,
     ) -> Result<(), (String, bool)> {
         if step.step_text.is_empty() && final_text.is_empty() {
@@ -2168,8 +1761,7 @@ impl ProviderAdapter for GeminiAdapter {
     }
 
     fn can_batch_builtin_read(&self, call: &AdapterToolCall) -> Option<String> {
-        (call.malformed_error.is_none() && !self.mcp_tools.contains(&call.name))
-            .then(|| call.name.clone())
+        self.toolset.can_batch_builtin_read(call)
     }
 
     fn run_batch_builtin_read<'a>(
@@ -2178,16 +1770,10 @@ impl ProviderAdapter for GeminiAdapter {
         input: Value,
     ) -> LocalBoxFuture<'a, Self::BatchReadOutput> {
         Box::pin(async move {
-            execute_builtin_tool_scrubbed(
-                &self.workspace_root,
-                &name,
-                &input,
-                self.cli.access,
-                self.cli.offline_commands,
-                &[],
-                &self.local,
-            )
-            .await
+            self.toolset
+                .run_builtin(&name, &input, BuiltinSchemaStyle::Gemini)
+                .await
+                .map(|out| format_gemini_builtin_output(out, &[]))
         })
     }
 
@@ -2200,7 +1786,7 @@ impl ProviderAdapter for GeminiAdapter {
     }
 
     fn is_builtin_subagent(&self, name: &str) -> bool {
-        name == "spawn_subagent" && !self.mcp_tools.contains(name)
+        self.toolset.is_builtin_subagent(name)
     }
 
     fn format_malformed_or_quota_error(
@@ -2216,11 +1802,11 @@ impl ProviderAdapter for GeminiAdapter {
         &'a mut self,
         call: &'a AdapterToolCall,
         tasks: Vec<crate::bridge_extras::SubagentTask>,
-    ) -> LocalBoxFuture<'a, (AdapterToolReply<Self::ToolRecord>, Self::Usage)> {
+    ) -> LocalBoxFuture<'a, (AdapterToolReply<Self::ToolRecord>, UsageTotals)> {
         Box::pin(async move {
             let (res, sub_usage) = run_spawn_subagent(
                 &self.cli,
-                &self.workspace_root,
+                &self.toolset.workspace,
                 self.auth.clone(),
                 self.client.clone(),
                 tasks,
@@ -2239,30 +1825,22 @@ impl ProviderAdapter for GeminiAdapter {
         call: &'a AdapterToolCall,
     ) -> LocalBoxFuture<'a, AdapterToolReply<Self::ToolRecord>> {
         Box::pin(async move {
-            let outcome = if self.mcp_tools.contains(&call.name) {
-                if let Some(proxy) = &self.mcp_client {
-                    proxy.call(&call.name, call.input.clone()).await
-                } else {
-                    Err("MCP tool proxy unavailable".into())
-                }
+            let outcome = if let Some(mcp_target) = self.toolset.resolve_mcp_name(&call.name) {
+                self.toolset
+                    .call_mcp(&mcp_target, &call.name, &call.input)
+                    .await
             } else {
-                execute_builtin_tool_scrubbed(
-                    &self.workspace_root,
-                    &call.name,
-                    &call.input,
-                    self.cli.access,
-                    self.cli.offline_commands,
-                    &self.secrets,
-                    &self.local,
-                )
-                .await
+                self.toolset
+                    .run_builtin(&call.name, &call.input, BuiltinSchemaStyle::Gemini)
+                    .await
+                    .map(|out| format_gemini_builtin_output(out, &self.secrets))
             };
             self.format_outcome(&call.name, outcome, &self.secrets, false)
         })
     }
 
     fn is_builtin_for_progress(&self, name: &str) -> bool {
-        !self.mcp_tools.contains(name)
+        !self.toolset.is_mcp(name)
     }
 
     fn record_tool_step(
@@ -2304,7 +1882,7 @@ impl ProviderAdapter for GeminiAdapter {
         let sessions_dir = self.cli.sessions_dir.clone();
         Box::pin(async move {
             progress::follow_up(
-                self.mcp_client.as_ref(),
+                self.toolset.proxy.as_ref(),
                 &mut self.contents,
                 |text| json!({"role":"user","parts":[{"text":text}]}),
                 |history| save_session(&sessions_dir, session_id, history),
@@ -2399,54 +1977,21 @@ fn run_bridge_inner<'a>(
             Vec::new()
         };
 
-        let mut declarations = builtin_tool_declarations_with_options(
+        contents.push(build_user_content(&workspace_root, &prompt));
+        let toolset = BridgeToolset::init(
+            workspace_root,
             cli.access,
             cli.offline_commands,
+            false,
             subagent_depth,
-        );
-        let mut declared_names: HashSet<String> = declarations
-            .iter()
-            .filter_map(|d| d["name"].as_str().map(str::to_owned))
-            .collect();
-        let mut mcp_tools: HashSet<String> = HashSet::new();
-        let (mcp_client, raw_mcp_tools, can_follow_up) = resolve_mcp_lease(
-            subagent_depth,
+            BuiltinSchemaStyle::Gemini,
             lease_config,
             cli.lease.as_deref(),
             Some("gemini-bridge"),
         )
         .await;
-
-        for tool in raw_mcp_tools {
-            let Some(name) = tool["name"].as_str().filter(|n| !n.is_empty()) else {
-                continue;
-            };
-            if !declared_names.insert(name.to_owned()) {
-                continue;
-            }
-            let description = tool["description"].as_str().unwrap_or("");
-            let raw_schema = tool.get("inputSchema").or_else(|| tool.get("parameters"));
-            let mut decl = json!({
-                "name": name,
-                "description": description,
-            });
-            if let Some(schema) = raw_schema {
-                let sanitized = sanitize_gemini_schema(schema);
-                let has_props = sanitized
-                    .get("properties")
-                    .and_then(Value::as_object)
-                    .is_some_and(|p| !p.is_empty());
-                if has_props {
-                    // MCP inputs can contain open maps (e.g. connector arguments or table rows).
-                    // Gemini's OpenAPI parameters reject objects without named fields.
-                    decl["parametersJsonSchema"] = sanitized;
-                }
-            }
-            mcp_tools.insert(name.to_owned());
-            declarations.push(decl);
-        }
-
-        contents.push(build_user_content(&workspace_root, &prompt));
+        let can_follow_up = toolset.can_follow_up;
+        let declarations = gemini_declarations(&toolset);
         let declaration_bytes = crate::bridge_extras::json_entries_bytes(&declarations);
         let effort = cli.effort.clone();
         let model = cli.model.clone();
@@ -2454,15 +1999,12 @@ fn run_bridge_inner<'a>(
         let secrets = auth.lock().await.secrets_to_scrub();
         let mut adapter = GeminiAdapter {
             cli,
-            workspace_root,
             auth,
             secrets,
             client,
+            toolset,
             declarations,
             declaration_bytes,
-            mcp_client,
-            mcp_tools,
-            local: crate::bridge_extras::WorkspaceTools::default(),
             contents,
             effort,
         };

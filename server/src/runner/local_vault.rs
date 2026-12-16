@@ -93,10 +93,7 @@ const NATIVE_CHECK_TIMEOUT: Duration = Duration::from_secs(8);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum NativeCheckError {
     NotFound,
-    TooOld {
-        #[allow(dead_code)]
-        found: Option<String>,
-    },
+    TooOld,
     TimedOut,
     Other,
 }
@@ -189,10 +186,7 @@ async fn check_native_executable(
     }
     let version = String::from_utf8_lossy(&output.stdout);
     if crate::cli_setup::cli_version(&version).is_none_or(|v| v.as_slice() < &minimum) {
-        let found = version.trim();
-        return Err(NativeCheckError::TooOld {
-            found: (!found.is_empty()).then(|| found.to_owned()),
-        });
+        return Err(NativeCheckError::TooOld);
     }
     if let Some(key) = cache_key {
         let mut cache = native_check_cache().lock().unwrap();
@@ -207,17 +201,9 @@ async fn check_native_executable(
 }
 
 fn native_requirement(binary: &str) -> ([u64; 3], &'static str) {
-    match binary {
-        "codex" => (
-            [0, 173, 0],
-            "本机受限任务需要 Codex CLI 0.173.0 或更新版本来保护保险箱。",
-        ),
-        "claude" => (
-            [2, 1, 285],
-            "本机工作区模式需要 Claude Code 2.1.285 或更新版本来保护保险箱。",
-        ),
-        _ => unreachable!("native vault sandbox provider"),
-    }
+    super::cli_spec_by_binary(binary)
+        .and_then(|s| s.native_vault_min)
+        .unwrap_or_else(|| unreachable!("native vault sandbox provider"))
 }
 
 /// Boundary for Genmubot's built-in `api-bridge` runtime: uses the OS sandbox directly
@@ -296,9 +282,7 @@ where
             binary,
             &std::io::Error::from(std::io::ErrorKind::NotFound),
         )),
-        Err(
-            NativeCheckError::TooOld { .. } | NativeCheckError::TimedOut | NativeCheckError::Other,
-        ) => {
+        Err(NativeCheckError::TooOld | NativeCheckError::TimedOut | NativeCheckError::Other) => {
             if allow_os_fallback {
                 if let Some(fallback) = os_fallback {
                     return Ok(Some(fallback));
@@ -994,15 +978,11 @@ mod tests {
         write_script("codex-cli 0.100.0", "old");
         assert_eq!(
             check_native_executable(&bin, [0, 173, 0], None).await,
-            Err(NativeCheckError::TooOld {
-                found: Some("codex-cli 0.100.0".into()),
-            })
+            Err(NativeCheckError::TooOld)
         );
         assert_eq!(
             check_native_executable(&bin, [0, 173, 0], None).await,
-            Err(NativeCheckError::TooOld {
-                found: Some("codex-cli 0.100.0".into()),
-            })
+            Err(NativeCheckError::TooOld)
         );
         assert_eq!(runs(), 2);
 
@@ -1118,11 +1098,7 @@ mod tests {
                     keyed,
                     true,
                     Some(Boundary::SeatbeltFallback),
-                    || async {
-                        Err(NativeCheckError::TooOld {
-                            found: Some("0.1.0".into()),
-                        })
-                    },
+                    || async { Err(NativeCheckError::TooOld) },
                 )
                 .await,
                 Ok(Some(Boundary::SeatbeltFallback)),
@@ -1153,11 +1129,7 @@ mod tests {
                 keyed,
                 true,
                 None,
-                || async {
-                    Err(NativeCheckError::TooOld {
-                        found: Some("0.1.0".into()),
-                    })
-                },
+                || async { Err(NativeCheckError::TooOld) },
             )
             .await
             .unwrap_err();
@@ -1174,11 +1146,7 @@ mod tests {
                     keyed,
                     false,
                     Some(Boundary::SeatbeltFallback),
-                    || async {
-                        Err(NativeCheckError::TooOld {
-                            found: Some("0.1.0".into()),
-                        })
-                    },
+                    || async { Err(NativeCheckError::TooOld) },
                 )
                 .await
                 .is_err(),
@@ -1555,9 +1523,7 @@ mod tests {
         let outcomes: [Result<(), NativeCheckError>; 5] = [
             Ok(()),
             Err(NativeCheckError::NotFound),
-            Err(NativeCheckError::TooOld {
-                found: Some("0.1.0".into()),
-            }),
+            Err(NativeCheckError::TooOld),
             Err(NativeCheckError::TimedOut),
             Err(NativeCheckError::Other),
         ];
@@ -1636,7 +1602,7 @@ mod tests {
                                             );
                                         }
                                         Err(
-                                            NativeCheckError::TooOld { .. }
+                                            NativeCheckError::TooOld
                                             | NativeCheckError::TimedOut
                                             | NativeCheckError::Other,
                                         ) => {

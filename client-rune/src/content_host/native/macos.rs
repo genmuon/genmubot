@@ -6,7 +6,7 @@ use std::{
 
 use block2::RcBlock;
 use genmubot_client_core::i18n::t;
-use objc2::{MainThreadMarker, rc::Retained, runtime::AnyObject};
+use objc2::{MainThreadMarker, msg_send, rc::Retained, runtime::AnyObject};
 use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags, NSEventType};
 use objc2_foundation::{NSError, NSString};
 use objc2_web_kit::WKContentWorld;
@@ -111,4 +111,17 @@ pub(super) fn watch_mail(
         )
     }
     .map(MailMonitor)
+}
+
+pub(super) fn round_corners(view: &wry::WebView, radius: f64) {
+    let web = view.webview();
+    // SAFETY: plain AppKit setters on the view Wry just built, on the main thread.
+    unsafe {
+        let _: () = msg_send![&*web, setWantsLayer: true];
+        let layer: *mut AnyObject = msg_send![&*web, layer];
+        if !layer.is_null() {
+            let _: () = msg_send![layer, setCornerRadius: radius];
+            let _: () = msg_send![layer, setMasksToBounds: true];
+        }
+    }
 }

@@ -350,7 +350,7 @@ fn save_draft(a: &App, bot: String, file: Upload, bytes: &[u8]) -> ApiResult {
         let project = owner["project"].as_str().unwrap().to_owned();
         let generation = if !project.is_empty() && attachment_home(a, &file.thread)?.is_none() {
             if a.hooks.execution().returning(a, &c, &bot)? {
-                return Err(conflict(hooks::WORK_COPYING));
+                return Err(conflict(bot_workbench::WORK_COPYING));
             }
             Some(task_context::generation(&c, &bot)?)
         } else {
@@ -381,7 +381,7 @@ fn save_draft(a: &App, bot: String, file: Upload, bytes: &[u8]) -> ApiResult {
             if a.hooks.execution().returning(a, &tx, &bot)?
                 || task_context::generation(&tx, &bot)? != generation
             {
-                return Err(conflict(hooks::WORK_COPYING));
+                return Err(conflict(bot_workbench::WORK_COPYING));
             }
         }
         // The Bot or tab may have gone while the file was being written.
@@ -515,7 +515,7 @@ pub async fn delete(
             if attachment_home(&a, &thread)?.is_none()
                 && a.hooks.execution().returning(&a, &c, &bot)?
             {
-                return Err(conflict(hooks::WORK_COPYING));
+                return Err(conflict(bot_workbench::WORK_COPYING));
             }
             let dir =
                 attachment_parent(&a, project["project"].as_str().unwrap(), &thread)?.join(&id);

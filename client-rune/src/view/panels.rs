@@ -34,15 +34,20 @@ pub(super) use search::height as search_height;
 pub(super) use usage::hover as usage_hover;
 
 pub fn active_page(s: &State) -> Option<&str> {
-    s.panel
-        .as_deref()
-        .or_else(|| s.hooks.navigation().company_management_page(s))
+    s.panel.as_deref().or_else(|| {
+        s.hooks
+            .navigation()
+            .company_stage()
+            .and_then(|c| c.management_page(s))
+    })
 }
 
 pub(super) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
     let page = active_page(s);
     let mut layer = Vec::new();
-    s.hooks.navigation().company_overlays(s, k, &mut layer);
+    if let Some(company) = s.hooks.navigation().company_stage() {
+        company.overlays(s, k, &mut layer);
+    }
     if page == Some("providers") {
         layer = providers::overlays(s, k, view);
     } else if page == Some(screen::PAGE) {
@@ -112,7 +117,12 @@ pub(super) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
                     .then(|| super::bot_pulls::peek(s, k))
                     .flatten(),
             )
-            .chain(s.hooks.navigation().company_peek_overlay(s, k, view))
+            .chain(
+                s.hooks
+                    .navigation()
+                    .company_stage()
+                    .and_then(|c| c.peek_overlay(s, k, view)),
+            )
             .collect()
     }
 }
@@ -953,7 +963,11 @@ pub fn open(s: &mut State, panel: &str, path: Option<&str>) {
     }
     if panel == "providers" {
         let hooks = std::sync::Arc::clone(&s.hooks);
-        if hooks.navigation().open_company_providers(s) {
+        if hooks
+            .navigation()
+            .company_stage()
+            .is_some_and(|c| c.open_providers(s))
+        {
             return;
         }
     }
@@ -990,7 +1004,7 @@ pub fn open(s: &mut State, panel: &str, path: Option<&str>) {
     }
     if panel == storage::PAGE && storage::personal_desktop(s) {
         let hooks = std::sync::Arc::clone(&s.hooks);
-        hooks.navigation().on_storage_panel_opened(s);
+        hooks.navigation().on_surface_opened(s, storage::PAGE);
     } else if panel != storage::PAGE {
         let hooks = std::sync::Arc::clone(&s.hooks);
         hooks.navigation().primary_server_clear(s);
@@ -1019,7 +1033,7 @@ pub fn open(s: &mut State, panel: &str, path: Option<&str>) {
         }
     } else if panel == "appearance" {
         let hooks = std::sync::Arc::clone(&s.hooks);
-        hooks.navigation().on_appearance_panel_opened(s);
+        hooks.navigation().on_surface_opened(s, "appearance");
     }
 }
 
@@ -1063,16 +1077,12 @@ type BackAction = (&'static str, fn(&mut State));
 
 pub fn subpage_back(s: &State, page: &str, _narrow: bool) -> Option<BackAction> {
     let (key, back): (_, fn(&mut State)) = match page {
-        "account" => (s.hooks.navigation().account_back_key(s), |s: &mut State| {
-            let hooks = std::sync::Arc::clone(&s.hooks);
-            hooks.navigation().account_back(s);
-        }),
         routines::PAGE => (routines::back_key(s), routines::close_form),
         "providers" => (providers::back_key(s), |s| {
             providers::close_more_menu(s);
             s.edits.remove("providers-open");
         }),
-        _ => return s.hooks.navigation().management_subpage_back(s, page),
+        _ => return s.hooks.navigation().panel_back(s, page),
     };
     key.map(|key| (key, back))
 }

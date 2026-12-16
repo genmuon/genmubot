@@ -201,6 +201,7 @@ impl Hub {
         Ok((id, remote.record_work_poll()))
     }
     /// A desktop that has not been heard from for longer than counts as online.
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn forget_seen(&self, id: &str) {
         if let Some(remote) = self.remotes.lock().unwrap().get_mut(id) {

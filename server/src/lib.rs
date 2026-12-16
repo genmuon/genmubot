@@ -123,13 +123,13 @@ pub use turn_engine::resume_runs;
 use turn_engine::{
     acquire_project_lock, backup_target, claim_and_plan_turn, done_so_far, done_so_far_for,
     fallback_event, finish_task_with_fallback, handed_over, load_worker_task_meta, overlapped,
-    parallel_team_chat, picture, prepare_turn_launch, tool_outcome, turn_prompt, ClaimedTurn,
-    ProjectLockGuard, TurnInput, WorkerTaskMeta, CODEX_QUESTIONS, UNSAFE_FALLBACK,
+    parallel_team_chat, picture, prepare_turn_launch, tool_outcome, turn_prompt, unbundled,
+    ClaimedTurn, ProjectLockGuard, TurnInput, WorkerTaskMeta, CODEX_QUESTIONS, UNSAFE_FALLBACK,
 };
 pub use turn_engine::{
     actor_file_access, failover_reason, finish_task, is_failover_eligible_error, launch,
     lease_file, next_backup, persist_output, project_lock_key, settle_turn, spawn_writer,
-    turn_tools, unbundled, worker,
+    turn_tools, worker,
 };
 #[cfg(unix)]
 pub(crate) use turn_engine::{end_sandbox, sandbox_lease};
@@ -394,7 +394,7 @@ pub fn begin_shutdown(a: &App) {
     // Before the database lock: the shared memory saves through it.
     a.space.live.flush();
     a.read_db.reset();
-    if a.hooks.lifecycle().skip_db_on_shutdown(a) {
+    if !a.hooks.lifecycle().is_business_mode(a) {
         a.shutting_down.store(true, Ordering::SeqCst);
         #[cfg(windows)]
         let _ = computer::release_input();

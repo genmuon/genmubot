@@ -879,16 +879,8 @@ pub fn grants(c: &Connection, bot: &str) -> rusqlite::Result<Vec<Value>> {
     Ok(read_grants(c, Some(bot))?.0.remove(bot).unwrap_or_default())
 }
 
-pub fn grants_all(c: &Connection) -> rusqlite::Result<GrantMap> {
-    Ok(read_grants(c, None)?.0)
-}
-
 pub fn thread_grants(c: &Connection, bot: &str) -> rusqlite::Result<Vec<Value>> {
     Ok(read_grants(c, Some(bot))?.1.remove(bot).unwrap_or_default())
-}
-
-pub fn thread_grants_all(c: &Connection) -> rusqlite::Result<GrantMap> {
-    Ok(read_grants(c, None)?.1)
 }
 
 #[derive(Deserialize)]

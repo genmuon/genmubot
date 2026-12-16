@@ -212,6 +212,7 @@ impl Preferences {
     }
 
     /// Replace the active device navigation snapshot, keeping the saved look.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn save_navigation(
         &mut self,
         scope: &PreferenceScope,

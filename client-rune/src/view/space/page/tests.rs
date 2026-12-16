@@ -632,15 +632,18 @@ fn memory_restore_after_navigating_away_does_not_reopen_zombie_doc_and_reset_cle
 
     // Pre-dispatch failure clears `restoring` and surfaces the error.
     s.pages.entry(PATH.into()).or_default().restoring = Some(12);
-    let restore_action = Action::Scoped {
-        session: 1,
-        action: Box::new(Action::Team {
-            path: "/memory/restore".into(),
-            change: TeamChange::Post(json!({"scope": "bot:b1:MEMORY.md", "snapshot_id": 12})),
-            reply: TeamReply::Inline(reply_path),
-        }),
+    let restore_action = Action::Team {
+        path: "/memory/restore".into(),
+        change: TeamChange::Post(json!({"scope": "bot:b1:MEMORY.md", "snapshot_id": 12})),
+        reply: TeamReply::Inline(reply_path),
     };
-    assert!(dispatch_error(&mut s, &restore_action, "后台连接已结束。"));
+    assert!(
+        crate::controller::MutationJob::from_action(Some(&s), 1, restore_action).fail(
+            &mut s,
+            "后台连接已结束。",
+            false,
+        )
+    );
     assert_eq!(s.pages.get(PATH).and_then(|ed| ed.restoring), None);
     assert_eq!(s.space.error.as_deref(), Some("后台连接已结束。"));
 

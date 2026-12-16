@@ -760,16 +760,6 @@ pub(crate) fn upgrade_finished(
     true
 }
 
-pub(crate) fn dispatch_error(s: &mut State, action: &Action, message: &str) -> bool {
-    match action {
-        Action::ReadLocalChats(read) => read_finished(s, read.clone(), Err(message.into())),
-        Action::UpgradeLocalChats(request) => {
-            upgrade_finished(s, request.session, request.sequence, Err(message.into()))
-        }
-        _ => false,
-    }
-}
-
 fn issue(value: impl Into<String>, k: &Kit) -> El {
     super::notice::danger(k, value)
 }

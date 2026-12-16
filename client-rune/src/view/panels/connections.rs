@@ -1160,16 +1160,12 @@ fn cancel_wait(s: &mut State) {
     state.error = None;
 }
 
-pub(crate) fn dispatch_error(s: &mut State, action: &Action, message: &str) -> bool {
-    let request = match action {
-        Action::Connector(request) | Action::ConnectorWait(request) => request,
-        _ => return false,
-    };
-    if s.connections.pending.as_ref() != Some(&request.scope) {
+pub(crate) fn fail_scope(s: &mut State, scope: &Scope, message: &str) -> bool {
+    if s.connections.pending.as_ref() != Some(scope) {
         return false;
     }
     s.connections.pending = None;
-    if request.scope.kind == Kind::Wait {
+    if scope.kind == Kind::Wait {
         cancel_wait(s);
     } else {
         s.connections.confirm = false;

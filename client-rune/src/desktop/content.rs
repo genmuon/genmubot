@@ -339,16 +339,8 @@ impl Manager {
                 source,
                 title,
             } => {
-                let page = documents::code_preview(
-                    kind,
-                    &source,
-                    &title,
-                    Options {
-                        dark,
-                        peek: false,
-                        font_size,
-                    },
-                )?;
+                let page =
+                    documents::code_preview(kind, &source, &title, Options { dark, font_size })?;
                 let document = Document::from_code_preview(page)?;
                 active.host = Some(ContentHost::open_code_preview(
                     &window,
@@ -401,11 +393,7 @@ impl Manager {
                     path,
                     name,
                     asset_base,
-                    options: Options {
-                        dark,
-                        peek: false,
-                        font_size,
-                    },
+                    options: Options { dark, font_size },
                 });
                 active.loading = true;
             }

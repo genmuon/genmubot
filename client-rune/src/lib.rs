@@ -43,6 +43,18 @@ pub mod view;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod app;
 
+/// Deterministic 64-bit FNV-1a hash, stable across process restarts and platforms.
+pub(crate) const fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut i = 0;
+    while i < bytes.len() {
+        hash ^= bytes[i] as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+        i += 1;
+    }
+    hash
+}
+
 #[doc(hidden)]
 pub mod fixture_support {
     use crate::model::State;

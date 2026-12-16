@@ -27,23 +27,11 @@ const LOGIN_LIMIT: Duration = Duration::from_secs(900);
 
 /// Each vendor's own installer, none of them needing sudo.
 fn installer(provider: &str) -> Option<&'static str> {
-    match provider {
-        "claude" => Some("curl -fsSL https://claude.ai/install.sh | bash"),
-        "codex" => Some("curl -fsSL https://chatgpt.com/codex/install.sh | sh"),
-        "cursor" => Some("curl -fsS https://cursor.com/install | bash"),
-        "antigravity" => Some("curl -fsSL https://antigravity.google/cli/install.sh | bash"),
-        "opencode" => Some("curl -fsSL https://opencode.ai/install | bash"),
-        _ => None,
-    }
+    runner::cli_spec(provider).map(|s| s.installer)
 }
 fn sign_in_command(provider: &str) -> Option<(&'static str, &'static [&'static str])> {
-    match provider {
-        "claude" => Some(("claude", &["auth", "login"])),
-        "codex" => Some(("codex", &["login", "--device-auth"])),
-        "cursor" => Some(("agent", &["login"])),
-        "antigravity" => Some(("agy", &["acp", "--login"])),
-        _ => None,
-    }
+    let spec = runner::cli_spec(provider)?;
+    Some((spec.binary, spec.sign_in_args?))
 }
 #[derive(Default)]
 struct Job {
@@ -175,7 +163,7 @@ fn one_time_code(text: &str) -> Option<String> {
 
 /// Claude's sign-in page and Antigravity's both end on a code that goes back to the waiting CLI.
 fn takes_code(provider: &str) -> bool {
-    matches!(provider, "claude" | "antigravity")
+    runner::cli_spec(provider).is_some_and(|s| s.takes_code)
 }
 #[derive(Default)]
 struct JobsState {
@@ -909,7 +897,7 @@ async fn store_opencode_key(
         return opencode_auth_to(|| providers::cli(a, "opencode"), Some(key), still_allowed).await;
     }
     still_allowed()?;
-    let mut job = providers::cli(a, crate::hooks::TEAM_RUN_PROGRAM);
+    let mut job = providers::cli(a, crate::runner::TEAM_RUN_PROGRAM);
     let Ok(mut child) = job.arg(OPENCODE_KEY).stdin(Stdio::piped()).spawn() else {
         return Ok(None);
     };
@@ -1069,7 +1057,7 @@ async fn clear_opencode_account(
         return opencode_auth_to(|| providers::cli(a, "opencode"), None, still_allowed).await;
     }
     still_allowed()?;
-    let mut job = providers::cli(a, crate::hooks::TEAM_RUN_PROGRAM);
+    let mut job = providers::cli(a, crate::runner::TEAM_RUN_PROGRAM);
     let Ok(mut child) = job.arg(OPENCODE_LOGOUT).stdin(Stdio::null()).spawn() else {
         return Ok(None);
     };

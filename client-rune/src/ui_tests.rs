@@ -499,7 +499,8 @@ fn reveal(rt: &mut Runtime<State>, key: &str) {
         .state
         .hooks
         .navigation()
-        .company_management_page(&rt.state)
+        .company_stage()
+        .and_then(|c| c.management_page(&rt.state))
         .map_or_else(
             || {
                 if stage::shows(&rt.state, stage::COMPANY) {

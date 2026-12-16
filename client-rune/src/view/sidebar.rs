@@ -26,7 +26,7 @@ fn open_owner_menu(s: &mut State) {
     s.edits.remove(SIGN_OUT_CONFIRM);
     s.panel = Some(OWNER_MENU.into());
     let hooks = std::sync::Arc::clone(&s.hooks);
-    hooks.navigation().on_owner_menu_opened(s);
+    hooks.navigation().on_surface_opened(s, OWNER_MENU);
 }
 
 pub(super) const SIGN_OUT_CONFIRM: &str = "signout-confirm";
@@ -104,7 +104,11 @@ fn team_key(s: &State, k: &Kit, size: f32) -> Option<El> {
         return None;
     }
     s.team()?;
-    let name = s.hooks.navigation().company_stage_title(s);
+    let name = s
+        .hooks
+        .navigation()
+        .company_stage()
+        .map_or("公司", |c| c.title(s));
     let mut company = stage_key(
         s,
         k,
@@ -114,7 +118,11 @@ fn team_key(s: &State, k: &Kit, size: f32) -> Option<El> {
         size,
     );
     // Requests waiting on them show on the key, as a Bot's approvals show on its avatar.
-    let waiting = s.hooks.navigation().company_waiting_count(s);
+    let waiting = s
+        .hooks
+        .navigation()
+        .company_stage()
+        .map_or(0, |c| c.waiting_count(s));
     if waiting > 0 {
         company = rune::el()
             .key("stage-company-key-wrap")
@@ -142,7 +150,9 @@ fn stage_key(
 ) -> El {
     let button = icon_button_off(key, tr(name), glyph, size, k, !s.ready, |s| {
         let hooks = std::sync::Arc::clone(&s.hooks);
-        hooks.navigation().press_company_key(s);
+        if let Some(company) = hooks.navigation().company_stage() {
+            company.press_key(s);
+        }
     })
     .label(tr(name));
     if super::stage::shows(s, super::stage::COMPANY) {
@@ -2035,7 +2045,11 @@ pub(super) fn tab_bar(s: &State, k: &Kit) -> El {
             },
         ));
     if s.hooks.policy().shows_company_stage && s.team().is_some() {
-        let name = s.hooks.navigation().company_stage_title(s);
+        let name = s
+            .hooks
+            .navigation()
+            .company_stage()
+            .map_or("公司", |c| c.title(s));
         bar = bar.child(tab(
             k,
             "tab-company",

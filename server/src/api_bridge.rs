@@ -14,24 +14,24 @@ use crate::bridge_extras::{
     COMPACT_SUMMARY_MAX_BYTES, COMPACT_SUMMARY_PREFIX,
 };
 use crate::bridge_shared::{
-    self, assistant_event_blocks, compact_turns_emergency, load_turn_session, read_bridge_launch,
-    resolve_mcp_lease, run_agent_turn_loop, save_turn_session, scrub_with_secrets, truncate_utf8,
-    AdapterStep, AdapterToolCall, AdapterToolReply, AsyncWriterSink, BridgeUsage,
-    BuiltinSchemaStyle, CallError, ContentBlock, EventSink, GrepOpts, LocalBoxFuture, LoopOpts,
-    NoopEventSink, ProviderAdapter, ReadFileOpts, SseDecoder, Step, StepOutcome,
-    StreamBlockEmitter, ToolResultBlock, Turn, BUILTIN_TOOL_NAMES,
+    self, assistant_event_blocks, compact_turns_emergency, extract_upstream_error_message,
+    load_turn_session, read_bridge_launch, run_agent_turn_loop, save_turn_session,
+    scrub_with_env_secrets, scrub_with_secrets, truncate_utf8, AdapterStep, AdapterToolCall,
+    AdapterToolReply, AsyncWriterSink, BridgeToolset, BuiltinOutput, BuiltinSchemaStyle, CallError,
+    ContentBlock, EventSink, LocalBoxFuture, LoopOpts, NoopEventSink, ProviderAdapter, SseDecoder,
+    Step, StepOutcome, StreamBlockEmitter, ToolResultBlock, Turn, UsageTotals,
 };
 #[cfg(test)]
 use crate::bridge_shared::{
     compact_turns_for_budget, estimate_turns_bytes, scrub_with_secrets as scrub_text_with_secrets,
-    step_summary_text, summarize_folded_steps, summarize_folded_turns, MAX_EDIT_FILE_BYTES,
-    MAX_SSE_LINE_BYTES,
+    step_summary_text, summarize_folded_steps, summarize_folded_turns, BridgeToolDef, ReadFileOpts,
+    MAX_EDIT_FILE_BYTES, MAX_SSE_LINE_BYTES,
 };
 use crate::runner::{valid_session_id, Access};
 use crate::tool_proxy::ProxyConfig;
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -44,15 +44,15 @@ pub const LAUNCH_ENVELOPE_PREFIX: &str = "GENMUBOT_API_LAUNCH_V1\n";
 
 const MAX_ITERATIONS: usize = 40;
 const MAX_SAVED_TURNS: usize = 80;
+#[cfg(test)]
 const MAX_FILE_READ_BYTES: usize = 64 * 1024;
+#[cfg(test)]
 const MAX_LINE_SCAN_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CMD_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_MCP_RESULT_BYTES: usize = 128 * 1024;
 const MAX_HTTP_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_ERROR_MSG_BYTES: usize = 4096;
 const STREAM_CHUNK_TIMEOUT: Duration = Duration::from_secs(300);
-const MAX_LIST_ENTRIES: usize = 200;
-const MAX_GREP_MATCHES: usize = 100;
 const DEFAULT_MAX_TOKENS: u64 = 16_384;
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
@@ -357,59 +357,18 @@ pub fn resolve_tool_path(workspace: &Path, raw: &str, access: Access) -> Result<
     bridge_shared::resolve_tool_path(workspace, raw, access, true)
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct UsageTotals {
-    input_tokens: u64,
-    output_tokens: u64,
-    cache_read_input_tokens: u64,
-    cache_creation_input_tokens: u64,
-}
-
-impl BridgeUsage for UsageTotals {
-    fn add_from(&mut self, other: &Self) {
-        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
-        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
-        self.cache_read_input_tokens = self
-            .cache_read_input_tokens
-            .saturating_add(other.cache_read_input_tokens);
-        self.cache_creation_input_tokens = self
-            .cache_creation_input_tokens
-            .saturating_add(other.cache_creation_input_tokens);
-    }
-
-    fn to_json(&self) -> Value {
-        json!({
-            "input_tokens": self.input_tokens,
-            "output_tokens": self.output_tokens,
-            "cache_read_input_tokens": self.cache_read_input_tokens,
-            "cache_creation_input_tokens": self.cache_creation_input_tokens,
-            "api_bridge": true,
-        })
-    }
-}
-
-#[derive(Clone, Debug)]
-struct ToolDef {
-    name: String,
-    mcp_name: Option<String>,
-    description: String,
-    parameters: Value,
-}
-
 struct ToolContext {
-    workspace: PathBuf,
-    access: Access,
-    offline_commands: bool,
-    no_builtin_tools: bool,
-    allow_web: bool,
-    subagent_depth: u8,
+    toolset: BridgeToolset,
     api_key: String,
     extra_secrets: Vec<String>,
-    proxy: Option<ProxyConfig>,
-    can_follow_up: bool,
-    tools: Vec<ToolDef>,
-    mcp_names: HashSet<String>,
-    local: crate::bridge_extras::WorkspaceTools,
+}
+
+impl std::ops::Deref for ToolContext {
+    type Target = BridgeToolset;
+
+    fn deref(&self) -> &Self::Target {
+        &self.toolset
+    }
 }
 
 impl Drop for ToolContext {
@@ -417,9 +376,6 @@ impl Drop for ToolContext {
         zeroize_string(&mut self.api_key);
         for secret in &mut self.extra_secrets {
             zeroize_string(secret);
-        }
-        if let Some(proxy) = self.proxy.as_mut() {
-            zeroize_string(&mut proxy.token);
         }
     }
 }
@@ -459,59 +415,22 @@ impl ToolContext {
         lease: Option<&Path>,
         subagent_depth: u8,
     ) -> Self {
-        let allow_web = access != Access::ReadOnly && !offline_commands;
-        let mut tools = builtin_tool_defs_with_options(
-            access,
-            offline_commands,
-            no_builtin_tools,
-            subagent_depth,
-        );
-        let mut mcp_names = HashSet::new();
-        let (proxy, listed, can_follow_up) =
-            resolve_mcp_lease(subagent_depth, lease_config, lease, None).await;
-        for entry in listed {
-            let Some(orig_name) = entry["name"].as_str().filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            if orig_name == crate::approvals::permission::TOOL {
-                continue;
-            }
-            let exposed = if !no_builtin_tools && BUILTIN_TOOL_NAMES.contains(&orig_name) {
-                format!("mcp__genmubot__{orig_name}")
-            } else {
-                orig_name.to_owned()
-            };
-            let description = entry["description"]
-                .as_str()
-                .unwrap_or("Genmubot MCP tool")
-                .to_owned();
-            let parameters = entry
-                .get("inputSchema")
-                .filter(|v| v.is_object())
-                .cloned()
-                .unwrap_or_else(|| json!({"type":"object","properties":{}}));
-            mcp_names.insert(orig_name.to_owned());
-            tools.push(ToolDef {
-                name: exposed,
-                mcp_name: Some(orig_name.to_owned()),
-                description,
-                parameters,
-            });
-        }
-        Self {
+        let toolset = BridgeToolset::init(
             workspace,
             access,
             offline_commands,
             no_builtin_tools,
-            allow_web,
             subagent_depth,
+            BuiltinSchemaStyle::Api,
+            lease_config,
+            lease,
+            None,
+        )
+        .await;
+        Self {
+            toolset,
             api_key,
             extra_secrets: crate::bridge_extras::web_search_secret_values(),
-            proxy,
-            can_follow_up,
-            tools,
-            mcp_names,
-            local: Default::default(),
         }
     }
 
@@ -533,33 +452,26 @@ impl ToolContext {
     }
 
     fn openai_tools(&self, protocol: Protocol) -> Vec<Value> {
-        self.tools.iter().map(|t| {
-            let mut def = json!({"name": t.name, "description": t.description, "parameters": t.parameters});
-            if protocol == Protocol::Responses {
-                def["type"] = "function".into();
-                def["strict"] = false.into();
-                def
-            } else {
-                json!({"type":"function", "function":def})
-            }
-        }).collect()
+        self.tools
+            .iter()
+            .map(|t| {
+                let mut def = json!({"name": t.name, "description": t.description, "parameters": t.parameters});
+                if protocol == Protocol::Responses {
+                    def["type"] = "function".into();
+                    def["strict"] = false.into();
+                    def
+                } else {
+                    json!({"type":"function", "function":def})
+                }
+            })
+            .collect()
     }
 
     async fn execute(&self, name: &str, input: &Value) -> (String, bool) {
         if let Some(mcp_target) = self.resolve_mcp_name(name) {
-            let Some(proxy) = &self.proxy else {
-                return ("Genmubot MCP tool lease is unavailable".into(), true);
-            };
-            if !input.is_object() {
-                return (
-                    format!("Arguments for tool '{name}' must be a JSON object"),
-                    true,
-                );
-            }
-            return match proxy.call(&mcp_target, input.clone()).await {
+            return match self.toolset.call_mcp(&mcp_target, name, input).await {
                 Ok(value) => {
-                    let raw = format_mcp_value(&value);
-                    let scrubbed = self.scrub(&raw);
+                    let scrubbed = self.scrub(&format_mcp_value(&value));
                     (
                         crate::bridge_extras::compact_tool_output(&scrubbed, MAX_MCP_RESULT_BYTES),
                         false,
@@ -569,126 +481,108 @@ impl ToolContext {
             };
         }
 
-        if self.no_builtin_tools && BUILTIN_TOOL_NAMES.contains(&name) {
-            return (
-                self.scrub(&format!("Built-in tool {name} is disabled")),
-                true,
-            );
-        }
-
-        let result = match name {
-            "read_file" | "list_files" | "grep_search" => {
-                let workspace = self.workspace.clone();
-                let access = self.access;
-                let input = input.clone();
-                let files = self.local.files.clone();
-                let name_owned = name.to_owned();
-                tokio::task::spawn_blocking(move || match name_owned.as_str() {
-                    "read_file" => tool_read_file_sync(&workspace, access, &input, &files),
-                    "list_files" => tool_list_files_sync(&workspace, access, &input),
-                    _ => tool_grep_search_sync(&workspace, access, &input),
-                })
-                .await
-                .unwrap_or_else(|_| Err(format!("{name} task failed")))
-            }
-            "fetch_url" | "web_search" => {
-                bridge_shared::run_web_tool(name, input, self.access, self.offline_commands).await
-            }
-            "spawn_subagent" => {
-                if self.subagent_depth > 0 {
-                    Err("spawn_subagent is not allowed inside a subagent".into())
-                } else {
-                    Err("spawn_subagent requires an active bridge runtime".into())
-                }
-            }
-            "write_file" => self.tool_write_file(input),
-            "edit_file" => self.tool_edit_file(input),
-            "run_command" => self.tool_run_command(input).await,
-            _ => Err(format!("Unknown tool: {name}")),
-        };
+        let result = self
+            .toolset
+            .run_builtin(name, input, BuiltinSchemaStyle::Api)
+            .await
+            .and_then(|out| self.format_builtin_output(out));
         match result {
             Ok(text) => (self.scrub(&text), false),
             Err(err) => (self.scrub(&err), true),
         }
     }
 
-    fn resolve_mcp_name(&self, name: &str) -> Option<String> {
-        if let Some(def) = self
-            .tools
-            .iter()
-            .find(|t| t.name == name && t.mcp_name.is_some())
-        {
-            return def.mcp_name.clone();
-        }
-        if let Some(stripped) = name.strip_prefix("mcp__genmubot__") {
-            if self.mcp_names.contains(stripped) {
-                return Some(stripped.to_owned());
+    fn format_builtin_output(&self, out: BuiltinOutput) -> Result<String, String> {
+        use crate::bridge_extras::CommandReply;
+        match out {
+            BuiltinOutput::ReadFile(outcome) => Ok(outcome.content),
+            BuiltinOutput::ListFiles { entries, truncated } => {
+                let mut out = entries.join("\n");
+                if truncated {
+                    out.push_str("\n...[truncated at 200 entries]");
+                }
+                if out.is_empty() {
+                    Ok("(empty directory)".into())
+                } else {
+                    Ok(out)
+                }
+            }
+            BuiltinOutput::Grep { matches, truncated } => {
+                if matches.is_empty() {
+                    Ok("No matches found.".into())
+                } else {
+                    let mut out = matches
+                        .into_iter()
+                        .map(|m| format!("{}:{}: {}", m.file, m.line, m.text))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if truncated {
+                        out.push_str("\n...[matches truncated]");
+                    }
+                    Ok(out)
+                }
+            }
+            BuiltinOutput::Web(text) => Ok(text),
+            BuiltinOutput::WriteFile { path, bytes } => {
+                Ok(format!("Wrote {bytes} bytes to {path}"))
+            }
+            BuiltinOutput::EditFile { path, replacements } => {
+                Ok(format!("Replaced {replacements} occurrence(s) in {path}"))
+            }
+            BuiltinOutput::Command(CommandReply::State(info)) => Ok(info.to_string()),
+            BuiltinOutput::Command(CommandReply::Finished(output)) => {
+                let mut combined = String::new();
+                if !output.stdout.is_empty() {
+                    combined.push_str(&String::from_utf8_lossy(&output.stdout));
+                }
+                if !output.stderr.is_empty() {
+                    if !combined.is_empty() && !combined.ends_with('\n') {
+                        combined.push('\n');
+                    }
+                    combined.push_str("[stderr]\n");
+                    combined.push_str(&String::from_utf8_lossy(&output.stderr));
+                }
+                let scrubbed = self.scrub(&combined);
+                let mut text =
+                    crate::bridge_extras::compact_tool_output(&scrubbed, MAX_CMD_OUTPUT_BYTES);
+                if output.truncated || scrubbed.len() > MAX_CMD_OUTPUT_BYTES {
+                    text.push_str("\n[output truncated]");
+                }
+                match output.exit_code {
+                    None => Err(format!("{text}\n[command ended without an exit code]")),
+                    Some(0) if text.is_empty() => Ok("(exited with status 0)".to_owned()),
+                    Some(0) => Ok(text),
+                    Some(code) => Err(format!("{text}\n[exit code: {code}]")),
+                }
             }
         }
-        None
     }
 
     #[cfg(test)]
     fn tool_read_file(&self, input: &Value) -> Result<String, String> {
-        tool_read_file_sync(&self.workspace, self.access, input, &self.local.files)
-    }
-
-    fn tool_write_file(&self, input: &Value) -> Result<String, String> {
-        let (path_str, bytes) =
-            bridge_shared::write_file_sync(&self.workspace, self.access, input, &self.local.files)?;
-        Ok(format!("Wrote {bytes} bytes to {path_str}"))
-    }
-
-    fn tool_edit_file(&self, input: &Value) -> Result<String, String> {
-        let (path_str, replacements) = bridge_shared::edit_file_sync(
+        bridge_shared::read_file_sync(
             &self.workspace,
             self.access,
             input,
             &self.local.files,
-            true,
-        )?;
-        Ok(format!(
-            "Replaced {replacements} occurrence(s) in {path_str}"
-        ))
+            ReadFileOpts {
+                max_file_bytes: MAX_FILE_READ_BYTES,
+                max_scan_bytes: MAX_LINE_SCAN_BYTES,
+                max_output_bytes: MAX_FILE_READ_BYTES,
+                always_numbered: false,
+                strict_plain_cap: false,
+                scan_limit_label: "\n...[truncated at 2 MiB scan limit]",
+            },
+        )
+        .map(|outcome| outcome.content)
     }
 
+    #[cfg(all(test, unix))]
     async fn tool_run_command(&self, input: &Value) -> Result<String, String> {
-        use crate::bridge_extras::CommandReply;
-        let output = match bridge_shared::run_command_raw(
-            &self.workspace,
-            self.access,
-            self.offline_commands,
-            input,
-            &self.local,
-            true,
-        )
-        .await?
-        {
-            CommandReply::Finished(output) => output,
-            CommandReply::State(info) => return Ok(info.to_string()),
-        };
-        let mut combined = String::new();
-        if !output.stdout.is_empty() {
-            combined.push_str(&String::from_utf8_lossy(&output.stdout));
-        }
-        if !output.stderr.is_empty() {
-            if !combined.is_empty() && !combined.ends_with('\n') {
-                combined.push('\n');
-            }
-            combined.push_str("[stderr]\n");
-            combined.push_str(&String::from_utf8_lossy(&output.stderr));
-        }
-        let scrubbed = self.scrub(&combined);
-        let mut text = crate::bridge_extras::compact_tool_output(&scrubbed, MAX_CMD_OUTPUT_BYTES);
-        if output.truncated || scrubbed.len() > MAX_CMD_OUTPUT_BYTES {
-            text.push_str("\n[output truncated]");
-        }
-        match output.exit_code {
-            None => Err(format!("{text}\n[command ended without an exit code]")),
-            Some(0) if text.is_empty() => Ok("(exited with status 0)".to_owned()),
-            Some(0) => Ok(text),
-            Some(code) => Err(format!("{text}\n[exit code: {code}]")),
-        }
+        self.toolset
+            .run_builtin("run_command", input, BuiltinSchemaStyle::Api)
+            .await
+            .and_then(|out| self.format_builtin_output(out))
     }
 }
 
@@ -697,113 +591,24 @@ fn builtin_tool_defs(
     access: Access,
     offline_commands: bool,
     no_builtin_tools: bool,
-) -> Vec<ToolDef> {
+) -> Vec<BridgeToolDef> {
     builtin_tool_defs_with_options(access, offline_commands, no_builtin_tools, 0)
 }
 
+#[cfg(test)]
 fn builtin_tool_defs_with_options(
     access: Access,
     offline_commands: bool,
     no_builtin_tools: bool,
     subagent_depth: u8,
-) -> Vec<ToolDef> {
-    if no_builtin_tools {
-        return Vec::new();
-    }
-    bridge_shared::builtin_tool_specs(
+) -> Vec<BridgeToolDef> {
+    BridgeToolset::builtin_defs(
         access,
         offline_commands,
+        no_builtin_tools,
         subagent_depth,
         BuiltinSchemaStyle::Api,
     )
-    .into_iter()
-    .map(|spec| ToolDef {
-        name: spec.name.into(),
-        mcp_name: None,
-        description: spec.description,
-        parameters: spec.parameters,
-    })
-    .collect()
-}
-
-fn tool_list_files_sync(workspace: &Path, access: Access, input: &Value) -> Result<String, String> {
-    let (entries, truncated) = bridge_shared::list_files_sync(
-        workspace,
-        access,
-        input,
-        3,
-        10,
-        MAX_LIST_ENTRIES,
-        true,
-        true,
-    )?;
-    let mut out = entries.join("\n");
-    if truncated {
-        out.push_str("\n...[truncated at 200 entries]");
-    }
-    if out.is_empty() {
-        Ok("(empty directory)".into())
-    } else {
-        Ok(out)
-    }
-}
-
-fn tool_read_file_sync(
-    workspace: &Path,
-    access: Access,
-    input: &Value,
-    files: &crate::bridge_extras::FileVersions,
-) -> Result<String, String> {
-    bridge_shared::read_file_sync(
-        workspace,
-        access,
-        input,
-        files,
-        ReadFileOpts {
-            max_file_bytes: MAX_FILE_READ_BYTES,
-            max_scan_bytes: MAX_LINE_SCAN_BYTES,
-            max_output_bytes: MAX_FILE_READ_BYTES,
-            always_numbered: false,
-            strict_plain_cap: false,
-            scan_limit_label: "\n...[truncated at 2 MiB scan limit]",
-        },
-    )
-    .map(|outcome| outcome.content)
-}
-
-fn tool_grep_search_sync(
-    workspace: &Path,
-    access: Access,
-    input: &Value,
-) -> Result<String, String> {
-    let (matches, truncated) = bridge_shared::grep_search_sync(
-        workspace,
-        access,
-        input,
-        GrepOpts {
-            default_max_matches: MAX_GREP_MATCHES,
-            max_matches_cap: MAX_GREP_MATCHES,
-            max_output_bytes: Some(MAX_FILE_READ_BYTES),
-            rel_to_workspace: false,
-            clip_bytes: 500,
-            skip_node_modules_target: true,
-            skip_all_symlinks: true,
-            strict_utf8: true,
-        },
-    )?;
-    if matches.is_empty() {
-        Ok("No matches found.".into())
-    } else {
-        let mut out = matches
-            .into_iter()
-            .map(|m| format!("{}:{}: {}", m.file, m.line, m.text))
-            .collect::<Vec<_>>()
-            .join("\n");
-        if truncated {
-            out.push_str("\n...[matches truncated]");
-        }
-        Ok(out)
-    }
 }
 
 fn format_mcp_value(value: &Value) -> String {
@@ -828,31 +633,19 @@ fn format_mcp_value(value: &Value) -> String {
 
 /// Scrub sensitive credentials from upstream errors or tool outputs without truncating output.
 pub fn scrub_text(raw: &str, api_key: &str) -> String {
-    let extra = crate::bridge_extras::web_search_secret_values();
-    scrub_with_secrets(raw, api_key, &extra)
+    scrub_with_env_secrets(raw, api_key)
 }
 
 fn extract_error_message(body: &str, api_key: &str) -> String {
-    let parsed = serde_json::from_str::<Value>(body).ok();
-    let msg = parsed
-        .as_ref()
-        .and_then(|v| {
-            v.pointer("/error/message")
-                .or_else(|| v.get("message"))
-                .or_else(|| v.get("error"))
-        })
-        .and_then(|v| match v {
-            Value::String(s) => Some(s.clone()),
-            other if !other.is_null() => Some(other.to_string()),
-            _ => None,
-        })
-        .unwrap_or_else(|| body.trim().to_owned());
-    let scrubbed = truncate_utf8(&scrub_text(&msg, api_key), MAX_ERROR_MSG_BYTES);
-    if scrubbed.is_empty() {
-        "Upstream request failed".into()
-    } else {
-        scrubbed
-    }
+    let extra = crate::bridge_extras::web_search_secret_values();
+    extract_upstream_error_message(
+        body,
+        api_key,
+        &extra,
+        MAX_ERROR_MSG_BYTES,
+        false,
+        Some("Upstream request failed"),
+    )
 }
 
 fn system_prompt(
@@ -2083,7 +1876,6 @@ struct ApiAdapter<'a> {
 }
 
 impl ProviderAdapter for ApiAdapter<'_> {
-    type Usage = UsageTotals;
     type HistoryStep = Vec<ContentBlock>;
     type ToolRecord = ToolResultBlock;
     type BatchReadOutput = (String, bool);
@@ -2108,7 +1900,7 @@ impl ProviderAdapter for ApiAdapter<'_> {
         _suppress_stream: bool,
         model_call: &'b mut ModelCall,
         sink: &'b mut dyn EventSink,
-    ) -> bridge_shared::ModelStepFuture<'b, Self::Usage, Self::HistoryStep> {
+    ) -> bridge_shared::ModelStepFuture<'b, Self::HistoryStep> {
         Box::pin(async move {
             let reminder = hint.map(|h| format!("{}\n{h}", self.system));
             let instructions = reminder.as_deref().unwrap_or(&self.system);
@@ -2189,7 +1981,7 @@ impl ProviderAdapter for ApiAdapter<'_> {
 
     fn check_final_turn(
         &self,
-        step: &AdapterStep<Self::Usage, Self::HistoryStep>,
+        step: &AdapterStep<Self::HistoryStep>,
         _final_text: &str,
     ) -> Result<(), (String, bool)> {
         if step.history_step.is_empty() {
@@ -2212,10 +2004,7 @@ impl ProviderAdapter for ApiAdapter<'_> {
     }
 
     fn can_batch_builtin_read(&self, call: &AdapterToolCall) -> Option<String> {
-        (!self.config.no_builtin_tools
-            && call.malformed_error.is_none()
-            && self.tool_ctx.resolve_mcp_name(&call.name).is_none())
-        .then(|| call.name.clone())
+        self.tool_ctx.can_batch_builtin_read(call)
     }
 
     fn run_batch_builtin_read<'b>(
@@ -2235,7 +2024,7 @@ impl ProviderAdapter for ApiAdapter<'_> {
     }
 
     fn is_builtin_subagent(&self, name: &str) -> bool {
-        name == "spawn_subagent" && self.tool_ctx.resolve_mcp_name(name).is_none()
+        self.tool_ctx.is_builtin_subagent(name)
     }
 
     fn format_malformed_or_quota_error(
@@ -2251,7 +2040,7 @@ impl ProviderAdapter for ApiAdapter<'_> {
         &'b mut self,
         call: &'b AdapterToolCall,
         tasks: Vec<crate::bridge_extras::SubagentTask>,
-    ) -> LocalBoxFuture<'b, (AdapterToolReply<Self::ToolRecord>, Self::Usage)> {
+    ) -> LocalBoxFuture<'b, (AdapterToolReply<Self::ToolRecord>, UsageTotals)> {
         Box::pin(async move {
             let (content, is_error, sub_usage) = run_spawn_subagent(
                 self.config,
@@ -2280,7 +2069,7 @@ impl ProviderAdapter for ApiAdapter<'_> {
     }
 
     fn is_builtin_for_progress(&self, name: &str) -> bool {
-        self.tool_ctx.resolve_mcp_name(name).is_none()
+        !self.tool_ctx.is_mcp(name)
     }
 
     fn record_tool_step(

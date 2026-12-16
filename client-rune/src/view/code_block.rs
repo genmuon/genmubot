@@ -29,19 +29,10 @@ pub(crate) fn preview_kind(language: &str) -> Option<CodePreviewKind> {
     }
 }
 
-fn fnv1a_hash(source: &str) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in source.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
-}
-
 /// Deterministic compact key for a previewable code block.
 #[cfg(test)]
 pub(crate) fn preview_key(source: &str) -> String {
-    format!("preview:{:016x}", fnv1a_hash(source))
+    format!("preview:{:016x}", crate::fnv1a_64(source.as_bytes()))
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -85,7 +76,7 @@ impl CodeBlock {
         Self {
             id: id.into(),
             language: String::new(),
-            hash: fnv1a_hash(&source),
+            hash: crate::fnv1a_64(source.as_bytes()),
             lines: source.lines().count(),
             source,
             copied: false,
@@ -504,7 +495,7 @@ mod tests {
     #[test]
     fn long_code_block_collapses_expands_and_copies_full_source() {
         let expected_source = sample_lines(25);
-        let key = format!("fold:{:016x}", fnv1a_hash(&expected_source));
+        let key = format!("fold:{:016x}", crate::fnv1a_64(expected_source.as_bytes()));
         let mut rt = Runtime::new(
             State::default(),
             |s, _| {
@@ -550,7 +541,7 @@ mod tests {
         click(&mut rt, "code-copy-0");
         assert!(rt.state.copied(&format!(
             "code:{:016x}:{}",
-            fnv1a_hash(&expected_source),
+            crate::fnv1a_64(expected_source.as_bytes()),
             expected_source.len()
         )));
 

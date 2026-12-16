@@ -14,7 +14,6 @@ pub enum Provider {
     Cursor,
     Antigravity,
     Opencode,
-    Gemini,
 }
 impl Provider {
     pub fn as_str(self) -> &'static str {
@@ -24,7 +23,6 @@ impl Provider {
             Self::Cursor => "cursor",
             Self::Antigravity => "antigravity",
             Self::Opencode => "opencode",
-            Self::Gemini => "gemini",
         }
     }
 }

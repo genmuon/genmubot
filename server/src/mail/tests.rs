@@ -419,10 +419,8 @@ async fn desktop_mail_page_keeps_scripts_blocked_and_matches_the_native_contract
     assert_eq!(desktop.headers()["cache-control"], "no-store");
     // The primary's tunnel hands the same page to other desktops and to phones, and no
     // router of theirs adds what the page has to say for itself.
-    let tunnelled = a
-        .hooks
-        .lifecycle()
-        .host_router(a.clone())
+    let tunnelled = crate::business_router(&a, Router::new())
+        .with_state(a.clone())
         .oneshot(read(&route))
         .await
         .unwrap();
@@ -634,7 +632,7 @@ async fn desktop_and_remote_mailboxes_share_read_flags_after_reconnecting() {
         );
         assert_eq!(changes(&server.connectors.store, &island), 0);
         let desktop = router(server.clone());
-        let remote = server.hooks.lifecycle().host_router(server.clone());
+        let remote = crate::business_router(&server, Router::new()).with_state(server.clone());
         assert_eq!(
             get(remote.clone(), &list).await["messages"][0]["seen"],
             false

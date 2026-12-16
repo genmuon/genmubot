@@ -3,7 +3,80 @@ use super::*;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use sha2::{Digest, Sha256};
 
-const FLOW_SECONDS: u64 = 600;
+pub(crate) const OAUTH_FLOW_TTL: Duration = Duration::from_secs(600);
+
+/// Expiring one-time OAuth pending-state map with a 600-second window.
+pub(crate) struct TimedStateMap<V>(Mutex<HashMap<String, (V, Instant)>>);
+
+impl<V> Default for TimedStateMap<V> {
+    fn default() -> Self {
+        Self(Mutex::new(HashMap::new()))
+    }
+}
+
+impl<V> TimedStateMap<V> {
+    pub(crate) fn insert(&self, state: String, value: V) {
+        self.insert_pruned(state, value, |_| true);
+    }
+
+    pub(crate) fn insert_pruned(&self, state: String, value: V, mut keep: impl FnMut(&V) -> bool) {
+        let now = Instant::now();
+        let mut map = self.0.lock().unwrap();
+        map.retain(|_, (v, until)| now < *until && keep(v));
+        map.insert(state, (value, now + OAUTH_FLOW_TTL));
+    }
+
+    pub(crate) fn restore(&self, state: String, value: V, until: Instant) {
+        self.0.lock().unwrap().insert(state, (value, until));
+    }
+
+    pub(crate) fn prune(&self) {
+        let now = Instant::now();
+        self.0.lock().unwrap().retain(|_, (_, until)| now < *until);
+    }
+
+    pub(crate) fn remove(&self, state: &str) {
+        self.0.lock().unwrap().remove(state);
+    }
+
+    pub(crate) fn take_if(
+        &self,
+        state: &str,
+        pred: impl FnOnce(&V) -> bool,
+    ) -> Option<(V, Instant)> {
+        let now = Instant::now();
+        let mut map = self.0.lock().unwrap();
+        if !map
+            .get(state)
+            .is_some_and(|(v, until)| now < *until && pred(v))
+        {
+            return None;
+        }
+        map.remove(state)
+    }
+
+    pub(crate) fn keys_where(&self, mut pred: impl FnMut(&V) -> bool) -> Vec<String> {
+        let now = Instant::now();
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, (v, until))| now < *until && pred(v))
+            .map(|(state, _)| state.clone())
+            .collect()
+    }
+
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, (V, Instant)>> {
+        self.0.lock().unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_for_test(&self, state: &str) {
+        if let Some((_, until)) = self.0.lock().unwrap().get_mut(state) {
+            *until = Instant::now();
+        }
+    }
+}
 
 /// A one-time state and a PKCE verifier (RFC 7636) for one sign-in.
 pub(super) fn fresh() -> (String, String) {
@@ -63,8 +136,8 @@ const MICROSOFT_APP: &str = "e5a082e4-dfba-48e3-9eaf-4d5036f9dc3b";
 const MICROSOFT_SCOPE: &str = "https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send offline_access";
 const MICROSOFT_AGAIN: &str = "Microsoft 登录没能续上，稍后再试；一直不行就重新登录这个邮箱";
 
-#[derive(Clone, PartialEq, Eq)]
-pub(super) struct DesktopScope {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DesktopScope {
     origin: String,
     owner: String,
     primary: String,
@@ -75,13 +148,17 @@ pub(super) struct DesktopScope {
 pub const TEAM_BOTS_STATE: &str = "teambots-";
 
 impl DesktopScope {
-    fn new(origin: &str, scope: (&str, &str, &str)) -> Self {
+    pub(crate) fn new(origin: &str, scope: (&str, &str, &str)) -> Self {
         Self {
             origin: origin.into(),
             owner: scope.0.into(),
             primary: scope.1.into(),
             session: scope.2.into(),
         }
+    }
+
+    pub(crate) fn from_oauth(scope: &crate::hooks::OAuthScope) -> Self {
+        Self::new(&scope.origin, scope.parts())
     }
 }
 
@@ -480,10 +557,7 @@ impl Hub {
         apple_jwt(issuer.as_deref(), &key_id, &pem, now())
     }
     fn hold(&self, state: String, flow: Flow) {
-        let until = Instant::now() + Duration::from_secs(FLOW_SECONDS);
-        let mut flows = self.flows.lock().unwrap();
-        flows.retain(|_, (_, until)| Instant::now() < *until);
-        flows.insert(state, (flow, until));
+        self.flows.insert(state, flow);
     }
     /// The vendor's sign-in page for this client, bound to a one-time state and PKCE pair.
     fn authorize(
@@ -512,10 +586,7 @@ impl Hub {
             .append_pair("code_challenge", &challenge)
             .append_pair("code_challenge_method", "S256")
             .extend_pairs(extra);
-        self.failed
-            .lock()
-            .unwrap()
-            .retain(|_, (_, until)| Instant::now() < *until);
+        self.failed.prune();
         self.hold(
             state,
             Flow::Code {
@@ -594,7 +665,7 @@ impl Hub {
         let desktop = Some(DesktopScope::new(origin, scope));
         let team_bots = a.hooks.policy().shared(a);
         let c = self.connector(id)?;
-        let redirect = format!("{origin}/api/oauth/callback");
+        let redirect = api_oauth_redirect(origin, false);
         match c.auth {
             Auth::Mcp if c.pasted_mcp_token() => {
                 Err(format!("{} connects with a pasted key", c.name))
@@ -774,7 +845,7 @@ impl Hub {
         proof: String,
         scope: &crate::hooks::OAuthScope,
     ) {
-        let desktop = Box::new(DesktopScope::new(&scope.origin, scope.parts()));
+        let desktop = Box::new(DesktopScope::from_oauth(scope));
         self.hold(state, Flow::GithubBrowser { proof, desktop });
     }
 
@@ -783,14 +854,12 @@ impl Hub {
         state: &str,
         scope: &crate::hooks::OAuthScope,
     ) -> Option<String> {
-        let expected = DesktopScope::new(&scope.origin, scope.parts());
-        let mut flows = self.flows.lock().unwrap();
-        if !matches!(flows.get(state), Some((Flow::GithubBrowser { desktop, .. }, until))
-            if **desktop == expected && Instant::now() < *until)
-        {
-            return None;
-        }
-        let (Flow::GithubBrowser { proof, .. }, _) = flows.remove(state)? else {
+        let expected = DesktopScope::from_oauth(scope);
+        let (Flow::GithubBrowser { proof, .. }, _) = self.flows.take_if(
+            state,
+            |flow| matches!(flow, Flow::GithubBrowser { desktop, .. } if **desktop == expected),
+        )?
+        else {
             return None;
         };
         Some(proof)
@@ -830,30 +899,20 @@ impl Hub {
     }
 
     fn desktop_result(&self, state: &str, connector: &'static str, failed: bool) {
-        let mut failures = self.failed.lock().unwrap();
-        failures.retain(|_, (_, until)| Instant::now() < *until);
         if failed {
-            failures.insert(
-                state.to_owned(),
-                (
-                    connector,
-                    Instant::now() + Duration::from_secs(FLOW_SECONDS),
-                ),
-            );
+            self.failed.insert(state.to_owned(), connector);
         } else {
-            failures.remove(state);
+            self.failed.remove(state);
         }
     }
 
     fn take_code(&self, state: &str, expected: &Option<DesktopScope>) -> Result<Flow, String> {
-        let mut flows = self.flows.lock().unwrap();
-        if !flows.get(state).is_some_and(|(flow, until)| {
-            Instant::now() < *until
-                && matches!(flow, Flow::Code { desktop, .. } if desktop.as_deref() == expected.as_ref())
-        }) {
-            return Err(EXPIRED.into());
-        }
-        Ok(flows.remove(state).ok_or(EXPIRED)?.0)
+        self.flows
+            .take_if(state, |flow| {
+                matches!(flow, Flow::Code { desktop, .. } if desktop.as_deref() == expected.as_ref())
+            })
+            .map(|(flow, _)| flow)
+            .ok_or_else(|| EXPIRED.into())
     }
 
     async fn finish_code(
@@ -1019,15 +1078,13 @@ impl Hub {
         } else {
             None
         };
-        let (flow, until) = {
-            let mut flows = self.flows.lock().unwrap();
-            if !matches!(flows.get(state), Some((Flow::Relay { team, .. }, until))
-                if *team == expected && Instant::now() < *until)
-            {
-                return Err(EXPIRED.into());
-            }
-            flows.remove(state).ok_or(EXPIRED)?
-        };
+        let (flow, until) = self
+            .flows
+            .take_if(
+                state,
+                |flow| matches!(flow, Flow::Relay { team, .. } if *team == expected),
+            )
+            .ok_or(EXPIRED)?;
         let Flow::Relay { verifier, .. } = &flow else {
             return Err(EXPIRED.into());
         };
@@ -1049,10 +1106,7 @@ impl Hub {
             }
             _ => {
                 if team {
-                    self.flows
-                        .lock()
-                        .unwrap()
-                        .insert(state.to_owned(), (flow, until));
+                    self.flows.restore(state.to_owned(), flow, until);
                 } else {
                     self.hold(state.to_owned(), flow);
                 }
@@ -1159,10 +1213,8 @@ fn microsoft_fields(granted: &Value) -> Option<BTreeMap<String, String>> {
     }
     Some(fields)
 }
-/// Hosted servers register desktop apps the way MCP clients usually come back: to `localhost`,
-/// at `/oauth/callback`. Lark, Feishu, Calendly, Convex, Dropbox and others refuse anything
-/// else, so this machine's listener answers there and passes the browser on to the real route.
-pub(super) fn mcp_redirect(origin: &str) -> Option<String> {
+/// Resolves a loopback (`127.0.0.1` or `localhost`) origin to a validated `http://localhost:<port><path>`.
+pub(crate) fn localhost_callback_redirect(origin: &str, callback_path: &str) -> Option<String> {
     let port = origin
         .strip_prefix("http://127.0.0.1:")
         .or_else(|| origin.strip_prefix("http://localhost:"))?;
@@ -1172,7 +1224,26 @@ pub(super) fn mcp_redirect(origin: &str) -> Option<String> {
     port.parse::<u16>()
         .ok()
         .filter(|&p| p != 0)
-        .map(|p| format!("http://localhost:{p}{MCP_CALLBACK}"))
+        .map(|p| format!("http://localhost:{p}{callback_path}"))
+}
+
+pub(crate) fn api_oauth_redirect(origin: &str, force_localhost: bool) -> String {
+    if force_localhost {
+        if let Some(url) = localhost_callback_redirect(origin, "/api/oauth/callback") {
+            return url;
+        }
+        if let Some(port) = origin.strip_prefix("http://127.0.0.1:") {
+            return format!("http://localhost:{port}/api/oauth/callback");
+        }
+    }
+    format!("{origin}/api/oauth/callback")
+}
+
+/// Hosted servers register desktop apps the way MCP clients usually come back: to `localhost`,
+/// at `/oauth/callback`. Lark, Feishu, Calendly, Convex, Dropbox and others refuse anything
+/// else, so this machine's listener answers there and passes the browser on to the real route.
+pub(super) fn mcp_redirect(origin: &str) -> Option<String> {
+    localhost_callback_redirect(origin, MCP_CALLBACK)
 }
 pub const MCP_CALLBACK: &str = "/oauth/callback";
 /// What a server is called while signing in to it: its address without the query (RFC 8707),

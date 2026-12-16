@@ -30,6 +30,12 @@ pub use command::Vendor;
 use command::*;
 use stream::*;
 const LOCAL_VAULT_RUNS: &str = "vault-runs";
+pub(crate) const TEAM_RUN_PROGRAM: &str = "/opt/genmubot/genmubot";
+pub(crate) const TEAM_WORKLOAD_ATTACH_ENV: [&str; 3] = [
+    "GENMUBOT_ATTACH",
+    crate::hooks::TEAM_TENANTS_ENV,
+    crate::hooks::TEAM_RUN_ENV,
+];
 pub use stream::{final_reply, LINES, LINES_RESET, REMOTE_BATCH};
 
 #[derive(
@@ -59,13 +65,147 @@ impl Access {
     }
 }
 
+/// Unified descriptor table for every external CLI engine a bot can run on.
+#[derive(Clone, Copy)]
+pub(crate) struct CliSpec {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub binary: &'static str,
+    pub runs_on_windows: bool,
+    pub walled: bool,
+    pub machine_provider: bool,
+    pub takes_code: bool,
+    pub installer: &'static str,
+    pub sign_in_args: Option<&'static [&'static str]>,
+    pub desktop_login_args: Option<&'static [&'static str]>,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub config_dir_env: Option<&'static str>,
+    pub npm_package: Option<&'static str>,
+    pub npm_v2_package: Option<&'static str>,
+    #[allow(dead_code)]
+    pub winget_id: Option<&'static str>,
+    #[allow(dead_code)]
+    pub brew_packages: &'static [(&'static str, &'static str, bool)],
+    pub native_vault_min: Option<([u64; 3], &'static str)>,
+}
+
+pub(crate) const CLI_SPECS: [CliSpec; 5] = [
+    CliSpec {
+        id: "codex",
+        name: "Codex",
+        binary: "codex",
+        runs_on_windows: true,
+        walled: true,
+        machine_provider: true,
+        takes_code: false,
+        installer: "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
+        sign_in_args: Some(&["login", "--device-auth"]),
+        desktop_login_args: Some(&["login", "status"]),
+        config_dir_env: Some("CODEX_HOME"),
+        npm_package: Some("@openai/codex"),
+        npm_v2_package: None,
+        winget_id: Some("OpenAI.Codex"),
+        brew_packages: &[("Caskroom/codex", "codex", true)],
+        native_vault_min: Some((
+            [0, 173, 0],
+            "本机受限任务需要 Codex CLI 0.173.0 或更新版本来保护保险箱。",
+        )),
+    },
+    CliSpec {
+        id: "claude",
+        name: "Claude Code",
+        binary: "claude",
+        runs_on_windows: true,
+        walled: true,
+        machine_provider: true,
+        takes_code: true,
+        installer: "curl -fsSL https://claude.ai/install.sh | bash",
+        sign_in_args: Some(&["auth", "login"]),
+        desktop_login_args: Some(&["auth", "status", "--json"]),
+        config_dir_env: Some("CLAUDE_CONFIG_DIR"),
+        npm_package: Some("@anthropic-ai/claude-code"),
+        npm_v2_package: None,
+        winget_id: Some("Anthropic.ClaudeCode"),
+        brew_packages: &[
+            ("Caskroom/claude-code@latest", "claude-code@latest", true),
+            ("Caskroom/claude-code", "claude-code", true),
+        ],
+        native_vault_min: Some((
+            [2, 1, 285],
+            "本机工作区模式需要 Claude Code 2.1.285 或更新版本来保护保险箱。",
+        )),
+    },
+    CliSpec {
+        id: "cursor",
+        name: "Grok Build",
+        binary: "agent",
+        runs_on_windows: true,
+        walled: false,
+        machine_provider: false,
+        takes_code: false,
+        installer: "curl -fsS https://cursor.com/install | bash",
+        sign_in_args: Some(&["login"]),
+        desktop_login_args: None,
+        config_dir_env: None,
+        npm_package: None,
+        npm_v2_package: None,
+        winget_id: None,
+        brew_packages: &[],
+        native_vault_min: None,
+    },
+    CliSpec {
+        id: "antigravity",
+        name: "Antigravity",
+        binary: "agy",
+        runs_on_windows: true,
+        walled: false,
+        machine_provider: true,
+        takes_code: true,
+        installer: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+        sign_in_args: Some(&["acp", "--login"]),
+        desktop_login_args: None,
+        config_dir_env: None,
+        npm_package: None,
+        npm_v2_package: None,
+        winget_id: None,
+        brew_packages: &[],
+        native_vault_min: None,
+    },
+    CliSpec {
+        id: "opencode",
+        name: "OpenCode",
+        binary: "opencode",
+        runs_on_windows: true,
+        walled: false,
+        machine_provider: false,
+        takes_code: false,
+        installer: "curl -fsSL https://opencode.ai/install | bash",
+        sign_in_args: None,
+        desktop_login_args: None,
+        config_dir_env: None,
+        npm_package: Some("opencode-ai"),
+        npm_v2_package: Some("@opencode/cli"),
+        winget_id: None,
+        brew_packages: &[("Cellar/opencode", "opencode", false)],
+        native_vault_min: None,
+    },
+];
+
+pub(crate) fn cli_spec(provider: &str) -> Option<&'static CliSpec> {
+    CLI_SPECS.iter().find(|s| s.id == provider)
+}
+
+pub(crate) fn cli_spec_by_binary(binary: &str) -> Option<&'static CliSpec> {
+    CLI_SPECS.iter().find(|s| s.binary == binary)
+}
+
 /// Every CLI a bot can run on: id, name, binary.
 pub const ENGINES: [(&str, &str, &str); 5] = [
-    ("codex", "Codex", "codex"),
-    ("claude", "Claude Code", "claude"),
-    ("cursor", "Grok Build", "agent"),
-    ("antigravity", "Antigravity", "agy"),
-    ("opencode", "OpenCode", "opencode"),
+    (CLI_SPECS[0].id, CLI_SPECS[0].name, CLI_SPECS[0].binary),
+    (CLI_SPECS[1].id, CLI_SPECS[1].name, CLI_SPECS[1].binary),
+    (CLI_SPECS[2].id, CLI_SPECS[2].name, CLI_SPECS[2].binary),
+    (CLI_SPECS[3].id, CLI_SPECS[3].name, CLI_SPECS[3].binary),
+    (CLI_SPECS[4].id, CLI_SPECS[4].name, CLI_SPECS[4].binary),
 ];
 pub const ENABLED: bool = cfg!(unix);
 pub const UNAVAILABLE: &str = "这个 Windows 试用版不能在本设备上运行 CLI";
@@ -76,10 +216,7 @@ pub fn enabled(provider: &str) -> bool {
 
 /// Each CLI with a native Windows build that `cli_setup::windows` installs and signs in.
 pub(crate) fn runs_on_windows(provider: &str) -> bool {
-    matches!(
-        provider,
-        "codex" | "claude" | "opencode" | "cursor" | "antigravity"
-    )
+    cli_spec(provider).is_some_and(|s| s.runs_on_windows)
 }
 
 use crate::api_bridge::Protocol;
@@ -213,19 +350,19 @@ pub fn check_launch_mode(
 }
 
 pub(crate) fn known_cli(provider: &str) -> bool {
-    ENGINES.iter().any(|(id, _, _)| *id == provider)
+    cli_spec(provider).is_some()
 }
 pub fn known(provider: &str) -> bool {
     provider == "gemini" || known_cli(provider)
 }
 /// Only Codex and Claude wall off the owner's data; the rest have just their own sandbox.
 pub fn walled(provider: &str) -> bool {
-    matches!(provider, "codex" | "claude")
+    cli_spec(provider).is_some_and(|s| s.walled)
 }
 /// CLIs supported by an owner-authored turn on a Mac that doubles as a personal primary.
 /// Shared team workspaces have their own narrower policy.
 pub fn machine_provider(provider: &str) -> bool {
-    matches!(provider, "codex" | "claude" | "antigravity")
+    cli_spec(provider).is_some_and(|s| s.machine_provider)
 }
 pub fn cli_installed(a: &crate::App, provider: &str) -> bool {
     if provider == "gemini" {
@@ -239,10 +376,7 @@ pub fn cli_installed(a: &crate::App, provider: &str) -> bool {
             .flatten()
             .any(|row| row["id"] == provider && row["installed"] == true);
     }
-    ENGINES
-        .iter()
-        .find(|(id, _, _)| *id == provider)
-        .is_some_and(|(_, _, binary)| crate::readiness::installed(a, binary))
+    cli_spec(provider).is_some_and(|s| crate::readiness::installed(a, s.binary))
 }
 
 pub fn catalog(a: &crate::App) -> Value {
@@ -275,7 +409,7 @@ pub fn remove_private_env(command: &mut Command) {
             key_name.starts_with("GENMUBOT_")
         };
         // What `team attach` is told is set for it, not inherited (`team::workload::attach`).
-        if private && !crate::hooks::TEAM_WORKLOAD_ATTACH_ENV.contains(&&*key_name) {
+        if private && !TEAM_WORKLOAD_ATTACH_ENV.contains(&&*key_name) {
             command.env_remove(key);
         }
     }
@@ -438,7 +572,7 @@ const PLAN_MODE_PROMPT: &str = "<plan_mode>\n当前处于规划模式（只读�
 /// This program, as the CLI sees it: in a team's sandbox it is mounted at `/opt/genmubot`.
 fn own_program(launch: &Launch<'_>) -> Result<PathBuf, &'static str> {
     match launch.run {
-        Some(_) => Ok(crate::hooks::TEAM_RUN_PROGRAM.into()),
+        Some(_) => Ok(TEAM_RUN_PROGRAM.into()),
         None => std::env::current_exe().map_err(|_| "Cannot locate this program"),
     }
 }
@@ -545,6 +679,108 @@ fn gemini_sessions_dir(data: &Path, bot_id: Option<&str>, project: &Path) -> Pat
 fn api_sessions_dir(data: &Path, bot_id: Option<&str>, project: &Path) -> PathBuf {
     data.join("api-sessions")
         .join(bot_session_scope(bot_id, project))
+}
+
+fn prepare_local_bridge_sessions(
+    route: Route,
+    launch: &Launch<'_>,
+    project: &Path,
+) -> Result<Option<PathBuf>, String> {
+    if launch.run.is_some() {
+        return Ok(None);
+    }
+    let (dir, create_err, require_utf8) = match route {
+        Route::Api(_) => (
+            api_sessions_dir(launch.data, launch.bot_id, project),
+            "Cannot create API sessions directory",
+            false,
+        ),
+        Route::Gemini => (
+            gemini_sessions_dir(launch.data, launch.bot_id, project),
+            "Cannot create Gemini sessions directory",
+            true,
+        ),
+        Route::Cli => return Ok(None),
+    };
+    crate::service::private_dir(std::fs::DirBuilder::new().recursive(true))
+        .create(&dir)
+        .map_err(|_| create_err.to_owned())?;
+    if require_utf8 && dir.to_str().is_none() {
+        return Err("Gemini sessions directory path must be UTF-8".into());
+    }
+    Ok(Some(dir))
+}
+
+fn prepare_bridge_launch(
+    launch: &Launch<'_>,
+    prompt: &str,
+    credential: Option<String>,
+    prefix: &str,
+    runtime: &str,
+) -> Result<String, String> {
+    let scrub_err = |err: String, cred: Option<&str>, tok: Option<&str>| {
+        let mut secrets = Vec::new();
+        if let Some(c) = cred.filter(|s| !s.is_empty()) {
+            secrets.push(c);
+        }
+        if let Some(t) = tok.filter(|s| !s.is_empty()) {
+            secrets.push(t);
+        }
+        crate::bridge_extras::scrub_secrets(&err, &secrets)
+    };
+    let lease_cfg = launch
+        .lease
+        .map(crate::tool_proxy::ProxyConfig::from_lease)
+        .transpose()
+        .map_err(|e| scrub_err(e, credential.as_deref(), None))?;
+    let (lease_endpoint, lease_token) = match lease_cfg {
+        Some(cfg) => (Some(cfg.endpoint), Some(cfg.token)),
+        None => (None, None),
+    };
+    let envelope = crate::bridge_extras::LaunchEnvelope {
+        prompt: prompt.to_owned(),
+        credential,
+        lease_endpoint,
+        lease_token,
+    };
+    envelope.encode(prefix, runtime).map_err(|e| {
+        scrub_err(
+            e,
+            envelope.credential.as_deref(),
+            envelope.lease_token.as_deref(),
+        )
+    })
+}
+
+fn append_sandbox_bridge_sessions(
+    route: Route,
+    launch: &Launch<'_>,
+    project: &Path,
+    command: &Command,
+    fallback_home: Option<&Path>,
+    args: &mut Vec<String>,
+) {
+    if launch.run.is_none() || matches!(route, Route::Cli) {
+        return;
+    }
+    let cmd_home = command
+        .as_std()
+        .get_envs()
+        .find_map(|(name, value)| (name == "HOME").then_some(value).flatten())
+        .map(PathBuf::from);
+    let dir = match route {
+        Route::Gemini => cmd_home.map(|h| h.join(".genmubot-gemini-sessions")),
+        Route::Api(_) => cmd_home
+            .or_else(|| fallback_home.map(Path::to_path_buf))
+            .map(|h| {
+                h.join(".genmubot-api-sessions")
+                    .join(bot_session_scope(launch.bot_id, project))
+            }),
+        Route::Cli => None,
+    };
+    if let Some(dir) = dir {
+        args.extend(["--sessions-dir".into(), dir.to_string_lossy().into_owned()]);
+    }
 }
 
 /// Hidden paths for `ScopedDesktopProfile::Api` when running via `api-bridge`:
@@ -1614,15 +1850,13 @@ async fn run_cold(
         )
         .await?
     };
-    let local_api_sessions = if use_api_bridge && launch.run.is_none() {
-        let dir = api_sessions_dir(launch.data, launch.bot_id, &project);
-        crate::service::private_dir(std::fs::DirBuilder::new().recursive(true))
-            .create(&dir)
-            .map_err(|_| "Cannot create API sessions directory")?;
-        Some(dir)
-    } else {
-        None
-    };
+    let local_bridge_sessions = prepare_local_bridge_sessions(route, &launch, &project)?;
+    let local_api_sessions = use_api_bridge
+        .then(|| local_bridge_sessions.clone())
+        .flatten();
+    let gemini_sessions = (route == Route::Gemini)
+        .then_some(local_bridge_sessions)
+        .flatten();
     if let Some(root) = vault_root
         .as_deref()
         .filter(|_| vault_boundary.is_some() || keyed)
@@ -1772,7 +2006,6 @@ async fn run_cold(
         walls.offline = true;
     }
     let mut settings = None;
-    let mut gemini_sessions = None;
     let mut bridge_stdin: Option<String> = None;
     #[cfg(unix)]
     let mut cursor_plugin = None;
@@ -1810,24 +2043,14 @@ async fn run_cold(
         // Built-in api-bridge receives prompt, credential, and tool lease over one-shot stdin so
         // secrets never appear in argv, process env, or sandbox-readable key/lease files.
         vendor_key = None;
-        let lease_cfg = launch
-            .lease
-            .map(crate::tool_proxy::ProxyConfig::from_lease)
-            .transpose()?;
-        let (lease_endpoint, lease_token) = match lease_cfg {
-            Some(cfg) => (Some(cfg.endpoint), Some(cfg.token)),
-            None => (None, None),
-        };
         let credential = (!vendor.key.is_empty()).then(|| vendor.key.clone());
-        bridge_stdin = Some(
-            crate::api_bridge::LaunchEnvelope {
-                prompt: prompt.to_string(),
-                credential,
-                lease_endpoint,
-                lease_token,
-            }
-            .encode(crate::api_bridge::LAUNCH_ENVELOPE_PREFIX, "API")?,
-        );
+        bridge_stdin = Some(prepare_bridge_launch(
+            &launch,
+            &prompt,
+            credential,
+            crate::api_bridge::LAUNCH_ENVELOPE_PREFIX,
+            "API",
+        )?);
         let mut blocked_ports = loopback_ports(launch.origins);
         let default_port = crate::port();
         if !blocked_ports.contains(&default_port) {
@@ -1918,16 +2141,11 @@ async fn run_cold(
             ask_args(provider, walls.exits, &mut args);
         }
         vendor_key = cli_model_args(&launch, &mut args, launch.lease, team_opencode)?;
-        if route == Route::Gemini && launch.run.is_none() {
-            let dir = gemini_sessions_dir(launch.data, launch.bot_id, &project);
-            crate::service::private_dir(std::fs::DirBuilder::new().recursive(true))
-                .create(&dir)
-                .map_err(|_| "Cannot create Gemini sessions directory")?;
-            let dir_str = dir
-                .to_str()
-                .ok_or("Gemini sessions directory path must be UTF-8")?;
-            args.splice(0..0, ["--sessions-dir".into(), dir_str.to_owned()]);
-            gemini_sessions = Some(dir);
+        if let Some(dir) = &gemini_sessions {
+            args.splice(
+                0..0,
+                ["--sessions-dir".into(), dir.to_string_lossy().into_owned()],
+            );
         }
         let mut connector_directory = launch.connector_directory;
         if let Some(lease) = launch.lease {
@@ -2001,23 +2219,13 @@ async fn run_cold(
             let vendor = launch
                 .vendor
                 .ok_or(crate::providers::GEMINI_SOURCE_REQUIRED)?;
-            let lease_cfg = launch
-                .lease
-                .map(crate::tool_proxy::ProxyConfig::from_lease)
-                .transpose()?;
-            let (lease_endpoint, lease_token) = match lease_cfg {
-                Some(cfg) => (Some(cfg.endpoint), Some(cfg.token)),
-                None => (None, None),
-            };
-            bridge_stdin = Some(
-                crate::gemini_bridge::LaunchEnvelope {
-                    prompt: prompt.to_string(),
-                    credential: Some(vendor.key.clone()),
-                    lease_endpoint,
-                    lease_token,
-                }
-                .encode(crate::gemini_bridge::LAUNCH_ENVELOPE_PREFIX, "Gemini")?,
-            );
+            bridge_stdin = Some(prepare_bridge_launch(
+                &launch,
+                &prompt,
+                Some(vendor.key.clone()),
+                crate::gemini_bridge::LAUNCH_ENVELOPE_PREFIX,
+                "Gemini",
+            )?);
         }
         // Windows always pipes stdin (`windows::start`). Built-in gemini-bridge always reads stdin.
         piped = if live_claude.is_some() {
@@ -2150,40 +2358,14 @@ async fn run_cold(
     }
     .map_err(|error| format!("Cannot prepare this workload: {error}"))?;
     let mut command = Command::from(command);
-    if provider == "gemini" && launch.run.is_some() {
-        if let Some(home) = command
-            .as_std()
-            .get_envs()
-            .find_map(|(name, value)| (name == "HOME").then_some(value).flatten())
-            .map(PathBuf::from)
-        {
-            args.push("--sessions-dir".into());
-            args.push(
-                home.join(".genmubot-gemini-sessions")
-                    .to_string_lossy()
-                    .into_owned(),
-            );
-        }
-    }
-    if use_api_bridge && launch.run.is_some() {
-        let sandbox_home = command
-            .as_std()
-            .get_envs()
-            .find_map(|(name, value)| (name == "HOME").then_some(value).flatten())
-            .map(PathBuf::from)
-            .or_else(|| home.clone());
-        if let Some(sandbox_home) = sandbox_home {
-            let scope = bot_session_scope(launch.bot_id, &project);
-            args.push("--sessions-dir".into());
-            args.push(
-                sandbox_home
-                    .join(".genmubot-api-sessions")
-                    .join(scope)
-                    .to_string_lossy()
-                    .into_owned(),
-            );
-        }
-    }
+    append_sandbox_bridge_sessions(
+        route,
+        &launch,
+        &project,
+        &command,
+        home.as_deref(),
+        &mut args,
+    );
     command
         .args(args)
         .envs(settings)

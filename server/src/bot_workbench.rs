@@ -35,6 +35,9 @@ pub use threads::{
     fallback_compact_summary, of as thread_sql, shown_sql, validate as validate_thread,
 };
 
+pub(crate) const WORK_COPYING: &str = "正在复制 Bot 文件夹，请稍后再试。";
+pub(crate) const WORK_PURGING: &str = "正在删除 Bot 文件，请稍后再试。";
+
 pub fn init(c: &Connection) -> rusqlite::Result<()> {
     c.execute_batch("CREATE TABLE IF NOT EXISTS bot_messages(id TEXT PRIMARY KEY,bot_id TEXT NOT NULL REFERENCES bots(id),request_id TEXT NOT NULL,task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),payload TEXT NOT NULL,continuation TEXT NOT NULL,continuation_reason TEXT NOT NULL,origin TEXT NOT NULL DEFAULT 'user',created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),author TEXT,author_name TEXT,UNIQUE(bot_id,request_id));
 CREATE INDEX IF NOT EXISTS idx_bot_messages_bot_origin_created ON bot_messages(bot_id, origin, created_at);
@@ -167,10 +170,7 @@ pub fn bot_with_main(
     main: Option<&str>,
 ) -> Result<Value, ApiError> {
     if a.hooks.execution().purging(a, id) {
-        return Err(ApiError(
-            StatusCode::CONFLICT,
-            crate::hooks::WORK_PURGING.into(),
-        ));
+        return Err(ApiError(StatusCode::CONFLICT, WORK_PURGING.into()));
     }
     let value = c
         .prepare_cached(&format!("{} AND b.id=?1", bot_config::BOT_SELECT))?

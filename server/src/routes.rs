@@ -529,15 +529,8 @@ async fn connect_connector(
     if a.hooks.policy().shared(&a) && connectors::added(&id) {
         return Err(bad("团队自定义连接器请使用服务专用 API Key"));
     }
-    let scope = match (forwarded, target) {
-        (Some(scope), _) => scope.0,
-        (_, Some(target)) => a.hooks.lifecycle().local_oauth_scope(&a, &target.0)?,
-        (None, None) => a
-            .hooks
-            .lifecycle()
-            .default_oauth_scope(&a)
-            .ok_or_else(|| bad("请在 Genmubot 客户端里连接"))?,
-    };
+    let scope = hooks::OAuthScope::resolve(&a, forwarded, target)?
+        .ok_or_else(|| bad("请在 Genmubot 客户端里连接"))?;
     #[cfg(unix)]
     if id == "github" && a.hooks.policy().shared(&a) {
         let axum::Extension(launch) =
@@ -584,15 +577,7 @@ async fn oauth_callback(
 ) -> Response {
     let language = settings::browser_language(&headers);
     let is_forwarded = forwarded.is_some();
-    let scope = match (forwarded, target) {
-        (Some(scope), _) => Ok(Some(scope.0)),
-        (_, Some(target)) => a
-            .hooks
-            .lifecycle()
-            .local_oauth_scope(&a, &target.0)
-            .map(Some),
-        (None, None) => Ok(a.hooks.lifecycle().default_oauth_scope(&a)),
-    };
+    let scope = hooks::OAuthScope::resolve(&a, forwarded, target);
     // A mailbox's Microsoft sign-in comes back here too, under a state of its own.
     let code = back.code.as_deref().filter(|code| {
         !code.is_empty() && code.len() <= 8192 && !code.chars().any(char::is_control)
@@ -777,10 +762,6 @@ pub fn business_router(a: &App, extra: Router<App>) -> Router<App> {
             axum::routing::patch(bot_workbench::edit_queued).delete(bot_workbench::cancel_queued),
         )
         .route(
-            "/api/bots/{id}/threads",
-            get(bot_workbench::threads::list_route),
-        )
-        .route(
             "/api/bots/{id}/threads/compact",
             post(bot_workbench::compact_thread),
         )
@@ -881,10 +862,7 @@ pub fn business_router(a: &App, extra: Router<App>) -> Router<App> {
         .route("/api/search", get(search::search))
         .route("/api/bots/{id}/memory", get(memory::get_bot))
         .route("/api/bots/{id}/memory/compact", post(memory::compact))
-        .route(
-            "/api/bots/{id}/soul",
-            get(memory::get_soul).post(memory::set_soul_route),
-        )
+        .route("/api/bots/{id}/soul", get(memory::get_soul))
         .route("/api/bots/{id}/personality", post(personality::set))
         .route("/api/memory", get(memory::get_shared))
         .route("/api/memory/history", get(memory::history))

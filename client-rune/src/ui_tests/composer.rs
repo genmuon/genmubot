@@ -712,10 +712,7 @@ fn a_personal_tab_recovers_its_model_after_moving_to_a_different_vendor() {
     let (path, read) = commands
         .try_iter()
         .find_map(|c| match c {
-            Command::Action(Action::Scoped { action, .. }) => match *action {
-                Action::ReadChatModels { path, read } => Some((path, read)),
-                _ => None,
-            },
+            Command::Async(job) => job.chat_models,
             _ => None,
         })
         .unwrap();
@@ -788,12 +785,15 @@ fn a_personal_tab_recovers_its_model_after_moving_to_a_different_vendor() {
     assert_eq!(rt.state.composer.text, "Draft in the existing tab");
 
     events
-        .send(Event::BotSaved {
-            session: 0,
-            bot: "alpha".into(),
-            value: json!({"id":"alpha","vendor":"vendor-b","provider":"codex","model":"new-model"}),
-            avatar_saved: false,
-        })
+        .send(Event::Ui(crate::controller::UiApply::state(|s| {
+            crate::controller::apply_bot_saved(
+                s,
+                0,
+                "alpha".into(),
+                json!({"id":"alpha","vendor":"vendor-b","provider":"codex","model":"new-model"}),
+                false,
+            )
+        })))
         .unwrap();
     events
         .send(Event::Finished {

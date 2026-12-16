@@ -466,6 +466,36 @@ fn summarize(
         "flagged": flagged,
     })
 }
+
+const IMAP_SUMMARY_QUERY: &str = "(UID FLAGS BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE)])";
+
+fn summarize_fetched(f: &async_imap::types::Fetch) -> (Value, Option<String>) {
+    let mut seen = false;
+    let mut flagged = false;
+    for flag in f.flags() {
+        match flag {
+            async_imap::types::Flag::Seen => seen = true,
+            async_imap::types::Flag::Flagged => flagged = true,
+            _ => {}
+        }
+    }
+    let header = MessageParser::default().parse_headers(f.header().unwrap_or_default());
+    let single_sender = header.as_ref().and_then(|message| {
+        let mut addresses = message.from()?.iter();
+        let address = addresses.next().and_then(|from| from.address());
+        match (address, addresses.next()) {
+            (Some(address), None) => Some(plain(address)),
+            _ => None,
+        }
+    });
+    let item = summarize(
+        f.uid.unwrap_or_default().to_string(),
+        header.as_ref(),
+        Some(seen),
+        Some(flagged),
+    );
+    (item, single_sender)
+}
 /// Only the display fields of a letter exported by the mailbox belong in the timeline.
 /// Reading a conversation never opens the mailbox or reads a file from a Bot's workspace.
 pub(super) fn attachment_summary(bytes: &[u8]) -> Option<Value> {
@@ -677,15 +707,14 @@ async fn list(
         };
         if !range.is_empty() {
             // Only what a line shows: Gmail's full headers are many times the size.
-            let query = "(UID FLAGS BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE)])";
             let fetched: Vec<async_imap::types::Fetch> = if seen.is_some() {
-                s.uid_fetch(range, query)
+                s.uid_fetch(range, IMAP_SUMMARY_QUERY)
                     .await
                     .map_err(failed)?
                     .try_collect()
                     .await
             } else {
-                s.fetch(range, query)
+                s.fetch(range, IMAP_SUMMARY_QUERY)
                     .await
                     .map_err(failed)?
                     .try_collect()
@@ -693,13 +722,7 @@ async fn list(
             }
             .map_err(failed)?;
             for f in &fetched {
-                let flags: Vec<_> = f.flags().collect();
-                items.push(summary(
-                    f.uid.unwrap_or_default().to_string(),
-                    f.header().unwrap_or_default(),
-                    Some(flags.contains(&async_imap::types::Flag::Seen)),
-                    Some(flags.contains(&async_imap::types::Flag::Flagged)),
-                ));
+                items.push(summarize_fetched(f).0);
             }
         }
         park(a, s, Some(folder));
@@ -738,10 +761,7 @@ async fn picked(a: &Account, folder: &str, ids: &str) -> Result<Value, String> {
 }
 async fn picked_in(s: &mut Imap, ids: &str) -> Result<(Vec<Value>, HashMap<u32, String>), String> {
     let fetched: Vec<async_imap::types::Fetch> = s
-        .uid_fetch(
-            uids(ids)?,
-            "(UID FLAGS BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE)])",
-        )
+        .uid_fetch(uids(ids)?, IMAP_SUMMARY_QUERY)
         .await
         .map_err(failed)?
         .try_collect()
@@ -751,21 +771,11 @@ async fn picked_in(s: &mut Imap, ids: &str) -> Result<(Vec<Value>, HashMap<u32, 
     let mut senders = HashMap::new();
     for f in &fetched {
         let Some(uid) = f.uid else { continue };
-        let flags: Vec<_> = f.flags().collect();
-        let header = MessageParser::default().parse_headers(f.header().unwrap_or_default());
-        if let Some(from) = header.as_ref().and_then(|message| message.from()) {
-            let mut addresses = from.iter();
-            let address = addresses.next().and_then(|from| from.address());
-            if let (Some(address), None) = (address, addresses.next()) {
-                senders.insert(uid, plain(address));
-            }
+        let (item, single_sender) = summarize_fetched(f);
+        if let Some(sender) = single_sender {
+            senders.insert(uid, sender);
         }
-        items.push(summarize(
-            uid.to_string(),
-            header.as_ref(),
-            Some(flags.contains(&async_imap::types::Flag::Seen)),
-            Some(flags.contains(&async_imap::types::Flag::Flagged)),
-        ));
+        items.push(item);
     }
     newest(&mut items);
     Ok((items, senders))
@@ -1294,10 +1304,10 @@ impl<'a> Caller<'a> {
 
     fn readable(self, path: &std::path::Path) -> bool {
         match self {
-            Self::Owner(a) => a.hooks.execution().workload_readable(a, path),
+            Self::Owner(a) => a.hooks.execution().workload_readable(a, path, None),
             Self::Bot(a, _) => self
                 .workspace()
-                .is_some_and(|root| a.hooks.execution().workload_readable_for_bot(a, path, root)),
+                .is_some_and(|root| a.hooks.execution().workload_readable(a, path, Some(root))),
         }
     }
 

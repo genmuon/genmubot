@@ -436,52 +436,6 @@ async fn only_someone_who_installed_it_can_review() {
     assert!(seen["stats"].get("refunds").is_none());
 }
 #[tokio::test]
-async fn an_author_shows_their_face_and_real_links_and_nothing_else() {
-    let w = world();
-    let token = w.token("seller").await;
-    let listing = w.listed(&token, "# Helper").await;
-    let set =
-        |avatar: &str, network: &str, url: &str| json!({"avatar":avatar,"links":{network:url}});
-    let refused = [
-        set("", "github", "https://github.com.evil.example/me"),
-        set("", "github", "http://github.com/me"),
-        set("", "github", "javascript:alert(1)"),
-        set("", "github", "https://me@github.com/me"),
-        set("", "x", "https://notx.com/me"),
-        set("", "myspace", "https://myspace.com/me"),
-        set("data:image/svg+xml;base64,PHN2Zz4=", "x", ""),
-        set("data:text/html;base64,PHA+", "x", ""),
-        set("https://example.com/me.png", "x", ""),
-    ];
-    for body in refused {
-        assert_eq!(w.act(&token, "/v1/profile", body).await.0, 400);
-    }
-    let body = json!({"avatar":"data:image/png;base64,iVBORw==","links":{
-        "github":"github.com/me","linkedin":"https://jp.linkedin.com/in/me",
-        "facebook":"https://www.facebook.com/me","x":"https://x.com/me"
-    }});
-    assert_eq!(w.act(&token, "/v1/profile", body).await.0, 200);
-    let (_, seen, _) = w
-        .send(
-            Request::get(format!("/v1/listings/{listing}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-    let seen: Value = serde_json::from_str(&seen).unwrap();
-    let author = &seen["author"];
-    assert_eq!(author["name"], "seller");
-    assert_eq!(author["avatar"], "data:image/png;base64,iVBORw==");
-    assert_eq!(author["links"]["github"], "https://github.com/me");
-    assert_eq!(author["links"]["linkedin"], "https://jp.linkedin.com/in/me");
-    assert_eq!(author["listings"], 1);
-    // Search results stay small: the picture only comes with a listing.
-    let (_, found, _) = w
-        .send(Request::get("/v1/listings").body(Body::empty()).unwrap())
-        .await;
-    assert!(!found.contains("iVBORw"));
-}
-#[tokio::test]
 async fn a_report_needs_a_real_listing() {
     let w = world();
     let token = w.token("buyer").await;

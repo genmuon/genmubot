@@ -17,6 +17,7 @@ pub use catalog::{added, known};
 use catalog::{builtin, register, steps, Auth, Connector, ADDED, CONNECTORS};
 #[cfg(any(unix, test))]
 pub use oauth::TEAM_BOTS_STATE;
+pub(crate) use oauth::{api_oauth_redirect, DesktopScope, TimedStateMap, OAUTH_FLOW_TTL};
 use oauth::{github_scope_error, Flow, GITHUB_TEAM_APP_FIELD};
 pub use oauth::{s256, MCP_CALLBACK};
 use requests::preview;
@@ -448,10 +449,10 @@ pub struct Hub {
     refreshing: tokio::sync::Mutex<()>,
     /// Local company changes are ordered; remote probes never hold up a later removal.
     reconciling: tokio::sync::Mutex<()>,
-    flows: Mutex<HashMap<String, (Flow, Instant)>>,
+    flows: TimedStateMap<Flow>,
     /// Failed desktop attempts, keyed by their existing OAuth state until the flow timeout.
     /// A late result must only end the desktop wait that started that exact attempt.
-    failed: Mutex<HashMap<String, (&'static str, Instant)>>,
+    failed: TimedStateMap<&'static str>,
     tools: Mutex<HashMap<&'static str, (ToolCatalog, Instant)>>,
     /// Concurrent widget reads may share one lookup. The hub never keeps a completed grant.
     github_listing: Mutex<std::sync::Weak<requests::GitHubListing>>,
@@ -722,9 +723,7 @@ impl Hub {
                 Some(crate::hooks::Gate::Ask) => Some("ask"),
                 None => None,
             },
-            "authorization_failed": self.failed.lock().unwrap().iter()
-                .filter(|(_, (id, until))| *id == c.id && Instant::now() < *until)
-                .map(|(state, _)| state).collect::<Vec<_>>(),
+            "authorization_failed": self.failed.keys_where(|id| *id == c.id),
             "help": c.help,
             "steps": steps(c.id),
             "needs_setup": needs_oauth_setup(c, &saved),
@@ -1086,7 +1085,7 @@ impl Hub {
         Ok(())
     }
     /// Tests: `company` waits for as long as this is held. Only the team entry's tests (Unix) use it.
-    #[cfg(unix)]
+    #[cfg(all(unix, any(test, feature = "test-support")))]
     #[doc(hidden)]
     pub async fn hold_company(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.reconciling.lock().await

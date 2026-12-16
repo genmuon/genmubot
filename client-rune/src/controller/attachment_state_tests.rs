@@ -48,14 +48,16 @@ fn send_success_removes_only_snapshot_files_and_retains_later_uploads() {
             key: "alpha".into(),
             sent: "".into(),
             attachment_ids: vec!["sent".into()],
-            snapshot: crate::composition::SendSnapshot::capture(
-                crate::composition::Scope::new(0, "alpha", None),
-                "",
-                &["sent".into()],
-                Default::default(),
-                Default::default(),
-            )
-            .unwrap(),
+            snapshot: Box::new(
+                crate::composition::SendSnapshot::capture(
+                    crate::composition::Scope::new(0, "alpha", None),
+                    "",
+                    &["sent".into()],
+                    Default::default(),
+                    Default::default(),
+                )
+                .unwrap(),
+            ),
         },
     );
     assert_eq!(state.selected_attachments(), &[file("later")]);
@@ -284,12 +286,12 @@ fn closing_a_tab_clears_only_confirmed_drafts_and_keeps_a_failed_cleanup_recover
     assert_eq!(state.thread.as_deref(), Some("tab"));
     assert_eq!(state.pending["alpha"], vec!["tab"]);
     assert_eq!(state.composer.text, "retain until the tab actually closes");
+    let closed_stale = target.clone();
     apply_event(
         &mut state,
-        Event::ThreadClosed {
-            session: 6,
-            target: target.clone(),
-        },
+        Event::Ui(super::UiApply::state(move |s| {
+            super::apply_thread_closed(s, 6, closed_stale)
+        })),
     );
     assert_eq!(state.draft_attachments[&key], vec![file("keep")]);
     apply_event(
@@ -300,7 +302,12 @@ fn closing_a_tab_clears_only_confirmed_drafts_and_keeps_a_failed_cleanup_recover
             reply: Ok(json!({"deleted":true,"id":"keep"})),
         },
     );
-    apply_event(&mut state, Event::ThreadClosed { session: 7, target });
+    apply_event(
+        &mut state,
+        Event::Ui(super::UiApply::state(move |s| {
+            super::apply_thread_closed(s, 7, target)
+        })),
+    );
     assert!(!state.draft_attachments.contains_key(&key));
     assert!(!state.attachment_ready.contains(&key));
     assert!(!state.attachment_reads.contains_key(&key));

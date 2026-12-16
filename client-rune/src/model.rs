@@ -810,11 +810,6 @@ pub enum Action {
         view: u64,
     },
     NewThread,
-    #[cfg(any(test, target_os = "ios", target_os = "android"))]
-    DictationFinished {
-        ticket: u64,
-        answer: Value,
-    },
     Send {
         origin: SendOrigin,
         session: u32,
@@ -1023,8 +1018,6 @@ pub enum Action {
     /// Adds the connector's own widget (`github`, `notion`, `calendar`), or finds the one there is.
     CreateConnectorIsland(String),
     SaveSettings(Value),
-    /// Makes this desktop the primary server (`view::panels::primary_server`).
-    MovePrimary(Value),
     OldData(bool),
     MoveSpace(String),
     SaveUsageBudget {
@@ -1041,40 +1034,11 @@ pub enum Action {
     DeleteBackup {
         id: String,
     },
-    AccountStart {
-        email: String,
-    },
-    AccountVerify {
-        code: String,
-        accepted: bool,
-    },
-    AccountResend,
     AccountSignOut,
     Team {
         path: String,
         change: TeamChange,
         reply: TeamReply,
-    },
-    /// Opens a workbench handed to this sub-account, or its own again (`None`), on the same
-    /// sign-in.
-    TeamWorkbench(Option<String>),
-    ChooseOwnedTeam(Option<String>),
-    /// Switch only this client. Both local and remote workbenches have a host ID.
-    ChoosePersonalHost {
-        owner: String,
-        current_id: String,
-        host_id: String,
-    },
-    CreateOwnedTeam(String),
-    /// `{"name"?, "logo"?}` for a team on its card.
-    EditOwnedTeam {
-        id: String,
-        body: Value,
-    },
-    /// An empty team, with authorized server cleanup before final removal when online.
-    DeleteOwnedTeam {
-        id: String,
-        erase_nas: bool,
     },
     ProviderOperation {
         id: String,
@@ -1148,20 +1112,6 @@ impl Action {
         }
     }
 
-    pub(crate) fn panel_mutation_path(&self) -> Option<&'static str> {
-        match self {
-            Self::SaveSettings(_) => Some("/settings"),
-            Self::MovePrimary(_) => Some("/desktop-setup/move"),
-            Self::OldData(_) => Some(crate::view::old_data::PATH),
-            Self::MoveSpace(_) => Some(crate::view::panels::storage::PATH),
-            Self::AccountStart { .. } => Some("/genmu/start"),
-            Self::AccountVerify { .. } => Some("/genmu/verify"),
-            Self::AccountResend => Some("/genmu/resend"),
-            Self::AccountSignOut => Some("/genmu/signout"),
-            _ => None,
-        }
-    }
-
     pub fn is_mutation(&self) -> bool {
         if let Self::BotOperation(action) = self {
             return action.is_mutation();
@@ -1212,23 +1162,13 @@ impl Action {
                 | Self::DeleteIsland(_)
                 | Self::CreateConnectorIsland(_)
                 | Self::SaveSettings(_)
-                | Self::MovePrimary(_)
                 | Self::OldData(_)
                 | Self::MoveSpace(_)
                 | Self::SaveUsageBudget { .. }
                 | Self::CreateBackup { .. }
                 | Self::DeleteBackup { .. }
-                | Self::AccountStart { .. }
-                | Self::AccountVerify { .. }
-                | Self::AccountResend
                 | Self::AccountSignOut
                 | Self::Team { .. }
-                | Self::TeamWorkbench(_)
-                | Self::ChooseOwnedTeam(_)
-                | Self::ChoosePersonalHost { .. }
-                | Self::CreateOwnedTeam(_)
-                | Self::EditOwnedTeam { .. }
-                | Self::DeleteOwnedTeam { .. }
                 | Self::ProviderOperation { .. }
                 | Self::SaveVendor { .. }
                 | Self::DeleteVendor { .. }
@@ -1310,6 +1250,7 @@ pub struct State {
     pub(crate) model_menu: crate::view::panels::ModelMenuState,
     pub(crate) model_changes: HashMap<ModelTarget, ModelChangeStatus>,
     pub(crate) pending_computer_moves: HashMap<String, u64>,
+    pub(crate) cleared_attempt_bots: Vec<String>,
     pub(crate) pending_composer_speeds: HashMap<ModelTarget, Option<String>>,
     pub(crate) chat_model_reads: HashMap<String, CatalogueRead>,
     pub(crate) chat_model_read: u64,
@@ -1665,6 +1606,7 @@ impl Default for State {
             model_menu: Default::default(),
             model_changes: HashMap::new(),
             pending_computer_moves: HashMap::new(),
+            cleared_attempt_bots: Vec::new(),
             pending_composer_speeds: HashMap::new(),
             chat_model_reads: HashMap::new(),
             chat_model_read: 0,
@@ -2131,12 +2073,7 @@ impl State {
                     action: Box::new(action),
                 });
             } else if action.is_mutation() {
-                crate::controller::fail_action_dispatch(
-                    self,
-                    &action,
-                    "后台尚未连接，请检查当前状态后再操作。",
-                    true,
-                );
+                crate::controller::fail_unconnected_mutation(self, action);
             } else {
                 self.actions.push(action);
             }

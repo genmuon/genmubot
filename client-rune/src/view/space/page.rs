@@ -101,21 +101,6 @@ fn memory_restored_reply(path: &str, scope: &str) -> String {
     format!("{MEMORY_RESTORED_PREFIX}{}", ser.finish())
 }
 
-pub(crate) fn dispatch_error(s: &mut State, action: &Action, message: &str) -> bool {
-    let inner = match action {
-        Action::Scoped { action, .. } => action.as_ref(),
-        other => other,
-    };
-    let Action::Team {
-        reply: TeamReply::Inline(reply_path),
-        ..
-    } = inner
-    else {
-        return false;
-    };
-    memory_restore_answered(s, reply_path, &Err(message.to_owned()))
-}
-
 pub(crate) fn memory_restore_answered(
     s: &mut State,
     reply_path: &str,
@@ -1437,10 +1422,8 @@ fn tone(client: &str) -> Color {
     const TONES: [&str; 6] = [
         "#f08a6e", "#5cc08a", "#7aa7f5", "#c49bea", "#f2c14e", "#4fc4c0",
     ];
-    let hash = client.bytes().fold(0xcbf2_9ce4_u32, |h, b| {
-        (h ^ b as u32).wrapping_mul(0x0100_0193)
-    });
-    crate::theme::parse(TONES[hash as usize % TONES.len()]).expect("a fixed colour")
+    let hash = crate::fnv1a_64(client.as_bytes());
+    crate::theme::parse(TONES[(hash % TONES.len() as u64) as usize]).expect("a fixed colour")
 }
 
 fn ask_card(s: &State, k: &Kit, path: &str, ask: &Ask) -> El {

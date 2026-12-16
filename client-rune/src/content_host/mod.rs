@@ -14,10 +14,10 @@ mod policy;
 pub use bridge::ContentEvent;
 #[cfg(target_os = "linux")]
 pub use linux::ContentHost;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-pub use native::ContentHost;
 #[cfg(target_os = "windows")]
 pub use native::paint_behind;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub use native::{ChildWebView, ChildWebViewOptions, ContentHost};
 pub use policy::{ContentPolicy, ContentSpec, Document, Rect};
 
 /// Offline code-block preview kind rendered inside the isolated content host.

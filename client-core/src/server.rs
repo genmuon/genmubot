@@ -464,6 +464,7 @@ impl Server {
     }
 
     /// A newly selected primary/account must invalidate every Api clone and UI receipt.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn advance_session(&self) -> Option<u32> {
         self.advance_session_from(None)
     }

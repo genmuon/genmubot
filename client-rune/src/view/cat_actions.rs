@@ -155,7 +155,11 @@ fn visible(s: &State, action: &CatAction) -> bool {
             CatTarget::Screen => s.team().is_none() && crate::capabilities::node_remote_screen(s),
             CatTarget::Account => s.hooks.decorators().cat_account_available(s),
             CatTarget::Models => {
-                s.team().is_none() || s.hooks.navigation().manages_company_providers(s)
+                s.team().is_none()
+                    || s.hooks
+                        .navigation()
+                        .company_stage()
+                        .is_some_and(|c| c.manages_providers(s))
             }
             CatTarget::NewGroup => super::room::can_create(s),
             CatTarget::Connectors
@@ -176,7 +180,12 @@ fn execute(s: &mut State, action: &CatAction) {
     match action {
         CatAction::Open { target, .. } => match target {
             CatTarget::Models => {
-                if s.team().is_none() || s.hooks.navigation().manages_company_providers(s) {
+                if s.team().is_none()
+                    || s.hooks
+                        .navigation()
+                        .company_stage()
+                        .is_some_and(|c| c.manages_providers(s))
+                {
                     super::panels::open(s, "providers", Some("/providers"));
                     if s.team().is_none() && s.moves_bots() {
                         super::panels::providers::clear_node_edits(s);

@@ -98,8 +98,7 @@ extension ComputerUseService {
         elementIndex: String,
         text: String,
         prefix: String?,
-        suffix: String?,
-        selection: TextSelectionMode
+        suffix: String?
     ) throws -> ToolCallResult {
         let snapshot = try currentSnapshot(for: query)
         let record = try lookupElement(snapshot: snapshot, index: elementIndex)
@@ -112,7 +111,7 @@ extension ComputerUseService {
             throw ComputerUseError.message(selectTextUnreadableValueErrorMessage(elementIndex: elementIndex))
         }
         let target = try resolveTextSelection(value: value, text: text, prefix: prefix, suffix: suffix,
-                                             selection: selection, elementIndex: elementIndex)
+                                             elementIndex: elementIndex)
         var settable = DarwinBoolean(false)
         guard AXUIElementIsAttributeSettable(element, kAXSelectedTextRangeAttribute as CFString, &settable) == .success,
               settable.boolValue else {
@@ -129,9 +128,9 @@ extension ComputerUseService {
     }
 
     private func resolveTextSelection(value: String, text: String, prefix: String?, suffix: String?,
-                                      selection: TextSelectionMode, elementIndex: String) throws -> TextSelectionTarget {
+                                      elementIndex: String) throws -> TextSelectionTarget {
         do {
-            return try TextSelectionResolver.resolve(value: value, text: text, prefix: prefix, suffix: suffix, selection: selection)
+            return try TextSelectionResolver.resolve(value: value, text: text, prefix: prefix, suffix: suffix)
         } catch let error as TextSelectionResolverError {
             throw ComputerUseError.message(selectTextErrorMessage(error, elementIndex: elementIndex))
         }

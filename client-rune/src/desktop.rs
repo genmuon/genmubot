@@ -1705,11 +1705,7 @@ pub(crate) fn update_clicked() {
 
 fn profile_identity(profile: &Path) -> String {
     // Stable across process restarts, independent of randomized std hash seeds.
-    let mut hash = 0xcbf29ce484222325u64;
-    for byte in profile.as_os_str().as_encoded_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
+    let hash = crate::fnv1a_64(profile.as_os_str().as_encoded_bytes());
     format!("genmubot-rune-{hash:016x}")
 }
 

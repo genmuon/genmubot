@@ -15,7 +15,6 @@ pub use decisions::submit_deployment;
 #[cfg(test)]
 pub use decisions::{answer, edit, reject};
 pub use decisions::{granted, grants, thread_grants};
-pub use decisions::{grants_all, thread_grants_all};
 pub use decisions::{revoke_connector_writes, submit_company_space, submit_prepared};
 
 fn bump_action_sync(a: &App, reply: &Value) {

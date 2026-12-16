@@ -187,102 +187,40 @@ fn meeting_url(item: &Value) -> Option<String> {
 }
 
 fn valid_date(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
-        return false;
-    }
-    let digits = |range: std::ops::Range<usize>| {
-        value[range]
-            .bytes()
-            .all(|b| b.is_ascii_digit())
-            .then(|| value[..].get(..))
-    };
-    if digits(0..4).is_none() || digits(5..7).is_none() || digits(8..10).is_none() {
-        return false;
-    }
-    let Ok(month) = value[5..7].parse::<u32>() else {
-        return false;
-    };
-    let Ok(day) = value[8..10].parse::<u32>() else {
-        return false;
-    };
-    (1..=12).contains(&month) && (1..=31).contains(&day)
-}
-
-fn valid_datetime(value: &str) -> bool {
-    if value.is_empty()
-        || value.len() > 64
-        || !value.is_ascii()
-        || value.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
-        return false;
-    }
-    let Some((date, time_part)) = value.split_once(['T', 't']) else {
-        return false;
-    };
-    if !valid_date(date) || time_part.len() < 9 {
-        return false;
-    }
-    let tb = time_part.as_bytes();
-    if tb[2] != b':' || tb[5] != b':' {
-        return false;
-    }
-    let Ok(hour) = time_part[0..2].parse::<u32>() else {
-        return false;
-    };
-    let Ok(min) = time_part[3..5].parse::<u32>() else {
-        return false;
-    };
-    let Ok(sec) = time_part[6..8].parse::<u32>() else {
-        return false;
-    };
-    if hour > 23 || min > 59 || sec > 60 {
-        return false;
-    }
-    let mut rest = &time_part[8..];
-    if let Some(after_dot) = rest.strip_prefix('.') {
-        let frac_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
-        if !(1..=9).contains(&frac_len) {
-            return false;
-        }
-        rest = &after_dot[frac_len..];
-    }
-    if matches!(rest, "Z" | "z") {
-        return true;
-    }
-    let rb = rest.as_bytes();
-    if rb.len() != 6 || !matches!(rb[0], b'+' | b'-') || rb[3] != b':' {
-        return false;
-    }
-    let Ok(tz_h) = rest[1..3].parse::<u32>() else {
-        return false;
-    };
-    let Ok(tz_m) = rest[4..6].parse::<u32>() else {
-        return false;
-    };
-    tz_h <= 23 && tz_m <= 59
+    let b = value.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| matches!(i, 4 | 7) || c.is_ascii_digit())
+        && chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").is_ok()
 }
 
 fn parse_datetime(value: &str) -> Option<(i64, u32)> {
-    if !valid_datetime(value) {
+    let b = value.as_bytes();
+    if b.len() < 20
+        || b.len() > 64
+        || !matches!(b[10], b'T' | b't')
+        || b.iter()
+            .any(|c| c.is_ascii_whitespace() || c.is_ascii_control())
+        || !valid_date(&value[..10])
+    {
         return None;
     }
-    let secs = crate::time_util::unix(value)?;
-    let nanos = if let Some(rest) = value
-        .as_bytes()
-        .get(19..)
-        .and_then(|s| s.strip_prefix(b"."))
-    {
-        let digits: String = rest
-            .iter()
-            .take_while(|b| b.is_ascii_digit())
-            .map(|&b| b as char)
-            .collect();
-        format!("{digits:0<9}").parse::<u32>().ok()?
-    } else {
-        0
-    };
-    Some((secs, nanos))
+    if b.get(19) == Some(&b'.') {
+        let frac = b[20..].iter().take_while(|c| c.is_ascii_digit()).count();
+        if !(1..=9).contains(&frac) {
+            return None;
+        }
+    }
+    let dt = chrono::DateTime::parse_from_rfc3339(value).ok()?;
+    Some((dt.timestamp(), dt.timestamp_subsec_nanos()))
+}
+
+#[cfg(test)]
+fn valid_datetime(value: &str) -> bool {
+    parse_datetime(value).is_some()
 }
 
 fn calendar_list(reply: &Value) -> Vec<Value> {
@@ -1264,8 +1202,10 @@ mod tests {
         assert_eq!(calendar_window(10_000, -1), (10_000 - WEEK, 10_000));
         assert!(valid_date("2026-11-12"));
         assert!(!valid_date("2026-13-01"));
+        assert!(!valid_date("2026-02-31"));
         assert!(valid_datetime("2026-11-11T10:00:00+09:00"));
         assert!(valid_datetime("2026-11-11T10:00:00.123Z"));
+        assert!(!valid_datetime("2026-02-31T10:00:00Z"));
         assert!(!valid_datetime("2026-11-11"));
         assert!(!valid_datetime("not-a-date"));
         assert_eq!(

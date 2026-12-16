@@ -3,13 +3,9 @@ import { readDelimited, readSheets, readSlides, readText, readWord } from "../..
 import type { Block, Run, Sheet } from "../../../shared/officeRead.ts";
 import { micromark } from "micromark";
 import { gfm, gfmHtml } from "micromark-extension-gfm";
-import type * as PdfJs from "pdfjs-dist/legacy/build/pdf.mjs";
-
-/** Set by pdf.js, the script a PDF's page carries before this one. */
-declare const pdfjs: typeof PdfJs;
 
 type Payload = {
-  name: string; kind: string; data: string; peek: boolean;
+  name: string; kind: string; data: string;
   labels: { failed: string; empty: string; rows: string; sheet: string; copied: string; copy: string; copyFailed: string };
 };
 const payload: Payload = JSON.parse(document.getElementById("payload")!.textContent!);
@@ -88,10 +84,10 @@ function sheets(items: Sheet[]) {
   const wrap = element("div");
   const content = element("div");
   const show = (index: number) => {
-    const sheet = items[index]; content.replaceChildren(table(payload.peek ? sheet.rows.slice(0, 12) : sheet.rows));
-    if (!payload.peek && sheet.cut) content.append(element("p", "ui-note", payload.labels.rows.replace("{0}", String(sheet.rows.length))));
+    const sheet = items[index]; content.replaceChildren(table(sheet.rows));
+    if (sheet.cut) content.append(element("p", "ui-note", payload.labels.rows.replace("{0}", String(sheet.rows.length))));
   };
-  if (!payload.peek && items.length > 1) {
+  if (items.length > 1) {
     const tabs = element("div", "ui-tabs"); tabs.setAttribute("role", "tablist"); tabs.setAttribute("aria-label", payload.labels.sheet);
     items.forEach((sheet, index) => {
       const button = element("button", "", sheet.name); button.setAttribute("role", "tab");
@@ -108,16 +104,14 @@ function sheets(items: Sheet[]) {
 }
 function code(value: string) {
   const wrap = element("div", "ui-code");
-  if (!payload.peek) {
-    const bar = element("div", "ui-code-bar");
-    bar.append(element("span", "", payload.name.split(".").pop()));
-    const copy = element("button", "", payload.labels.copy);
-    copy.onclick = async () => {
-      try { await navigator.clipboard.writeText(value); copy.textContent = payload.labels.copied; }
-      catch { copy.textContent = payload.labels.copyFailed; }
-    };
-    bar.append(copy); wrap.append(bar);
-  }
+  const bar = element("div", "ui-code-bar");
+  bar.append(element("span", "", payload.name.split(".").pop()));
+  const copy = element("button", "", payload.labels.copy);
+  copy.onclick = async () => {
+    try { await navigator.clipboard.writeText(value); copy.textContent = payload.labels.copied; }
+    catch { copy.textContent = payload.labels.copyFailed; }
+  };
+  bar.append(copy); wrap.append(bar);
   const pre = element("pre"); pre.append(element("code", "", value)); wrap.append(pre); return wrap;
 }
 function markdown(value: string) {
@@ -131,62 +125,15 @@ function markdown(value: string) {
   }
   const wrap = element("div", "ui-markdown"); wrap.append(...Array.from(parsed.body.childNodes)); return wrap;
 }
-/** What pdf.js reads besides the file. The page may fetch nothing, so it carries Adobe's character maps. */
-class Carried {
-  static cmaps?: Record<string, string>;
-  async fetch({ kind, filename }: { kind: string; filename: string }) {
-    Carried.cmaps ??= JSON.parse(document.getElementById("pdf-cmaps")!.textContent!);
-    const packed = kind === "cMapUrl" && Carried.cmaps![filename.replace(/\.bcmap$/, "")];
-    if (!packed) throw new Error(`Not carried: ${filename}`);
-    return unpack(packed);
-  }
-}
-async function pdfDocument() {
-  const job = pdfjs.getDocument({
-    data: buffer.slice(0), isEvalSupported: false, useSystemFonts: false,
-    // Fonts the file only names (common in Japanese, Chinese and Korean invoices) need Adobe's
-    // character tables to say which characters their codes are.
-    BinaryDataFactory: Carried, cMapPacked: true,
-    // WebAssembly is not allowed here: scanned pictures (JPEG 2000, JBIG2, fax) decode with the
-    // JavaScript decoders built into pdf.js.
-    // Known limit: an A4 page scanned as JPEG 2000 takes about 3 s; WebAssembly would need the page's policy to allow it.
-    useWasm: false,
-  });
-  const doc = await job.promise;
-  window.addEventListener("pagehide", () => void job.destroy(), { once: true });
-  const wrap = element("div");
-  for (let index = 1; index <= (payload.peek ? 1 : doc.numPages); index++) {
-    const canvas = element("canvas") as HTMLCanvasElement;
-    const page = paper(canvas); page.style.aspectRatio = "1 / 1.41421356"; wrap.append(page);
-    let drawn = false;
-    const observer = new IntersectionObserver((entries) => {
-      if (drawn || !entries.some((entry) => entry.isIntersecting)) return;
-      drawn = true; observer.disconnect();
-      void (async () => {
-        const source = await doc.getPage(index);
-        const size = source.getViewport({ scale: 1 });
-        const viewport = source.getViewport({ scale: (Math.max(1, page.clientWidth) * devicePixelRatio) / size.width });
-        canvas.width = viewport.width; canvas.height = viewport.height;
-        page.style.aspectRatio = String(size.width / size.height);
-        await source.render({ canvasContext: canvas.getContext("2d")!, viewport }).promise;
-        canvas.dataset.painted = "true";
-      })().catch(fail);
-    }, { rootMargin: "400px" });
-    observer.observe(page);
-  }
-  return wrap;
-}
 function fail() { root.replaceChildren(element("p", "ui-error", payload.labels.failed)); root.dataset.state = "failed"; }
 async function show() {
   let body: HTMLElement;
-  if (payload.kind === "word") {
-    const content = await readWord(buffer); body = payload.peek ? blocks(content.slice(0, 8)) : paper(blocks(content));
-  } else if (payload.kind === "sheet") body = sheets(/\.xlsx$/i.test(payload.name) ? await readSheets(buffer) : readDelimited(readText(buffer), /\.tsv$/i.test(payload.name) ? "\t" : ","));
+  if (payload.kind === "word") body = paper(blocks(await readWord(buffer)));
+  else if (payload.kind === "sheet") body = sheets(/\.xlsx$/i.test(payload.name) ? await readSheets(buffer) : readDelimited(readText(buffer), /\.tsv$/i.test(payload.name) ? "\t" : ","));
   else if (payload.kind === "slides") {
     const content = await readSlides(buffer); body = element("div");
-    for (const [index, slide] of (payload.peek ? content.slice(0, 1) : content).entries()) body.append(paper(blocks(slide), payload.peek ? undefined : String(index + 1)));
-  } else if (payload.kind === "pdf") body = await pdfDocument();
-  else if (payload.kind === "image") {
+    for (const [index, slide] of content.entries()) body.append(paper(blocks(slide), String(index + 1)));
+  } else if (payload.kind === "image") {
     const image = element("img", "ui-file-image") as HTMLImageElement; image.src = local(buffer, `image/${/\.jpe?g$/i.test(payload.name) ? "jpeg" : payload.name.split(".").pop()!.toLowerCase()}`); image.alt = payload.name; body = image;
   } else if (payload.kind === "audio" || payload.kind === "video") {
     const types: Record<string, string> = { mp3: "audio/mpeg", wav: "audio/wav", m4a: "audio/mp4", ogg: "audio/ogg", flac: "audio/flac", mp4: "video/mp4", webm: "video/webm", mov: "video/quicktime" };
@@ -195,8 +142,8 @@ async function show() {
     if (media instanceof HTMLVideoElement) media.playsInline = true;
     media.onerror = fail; body = media;
   } else {
-    const value = readText(buffer); const lines = payload.peek ? value.split("\n").slice(0, 12).join("\n") : value;
-    body = /\.(md|markdown)$/i.test(payload.name) ? markdown(lines) : code(lines);
+    const value = readText(buffer);
+    body = /\.(md|markdown)$/i.test(payload.name) ? markdown(value) : code(value);
   }
   root.replaceChildren(body); root.dataset.state = "ready";
 }

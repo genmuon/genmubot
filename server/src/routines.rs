@@ -563,7 +563,7 @@ pub async fn set_enabled(
     if a.hooks.execution().purging(&a, &bot) {
         return Err(ApiError(
             StatusCode::CONFLICT,
-            crate::hooks::WORK_PURGING.into(),
+            bot_workbench::WORK_PURGING.into(),
         ));
     }
     if special::is(&c, &bot)? {
@@ -660,7 +660,7 @@ pub async fn delete_route(
     if a.hooks.execution().purging(&a, bot) {
         return Err(ApiError(
             StatusCode::CONFLICT,
-            crate::hooks::WORK_PURGING.into(),
+            bot_workbench::WORK_PURGING.into(),
         ));
     }
     Ok(Json(remove(&c, bot, &id)?))
@@ -681,7 +681,7 @@ pub async fn run_now(
         if a.hooks.execution().purging(&a, &bot) {
             return Err(ApiError(
                 StatusCode::CONFLICT,
-                crate::hooks::WORK_PURGING.into(),
+                bot_workbench::WORK_PURGING.into(),
             ));
         }
         if rooms::is_room(&c, &bot)? {
@@ -713,7 +713,7 @@ pub async fn retry_now(
         if a.hooks.execution().purging(&a, &bot) {
             return Err(ApiError(
                 StatusCode::CONFLICT,
-                crate::hooks::WORK_PURGING.into(),
+                bot_workbench::WORK_PURGING.into(),
             ));
         }
         if special::is(&tx, &bot)? {

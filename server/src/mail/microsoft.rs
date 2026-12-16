@@ -2,32 +2,17 @@
 //! No password reaches Genmubot: the mailbox keeps the tokens Microsoft hands back, and IMAP and
 //! SMTP are then spoken as for any other mailbox.
 use super::*;
+use crate::connectors::{api_oauth_redirect, DesktopScope, TimedStateMap, OAUTH_FLOW_TTL};
 use crate::hooks::{OAuthScope, RemoteTarget};
 use std::time::Instant;
 
-/// As long as a connector's sign-in may take.
-const FLOW: Duration = Duration::from_secs(600);
 const EXPIRED: &str = "这次登录已经过期，重新开始";
-
-/// The desktop session that opened the browser: only it may bring the answer back.
-type Scope = Option<(String, String, String, String)>;
-fn scope_of(scope: Option<&OAuthScope>) -> Scope {
-    scope.map(|s| {
-        let (owner, primary, session) = s.parts();
-        (
-            s.origin.clone(),
-            owner.to_owned(),
-            primary.to_owned(),
-            session.to_owned(),
-        )
-    })
-}
 
 struct Pending {
     address: String,
     redirect: String,
     verifier: String,
-    scope: Scope,
+    scope: Option<DesktopScope>,
 }
 enum Step {
     /// Gone to Microsoft and not back yet.
@@ -36,32 +21,21 @@ enum Step {
     Checking,
     Done(Result<(), String>),
 }
-struct Attempt {
+pub(crate) struct Attempt {
     island: String,
     step: Step,
-    until: Instant,
 }
 /// Sign-ins on their way, by the one-time state Microsoft carries there and back. Each person's
 /// own: a way back that reaches someone else finds nothing to finish.
 #[derive(Default)]
-pub struct Attempts(Mutex<HashMap<String, Attempt>>);
-
-/// Microsoft matches a desktop app's redirect by the name `localhost` and ignores its port, so
-/// the browser is sent back to this machine under that name.
-fn redirect(origin: &str) -> String {
-    let origin = origin.strip_prefix("http://127.0.0.1:").map_or_else(
-        || origin.to_owned(),
-        |port| format!("http://localhost:{port}"),
-    );
-    format!("{origin}/api/oauth/callback")
-}
+pub struct Attempts(TimedStateMap<Attempt>);
 
 fn start(
     a: &App,
     island: &str,
     address: &str,
     origin: &str,
-    scope: Scope,
+    scope: Option<DesktopScope>,
 ) -> Result<Value, String> {
     let address = address.trim();
     if !address.contains('@')
@@ -70,15 +44,12 @@ fn start(
     {
         return Err("邮箱地址不对".into());
     }
-    let redirect = redirect(origin);
+    // Microsoft matches a desktop app's redirect by the name `localhost` and ignores its port.
+    let redirect = api_oauth_redirect(origin, true);
     let (url, state, verifier) = a.connectors.microsoft_page(&redirect, address)?;
-    let mut attempts = a.mail_attempts.0.lock().unwrap();
     // Trying again ends the earlier try, one whose code is still being checked too: only the
     // newest page may sign this mailbox in.
-    attempts.retain(|_, try_| {
-        Instant::now() < try_.until && (try_.island != island || matches!(try_.step, Step::Done(_)))
-    });
-    attempts.insert(
+    a.mail_attempts.0.insert_pruned(
         state.clone(),
         Attempt {
             island: island.to_owned(),
@@ -88,8 +59,8 @@ fn start(
                 verifier,
                 scope,
             }),
-            until: Instant::now() + FLOW,
         },
+        |try_| try_.island != island || matches!(try_.step, Step::Done(_)),
     );
     Ok(json!({"url": url, "state": state}))
 }
@@ -102,19 +73,20 @@ pub async fn finish(
     state: &str,
     scope: Option<&OAuthScope>,
 ) -> Option<bool> {
+    let expected = scope.map(DesktopScope::from_oauth);
     let (island, pending) = {
-        let mut attempts = a.mail_attempts.0.lock().unwrap();
-        let attempt = attempts.get_mut(state)?;
+        let mut attempts = a.mail_attempts.0.lock();
+        let (attempt, until) = attempts.get_mut(state)?;
         // Once, in time, and from the session that began it. Anything else leaves it waiting.
-        if Instant::now() >= attempt.until
-            || !matches!(&attempt.step, Step::Waiting(p) if p.scope == scope_of(scope))
+        if Instant::now() >= *until
+            || !matches!(&attempt.step, Step::Waiting(p) if p.scope == expected)
         {
             return Some(false);
         }
         let Step::Waiting(pending) = std::mem::replace(&mut attempt.step, Step::Checking) else {
             return Some(false);
         };
-        attempt.until = Instant::now() + FLOW;
+        *until = Instant::now() + OAUTH_FLOW_TTL;
         (attempt.island.clone(), pending)
     };
     let result = match code {
@@ -125,9 +97,9 @@ pub async fn finish(
         None => Err("Microsoft 那边没有同意这次登录".into()),
     };
     let signed_in = result.is_ok();
-    if let Some(attempt) = a.mail_attempts.0.lock().unwrap().get_mut(state) {
+    if let Some((attempt, until)) = a.mail_attempts.0.lock().get_mut(state) {
         attempt.step = Step::Done(result);
-        attempt.until = Instant::now() + FLOW;
+        *until = Instant::now() + OAUTH_FLOW_TTL;
     }
     Some(signed_in)
 }
@@ -168,7 +140,7 @@ async fn complete(
     mail_exists(&c, island).map_err(|error| error.1)?;
     // Or begun again while this try was being checked. Held until the tokens are kept, so a
     // newer try either ended this one before now or begins once it is through.
-    let attempts = a.mail_attempts.0.lock().unwrap();
+    let attempts = a.mail_attempts.0.lock();
     if !attempts.contains_key(state) {
         return Err(EXPIRED.into());
     }
@@ -195,27 +167,14 @@ pub(super) async fn start_route(
     Json(body): Json<Start>,
 ) -> ApiResult {
     mail_exists(&a.db.lock().unwrap(), &island)?;
-    let scope = match (forwarded, target) {
-        (Some(scope), _) => Some(scope.0),
-        (_, Some(target)) => Some(a.hooks.lifecycle().local_oauth_scope(&a, &target.0)?),
-        (None, None) => a.hooks.lifecycle().default_oauth_scope(&a),
-    };
-    let origin = scope.as_ref().map_or_else(
-        || {
-            // The ordinary Web guard has already allowlisted both headers.
-            let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-            text("origin")
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("http://{}", text("host").unwrap_or("")))
-        },
-        |scope| scope.origin.clone(),
-    );
+    let scope = OAuthScope::resolve(&a, forwarded, target)?;
+    let origin = OAuthScope::origin_or_headers(scope.as_ref(), &headers);
     start(
         &a,
         &island,
         &body.address,
         &origin,
-        scope_of(scope.as_ref()),
+        scope.as_ref().map(DesktopScope::from_oauth),
     )
     .map(Json)
     .map_err(bad)
@@ -227,9 +186,9 @@ pub(super) async fn wait_route(
     Path((island, state)): Path<(String, String)>,
 ) -> ApiResult {
     let result = {
-        let mut attempts = a.mail_attempts.0.lock().unwrap();
-        attempts.retain(|_, a| Instant::now() < a.until);
-        let Some(attempt) = attempts.get(&state).filter(|a| a.island == island) else {
+        a.mail_attempts.0.prune();
+        let mut attempts = a.mail_attempts.0.lock();
+        let Some((attempt, _)) = attempts.get(&state).filter(|(a, _)| a.island == island) else {
             return Err(bad(EXPIRED));
         };
         let Step::Done(result) = &attempt.step else {
@@ -593,12 +552,7 @@ mod tests {
         }
         // Another desktop session, or none where one began it, cannot bring the answer back,
         // and trying does not spend it.
-        let other = Some((
-            "o".to_owned(),
-            "a".to_owned(),
-            "b".to_owned(),
-            "c".to_owned(),
-        ));
+        let other = Some(DesktopScope::new("o", ("a", "b", "c")));
         let next = start(
             &f.a,
             &f.island,
@@ -629,13 +583,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(elsewhere.1, EXPIRED);
         // Ten minutes at Microsoft is too long.
-        f.a.mail_attempts
-            .0
-            .lock()
-            .unwrap()
-            .get_mut(&newer)
-            .unwrap()
-            .until = Instant::now();
+        f.a.mail_attempts.0.expire_for_test(&newer);
         assert_eq!(finish(&f.a, Some("first"), &newer, None).await, Some(false));
         assert_eq!(f.wait(&newer).await.unwrap_err(), EXPIRED);
         // The owner signed out of Genmubot while at Microsoft.

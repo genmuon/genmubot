@@ -35,9 +35,6 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub const AUTH_ATTEMPT_EXPIRED: &str = "验证码会话已失效，请重新发送。";
 pub const VAULT_VALUE_LIMIT: usize = 64 * 1024;
-pub const WORK_ELSEWHERE: &str = "computer-folders";
-pub const WORK_COPYING: &str = "正在复制 Bot 文件夹，请稍后再试。";
-pub const WORK_PURGING: &str = "正在删除 Bot 文件，请稍后再试。";
 pub const SERVER_WORKSPACE_REQUIRED: &str = "首次导入 SSH 密钥需要在团队主服务器发起。";
 
 pub const TEAM_CONTEXT: &str = "team_context";
@@ -55,34 +52,13 @@ pub const CENTRAL_ORIGINAL_MAIN: &str = "team-main-original";
 pub const CENTRAL_WORKBENCH: &str = "dept-bots";
 
 pub const TEAM_RUN_READS: [u32; 1] = [1];
-pub const TEAM_RUN_PROGRAM: &str = "/opt/genmubot/genmubot";
 pub const TEAM_RUN_IN: &str = "in";
 pub const TEAM_RUN_VAULT: &str = "vault";
 pub const TEAM_RUN_VAULT_ENV: &str = "GENMUBOT_VAULT_DIR";
 pub const TEAM_RUN_LEASE: &str = "lease.json";
-pub const TEAM_RUN_TOOLS: &str = "tools.sock";
-pub const TEAM_WORKLOAD_ATTACH_ENV: [&str; 3] = [
-    "GENMUBOT_ATTACH",
-    "GENMUBOT_TEAM_TENANTS",
-    "GENMUBOT_TEAM_RUN",
-];
 pub const TEAM_OPENCODE_BINARY: &str = "/opt/genmubot-opencode/opencode";
-
-/// `dir/name` as a Unix socket's address, which holds about 100 bytes: a run's `in/` with a long
-/// host folder and name is longer. On Linux it goes through `dir` held open, kept alive by the
-/// returned file until the bind or connect is done.
-#[cfg(unix)]
-pub fn socket_at(dir: &FsPath, name: &str) -> io::Result<(Option<std::fs::File>, PathBuf)> {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsRawFd;
-        let held = std::fs::File::open(dir)?;
-        let path = PathBuf::from(format!("/proc/self/fd/{}/{name}", held.as_raw_fd()));
-        Ok((Some(held), path))
-    }
-    #[cfg(not(target_os = "linux"))]
-    Ok((None, dir.join(name)))
-}
+pub(crate) const TEAM_TENANTS_ENV: &str = "GENMUBOT_TEAM_TENANTS";
+pub(crate) const TEAM_RUN_ENV: &str = "GENMUBOT_TEAM_RUN";
 
 /// Phantom-tagged `Box<dyn Any + Send>` drop guard / mutable opaque handle.
 pub struct OpaqueGuard<Tag>(
@@ -94,10 +70,6 @@ pub struct OpaqueGuard<Tag>(
 impl<Tag> OpaqueGuard<Tag> {
     pub fn noop() -> Self {
         Self(None, std::marker::PhantomData)
-    }
-
-    pub fn empty() -> Self {
-        Self::noop()
     }
 
     pub fn new<T: Send + 'static>(inner: T) -> Self {
@@ -466,6 +438,35 @@ impl OAuthScope {
     pub fn current(&self, a: &App) -> bool {
         a.hooks.lifecycle().oauth_scope_current(a, self)
     }
+
+    pub fn resolve(
+        a: &App,
+        forwarded: Option<axum::Extension<Self>>,
+        target: Option<axum::Extension<RemoteTarget>>,
+    ) -> Result<Option<Self>, ApiError> {
+        match (forwarded, target) {
+            (Some(scope), _) => Ok(Some(scope.0)),
+            (_, Some(target)) => a
+                .hooks
+                .lifecycle()
+                .local_oauth_scope(a, &target.0)
+                .map(Some),
+            (None, None) => Ok(a.hooks.lifecycle().default_oauth_scope(a)),
+        }
+    }
+
+    pub fn origin_or_headers(scope: Option<&Self>, headers: &HeaderMap) -> String {
+        scope.map_or_else(
+            || {
+                // The ordinary Web guard has already allowlisted both headers.
+                let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+                text("origin")
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("http://{}", text("host").unwrap_or("")))
+            },
+            |scope| scope.origin.clone(),
+        )
+    }
 }
 
 /// Opaque handle to a selected remote desktop target (attached as an Axum extension).
@@ -718,10 +719,6 @@ pub trait LifecycleHooks: Send + Sync {
         Ok("local".into())
     }
 
-    fn space_kept_here(&self, a: &App) -> bool {
-        a.desktop
-    }
-
     fn mode_label(&self, _a: &App) -> &'static str {
         "个人本机"
     }
@@ -817,7 +814,7 @@ pub trait LifecycleHooks: Send + Sync {
     }
 
     fn new_remote_line(&self) -> RemoteLine {
-        RemoteLine::empty()
+        RemoteLine::noop()
     }
 
     fn remote_post<'a>(
@@ -895,10 +892,6 @@ pub trait LifecycleHooks: Send + Sync {
         Router::new()
     }
 
-    fn host_router(&self, a: App) -> Router {
-        crate::business_router(&a, Router::new()).with_state(a)
-    }
-
     fn apply_desktop_gate(&self, _a: &App, workbench: Router) -> Router {
         workbench
     }
@@ -907,16 +900,8 @@ pub trait LifecycleHooks: Send + Sync {
         routes
     }
 
-    fn should_open_embedded_market(&self, _a: &App) -> bool {
-        true
-    }
-
     fn is_business_mode(&self, _a: &App) -> bool {
         true
-    }
-
-    fn skip_db_on_shutdown(&self, _a: &App) -> bool {
-        false
     }
 
     fn primary_replacement_default(&self) -> bool {
@@ -1931,11 +1916,7 @@ pub trait ExecutionHooks: Send + Sync {
         Err(io::Error::other("not available"))
     }
 
-    fn workload_readable(&self, _a: &App, _path: &FsPath) -> bool {
-        false
-    }
-
-    fn workload_readable_for_bot(&self, _a: &App, _path: &FsPath, _workspace: PathBuf) -> bool {
+    fn workload_readable(&self, _a: &App, _path: &FsPath, _bot_workspace: Option<PathBuf>) -> bool {
         false
     }
 
