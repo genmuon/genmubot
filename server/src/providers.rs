@@ -2046,20 +2046,43 @@ pub async fn set_choices(
     Json(choices): Json<ProviderChoices>,
 ) -> ApiResult {
     let copy = json!({"preferred":choices.preferred,"hidden":choices.hidden,"added":choices.added});
-    let on_desktop = {
+    let (on_desktop, reset) = {
         let c = a.db.lock().unwrap();
-        match on.computer {
-            // The router handles remote API vendors on the node itself.
-            Some(computer) if vendor_engine(&c, &id)?.is_none() => {
-                write_choices_on(&c, &computer, &id, choices)?;
-                Some(computer)
-            }
-            _ => {
-                write_choices(&c, &id, choices)?;
-                None
+        let tx = c.unchecked_transaction()?;
+        let cli = vendor_engine(&tx, &id)?.is_none();
+        let computer = on.computer.filter(|_| cli);
+        let changed = cli
+            && match &computer {
+                Some(node) => preferred_on(&tx, node, &id),
+                None => preferred(&tx, &id),
+            } != choices.preferred;
+        match &computer {
+            Some(node) => write_choices_on(&tx, node, &id, choices)?,
+            None => write_choices(&tx, &id, choices)?,
+        }
+        let mut reset = Vec::new();
+        // A standalone executor has provider settings but no Bot workbench.
+        if changed && crate::schema::table_exists(&tx, "bots")? {
+            let assigned = a.hooks.execution().chosen_all(&a, &tx)?;
+            let mut bots = tx.prepare("SELECT id FROM bots WHERE provider=?1")?;
+            for bot in bots.query_map([&id], |r| r.get::<_, String>(0))? {
+                let bot = bot?;
+                if assigned.get(&bot) == computer.as_ref()
+                    && bot_config::reset_cli_models(&tx, &bot)?
+                {
+                    reset.push(bot);
+                }
             }
         }
+        tx.commit()?;
+        (computer, reset)
     };
+    if !reset.is_empty() {
+        a.sync.bump_bots();
+        for bot in reset {
+            a.sync.bump_chat(&bot);
+        }
+    }
     // A CLI's choices are the computer's: in a team the entry forwards them with owner checks;
     // here a personal workbench forwards best effort to the owner's desktop.
     // Known limit: best effort; a desktop away keeps the old copy until they are saved again.

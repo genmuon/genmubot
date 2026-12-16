@@ -868,7 +868,7 @@ fn the_model_picker_remembers_only_visible_models_and_their_own_levels() {
         let mut rt = runtime(s, size);
         rt.shown(&[
             "model-codex-default",
-            "model-claude-opus",
+            "model-claude-default",
             "model-vendor-deepseek-deepseek-v4-pro",
             "model-vendor-google-gemini-3.1-pro",
             "model-all",
@@ -908,9 +908,9 @@ fn the_model_picker_remembers_only_visible_models_and_their_own_levels() {
         rt.shown(&[
             "model-group-codex",
             "model-group-vendor-openai",
-            "model-codex-gpt-5.5",
+            "model-codex-default",
         ]);
-        rt.hidden(&["model-codex-default", "model-claude-default"]);
+        rt.hidden(&["model-codex-gpt-5.5", "model-claude-default"]);
         rt.tap_key("model-vendor-openai-gpt-5.5");
         assert!(
             matches!(last_act(&rt), Some(Action::ChooseModel{body,..}) if body["vendor"]=="openai" && body["effort"].is_null())
@@ -927,9 +927,9 @@ fn the_model_picker_remembers_only_visible_models_and_their_own_levels() {
             "model-effort",
             "model-all",
         ]);
-        rt.tap_key("model-claude-opus");
+        rt.tap_key("model-claude-default");
         assert!(
-            matches!(last_act(&rt), Some(Action::ChooseModel{body,..}) if body["model"]=="opus" && body["effort"].is_null())
+            matches!(last_act(&rt), Some(Action::ChooseModel{body,..}) if body["provider"]=="claude" && body["model"].is_null() && body["effort"].is_null())
         );
     }
 }
@@ -1075,38 +1075,52 @@ fn the_model_picker_search_shortcut_focuses_but_browsing_does_not() {
 }
 
 #[test]
-fn the_model_picker_selects_a_preference_or_exact_model_directly_and_keeps_effort() {
-    let mut rt = open_rt((1120.0, 780.0), |s| {
-        s.bots[0]["provider"] = json!("codex");
-        s.bots[0]["model"] = json!("pinned");
-        s.bots[0]["effort"] = json!("high");
-        s.put(
-            "/providers",
-            json!({"providers":[{
-                "id":"codex", "installed":true, "enabled":true, "preferred":"pinned",
-                "models":[{"id":"pinned","name":"Selected","efforts":["low","high"]}]
-            }]}),
-        );
-    });
-    rt.tap_key("composer-model");
-    rt.shown(&["model-codex-default", "model-codex-pinned"]);
-    assert!(rt.has_text("使用首选") && rt.has_text("Selected"));
-    rt.hidden(&["model-mode", "field-chat-model-search"]);
-    rt.tap_key("model-codex-default");
-    assert!(has_action(
-        &rt,
-        |a| matches!(a, Action::ChooseModel {body, ..}
-        if body.get("model").is_some_and(Value::is_null) && body["effort"]=="high")
-    ));
-    rt.upd(|s| s.bots[0]["model"] = Value::Null);
-    rt.shown(&["model-codex-default", "model-codex-pinned"]);
-    assert!(rt.no("model-mode"));
-    rt.tap_key("model-codex-pinned");
-    assert!(has_action(
-        &rt,
-        |a| matches!(a, Action::ChooseModel {body, ..}
-        if body["model"] == "pinned" && body["effort"]=="high")
-    ));
+fn the_cli_preference_has_one_row_even_for_an_existing_explicit_choice() {
+    for size in [(1120.0, 780.0), (380.0, 700.0)] {
+        for saved in [json!("selected"), Value::Null] {
+            let mut rt = open_rt(size, |s| {
+                s.bots[0]["provider"] = json!("codex");
+                s.bots[0]["model"] = saved;
+                s.bots[0]["effort"] = json!("high");
+                s.put(
+                    "/providers",
+                    json!({"providers":[{
+                        "id":"codex", "installed":true, "enabled":true, "preferred":"selected",
+                        "models":[{"id":"selected","name":"Selected","efforts":["low","high"]},
+                                  {"id":"other","name":"Other"}]
+                    }]}),
+                );
+            });
+            if rt.no("composer-model") {
+                rt.tap_key("composer-options");
+            }
+            rt.tap_key("composer-model");
+            rt.shown(&["model-codex-default", "model-codex-other", "model-effort"]);
+            rt.hidden(&[
+                "model-codex-selected",
+                "model-mode",
+                "model-mode-pin",
+                "field-chat-model-search",
+            ]);
+            assert!(rt.has_text("Selected"));
+            rt.tap_key("model-codex-other");
+            assert!(has_action(
+                &rt,
+                |a| matches!(a, Action::ChooseModel {body, ..}
+                if body["model"] == "other" && body["effort"].is_null())
+            ));
+            rt.upd(|s| {
+                s.bots[0]["model"] = json!("other");
+                s.actions.clear();
+            });
+            rt.tap_key("model-codex-default");
+            assert!(has_action(
+                &rt,
+                |a| matches!(a, Action::ChooseModel {body, ..}
+                if body.get("model").is_some_and(Value::is_null))
+            ));
+        }
+    }
 }
 
 #[test]
@@ -1318,9 +1332,13 @@ fn a_company_model_pick_targets_the_conversation_and_can_be_made_the_bot_default
     );
     let mut rt = runtime(s, (1120.0, 780.0));
     rt.tap_key("composer-model");
-    rt.shown(&["model-mode", "model-scope", "model-effort"]);
-    assert!(rt.has_text("跟随 Bot 默认"));
-    rt.hidden(&["model-follow-company", "model-inherit-bot"]);
+    rt.shown(&[
+        "model-scope",
+        "model-effort",
+        "model-follow-company",
+        "model-inherit-bot",
+    ]);
+    rt.hidden(&["model-mode", "model-mode-pin"]);
     assert!(rt.no("model-set-bot-default"));
     rt.tap_key("model-vendor-openai-second");
     assert!(has_action(&rt, |action| matches!(action,
@@ -1331,10 +1349,10 @@ fn a_company_model_pick_targets_the_conversation_and_can_be_made_the_bot_default
     assert!(has_action(&rt, |action| matches!(action,
         Action::ChooseCompanyModel { id: bot, body } if bot == &id
             && body.get("thread").is_some_and(Value::is_null) && body["model"]["model"] == "second")));
-    rt.clicks(&["model-mode", "model-follow-company"]);
+    rt.tap_key("model-follow-company");
     assert!(has_action(&rt, |action| matches!(action,
         Action::ChooseCompanyModel { body,.. } if body["thread"] == "" && body["model"].is_null())));
-    rt.clicks(&["model-mode", "model-inherit-bot"]);
+    rt.tap_key("model-inherit-bot");
     assert!(has_action(
         &rt,
         |action| matches!(action,Action::ChooseCompanyModel {body,..}
@@ -1405,7 +1423,7 @@ fn room_chips_show_the_company_model_picker() {
     let mut room_rt = runtime(room, (1220.0, 850.0));
     room_rt.tap_key("composer-options");
     room_rt.tap_key(&format!("composer-model-{bot_id}"));
-    room_rt.tap_key("model-mode");
+    room_rt.hidden(&["model-mode", "model-mode-pin"]);
     assert!(room_rt.has("model-follow-company"));
 }
 

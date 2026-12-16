@@ -36,7 +36,7 @@ Windows Claude and Codex API vendors remain limited to the owner’s explicitly 
 
 ## Model, strength and speed
 
-The composer lists each model with its source. A CLI preference and its matching model share a row with a choice to follow the preference or pin the model. This device remembers recent selections by workbench, Bot, conversation scope and execution node. A saved choice requires a matching visible entry in the live catalogue, including its provider and vendor. Changing a shared team Bot requires confirmation.
+The composer lists each model with its source. The preferred CLI model appears once. Select a different model directly in the conversation. When the Bot moves, it uses the same CLI on the destination computer with that computer’s preferred model or the CLI default. Changing the preference clears previous CLI selections for that provider on that computer. API vendor choices and one-message model mentions remain separate. This device remembers recent selections by workbench, Bot, conversation scope and execution node. A saved choice requires a matching visible entry in the live catalogue, including its provider and vendor. Changing a shared team Bot requires confirmation.
 
 Effort is a per-model override. The slider appears for two or more levels. Each tick represents one supported level. The value beside the heading follows the drag, and releasing writes one change. Model changes restore only supported levels from the same model and source. The runner also drops unsupported effort and speed values at launch (`providers::fit_choice`). When a preset API does not enumerate levels, `providers/vendors.rs` supplies model-specific fallbacks. Explicit capability lists, including empty lists, and owner restrictions take precedence.
 

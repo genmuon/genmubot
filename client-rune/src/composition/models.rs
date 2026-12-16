@@ -176,7 +176,7 @@ fn models(source: &Value) -> Vec<Value> {
 /// Matches a legacy Antigravity `<base>-<effort>` model ID against grouped rows.
 fn grouped_antigravity<'a>(rows: &'a [Value], selected: &'a str) -> Option<(usize, &'a str)> {
     rows.iter().enumerate().find_map(|(at, item)| {
-        let base = item["id"].as_str().filter(|id| !id.is_empty())?;
+        let base = resolved_id(item)?;
         let effort = selected.strip_prefix(base)?.strip_prefix('-')?;
         item["efforts"]
             .as_array()
@@ -240,7 +240,9 @@ fn cli_group(bot: &Value, cli: &Value) -> Value {
     let mut visible = vec![lead];
     visible.extend(rows.into_iter().enumerate().filter_map(|(at, item)| {
         let _ = item["id"].as_str()?;
-        ((Some(at) == mine_row) || !hidden(cli, &item["id"])).then_some(item)
+        // The leading row already represents this model, including its capabilities.
+        (preferred_row != Some(at) && (Some(at) == mine_row || !hidden(cli, &item["id"])))
+            .then_some(item)
     }));
     json!({"key":cli["id"],"name":text(&cli["name"]).unwrap_or_else(||cli["id"].as_str().unwrap_or("")),"provider":cli["id"],"vendor":null,"rows":visible})
 }
@@ -436,8 +438,9 @@ pub fn current(bot: &Value, groups: &[Value]) -> Value {
     {
         let gemini = group.is_some_and(is_gemini_source);
         if let Some(raw) = rows.iter().find(|item| {
-            let item_id = nullable(&item["id"]);
-            item_id == selected
+            let item_id = resolved_id(item);
+            (selected.is_none() && item["id"].is_null())
+                || item_id == selected
                 || match (gemini, item_id, selected) {
                     (true, Some(id), Some(sel)) => {
                         normalize_gemini_model(id) == normalize_gemini_model(sel)
@@ -462,6 +465,9 @@ pub fn current(bot: &Value, groups: &[Value]) -> Value {
             item["unavailable"] = json!(false);
             item["default_effort"] = json!(effort);
             item["legacy_effort"] = json!(effort);
+            if let Some(id) = rows[at].get("preferred_id") {
+                item["preferred_id"] = id.clone();
+            }
             return item;
         }
     }
@@ -484,7 +490,6 @@ pub(crate) struct RecentModel {
     provider: String,
     vendor: Option<String>,
     model: Option<String>,
-    pub(crate) follow: bool,
     effort: Option<String>,
 }
 
@@ -513,7 +518,6 @@ impl RecentModel {
             provider: group["provider"].as_str()?.to_owned(),
             vendor: nullable(&group["vendor"]).map(str::to_owned),
             model: resolved_id(item).map(str::to_owned),
-            follow: item["id"].is_null(),
             effort: nullable(&bot["effort"])
                 .or_else(|| nullable(&item["legacy_effort"]))
                 .filter(|level| supports(item, level))
@@ -628,7 +632,7 @@ pub fn effort(bot: &Value, groups: &[Value], selected: Option<&str>) -> Result<V
     }
     // Migrating a legacy grouped Antigravity `<base>-<effort>` model when the user changes effort
     // ensures resetting to default or changing levels does not keep the stale suffixed ID.
-    if nullable(&bot["model"]) != nullable(&item["id"]) && item["id"].is_string() {
+    if nullable(&bot["model"]) != nullable(&item["id"]) && resolved_id(&item).is_some() {
         return Ok(json!({"model":item["id"],"effort":selected}));
     }
     Ok(json!({"effort":selected}))

@@ -2957,7 +2957,7 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                         session,
                         bot,
                         thread,
-                        model: value["model"].clone(),
+                        value: value.clone(),
                     });
                 }
             }
