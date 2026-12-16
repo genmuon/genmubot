@@ -729,8 +729,8 @@ pub fn vendor_exists(c: &Connection, id: &str) -> rusqlite::Result<bool> {
     Ok(vendor_engine(c, id)?.is_some())
 }
 
-/// The same order for failover and Cat: preferred (even if hidden), first visible,
-/// then first available. Only failover may use a saved preference without a catalogue.
+/// Resolve within one source. Prefer the selection (even if hidden), then the first
+/// visible model, then the first available. Cat requires a known catalogue.
 pub(super) fn preferred_vendor_model(
     listed: &[Value],
     choices: Option<&Value>,
@@ -917,13 +917,16 @@ pub(super) async fn probe_custom(
     base_url: &str,
     key: &str,
 ) -> Result<Vec<Value>, String> {
-    // Claude Code adds /v1 itself. Anthropic's list stops at 20 unless told otherwise.
-    let path = if engine == "claude" {
-        "/v1/models?limit=1000"
+    let claude = engine == "claude";
+    let url = if claude {
+        format!(
+            "{}/v1/models?limit=1000",
+            crate::api_bridge::anthropic_root(base_url)
+        )
     } else {
-        "/models"
+        format!("{}/models", crate::api_bridge::openai_base_url(base_url))
     };
-    probe(&format!("{base_url}{path}"), key).await
+    probe(&url, key, claude).await
 }
 
 /// Preserve the difference between a silent vendor (null) and a model with no selector ([]).
@@ -1049,16 +1052,18 @@ pub fn vendor_name(c: &Connection, id: &str) -> Option<String> {
             .ok(),
     }
 }
-pub(super) async fn with_key(
+async fn with_key(
     request: reqwest::RequestBuilder,
     key: &str,
+    anthropic: bool,
 ) -> Result<reqwest::Response, String> {
     let mut request = request
         .timeout(Duration::from_secs(10))
-        .header(reqwest::header::USER_AGENT, "genmubot/0.1")
-        .header("anthropic-version", "2023-06-01");
-    if !key.is_empty() {
-        request = request.bearer_auth(key).header("x-api-key", key);
+        .header(reqwest::header::USER_AGENT, "genmubot/0.1");
+    if anthropic {
+        request = crate::api_bridge::anthropic_headers(request, key);
+    } else if !key.is_empty() {
+        request = request.bearer_auth(key);
     }
     let response = request.send().await.map_err(|_| "连不上这个地址")?;
     match response.status().as_u16() {
@@ -1066,8 +1071,8 @@ pub(super) async fn with_key(
         _ => Ok(response),
     }
 }
-async fn model_list(url: &str, key: &str) -> Result<Value, String> {
-    let response = with_key(vendor_client().get(url), key).await?;
+async fn model_list(url: &str, key: &str, anthropic: bool) -> Result<Value, String> {
+    let response = with_key(vendor_client().get(url), key, anthropic).await?;
     match response.status().as_u16() {
         200..=299 => {}
         404 => return Err("这个地址没有模型列表".into()),
@@ -1080,8 +1085,8 @@ async fn model_list(url: &str, key: &str) -> Result<Value, String> {
 }
 
 /// Saving proves nothing, so the address and key are tried right away.
-pub(super) async fn probe(url: &str, key: &str) -> Result<Vec<Value>, String> {
-    let body = model_list(url, key).await?;
+async fn probe(url: &str, key: &str, anthropic: bool) -> Result<Vec<Value>, String> {
+    let body = model_list(url, key, anthropic).await?;
     Ok(body["data"]
         .as_array()
         .ok_or_else(|| "这个地址返回的不是模型列表".to_owned())?
@@ -1423,22 +1428,25 @@ pub(super) async fn find_region(
     let claude = preset.engine == "claude";
     let mut refused = Err(KEY_REJECTED.to_string());
     for (base, list) in preset.regions {
-        if claude {
-            let messages = format!("{base}/v1/messages");
+        // Anthropic's own model list is authenticated. Relay catalogues can be public.
+        if claude && preset.id != "anthropic" {
+            let messages = crate::api_bridge::anthropic_messages_url(base);
             let request = vendor_client().post(messages).json(&json!({}));
-            if let Err(error) = with_key(request, key).await {
+            if let Err(error) = with_key(request, key, true).await {
                 refused = Err(error);
                 continue;
             }
         }
         let models = if preset.id == OPENCODE_CONSOLE {
-            model_list(list, key).await.map(opencode_console_models)
+            model_list(list, key, false)
+                .await
+                .map(opencode_console_models)
         } else if preset.id == GOOGLE {
             probe_google(list, key).await
         } else if preset.id == VERTEX {
             probe_vertex(base, list, key).await
         } else {
-            probe(list, key).await
+            probe(list, key, preset.id == "anthropic").await
         };
         match models {
             Ok(models) if !models.is_empty() => return (base, Ok(models)),

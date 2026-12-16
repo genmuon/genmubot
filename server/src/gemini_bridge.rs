@@ -2319,6 +2319,29 @@ fn build_request_body(
     body
 }
 
+fn rejected_thinking(body: &str) -> bool {
+    let Ok(parsed) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    let error = &parsed["error"];
+    if invalid_api_key(error) || error["status"] != "INVALID_ARGUMENT" {
+        return false;
+    }
+    let message = error["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .replace([' ', '_'], "");
+    [
+        "thinkingconfig",
+        "thinkinglevel",
+        "thinkingbudget",
+        "includethoughts",
+    ]
+    .iter()
+    .any(|field| message.contains(field))
+}
+
 struct SecretCredential(String);
 
 impl Drop for SecretCredential {
@@ -2570,6 +2593,7 @@ fn run_bridge_inner<'a>(
         let mut progress = Progress::default();
         let mut checkpointed = false;
         let mut stalled = false;
+        let mut effort = cli.effort.as_deref();
         for iteration in 1..=max_iterations {
             let mut model_call = ModelCall::start();
             compact_gemini_contents_inner(&mut contents, context_budget, declaration_bytes, false);
@@ -2602,8 +2626,7 @@ fn run_bridge_inner<'a>(
                     }
                 };
 
-                let mut body =
-                    build_request_body(&contents, &declarations, &cli.model, cli.effort.as_deref());
+                let mut body = build_request_body(&contents, &declarations, &cli.model, effort);
                 if let Some(hint) = progress.hint {
                     body["systemInstruction"] = json!({"parts":[{"text":hint}]});
                 }
@@ -2635,10 +2658,25 @@ fn run_bridge_inner<'a>(
                 let status = resp.status();
                 if !status.is_success() {
                     let status_code = status.as_u16();
+                    let retry_after = resp.headers().get(reqwest::header::RETRY_AFTER).cloned();
                     let err_bytes = read_response_capped(resp, MAX_HTTP_ERROR_BODY_BYTES)
                         .await
                         .unwrap_or_default();
                     let err_body = String::from_utf8_lossy(&err_bytes);
+                    if status_code == 429
+                        && model_call
+                            .retry_rate_limit(retry_after.as_ref(), &err_body)
+                            .await
+                    {
+                        continue;
+                    }
+                    if status_code == 400
+                        && body["generationConfig"]["thinkingConfig"].is_object()
+                        && rejected_thinking(&err_body)
+                    {
+                        effort = None;
+                        continue;
+                    }
                     if status_code == 400
                         && !emergency_compacted
                         && crate::bridge_extras::is_context_length_error(&err_body)
@@ -3516,6 +3554,74 @@ dK0Hj/rEB9f6KPUBp4Kys8U=
             .unwrap_err()
             .contains("bytes"));
         assert_eq!(load_session(dir.path(), "old").unwrap(), good);
+    }
+
+    #[tokio::test]
+    async fn transient_rate_limit_and_rejected_thinking_preserve_the_gemini_turn() {
+        use axum::{http::StatusCode, response::IntoResponse};
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let app = Router::new().route("/models/{model}", post(move |Json(body): Json<Value>| {
+            let seen = seen.clone();
+            async move {
+                let mut seen = seen.lock().unwrap();
+                seen.push(body);
+                match seen.len() {
+                    1 => (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error":{
+                        "status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"0.01s"}]
+                    }}))).into_response(),
+                    2 => (StatusCode::BAD_REQUEST, Json(json!({"error":{
+                        "status":"INVALID_ARGUMENT","message":"Thinking level is not supported for this model."
+                    }}))).into_response(),
+                    _ => {
+                        let data = json!({"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]});
+                        ([("content-type","text/event-stream")], format!("data: {data}\n\n")).into_response()
+                    }
+                }
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let workspace = tempfile::tempdir().unwrap();
+        let args = CliArgs {
+            model: "gemini-test".into(),
+            vendor: VendorKind::Google,
+            base_url: format!("http://{addr}"),
+            access: Access::ReadOnly,
+            offline_commands: false,
+            effort: Some("high".into()),
+            resume: None,
+            lease: None,
+            sessions_dir: workspace.path().join("sessions"),
+            key_file: None,
+        };
+        let mut emitted = vec![];
+        run_bridge(
+            args,
+            "hello".into(),
+            workspace.path().to_owned(),
+            "fixture".into(),
+            None,
+            &mut |v| {
+                emitted.push(v.clone());
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(emitted.last().unwrap()["result"], "ok");
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0], requests[1]);
+        let mut expected = requests[1].clone();
+        assert!(expected
+            .as_object_mut()
+            .unwrap()
+            .remove("generationConfig")
+            .is_some());
+        assert_eq!(requests[2], expected);
+        server.abort();
     }
 
     #[tokio::test]

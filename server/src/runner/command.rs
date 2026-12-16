@@ -1420,6 +1420,32 @@ pub struct VendorKey(pub(super) PathBuf);
 
 const CODEX_VENDOR_ENV: &str = "GENMUBOT_CODEX_VENDOR_KEY";
 
+/// Keep vendor runs independent of the machine's CLI subscription and cloud profile.
+pub(super) fn claude_vendor_profile(command: &mut Command, vendor: &Vendor, profile: &Path) {
+    for key in [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "ANTHROPIC_PROFILE",
+        "ANTHROPIC_FEDERATION_RULE_ID",
+        "ANTHROPIC_ORGANIZATION_ID",
+        "ANTHROPIC_IDENTITY_TOKEN_FILE",
+        "ANTHROPIC_CUSTOM_HEADERS",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+    ] {
+        command.env_remove(key);
+    }
+    command
+        .env("CLAUDE_CONFIG_DIR", profile)
+        .env("ANTHROPIC_CONFIG_DIR", profile.join("anthropic"))
+        .env(
+            "ANTHROPIC_BASE_URL",
+            crate::api_bridge::anthropic_root(&vendor.base_url),
+        );
+}
+
 #[cfg(any(windows, test))]
 pub(super) fn windows_claude_vendor_environment(
     command: &mut Command,
@@ -1435,32 +1461,15 @@ pub(super) fn windows_claude_vendor_environment(
         .ok_or("Lease path has no data directory")?;
     let profile = data.join("vendor-claude").join(&vendor.id);
     std::fs::create_dir_all(&profile).map_err(|_| "Cannot create the vendor's Claude profile")?;
-    for key in [
-        "ANTHROPIC_AUTH_TOKEN",
-        "CLAUDE_CODE_OAUTH_TOKEN",
-        "ANTHROPIC_PROFILE",
-        "ANTHROPIC_FEDERATION_RULE_ID",
-        "ANTHROPIC_ORGANIZATION_ID",
-        "ANTHROPIC_IDENTITY_TOKEN_FILE",
-        "ANTHROPIC_CUSTOM_HEADERS",
-        "CLAUDE_CODE_USE_BEDROCK",
-        "CLAUDE_CODE_USE_VERTEX",
-        "CLAUDE_CODE_USE_FOUNDRY",
-    ] {
-        command.env_remove(key);
-    }
-    command
-        .env("CLAUDE_CONFIG_DIR", &profile)
-        .env("ANTHROPIC_CONFIG_DIR", profile.join("anthropic"))
-        .env("ANTHROPIC_BASE_URL", &vendor.base_url)
-        .env(
-            "ANTHROPIC_API_KEY",
-            if vendor.key.is_empty() {
-                "none"
-            } else {
-                &vendor.key
-            },
-        );
+    claude_vendor_profile(command, vendor, &profile);
+    command.env(
+        "ANTHROPIC_API_KEY",
+        if vendor.key.is_empty() {
+            "none"
+        } else {
+            &vendor.key
+        },
+    );
     Ok(())
 }
 
@@ -1585,7 +1594,7 @@ pub(super) fn codex_vendor_values(vendor: &Vendor, key: &Path, windows: bool) ->
         format!(
             "model_providers.{id}={{name={},base_url={},wire_api=\"responses\",requires_openai_auth=false,supports_websockets=false,{auth}}}",
             json!(vendor.name),
-            json!(vendor.base_url),
+            json!(crate::api_bridge::openai_base_url(&vendor.base_url)),
         ),
     ];
     if windows {
@@ -1999,7 +2008,7 @@ mod command_properties {
             )));
             prop_assert!(claude_envs.contains(&(
                 OsStr::new("ANTHROPIC_BASE_URL"),
-                Some(OsStr::new(&vendor.base_url)),
+                Some(OsStr::new("https://api.example.com")),
             )));
         }
     }

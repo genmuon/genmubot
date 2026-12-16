@@ -1507,6 +1507,52 @@ async fn openai_block_indices_do_not_collide_when_content_precedes_reasoning_and
 }
 
 #[tokio::test]
+async fn transient_rate_limit_replays_only_the_rejected_request() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    let app = Router::new().route(
+        "/",
+        post(move |Json(body): Json<Value>| {
+            let seen = seen.clone();
+            async move {
+                let mut seen = seen.lock().unwrap();
+                seen.push(body);
+                if seen.len() == 1 {
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [("retry-after", "0")],
+                        Json(json!({"error":{"code":"rate_limit_exceeded"}})),
+                    )
+                        .into_response()
+                } else {
+                    ([("content-type", "text/event-stream")], "data: [DONE]\n\n").into_response()
+                }
+            }
+        }),
+    );
+    let (url, server) = spawn_mock_server(app).await;
+    let client = crate::http_client::no_proxy_no_redirect();
+    let mut call = ModelCall::start();
+    let body = json!({"model":"test", "messages":[{"role":"user","content":"one"}]});
+    let result = send_sse(
+        "k",
+        &mut (),
+        &mut call,
+        |_| (client.post(&url).json(&body), ()),
+        |_, _, _| panic!("rate limits do not change model options"),
+    )
+    .await;
+    assert!(result
+        .map_err(CallError::into_message)
+        .unwrap()
+        .status()
+        .is_success());
+    assert_eq!(*requests.lock().unwrap(), vec![body.clone(), body]);
+    assert_eq!(call.metrics(None)["retries"], 1);
+    server.abort();
+}
+
+#[tokio::test]
 async fn sse_retries_only_non_context_400s_and_scrubs_final_errors() {
     let app = Router::new()
         .route(
@@ -1721,10 +1767,22 @@ async fn openai_400_retry_falls_back_independently_for_reasoning_effort_then_str
     };
     let client = crate::http_client::no_proxy_no_redirect();
     let mut out = Vec::new();
-    execute_run(&config, ws.path(), "Hi", "k", None, client, &mut out)
+    let dir = ws.path().join(".genmubot/attachments");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("spec.pdf"), b"%PDF-1.7\npdfbytes").unwrap();
+    let prompt = format!(
+        "Check attachments\n\n{}\n{}",
+        crate::bridge_extras::ATTACHMENT_MARKER,
+        json!([{"filename":"spec.pdf", "path":".genmubot/attachments/spec.pdf"}])
+    );
+    execute_run(&config, ws.path(), &prompt, "k", None, client, &mut out)
         .await
         .unwrap();
-    assert_eq!(requests.lock().unwrap().len(), 3);
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests
+        .iter()
+        .all(|r| r["messages"].to_string().contains("data:application/pdf")));
     server_handle.abort();
 }
 

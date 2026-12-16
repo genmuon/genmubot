@@ -2536,12 +2536,24 @@ fn claim_and_plan_turn(
             access = runner::Access::ReadOnly;
         }
     }
-    let mut choice = bot_workbench::thread_choice(
-        a,
-        &c,
-        bot,
-        &bot_workbench::thread_of(&c, id).unwrap_or_default(),
-    );
+    let thread = bot_workbench::thread_of(&c, id).unwrap_or_default();
+    let mut choice = bot_workbench::thread_choice(a, &c, bot, &thread);
+    if meta.provider == "gemini"
+        && choice.vendor.is_none()
+        && !shared
+        && !company
+        && selected.is_none()
+    {
+        match providers::restore_gemini_source(a, &c, bot) {
+            Ok(true) => choice = bot_workbench::thread_choice(a, &c, bot, &thread),
+            Ok(false) => {}
+            Err(error) => {
+                drop(c);
+                pause_for_storage_failure(a, &error);
+                return None;
+            }
+        }
+    }
     if company && computer.is_some() {
         access = access.min(runner::Access::Workspace);
     }
@@ -2586,7 +2598,6 @@ fn claim_and_plan_turn(
         && runner::machine_provider(&meta.provider);
     // The company catalogue still governs members' personal Bots on their execution nodes.
     let resolved = if company {
-        let thread = bot_workbench::thread_of(&c, id).unwrap_or_default();
         Some(
             a.hooks
                 .policy()
@@ -2613,12 +2624,8 @@ fn claim_and_plan_turn(
                 }
                 // Machine subscriptions and remote API vendors choose defaults on the node.
                 (Some(_), _) => None,
-                (None, Some(vendor)) if meta.provider == "gemini" => {
-                    providers::initial_vendor_model(&c, vendor)
-                }
-                (None, vendor) => {
-                    providers::preferred(&c, vendor.as_deref().unwrap_or(&meta.provider))
-                }
+                (None, Some(vendor)) => providers::initial_vendor_model(&c, vendor),
+                (None, None) => providers::preferred(&c, &meta.provider),
             };
         }
         // Only this computer's CLIs say here what they list.
@@ -3342,9 +3349,9 @@ async fn run_turn_engine_loop(
             .map_or_else(|| provider.to_owned(), |was| was.provider.clone());
         let uses_cli = target.vendor.as_ref().is_none_or(|v| {
             target.provider != "gemini"
-                && !runner::should_use_native_api_bridge_for_vendor(
+                && !runner::use_api_bridge(
                     &target.provider,
-                    Some(&v.id),
+                    Some(v),
                     runner::cli_installed(a, &target.provider),
                 )
         });

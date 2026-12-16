@@ -2407,7 +2407,24 @@ fn a_relay_gets_its_own_model_for_every_model_claude_code_may_ask_for_on_its_own
     // With its key, each vendor runs in a profile of its own: usage tells them apart by it.
     let key = VendorKey(PathBuf::from("/data/leases/lease.key"));
     let mut command = Command::new("unused-fixture-command");
+    command
+        .env("ANTHROPIC_CUSTOM_HEADERS", "old-connection")
+        .env("CLAUDE_CODE_OAUTH_TOKEN", "other-account")
+        .env("CLAUDE_CODE_USE_VERTEX", "1");
     claude_vendor_environment(&mut command, &launch, Some(&key));
+    for name in [
+        "ANTHROPIC_CUSTOM_HEADERS",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_USE_VERTEX",
+    ] {
+        assert!(
+            command
+                .as_std()
+                .get_envs()
+                .any(|(key, value)| key == name && value.is_none()),
+            "{name}"
+        );
+    }
     let profile = command
         .as_std()
         .get_envs()
@@ -2833,6 +2850,37 @@ fn loopback_ports_are_the_apis_local_listeners() {
     ]
     .map(String::from);
     assert_eq!(loopback_ports(&origins), [4317, 49171, 4318]);
+}
+
+#[test]
+fn explicit_api_endpoints_keep_their_protocol_with_an_installed_cli() {
+    let mut vendor = Vendor {
+        company: false,
+        id: "custom".into(),
+        name: "Custom".into(),
+        base_url: String::new(),
+        key: "fixture-key".into(),
+        version: 1,
+    };
+    for (engine, suffix, direct) in [
+        ("codex", "/v1/chat/completions", true),
+        ("codex", "/relay/chat/completions/", true),
+        ("codex", "/v1/responses", false),
+        ("codex", "/v1", false),
+        ("claude", "/relay/v1/messages/", true),
+        ("claude", "/v1", true),
+        ("claude", "/anthropic", false),
+        ("claude", "", false),
+    ] {
+        vendor.base_url = format!("https://models.example{suffix}");
+        assert_eq!(
+            use_api_bridge(engine, Some(&vendor), true),
+            direct,
+            "{engine} {suffix}"
+        );
+        assert!(use_api_bridge(engine, Some(&vendor), false));
+        assert!(!use_api_bridge(engine, None, true));
+    }
 }
 
 #[test]

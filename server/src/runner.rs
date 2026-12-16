@@ -102,6 +102,16 @@ pub fn should_use_native_api_bridge_for_vendor(
         || (provider == "opencode" && id == crate::providers::OPENCODE_CONSOLE)
 }
 
+/// A complete endpoint names the wire protocol. Installing a CLI must not
+/// turn Chat Completions into Responses or add a second Messages auth header.
+pub(crate) fn use_api_bridge(provider: &str, vendor: Option<&Vendor>, cli_installed: bool) -> bool {
+    let Some(vendor) = vendor else { return false };
+    let base = vendor.base_url.trim_end_matches('/');
+    (provider == "codex" && base.ends_with("/chat/completions"))
+        || (provider == "claude" && (base.ends_with("/v1/messages") || base.ends_with("/v1")))
+        || should_use_native_api_bridge_for_vendor(provider, Some(&vendor.id), cli_installed)
+}
+
 pub fn project_tools_unavailable(provider: &str, managed: bool) -> bool {
     !managed && provider == "antigravity" && enabled(provider)
 }
@@ -645,11 +655,7 @@ fn claude_vendor_environment(
                 None
             }
             .unwrap_or_else(|| claude_local_vendor_dir(vendor, key));
-            command
-                .env("CLAUDE_CONFIG_DIR", profile)
-                .env("ANTHROPIC_BASE_URL", &vendor.base_url)
-                .env_remove("ANTHROPIC_API_KEY")
-                .env_remove("ANTHROPIC_AUTH_TOKEN");
+            claude_vendor_profile(command, vendor, &profile);
         }
         // With a key Claude Code caches for 5 minutes, so a reply after a short break rewrites the
         // whole conversation. A signed-in CLI already gets 1 hour; give Anthropic's API the same.
@@ -795,9 +801,9 @@ pub async fn run_warm_codex(
     stop: watch::Receiver<bool>,
     tx: mpsc::Sender<(String, Value)>,
 ) -> Result<(), String> {
-    if should_use_native_api_bridge_for_vendor(
+    if use_api_bridge(
         launch.provider,
-        launch.vendor.map(|v| v.id.as_str()),
+        launch.vendor,
         crate::readiness::installed(launch.app, "codex"),
     ) {
         return run(launch, stop, tx).await;
@@ -1473,11 +1479,7 @@ pub async fn run(
         "opencode" => crate::readiness::installed(launch.app, "opencode"),
         _ => false,
     };
-    let use_api_bridge = should_use_native_api_bridge_for_vendor(
-        provider,
-        launch.vendor.map(|v| v.id.as_str()),
-        cli_installed,
-    );
+    let use_api_bridge = use_api_bridge(provider, launch.vendor, cli_installed);
     let (binary, mut args) = if use_api_bridge {
         (
             match provider {

@@ -268,7 +268,7 @@ pub async fn machine_subscription(a: &App, provider: &str) -> MachineSubscriptio
         (signed_in && store.is_some(), store)
     } else if provider == "antigravity" {
         (
-            !antigravity_listing(machine_command(a, "agy"))
+            !list_cli_models(machine_command(a, "agy"), 15, parse_antigravity)
                 .await
                 .is_empty(),
             None,
@@ -696,11 +696,7 @@ pub(super) fn parse_cursor(text: &str) -> Vec<Value> {
     with_default(listed.collect())
 }
 pub(super) async fn cursor_models(a: &crate::App) -> Vec<Value> {
-    let listing = cli(a, "agent").arg("models").output();
-    match timeout(Duration::from_secs(15), listing).await {
-        Ok(Ok(output)) => parse_cursor(&String::from_utf8_lossy(&output.stdout)),
-        _ => Vec::new(),
-    }
+    list_cli_models(cli(a, "agent"), 15, parse_cursor).await
 }
 /// `agy models` lists the available models (`id<TAB>name`), each once per effort
 /// (`gemini-4-neon-high<TAB>Gemini 4 Neon (High)`). Those become one model with its efforts, which
@@ -753,20 +749,21 @@ pub async fn antigravity_models(a: &crate::App) -> Vec<Value> {
     } else {
         cli(a, "agy")
     };
-    antigravity_listing(command).await
+    list_cli_models(command, 15, parse_antigravity).await
 }
-async fn antigravity_listing(mut command: Command) -> Vec<Value> {
+
+/// A CLI can print a partial list before it fails. Never advertise those models.
+async fn list_cli_models(
+    mut command: Command,
+    seconds: u64,
+    parse: fn(&str) -> Vec<Value>,
+) -> Vec<Value> {
     let listing = command.arg("models").output();
-    match timeout(Duration::from_secs(15), listing).await {
-        Ok(Ok(output)) => antigravity_model_output(output.status.success(), &output.stdout),
+    match timeout(Duration::from_secs(seconds), listing).await {
+        Ok(Ok(output)) if output.status.success() => {
+            parse(&String::from_utf8_lossy(&output.stdout))
+        }
         _ => Vec::new(),
-    }
-}
-fn antigravity_model_output(success: bool, stdout: &[u8]) -> Vec<Value> {
-    if success {
-        parse_antigravity(&String::from_utf8_lossy(stdout))
-    } else {
-        Vec::new()
     }
 }
 /// One `provider/model` a line; the free ones need no sign-in.
@@ -820,11 +817,7 @@ pub(super) fn private_free_model<'a>(
 }
 #[cfg(not(windows))]
 pub(super) async fn opencode_models(a: &crate::App) -> Vec<Value> {
-    let listing = cli(a, "opencode").arg("models").output();
-    match timeout(Duration::from_secs(20), listing).await {
-        Ok(Ok(output)) => parse_opencode(&String::from_utf8_lossy(&output.stdout)),
-        _ => Vec::new(),
-    }
+    list_cli_models(cli(a, "opencode"), 20, parse_opencode).await
 }
 #[cfg(windows)]
 pub async fn windows_opencode_ready(a: &App, executable: &std::path::Path) -> bool {
@@ -1232,12 +1225,29 @@ mod login_confirmation_tests {
     }
 
     #[test]
-    fn antigravity_models_from_a_failed_or_empty_probe_are_not_login_evidence() {
-        let verified = b"test-model\tTest Model\n";
-        let result = antigravity_model_output(true, verified);
-        assert_eq!(result[1]["id"], "test-model");
-        assert!(antigravity_model_output(false, verified).is_empty());
-        assert!(antigravity_model_output(true, b"").is_empty());
-        assert!(antigravity_model_output(true, b"test-model\t \n").is_empty());
+    fn empty_antigravity_model_lists_are_not_login_evidence() {
+        assert_eq!(
+            parse_antigravity("test-model\tTest Model\n")[1]["id"],
+            "test-model"
+        );
+        assert!(parse_antigravity("").is_empty());
+        assert!(parse_antigravity("test-model\t \n").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cli_model_lists_require_a_successful_exit_even_with_valid_output() {
+        for (parse, line) in [
+            (parse_cursor as fn(&str) -> Vec<Value>, "sample - Sample"),
+            (parse_opencode, "opencode/sample"),
+            (parse_antigravity, "sample\tSample"),
+        ] {
+            for status in ["0", "1"] {
+                let mut command = Command::new("/bin/sh");
+                command.args(["-c", r#"echo "$1"; exit "$2""#, "fixture", line, status]);
+                let models = list_cli_models(command, 5, parse).await;
+                assert_eq!(models.is_empty(), status != "0", "{line}");
+            }
+        }
     }
 }

@@ -511,11 +511,7 @@ pub fn node_launch(
         })
         .ok_or("该节点尚未配置这个供应商的 API Key")?;
     let vendor = saved.vendor;
-    let preferred = if engine == "gemini" {
-        preferred_vendor_model(&vendor.models, Some(&json!(saved.choices)), true)
-    } else {
-        saved.choices.preferred
-    };
+    let preferred = preferred_vendor_model(&vendor.models, Some(&json!(saved.choices)), true);
     Ok((
         runner::Vendor {
             id: vendor.id,
@@ -530,7 +526,7 @@ pub fn node_launch(
 }
 
 #[test]
-fn gemini_node_defaults_stay_with_the_selected_source() {
+fn api_node_defaults_stay_with_the_selected_source() {
     let (a, _dir) = crate::tests::with_bot();
     let target = RemoteTarget::new(
         uuid::Uuid::nil(),
@@ -561,6 +557,19 @@ fn gemini_node_defaults_stay_with_the_selected_source() {
     assert_eq!(preferred.as_deref(), Some("gemini-second"));
     assert!(node_launch(&a, &target, VERTEX, "gemini").is_err());
     assert!(node_launch(&a, &target, GOOGLE, "opencode").is_err());
+    for preset in PRESETS.iter().filter(|p| !is_local_vendor(p.id)) {
+        a.node_providers
+            .update(&slot(&target, preset.id), |entry| {
+                entry.fields.insert("vendor".into(), json!({
+                "vendor":{"id":preset.id,"name":preset.name,"engine":preset.engine,
+                "base_url":preset.regions[0].0,"api_key":"fixture-key","models":[{"id":"current"}]},
+                "choices":{"preferred":"retired"}
+            }).to_string());
+            })
+            .unwrap();
+        let (_, model) = node_launch(&a, &target, preset.id, preset.engine).unwrap();
+        assert_eq!(model.as_deref(), Some("current"), "{}", preset.id);
+    }
 }
 
 #[test]

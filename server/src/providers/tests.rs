@@ -385,6 +385,45 @@ fn company_policy_accepts_custom_identifiers_without_enabling_local_vendors_or_c
 }
 
 #[tokio::test]
+async fn custom_model_discovery_matches_the_generation_url_and_uses_one_key_header() {
+    for (engine, suffix, path) in [
+        ("codex", "", "/v1/models"),
+        ("codex", "/v1", "/v1/models"),
+        ("codex", "/relay/chat/completions", "/relay/models"),
+        ("claude", "", "/v1/models?limit=1000"),
+        ("claude", "/v1", "/v1/models?limit=1000"),
+        (
+            "claude",
+            "/relay/v1/messages",
+            "/relay/v1/models?limit=1000",
+        ),
+    ] {
+        let (url, served) = vendor_stub(r#"{"data":[{"id":"chat"}]}"#).await;
+        probe_custom(engine, &format!("{url}{suffix}"), "fixture-key")
+            .await
+            .unwrap();
+        let request = served.await.unwrap().to_ascii_lowercase();
+        assert!(
+            request.starts_with(&format!("get {path} ")),
+            "{engine} {suffix}: {}",
+            request.lines().next().unwrap()
+        );
+        assert_eq!(
+            request.matches("fixture-key").count(),
+            1,
+            "{engine} {suffix}"
+        );
+        assert_eq!(request.contains("anthropic-version:"), engine == "claude");
+        let expected = if engine == "claude" {
+            "x-api-key: fixture-key"
+        } else {
+            "authorization: bearer fixture-key"
+        };
+        assert!(request.contains(expected), "{engine} {suffix}");
+    }
+}
+
+#[tokio::test]
 async fn a_vendor_is_tried_on_save_and_its_key_never_comes_back() {
     let (a, _dir) = crate::tests::with_bot();
     let (url, served) = vendor_stub(
@@ -397,7 +436,8 @@ async fn a_vendor_is_tried_on_save_and_its_key_never_comes_back() {
         .0;
     let seen = served.await.unwrap().to_lowercase();
     assert!(seen.starts_with("get /v1/models?limit=1000 "));
-    assert!(seen.contains("authorization: bearer sk-never-shown"));
+    assert!(seen.contains("x-api-key: sk-never-shown"));
+    assert_eq!(seen.matches("sk-never-shown").count(), 1);
     assert_eq!(saved["name"], "Router");
     assert_eq!(saved["base_url"], url);
     assert_eq!(saved["models"][0]["id"], "org/model-1");
@@ -651,6 +691,55 @@ fn a_saved_vendor_filter_cannot_give_an_unrelated_model_a_slider() {
         let row = vendor_models(id, engine, &[json!({"id":model})], Some(&chosen), false);
         assert_eq!(row["models"][0]["efforts"], json!([]));
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn every_api_preset_supplies_a_model_without_a_cli_default() {
+    let mut missing = Vec::new();
+    for preset in PRESETS {
+        let (a, _workspace) = crate::tests::with_bot();
+        {
+            let c = a.db();
+            c.execute("UPDATE bots SET provider=?1 WHERE id='b'", [preset.engine])
+                .unwrap();
+            c.execute(
+                "INSERT INTO bot_metadata(bot_id,vendor) VALUES('b',?1)",
+                [preset.id],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO model_vendors(id,name,engine,base_url,models) VALUES(?1,?2,?3,?4,?5)",
+                params![
+                    preset.id,
+                    preset.name,
+                    preset.engine,
+                    preset.regions[0].0,
+                    json!([{"id":"hidden"},{"id":"available"}]).to_string()
+                ],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO provider_choices(id,hidden) VALUES(?1,'[\"hidden\"]')",
+                [preset.id],
+            )
+            .unwrap();
+        }
+        if !is_key_optional_vendor(preset.id) {
+            a.connectors
+                .store
+                .update(&format!("vendor:{}", preset.id), |entry| {
+                    entry.fields.insert("api_key".into(), "fixture-key".into());
+                })
+                .unwrap();
+        }
+        let (running, _) = crate::tests::worker_launch_events(&a, "", "use-default").await;
+        assert_eq!(running["vendor"], preset.id);
+        if running["model"] != "available" {
+            missing.push(preset.id);
+        }
+    }
+    assert!(missing.is_empty(), "missing model for {missing:?}");
 }
 
 #[tokio::test]

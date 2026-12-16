@@ -1020,6 +1020,34 @@ async fn gemini_keeps_the_selected_api_source_and_resolves_a_tab_without_a_model
     let (running, _) = worker_launch_events(&a, "tab", "default").await;
     assert_eq!(running["vendor"], "google");
     assert_eq!(running["model"], "gemini-chat");
+
+    // A previous version cleared both fields even after the same key was saved again.
+    a.db()
+        .execute(
+            "UPDATE bot_metadata SET vendor=NULL,model=NULL WHERE bot_id='b'",
+            [],
+        )
+        .unwrap();
+    a.db().execute("INSERT INTO model_vendors(id,name,engine,base_url,models) VALUES('vertex','Vertex','gemini','https://aiplatform.googleapis.com','[]')", []).unwrap();
+    let (running, failed) = worker_launch_events(&a, "", "ambiguous").await;
+    assert!(running["vendor"].is_null());
+    assert_eq!(failed["message"], providers::GEMINI_SOURCE_REQUIRED);
+    a.db()
+        .execute("DELETE FROM model_vendors WHERE id='vertex'", [])
+        .unwrap();
+    let (running, failed) = worker_launch_events(&a, "", "restore").await;
+    assert_eq!(running["vendor"], "google");
+    assert_eq!(running["model"], "gemini-chat");
+    assert!(
+        failed
+            .to_string()
+            .contains("Engines never start in unit tests"),
+        "{failed}"
+    );
+    assert_eq!(
+        bot_config::model_choice(&a.db(), "b").vendor.as_deref(),
+        Some("google")
+    );
 }
 
 #[tokio::test]
@@ -1050,7 +1078,7 @@ async fn gemini_is_not_a_standalone_cli() {
 
 #[cfg(unix)]
 // Exercise the worker's model and engine selection. The runner never starts a real CLI in tests.
-async fn worker_launch_events(a: &App, thread: &str, request: &str) -> (Value, Value) {
+pub(crate) async fn worker_launch_events(a: &App, thread: &str, request: &str) -> (Value, Value) {
     let id = {
         let c = a.db.lock().unwrap();
         let message =

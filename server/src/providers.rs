@@ -1705,7 +1705,38 @@ pub fn cat_vendor_candidates(a: &App, c: &Connection) -> Vec<(String, String, Op
     out
 }
 
-/// Native Gemini has no CLI to supply a default. Resolve only within the selected vendor.
+/// Old clients could leave an API-only Bot with just its engine. Reattach a
+/// single personal preset, never replace an explicit selection or choose between accounts.
+pub(crate) fn restore_gemini_source(a: &App, c: &Connection, bot: &str) -> rusqlite::Result<bool> {
+    if a.hooks.policy().in_team(a) || crate::market::traded(c, bot).is_some() {
+        return Ok(false);
+    }
+    let Some(id) = c
+        .query_row(
+            "SELECT id FROM model_vendors WHERE engine='gemini'
+         GROUP BY engine HAVING count(*)=1 AND error IS NULL",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    if !matches!(id.as_str(), GOOGLE | VERTEX)
+        || team_vendor(a, &id)
+        || stored_key(a, &id).is_none()
+        || initial_vendor_model(c, &id).is_none()
+    {
+        return Ok(false);
+    }
+    Ok(c.execute(
+        "UPDATE bot_metadata SET vendor=?2 WHERE bot_id=?1 AND vendor IS NULL
+         AND EXISTS (SELECT 1 FROM bots WHERE id=?1 AND provider='gemini')",
+        params![bot, id],
+    )? == 1)
+}
+
+/// An API run cannot use a CLI's default. Resolve only within the selected vendor.
 pub(crate) fn initial_vendor_model(c: &Connection, id: &str) -> Option<String> {
     let raw: String = c
         .query_row("SELECT models FROM model_vendors WHERE id=?1", [id], |r| {

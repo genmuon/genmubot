@@ -316,32 +316,50 @@ impl Config {
     }
 }
 
-/// Build the Anthropic Messages endpoint URL without duplicating `/v1`.
-pub fn anthropic_messages_url(base_url: &str) -> String {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    if trimmed.ends_with("/v1/messages") {
-        trimmed.to_owned()
-    } else if trimmed.ends_with("/v1") {
-        format!("{trimmed}/messages")
+/// Claude Code adds /v1 itself. Use the same root for discovery and Messages.
+pub(crate) fn anthropic_root(base_url: &str) -> &str {
+    let base = base_url.trim().trim_end_matches('/');
+    base.strip_suffix("/v1/messages")
+        .or_else(|| base.strip_suffix("/v1"))
+        .filter(|root| !root.ends_with('/'))
+        .unwrap_or(base)
+}
+
+pub(crate) fn anthropic_headers(
+    request: reqwest::RequestBuilder,
+    api_key: &str,
+) -> reqwest::RequestBuilder {
+    let request = request.header("anthropic-version", ANTHROPIC_VERSION);
+    if api_key.is_empty() {
+        request
     } else {
-        format!("{trimmed}/v1/messages")
+        request.header("x-api-key", api_key)
     }
 }
 
-/// Build the OpenAI Chat Completions endpoint URL without duplicating `/v1` or `/chat/completions`.
-pub fn openai_chat_url(base_url: &str) -> String {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    if trimmed.ends_with("/chat/completions") {
-        return trimmed.to_owned();
+pub fn anthropic_messages_url(base_url: &str) -> String {
+    format!("{}/v1/messages", anthropic_root(base_url))
+}
+
+/// Codex, model discovery and Chat Completions share the API prefix.
+pub(crate) fn openai_base_url(base_url: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    if let Some(prefix) = base
+        .strip_suffix("/chat/completions")
+        .or_else(|| base.strip_suffix("/responses"))
+        .filter(|root| !root.ends_with('/'))
+    {
+        return prefix.to_owned();
     }
-    let root_only = reqwest::Url::parse(trimmed)
-        .map(|url| url.path().trim_matches('/').is_empty())
-        .unwrap_or(false);
-    if root_only {
-        format!("{trimmed}/v1/chat/completions")
+    if reqwest::Url::parse(base).is_ok_and(|url| url.path().trim_matches('/').is_empty()) {
+        format!("{base}/v1")
     } else {
-        format!("{trimmed}/chat/completions")
+        base.to_owned()
     }
+}
+
+pub fn openai_chat_url(base_url: &str) -> String {
+    format!("{}/chat/completions", openai_base_url(base_url))
 }
 
 /// Resolve a tool path relative to `workspace`, enforcing canonical confinement when `access != Full`.
@@ -1410,25 +1428,6 @@ fn scrub_text_with_secrets(raw: &str, api_key: &str, extra_secrets: &[String]) -
 pub fn scrub_text(raw: &str, api_key: &str) -> String {
     let extra = crate::bridge_extras::web_search_secret_values();
     scrub_text_with_secrets(raw, api_key, &extra)
-}
-
-// A 429 alone does not distinguish a spend cap from a burst. Pass only a
-// known category to the client, without the project or account details.
-fn limit_reason(body: &str) -> Option<&'static str> {
-    let parsed = serde_json::from_str::<Value>(body).ok()?;
-    let error = &parsed["error"];
-    ["code", "type"]
-        .into_iter()
-        .find_map(|field| match error[field].as_str()? {
-            "insufficient_quota"
-            | "credit_balance_exhausted"
-            | "organization_spend_limit_exceeded"
-            | "project_spend_limit_exceeded"
-            | "api_key_spend_limit_exceeded"
-            | "organization_usage_limit_exceeded" => Some("insufficient_quota"),
-            "rate_limit_exceeded" | "rate_limit_error" => Some("rate_limit_exceeded"),
-            _ => None,
-        })
 }
 
 fn extract_error_message(body: &str, api_key: &str) -> String {
@@ -2642,6 +2641,10 @@ async fn send_sse<Compat, Meta>(
             return Ok(response);
         }
 
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .cloned();
         let bytes = read_response_capped(response, MAX_HTTP_ERROR_BODY_BYTES)
             .await
             .unwrap_or_default();
@@ -2657,7 +2660,10 @@ async fn send_sse<Compat, Meta>(
             }
         }
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            if let Some(reason) = limit_reason(&text) {
+            if call.retry_rate_limit(retry_after.as_ref(), &text).await {
+                continue;
+            }
+            if let Some(reason) = progress::limit_reason(&text) {
                 return Err(CallError::Other(format!("API Error: 429 {reason}")));
             }
         }
@@ -2699,15 +2705,10 @@ async fn call_anthropic<W: AsyncWrite + Unpin>(
                 config.effort.as_deref(),
                 *compat,
             );
-            let mut req = client
-                .post(&url)
-                .header("anthropic-version", ANTHROPIC_VERSION)
-                .header("content-type", "application/json")
-                .json(&body);
-            if !api_key.is_empty() {
-                req = req.header("x-api-key", api_key);
-            }
-            (req, meta)
+            (
+                anthropic_headers(client.post(&url), api_key).json(&body),
+                meta,
+            )
         },
         |compat, meta, text| {
             let want_thinking = compat.thinking && config.effort.is_some();
@@ -3090,8 +3091,19 @@ async fn call_openai<W: AsyncWrite + Unpin>(
             }
             (req, had_pdf)
         },
-        |compat, had_pdf, _| {
-            if had_pdf && compat.pdf_documents {
+        |compat, had_pdf, error| {
+            let error = error.to_ascii_lowercase();
+            // A rejected option must not silently remove the user's attachment.
+            if compat.stream_options
+                && (error.contains("stream_options") || error.contains("include_usage"))
+            {
+                compat.stream_options = false;
+            } else if had_pdf
+                && compat.pdf_documents
+                && (error.contains("file part")
+                    || error.contains("file_data")
+                    || error.contains("pdf"))
+            {
                 compat.pdf_documents = false;
             } else if compat.reasoning_effort && config.effort.is_some() {
                 compat.reasoning_effort = false;
