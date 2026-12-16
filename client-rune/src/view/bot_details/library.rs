@@ -245,7 +245,7 @@ fn sent(s: &State, k: &Kit, bot: &str) -> El {
     }
     let has_entries = !rows.is_empty();
     let section = if has_entries {
-        section.child(super::super::divided(k, rows))
+        section.child(super::super::grouped(k, rows))
     } else {
         section
     };
@@ -381,7 +381,7 @@ fn folder(s: &State, k: &Kit, bot: &str) -> El {
     }
     let has_entries = !rows.is_empty();
     if has_entries {
-        inner = inner.child(super::super::divided(k, rows));
+        inner = inner.child(super::super::grouped(k, rows));
     }
     let inner = status(s, k, inner, resource, has_entries, "空目录");
     section.child(
@@ -487,7 +487,7 @@ fn space(s: &State, k: &Kit, bot: &str) -> Option<El> {
             )
         })
         .collect();
-    Some(super::super::divided(k, rows))
+    Some(super::super::grouped(k, rows))
 }
 
 pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {

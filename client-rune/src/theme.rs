@@ -1707,60 +1707,22 @@ pub(crate) fn overlay_opacity(tint: f32) -> f32 {
     0.86 + 0.10 * tint
 }
 
-/// The two compact desktop widget forms share the same surface.
-///
-/// Rune skips `.fill(...)` on elements carrying `.system_material(...)` whenever native materials
-/// are active (macOS), so in `flow` mode the system Liquid Glass sits on the outer shell while
-/// the inner container paints the theme's `sheet` tint (86%–96%, following `glass_tint` and
-/// `glass_colors`) and hairline border. In `solid` and `clay` modes — and on platforms without
-/// native glass — the shell paints directly with the theme's opaque face instead of an
-/// uncomposited `liquid::slot`.
+/// A detached status strip fills its native bounds, so there is no room for an outer
+/// shadow. On macOS the tint lives inside the material as Rune skips its own fill.
 pub(crate) fn island_surface(content: El, s: &crate::model::State, k: &Kit) -> El {
-    let key = "widget-compact";
     let radius = ISLAND / 2.0;
-    let outer = rune::col().key(key).radius(radius);
-    if s.glass_mode == "clay" {
-        let clay_shadow = parse("#45423f").expect("clay shadow");
-        return outer
-            .fill(rune::Color::WHITE)
-            .border(0.5, k.c.layer_03)
-            .shadow(10.0, 28.0, clay_shadow.alpha(0.07))
-            .shadow(2.0, 0.0, clay_shadow.alpha(0.06))
-            .child(content);
-    }
-    let shadow_far = rune::Shadow {
-        y: 6.0,
-        blur: 18.0,
-        color: rune::Color::BLACK.alpha(if k.dark { 0.45 } else { 0.16 }),
-        ..Default::default()
-    };
-    let shadow_near = rune::Shadow {
-        y: 1.0,
-        blur: 2.0,
-        color: rune::Color::BLACK.alpha(if k.dark { 0.28 } else { 0.08 }),
-        ..Default::default()
-    };
+    let outer = rune::col().key("widget-compact").clip_rounded(radius);
+    let face = sheet(s, k);
     if !native_glass(s) {
-        return outer
-            .fill(sheet(s, k))
-            .border(0.5, k.c.border_base)
-            .box_shadow(shadow_far)
-            .box_shadow(shadow_near)
-            .child(content);
+        return outer.fill(face).child(content);
     }
     let tint = (s.glass_tint / 100.0).clamp(0.0, 1.0);
-    let veil_alpha = overlay_opacity(tint);
-    let face = sheet(s, k).alpha(veil_alpha);
-    let veil = content
-        .key(format!("{key}-veil"))
-        .radius(radius)
-        .fill(face)
-        .border(0.5, k.c.border_base);
-    outer
-        .system_material(rune::SystemMaterial::Glass)
-        .box_shadow(shadow_far)
-        .box_shadow(shadow_near)
-        .child(veil)
+    outer.system_material(rune::SystemMaterial::Glass).child(
+        content
+            .key("widget-compact-veil")
+            .radius(radius)
+            .fill(face.alpha(overlay_opacity(tint))),
+    )
 }
 
 /// The dimmer separates a dialog from its parent in every look. Only Flow blurs it.

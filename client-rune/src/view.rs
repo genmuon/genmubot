@@ -1920,6 +1920,17 @@ pub(crate) fn divided(k: &Kit, rows: Vec<El>) -> El {
     list
 }
 
+/// A single card for a set of fields or records, with dividers only between rows.
+fn grouped(k: &Kit, rows: Vec<El>) -> El {
+    if rows.is_empty() {
+        return col();
+    }
+    crate::theme::card(k)
+        .px(10.0)
+        .py(4.0)
+        .child(divided(k, rows))
+}
+
 /// The same preferred content size drives inline sheets and independent desktop windows.
 fn sheet_rect(
     s: &State,

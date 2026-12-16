@@ -964,7 +964,8 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
     let from_header = *from_header;
     let desktop = from_header && detached(s, id);
     let dock = |list: super::menu::Menu| {
-        list.item_tx("widget-dock", tr("放回侧边栏"), windows::dock_current)
+        list.item_tx("widget-island", tr("灵动岛"), windows::show_island)
+            .item_tx("widget-dock", tr("放回侧边栏"), windows::dock_current)
     };
     if desktop {
         match id.as_str() {

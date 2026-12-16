@@ -3,6 +3,7 @@
 use super::*;
 use crate::view::badge::{Tone, badge};
 use crate::view::checkbox::Checkbox;
+use crate::view::reader;
 use crate::view::timeline::approvals::label as muted;
 use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike};
 use genmubot_client_core::i18n::t;
@@ -450,30 +451,6 @@ fn sheet(k: &Kit) -> El {
         .radius(crate::theme::radius::MD)
 }
 
-fn fact(k: &Kit, name: &str, value: String) -> Option<El> {
-    (!value.trim().is_empty()).then(|| {
-        row()
-            .w_full()
-            .min_h(28.0)
-            .gap(12.0)
-            .center_y()
-            .child(
-                muted(tr(name), k)
-                    .min_w(crate::theme::line(k, 56.0))
-                    .max_w(crate::theme::line(k, 108.0))
-                    .shrink(),
-            )
-            .child(
-                text(value)
-                    .font(font(k, 13.0, 400.0))
-                    .color(k.c.text_base)
-                    .wrap_anywhere()
-                    .grow(1.0)
-                    .min_w(0.0),
-            )
-    })
-}
-
 fn form_field(
     k: &Kit,
     key: &'static str,
@@ -523,11 +500,14 @@ fn detail_body(s: &State, k: &Kit, card: &Card, event: &Value) -> El {
     let time = format_event_time(event);
     let place = event["place"].as_str().unwrap_or("").to_owned();
     let organizer = event["organizer"].as_str().unwrap_or("").to_owned();
-    let facts = sheet(k)
-        .children(fact(k, "时间", time))
-        .children(fact(k, "地点", place))
-        .children(fact(k, "组织者", organizer));
-    body = body.child(facts);
+    let rows: Vec<_> = [("时间", time), ("地点", place), ("组织者", organizer)]
+        .into_iter()
+        .filter(|(_, value)| !value.trim().is_empty())
+        .map(|(label, value)| reader::fact(k, label, reader::value(k, value)))
+        .collect();
+    if !rows.is_empty() {
+        body = body.child(super::super::grouped(k, rows).key("calendar-facts"));
+    }
 
     let meeting_url = event["meeting_url"]
         .as_str()
@@ -671,7 +651,8 @@ fn create_body(s: &State, k: &Kit, form: &CreateForm) -> El {
                 .to_owned()
         });
     let has_target = target_calendar.is_some();
-    let mut body = col()
+    let mut body = crate::theme::card(k)
+        .padding(10.0)
         .key("calendar-create-body")
         .w_full()
         .gap(4.5)

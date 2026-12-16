@@ -903,7 +903,7 @@ pub(super) fn form(s: &State, k: &Kit) -> Option<Sheet> {
 
 /// A labelled field around a control of this form.
 fn field(k: &Kit, label: String, control: El) -> El {
-    super::super::field::field(k, label, false, control)
+    super::super::field::field(k, label, false, control).py(6.0)
 }
 
 fn publish_form(s: &State, form: &PublishDraft, k: &Kit) -> (El, Option<El>) {
@@ -913,35 +913,43 @@ fn publish_form(s: &State, form: &PublishDraft, k: &Kit) -> (El, Option<El>) {
         .w_full()
         .gap(5.5)
         .child(heading(tr("上架一个 Bot"), k))
-        .child(crate::theme::hairline(k))
-        .child(field(
-            k,
-            tr("选择 Bot"),
-            row()
-                .role("radiogroup")
-                .label(tr("选择 Bot"))
-                .w_full()
-                .gap(6.0)
-                .flex_wrap()
-                .children(own_bots(s).map(|bot| bot_chip(s, bot, &form.package.bot, off, k))),
-        ))
-        .child(crate::theme::hairline(k))
-        .child(field(
-            k,
-            tr("一句话介绍"),
-            crate::theme::well(
+        .child(
+            super::super::grouped(
                 k,
-                TextInput::new(&draft.summary)
-                    .label(tr("一句话介绍"))
-                    .width(None)
-                    .disabled(pending(s))
-                    .on_edit(|s: &mut State| &mut s.market.seller.summary)
-                    .plain()
-                    .build(k),
-                draft.summary.focused,
+                vec![
+                    field(
+                        k,
+                        tr("选择 Bot"),
+                        row()
+                            .role("radiogroup")
+                            .label(tr("选择 Bot"))
+                            .w_full()
+                            .gap(6.0)
+                            .flex_wrap()
+                            .children(
+                                own_bots(s).map(|bot| bot_chip(s, bot, &form.package.bot, off, k)),
+                            ),
+                    ),
+                    field(
+                        k,
+                        tr("一句话介绍"),
+                        crate::theme::well(
+                            k,
+                            TextInput::new(&draft.summary)
+                                .label(tr("一句话介绍"))
+                                .width(None)
+                                .disabled(pending(s))
+                                .on_edit(|s: &mut State| &mut s.market.seller.summary)
+                                .plain()
+                                .build(k),
+                            draft.summary.focused,
+                        )
+                        .key("market-seller-summary"),
+                    ),
+                ],
             )
-            .key("market-seller-summary"),
-        ))
+            .key("market-publish-fields"),
+        )
         .child(
             crate::theme::card(k)
                 .child(switch_row(
@@ -1309,9 +1317,9 @@ const SAMPLES: [&str; 4] = [
 fn profile_form(s: &State, form: &ProfileDraft, k: &Kit) -> (El, Option<El>) {
     let user = &s.market.account["account"];
     let name = str_at(user, "name");
-    let mut body = col()
+    let body = col()
         .w_full()
-        .gap(5.5)
+        .gap(8.0)
         .child(heading(tr("作者资料"), k))
         .child(
             crate::theme::card(k).child(
@@ -1334,25 +1342,30 @@ fn profile_form(s: &State, form: &ProfileDraft, k: &Kit) -> (El, Option<El>) {
                 .px(10.0),
             ),
         );
-    for (index, (_, label, _)) in SOCIALS.iter().enumerate() {
-        body = body.child(crate::theme::hairline(k)).child(field(
-            k,
-            (*label).to_owned(),
-            crate::theme::well(
+    let links = SOCIALS
+        .iter()
+        .enumerate()
+        .map(|(index, (_, label, _))| {
+            field(
                 k,
-                TextInput::new(&s.market.seller.links[index])
-                    .label(*label)
-                    .placeholder(tr(SAMPLES[index]))
-                    .width(None)
-                    .disabled(pending(s))
-                    .on_edit(move |s: &mut State| &mut s.market.seller.links[index])
-                    .plain()
-                    .build(k),
-                s.market.seller.links[index].focused,
+                (*label).to_owned(),
+                crate::theme::well(
+                    k,
+                    TextInput::new(&s.market.seller.links[index])
+                        .label(*label)
+                        .placeholder(tr(SAMPLES[index]))
+                        .width(None)
+                        .disabled(pending(s))
+                        .on_edit(move |s: &mut State| &mut s.market.seller.links[index])
+                        .plain()
+                        .build(k),
+                    s.market.seller.links[index].focused,
+                )
+                .key(format!("market-profile-link-{index}")),
             )
-            .key(format!("market-profile-link-{index}")),
-        ));
-    }
+        })
+        .collect();
+    let body = body.child(super::super::grouped(k, links).key("market-profile-links"));
     let links = s
         .market
         .seller

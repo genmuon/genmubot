@@ -47,3 +47,28 @@ pub(super) fn column(words: El) -> El {
 pub(super) fn bleed(words: El) -> El {
     col().w_full().px(SIDE).pt(TOP).pb(SIDE).child(words)
 }
+
+pub(super) fn fact(k: &Kit, label: &str, value: El) -> El {
+    row()
+        .w_full()
+        .min_h(32.0)
+        .py(5.0)
+        .gap(10.0)
+        .center_y()
+        .child(
+            text(tr(label))
+                .font(font(k, 12.0, 500.0))
+                .color(k.c.text_muted)
+                .w(crate::theme::line(k, 80.0))
+                .wrap_anywhere(),
+        )
+        .child(value.grow(1.0).min_w(0.0))
+}
+
+pub(super) fn value(k: &Kit, words: String) -> El {
+    text(words)
+        .font(font(k, 13.0, 400.0))
+        .color(k.c.text_base)
+        .wrap_anywhere()
+        .selectable(true)
+}

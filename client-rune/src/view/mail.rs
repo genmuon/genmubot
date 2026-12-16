@@ -437,6 +437,12 @@ pub(crate) fn take_rejected_letter(s: &mut State, island: String, draft: DraftDa
     open_card(s);
 }
 
+const COMPOSE_SIDE: f32 = 20.0;
+
+fn composing(s: &View<'_>) -> bool {
+    !s.docked && signed_in(s) && s.mail.writing && s.mail.compose().is_some()
+}
+
 pub(crate) fn card(state: &State, k: &Kit) -> El {
     let fallback = MailUi::default();
     let view = View::new(state, state.mail.card.clone(), false, &fallback);
@@ -449,6 +455,18 @@ pub(crate) fn card(state: &State, k: &Kit) -> El {
         super::reader::bleed(body.grow(1.0).min_h(0.0))
             .grow(1.0)
             .min_h(0.0)
+    } else if composing(&view) {
+        super::parts::bare_scrollbar(
+            k,
+            body.px(COMPOSE_SIDE)
+                .pt(10.0)
+                .pb(4.0)
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(rune::ScrollSpec {
+                    stick_bottom: false,
+                }),
+        )
     } else {
         super::parts::scrollbar(
             k,
@@ -638,7 +656,7 @@ fn text_link(
     label: String,
     disabled: bool,
     k: &Kit,
-    action: impl Fn(&mut State) + 'static,
+    action: impl Fn(&mut State, &mut rune::Tx) + 'static,
 ) -> El {
     let ink = k.c.text_accent;
     let link = super::link_capsule(k, key, &label, ink, None);
@@ -648,7 +666,7 @@ fn text_link(
             .hover(ink.alpha(0.07))
             .opacity(0.45)
     } else {
-        link.on_press(view.action(action))
+        link.on_press(view.tx(action))
     }
 }
 
@@ -883,23 +901,70 @@ fn head(s: &View<'_>, k: &Kit, id: &str) -> El {
     let name = island_name(s, id);
     let name = name.as_str();
     if !s.docked {
-        let bar = super::reader::bar("mail-widget-header")
-            .label(name.to_owned())
-            .child(super::reader::title(
+        let bar = super::reader::bar("mail-widget-header");
+        let bar = if composing(s) {
+            let address = s
+                .mail
+                .mailbox()
+                .and_then(|b| b.status.as_ref()?.address.as_deref())
+                .unwrap_or_default();
+            let title = tr("写邮件");
+            bar.px(COMPOSE_SIDE)
+                .gap(10.0)
+                .label(title.clone())
+                .child(
+                    text(title)
+                        .key("mail-card-title")
+                        .role("heading")
+                        .font(crate::theme::reading_title_font(s, k))
+                        .color(k.c.text_base)
+                        .min_w(crate::theme::line(k, 60.0))
+                        .shrink()
+                        .truncate(),
+                )
+                .child(
+                    row()
+                        .key("mail-from-account")
+                        .min_w(62.0)
+                        .shrink_by(4.0)
+                        .center_y()
+                        .gap(6.0)
+                        .px(9.0)
+                        .min_h(28.0)
+                        .fill(crate::theme::tint(k))
+                        .radius(crate::theme::radius::PILL)
+                        .help(address.to_owned())
+                        .child(logo(
+                            provider_of(address, s.mail.mailbox().is_some_and(Mailbox::pop)),
+                            k,
+                        ))
+                        .child(
+                            text(address.to_owned())
+                                .font(crate::theme::font(k, 12.0, 500.0))
+                                .color(k.c.text_accent)
+                                .max_lines(1)
+                                .min_w(0.0)
+                                .shrink(),
+                        ),
+                )
+                .child(el().grow(1.0))
+        } else {
+            bar.label(name.to_owned()).child(super::reader::title(
                 s,
                 k,
                 "mail-card-title",
                 name.to_owned(),
             ))
-            .child(tool(
-                s,
-                "mail-card-close",
-                "关闭面板",
-                &super::icons::X,
-                s.mail.busy,
-                k,
-                close_card,
-            ));
+        };
+        let bar = bar.child(tool(
+            s,
+            "mail-card-close",
+            "关闭面板",
+            &super::icons::X,
+            s.mail.busy,
+            k,
+            close_card,
+        ));
         return super::reader::head(k, bar);
     }
     let mut head = row()
@@ -1011,7 +1076,7 @@ fn panel_body(s: &View<'_>, k: &Kit) -> El {
         return body.child(super::parts::spinner(k, 16.0).key("mail-loading"));
     };
     if status.address.is_none() || b.relogin {
-        body = body.child(sign_in(s, k));
+        body = body.child(group(k).child(sign_in(s, k)));
         if b.relogin && s.mail.microsoft.is_none() {
             body = body.child(row().child(text_link(
                 s,
@@ -1019,12 +1084,12 @@ fn panel_body(s: &View<'_>, k: &Kit) -> El {
                 tr("取消"),
                 s.mail.busy,
                 k,
-                cancel_relogin,
+                |s, _| cancel_relogin(s),
             )));
         }
         return body;
     }
-    let writing = s.mail.writing && s.mail.compose().is_some() && !s.docked;
+    let writing = composing(s);
     if !writing && let Some(notice) = &s.mail.notice {
         body = body.child(
             super::notice::success(k, genmubot_client_core::i18n::t_server(notice))
@@ -1038,7 +1103,7 @@ fn panel_body(s: &View<'_>, k: &Kit) -> El {
     if s.docked {
         body.child(list(s, k))
     } else if writing {
-        body.child(compose(s, k))
+        compose(s, k, body)
     } else if b.letter.is_some() {
         body.child(letter(s, k))
     } else if s.mail.busy {
@@ -1072,14 +1137,14 @@ fn panel_body(s: &View<'_>, k: &Kit) -> El {
     }
 }
 
-/// `.mail-foot`: the letter's or the draft's actions, under a hairline, outside the scroll.
+/// Reading and composing both keep their actions outside the scroll viewport.
 fn foot(s: &View<'_>, k: &Kit) -> Option<El> {
     let b = s.mail.mailbox()?;
     if !signed_in(s) {
         return None;
     }
-    let tools = if s.mail.writing && s.mail.compose().is_some() {
-        compose_tools(s, k)
+    let tools = if composing(s) {
+        return Some(compose_tools(s, k).px(COMPOSE_SIDE).pt(8.0).pb(14.0));
     } else if b.letter.is_some() {
         letter_tools(s, k)
     } else {
@@ -1210,7 +1275,7 @@ fn sign_in(s: &View<'_>, k: &Kit) -> El {
             tr("更换"),
             blocked,
             k,
-            |s| {
+            |s, _| {
                 s.mail.login.provider.clear();
                 s.mail.login.clear_secret();
             },
@@ -1302,7 +1367,7 @@ fn sign_in(s: &View<'_>, k: &Kit) -> El {
             tr(p.help_label),
             false,
             k,
-            move |s| s.dispatch(Action::OpenUrl(help.clone())),
+            move |s, _| s.dispatch(Action::OpenUrl(help.clone())),
         )));
     }
     rows.push(secret);
@@ -1386,11 +1451,11 @@ fn sign_in(s: &View<'_>, k: &Kit) -> El {
     super::divided(k, rows).gap(3.5)
 }
 
-fn compose(s: &View<'_>, k: &Kit) -> El {
+fn compose(s: &View<'_>, k: &Kit, body: El) -> El {
     let d = s.mail.compose().unwrap();
     let id = s.mail.current.clone().unwrap();
     let blocked = s.mail.busy || !s.ready || s.mail.session.is_none();
-    let mut body = col().w_full().gap(8.0).key(format!("mail-compose-{id}"));
+    let mut body = body.gap(10.0).key(format!("mail-compose-{id}"));
     let account = s
         .mail
         .mailbox()
@@ -1399,58 +1464,77 @@ fn compose(s: &View<'_>, k: &Kit) -> El {
         .unwrap_or("");
     if d.account.as_deref() != Some(account) {
         let account = account.to_string();
-        body = body
-            .child(copy(
-                tr("这份草稿属于另一个邮箱账号。确认后才会使用当前账号发送。"),
-                k,
-            ))
-            .child(btn(
+        body = body.child(
+            group(k)
+                .child(copy(
+                    tr("这份草稿属于另一个邮箱账号。确认后才会使用当前账号发送。"),
+                    k,
+                ))
+                .child(btn(
+                    s,
+                    "mail-adopt-draft-account",
+                    "使用当前发件账号继续",
+                    blocked,
+                    k,
+                    move |s| {
+                        if let Some(d) = s.mail.compose_mut() {
+                            d.account = Some(account.clone());
+                            d.changed();
+                        }
+                    },
+                )),
+        );
+    }
+    let mut recipients = row().w_full().center_y().gap(8.0).child(
+        draft_input(s, k, &id, "to", "收件人", blocked)
+            .grow(1.0)
+            .min_w(0.0),
+    );
+    if !d.show_cc {
+        let cc = format!("mail-draft-cc-{id}");
+        recipients = recipients.child(
+            text_link(s, "mail-show-cc", tr("抄送"), blocked, k, move |s, tx| {
+                if let Some(d) = s.mail.compose_mut() {
+                    d.show_cc = true;
+                    tx.focus_when_shown_in(cc.clone(), "input", false);
+                }
+            })
+            .label(tr("添加抄送"))
+            .help(tr("添加抄送")),
+        );
+    }
+    let field = |label: &str, input| super::reader::fact(k, label, input).py(3.0);
+    let mut rows = vec![field("收件人", recipients)];
+    if d.show_cc {
+        let mut cc = row().w_full().center_y().gap(8.0).child(
+            draft_input(s, k, &id, "cc", "抄送", blocked)
+                .grow(1.0)
+                .min_w(0.0),
+        );
+        if d.cc.text.is_empty() && d.cc.preedit().is_none() {
+            cc = cc.child(tool(
                 s,
-                "mail-adopt-draft-account",
-                "使用当前发件账号继续",
+                "mail-hide-cc",
+                "收起",
+                &super::icons::X,
                 blocked,
                 k,
-                move |s| {
-                    if let Some(d) = s.mail.compose_mut() {
-                        d.account = Some(account.clone());
-                        d.changed();
+                |s| {
+                    if let Some(d) = s.mail.compose_mut()
+                        && d.cc.text.is_empty()
+                    {
+                        d.show_cc = false;
                     }
                 },
             ));
+        }
+        rows.push(field("抄送", cc));
     }
-    body = body.child(super::field::field(
-        k,
-        tr("收件人"),
-        false,
-        draft_input(s, k, &id, "to", "收件人", blocked),
-    ));
-    if d.show_cc {
-        body = body.child(super::field::field(
-            k,
-            tr("抄送"),
-            false,
-            draft_input(s, k, &id, "cc", "抄送", blocked),
-        ));
-    } else {
-        body = body.child(row().child(text_link(
-            s,
-            "mail-show-cc",
-            tr("添加抄送"),
-            blocked,
-            k,
-            |s| {
-                if let Some(d) = s.mail.compose_mut() {
-                    d.show_cc = true;
-                }
-            },
-        )));
-    }
-    body = body.child(super::field::field(
-        k,
-        tr("邮件主题"),
-        false,
+    rows.push(field(
+        "邮件主题",
         draft_input(s, k, &id, "subject", "邮件主题", blocked),
     ));
+    body = body.child(super::grouped(k, rows).key("mail-draft-envelope"));
     let edit_id = id.clone();
     let change_id = id.clone();
     let rich_text = s.mail.mailbox().is_some_and(Mailbox::supports_rich_text);
@@ -1479,69 +1563,60 @@ fn compose(s: &View<'_>, k: &Kit) -> El {
     } else {
         row().center_y()
     };
-    body = body.child(tools.w_full().child(el().grow(1.0)).child(clip));
-    // Under the paperclip that adds them: below the body a short window hides them.
-    if !d.files.is_empty() {
-        let rows = d
-            .files
-            .iter()
-            .enumerate()
-            .map(|(index, file)| {
-                list_line_static(
-                    32.0,
-                    Some(file_mark(&file.name, k)),
-                    row_title(file.name.clone(), k, false),
-                    Some(row_subtitle(size_label(file.size), k, false)),
-                )
-                .child(tool(
-                    s,
-                    format!("mail-unattach-{index}"),
-                    "移除附件",
-                    &super::icons::X,
-                    blocked,
-                    k,
-                    move |s| {
-                        if let Some(d) = s.mail.compose_mut()
-                            && index < d.files.len()
-                        {
-                            d.files.remove(index);
-                            d.changed();
-                        }
-                    },
-                ))
-            })
-            .collect();
-        body = body.child(super::divided(k, rows).key("mail-draft-files"));
-    }
+    const FILE_ROW: f32 = 36.0;
+    // Keep the toolbar, one line of text and one attachment reachable when notices
+    // push the form into its outer scroll view.
+    let file_space = if d.files.is_empty() {
+        0.0
+    } else {
+        FILE_ROW + 1.0
+    };
+    const TOOLBAR_PADDING: f32 = 4.0;
+    const BODY_MARGIN: f32 = 7.0;
+    const BOTTOM: f32 = 6.0;
+    let toolbar = 28.0 + TOOLBAR_PADDING * 2.0 + 1.0;
+    let writing = crate::theme::line(k, 13.0) * 1.6 + BODY_MARGIN * 2.0;
+    let mut editor = crate::theme::card(k)
+        .key("mail-editor")
+        .grow(1.0)
+        .min_h(toolbar + writing + file_space + BOTTOM)
+        .px(10.0)
+        .pb(BOTTOM)
+        .child(
+            tools
+                .w_full()
+                .py(TOOLBAR_PADDING)
+                .child(el().grow(1.0))
+                .child(clip.shrink()),
+        )
+        .child(crate::theme::hairline(k));
     if keep_formatting {
         body = body.child(
-            note(tr(RICH_DRAFT_REQUIRES_UPDATE), k)
+            group(k)
+                .child(note(tr(RICH_DRAFT_REQUIRES_UPDATE), k))
                 .role("status")
                 .key("mail-draft-format-unavailable"),
         );
     }
-    body = body.child(
-        crate::view::parts::Textarea::new(&d.text)
-            .label(tr("正文"))
-            .placeholder(tr("正文"))
-            .rows(16)
-            .disabled(blocked || keep_formatting)
-            .on_edit(s.edit(move |s: &mut State| {
-                if let Some(d) = s.mail.drafts.get_mut(&edit_id) {
-                    &mut d.text
-                } else {
-                    &mut s.mail.ui.scratch
-                }
-            }))
-            .on_change(s.tx(move |s: &mut State, _| {
-                if let Some(d) = s.mail.drafts.get_mut(&change_id) {
-                    d.changed();
-                }
-            }))
-            .build(k)
-            .min_h(240.0)
-            .key(format!("mail-draft-text-{id}")),
-    );
+    let mut document = crate::view::parts::Textarea::new(&d.text)
+        .label(tr("正文"))
+        .placeholder(tr("正文"))
+        .disabled(blocked || keep_formatting)
+        .on_edit(s.edit(move |s: &mut State| {
+            if let Some(d) = s.mail.drafts.get_mut(&edit_id) {
+                &mut d.text
+            } else {
+                &mut s.mail.ui.scratch
+            }
+        }))
+        .on_change(s.tx(move |s: &mut State, _| {
+            if let Some(d) = s.mail.drafts.get_mut(&change_id) {
+                d.changed();
+            }
+        }))
+        .document(k)
+        .my(BODY_MARGIN)
+        .key(format!("mail-draft-text-{id}"));
     if let Some(signature) = s
         .mail
         .mailbox()
@@ -1549,26 +1624,85 @@ fn compose(s: &View<'_>, k: &Kit) -> El {
         .map(|st| &st.signature)
         .filter(|st| !st.is_empty())
     {
-        body = body
+        document = document
             .child(note(format!("-- \n{signature}"), k).font(crate::theme::font(k, 12.0, 400.0)));
     }
-    if d.uncertain {
-        body = body
-            .child(copy(
-                tr("上次发送或保存结果不确定。请先检查已发送和草稿箱，避免重复邮件。"),
+    editor = editor.child(super::parts::scrollbar(k, document));
+    if d.text.focused && !blocked && !keep_formatting {
+        editor = editor.outline(1.0, 0.0, k.c.bg_accent.alpha(0.55));
+    }
+    if !d.files.is_empty() {
+        let rows = d
+            .files
+            .iter()
+            .enumerate()
+            .map(|(index, file)| {
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.0)
+                    .min_h(FILE_ROW)
+                    .child(file_mark(&file.name, k))
+                    .child(
+                        row_title(file.name.clone(), k, true)
+                            .min_w(0.0)
+                            .shrink()
+                            .help(file.name.clone()),
+                    )
+                    .child(small(size_label(file.size), k))
+                    .child(el().grow(1.0))
+                    .child(tool(
+                        s,
+                        format!("mail-unattach-{index}"),
+                        "移除附件",
+                        &super::icons::X,
+                        blocked,
+                        k,
+                        move |s| {
+                            if let Some(d) = s.mail.compose_mut()
+                                && index < d.files.len()
+                            {
+                                d.files.remove(index);
+                                d.changed();
+                            }
+                        },
+                    ))
+            })
+            .collect();
+        editor = editor
+            .child(crate::theme::hairline(k))
+            .child(super::parts::bare_scrollbar(
                 k,
-            ))
-            .child(
-                Checkbox::new(d.checked_sent)
-                    .label(tr("我已检查邮箱，仍需要手动重试"))
-                    .on_toggle(s.action(|s: &mut State| {
-                        if let Some(d) = s.mail.compose_mut() {
-                            d.checked_sent = !d.checked_sent;
-                        }
-                    }))
-                    .build(k)
-                    .key("mail-uncertain-checked"),
-            );
+                super::divided(k, rows)
+                    .key("mail-draft-files")
+                    .shrink()
+                    .min_h(FILE_ROW)
+                    .max_h(FILE_ROW * 2.0 + 1.0)
+                    .scroll(rune::ScrollSpec {
+                        stick_bottom: false,
+                    }),
+            ));
+    }
+    body = body.child(editor);
+    if d.uncertain {
+        body = body.child(
+            group(k)
+                .child(copy(
+                    tr("上次发送或保存结果不确定。请先检查已发送和草稿箱，避免重复邮件。"),
+                    k,
+                ))
+                .child(
+                    Checkbox::new(d.checked_sent)
+                        .label(tr("我已检查邮箱，仍需要手动重试"))
+                        .on_toggle(s.action(|s: &mut State| {
+                            if let Some(d) = s.mail.compose_mut() {
+                                d.checked_sent = !d.checked_sent;
+                            }
+                        }))
+                        .build(k)
+                        .key("mail-uncertain-checked"),
+                ),
+        );
     }
     body
 }
@@ -1662,7 +1796,7 @@ fn format_bar(s: &View<'_>, k: &Kit, text: &rune::TextEdit, blocked: bool) -> El
     ];
     let key =
         |name: &str, label: &str, glyph, on: bool, action: Box<dyn Fn(&mut rune::TextEdit)>| {
-            super::icon_key::icon_key(
+            let button = super::icon_key::icon_key(
                 format!("mail-format-{name}"),
                 tr(label),
                 glyph,
@@ -1681,8 +1815,14 @@ fn format_bar(s: &View<'_>, k: &Kit, text: &rune::TextEdit, blocked: bool) -> El
                     }
                 }),
             )
+            .shrink();
+            if on {
+                button
+            } else {
+                button.fill(rune::Color::TRANSPARENT)
+            }
         };
-    let mut bar = row().key("mail-format").gap(4.0).center_y();
+    let mut bar = row().key("mail-format").gap(1.0).center_y();
     for (name, label, glyph, mark) in marks {
         let on = text.has_mark(&mark);
         bar = bar.child(key(
@@ -1693,7 +1833,13 @@ fn format_bar(s: &View<'_>, k: &Kit, text: &rune::TextEdit, blocked: bool) -> El
             Box::new(move |t| t.toggle_mark(mark.clone())),
         ));
     }
-    bar = bar.child(el().w(8.0));
+    bar = bar.child(
+        el().w(1.0)
+            .h(15.0)
+            .mx(4.0)
+            .fill(crate::theme::separator(k))
+            .a11y_hidden(),
+    );
     for (name, label, glyph, kind) in blocks {
         let on = std::mem::discriminant(&block) == std::mem::discriminant(&kind);
         bar = bar.child(key(
@@ -1832,51 +1978,55 @@ fn compose_tools(s: &View<'_>, k: &Kit) -> El {
     let unsure = d.uncertain && !d.checked_sent;
     let keep_formatting =
         d.formatted() && !s.mail.mailbox().is_some_and(Mailbox::supports_rich_text);
-    let mut tools: Vec<FootTool> = vec![FootTool {
-        key: "mail-compose-send",
-        labels: ["发送"; 2],
-        glyph: &super::icons::SEND,
-        disabled: blocked || d.to.text.trim().is_empty() || unsure || keep_formatting,
-        help: None,
-        action: Box::new(|s| {
-            let result = s.mail.submit(false);
-            action_result(s, result);
-        }),
-    }];
+    let mut tools = row()
+        .key("mail-compose-footer")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(tool(
+            s,
+            "mail-compose-discard",
+            "放弃草稿",
+            &super::icons::TRASH_2,
+            blocked,
+            k,
+            |s| {
+                if let Some(id) = s.mail.current.clone() {
+                    s.mail.confirmation = Some(Confirmation::DiscardDraft(id));
+                }
+            },
+        ));
     if s.mail
         .mailbox()
         .is_some_and(|b| !b.pop() && b.named("drafts").is_some())
     {
-        tools.push(FootTool {
-            key: "mail-compose-save",
-            labels: ["存草稿"; 2],
-            glyph: &super::panels::icons::FILE_TEXT,
-            disabled: blocked || unsure || keep_formatting,
-            help: None,
-            action: Box::new(|s| {
+        tools = tools.child(tool(
+            s,
+            "mail-compose-save",
+            "存草稿",
+            &super::panels::icons::FILE_TEXT,
+            blocked || unsure || keep_formatting,
+            k,
+            |s| {
                 let result = s.mail.submit(true);
                 action_result(s, result);
-            }),
-        });
+            },
+        ));
     }
-    tools.push(FootTool {
-        key: "mail-compose-discard",
-        labels: ["放弃草稿"; 2],
-        glyph: &super::icons::TRASH_2,
-        disabled: blocked,
-        help: None,
-        action: Box::new(|s| {
-            if let Some(id) = s.mail.current.clone() {
-                s.mail.confirmation = Some(Confirmation::DiscardDraft(id));
-            }
-        }),
-    });
-    foot_row(
-        s,
-        k,
-        "mail-compose-footer",
-        Some("mail-compose-send"),
-        tools,
+    tools.child(el().grow(1.0)).child(
+        primary(
+            s,
+            "mail-compose-send",
+            "发送",
+            Some(&super::icons::SEND),
+            blocked || d.to.text.trim().is_empty() || unsure || keep_formatting,
+            k,
+            |s| {
+                let result = s.mail.submit(false);
+                action_result(s, result);
+            },
+        )
+        .max_w(124.0),
     )
 }
 
@@ -1901,31 +2051,37 @@ fn draft_input(
         .width(None)
         .disabled(blocked);
     if field != "subject" {
-        input = input.placeholder(tr("多个地址用逗号隔开…"));
+        input = input.placeholder(tr("邮箱地址"));
     }
-    crate::theme::well(
-        k,
+    let input = input
+        .on_edit(s.edit(move |s: &mut State| {
+            if let Some(d) = s.mail.drafts.get_mut(&edit_id) {
+                match field {
+                    "to" => &mut d.to,
+                    "cc" => &mut d.cc,
+                    _ => &mut d.subject,
+                }
+            } else {
+                &mut s.mail.ui.scratch
+            }
+        }))
+        .on_change(s.tx(move |s: &mut State, _| {
+            if let Some(d) = s.mail.drafts.get_mut(&change_id) {
+                d.changed();
+            }
+        }))
+        .plain()
+        .build(k);
+    let input = if field == "subject" {
         input
-            .on_edit(s.edit(move |s: &mut State| {
-                if let Some(d) = s.mail.drafts.get_mut(&edit_id) {
-                    match field {
-                        "to" => &mut d.to,
-                        "cc" => &mut d.cc,
-                        _ => &mut d.subject,
-                    }
-                } else {
-                    &mut s.mail.ui.scratch
-                }
-            }))
-            .on_change(s.tx(move |s: &mut State, _| {
-                if let Some(d) = s.mail.drafts.get_mut(&change_id) {
-                    d.changed();
-                }
-            }))
-            .plain()
-            .build(k),
-        (edit).focused,
-    )
+    } else {
+        input.help(tr("多个地址用逗号隔开…"))
+    };
+    if edit.focused && !blocked {
+        crate::theme::well(k, input, true)
+    } else {
+        input
+    }
     .key(format!("mail-draft-{field}-{id}"))
 }
 
@@ -2667,14 +2823,13 @@ fn list(s: &View<'_>, k: &Kit) -> El {
         let load = s.action(move |s| s.mail.load_list(skip));
         if s.mail.error.is_some() {
             // A failed page read is not retried by itself; the reader asks again.
-            let retry = s.action(move |s| s.mail.load_list(skip));
             return body.child(rows.child(row().child(text_link(
                 s,
                 "mail-older-retry",
                 tr("重试"),
                 s.mail.busy,
                 k,
-                retry,
+                move |s, _| s.mail.load_list(skip),
             ))));
         }
         rows = rows.child(
@@ -3414,63 +3569,71 @@ pub(super) fn when(raw: Option<&str>, language: &str, full: bool) -> String {
     }
 }
 
-/// Who sent it and to whom, always shown under the subject: the card has room.
-fn people(l: &Letter, k: &Kit) -> El {
-    let fact = |label: &str, value: String| {
-        row()
-            .w_full()
-            .gap(12.0)
-            .child(
-                text(tr(label))
-                    .font(crate::theme::font(k, 12.0, 400.0))
-                    .color(k.c.text_muted)
-                    .w(44.0),
-            )
-            .child(
-                text(value)
-                    .font(crate::theme::font(k, 12.0, 400.0))
-                    .color(k.c.text_base)
-                    .wrap_anywhere()
-                    .grow(1.0),
-            )
-    };
-    let mut facts = col()
-        .w_full()
-        .gap(4.0)
-        .key("mail-people")
-        .child(fact("发件人", l.from.clone().unwrap_or_default()))
-        .child(fact("收件人", l.to.join(", ")));
-    if !l.cc.is_empty() {
-        facts = facts.child(fact("抄送", l.cc.join(", ")));
+// A native HTML view scrolls independently. Bound its siblings so a long recipient
+// or attachment list cannot push the entire message out of the window.
+fn letter_group(k: &Kit, rows: Vec<El>, inline_html: bool, limit: f32) -> El {
+    let group = super::grouped(k, rows);
+    if inline_html {
+        super::parts::bare_scrollbar(
+            k,
+            group.max_h(limit).scroll(rune::ScrollSpec {
+                stick_bottom: false,
+            }),
+        )
+    } else {
+        group
     }
-    facts
 }
 
-fn letter_heading(l: &Letter, language: &str, star: Option<El>, k: &Kit) -> El {
+fn letter_heading(l: &Letter, language: &str, star: Option<El>, inline_html: bool, k: &Kit) -> El {
+    use super::reader;
     let subject = l
         .subject
         .clone()
-        .filter(|subject| !subject.is_empty())
+        .filter(|subject| !subject.trim().is_empty())
         .unwrap_or_else(|| tr("（无主题）"));
+    let date = when(l.date.as_deref(), language, true);
+    let mut rows = vec![
+        row()
+            .key("mail-head")
+            .w_full()
+            .center_y()
+            .min_h(36.0)
+            .py(4.0)
+            .gap(8.0)
+            .flex_wrap()
+            .child(
+                text(subject)
+                    .font(crate::theme::font(k, 15.0, 600.0))
+                    .color(k.c.text_base)
+                    .grow(1.0)
+                    .min_w(164.0)
+                    .wrap_anywhere()
+                    .selectable(true),
+            )
+            .child(
+                row()
+                    .center_y()
+                    .gap(6.0)
+                    .children((!date.is_empty()).then(|| small(date, k).shrink()))
+                    .children(star),
+            ),
+    ];
+    for (key, label, address) in [
+        ("mail-from", "发件人", l.from.clone().unwrap_or_default()),
+        ("mail-to", "收件人", l.to.join(", ")),
+        ("mail-cc", "抄送", l.cc.join(", ")),
+    ] {
+        if !address.trim().is_empty() {
+            rows.push(reader::fact(k, label, reader::value(k, address)).key(key));
+        }
+    }
+    let fields = letter_group(k, rows, inline_html, 184.0).key("mail-envelope");
     col()
         .w_full()
         .gap(12.0)
         .key(format!("mail-letter-{}", l.id))
-        .child(
-            list_line_static(
-                32.0,
-                None,
-                text(subject)
-                    .font(crate::theme::font(k, 15.0, 600.0))
-                    .color(k.c.text_base)
-                    .wrap_anywhere(),
-                None,
-            )
-            .child(small(when(l.date.as_deref(), language, true), k))
-            .children(star)
-            .key("mail-head"),
-        )
-        .child(people(l, k))
+        .child(fields)
 }
 
 fn letter_text(
@@ -3510,7 +3673,7 @@ fn part_row(part: &Part, k: &Kit) -> El {
 
 /// A saved letter can be read without binding a view to the currently active mailbox.
 pub(super) fn chat_letter(l: &Letter, language: &str, expanded: bool, k: &Kit) -> El {
-    let mut body = letter_heading(l, language, None, k).child(letter_text(
+    let mut body = letter_heading(l, language, None, false, k).child(letter_text(
         l,
         &l.text,
         expanded,
@@ -3525,7 +3688,7 @@ pub(super) fn chat_letter(l: &Letter, language: &str, expanded: bool, k: &Kit) -
         body = body.child(note(tr("邮件正文过长，当前只显示部分内容。"), k));
     }
     if !l.attachments.is_empty() {
-        body = body.child(super::divided(
+        body = body.child(super::grouped(
             k,
             l.attachments.iter().map(|p| part_row(p, k)).collect(),
         ));
@@ -3548,8 +3711,8 @@ fn letter(s: &View<'_>, k: &Kit) -> El {
             blocked,
         )
     });
-    let mut body = letter_heading(l, &s.language, star, k);
     let inline_html = l.html && PAGES;
+    let mut body = letter_heading(l, &s.language, star, inline_html, k);
     if inline_html {
         body = body.grow(1.0).min_h(0.0).child(super::content::mail(
             s,
@@ -3627,7 +3790,7 @@ fn letter(s: &View<'_>, k: &Kit) -> El {
                 ))
             })
             .collect();
-        body = body.child(super::divided(k, rows));
+        body = body.child(letter_group(k, rows, inline_html, 96.0).key("mail-attachments"));
     }
     body.children(s.hooks.decorators().mail_client_letter_strip(s, k))
 }

@@ -3790,7 +3790,7 @@ fn trash(s: &State, k: &Kit) -> El {
                     )
                 })
                 .collect();
-            listed(k, rows)
+            super::grouped(k, rows)
         }
     };
     scrolled(k, "space-trash", inner)
@@ -4028,7 +4028,7 @@ fn history(s: &State, k: &Kit, path: &str) -> El {
                     })
                 })
                 .collect();
-            listed(k, rows)
+            super::grouped(k, rows)
         }
     };
     scrolled(k, "space-history-list", inner)

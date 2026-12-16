@@ -545,7 +545,14 @@ pub(super) fn form(s: &State, k: &Kit) -> Option<Sheet> {
         .gap(12.0)
         .child(heading(title, k));
     match form {
-        Form::SignIn => body = body.child(field(k, tr("名字"), false, input(s, "名字", k))),
+        Form::SignIn => {
+            body = body.child(crate::theme::card(k).padding(10.0).child(field(
+                k,
+                tr("名字"),
+                false,
+                input(s, "名字", k),
+            )))
+        }
         Form::Buy { .. } => {
             body = body.child(advice(tr("副本，仅限自用，免费获取"), k));
         }
@@ -575,12 +582,13 @@ pub(super) fn form(s: &State, k: &Kit) -> Option<Sheet> {
                     ))
                 },
             );
-            body = body
-                .gap(5.5)
-                .child(crate::theme::hairline(k))
-                .child(verdicts.build(k))
-                .child(crate::theme::hairline(k))
-                .child(textarea(s, "评价内容", k));
+            body = body.child(super::super::grouped(
+                k,
+                vec![
+                    verdicts.build(k).mt(6.0).mb(6.0),
+                    textarea(s, "评价内容", k).mt(6.0).mb(6.0),
+                ],
+            ));
         }
     }
     let cancel = foot_button(
@@ -632,30 +640,24 @@ pub(super) fn install_options(
                 ))
             },
         );
-    col()
-        .w_full()
-        .gap(5.5)
-        .child(advice(caution, k))
-        .child(crate::theme::hairline(k))
-        .child(super::super::field::field(
-            k,
-            tr("运行引擎"),
-            false,
-            engines.build(k),
-        ))
-        .child(crate::theme::hairline(k))
-        .child(
-            crate::theme::card(k)
-                .child(switch_row(
-                    k,
-                    "market-network",
-                    tr("允许联网"),
-                    network,
-                    disabled,
-                    toggle_network,
-                ))
-                .child(note(tr("你告诉它的内容可能被发出去"), k).px(10.0).pb(8.0)),
-        )
+    col().w_full().gap(5.5).child(advice(caution, k)).child(
+        crate::theme::card(k)
+            .key("market-install-fields")
+            .child(
+                super::super::field::field(k, tr("运行引擎"), false, engines.build(k))
+                    .padding(10.0),
+            )
+            .child(crate::theme::hairline(k))
+            .child(switch_row(
+                k,
+                "market-network",
+                tr("允许联网"),
+                network,
+                disabled,
+                toggle_network,
+            ))
+            .child(note(tr("你告诉它的内容可能被发出去"), k).px(10.0).pb(8.0)),
+    )
 }
 
 fn input(s: &State, label: &str, k: &Kit) -> El {
