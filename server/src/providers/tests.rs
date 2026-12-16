@@ -794,6 +794,57 @@ async fn google_discovers_generate_content_models_with_the_native_key_header() {
 }
 
 #[tokio::test]
+async fn google_catalogue_respects_account_access_without_generating_content() {
+    use axum::{extract::Path, http::HeaderMap, routing::post};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://{}/v1beta/models?pageSize=1000",
+        listener.local_addr().unwrap()
+    );
+    let checked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = checked.clone();
+    let router = axum::Router::new()
+        .route("/v1beta/models", axum::routing::get(|| async {
+            Json(json!({"models": [
+                {"name":"models/gemini-flash-latest", "supportedGenerationMethods":["generateContent","countTokens"]},
+                {"name":"models/gemini-2.5-flash", "supportedGenerationMethods":["generateContent","countTokens"]},
+                {"name":"models/gemini-2.5-pro", "supportedGenerationMethods":["generateContent","countTokens"]},
+                {"name":"models/gemini-4-argon", "supportedGenerationMethods":["generateContent","countTokens"]},
+                {"name":"models/gemini-2.5-flash-lite", "supportedGenerationMethods":["generateContent","countTokens"]}
+            ]}))
+        }))
+        .route("/v1beta/models/{op}", post(move |Path(op): Path<String>, headers: HeaderMap, Json(body): Json<Value>| async move {
+            assert_eq!(headers["x-goog-api-key"], "fixture-key");
+            assert!(body["contents"][0]["parts"][0]["text"].is_string());
+            let id = op.strip_suffix(":countTokens").unwrap();
+            seen.lock().unwrap().push(id.to_owned());
+            match id {
+                "gemini-2.5-flash" =>
+                    (StatusCode::OK, Json(json!({"totalTokens":1}))),
+                "gemini-2.5-pro" => (StatusCode::TOO_MANY_REQUESTS, Json(json!({}))),
+                "gemini-4-argon" => (StatusCode::NOT_FOUND, Json(json!({"error":{"status":"NOT_FOUND","message":"Method unavailable"}}))),
+                _ => (StatusCode::NOT_FOUND, Json(json!({"error":{"status":"NOT_FOUND","message":format!("This model models/{id} is no longer available to new users.")}}))),
+            }
+        }));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let items = probe_google(&url, "fixture-key").await.unwrap();
+    server.abort();
+    assert_eq!(
+        items
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "gemini-flash-latest",
+            "gemini-2.5-flash",
+            "gemini-2.5-pro",
+            "gemini-4-argon"
+        ]
+    );
+    assert_eq!(checked.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
 async fn google_distinguishes_key_rejection_from_other_http_errors() {
     for (status, body, rejected) in [
         (
@@ -819,6 +870,85 @@ async fn google_distinguishes_key_rejection_from_other_http_errors() {
 }
 
 #[test]
+fn a_google_refresh_repairs_local_choices_without_touching_other_sources() {
+    let (a, _root) = crate::tests::with_bot();
+    let c = a.db();
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS bot_computers(bot_id TEXT PRIMARY KEY,computer TEXT NOT NULL);
+         INSERT INTO bots(id,name,provider,project) VALUES
+           ('away','Away','gemini','away'),('other','Other','gemini','other');
+         INSERT INTO bot_computers VALUES('away','desktop');
+         UPDATE bots SET provider='gemini' WHERE id='b';
+         INSERT OR REPLACE INTO bot_metadata(bot_id,vendor,model) VALUES
+           ('b','google','gemini-2.5-flash-lite'),('away','google','gemini-2.5-flash-lite'),
+           ('other','vertex','gemini-2.5-flash-lite');
+         INSERT INTO bot_threads(id,bot_id) VALUES('tab','b'),('custom','b'),('available','b');
+         INSERT INTO thread_models(thread_id,provider,vendor,model) VALUES
+           ('tab','gemini','google','gemini-2.5-flash'),
+           ('custom','gemini','google','gemini-2.5-pro'),
+           ('available','gemini','google','gemini-4-argon');
+         INSERT INTO provider_choices(id,preferred,added) VALUES
+           ('google','gemini-selected','[\"gemini-2.5-pro\"]');",
+    )
+    .unwrap();
+    let selected = |bot: &str| bot_config::model_choice(&c, bot).model.unwrap();
+    let tab = |id: &str| {
+        crate::bot_workbench::thread_choice(&a, &c, "b", id)
+            .model
+            .unwrap()
+    };
+    refresh_google_choices(&c, &[]).unwrap();
+    assert_eq!(selected("b"), "gemini-2.5-flash-lite");
+    let models = [
+        json!({"id":"gemini-4-argon"}),
+        json!({"id":"gemini-selected"}),
+    ];
+    refresh_google_choices(&c, &models).unwrap();
+    assert_eq!(selected("b"), "gemini-selected");
+    assert_eq!(tab("tab"), "gemini-selected");
+    assert_eq!(tab("custom"), "gemini-2.5-pro");
+    assert_eq!(tab("available"), "gemini-4-argon");
+    assert_eq!(selected("away"), "gemini-2.5-flash-lite");
+    assert_eq!(selected("other"), "gemini-2.5-flash-lite");
+}
+
+#[tokio::test]
+async fn a_legacy_gemini_turn_uses_the_checked_catalogue_only_for_an_unambiguous_source() {
+    let (a, _dir) = crate::tests::with_bot();
+    a.db()
+        .execute_batch(
+            "UPDATE bots SET provider='gemini' WHERE id='b';
+         INSERT OR REPLACE INTO bot_metadata(bot_id,model) VALUES('b','gemini-2.5-flash');
+         INSERT INTO model_vendors(id,name,engine,base_url,models) VALUES
+           ('google','Google','gemini','https://generativelanguage.googleapis.com/v1beta',
+            '[{\"id\":\"gemini-current\"},{\"id\":\"gemini-preferred\"}]'),
+           ('vertex','Vertex AI','gemini','https://aiplatform.googleapis.com','[]');
+         INSERT INTO provider_choices(id,preferred) VALUES ('google','gemini-preferred');",
+        )
+        .unwrap();
+    a.connectors
+        .store
+        .update("vendor:google", |entry| {
+            entry.fields.insert("api_key".into(), "fixture-key".into());
+        })
+        .unwrap();
+    // This process has already checked this key for another Bot.
+    a.probes.bump_vendor_version(GOOGLE);
+    prepare_gemini(&a, "b", "queued").await.unwrap();
+    assert!(bot_config::model_choice(&a.db(), "b").vendor.is_none());
+    a.db()
+        .execute("DELETE FROM model_vendors WHERE id='vertex'", [])
+        .unwrap();
+    prepare_gemini(&a, "b", "queued").await.unwrap();
+    let fixed = bot_config::model_choice(&a.db(), "b");
+    assert_eq!(fixed.vendor.as_deref(), Some(GOOGLE));
+    assert_eq!(fixed.model.as_deref(), Some("gemini-preferred"));
+    prepare_gemini(&a, "b", "queued").await.unwrap();
+    assert!(fixed == bot_config::model_choice(&a.db(), "b"));
+    assert_eq!(a.probes.vendor_version(GOOGLE), 1);
+}
+
+#[test]
 fn google_and_vertex_use_native_gemini_engine_and_clean_model_ids() {
     let list = json!({"models":[
         {"name":"models/gemini-2.5-pro","supportedGenerationMethods":["generateContent"]},
@@ -828,7 +958,7 @@ fn google_and_vertex_use_native_gemini_engine_and_clean_model_ids() {
         {"name":"models/gemma-3-27b-it","supportedGenerationMethods":["generateContent"]}
     ]});
     assert_eq!(
-        google_models(list),
+        google_models(list).0,
         vec![
             json!({"id":"gemini-2.5-pro","name":"gemini-2.5-pro","efforts":null}),
             json!({"id":"gemini-2.5-flash","name":"gemini-2.5-flash","efforts":null}),

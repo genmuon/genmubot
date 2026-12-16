@@ -43,7 +43,7 @@ pub use discovery::{
     codex_config, computer_codex_auth_store, machine_cli_environment, machine_subscription,
 };
 pub use node_vendors::{
-    import as import_node_keys, node_launch, synced as synced_node_keys, NodeContext,
+    import as import_node_keys, node_launch, node_turn, synced as synced_node_keys, NodeContext,
 };
 use node_vendors::{sync_candidates, SyncRequest};
 #[cfg(unix)]
@@ -63,7 +63,7 @@ pub use vendors::{
     create_vendor, delete_vendor, forget_company_keys, key_outcome, launch_vendor, presets,
     update_vendor, vendor_engine, vendor_exists, vendor_name, VendorForm,
 };
-pub(crate) use vendors::{resolve_vendor, saved_vendor};
+pub(crate) use vendors::{prepare_gemini, resolve_vendor, saved_vendor};
 #[cfg(test)]
 pub use vendors::{LMSTUDIO, OLLAMA};
 
@@ -1708,10 +1708,7 @@ pub fn cat_vendor_candidates(a: &App, c: &Connection) -> Vec<(String, String, Op
 
 /// Old clients could leave an API-only Bot with just its engine. Reattach a
 /// single personal preset, never replace an explicit selection or choose between accounts.
-pub(crate) fn restore_gemini_source(a: &App, c: &Connection, bot: &str) -> rusqlite::Result<bool> {
-    if a.hooks.policy().in_team(a) || crate::market::traded(c, bot).is_some() {
-        return Ok(false);
-    }
+fn restore_gemini_source(a: &App, c: &Connection, bot: &str) -> rusqlite::Result<bool> {
     let Some(id) = c
         .query_row(
             "SELECT id FROM model_vendors WHERE engine='gemini'
@@ -1990,7 +1987,12 @@ pub async fn validate_choice(
 /// Whether a chosen model may run, given what was listed. A vendor's saved list is the whole
 /// answer. A CLI's own list that came back empty was not read (its command timed out, say), so
 /// the turn goes on and the CLI refuses a model it doesn't have.
-fn in_catalogue(provider: &str, models: &[Value], model: &str, live: bool) -> Result<(), String> {
+pub fn in_catalogue(
+    provider: &str,
+    models: &[Value],
+    model: &str,
+    live: bool,
+) -> Result<(), String> {
     if (live && models.is_empty())
         || catalogue_entry(models, Some(model), provider == "antigravity").is_some()
         || (provider == "gemini" && {

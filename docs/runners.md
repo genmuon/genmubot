@@ -59,6 +59,10 @@ Explicit Chat Completions URLs ending in `/chat/completions` and Messages URLs e
 
 **Gemini** runs through the selected Google AI Studio or Vertex AI source. AI Studio uses [ListModels](https://ai.google.dev/api/models#method:-models.list) and keeps Gemini models that support `generateContent`. A personal Bot from an older version may have lost its source. A local turn restores it only when there is exactly one configured Gemini source with a usable key and model. If the choice is ambiguous, select the source in the model picker. Removing a key stops requests until that source is configured again.
 
+Google can list a retiring model after a project loses access. Saving or refreshing AI Studio checks the affected models in parallel with `countTokens` and a fixed sample. It sends no chat history. A timeout or rate limit leaves the listing intact. A confirmed rejection removes the model for this project. Affected Bots and tabs use the same source's preference or its first available model. Manually added models and other computers keep their own settings.
+
+If an older installation still selects an affected model, the first turn checks the saved catalogue before generation. A desktop checks its own copy and keeps its sync relationship. An unrelated model or vendor skips this check.
+
 The machine running the task resolves an unset API model from that source's preference and catalogue. A 429 response before streaming can retry the current model request twice with backoff. A longer provider delay than 30 seconds or a recognized spending or daily limit ends retries. A retry never repeats an earlier tool call.
 
 A non-Anthropic vendor rejects Claude's own model names, so a Claude run on one sets `ANTHROPIC_DEFAULT_OPUS_MODEL`, `_SONNET_MODEL`, `_HAIKU_MODEL` and `CLAUDE_CODE_SUBAGENT_MODEL` to the bot's model, and side jobs and subagents stay on it.

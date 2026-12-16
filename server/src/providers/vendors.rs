@@ -16,7 +16,7 @@ pub(super) const NOT_CHAT: [&str; 12] = [
     "video",
     "moderation",
 ];
-#[derive(Deserialize, serde::Serialize)]
+#[derive(Default, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct VendorForm {
     #[serde(default)]
@@ -118,6 +118,14 @@ pub const OPENCODE_CONSOLE: &str = "opencode-console";
 /// Built-in native Gemini API presets (Google AI Studio and Google Vertex AI).
 pub const GOOGLE: &str = "google";
 pub const VERTEX: &str = "vertex";
+// Google may still list these during a staged retirement. Access varies
+// by project, so a model name alone never means the model is unavailable.
+const GOOGLE_TRANSITIONS: [&str; 4] = [
+    "gemini-2.5-pro",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-4-argon",
+];
 /// Built-in first-class local OpenAI-compatible runtimes (keyless, loopback only).
 pub const OLLAMA: &str = "ollama";
 pub const LMSTUDIO: &str = "lmstudio";
@@ -1210,29 +1218,69 @@ pub(super) async fn probe_google(url: &str, key: &str) -> Result<Vec<Value>, Str
         .json::<Value>()
         .await
         .map_err(|_| "这个地址返回的不是模型列表")?;
-    Ok(google_models(body))
+    let (mut models, transitions) = google_models(body);
+    // Discovery can include models that no longer accept new projects. Check
+    // those in parallel, without generating replies or probing on each chat.
+    let base = url.split('?').next().unwrap_or(url);
+    let check = transitions.into_iter().map(|id| async move {
+        let response = count_tokens(&format!("{base}/{id}:countTokens"), key)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .ok()?;
+        if response.status() != reqwest::StatusCode::NOT_FOUND {
+            return None;
+        }
+        let body = response.json::<Value>().await.ok()?;
+        (body["error"]["status"] == "NOT_FOUND"
+            && body["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(&id)))
+        .then_some(id)
+    });
+    for denied in futures_util::future::join_all(check)
+        .await
+        .into_iter()
+        .flatten()
+    {
+        models.retain(|m| m["id"] != denied);
+    }
+    Ok(models)
 }
 
-pub(super) fn google_models(body: Value) -> Vec<Value> {
-    body["models"]
+fn count_tokens(url: &str, key: &str) -> reqwest::RequestBuilder {
+    vendor_client()
+        .post(url)
+        .header("x-goog-api-key", key)
+        .json(&json!({"contents":[{"role":"user","parts":[{"text":"hi"}]}]}))
+}
+
+pub(super) fn google_models(body: Value) -> (Vec<Value>, BTreeSet<String>) {
+    let mut transitions = BTreeSet::new();
+    let models = body["models"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|row| {
             let id = crate::gemini_bridge::normalize_model_id(row["name"].as_str()?);
+            let methods = row["supportedGenerationMethods"].as_array()?;
             if !id.starts_with("gemini-")
                 || !crate::gemini_bridge::valid_model_id(&id)
-                || !row["supportedGenerationMethods"]
-                    .as_array()?
-                    .iter()
-                    .any(|m| m == "generateContent")
+                || !methods.iter().any(|op| op == "generateContent")
             {
                 return None;
             }
-            listed_model(&json!({"id":id, "name":row["displayName"]}))
+            let model = listed_model(&json!({"id":id, "name":row["displayName"]}))?;
+            if GOOGLE_TRANSITIONS.contains(&id.as_str())
+                && methods.iter().any(|op| op == "countTokens")
+            {
+                transitions.insert(id);
+            }
+            Some(model)
         })
         .take(MAX_VENDOR_MODELS)
-        .collect()
+        .collect();
+    (models, transitions)
 }
 
 pub(super) fn curated_vertex_models() -> Vec<Value> {
@@ -1335,12 +1383,9 @@ async fn probe_vertex(base: &str, list: &str, key: &str) -> Result<Vec<Value>, S
     }
 
     let probe_url = format!("{base}/publishers/google/models/gemini-2.5-flash:countTokens");
-    let count_resp = vendor_client()
-        .post(probe_url)
+    let count_resp = count_tokens(&probe_url, trimmed)
         .timeout(Duration::from_secs(10))
         .header(reqwest::header::USER_AGENT, "genmubot/0.1")
-        .header("x-goog-api-key", trimmed)
-        .json(&json!({"contents":[{"role":"user","parts":[{"text":"hi"}]}]}))
         .send()
         .await
         .map_err(|_| "连不上这个地址".to_owned())?;
@@ -1628,6 +1673,12 @@ async fn save_vendor_in(
         "INSERT INTO model_vendors(id,name,engine,base_url,models,error) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(id) DO UPDATE SET name=excluded.name,engine=excluded.engine,base_url=excluded.base_url,models=excluded.models,error=excluded.error",
         params![id, name, engine, base_url, models, error],
     )?;
+    if id == GOOGLE && !company && error.is_none() {
+        refresh_google_choices(
+            &tx,
+            &serde_json::from_str::<Vec<Value>>(&models).unwrap_or_default(),
+        )?;
+    }
     let save_key = || {
         if write_key {
             store
@@ -1674,13 +1725,126 @@ async fn save_vendor_in(
     add_choices(&mut row, choices_for(&c, id)?.as_ref());
     Ok(Json(row))
 }
-/// Invalidate affected launches and fall back to a standalone CLI only where one exists.
-fn leave_vendor(c: &Connection, id: &str, computer: Option<&str>) -> rusqlite::Result<()> {
-    let scope = if c.table_exists(Some("main"), "bot_computers")? {
+fn vendor_scope(c: &Connection) -> rusqlite::Result<&'static str> {
+    Ok(if c.table_exists(Some("main"), "bot_computers")? {
         "(SELECT computer FROM bot_computers WHERE bot_id=bot_metadata.bot_id) IS ?2"
     } else {
         "?2 IS NULL"
+    })
+}
+
+pub(super) fn google_transition(model: &str, choices: &Value) -> bool {
+    GOOGLE_TRANSITIONS.contains(&model)
+        && !choices["added"]
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|id| id == model))
+}
+
+pub(super) fn google_removed(model: &str, listed: &[Value], choices: &Value) -> bool {
+    !listed.is_empty()
+        && google_transition(model, choices)
+        && !listed.iter().any(|row| row["id"] == model)
+}
+
+// A catalogue saved by an older client may never have checked project access.
+// Reuse a normal refresh before claiming the first affected turn, so its
+// history and the actual request agree. No check for other models or accounts.
+pub(crate) async fn prepare_gemini(a: &App, bot: &str, task: &str) -> rusqlite::Result<()> {
+    let policy = a.hooks.policy();
+    if policy.in_team(a) || policy.shared(a) || policy.company_models(a) {
+        return Ok(());
+    }
+    {
+        let c = a.db();
+        if a.hooks.execution().chosen(a, &c, bot).is_some()
+            || crate::market::traded(&c, bot).is_some()
+        {
+            return Ok(());
+        }
+        let thread = crate::bot_workbench::thread_of(&c, task).unwrap_or_default();
+        let mut choice = crate::bot_workbench::thread_choice(a, &c, bot, &thread);
+        if choice.vendor.is_none() && restore_gemini_source(a, &c, bot)? {
+            choice = crate::bot_workbench::thread_choice(a, &c, bot, &thread);
+        }
+        if choice.vendor.as_deref() != Some(GOOGLE) {
+            return Ok(());
+        }
+        let Some(id) = choice.model.or_else(|| initial_vendor_model(&c, GOOGLE)) else {
+            return Ok(());
+        };
+        if !GOOGLE_TRANSITIONS.contains(&id.as_str()) {
+            return Ok(());
+        }
+        let options = choices_for(&c, GOOGLE)?.unwrap_or_default();
+        if !google_transition(&id, &options) || stored_key(a, GOOGLE).is_none() {
+            return Ok(());
+        }
+        // A Bot can return from a different device after this refresh.
+        if a.probes.vendor_version(GOOGLE) != 0 {
+            let raw = c
+                .query_row(
+                    "SELECT models FROM model_vendors WHERE id=?1 AND error IS NULL",
+                    [GOOGLE],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?;
+            if let Some(listed) = raw.and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok()) {
+                if google_removed(&id, &listed, &options) {
+                    let tx = c.unchecked_transaction()?;
+                    refresh_google_choices(&tx, &listed)?;
+                    tx.commit()?;
+                }
+            }
+            return Ok(());
+        }
+    }
+    let _ = tokio::time::timeout(
+        Duration::from_secs(3),
+        save_vendor(a, GOOGLE, VendorForm::default()),
+    )
+    .await;
+    Ok(())
+}
+
+// Repair local saved selections in the same transaction as a successful
+// refresh. The desktop has its own catalogue and resolves its choices there.
+pub(super) fn refresh_google_choices(c: &Connection, listed: &[Value]) -> rusqlite::Result<()> {
+    let choices = choices_for(c, GOOGLE)?.unwrap_or_default();
+    let Some(next) = preferred_vendor_model(listed, Some(&choices), false) else {
+        return Ok(());
     };
+    let removed: Vec<_> = GOOGLE_TRANSITIONS
+        .into_iter()
+        .filter(|id| google_removed(id, listed, &choices))
+        .collect();
+    if removed.is_empty() {
+        return Ok(());
+    }
+    let scope = vendor_scope(c)?;
+    let removed = json!(removed).to_string();
+    let args = params![removed, rusqlite::types::Null, next];
+    c.execute(
+        &format!(
+            "UPDATE bot_metadata SET model=?3,effort=NULL,speed=NULL
+         WHERE vendor='google' AND model IN (SELECT value FROM json_each(?1)) AND {scope}"
+        ),
+        args,
+    )?;
+    c.execute(
+        &format!(
+            "UPDATE thread_models SET model=?3,effort=NULL,speed=NULL
+         WHERE vendor='google' AND model IN (SELECT value FROM json_each(?1)) AND thread_id IN (
+             SELECT t.id FROM bot_threads t JOIN bot_metadata ON bot_metadata.bot_id=t.bot_id
+             WHERE bot_metadata.vendor='google' AND {scope})"
+        ),
+        args,
+    )?;
+    Ok(())
+}
+
+/// Invalidate affected launches and fall back to a standalone CLI only where one exists.
+fn leave_vendor(c: &Connection, id: &str, computer: Option<&str>) -> rusqlite::Result<()> {
+    let scope = vendor_scope(c)?;
     c.execute(
         &format!(
             "INSERT INTO bot_execution_versions SELECT bot_id,1 FROM bot_metadata

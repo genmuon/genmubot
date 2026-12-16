@@ -2540,22 +2540,6 @@ fn claim_and_plan_turn(
     }
     let thread = bot_workbench::thread_of(&c, id).unwrap_or_default();
     let mut choice = bot_workbench::thread_choice(a, &c, bot, &thread);
-    if meta.provider == "gemini"
-        && choice.vendor.is_none()
-        && !shared
-        && !company
-        && selected.is_none()
-    {
-        match providers::restore_gemini_source(a, &c, bot) {
-            Ok(true) => choice = bot_workbench::thread_choice(a, &c, bot, &thread),
-            Ok(false) => {}
-            Err(error) => {
-                drop(c);
-                pause_for_storage_failure(a, &error);
-                return None;
-            }
-        }
-    }
     if company && computer.is_some() {
         access = access.min(runner::Access::Workspace);
     }
@@ -3510,6 +3494,15 @@ pub async fn worker(a: &App, id: &str, bot: &str, mut stop_rx: watch::Receiver<b
     };
     if *stop_rx.borrow() || !a.hooks.policy().ready(a) {
         return;
+    }
+    if meta.provider == "gemini" {
+        tokio::select! {
+            result = providers::prepare_gemini(a, bot, id) => if let Err(error) = result {
+                pause_for_storage_failure(a, &error);
+                return;
+            },
+            _ = stop_rx.changed() => return,
+        }
     }
     let Some(claimed) = claim_and_plan_turn(a, id, bot, &mut meta, &stop_rx) else {
         return;

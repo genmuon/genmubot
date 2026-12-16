@@ -165,7 +165,7 @@ pub fn backups(c: &Connection, bot: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 /// What the owner picked in the composer. None leaves it to the CLI's own default.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Deserialize, PartialEq)]
 pub struct ModelChoice {
     pub model: Option<String>,
     pub effort: Option<String>,

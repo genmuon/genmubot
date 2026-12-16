@@ -441,6 +441,18 @@ fn install_dirs(home: &Path) -> Vec<PathBuf> {
 /// The login account's home folder and shell, from the user database rather than the environment.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn account() -> Option<(PathBuf, String)> {
+    login_account().map(|(home, shell, _)| (home, shell))
+}
+
+/// A launcher may omit USER. Only supply the OS login for the account's own CLI home.
+#[cfg(target_os = "macos")]
+pub(crate) fn login_name(home: &Path) -> Option<std::ffi::OsString> {
+    let (account, _, name) = login_account()?;
+    (account == home && !name.is_empty()).then_some(name)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn login_account() -> Option<(PathBuf, String, std::ffi::OsString)> {
     use std::ffi::CStr;
     use std::os::unix::ffi::OsStrExt;
     // SAFETY: sysconf takes only an integer name and touches no caller memory.
@@ -463,14 +475,15 @@ pub fn account() -> Option<(PathBuf, String)> {
             return None;
         }
         let entry = entry.assume_init();
-        if entry.pw_dir.is_null() || entry.pw_shell.is_null() {
+        if entry.pw_dir.is_null() || entry.pw_shell.is_null() || entry.pw_name.is_null() {
             return None;
         }
         let home = PathBuf::from(std::ffi::OsStr::from_bytes(
             CStr::from_ptr(entry.pw_dir).to_bytes(),
         ));
         let shell = CStr::from_ptr(entry.pw_shell).to_str().ok()?.to_owned();
-        Some((home, shell))
+        let name = std::ffi::OsStr::from_bytes(CStr::from_ptr(entry.pw_name).to_bytes());
+        Some((home, shell, name.to_owned()))
     }
 }
 /// What a fresh terminal finds: this PATH picks the CLI every bot runs on, and the PATH the

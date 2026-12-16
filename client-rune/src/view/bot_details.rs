@@ -1393,7 +1393,7 @@ fn market_section(s: &State, k: &Kit, id: &str, market: &Value) -> El {
 fn confirm(s: &State, k: &Kit, bot: &Value, width: f32) -> Option<(El, f32)> {
     let confirmation = s.bot_details.confirm.clone()?;
     let id = bot["id"].as_str().unwrap_or("").to_owned();
-    let (title, body, caption, danger) = match &confirmation {
+    let (title, mut body, caption, danger) = match &confirmation {
         Confirmation::DeleteBot { files } => (
             genmubot_client_core::i18n::t(
                 "删除「{0}」？",
@@ -1450,6 +1450,16 @@ fn confirm(s: &State, k: &Kit, bot: &Value, width: f32) -> Option<(El, f32)> {
             false,
         ),
     };
+    if matches!(confirmation, Confirmation::MoveComputer(..))
+        && !bot["team"].is_object()
+        && s.moves_bots()
+        && s.catalogue(Some(&id))["company"] != true
+    {
+        body.push('\n');
+        body.push_str(&tr(
+            "当前模型不可用时，可能恢复此 Bot 在目标设备上用过的模型，包括付费 API。",
+        ));
+    }
     let error = matches!(confirmation, Confirmation::DeleteBot { .. })
         .then(|| s.bot_details.errors.get(&format!("/bots/{id}")))
         .flatten()

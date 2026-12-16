@@ -210,6 +210,16 @@ fn identity(id: &str, form: &VendorForm) -> Result<(String, String, String), Api
 }
 
 pub(super) async fn save(a: &App, node: &NodeContext, id: String, form: VendorForm) -> ApiResult {
+    discover(a, node, id, form, None).await
+}
+
+async fn discover(
+    a: &App,
+    node: &NodeContext,
+    id: String,
+    form: VendorForm,
+    refreshing: Option<&str>,
+) -> ApiResult {
     if a.desktop_primary.is_some() && scoped_preset(&id).is_none() {
         return Err(bad(SCOPED_VENDOR_ONLY));
     }
@@ -217,6 +227,16 @@ pub(super) async fn save(a: &App, node: &NodeContext, id: String, form: VendorFo
     let slot = slot(&node.0, &id);
     let old = a.node_providers.get(&slot);
     let previous = old.as_ref().and_then(NodeVendor::read);
+    // Checking an existing copy must not detach it from its primary.
+    let synced = if let Some(model) = refreshing {
+        let saved = previous.as_ref().ok_or_else(missing)?;
+        if !google_transition(model, &json!(saved.choices)) {
+            return Ok(Json(Value::Null));
+        }
+        saved.vendor.synced.clone()
+    } else {
+        None
+    };
     let key = form.api_key.trim();
     valid_vendor_key(&id, key, false)?;
     if key.is_empty()
@@ -275,8 +295,7 @@ pub(super) async fn save(a: &App, node: &NodeContext, id: String, form: VendorFo
             base_url,
             api_key,
             models,
-            // Saved here: this computer's own from now on.
-            synced: None,
+            synced,
             replaces: None,
         },
         error,
@@ -295,6 +314,9 @@ pub(super) async fn save(a: &App, node: &NodeContext, id: String, form: VendorFo
                 Ok(true)
             })
             .map_err(bad)?;
+        if vendor.vendor.id == GOOGLE {
+            a.probes.bump_vendor_version(&slot);
+        }
         Ok(Json(vendor.row()))
     })
 }
@@ -496,7 +518,33 @@ pub fn sync_candidates(a: &App, ids: &[String]) -> Result<Vec<SyncVendor>, ApiEr
         .collect()
 }
 
-#[allow(dead_code)]
+/// Resolve a real turn after the synchronous permission check. Older desktop
+/// copies have their own key and catalogue, independent of local Bots.
+pub async fn node_turn(
+    a: &App,
+    target: &RemoteTarget,
+    engine: &str,
+    choice: &mut bot_config::ModelChoice,
+) -> Result<runner::Vendor, String> {
+    let vendor = node_launch(a, target, engine, choice)?;
+    let Some(model) = choice.model.as_deref() else {
+        return Ok(vendor);
+    };
+    if vendor.id != GOOGLE
+        || !google_transition(model, &Value::Null)
+        || a.probes.vendor_version(&slot(target, GOOGLE)) != 0
+    {
+        return Ok(vendor);
+    }
+    let node = NodeContext(target.clone());
+    let _ = tokio::time::timeout(
+        Duration::from_secs(3),
+        discover(a, &node, GOOGLE.into(), VendorForm::default(), Some(model)),
+    )
+    .await;
+    node_launch(a, target, engine, choice)
+}
+
 pub fn node_launch(
     a: &App,
     target: &RemoteTarget,
@@ -522,9 +570,15 @@ pub fn node_launch(
         .ok_or("该节点尚未配置这个供应商的 API Key")?;
     // Read the model and its controls from the same node copy as the key.
     // This computer may also run a personal service with an unrelated catalogue.
-    if choice.model.is_none() {
-        choice.model =
-            preferred_vendor_model(&saved.vendor.models, Some(&json!(saved.choices)), true);
+    if choice.model.is_none() || (id == GOOGLE && saved.error.is_none()) {
+        let choices = json!(saved.choices);
+        if choice
+            .model
+            .as_deref()
+            .is_none_or(|id| google_removed(id, &saved.vendor.models, &choices))
+        {
+            choice.model = preferred_vendor_model(&saved.vendor.models, Some(&choices), true);
+        }
     }
     if engine == "gemini" && choice.model.is_none() {
         return Err(GEMINI_SOURCE_REQUIRED.into());
@@ -586,6 +640,9 @@ fn api_node_defaults_stay_with_the_selected_source() {
     assert_eq!(vendor.id, GOOGLE);
     assert_eq!(choice.model.as_deref(), Some("gemini-second"));
     assert!(choice.effort.is_none() && choice.speed.is_none());
+    choice.model = Some("gemini-2.5-flash-lite".into());
+    node_launch(&a, &target, "gemini", &mut choice).unwrap();
+    assert_eq!(choice.model.as_deref(), Some("gemini-second"));
     assert!(node_launch(&a, &target, "gemini", &mut select(VERTEX)).is_err());
     assert!(node_launch(&a, &target, "opencode", &mut select(GOOGLE)).is_err());
     for preset in PRESETS.iter().filter(|p| !is_local_vendor(p.id)) {

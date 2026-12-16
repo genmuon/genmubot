@@ -105,7 +105,7 @@ pub fn cli(a: &crate::App, binary: impl AsRef<std::ffi::OsStr>) -> Command {
 #[cfg(not(windows))]
 pub fn computer_cli_environment(command: &mut Command, profile: &Profile, cli: &str) {
     let home = profile.cli_home();
-    command.env("HOME", home);
+    cli_home(command, home);
     match cli {
         "claude" if profile.claude != home.join(".claude") => {
             command.env("CLAUDE_CONFIG_DIR", &profile.claude);
@@ -114,6 +114,17 @@ pub fn computer_cli_environment(command: &mut Command, profile: &Profile, cli: &
             command.env("CODEX_HOME", &profile.codex);
         }
         _ => {}
+    }
+}
+
+fn cli_home(command: &mut Command, home: &std::path::Path) {
+    command.env("HOME", home);
+    // Claude Code locates the macOS login by USER, even if HOME and LOGNAME are set.
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("USER").is_none_or(|user| user.is_empty()) {
+        if let Some(user) = crate::service::login_name(home) {
+            command.env("USER", user);
+        }
     }
 }
 
@@ -130,15 +141,13 @@ pub fn machine_cli_path(profile: &Profile) -> std::ffi::OsString {
 /// else of the backend's. Explicit config-dir variables can select different macOS Keychain
 /// entries even when they spell the default directory, so only a non-default one is named.
 pub fn machine_cli_environment(command: &mut Command, profile: &Profile) {
-    command
-        .env_clear()
-        .env("PATH", machine_cli_path(profile))
-        .env("HOME", &profile.home);
+    command.env_clear().env("PATH", machine_cli_path(profile));
     for name in ["USER", "LOGNAME", "LANG", "LC_CTYPE"] {
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
         }
     }
+    cli_home(command, &profile.home);
     #[cfg(not(windows))]
     for (cli, variable, folder) in [
         ("claude", "CLAUDE_CONFIG_DIR", &profile.claude),
@@ -335,6 +344,49 @@ fn native_codex_config_only_selects_a_supported_auth_store() {
     assert_eq!(codex_auth_store(&reply(json!("auto"))), Some("auto"));
     assert_eq!(codex_auth_store(&reply(json!("ephemeral"))), None);
     assert_eq!(codex_auth_store(&json!({"error":"unavailable"})), None);
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn macos_login_and_launch_keep_the_cli_user_when_the_launcher_has_none() {
+    // Run in a child so environment changes cannot affect another test.
+    if std::env::var_os("USER").is_some() {
+        assert!(std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("macos_login_and_launch_keep_the_cli_user_when_the_launcher_has_none")
+            .env_remove("USER")
+            .env_remove("LOGNAME")
+            .status()
+            .unwrap()
+            .success());
+        return;
+    }
+    let (home, _) = crate::service::account().unwrap();
+    let private = tempfile::tempdir().unwrap();
+    let mut isolated = Command::new("claude");
+    cli_home(&mut isolated, private.path());
+    assert!(!isolated.as_std().get_envs().any(|(k, _)| k == "USER"));
+    let profile = Profile {
+        home: private.path().into(),
+        history: Some(home.clone()),
+        codex: home.join(".codex"),
+        claude: home.join(".claude"),
+    };
+    for machine in [false, true] {
+        let mut cmd = Command::new("claude");
+        if machine {
+            machine_cli_environment(&mut cmd, &profile.computer_cli());
+        } else {
+            computer_cli_environment(&mut cmd, &profile, "claude");
+        }
+        let env = cmd
+            .as_std()
+            .get_envs()
+            .collect::<std::collections::HashMap<_, _>>();
+        assert!(env
+            .get(std::ffi::OsStr::new("USER"))
+            .is_some_and(|v| v.is_some_and(|u| !u.is_empty())));
+        assert!(!env.contains_key(std::ffi::OsStr::new("CLAUDE_CONFIG_DIR")));
+    }
 }
 
 #[cfg(all(test, not(windows)))]
