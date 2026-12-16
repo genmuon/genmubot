@@ -457,7 +457,7 @@ fn read_quote(quote: &MessageReply, k: &Kit) -> El {
                 .as_deref()
                 .filter(|c| !c.target.is_empty() && !c.meta.is_empty() && c.title == title)
                 .map_or(meta, |c| c.meta.as_str());
-            let mut row = col().min_w(0.0).w_full().py(7.0).px(10.0).gap(3.0).child(
+            let mut row = col().min_w(0.0).w_full().py(7.0).gap(3.0).child(
                 text(title)
                     .font(font(k, 14.0, 500.0))
                     .color(k.c.text_base)
@@ -475,7 +475,7 @@ fn read_quote(quote: &MessageReply, k: &Kit) -> El {
             rows.push(row);
         } else {
             if !rows.is_empty() {
-                body = body.child(super::divided(k, std::mem::take(&mut rows)));
+                body = body.child(super::grouped(k, std::mem::take(&mut rows)));
             }
             let heading = first || label != line;
             // Widget buttons and image captions stay inert in a saved copy.
@@ -503,7 +503,7 @@ fn read_quote(quote: &MessageReply, k: &Kit) -> El {
         first = false;
     }
     if !rows.is_empty() {
-        body = body.child(super::divided(k, rows));
+        body = body.child(super::grouped(k, rows));
     }
     body
 }

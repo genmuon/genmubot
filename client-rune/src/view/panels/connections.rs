@@ -2649,8 +2649,7 @@ fn prompt(k: &Kit, title: &str, dialog: El) -> El {
     crate::theme::card(k)
         .role("alertdialog")
         .label(title.to_owned())
-        .clip_rounded(crate::theme::radius::MD)
-        .child(dialog)
+        .child(dialog.clip_rounded(crate::theme::radius::MD))
 }
 
 pub(crate) fn has_detail(s: &State) -> bool {

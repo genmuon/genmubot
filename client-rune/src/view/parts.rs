@@ -262,9 +262,7 @@ pub(crate) fn list_box(k: &Kit, key: &str, shown: f32, lines: impl IntoIterator<
         }
         list = list.child(line.w_full().min_h(32.0).px(10.0));
     }
-    crate::theme::card(k)
-        .clip_rounded(crate::theme::radius::MD)
-        .child(scrollbar(k, list))
+    crate::theme::card(k).child(scrollbar(k, list).clip_rounded(crate::theme::radius::MD))
 }
 
 /// A tooltip: a raised surface, 6 by 8 inside, caption type in tabular figures, with the
@@ -648,7 +646,7 @@ impl Textarea {
         self.on_change = Some(Box::new(f));
         self
     }
-    pub fn build(self, k: &Kit) -> El {
+    fn field(&mut self, k: &Kit) -> El {
         let ink = k.c.text_base;
         let style = font(k, 13.0, 400.0).lh(line(k, 13.0) * 1.6);
         let name = if self.label.is_empty() {
@@ -665,8 +663,8 @@ impl Textarea {
             .label(name)
             .disabled(self.disabled);
         if !self.disabled {
-            let changed = self.on_change.map(std::rc::Rc::new);
-            if let Some(f) = self.on_edit {
+            let changed = self.on_change.take().map(std::rc::Rc::new);
+            if let Some(f) = self.on_edit.take() {
                 let f = std::rc::Rc::new(f);
                 let (line, typing) = (f.clone(), changed.clone());
                 field = field.on_edit(move |s: &mut State| f(s));
@@ -688,6 +686,30 @@ impl Textarea {
                 field = field.on_input_change(move |s: &mut State, tx| f(s, tx));
             }
         }
+        field
+    }
+
+    /// A writing surface in an existing card. The whole blank area accepts a click.
+    pub(super) fn document(mut self, k: &Kit) -> El {
+        let field = self.field(k);
+        let body = col()
+            .role("textbox")
+            .w_full()
+            .grow(1.0)
+            .min_h(line(k, 13.0) * 1.6)
+            .scroll(rune::ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(field.grow(1.0));
+        if self.disabled {
+            body.opacity(0.45)
+        } else {
+            body
+        }
+    }
+
+    pub fn build(mut self, k: &Kit) -> El {
+        let field = self.field(k);
         let body =
             col()
                 .w_full()

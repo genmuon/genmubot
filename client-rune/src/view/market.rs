@@ -574,32 +574,37 @@ fn detail(s: &State, item: &Value, k: &Kit) -> El {
     let stats = &item["stats"];
     let manifest = &item["manifest"];
     let requests = &manifest["requests"];
+    let mut overview = vec![
+        super::list_row(
+            k,
+            "market-detail-head",
+            emoji(s, manifest, 56.0, k),
+            str_at(item, "name"),
+            k.c.text_base,
+            Some(str_at(author, "name").to_owned()),
+            Some(
+                text(tr("免费"))
+                    .font(font(k, 14.0, 500.0))
+                    .color(k.c.text_accent),
+            ),
+        )
+        .py(4.0),
+    ];
+    let pitch = str_at(item, "summary");
+    if !pitch.trim().is_empty() {
+        overview.push(
+            text(pitch.to_owned())
+                .font(font(k, 14.0, 400.0).lh(crate::theme::line(k, 19.6)))
+                .color(k.c.text_base)
+                .wrap_anywhere()
+                .py(6.0),
+        );
+    }
     let mut body = col()
         .key("market-detail")
         .w_full()
         .gap(12.0)
-        .child(
-            super::list_row(
-                k,
-                "market-detail-head",
-                emoji(s, manifest, 56.0, k),
-                str_at(item, "name"),
-                k.c.text_base,
-                Some(str_at(author, "name").to_owned()),
-                Some(
-                    text(tr("免费"))
-                        .font(font(k, 14.0, 500.0))
-                        .color(k.c.text_accent),
-                ),
-            )
-            .px(8.0),
-        )
-        .child(
-            text(str_at(item, "summary").to_owned())
-                .font(font(k, 14.0, 400.0).lh(crate::theme::line(k, 19.6)))
-                .color(k.c.text_base)
-                .wrap_anywhere(),
-        )
+        .child(super::grouped(k, overview).key("market-detail-overview"))
         .child(stat_group(
             &[
                 (tr("好评率"), share(item), None),
@@ -1355,8 +1360,7 @@ pub(in crate::view) fn stat_group(
 ) -> El {
     let mut slab = crate::theme::raise_on(k, row(), crate::theme::lifted_fill(k))
         .w_full()
-        .radius(crate::theme::radius::MD)
-        .clip_rounded(crate::theme::radius::MD);
+        .radius(crate::theme::radius::MD);
     for (index, (label, value, unit)) in items.iter().enumerate() {
         if index > 0 {
             slab = slab.child(el().w(1.0).h_full().fill(crate::theme::separator(k)));

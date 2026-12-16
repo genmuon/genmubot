@@ -3,8 +3,8 @@
 //! GitHub's own page stays one key away in the header.
 use super::*;
 use crate::view::badge::{Tone, badge};
-use crate::view::diff;
 use crate::view::timeline::approvals::label as muted;
+use crate::view::{diff, reader};
 use genmubot_client_core::i18n::t;
 use std::collections::{HashMap, HashSet};
 
@@ -832,32 +832,6 @@ fn byline(s: &State, k: &Kit, pull: &Value, login: &str, when: String) -> El {
         .child(muted(when, k))
 }
 
-fn fact(k: &Kit, name: &str, value: Option<El>) -> Option<El> {
-    Some(
-        row()
-            .w_full()
-            .min_h(28.0)
-            .gap(12.0)
-            .center_y()
-            .child(
-                muted(tr(name), k)
-                    .min_w(crate::theme::line(k, 56.0))
-                    .max_w(crate::theme::line(k, 108.0))
-                    .shrink(),
-            )
-            .child(value?.grow(1.0).min_w(0.0)),
-    )
-}
-
-fn words(k: &Kit, value: String) -> Option<El> {
-    (!value.is_empty()).then(|| {
-        text(value)
-            .font(font(k, 13.0, 400.0))
-            .color(k.c.text_base)
-            .wrap_anywhere()
-    })
-}
-
 fn failed_check_names(pull_data: &Value) -> Vec<String> {
     pull_data["checks"]
         .as_array()
@@ -1656,30 +1630,31 @@ fn discussion_tab(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
         "{0} 个文件 · +{1} −{2}",
         &[&count("files"), &count("additions"), &count("deletions")],
     );
+    let mut rows = Vec::new();
+    let author = said("author");
+    if !author.is_empty() {
+        let who = row()
+            .gap(6.0)
+            .center_y()
+            .child(portrait(s, k, pull_data, &author, 20.0))
+            .child(reader::value(k, author).min_w(0.0).grow(1.0));
+        rows.push(reader::fact(k, "作者", who));
+    }
+    for (name, value) in [
+        ("分支", branch),
+        ("改动", change),
+        ("更新时间", at(&pull_data["updated_at"])),
+    ] {
+        if !value.trim().is_empty() {
+            rows.push(reader::fact(k, name, reader::value(k, value)));
+        }
+    }
     let mut page = col()
         .key("pull-card-body")
         .w_full()
         .gap(12.0)
         .child(labels)
-        .child(
-            sheet(k)
-                .children(fact(
-                    k,
-                    "作者",
-                    Some(said("author"))
-                        .filter(|who| !who.is_empty())
-                        .map(|who| {
-                            row()
-                                .gap(6.0)
-                                .center_y()
-                                .child(portrait(s, k, pull_data, &who, 20.0))
-                                .children(words(k, who))
-                        }),
-                ))
-                .children(fact(k, "分支", words(k, branch)))
-                .children(fact(k, "改动", words(k, change)))
-                .children(fact(k, "更新时间", words(k, at(&pull_data["updated_at"])))),
-        );
+        .child(super::super::grouped(k, rows).key("pull-facts"));
     let body = shown(&said("body"));
     if !body.is_empty() {
         page = page.child(sheet(k).child(super::super::markdown::render(s, &body, false, 13.0, k)));

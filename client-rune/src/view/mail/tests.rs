@@ -77,9 +77,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     } else {
         // The widget's list, and the card a letter or a draft opens in beside it.
         let id = s.mail.current.clone().unwrap_or_default();
-        row()
-            .child(widget(s, &k, &id).w(560.0).h(2000.0))
-            .children((s.panel.as_deref() == Some(CARD)).then(|| card(s, &k).w(600.0).h(2000.0)))
+        row().child(widget(s, &k, &id).w(560.0).h(2000.0)).children(
+            (s.panel.as_deref() == Some(CARD)).then(|| card(s, &k, 600.0).w(600.0).h(2000.0)),
+        )
     };
     let menu = (s.panel.as_deref() == Some(FOLDERS_MENU))
         .then(|| folders_menu(s, &k))
@@ -90,6 +90,19 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .children(menu)
         .children(confirm_layer(s, &k, [1200.0, 2000.0], true))
 }
+fn card_runtime(s: State, size: (f32, f32)) -> Runtime<State> {
+    let mut rt = Runtime::new(
+        s,
+        |s, cx| card(s, &Kit::neutral(false), cx.window_size().0),
+        size,
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    rt
+}
+
 fn runtime(s: State) -> Runtime<State> {
     let mut rt = Runtime::new(s, view, (1200.0, 2000.0), Env::new(false, 1.0));
     for _ in 0..4 {
@@ -328,8 +341,8 @@ fn point(rt: &mut Runtime<State>, key: &str) {
     rt.settle_all();
     rt.frame(0.0);
 }
-#[test]
-fn the_letters_key_under_the_pointer_says_what_it_does() {
+
+fn fixture_with_archive_and_junk() -> State {
     let mut s = fixture();
     let b = s.mail.mailbox_mut().unwrap();
     for (name, role) in [("Archive", "archive"), ("Junk", "junk")] {
@@ -339,7 +352,12 @@ fn the_letters_key_under_the_pointer_says_what_it_does() {
             role: Some(role.into()),
         });
     }
-    let mut rt = runtime(s);
+    s
+}
+
+#[test]
+fn the_letters_key_under_the_pointer_says_what_it_does() {
+    let mut rt = runtime(fixture_with_archive_and_junk());
     let tools = [
         ("mail-archive", "归档"),
         ("mail-junk", "垃圾邮件"),
@@ -375,33 +393,213 @@ fn the_letters_key_under_the_pointer_says_what_it_does() {
     assert!(rt.find("mail-junk").is_none());
 }
 #[test]
-fn the_drafts_key_under_the_pointer_opens_out_and_the_rest_close() {
+fn all_mail_actions_fit_when_the_window_is_narrow_and_zoomed() {
+    let mut s = fixture_with_archive_and_junk();
+    let b = s.mail.mailbox_mut().unwrap();
+    b.letter
+        .as_mut()
+        .unwrap()
+        .cc
+        .push("other@example.invalid".into());
+    let mut rt = card_runtime(s, (320.0 / 1.3, 420.0));
+    let [left, _, width, _] = rt.presented("mail-letter-footer").unwrap().0;
+    for key in [
+        "mail-letter-reply",
+        "mail-letter-reply-all",
+        "mail-letter-forward",
+        "mail-archive",
+        "mail-junk",
+        "mail-delete",
+        "mail-to-chat",
+    ] {
+        point(&mut rt, key);
+        let [x, _, w, _] = rt.presented(key).unwrap().0;
+        assert!(
+            x >= left - 0.01 && w >= 24.0 && x + w <= left + width + 0.01,
+            "{key}"
+        );
+    }
+}
+
+#[test]
+fn draft_actions_keep_their_positions_when_the_pointer_crosses_the_row() {
     let mut s = fixture();
     s.mail.reply().unwrap();
     let mut rt = runtime(s);
-    let words_of = |rt: &Runtime<State>| {
-        ["mail-compose-send", "mail-compose-discard"].map(|key| words(rt, key))
-    };
-    assert_eq!(words_of(&rt), [vec!["发送".to_owned()], vec![]]);
-    let (x, y) = rt.find("mail-compose-discard").unwrap();
-    rt.pointer_move(x, y);
-    rt.frame(0.0);
-    rt.settle_all();
-    rt.frame(0.0);
-    assert_eq!(words_of(&rt), [vec![], vec!["放弃草稿".to_owned()]]);
-    // Still under the pointer once it has opened out, so it stays open.
-    let (x, y) = rt.find("mail-compose-discard").unwrap();
-    rt.pointer_move(x, y);
-    rt.frame(0.0);
-    rt.settle_all();
-    rt.frame(0.0);
-    assert_eq!(words_of(&rt), [vec![], vec!["放弃草稿".to_owned()]]);
-    rt.pointer_move(0.0, 0.0);
-    rt.frame(0.0);
-    rt.settle_all();
-    rt.frame(0.0);
-    assert_eq!(words_of(&rt), [vec!["发送".to_owned()], vec![]]);
+    let actions = ["mail-compose-send", "mail-compose-discard"];
+    let bounds = |rt: &Runtime<State>| actions.map(|key| rt.presented(key).unwrap().0);
+    let before = bounds(&rt);
+    for key in ["mail-compose-discard", "mail-compose-send"] {
+        point(&mut rt, key);
+        assert_eq!(bounds(&rt), before);
+        assert_eq!(words(&rt, "mail-compose-send"), ["发送"]);
+    }
+    click(&mut rt, "mail-compose-discard");
+    assert!(matches!(
+        rt.state.mail.confirmation,
+        Some(Confirmation::DiscardDraft(_))
+    ));
 }
+
+#[test]
+fn composing_lines_up_the_whole_card_and_uses_the_blank_space_for_typing() {
+    for (width, height) in [(320.0, 440.0), (640.0, 715.0)] {
+        let mut s = fixture();
+        s.mail
+            .mailbox_mut()
+            .unwrap()
+            .status
+            .as_mut()
+            .unwrap()
+            .address = Some("a-very-long-mailbox-for-narrow-window-tests@example.invalid".into());
+        s.mail.reply().unwrap();
+        s.mail
+            .attach_space_file("project/summary.pdf".into(), "report.pdf".into(), 4096);
+        let mut rt = card_runtime(s, (width, height));
+        for show_cc in [false, true] {
+            if show_cc {
+                click(&mut rt, "mail-show-cc");
+            }
+            let rect = |key| {
+                rt.presented(key)
+                    .unwrap_or_else(|| panic!("missing {key}"))
+                    .0
+            };
+            let right = |key| {
+                let [x, _, w, _] = rect(key);
+                x + w
+            };
+            let left = rect("mail-card-title")[0];
+            let end = right("mail-card-close");
+            assert!(
+                (left - (width - end)).abs() < 1.0,
+                "width {width}: {left}..{end}"
+            );
+            assert!(right("mail-from-account") <= rect("mail-card-close")[0]);
+            for key in ["mail-draft-envelope", "mail-editor"] {
+                assert_eq!(rect(key)[0], left, "{key}");
+                assert_eq!(right(key), end, "{key}");
+            }
+            assert_eq!(rect("mail-compose-discard")[0], left);
+            assert_eq!(right("mail-compose-send"), end);
+            let field_x = rect("mail-draft-to-mail-1")[0];
+            assert_eq!(field_x, rect("mail-draft-subject-mail-1")[0]);
+            let label_span = field_x - rect("mail-draft-envelope")[0];
+            assert!(label_span <= 80.0, "label and gap use {label_span} points");
+            if show_cc {
+                assert_eq!(field_x, rect("mail-draft-cc-mail-1")[0]);
+            }
+            assert_eq!(rect("mail-format-bold")[1], rect("mail-attach")[1]);
+            assert!(right("mail-format-quote") <= rect("mail-attach")[0]);
+            let [_, y, _, h] = rect("mail-draft-files");
+            assert!(y + h <= rect("mail-compose-send")[1]);
+            let [x, y, w, h] = rect("mail-draft-text-mail-1");
+            assert!(h >= 60.0);
+            if show_cc {
+                rt.pointer_down(x + w / 2.0, y + h - 8.0);
+                rt.pointer_up(x + w / 2.0, y + h - 8.0);
+                rt.ime(rune::Ime::Commit("正文".into()));
+                rt.frame(0.0);
+                assert_eq!(rt.state.mail.compose().unwrap().text.text, "正文");
+                click(&mut rt, "mail-unattach-0");
+                assert!(rt.state.mail.compose().unwrap().files.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn adding_cc_focuses_the_field_and_only_an_empty_cc_can_be_hidden() {
+    let mut s = fixture();
+    s.mail.reply().unwrap();
+    let mut rt = runtime(s);
+    click(&mut rt, "mail-show-cc");
+    click(&mut rt, "mail-hide-cc");
+    assert!(rt.find("mail-draft-cc-mail-1").is_none());
+    click(&mut rt, "mail-show-cc");
+    rt.ime(rune::Ime::Commit("cc@example.invalid".into()));
+    rt.frame(0.);
+    assert_eq!(
+        rt.state.mail.compose().unwrap().cc.text,
+        "cc@example.invalid"
+    );
+    assert!(rt.find("mail-hide-cc").is_none());
+}
+
+#[test]
+fn send_confirmation_remains_reachable_with_a_short_window() {
+    let mut s = fixture();
+    s.mail.reply().unwrap();
+    let draft = s.mail.compose_mut().unwrap();
+    draft.show_cc = true;
+    draft.uncertain = true;
+    s.mail
+        .attach_space_file("draft/report.pdf".into(), "report.pdf".into(), 4096);
+    let mut rt = card_runtime(s, (290.0, 368.0));
+    let send = rt.presented("mail-compose-send").unwrap().0;
+    click(&mut rt, "mail-compose-send");
+    assert!(rt.state.mail.actions.is_empty());
+    rt.wheel(15.0, 140.0, -800.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    let [_, y, _, h] = rt.presented("mail-uncertain-checked").unwrap().0;
+    assert!(
+        y > 48.0 && y + h < send[1],
+        "checkbox {y} + {h}, send {send:?}"
+    );
+    assert_eq!(rt.presented("mail-compose-send").unwrap().0, send);
+    click(&mut rt, "mail-uncertain-checked");
+    assert!(rt.state.mail.compose().unwrap().checked_sent);
+}
+
+#[test]
+fn long_drafts_and_attachments_scroll_without_moving_the_send_button() {
+    // The smaller case is the layout space left at 130% zoom.
+    for size in [(334.0, 470.0), (246.0, 354.0)] {
+        check_draft_scrolling(size);
+    }
+}
+
+fn check_draft_scrolling(size: (f32, f32)) {
+    let mut s = fixture();
+    s.mail.reply().unwrap();
+    let draft = s.mail.compose_mut().unwrap();
+    draft.show_cc = true;
+    draft.text = rune::TextEdit::new("A long line of mail.\n".repeat(300));
+    let count = crate::attachments::MAX_DRAFT_FILES;
+    for i in 0..count {
+        let file = format!("long-{}-{i}.pdf", "name".repeat(15));
+        s.mail.attach_space_file(file.clone(), file, 4096);
+    }
+    let mut rt = card_runtime(s, size);
+    let doc = rt.presented("mail-draft-text-mail-1").unwrap().0;
+    let files = rt.presented("mail-draft-files").unwrap().0;
+    let send = rt.presented("mail-compose-send").unwrap().0;
+    let editor = rt.presented("mail-editor").unwrap().0;
+    let bold = rt.presented("mail-format-bold").unwrap().0;
+    let clip = rt.presented("mail-attach").unwrap().0;
+    assert_eq!(bold[1], clip[1]);
+    assert!(clip[0] + clip[2] <= editor[0] + editor[2]);
+    assert!(doc[3] >= 20.0 && doc[1] + doc[3] < files[1]);
+    assert!(
+        files[1] + files[3] <= editor[1] + editor[3],
+        "{files:?} outside {editor:?}"
+    );
+    assert!(editor[1] + editor[3] < send[1]);
+    rt.wheel(files[0] + 20.0, files[1] + 16.0, -800.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    let last = format!("mail-unattach-{}", count - 1);
+    let (_, y) = rt.find(&last).unwrap();
+    assert!(
+        (files[1]..files[1] + files[3]).contains(&y),
+        "{last} at {y}"
+    );
+    assert_eq!(rt.presented("mail-compose-send").unwrap().0, send);
+    click(&mut rt, &last);
+    assert_eq!(rt.state.mail.compose().unwrap().files.len(), count - 1);
+}
+
 #[test]
 fn a_draft_nobody_wrote_in_is_gone_on_the_way_back() {
     let letter = || fixture().mail.mailbox_mut().unwrap().letter.take();
@@ -1255,6 +1453,259 @@ fn row_context_menu_and_multiselect_actions() {
         rt.state.mail.actions.pop_front(),
         Some(MailAction::Move { ids, to, .. }) if ids == ["1"] && to == "Archive"
     ));
+}
+
+#[test]
+fn letter_fields_share_one_card_and_end_before_the_message() {
+    let mut s = fixture();
+    let letter = s.mail.mailbox_mut().unwrap().letter.as_mut().unwrap();
+    letter.to = vec!["team@example.invalid".into()];
+    letter.cc = vec!["support@example.invalid".into()];
+    let rt = runtime(s);
+    let [left, top, width, height] = rt.presented("mail-envelope").unwrap().0;
+    let mut last = top;
+    for key in ["mail-head", "mail-from", "mail-to", "mail-cc"] {
+        let [x, y, w, h] = rt.presented(key).unwrap().0;
+        assert!(
+            x > left && x + w < left + width && y >= last && y + h <= top + height,
+            "{key}"
+        );
+        last = y + h;
+    }
+    assert!(rt.presented("mail-letter").unwrap().0[1] >= top + height);
+}
+
+#[test]
+fn the_message_and_quoted_original_share_one_aligned_reading_card() {
+    for width in [320.0, 640.0] {
+        let mut s = fixture();
+        let l = s.mail.mailbox_mut().unwrap().letter.as_mut().unwrap();
+        l.text = "New message\n\n> Original message".into();
+        l.attachments.push(Part {
+            name: "report.pdf".into(),
+            size: 120,
+        });
+        let mut rt = card_runtime(s, (width, 600.0));
+        for step in 0..=2 {
+            if step != 0 {
+                click(&mut rt, "mail-toggle-quote");
+            }
+            let elements = rt.elements();
+            let get = |key| {
+                elements
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap()
+            };
+            let body = get("mail-reading-card");
+            assert_eq!(body.radius, crate::theme::radius::MD);
+            assert_eq!(body.fill, get("mail-envelope").fill);
+            let [left, top, w, h] = body.rect;
+            let end = left + w;
+            for key in ["mail-envelope", "mail-letter-footer"] {
+                let [x, _, width, _] = get(key).rect;
+                assert_eq!((x, width), (left, w), "{key}");
+            }
+            assert_eq!(get("mail-card-title").rect[0], left);
+            let [x, _, w, _] = get("mail-card-close").rect;
+            assert_eq!(x + w, end);
+            let [x, y, w, height] = get("mail-toggle-quote").rect;
+            assert!(x > left && x + w < end && y > top && y + height < top + h);
+            for line in elements
+                .iter()
+                .filter(|e| e.path.starts_with(&body.path) && e.text.is_some() && e.opacity > 0.0)
+            {
+                let [x, y, w, height] = line.rect;
+                assert!(
+                    x > left && x + w < end && y > top && y + height < top + h,
+                    "outside reading card: {:?}",
+                    line.text
+                );
+            }
+            let files = get("mail-attachments");
+            assert!(files.path.starts_with(&body.path));
+            assert_eq!(files.radius, 0.0);
+            let [fx, fy, fw, fh] = files.rect;
+            let [tx, ty, tw, th] = get("mail-letter").rect;
+            assert_eq!((fx, fw), (tx, tw));
+            let [sx, sy, sw, sh] = get("mail-attachment-divider").rect;
+            assert_eq!((sx, sw), (tx, tw));
+            assert!(ty + th <= sy + 0.01 && sy + sh <= fy + 0.01 && fy + fh <= top + h + 0.01);
+            assert!(get("mail-download-part-0").path.starts_with(&files.path));
+            assert!(get("mail-save-part-0").path.starts_with(&files.path));
+            let content = words(&rt, "mail-letter").join(" ");
+            assert!(content.contains("New message"));
+            assert_eq!(content.contains("Original message"), step == 1);
+        }
+    }
+}
+
+#[test]
+fn long_mail_scrolls_to_the_last_attachment_with_the_footer_fixed() {
+    let mut s = fixture();
+    let l = s.mail.mailbox_mut().unwrap().letter.as_mut().unwrap();
+    l.text = format!("{}\n> Previous reply", "A line of text.\n".repeat(48));
+    l.attachments.push(Part {
+        name: "report.pdf".into(),
+        size: 120,
+    });
+    let mut rt = card_runtime(s, (320.0, 440.0));
+    let footer = rt.presented("mail-letter-footer").unwrap().0;
+    assert!(rt.presented("mail-attachments").unwrap().0[1] > footer[1]);
+    rt.wheel(100.0, 200.0, -2000.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    click(&mut rt, "mail-toggle-quote");
+    rt.wheel(100.0, 200.0, -2000.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    let [_, top, _, height] = rt.presented("mail-letter").unwrap().0;
+    let [_, files, _, h] = rt.presented("mail-attachments").unwrap().0;
+    assert!(
+        words(&rt, "mail-letter")
+            .join(" ")
+            .contains("Previous reply")
+    );
+    assert!(
+        top < 0.0 && top + height < files && files + h < footer[1],
+        "body {top}+{height}, files {files}+{h}, footer {footer:?}"
+    );
+    assert_eq!(rt.presented("mail-letter-footer").unwrap().0, footer);
+}
+
+#[test]
+fn attachment_only_mail_has_no_empty_body_card() {
+    let mut s = fixture();
+    let letter = s.mail.mailbox_mut().unwrap().letter.as_mut().unwrap();
+    letter.text = "  \n".into();
+    letter.attachments.push(Part {
+        name: "report.pdf".into(),
+        size: 120,
+    });
+    let rt = runtime(s);
+    assert!(rt.find("mail-reading-card").is_some());
+    assert!(rt.find("mail-letter").is_none());
+    assert!(rt.find("mail-attachment-divider").is_none());
+    assert!(rt.find("mail-attachments").is_some());
+}
+
+#[test]
+fn reading_card_only_divides_present_sections_and_preserves_attachment_order() {
+    for text in ["", "A message", "> Quoted message"] {
+        for count in [0, 1, 3] {
+            let mut s = fixture();
+            let letter = s.mail.mailbox_mut().unwrap().letter.as_mut().unwrap();
+            letter.text = text.into();
+            letter.attachments = (0..count)
+                .map(|i| Part {
+                    name: format!("report-{i}.pdf"),
+                    size: 120,
+                })
+                .collect();
+            let mut rt = card_runtime(s, (320.0, 600.0));
+            let has_body = !text.is_empty();
+            assert_eq!(
+                rt.find("mail-reading-card").is_some(),
+                has_body || count != 0
+            );
+            assert_eq!(rt.find("mail-letter").is_some(), has_body);
+            assert_eq!(rt.find("mail-attachments").is_some(), count != 0);
+            assert_eq!(
+                rt.find("mail-attachment-divider").is_some(),
+                has_body && count != 0
+            );
+            if count == 3 {
+                let [_, y, _, h] = rt.presented("mail-attachments").unwrap().0;
+                let mut last = y;
+                for i in 0..count {
+                    let [_, top, _, height] =
+                        rt.presented(&format!("mail-save-part-{i}")).unwrap().0;
+                    assert!(top >= last && top + height <= y + h);
+                    last = top + height;
+                }
+                click(&mut rt, "mail-save-part-2");
+                assert!(matches!(
+                    rt.state.mail.actions.front(),
+                    Some(MailAction::SaveAttachment { id, index: 2, .. }) if id == "1"
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn saved_letters_share_the_envelope_without_live_mail_controls() {
+    let mut s = fixture();
+    let letter = s.mail.mailbox_mut().unwrap().letter.as_mut().unwrap();
+    letter.attachments.push(Part {
+        name: "report.pdf".into(),
+        size: 120,
+    });
+    let mut rt = Runtime::new(
+        s,
+        |s: &State, _| {
+            let letter = s.mail.mailbox().unwrap().letter.as_ref().unwrap();
+            chat_letter(letter, &s.language, false, &Kit::neutral(false))
+        },
+        (374.0, 530.0),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.find("mail-envelope").is_some());
+    assert!(rt.find("mail-from").is_some());
+    assert!(rt.find("mail-cc").is_none());
+    assert!(rt.find("mail-letter-star").is_none());
+    let body = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("mail-reading-card"))
+        .unwrap();
+    assert_eq!(body.radius, crate::theme::radius::MD);
+    assert!(
+        words(&rt, "mail-reading-card")
+            .join(" ")
+            .contains("report.pdf")
+    );
+    assert!(rt.find("mail-attachment-divider").is_some());
+    assert!(rt.find("mail-download-part-0").is_none());
+    assert!(rt.find("mail-save-part-0").is_none());
+}
+
+#[test]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn long_lists_leave_the_native_message_visible_in_a_narrow_card() {
+    for size in [(380.0, 594.0), (320.0, 440.0)] {
+        let mut s = fixture();
+        let letter = s.mail.mailbox_mut().unwrap().letter.as_mut().unwrap();
+        letter.html = true;
+        letter.subject = Some("Account changes on the current device".into());
+        letter.to = (0..26)
+            .map(|i| format!("recipient-{i}@example.invalid"))
+            .collect();
+        letter.cc = vec!["cc@example.invalid".into()];
+        letter.attachments = (0..16)
+            .map(|i| Part {
+                name: format!("report-{i}.pdf"),
+                size: 100,
+            })
+            .collect();
+        let rt = card_runtime(s, size);
+        let [_, y, _, h] = rt.presented("mail-envelope").unwrap().0;
+        let [left, top, width, height] = rt.presented("content-slot").unwrap().0;
+        let [_, bottom, _, ah] = rt.presented("mail-attachments").unwrap().0;
+        let [x, y0, w, h0] = rt.presented("mail-reading-card").unwrap().0;
+        assert!(
+            left > x && left + width < x + w && top > y0 && bottom + ah <= y0 + h0 + 0.01,
+            "{size:?} card ({x},{y0}) {w}x{h0}, body ({left},{top}) {width}x{height}, files {bottom} + {ah}, header {y} + {h}"
+        );
+        assert!(
+            y + h <= top
+                && top + height <= bottom
+                && height >= 80.0
+                && bottom + ah <= rt.presented("mail-letter-footer").unwrap().0[1],
+            "header {y} + {h}, body {top} + {height}, files {bottom} + {ah}"
+        );
+    }
 }
 
 #[test]

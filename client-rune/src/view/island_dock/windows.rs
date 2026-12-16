@@ -514,6 +514,13 @@ pub(super) fn dock_current(s: &mut State, tx: &mut Tx) {
     }
 }
 
+pub(super) fn show_island(s: &mut State, tx: &mut Tx) {
+    if let Some(id) = current(s, tx.window_key()).cloned() {
+        super::super::panels::close(s);
+        change_mode(s, &id, Mode::Island, tx);
+    }
+}
+
 fn shrink(s: &mut State, tx: &mut Tx) {
     if let Some(id) = current(s, tx.window_key()).cloned() {
         change_mode(s, &id, Mode::Icon, tx);
@@ -832,14 +839,18 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
         return el();
     };
     let folded = mode == Mode::Icon;
-    let label = genmubot_client_core::i18n::t(
-        if folded {
-            "以灵动岛显示 {0}"
-        } else {
-            "打开挂件 {0}"
-        },
-        &[&item.name],
-    );
+    // Distinguish unnamed accounts, but keep a mailbox's chosen display name.
+    let name = if item.mail && (item.name == tr("邮箱") || item.name == tr("邮件")) {
+        s.mail
+            .boxes
+            .get(id)
+            .and_then(|mail| mail.status.as_ref()?.address.as_deref())
+            .filter(|address| !address.is_empty())
+            .unwrap_or(&item.name)
+    } else {
+        &item.name
+    };
+    let label = genmubot_client_core::i18n::t("打开挂件 {0}", &[name]);
     let face = row()
         .key("widget-face")
         .role("button")
@@ -863,51 +874,69 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
             if let Some(id) = current(s, tx.window_key()).cloned()
                 && !gesture::ends_drag(s, &id, tx)
             {
-                change_mode(s, &id, if folded { Mode::Island } else { Mode::Full }, tx);
+                change_mode(s, &id, Mode::Full, tx);
             }
         });
-    let mut face = crate::theme::focus_ring(k, face, ISLAND / 2.0);
-    let mut line = row().center_y().size(mode.size().0, ISLAND);
+    let face = crate::theme::focus_ring(k, face, ISLAND / 2.0);
     if folded {
-        if id == BOT
-            && let Some(dot) = super::super::sidebar::news_dot(s, k)
-        {
-            face = face.child(dot.absolute(ISLAND - 13.0, 6.0));
-        }
-        line = line.child(movable(face, id));
-    } else {
-        let face = face
-            .child(
-                text(item.name)
-                    .font(font(k, 14.0, 600.0))
-                    .color(k.c.text_base)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .truncate(),
-            )
-            .children(
-                item.team
-                    .and_then(|item| super::super::connector_widget::team_mark(item, k)),
-            )
-            .children(shelf_badge(s, id, k, true))
-            .pr(6.0);
-        line = line
-            .child(movable(face, id))
-            .child(super::super::icon_key::round_icon_key_tx(
-                "widget-shrink",
-                tr("最小化"),
-                &icons::MINIMIZE2,
-                28.0,
-                k,
-                Default::default(),
-                shrink,
-            ))
-            .pr(8.0);
+        let notice = if id == BOT {
+            super::super::sidebar::news_dot(s, k)
+        } else if item.mail {
+            let unread = mail_unread_count(s, id);
+            (unread > 0).then(|| {
+                super::super::badge::dot(
+                    genmubot_client_core::i18n::t("{0} 封未读邮件", &[&unread.to_string()]),
+                    k,
+                )
+            })
+        } else {
+            shelf_badge(s, id, k, true)
+        };
+        // A single painted disc. Native glass adds a bright rim at this size.
+        return row()
+            .key("widget-icon")
+            .size(ISLAND, ISLAND)
+            .radius(ISLAND / 2.0)
+            .fill(crate::theme::sheet(s, k))
+            .child(movable(
+                face.children(
+                    notice.map(|dot| dot.key("widget-notice").absolute(ISLAND - 13.0, 6.0)),
+                ),
+                id,
+            ));
     }
-    // Keep the rounded surface inside the compact window without a clipped shadow.
-    col()
-        .clip_rounded(ISLAND / 2.0)
-        .child(island_surface(line, s, k))
+    let face = face
+        .child(
+            text(name.to_owned())
+                .key("widget-name")
+                .mr(6.0)
+                .font(font(k, 14.0, 600.0))
+                .color(k.c.text_base)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .children(
+            item.team
+                .and_then(|item| super::super::connector_widget::team_mark(item, k)),
+        )
+        .children(shelf_badge(s, id, k, true))
+        .pr(6.0);
+    let line = row()
+        .center_y()
+        .size(mode.size().0, ISLAND)
+        .child(movable(face, id))
+        .child(super::super::icon_key::round_icon_key_tx(
+            "widget-shrink",
+            tr("最小化"),
+            &icons::MINIMIZE2,
+            28.0,
+            k,
+            Default::default(),
+            shrink,
+        ))
+        .pr(8.0);
+    island_surface(line, s, k)
 }
 
 #[cfg(test)]
@@ -1358,6 +1387,7 @@ mod tests {
                 press(w, &format!("island-more-{id}"));
                 assert!(w.find("widget-dock").is_some());
                 assert_eq!(w.find("island-delete").is_some(), id == personal);
+                assert!(w.find("widget-island").is_some());
                 assert_eq!(
                     w.find(&format!("island-repositories-{id}")).is_some(),
                     id == personal
@@ -1826,11 +1856,7 @@ mod tests {
             })
         })
         .unwrap();
-        for button in [
-            "island-minimize-fixture-github",
-            "widget-face",
-            "widget-face",
-        ] {
+        for button in ["island-minimize-fixture-github", "widget-face"] {
             rt.with_window(&widget, |w| press(w, button)).unwrap();
             rt.frame(0.);
             assert_eq!(rt.shared_window_keys().len(), 1);
@@ -2019,6 +2045,66 @@ mod tests {
     }
 
     #[test]
+    fn a_mail_island_preserves_a_custom_name_and_leaves_room_for_the_count() {
+        let name = "Customer support for the international store";
+        let (mut rt, full) = opened(
+            |s| {
+                crate::fixtures::mail_inbox(s);
+                s.islands[0]["name"] = name.into();
+            },
+            "fixture-mail",
+        );
+        rt.with_window(&full, |w| {
+            press(w, "island-more-fixture-mail");
+            press(w, "widget-island");
+        })
+        .unwrap();
+        rt.frame(0.);
+        let key = rt.shared_window_keys()[0].to_owned();
+        rt.with_window(&key, |w| {
+            w.frame(0.);
+            let label = w
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("widget-name"))
+                .unwrap();
+            assert_eq!(label.text.as_deref(), Some(name));
+            let [x, _, width, _] = label.rect;
+            let badge = w.presented("island-badge-fixture-mail").unwrap().0;
+            assert!(x + width + 5.0 <= badge[0]);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn compact_mail_opens_in_one_press_and_shows_only_current_unread_status() {
+        let (mut rt, full) = opened(crate::fixtures::mail_inbox, "fixture-mail");
+        rt.with_window(&full, |w| press(w, "mail-minimize"))
+            .unwrap();
+        rt.frame(0.);
+        let key = rt.shared_window_keys()[0].to_owned();
+        rt.with_window(&key, |w| {
+            w.frame(0.);
+            assert!(w.find("widget-icon").is_some());
+            assert!(w.find("widget-compact").is_none());
+            assert!(w.find("widget-notice").is_some());
+            w.update(|s, _| {
+                s.mail.boxes.get_mut("fixture-mail").unwrap().pages.clear();
+            });
+            w.frame(0.);
+            assert!(w.find("widget-notice").is_none());
+            press(w, "widget-face");
+        })
+        .unwrap();
+        rt.frame(0.);
+        assert_eq!(
+            rt.state.island_dock.windows["fixture-mail"].mode,
+            Mode::Full
+        );
+        assert_eq!(rt.shared_window_keys().len(), 1);
+    }
+
+    #[test]
     fn desktop_bots_follow_live_status_without_duplicating_the_narrow_list() {
         let mut rt = runtime();
         rt.update(|s, tx| {
@@ -2036,11 +2122,18 @@ mod tests {
         assert!(rt.find("sidebar-restore").is_some());
         for (button, mode) in [
             ("sidebar-minimize", Mode::Icon),
-            ("widget-face", Mode::Island),
+            ("widget-face", Mode::Full),
+            ("widget-island", Mode::Island),
             ("widget-face", Mode::Full),
         ] {
             let key = rt.shared_window_keys()[0].to_owned();
-            rt.with_window(&key, |w| press(w, button)).unwrap();
+            rt.with_window(&key, |w| {
+                if button == "widget-island" {
+                    press(w, "island-more-bots");
+                }
+                press(w, button);
+            })
+            .unwrap();
             rt.frame(0.0);
             assert_eq!(rt.shared_window_keys().len(), 1);
             assert_eq!(rt.state.island_dock.windows[BOT].mode, mode);
@@ -2115,9 +2208,11 @@ mod tests {
         .unwrap();
         for (button, mode) in [
             ("island-minimize-item", Mode::Icon),
-            ("widget-face", Mode::Island),
+            ("widget-face", Mode::Full),
+            ("widget-island", Mode::Island),
             ("widget-shrink", Mode::Icon),
-            ("widget-face", Mode::Island),
+            ("widget-face", Mode::Full),
+            ("widget-island", Mode::Island),
             ("widget-face", Mode::Full),
             ("island-minimize-item", Mode::Icon),
             ("island-bookmark-item", Mode::Full),
@@ -2127,7 +2222,13 @@ mod tests {
                 rt.update(|s, tx| assert!(poll_windows(s, tx)));
             } else {
                 let key = rt.shared_window_keys()[0].to_owned();
-                rt.with_window(&key, |w| press(w, button)).unwrap();
+                rt.with_window(&key, |w| {
+                    if button == "widget-island" {
+                        press(w, "island-more-item");
+                    }
+                    press(w, button);
+                })
+                .unwrap();
             }
             rt.frame(0.0);
             assert_eq!(rt.shared_window_keys().len(), 1, "{button}");
@@ -2142,6 +2243,8 @@ mod tests {
             );
             let key = rt.shared_window_keys()[0].to_owned();
             assert_eq!(rt.state.island_dock.windows["item"].mode, mode, "{button}");
+            assert!(rt.state.island_dock.popup.is_none(), "{button}");
+            assert!(rt.state.panel.is_none(), "{button}");
             rt.with_window(&key, |w| {
                 w.frame(0.0);
                 assert_eq!(w.find("widget-item").is_some(), mode == Mode::Full);
@@ -2207,6 +2310,14 @@ mod tests {
         })
         .unwrap();
         rt.frame(0.0);
+        assert_eq!(rt.state.island_dock.windows["item"].mode, Mode::Full);
+        let key = window_key(&rt.state, "item");
+        rt.with_window(&key, |w| {
+            press(w, "island-more-item");
+            press(w, "widget-island");
+        })
+        .unwrap();
+        rt.frame(0.);
         assert_eq!(rt.state.island_dock.windows["item"].mode, Mode::Island);
         rt.update(|s, tx| {
             show(s, "item");

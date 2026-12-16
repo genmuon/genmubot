@@ -1790,9 +1790,7 @@ pub fn disclosure(
         );
     }
     bar = bar.child(disclosure_chevron(k, open)).on_press(toggle);
-    let mut block = crate::theme::card(k)
-        .clip_rounded(crate::theme::radius::MD)
-        .child(bar);
+    let mut block = col().w_full().child(bar);
     if open {
         block = block.child(crate::theme::hairline(k)).child(
             col()
@@ -1804,7 +1802,7 @@ pub fn disclosure(
                 .child(content()),
         );
     }
-    block
+    crate::theme::card(k).child(block.clip_rounded(crate::theme::radius::MD))
 }
 
 /// Disclosure quiet: a 24pt caption with its chevron turning down when open.
@@ -1918,6 +1916,17 @@ pub(crate) fn divided(k: &Kit, rows: Vec<El>) -> El {
         list = list.child(line);
     }
     list
+}
+
+/// A single card for a set of fields or records, with dividers only between rows.
+fn grouped(k: &Kit, rows: Vec<El>) -> El {
+    if rows.is_empty() {
+        return col();
+    }
+    crate::theme::card(k)
+        .px(10.0)
+        .py(4.0)
+        .child(divided(k, rows))
 }
 
 /// The same preferred content size drives inline sheets and independent desktop windows.
@@ -2068,7 +2077,7 @@ fn sheet_body(s: &State, k: &Kit, panel: &str, w: f32, viewport: f32, narrow: bo
     } else if panel == space::CARD {
         space::card(s, k)
     } else if panel == mail::CARD {
-        mail::card(s, k)
+        mail::card(s, k, w)
     } else if panel == connector_widget::pull::CARD {
         connector_widget::pull::card(s, k)
     } else if panel == connector_widget::notion::CARD {

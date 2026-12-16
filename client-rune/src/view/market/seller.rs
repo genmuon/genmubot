@@ -903,7 +903,7 @@ pub(super) fn form(s: &State, k: &Kit) -> Option<Sheet> {
 
 /// A labelled field around a control of this form.
 fn field(k: &Kit, label: String, control: El) -> El {
-    super::super::field::field(k, label, false, control)
+    super::super::field::field(k, label, false, control).py(6.0)
 }
 
 fn publish_form(s: &State, form: &PublishDraft, k: &Kit) -> (El, Option<El>) {
@@ -913,35 +913,43 @@ fn publish_form(s: &State, form: &PublishDraft, k: &Kit) -> (El, Option<El>) {
         .w_full()
         .gap(5.5)
         .child(heading(tr("上架一个 Bot"), k))
-        .child(crate::theme::hairline(k))
-        .child(field(
-            k,
-            tr("选择 Bot"),
-            row()
-                .role("radiogroup")
-                .label(tr("选择 Bot"))
-                .w_full()
-                .gap(6.0)
-                .flex_wrap()
-                .children(own_bots(s).map(|bot| bot_chip(s, bot, &form.package.bot, off, k))),
-        ))
-        .child(crate::theme::hairline(k))
-        .child(field(
-            k,
-            tr("一句话介绍"),
-            crate::theme::well(
+        .child(
+            super::super::grouped(
                 k,
-                TextInput::new(&draft.summary)
-                    .label(tr("一句话介绍"))
-                    .width(None)
-                    .disabled(pending(s))
-                    .on_edit(|s: &mut State| &mut s.market.seller.summary)
-                    .plain()
-                    .build(k),
-                draft.summary.focused,
+                vec![
+                    field(
+                        k,
+                        tr("选择 Bot"),
+                        row()
+                            .role("radiogroup")
+                            .label(tr("选择 Bot"))
+                            .w_full()
+                            .gap(6.0)
+                            .flex_wrap()
+                            .children(
+                                own_bots(s).map(|bot| bot_chip(s, bot, &form.package.bot, off, k)),
+                            ),
+                    ),
+                    field(
+                        k,
+                        tr("一句话介绍"),
+                        crate::theme::well(
+                            k,
+                            TextInput::new(&draft.summary)
+                                .label(tr("一句话介绍"))
+                                .width(None)
+                                .disabled(pending(s))
+                                .on_edit(|s: &mut State| &mut s.market.seller.summary)
+                                .plain()
+                                .build(k),
+                            draft.summary.focused,
+                        )
+                        .key("market-seller-summary"),
+                    ),
+                ],
             )
-            .key("market-seller-summary"),
-        ))
+            .key("market-publish-fields"),
+        )
         .child(
             crate::theme::card(k)
                 .child(switch_row(
@@ -1147,8 +1155,7 @@ fn preview_body(s: &State, preview: &Value, k: &Kit) -> El {
     }
     body.child(
         crate::theme::card(k)
-            .clip_rounded(crate::theme::radius::MD)
-            .child(super::super::divided(k, rows)),
+            .child(super::super::divided(k, rows).clip_rounded(crate::theme::radius::MD)),
     )
 }
 
@@ -1217,31 +1224,63 @@ fn listing_form(s: &State, form: &ListingDraft, k: &Kit) -> (El, Option<El>) {
     } else {
         listing.map(super::listing_state)
     };
-    let facts = row()
-        .key("market-listing-facts")
-        .w_full()
-        .gap(8.0)
+    let mut header = row().w_full().center_y().gap(8.0).min_h(36.0);
+    let mut identity = row()
+        .grow(1.0)
+        .min_w(0.0)
         .center_y()
+        .gap(8.0)
         .flex_wrap()
-        .children(state.map(|(state, tone)| badge(tr(state), tone, k)))
-        .children(
-            listing.map(|item| note(t("{0} 人持有", &[&number(item, "holders").to_string()]), k)),
-        );
-    let pitch = listing
+        .child(heading(&form.name, k).shrink());
+    if let Some((label, tone)) = state {
+        identity =
+            identity.child(
+                row()
+                    .key("market-listing-facts")
+                    .center_y()
+                    .gap(8.0)
+                    .flex_wrap()
+                    .child(badge(tr(label), tone, k))
+                    .children(listing.map(|item| {
+                        note(t("{0} 人持有", &[&number(item, "holders").to_string()]), k)
+                    })),
+            );
+    }
+    header = header.child(identity);
+    if !form.blocked && form.confirmation.is_none() {
+        let live = !form.live;
+        header = header.child(button_for(
+            s,
+            k,
+            "market-listing-status",
+            tr(if live { "重新上架" } else { "下架" }),
+            move |s| {
+                if let Some(Form::Listing(form)) = s.market.seller.form.as_mut() {
+                    form.confirmation = Some(live);
+                }
+            },
+        ));
+    }
+    let mut rows = vec![header];
+    if let Some(pitch) = listing
         .map(|item| str_at(item, "summary"))
-        .filter(|summary| !summary.trim().is_empty())
-        .map(|summary| body_text(summary.to_owned(), k));
-    let reason = form
-        .reason
-        .as_deref()
-        .map(|reason| super::super::notice::danger(k, reason));
+        .filter(|s| !s.trim().is_empty())
+    {
+        rows.push(
+            body_text(pitch.to_owned(), k)
+                .py(6.0)
+                .key("market-listing-pitch"),
+        );
+    }
     let mut body = col()
         .w_full()
         .gap(12.0)
-        .child(heading(&form.name, k))
-        .children((state.is_some() || listing.is_some()).then_some(facts))
-        .children(pitch)
-        .children(reason);
+        .child(super::super::grouped(k, rows).key("market-listing-overview"))
+        .children(
+            form.reason
+                .as_deref()
+                .map(|reason| super::super::notice::danger(k, reason)),
+        );
     if form.blocked {
         return (body, None);
     }
@@ -1282,20 +1321,7 @@ fn listing_form(s: &State, form: &ListingDraft, k: &Kit) -> (El, Option<El>) {
         };
         return (body, Some(submit));
     }
-    let live = !form.live;
-    let status = row().w_full().gap(8.0).center_y().child(button_for(
-        s,
-        k,
-        "market-listing-status",
-        tr(if live { "重新上架" } else { "下架" }),
-        move |s| {
-            if let Some(Form::Listing(form)) = s.market.seller.form.as_mut() {
-                form.confirmation = Some(live);
-            }
-        },
-    ));
-    // The one status change, set apart from the facts above it.
-    (body.child(crate::theme::hairline(k)).child(status), None)
+    (body, None)
 }
 
 /// Examples for the author links, in SOCIALS order.
@@ -1309,9 +1335,9 @@ const SAMPLES: [&str; 4] = [
 fn profile_form(s: &State, form: &ProfileDraft, k: &Kit) -> (El, Option<El>) {
     let user = &s.market.account["account"];
     let name = str_at(user, "name");
-    let mut body = col()
+    let body = col()
         .w_full()
-        .gap(5.5)
+        .gap(8.0)
         .child(heading(tr("作者资料"), k))
         .child(
             crate::theme::card(k).child(
@@ -1334,25 +1360,30 @@ fn profile_form(s: &State, form: &ProfileDraft, k: &Kit) -> (El, Option<El>) {
                 .px(10.0),
             ),
         );
-    for (index, (_, label, _)) in SOCIALS.iter().enumerate() {
-        body = body.child(crate::theme::hairline(k)).child(field(
-            k,
-            (*label).to_owned(),
-            crate::theme::well(
+    let links = SOCIALS
+        .iter()
+        .enumerate()
+        .map(|(index, (_, label, _))| {
+            field(
                 k,
-                TextInput::new(&s.market.seller.links[index])
-                    .label(*label)
-                    .placeholder(tr(SAMPLES[index]))
-                    .width(None)
-                    .disabled(pending(s))
-                    .on_edit(move |s: &mut State| &mut s.market.seller.links[index])
-                    .plain()
-                    .build(k),
-                s.market.seller.links[index].focused,
+                (*label).to_owned(),
+                crate::theme::well(
+                    k,
+                    TextInput::new(&s.market.seller.links[index])
+                        .label(*label)
+                        .placeholder(tr(SAMPLES[index]))
+                        .width(None)
+                        .disabled(pending(s))
+                        .on_edit(move |s: &mut State| &mut s.market.seller.links[index])
+                        .plain()
+                        .build(k),
+                    s.market.seller.links[index].focused,
+                )
+                .key(format!("market-profile-link-{index}")),
             )
-            .key(format!("market-profile-link-{index}")),
-        ));
-    }
+        })
+        .collect();
+    let body = body.child(super::super::grouped(k, links).key("market-profile-links"));
     let links = s
         .market
         .seller
@@ -1720,6 +1751,30 @@ mod tests {
             assert!(texts.iter().any(|t| t == want), "missing {want}: {texts:?}");
         }
         assert!(!texts.iter().any(|t| t == "取消"), "{texts:?}");
+        rt.set_viewport((280.0, 500.0), 1.0);
+        rt.update(|s, _| {
+            if let Some(Form::Listing(draft)) = s.market.seller.form.as_mut() {
+                draft.name = "Weekly planning and product quality review".into();
+            }
+        });
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let [x, y, width, height] = rt.presented("market-listing-overview").unwrap().0;
+        for key in [
+            "market-listing-facts",
+            "market-listing-pitch",
+            "market-listing-status",
+        ] {
+            let [a, b, w, h] = rt.presented(key).unwrap().0;
+            assert!(
+                a >= x && b >= y && a + w <= x + width && b + h <= y + height,
+                "{key}"
+            );
+        }
+        let [fx, _, fw, _] = rt.presented("market-listing-facts").unwrap().0;
+        let [sx, _, _, _] = rt.presented("market-listing-status").unwrap().0;
+        assert!(fx + fw <= sx);
         // Asking to unlist is a step that can be cancelled.
         tap(&mut rt, "market-listing-status");
         assert!(
