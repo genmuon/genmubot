@@ -1497,12 +1497,12 @@ fn the_message_and_quoted_original_share_one_aligned_reading_card() {
                     .find(|e| e.key.as_deref() == Some(key))
                     .unwrap()
             };
-            let body = get("mail-letter");
+            let body = get("mail-reading-card");
             assert_eq!(body.radius, crate::theme::radius::MD);
             assert_eq!(body.fill, get("mail-envelope").fill);
             let [left, top, w, h] = body.rect;
             let end = left + w;
-            for key in ["mail-envelope", "mail-attachments", "mail-letter-footer"] {
+            for key in ["mail-envelope", "mail-letter-footer"] {
                 let [x, _, width, _] = get(key).rect;
                 assert_eq!((x, width), (left, w), "{key}");
             }
@@ -1522,7 +1522,17 @@ fn the_message_and_quoted_original_share_one_aligned_reading_card() {
                     line.text
                 );
             }
-            assert!(top + h < get("mail-attachments").rect[1]);
+            let files = get("mail-attachments");
+            assert!(files.path.starts_with(&body.path));
+            assert_eq!(files.radius, 0.0);
+            let [fx, fy, fw, fh] = files.rect;
+            let [tx, ty, tw, th] = get("mail-letter").rect;
+            assert_eq!((fx, fw), (tx, tw));
+            let [sx, sy, sw, sh] = get("mail-attachment-divider").rect;
+            assert_eq!((sx, sw), (tx, tw));
+            assert!(ty + th <= sy + 0.01 && sy + sh <= fy + 0.01 && fy + fh <= top + h + 0.01);
+            assert!(get("mail-download-part-0").path.starts_with(&files.path));
+            assert!(get("mail-save-part-0").path.starts_with(&files.path));
             let content = words(&rt, "mail-letter").join(" ");
             assert!(content.contains("New message"));
             assert_eq!(content.contains("Original message"), step == 1);
@@ -1573,14 +1583,66 @@ fn attachment_only_mail_has_no_empty_body_card() {
         size: 120,
     });
     let rt = runtime(s);
+    assert!(rt.find("mail-reading-card").is_some());
     assert!(rt.find("mail-letter").is_none());
+    assert!(rt.find("mail-attachment-divider").is_none());
     assert!(rt.find("mail-attachments").is_some());
 }
 
 #[test]
+fn reading_card_only_divides_present_sections_and_preserves_attachment_order() {
+    for text in ["", "A message", "> Quoted message"] {
+        for count in [0, 1, 3] {
+            let mut s = fixture();
+            let letter = s.mail.mailbox_mut().unwrap().letter.as_mut().unwrap();
+            letter.text = text.into();
+            letter.attachments = (0..count)
+                .map(|i| Part {
+                    name: format!("report-{i}.pdf"),
+                    size: 120,
+                })
+                .collect();
+            let mut rt = card_runtime(s, (320.0, 600.0));
+            let has_body = !text.is_empty();
+            assert_eq!(
+                rt.find("mail-reading-card").is_some(),
+                has_body || count != 0
+            );
+            assert_eq!(rt.find("mail-letter").is_some(), has_body);
+            assert_eq!(rt.find("mail-attachments").is_some(), count != 0);
+            assert_eq!(
+                rt.find("mail-attachment-divider").is_some(),
+                has_body && count != 0
+            );
+            if count == 3 {
+                let [_, y, _, h] = rt.presented("mail-attachments").unwrap().0;
+                let mut last = y;
+                for i in 0..count {
+                    let [_, top, _, height] =
+                        rt.presented(&format!("mail-save-part-{i}")).unwrap().0;
+                    assert!(top >= last && top + height <= y + h);
+                    last = top + height;
+                }
+                click(&mut rt, "mail-save-part-2");
+                assert!(matches!(
+                    rt.state.mail.actions.front(),
+                    Some(MailAction::SaveAttachment { id, index: 2, .. }) if id == "1"
+                ));
+            }
+        }
+    }
+}
+
+#[test]
 fn saved_letters_share_the_envelope_without_live_mail_controls() {
+    let mut s = fixture();
+    let letter = s.mail.mailbox_mut().unwrap().letter.as_mut().unwrap();
+    letter.attachments.push(Part {
+        name: "report.pdf".into(),
+        size: 120,
+    });
     let mut rt = Runtime::new(
-        fixture(),
+        s,
         |s: &State, _| {
             let letter = s.mail.mailbox().unwrap().letter.as_ref().unwrap();
             chat_letter(letter, &s.language, false, &Kit::neutral(false))
@@ -1596,9 +1658,17 @@ fn saved_letters_share_the_envelope_without_live_mail_controls() {
     let body = rt
         .elements()
         .into_iter()
-        .find(|e| e.key.as_deref() == Some("mail-letter"))
+        .find(|e| e.key.as_deref() == Some("mail-reading-card"))
         .unwrap();
     assert_eq!(body.radius, crate::theme::radius::MD);
+    assert!(
+        words(&rt, "mail-reading-card")
+            .join(" ")
+            .contains("report.pdf")
+    );
+    assert!(rt.find("mail-attachment-divider").is_some());
+    assert!(rt.find("mail-download-part-0").is_none());
+    assert!(rt.find("mail-save-part-0").is_none());
 }
 
 #[test]
@@ -1623,8 +1693,11 @@ fn long_lists_leave_the_native_message_visible_in_a_narrow_card() {
         let [_, y, _, h] = rt.presented("mail-envelope").unwrap().0;
         let [left, top, width, height] = rt.presented("content-slot").unwrap().0;
         let [_, bottom, _, ah] = rt.presented("mail-attachments").unwrap().0;
-        let [x, y0, w, h0] = rt.presented("mail-letter").unwrap().0;
-        assert!(left > x && left + width < x + w && top > y0 && top + height < y0 + h0);
+        let [x, y0, w, h0] = rt.presented("mail-reading-card").unwrap().0;
+        assert!(
+            left > x && left + width < x + w && top > y0 && bottom + ah <= y0 + h0 + 0.01,
+            "{size:?} card ({x},{y0}) {w}x{h0}, body ({left},{top}) {width}x{height}, files {bottom} + {ah}, header {y} + {h}"
+        );
         assert!(
             y + h <= top
                 && top + height <= bottom

@@ -3576,8 +3576,7 @@ pub(super) fn when(raw: Option<&str>, language: &str, full: bool) -> String {
 
 // A native HTML view scrolls independently. Bound its siblings so a long recipient
 // or attachment list cannot push the entire message out of the window.
-fn letter_group(k: &Kit, rows: Vec<El>, inline_html: bool, limit: f32) -> El {
-    let group = super::grouped(k, rows);
+fn letter_section(k: &Kit, group: El, inline_html: bool, limit: f32) -> El {
     if inline_html {
         super::parts::bare_scrollbar(
             k,
@@ -3640,7 +3639,8 @@ fn letter_heading(l: &Letter, language: &str, star: Option<El>, inline_html: boo
             );
         }
     }
-    let fields = letter_group(k, rows, inline_html, 184.0).key("mail-envelope");
+    let fields =
+        letter_section(k, super::grouped(k, rows), inline_html, 184.0).key("mail-envelope");
     col()
         .w_full()
         .gap(12.0)
@@ -3648,18 +3648,38 @@ fn letter_heading(l: &Letter, language: &str, star: Option<El>, inline_html: boo
         .child(fields)
 }
 
-fn message_card(k: &Kit, mut content: El, truncated: bool) -> El {
+fn message_card(k: &Kit, body: Option<El>, files: Vec<El>, inline_html: bool) -> Option<El> {
+    if body.is_none() && files.is_empty() {
+        return None;
+    }
+    let mut card = crate::theme::card(k).key("mail-reading-card").px(10.0);
+    if inline_html {
+        card = card.grow(1.0);
+    }
+    if let Some(body) = body {
+        card = card.child(body);
+        if !files.is_empty() {
+            card = card.child(crate::theme::hairline(k).key("mail-attachment-divider"));
+        }
+    }
+    if !files.is_empty() {
+        let list = super::divided(k, files).py(4.0);
+        card = card.child(letter_section(k, list, inline_html, 96.0).key("mail-attachments"));
+    }
+    Some(card)
+}
+
+fn letter_body(k: &Kit, mut content: El, truncated: bool) -> El {
     if truncated {
         content = content.child(note(tr("邮件正文过长，当前只显示部分内容。"), k));
     }
-    // Clip the expanding quote to the moving face, leaving the card shadow outside it.
-    crate::theme::card(k).key("mail-letter").child(
-        content
-            .w_full()
-            .padding(10.0)
-            .gap(8.0)
-            .clip_rounded(crate::theme::radius::MD),
-    )
+    // Keep text selection and the moving quote above the attachment rows.
+    content
+        .key("mail-letter")
+        .w_full()
+        .py(10.0)
+        .gap(8.0)
+        .clip_rounded(0.0)
 }
 
 fn letter_text(
@@ -3692,7 +3712,7 @@ fn letter_text(
             letter = letter.child(render_parsed_letter_text(quoted, k, k.c.text_muted));
         }
     }
-    Some(message_card(k, letter, truncated))
+    Some(letter_body(k, letter, truncated))
 }
 
 fn part_row(part: &Part, k: &Kit) -> El {
@@ -3706,7 +3726,7 @@ fn part_row(part: &Part, k: &Kit) -> El {
 
 /// A saved letter can be read without binding a view to the currently active mailbox.
 pub(super) fn chat_letter(l: &Letter, language: &str, expanded: bool, k: &Kit) -> El {
-    let mut body = letter_heading(l, language, None, false, k).children(letter_text(
+    let content = letter_text(
         l,
         (&l.text, l.truncated),
         expanded,
@@ -3716,14 +3736,9 @@ pub(super) fn chat_letter(l: &Letter, language: &str, expanded: bool, k: &Kit) -
             }
         },
         k,
-    ));
-    if !l.attachments.is_empty() {
-        body = body.child(super::grouped(
-            k,
-            l.attachments.iter().map(|p| part_row(p, k)).collect(),
-        ));
-    }
-    body
+    );
+    let rows = l.attachments.iter().map(|p| part_row(p, k)).collect();
+    letter_heading(l, language, None, false, k).children(message_card(k, content, rows, false))
 }
 
 fn letter(s: &View<'_>, k: &Kit) -> El {
@@ -3742,8 +3757,9 @@ fn letter(s: &View<'_>, k: &Kit) -> El {
     });
     let inline_html = l.html && PAGES;
     let mut body = letter_heading(l, &s.language, star, inline_html, k);
-    if inline_html {
-        let page = col().grow(1.0).min_h(0.0).child(super::content::mail(
+    let content = if inline_html {
+        body = body.grow(1.0).min_h(0.0);
+        let page = col().child(super::content::mail(
             s,
             k,
             s.mail.current.as_deref().unwrap(),
@@ -3755,13 +3771,13 @@ fn letter(s: &View<'_>, k: &Kit) -> El {
             } else {
                 36.0
             };
-        body = body.grow(1.0).min_h(0.0).child(
-            message_card(k, page, l.truncated)
+        Some(
+            letter_body(k, page, l.truncated)
                 .grow(1.0)
                 .min_h(min_height),
-        );
+        )
     } else {
-        body = body.children(letter_text(
+        letter_text(
             l,
             l.shown_text(!PAGES),
             b.show_quote,
@@ -3771,64 +3787,61 @@ fn letter(s: &View<'_>, k: &Kit) -> El {
                 }
             }),
             k,
-        ));
-    }
-    if !l.attachments.is_empty() {
-        let rows = l
-            .attachments
-            .iter()
-            .enumerate()
-            .map(|(index, part)| {
-                let id = l.id.clone();
-                let mut line = part_row(part, k);
-                {
-                    let id = id.clone();
-                    let name = part.name.clone();
-                    let key = super::icon_key::icon_key(
-                        format!("mail-download-part-{index}"),
-                        tr("下载到这台设备"),
-                        &super::icons::DOWNLOAD,
-                        28.0,
-                        k,
-                        super::icon_key::Look::default().disabled(blocked),
-                        |_| {},
-                    );
-                    line = line.child(if blocked {
-                        key
-                    } else {
-                        key.on_press(s.tx(move |s: &mut State, tx| {
-                            if let Some(scope) =
-                                s.mail.scope().filter(|scope| scope.address.is_some())
-                            {
-                                crate::desktop::downloads::request_mail(
-                                    s,
-                                    scope,
-                                    id.clone(),
-                                    index,
-                                    &name,
-                                    tx,
-                                );
-                            }
-                        }))
-                    });
-                }
-                line.child(tool(
-                    s,
-                    format!("mail-save-part-{index}"),
-                    "存到主服务器",
-                    &super::panels::icons::SERVER,
-                    blocked,
+        )
+    };
+    let rows = l
+        .attachments
+        .iter()
+        .enumerate()
+        .map(|(index, part)| {
+            let id = l.id.clone();
+            let mut line = part_row(part, k);
+            {
+                let id = id.clone();
+                let name = part.name.clone();
+                let key = super::icon_key::icon_key(
+                    format!("mail-download-part-{index}"),
+                    tr("下载到这台设备"),
+                    &super::icons::DOWNLOAD,
+                    28.0,
                     k,
-                    move |s| {
-                        let id = id.clone();
-                        invoke(s, |scope| MailAction::SaveAttachment { scope, id, index });
-                    },
-                ))
-            })
-            .collect();
-        body = body.child(letter_group(k, rows, inline_html, 96.0).key("mail-attachments"));
-    }
-    body.children(s.hooks.decorators().mail_client_letter_strip(s, k))
+                    super::icon_key::Look::default().disabled(blocked),
+                    |_| {},
+                );
+                line = line.child(if blocked {
+                    key
+                } else {
+                    key.on_press(s.tx(move |s: &mut State, tx| {
+                        if let Some(scope) = s.mail.scope().filter(|scope| scope.address.is_some())
+                        {
+                            crate::desktop::downloads::request_mail(
+                                s,
+                                scope,
+                                id.clone(),
+                                index,
+                                &name,
+                                tx,
+                            );
+                        }
+                    }))
+                });
+            }
+            line.child(tool(
+                s,
+                format!("mail-save-part-{index}"),
+                "存到主服务器",
+                &super::panels::icons::SERVER,
+                blocked,
+                k,
+                move |s| {
+                    let id = id.clone();
+                    invoke(s, |scope| MailAction::SaveAttachment { scope, id, index });
+                },
+            ))
+        })
+        .collect();
+    body.children(message_card(k, content, rows, inline_html))
+        .children(s.hooks.decorators().mail_client_letter_strip(s, k))
 }
 
 fn settings(s: &View<'_>, k: &Kit) -> El {
