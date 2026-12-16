@@ -44,6 +44,18 @@ fn ids(group: &Value) -> Vec<Value> {
 }
 
 #[test]
+fn a_failed_cli_login_keeps_the_current_choice_but_only_its_api_vendor_can_be_picked() {
+    let mut failed = cli("codex");
+    failed["signed_in"] = Value::Null;
+    failed["login_unconfirmed"] = true.into();
+    let rows = groups(&bot(), &[failed.clone()], &[vendor("other", "codex")]);
+    assert_eq!(rows[0]["unavailable"], "登录未完成");
+    assert!(pick(&bot(), &rows[0], &rows[0]["rows"][0]).is_err());
+    assert!(pick(&bot(), &rows[1], &rows[1]["rows"][0]).is_ok());
+    assert!(groups(&json!({"provider":"claude"}), &[failed], &[]).is_empty());
+}
+
+#[test]
 fn cli_availability_matches_installed_enabled_and_explicit_sign_in_false() {
     let mut current = cli("codex");
     current["installed"] = false.into();

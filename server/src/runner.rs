@@ -782,6 +782,58 @@ impl Drop for KeepAwake {
     }
 }
 
+/// Attach the outcome to the profile that actually starts the CLI, including on a work computer.
+enum TurnAuth<'a> {
+    Vendor,
+    Untracked,
+    Cli {
+        app: &'a crate::App,
+        id: &'a str,
+        generation: u64,
+    },
+}
+
+impl<'a> TurnAuth<'a> {
+    fn cli(app: &'a crate::App, id: &'a str) -> Self {
+        Self::Cli {
+            app,
+            id,
+            generation: app.probes.login_generation(id),
+        }
+    }
+
+    fn for_launch(launch: &Launch<'a>) -> Self {
+        if launch.vendor.is_some() {
+            Self::Vendor
+        } else if !matches!(
+            launch.provider,
+            "codex" | "claude" | "cursor" | "antigravity"
+        ) || matches!(
+            launch.scoped_desktop_profile,
+            Some(ScopedDesktopProfile::Api(_))
+        ) || launch.app.hooks.policy().shared(launch.app)
+            || (launch.run.is_some() && !launch.vault_keys.is_empty())
+        {
+            Self::Untracked
+        } else {
+            Self::cli(launch.app, launch.provider)
+        }
+    }
+
+    fn report(&self, unconfirmed: bool) {
+        if let Self::Cli {
+            app,
+            id,
+            generation,
+        } = self
+        {
+            if app.probes.record_login(id, *generation, unconfirmed) {
+                app.sync.bump_boot();
+            }
+        }
+    }
+}
+
 /// Execute a Codex turn using `warm.pool` when eligible; hard-bypasses directly to cold [`run`]
 /// on Windows, Docker/team sandboxes, direct Codex (`traded_codex` / `ScopedDesktopProfile::Machine`),
 /// turns with `vault_keys`, PR reviews, non-Codex providers, or when `warm` is `None`.
@@ -1057,6 +1109,7 @@ async fn run_warm_codex_unix(
     mut stop: watch::Receiver<bool>,
     tx: mpsc::Sender<(String, Value)>,
 ) -> Result<(), String> {
+    let auth = TurnAuth::for_launch(&launch);
     let plan_mode = launch.plan_mode;
     let read_only_mode = launch.plan_mode || launch.compact_mode;
     let scoped_desktop = launch.scoped_desktop_profile;
@@ -1338,8 +1391,7 @@ async fn run_warm_codex_unix(
     if turn_outcome.is_err() {
         drop(codex.take());
     }
-    let reusable =
-        finish_streams(out_task, err_task, turn_outcome, launch.vendor.is_some()).await?;
+    let reusable = finish_streams(out_task, err_task, turn_outcome, auth).await?;
     if reusable && !*stop.borrow() {
         if let Some(mut codex) = codex.take() {
             if codex.is_alive() {
@@ -1356,6 +1408,7 @@ pub async fn run(
     tx: mpsc::Sender<(String, Value)>,
 ) -> Result<(), String> {
     let provider = launch.provider;
+    let auth = TurnAuth::for_launch(&launch);
     let plan_mode = launch.plan_mode;
     let read_only_mode = launch.plan_mode || launch.compact_mode;
     let scoped_desktop = launch.scoped_desktop_profile;
@@ -2253,7 +2306,7 @@ pub async fn run(
         &mut child,
         claude,
         provider,
-        launch.vendor.is_some(),
+        auth,
         redact,
         kept,
         tx,
@@ -2336,7 +2389,7 @@ pub async fn follow(
         None,
         provider,
         // A run taken back after a restart no longer says what it was on.
-        false,
+        TurnAuth::Untracked,
         redact,
         Some(kept),
         tx,
@@ -2355,8 +2408,7 @@ async fn watch_child(
     child: &mut tokio::process::Child,
     claude: Option<ClaudeInput>,
     provider: &str,
-    // Whether the run is on a vendor's key, not the CLI's own sign-in.
-    vendor: bool,
+    auth: TurnAuth<'_>,
     redact: Vec<String>,
     kept: Option<(u64, u64)>,
     tx: mpsc::Sender<(String, Value)>,
@@ -2410,7 +2462,7 @@ async fn watch_child(
         let _ = child.kill().await;
     }
     let _ = child.wait().await;
-    finish_streams(out, err, outcome, vendor).await.map(|_| ())
+    finish_streams(out, err, outcome, auth).await.map(|_| ())
 }
 
 // A turn may succeed while the engine is no longer safe to return to the warm pool.
@@ -2418,7 +2470,7 @@ async fn finish_streams(
     mut out: tokio::task::JoinHandle<Result<StreamSummary, String>>,
     mut err: tokio::task::JoinHandle<Result<StreamSummary, String>>,
     outcome: Result<(), String>,
-    vendor: bool,
+    auth: TurnAuth<'_>,
 ) -> Result<bool, String> {
     // Bound drain time if a descendant escaped its process group or the receiver stopped.
     let drain = async { ((&mut out).await, (&mut err).await) };
@@ -2431,11 +2483,14 @@ async fn finish_streams(
         }
     };
     let (mut limited, mut refused, mut upstream_error) = (false, false, false);
+    let (mut login_issue, mut forbidden) = (false, false);
     let mut restriction = None;
     for stream in [&streams.0, &streams.1] {
         if let Ok(Ok(summary)) = stream {
             limited |= summary.limited;
             refused |= summary.refused;
+            login_issue |= summary.login_issue;
+            forbidden |= summary.forbidden;
             upstream_error |= summary.upstream_error;
             restriction = restriction.or(summary.restriction);
         }
@@ -2454,13 +2509,21 @@ async fn finish_streams(
     match finished {
         Err(e) if e == STOPPED || e == crate::hooks::TEAM_POLICY_CHANGED => Err(e),
         Err(_) if limited => Err(LIMITED.into()),
-        Err(_) if vendor && refused => Err(KEY_REFUSED.into()),
-        Err(e) => Err(match restriction {
-            Some(reason) => reason.into(),
-            None if upstream_error => UPSTREAM_ERROR.into(),
-            None => e,
-        }),
-        other => other,
+        Err(_) if matches!(auth, TurnAuth::Vendor) && refused => Err(KEY_REFUSED.into()),
+        Err(e) => {
+            if (refused || login_issue) && !forbidden && restriction.is_none() {
+                auth.report(true);
+            }
+            Err(match restriction {
+                Some(reason) => reason.into(),
+                None if upstream_error => UPSTREAM_ERROR.into(),
+                None => e,
+            })
+        }
+        Ok(reusable) => {
+            auth.report(false);
+            Ok(reusable)
+        }
     }
 }
 

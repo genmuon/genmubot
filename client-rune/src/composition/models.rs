@@ -321,6 +321,8 @@ pub(super) fn cli_unavailable(cli: &Value) -> Option<&str> {
         Some("未安装")
     } else if cli["enabled"] == false {
         Some("已停用")
+    } else if cli["login_unconfirmed"] == true {
+        Some("登录未完成")
     } else if cli["signed_in"] == false {
         Some("未登录")
     } else {
@@ -332,7 +334,7 @@ pub(super) fn cli_unavailable(cli: &Value) -> Option<&str> {
 /// The Bot's current CLI source can be shown while its status is unknown.
 pub fn groups(bot: &Value, providers: &[Value], vendors: &[Value]) -> Vec<Value> {
     groups_with_cli(bot, providers, vendors, |cli| {
-        (runs(cli) && cli["signed_in"] != false)
+        (runs(cli) && cli["signed_in"] != false && cli["login_unconfirmed"] != true)
             || (bot["provider"] == cli["id"] && nullable(&bot["vendor"]).is_none())
     })
 }
