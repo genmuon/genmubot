@@ -3052,12 +3052,13 @@ pub(super) fn chat(
     }
     let composer = composer(s, k, narrow, width, height, sidebar_width);
     // Each Bot gets its own scroll viewport; the composer stays mounted across switches.
+    let viewport = super::parts::bare_scrollbar(k, scroll);
     let mut page = col()
         .key(format!("chat-page-{}", s.draft_key()))
         .grow(1.0)
         .min_h(0.0)
         .transition(rune::Transition::none())
-        .child(super::parts::bare_scrollbar(k, scroll));
+        .child(super::motion::chat_viewport(s, viewport));
     if s.chat_away {
         // Reading further up: one key back down to the newest message.
         page = page.child(

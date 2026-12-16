@@ -1420,7 +1420,9 @@ pub(super) fn message_row_indexed(
         // The owner's avatar column stays clear, so a long reply ends where the owner's does.
         line = line.pr(owner_gutter(s)).child(bubble.max_w(REPLY_WIDTH));
     }
-    entry.child(line.streaming(m["streaming"] == true))
+    // The text paces its own reveal. Reserve the full line immediately so the
+    // growing row never clips the bottom half of a new line or a code block.
+    entry.child(line)
 }
 
 fn memory_receipt_pills(

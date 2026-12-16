@@ -39,6 +39,77 @@ fn large_chat_state(count: usize) -> State {
 }
 
 #[test]
+fn live_replies_reveal_only_the_new_text_and_never_replay_history() {
+    // Inspect the actual ink, not just the string already available to layout and copy.
+    fn ink(rt: &mut Runtime<State>, dt: f64) -> Vec<(String, f32)> {
+        rt.frame_snapshot(dt)
+            .snapshot
+            .commands
+            .into_iter()
+            .filter_map(|cmd| match cmd {
+                rune::PaintCommand::Text(t) if t.display.starts_with("前文") => {
+                    Some((t.display[t.bytes].to_string(), t.color.a))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    for (width, parts) in [(390.0, true), (1180.0, false)] {
+        for reduced in [false, true] {
+            let mut s = large_chat_state(2);
+            let update = |s: &mut State, text: &str| {
+                let m = &mut s.messages[1];
+                m["streaming"] = json!(true);
+                m["text"] = json!(text);
+                if parts {
+                    m["parts"] = json!([{"id": 42, "text": text, "streaming": true}]);
+                }
+            };
+            update(&mut s, "前文");
+            let mut rt = Runtime::new(s, view, (width, 820.0), Env::new(false, 1.0));
+            rt.set_system_reduced_motion(reduced);
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let full = "前文接下来继续回答";
+            rt.update(|s, _| update(s, full));
+            rt.frame(0.0);
+            let early = ink(&mut rt, 0.03);
+            let solid = |runs: &[(String, f32)]| {
+                assert_eq!(
+                    runs.iter().map(|(t, _)| t.as_str()).collect::<String>(),
+                    full
+                );
+                assert!(runs.iter().all(|(_, a)| *a > 0.99), "{runs:?}");
+            };
+            if reduced {
+                solid(&early);
+            } else {
+                assert_eq!(early[0], ("前文".to_string(), 1.0));
+                assert!(early.iter().any(|(_, a)| *a > 0.0 && *a < 1.0), "{early:?}");
+                assert!(!early.iter().any(|(t, _)| t.contains('答')), "{early:?}");
+            }
+            for _ in 0..36 {
+                rt.frame(1.0 / 60.0);
+            }
+            solid(&ink(&mut rt, 0.0));
+            rt.update(|s, _| {
+                s.select_thread(Some("other".into()));
+                s.chat_loading = true;
+            });
+            rt.frame(0.0);
+            rt.update(|s, _| {
+                s.chat_loading = false;
+                s.replace_messages(vec![json!({"role":"assistant", "id": 7, "text": full})]);
+            });
+            solid(&ink(&mut rt, 0.0));
+            assert_eq!(rt.presented("message-7").unwrap().1, 1.0);
+        }
+    }
+}
+
+#[test]
 fn long_conversation_typing_reuses_cached_timeline_index_and_streaming_preserves_segment_cache() {
     timeline::reset_timeline_index_cache_for_test();
     let mut rt = Runtime::new(
