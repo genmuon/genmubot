@@ -390,7 +390,7 @@ mod desktop {
 
     /// Captures the `(origin_x, origin_y, src_w, src_h)` desktop rectangle into `pixels` as
     /// top-down 32-bit BGRA scaled to `(dst_w, dst_h)`, compositing the live cursor when visible.
-    pub(super) fn capture_region_bgra(
+    pub(in crate::computer) fn capture_region_bgra(
         origin_x: i32,
         origin_y: i32,
         src_w: i32,
@@ -846,7 +846,7 @@ mod desktop {
     }
 
     #[cfg(windows)]
-    pub(super) fn capture_region_bgra(
+    pub(in crate::computer) fn capture_region_bgra(
         _origin_x: i32,
         _origin_y: i32,
         _src_w: i32,
