@@ -117,6 +117,8 @@ pub use routes::{
     router, stop, unlist_connector, workbench_router, Made, NewBot, RetireQuery, RETIRE,
 };
 pub(crate) use routes::{halt, halt_tasks, mcp_callback, signal_stop, task_bot, STOP_REQUESTED};
+#[cfg(unix)]
+pub use turn_engine::resume_runs;
 #[cfg(test)]
 use turn_engine::{
     acquire_project_lock, backup_target, claim_and_plan_turn, done_so_far, done_so_far_for,
@@ -126,12 +128,13 @@ use turn_engine::{
 };
 pub use turn_engine::{
     actor_file_access, failover_reason, finish_task, is_failover_eligible_error, launch,
-    lease_file, next_backup, persist_output, project_lock_key, resume_runs, settle_turn,
-    spawn_writer, turn_tools, unbundled, worker,
+    lease_file, next_backup, persist_output, project_lock_key, settle_turn, spawn_writer,
+    turn_tools, unbundled, worker,
 };
+#[cfg(unix)]
+pub(crate) use turn_engine::{end_sandbox, sandbox_lease};
 pub(crate) use turn_engine::{
-    end_sandbox, event_parts, has_http_status_indicator, last_batch_saved, native_session,
-    parallel_chat_sql, sandbox_lease,
+    event_parts, has_http_status_indicator, last_batch_saved, native_session, parallel_chat_sql,
 };
 
 pub type ApiResult = Result<Json<Value>, ApiError>;

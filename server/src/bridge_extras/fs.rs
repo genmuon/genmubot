@@ -1,9 +1,11 @@
 //! No-follow workspace file I/O, bounded reads, session persistence, and optimistic file versioning.
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use std::path::Component;
 use std::{
     collections::HashMap,
     io::Read,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
