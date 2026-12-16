@@ -139,7 +139,7 @@ jobs:
       - name: Clippy & Test client-rune
         run: |
           cargo clippy --locked --manifest-path client-rune/Cargo.toml --all-targets -- -D warnings
-          # The cat-ears reference renders blank on lavapipe; the macOS job runs it on a real GPU.
+          # The cat-ears reference renders blank on lavapipe; scripts/check-macos.sh runs it on a real GPU.
           cargo test --locked --manifest-path client-rune/Cargo.toml --lib -- --skip gpu_cat_ears_and_halo_match_the_original_unsplit_artwork
           cargo test --locked --manifest-path client-rune/Cargo.toml --lib localization_tests -- --ignored --test-threads=1
 
@@ -167,38 +167,6 @@ jobs:
           for crate in widget collab client-core server client-rune; do
             cargo check --locked --all-targets --manifest-path "$crate/Cargo.toml"
           done
-
-  macos:
-    name: macOS Build & Test (macos-15)
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            widget -> target
-            collab -> target
-            client-core -> target
-            . -> target
-            client-rune -> target
-      - name: Test widget, collab & client-core
-        run: |
-          cargo test --locked --manifest-path widget/Cargo.toml
-          cargo test --locked --manifest-path collab/Cargo.toml
-          cargo test --locked --manifest-path client-core/Cargo.toml
-      - name: Clippy & Test server
-        run: |
-          cargo clippy --locked --manifest-path server/Cargo.toml --all-targets -- -D warnings
-          cargo test --locked --manifest-path server/Cargo.toml
-      - name: Clippy & Test client-rune
-        run: |
-          cargo clippy --locked --manifest-path client-rune/Cargo.toml --all-targets -- -D warnings
-          cargo test --locked --manifest-path client-rune/Cargo.toml --lib
-          cargo test --locked --manifest-path client-rune/Cargo.toml --lib localization_tests -- --ignored --test-threads=1
 
   windows-check:
     needs: checks

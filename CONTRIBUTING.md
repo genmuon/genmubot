@@ -49,6 +49,20 @@ node --test shared/server-errors.test.mjs
 python3 scripts/bump.py --check
 ```
 
+### macOS checks
+
+Run `sh scripts/check-macos.sh` on a Mac with a GPU in a clean, reviewed checkout.
+The script checks the commit before and after the run, uses a temporary home and
+requires loopback port 4317 to be free. It includes the desktop rendering tests
+and the separate localization suite. Do not connect a private Mac to public pull
+requests as a self-hosted runner.
+
+For packaging changes add `--packaging`. Install both Darwin Rust targets and
+Xcode first. This also builds the Swift helper and checks both Rust binaries for
+Apple silicon and Intel. Pull requests and manual previews use hosted Windows
+and Linux runners. Release tags still build and verify both disk images and
+all six Windows and Linux downloads before publishing.
+
 ## Guidelines
 
 - **No unnecessary dependencies**: Reuse existing workspace crates whenever possible; justify any new crate in your PR description.
