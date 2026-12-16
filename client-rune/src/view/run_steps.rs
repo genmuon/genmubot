@@ -541,7 +541,7 @@ pub(super) fn count(steps: &[Value], completed: bool) -> String {
     count.join(" · ")
 }
 
-fn open_virtual_browser_link(s: &State, k: &Kit, key: String) -> Option<El> {
+pub(super) fn open_virtual_browser_link(s: &State, k: &Kit, key: String) -> Option<El> {
     if !s.virtual_browser_active() {
         return None;
     }

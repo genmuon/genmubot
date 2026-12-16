@@ -39,7 +39,7 @@ fn fnv1a_hash(source: &str) -> u64 {
 }
 
 /// Deterministic compact key for a previewable code block.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn preview_key(source: &str) -> String {
     format!("preview:{:016x}", fnv1a_hash(source))
 }
@@ -152,7 +152,7 @@ impl CodeBlock {
         self
     }
     /// Convenience setter to mark a long block collapsed or expanded.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn collapsed(mut self, collapsed: bool) -> Self {
         self.collapsed = collapsed;
         if collapsed {

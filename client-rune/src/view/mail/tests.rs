@@ -1,0 +1,1347 @@
+use super::*;
+use rune::{Cx, Env, Runtime};
+fn fixture() -> State {
+    let mut s = State {
+        ready: true,
+        fixture: true,
+        backend_session: Some(7),
+        selected: Some("chatbot".into()),
+        islands: vec![json!({"id":"mail-1","kind":"mail","name":"owner@example.invalid"})],
+        bots: vec![json!({"id":"chatbot","name":"小助手"})],
+        ..State::default()
+    };
+    s.mail.session = Some(7);
+    s.mail.current = Some("mail-1".into());
+    let b = Mailbox {
+        status: Some(MailStatus {
+            address: Some("owner@example.invalid".into()),
+            protocol: "imap".into(),
+            rich_text: true,
+            attachments: true,
+            ..Default::default()
+        }),
+        folders: vec![
+            Folder {
+                name: "INBOX".into(),
+                label: "收件箱".into(),
+                role: Some("inbox".into()),
+            },
+            Folder {
+                name: "Trash".into(),
+                label: "垃圾箱".into(),
+                role: Some("trash".into()),
+            },
+        ],
+        letter: Some(Letter {
+            id: "1".into(),
+            reply_to: "sender@example.invalid".into(),
+            from: Some("sender@example.invalid".into()),
+            subject: Some("合成邮件".into()),
+            text: "你好。".into(),
+            ..Default::default()
+        }),
+        ..Mailbox::default()
+    };
+    s.mail.boxes.insert("mail-1".into(), b);
+    open_card(&mut s);
+    s
+}
+#[test]
+fn a_phone_reads_the_laid_out_letter_instead_of_its_plain_part() {
+    let letter = Letter {
+        text: "092054R29u2804405F".into(),
+        html_text: Some("ドメイン名有効期限".into()),
+        ..Default::default()
+    };
+    assert_eq!(letter.shown_text(true), ("ドメイン名有効期限", false));
+    assert_eq!(letter.shown_text(false), ("092054R29u2804405F", false));
+    let plain = Letter {
+        text: "你好。".into(),
+        html_text: Some(" ".into()),
+        ..Default::default()
+    };
+    assert_eq!(plain.shown_text(true), ("你好。", false));
+    let long = Letter {
+        text: "hi".into(),
+        html_text: Some("…".into()),
+        html_truncated: true,
+        ..Default::default()
+    };
+    assert_eq!(long.shown_text(true), ("…", true));
+}
+
+fn view(s: &State, _: &mut Cx<State>) -> El {
+    let k = Kit::neutral(false);
+    let main = if s.mail.ui.settings_page {
+        settings_panel(s, &k)
+    } else {
+        // The widget's list, and the card a letter or a draft opens in beside it.
+        let id = s.mail.current.clone().unwrap_or_default();
+        row()
+            .child(widget(s, &k, &id).w(560.0).h(2000.0))
+            .children((s.panel.as_deref() == Some(CARD)).then(|| card(s, &k).w(600.0).h(2000.0)))
+    };
+    let menu = (s.panel.as_deref() == Some(FOLDERS_MENU))
+        .then(|| folders_menu(s, &k))
+        .flatten()
+        .map(|menu| menu.build(&k).w(260.0).absolute(800.0, 300.0));
+    el().size(1200.0, 2000.0)
+        .child(main)
+        .children(menu)
+        .children(confirm_layer(s, &k, [1200.0, 2000.0], true))
+}
+fn runtime(s: State) -> Runtime<State> {
+    let mut rt = Runtime::new(s, view, (1200.0, 2000.0), Env::new(false, 1.0));
+    for _ in 0..4 {
+        rt.frame(0.0);
+    }
+    rt.settle_all();
+    rt.frame(0.0);
+    rt
+}
+
+fn click(rt: &mut Runtime<State>, key: &str) {
+    rt.settle_all();
+    rt.frame(0.0);
+    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+}
+#[test]
+fn a_letter_opens_in_a_card_and_the_widget_keeps_the_list() {
+    let mut s = fixture();
+    s.panel = None;
+    let mut rt = runtime(s);
+    // Closed, the widget shows no letter of its own.
+    assert!(rt.find("mail-letter-reply").is_none());
+    open_card(&mut rt.state);
+    click(&mut rt, "mail-letter-reply");
+    assert!(rt.find("mail-compose-send").is_some());
+    click(&mut rt, "mail-card-close");
+    assert!(rt.state.panel.is_none());
+    assert!(rt.state.mail.mailbox().unwrap().letter.is_none());
+    // Nothing left to show, the card is done; a letter on its way keeps it.
+    assert!(card_done(&rt.state));
+    rt.state.mail.read("2".into());
+    open_card(&mut rt.state);
+    assert!(!card_done(&rt.state));
+}
+#[test]
+fn another_pane_taking_the_mailbox_leaves_the_card_with_its_own() {
+    let mut s = fixture();
+    s.islands
+        .push(json!({"id":"mail-2","kind":"mail","name":"Second"}));
+    s.mail.boxes.insert("mail-2".into(), Mailbox::default());
+    let mut rt = runtime(s);
+    // A list paging behind the card makes the other mailbox current.
+    rt.state.mail.activate(Some("mail-2".into()));
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(!card_done(&rt.state));
+    assert!(rt.find("mail-letter-reply").is_some());
+    // The card's own key works on its own mailbox.
+    click(&mut rt, "mail-letter-reply");
+    assert_eq!(rt.state.mail.current.as_deref(), Some("mail-1"));
+    assert!(rt.state.mail.drafts.contains_key("mail-1"));
+    rt.state.mail.activate(Some("mail-2".into()));
+    click(&mut rt, "mail-card-close");
+    assert!(rt.state.mail.boxes["mail-1"].letter.is_none());
+    assert!(!rt.state.mail.ui_for("mail-1").unwrap().writing);
+}
+#[test]
+fn mail_filters_animate_smoothly_without_instant_changes_suppression() {
+    let mut s = fixture();
+    s.panel = None;
+    let mut rt = runtime(s);
+    let (x, y) = rt
+        .find("mail-filter-Unread")
+        .expect("mail filter tab rendered");
+    rt.pointer_move(x, y);
+    rt.frame(0.0);
+    rt.frame(0.08);
+    for key in [
+        "mail-filter-All",
+        "mail-filter-Unread",
+        "mail-filter-Unread-glyph",
+        "mail-filter-Unread-words",
+    ] {
+        assert!(
+            rt.presented_pose(key).unwrap().moving(),
+            "{key} must spring smoothly on hover rather than being suppressed by instant_changes"
+        );
+    }
+}
+#[test]
+fn the_bar_formats_the_draft_and_it_leaves_as_html() {
+    let mut rt = runtime(fixture());
+    click(&mut rt, "mail-letter-reply");
+    let d = rt.state.mail.compose_mut().unwrap();
+    d.text.text = "hello world".into();
+    d.text.set_selection(0, 5);
+    click(&mut rt, "mail-format-bold");
+    click(&mut rt, "mail-format-bullets");
+    let data = rt.state.mail.compose().unwrap().data();
+    let html = data.html.clone().unwrap();
+    assert!(
+        html.contains("<b>hello</b>") || html.contains("<strong>hello</strong>"),
+        "{html}"
+    );
+    assert!(html.contains("<ul>"), "{html}");
+    assert_eq!(data.text, "hello world");
+    // Saved and restored, the formatting comes back; plain words carry no html.
+    assert_eq!(Compose::new(data.clone()).data(), data);
+    let plain = DraftData {
+        text: "hi".into(),
+        ..Default::default()
+    };
+    assert!(Compose::new(plain).data().html.is_none());
+}
+
+#[test]
+fn old_server_shows_a_plain_editor_and_keeps_formatted_local_draft() {
+    let mut s = fixture();
+    let b = s.mail.mailbox_mut().unwrap();
+    b.status.as_mut().unwrap().rich_text = false;
+    b.folders.push(Folder {
+        name: "Drafts".into(),
+        label: "草稿".into(),
+        role: Some("drafts".into()),
+    });
+    let mut rt = runtime(s);
+    click(&mut rt, "mail-letter-reply");
+    assert!(rt.find("mail-format").is_none());
+    assert!(!rt.state.mail.compose().unwrap().text.is_rich());
+
+    rt.update(|s, _| {
+        let mut data = s.mail.compose().unwrap().data();
+        data.text = "hello".into();
+        data.html = Some("<p><b>hello</b></p>".into());
+        s.mail.drafts.insert("mail-1".into(), Compose::new(data));
+    });
+    let before = rt.state.mail.compose().unwrap().data();
+    rt.frame(0.0);
+    assert!(rt.find("mail-draft-format-unavailable").is_some());
+    click(&mut rt, "mail-compose-send");
+    click(&mut rt, "mail-compose-save");
+    assert!(rt.state.mail.actions.is_empty());
+    assert_eq!(rt.state.mail.compose().unwrap().data(), before);
+    click(&mut rt, "mail-card-close");
+    assert_eq!(rt.state.mail.compose().unwrap().data(), before);
+}
+#[test]
+fn a_bots_letter_opens_as_the_owners_draft() {
+    let mut s = fixture();
+    s.panel = None;
+    let request = json!({"method": "POST", "path": "/mail-1/send", "query": {"folder": "Work"},
+        "body": {"to": "z@example.invalid", "subject": "Re: 周报", "text": "收到", "reply_to": "7"}});
+    let (island, draft) = prepare_take_letter(&mut s, &request).unwrap();
+    assert!(s.panel.is_none());
+    take_rejected_letter(&mut s, island, draft);
+    assert_eq!(s.panel.as_deref(), Some(CARD));
+    assert!(s.mail.writing);
+    let d = s.mail.compose().unwrap().data();
+    assert_eq!(
+        (d.to.as_str(), d.text.as_str(), d.folder.as_str()),
+        ("z@example.invalid", "收到", "Work")
+    );
+    assert_eq!(d.reply_to.as_deref(), Some("7"));
+    assert_eq!(d.account.as_deref(), Some("owner@example.invalid"));
+    let listed = json!({"method": "POST", "path": "/mail-1/send",
+        "body": {"to": ["a@example.invalid", "b@example.invalid"], "cc": ["c@example.invalid"], "text": "x"}});
+    let mut l = fixture();
+    let (island, draft) = prepare_take_letter(&mut l, &listed).unwrap();
+    take_rejected_letter(&mut l, island, draft);
+    let d = l.mail.compose().unwrap().data();
+    assert_eq!(
+        (d.to.as_str(), d.cc.as_str()),
+        ("a@example.invalid, b@example.invalid", "c@example.invalid")
+    );
+    // The owner's own writing is never overwritten.
+    s.mail.compose_mut().unwrap().text.text = "我自己写的".into();
+    assert!(prepare_take_letter(&mut s, &request).is_none());
+    assert_eq!(s.mail.compose().unwrap().text.text, "我自己写的");
+    assert!(s.mail.error.is_some());
+    // A mailbox still being read binds no draft, and the Bot's request keeps waiting.
+    let mut s = fixture();
+    s.mail.drafts.clear();
+    s.mail.boxes.get_mut("mail-1").unwrap().status = None;
+    assert!(prepare_take_letter(&mut s, &request).is_none());
+    assert!(s.mail.drafts.is_empty());
+}
+#[test]
+fn a_bots_rejected_letter_cannot_replace_new_writing_or_open_for_a_changed_account() {
+    let request = json!({"method":"POST","path":"/mail-1/send","body":{"text":"Bot 写的"}});
+    let mut s = fixture();
+    s.panel = None;
+    let (island, draft) = prepare_take_letter(&mut s, &request).unwrap();
+    let owner_draft = DraftData {
+        text: "我自己写的".into(),
+        account: draft.account.clone(),
+        ..Default::default()
+    };
+    s.mail
+        .drafts
+        .insert(island.clone(), Compose::new(owner_draft.clone()));
+    take_rejected_letter(&mut s, island.clone(), draft.clone());
+    assert_eq!(s.mail.drafts[&island].data(), owner_draft);
+    assert!(s.mail.error.is_some());
+
+    s.panel = None;
+    let mailbox = s.mail.boxes.get_mut(&island).unwrap();
+    mailbox.status.as_mut().unwrap().address = Some("new@example.invalid".into());
+    take_rejected_letter(&mut s, island.clone(), draft);
+    assert!(s.panel.is_none());
+    assert_eq!(s.mail.drafts[&island].data(), owner_draft);
+    assert!(s.error.is_some());
+}
+#[test]
+fn reply_click_cannot_turn_into_send_on_the_same_pointer_release() {
+    let mut rt = runtime(fixture());
+    click(&mut rt, "mail-letter-reply");
+    assert!(rt.state.mail.writing);
+    assert!(rt.state.mail.actions.is_empty());
+    assert!(rt.find("mail-compose-send").is_some());
+    click(&mut rt, "mail-compose-send");
+    assert!(matches!(
+        rt.state.mail.actions.front(),
+        Some(MailAction::Send { .. })
+    ));
+}
+/// The words drawn inside the element with this key.
+fn words(rt: &Runtime<State>, key: &str) -> Vec<String> {
+    rt.elements()
+        .into_iter()
+        .filter(|e| e.path.contains(&format!("{key}/")))
+        // A closed key keeps its words folded away and clear.
+        .filter(|e| e.opacity > 0.0 && e.rect[2] > 0.0)
+        .filter_map(|e| e.text)
+        .collect()
+}
+/// Puts the pointer on the key and lets the foot settle.
+fn point(rt: &mut Runtime<State>, key: &str) {
+    let (x, y) = rt.find(key).unwrap();
+    rt.pointer_move(x, y);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+}
+#[test]
+fn the_letters_key_under_the_pointer_says_what_it_does() {
+    let mut s = fixture();
+    let b = s.mail.mailbox_mut().unwrap();
+    for (name, role) in [("Archive", "archive"), ("Junk", "junk")] {
+        b.folders.push(Folder {
+            name: name.into(),
+            label: name.into(),
+            role: Some(role.into()),
+        });
+    }
+    let mut rt = runtime(s);
+    let tools = [
+        ("mail-archive", "归档"),
+        ("mail-junk", "垃圾邮件"),
+        ("mail-delete", "删除"),
+        ("mail-to-chat", "带到聊天"),
+    ];
+    assert_eq!(words(&rt, "mail-letter-reply"), ["回复"]);
+    for (key, word) in tools {
+        assert!(words(&rt, key).is_empty(), "{key}");
+        point(&mut rt, key);
+        assert_eq!(words(&rt, key), [word], "{key}");
+        assert!(words(&rt, "mail-letter-reply").is_empty(), "{key}");
+    }
+    // Opened out, it is still the same key.
+    point(&mut rt, "mail-delete");
+    click(&mut rt, "mail-delete");
+    assert!(matches!(
+        rt.state.mail.actions.front(),
+        Some(MailAction::Delete(_))
+    ));
+    // In the junk folder the way out is named for where the letter goes.
+    let mut s = fixture();
+    let b = s.mail.mailbox_mut().unwrap();
+    b.folders.push(Folder {
+        name: "Junk".into(),
+        label: "Junk".into(),
+        role: Some("junk".into()),
+    });
+    b.folder = "Junk".into();
+    let mut rt = runtime(s);
+    point(&mut rt, "mail-not-junk");
+    assert_eq!(words(&rt, "mail-not-junk"), ["收件箱"]);
+    assert!(rt.find("mail-junk").is_none());
+}
+#[test]
+fn the_drafts_key_under_the_pointer_opens_out_and_the_rest_close() {
+    let mut s = fixture();
+    s.mail.reply().unwrap();
+    let mut rt = runtime(s);
+    let words_of = |rt: &Runtime<State>| {
+        ["mail-compose-send", "mail-compose-discard"].map(|key| words(rt, key))
+    };
+    assert_eq!(words_of(&rt), [vec!["发送".to_owned()], vec![]]);
+    let (x, y) = rt.find("mail-compose-discard").unwrap();
+    rt.pointer_move(x, y);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert_eq!(words_of(&rt), [vec![], vec!["放弃草稿".to_owned()]]);
+    // Still under the pointer once it has opened out, so it stays open.
+    let (x, y) = rt.find("mail-compose-discard").unwrap();
+    rt.pointer_move(x, y);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert_eq!(words_of(&rt), [vec![], vec!["放弃草稿".to_owned()]]);
+    rt.pointer_move(0.0, 0.0);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert_eq!(words_of(&rt), [vec!["发送".to_owned()], vec![]]);
+}
+#[test]
+fn a_draft_nobody_wrote_in_is_gone_on_the_way_back() {
+    let letter = || fixture().mail.mailbox_mut().unwrap().letter.take();
+    let mut rt = runtime(fixture());
+    click(&mut rt, "mail-letter-reply");
+    assert!(rt.state.mail.compose().is_some_and(Compose::untouched));
+    click(&mut rt, "mail-card-close");
+    assert!(rt.state.mail.compose().is_none());
+    // The settings page's way out is the same leaving.
+    let mut s = fixture();
+    s.mail.reply().unwrap();
+    close_settings_account(&mut s);
+    assert!(s.mail.drafts.is_empty());
+    // Written in, it waits, and the next letter's key says so.
+    rt.state.mail.mailbox_mut().unwrap().letter = letter();
+    open_card(&mut rt.state);
+    click(&mut rt, "mail-letter-reply");
+    let draft = rt.state.mail.compose_mut().unwrap();
+    draft.text = rune::TextEdit::new("写了一句");
+    draft.changed();
+    click(&mut rt, "mail-card-close");
+    assert!(rt.state.mail.compose().is_some());
+    rt.state.mail.mailbox_mut().unwrap().letter = letter();
+    open_card(&mut rt.state);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert_eq!(words(&rt, "mail-letter-reply"), ["继续草稿"]);
+    // A new letter is somebody's as soon as it has a subject; one from the drafts folder
+    // always is.
+    let new = |data: DraftData| Compose::new(data);
+    assert!(new(DraftData::default()).untouched());
+    let subject = DraftData {
+        subject: "周报".into(),
+        ..Default::default()
+    };
+    assert!(!new(subject.clone()).untouched());
+    assert!(
+        !new(DraftData {
+            draft: Some("9".into()),
+            ..Default::default()
+        })
+        .untouched()
+    );
+    // One that may have gone out waits to be checked, written in or not.
+    assert!(
+        !new(DraftData {
+            reply_to: Some("1".into()),
+            uncertain: true,
+            ..Default::default()
+        })
+        .untouched()
+    );
+    // And only what somebody wrote comes back when the app is opened again.
+    let mut untouched = fixture();
+    untouched.mail.reply().unwrap();
+    let mut next = fixture();
+    next.mail.restore_drafts(&json!({
+        "mail-1": untouched.mail.compose().unwrap().data(),
+        "mail-2": subject,
+    }));
+    assert_eq!(next.mail.drafts.keys().collect::<Vec<_>>(), ["mail-2"]);
+}
+
+fn check_reply_header_edit(field: &str) {
+    for settings_exit in [false, true] {
+        let mut rt = runtime(fixture());
+        click(&mut rt, "mail-letter-reply");
+        if field == "cc" {
+            click(&mut rt, "mail-show-cc");
+        }
+        let input = rt
+            .elements()
+            .into_iter()
+            .find(|e| {
+                e.key.as_deref() == Some("input")
+                    && e.path.contains(&format!("mail-draft-{field}-mail-1/"))
+            })
+            .unwrap();
+        let [x, y, w, h] = input.rect;
+        rt.pointer_down(x + w * 0.5, y + h * 0.5);
+        rt.pointer_up(x + w * 0.5, y + h * 0.5);
+        rt.ime(rune::Ime::Commit("edited@example.invalid".into()));
+        rt.frame(0.0);
+        let edited = rt.state.mail.compose().unwrap().data();
+        assert!(rt.state.mail.compose().unwrap().text.text.is_empty());
+        assert!(match field {
+            "to" => edited.to.contains("edited@example.invalid"),
+            "cc" => edited.cc.contains("edited@example.invalid"),
+            _ => edited.subject.contains("edited@example.invalid"),
+        });
+        assert!(!rt.state.mail.compose().unwrap().untouched(), "{field}");
+        if settings_exit {
+            close_settings_account(&mut rt.state);
+        } else {
+            click(&mut rt, "mail-card-close");
+        }
+        assert_eq!(
+            rt.state.mail.drafts.get("mail-1").unwrap().data(),
+            edited,
+            "{field}"
+        );
+        assert!(!rt.state.mail.writing);
+        let saved = serde_json::to_string(&rt.state.mail.export_drafts()).unwrap();
+        let mut restored = fixture();
+        restored
+            .mail
+            .restore_drafts(&serde_json::from_str(&saved).unwrap());
+        assert_eq!(restored.mail.compose().unwrap().data(), edited, "{field}");
+        restored.mail.writing = true;
+        restored.mail.leave_draft();
+        assert_eq!(restored.mail.compose().unwrap().data(), edited, "{field}");
+    }
+}
+
+#[test]
+fn reply_to_edit_survives_back_and_restore() {
+    check_reply_header_edit("to");
+}
+
+#[test]
+fn reply_cc_edit_survives_back_and_restore() {
+    check_reply_header_edit("cc");
+}
+
+#[test]
+fn reply_subject_edit_survives_back_and_restore() {
+    check_reply_header_edit("subject");
+}
+
+#[test]
+fn legacy_reply_drafts_without_original_headers_are_kept() {
+    for field in ["", "to", "cc", "subject"] {
+        let mut s = fixture();
+        s.mail.reply().unwrap();
+        let mut saved = s.mail.export_drafts();
+        // Old clients did not persist the original prefilled values, so even values that
+        // look like an untouched reply cannot prove that it is safe to discard.
+        saved["mail-1"]
+            .as_object_mut()
+            .unwrap()
+            .remove("reply_headers");
+        if !field.is_empty() {
+            saved["mail-1"][field] = "legacy edit".into();
+        }
+        let encoded = serde_json::to_string(&saved).unwrap();
+        let mut restored = fixture();
+        restored
+            .mail
+            .restore_drafts(&serde_json::from_str(&encoded).unwrap());
+        assert_eq!(restored.mail.export_drafts(), saved, "{field}");
+        restored.mail.writing = true;
+        restored.mail.leave_draft();
+        assert_eq!(restored.mail.export_drafts(), saved, "{field}");
+    }
+}
+#[test]
+fn permanent_delete_waits_for_a_separate_bound_confirmation_click() {
+    let mut s = fixture();
+    let b = s.mail.mailbox_mut().unwrap();
+    b.folder = "Trash".into();
+    let mut rt = runtime(s);
+    click(&mut rt, "mail-delete");
+    assert!(rt.state.mail.actions.is_empty());
+    assert!(matches!(
+        rt.state.mail.confirmation,
+        Some(Confirmation::Delete(_))
+    ));
+    click(&mut rt, "mail-confirm-accept");
+    assert!(matches!(
+        rt.state.mail.actions.front(),
+        Some(MailAction::Delete(_))
+    ));
+}
+#[test]
+fn relogin_picks_the_form_by_domain() {
+    for (address, pop, form) in [
+        ("a@Gmail.com", false, "gmail"),
+        ("a@vip.qq.com", false, "qq"),
+        ("a@ymail.ne.jp", false, "yahoojp"),
+        ("a@yahoo.ne.jp", false, "imap"),
+        ("a@yahoo.co.uk", false, "yahoo"),
+        ("a@yeah.net", false, "imap"),
+        ("a@example.invalid", true, "pop"),
+    ] {
+        assert_eq!(provider_of(address, pop), form, "{address}");
+    }
+}
+#[test]
+fn relogin_serializes_the_mail_servers_for_each_yahoo_domain() {
+    for (address, pop, incoming, outgoing) in [
+        (
+            "owner@yahoo.ne.jp",
+            false,
+            "ymobileimap.mail.yahoo.ne.jp",
+            "ymobilesmtp.mail.yahoo.ne.jp",
+        ),
+        (
+            "owner@YAHOO.NE.JP",
+            true,
+            "ymobileimap.mail.yahoo.ne.jp",
+            "ymobilesmtp.mail.yahoo.ne.jp",
+        ),
+        (
+            "owner@yahoo.co.jp",
+            false,
+            "imap.mail.yahoo.co.jp",
+            "smtp.mail.yahoo.co.jp",
+        ),
+        (
+            "owner@ymail.ne.jp",
+            false,
+            "imap.mail.yahoo.co.jp",
+            "smtp.mail.yahoo.co.jp",
+        ),
+    ] {
+        let mut s = fixture();
+        s.mail.mailbox_mut().unwrap().status = Some(MailStatus {
+            address: Some(address.into()),
+            protocol: if pop { "pop" } else { "imap" }.into(),
+            ..Default::default()
+        });
+        begin_relogin(&mut s);
+        assert!(s.mail.mailbox().unwrap().relogin);
+        s.mail.login.password = rune::TextEdit::new("synthetic-login-only").secure();
+        let body = s.mail.login.take_attempt().unwrap().body();
+        assert_eq!(body["protocol"], "imap", "{address}");
+        assert_eq!(body["address"], address);
+        assert_eq!(body["user"], address);
+        assert_eq!(body["in_host"], incoming, "{address}");
+        assert_eq!(body["in_port"], "993", "{address}");
+        assert_eq!(body["out_host"], outgoing, "{address}");
+        assert_eq!(body["out_port"], "465", "{address}");
+        if incoming == "imap.mail.yahoo.co.jp" {
+            let selected = provider(&s.mail.login.provider).unwrap();
+            assert_eq!(selected.secret, "Yahoo! JAPAN ID 密码");
+            assert_eq!(selected.help_label, "先开启 IMAP 访问");
+            assert_eq!(
+                selected.help,
+                "https://support.yahoo-net.jp/PccMail/s/article/H000007321"
+            );
+        }
+    }
+}
+#[test]
+fn login_click_takes_password_out_of_editor_and_never_exports_it() {
+    let mut s = fixture();
+    s.mail.mailbox_mut().unwrap().status = Some(MailStatus::default());
+    s.mail.login.provider = "gmail".into();
+    s.mail.login.address = rune::TextEdit::new("owner@example.invalid");
+    s.mail.login.password = rune::TextEdit::new("synthetic-login-only").secure();
+    let mut rt = runtime(s);
+    click(&mut rt, "mail-login-submit");
+    assert!(rt.state.mail.login.password.text.is_empty());
+    assert!(matches!(
+        rt.state.mail.actions.front(),
+        Some(MailAction::Login { .. })
+    ));
+    assert!(
+        !rt.state
+            .mail
+            .export_drafts()
+            .to_string()
+            .contains("synthetic-login-only")
+    );
+}
+#[test]
+fn outlook_asks_for_no_password_and_its_wait_can_be_left() {
+    let mut s = fixture();
+    s.mail.mailbox_mut().unwrap().status = Some(MailStatus::default());
+    let mut rt = runtime(s);
+    click(&mut rt, "mail-provider-outlook");
+    assert!(rt.find("mail-login-password").is_none());
+    // Without an address there is nothing to sign in as.
+    click(&mut rt, "mail-microsoft");
+    assert!(rt.state.mail.actions.is_empty());
+    rt.state.mail.login.address = rune::TextEdit::new(" owner@outlook.example ");
+    rt.frame(0.0);
+    click(&mut rt, "mail-microsoft");
+    assert!(matches!(
+        rt.state.mail.actions.front(),
+        Some(MailAction::Microsoft { address, .. }) if address == "owner@outlook.example"
+    ));
+
+    rt.state.mail.actions.clear();
+    rt.state.mail.busy = false;
+    rt.state.mail.microsoft = Some(MicrosoftWait {
+        scope: rt.state.mail.scope().unwrap(),
+        url: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
+            .parse()
+            .unwrap(),
+        state: "attempt".into(),
+        address: "owner@outlook.example".into(),
+        next: std::time::Instant::now() + std::time::Duration::from_secs(60),
+    });
+    for _ in 0..2 {
+        rt.frame(0.0);
+        rt.settle_all();
+    }
+    assert!(rt.find("mail-microsoft").is_none());
+    assert!(rt.find("mail-microsoft-open").is_some());
+    click(&mut rt, "mail-microsoft-cancel");
+    assert!(rt.state.mail.microsoft.is_none());
+    assert!(rt.find("mail-microsoft").is_some());
+
+    // A mailbox signed in at Microsoft signs in again there, whatever its domain.
+    let mut s = fixture();
+    s.mail.mailbox_mut().unwrap().status = Some(MailStatus {
+        address: Some("owner@company.example".into()),
+        protocol: "imap".into(),
+        microsoft: true,
+        ..Default::default()
+    });
+    begin_relogin(&mut s);
+    assert_eq!(s.mail.login.provider, "outlook");
+    assert_eq!(s.mail.login.address.text, "owner@company.example");
+}
+#[test]
+fn carry_to_chat_only_queues_attachment_conversion_not_a_message() {
+    let mut rt = runtime(fixture());
+    click(&mut rt, "mail-to-chat");
+    assert!(matches!(
+        rt.state.mail.actions.front(),
+        Some(MailAction::ToChat { .. })
+    ));
+    assert!(rt.state.actions.is_empty());
+}
+#[test]
+fn bot_mailbox_switch_uses_grant_action_without_an_approval_override() {
+    let mut s = fixture();
+    s.mail.mailbox_mut().unwrap().status = Some(
+        serde_json::from_value(json!({"address":"owner@example.invalid", "bots":[]})).unwrap(),
+    );
+    s.mail.ui.settings_page = true;
+    let mut rt = runtime(s);
+    // Folded until asked for; open, every Bot has a row with its own switch.
+    assert!(rt.find("mail-grant-chatbot").is_none());
+    click(&mut rt, "mail-grants");
+    click(&mut rt, "mail-grant-chatbot");
+    assert!(matches!(
+        rt.state.mail.actions.front(),
+        Some(MailAction::Grant { on: true, bot, .. }) if bot == "chatbot"
+    ));
+    assert!(rt.state.actions.is_empty());
+    // Once the mailbox's own list names the Bot, its switch is on and takes it back.
+    rt.state.mail.actions.clear();
+    rt.state.mail.busy = false;
+    let b = rt.state.mail.mailbox_mut().unwrap();
+    b.status = Some(
+        serde_json::from_value(json!({"address":"owner@example.invalid", "bots":["chatbot"]}))
+            .unwrap(),
+    );
+    rt.frame(0.0);
+    click(&mut rt, "mail-grant-chatbot");
+    assert!(matches!(
+        rt.state.mail.actions.front(),
+        Some(MailAction::Grant { on: false, .. })
+    ));
+}
+#[test]
+fn missing_mailbox_grants_never_look_like_an_off_switch() {
+    let mut s = fixture();
+    s.mail.ui.settings_page = true;
+    s.mail.mailbox_mut().unwrap().status =
+        Some(serde_json::from_value(json!({"address":"owner@example.invalid"})).unwrap());
+    let mut rt = runtime(s);
+    click(&mut rt, "mail-grants");
+    assert!(rt.find("mail-grant-chatbot").is_none());
+    assert!(rt.elements().iter().any(|e| {
+        e.text.as_deref() == Some("请更新主服务器后查看和修改邮箱的 Bot 授权。")
+    }));
+    assert!(rt.state.mail.actions.is_empty());
+    assert!(rt.state.actions.is_empty());
+}
+#[test]
+fn every_folder_is_a_tab_or_waits_under_other_folders() {
+    let folder = |name: &str, role: Option<&str>| Folder {
+        name: name.into(),
+        label: name.into(),
+        role: role.map(str::to_owned),
+    };
+    let mut s = fixture();
+    let b = s.mail.mailbox_mut().unwrap();
+    b.folders = vec![
+        folder("INBOX", Some("inbox")),
+        folder("INBOX.Notes", None),
+        folder("INBOX.sent-box", None),
+        folder("INBOX.Junk", Some("junk")),
+        folder("INBOX.Trash", Some("trash")),
+    ];
+    b.folder = "INBOX".into();
+    b.letter = None;
+    let mut rt = runtime(s);
+    // Junk and the two with names of their own are not tabs, so the menu holds them.
+    assert!(rt.find("mail-folder-INBOX.Trash").is_some());
+    assert!(rt.find("mail-folder-INBOX.sent-box").is_none());
+    click(&mut rt, "mail-folders-more-mail-1");
+    assert_eq!(rt.state.panel.as_deref(), Some(FOLDERS_MENU));
+    for name in ["INBOX.Notes", "INBOX.sent-box", "INBOX.Junk"] {
+        assert!(rt.find(&format!("mail-other-{name}")).is_some(), "{name}");
+    }
+    assert!(rt.find("mail-other-INBOX.Trash").is_none());
+    // Pressed, one opens and the menu goes.
+    click(&mut rt, "mail-other-INBOX.sent-box");
+    assert_eq!(rt.state.panel, None);
+    assert_eq!(rt.state.mail.mailbox().unwrap().folder, "INBOX.sent-box");
+    // Carried from the menu up into the row of tabs, it is pinned there.
+    rt.state.mail.actions.clear();
+    rt.state.mail.busy = false;
+    click(&mut rt, "mail-folders-more-mail-1");
+    rt.frame(0.0);
+    let (x, y) = rt.find("mail-other-INBOX.sent-box").unwrap();
+    let (to_x, to_y) = rt.find("mail-folder-INBOX").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_move(x - 40.0, y - 40.0);
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state
+            .mail
+            .folder_drag
+            .as_ref()
+            .map(|(_, name)| name.as_str()),
+        Some("sent-box")
+    );
+    rt.pointer_move(to_x + 30.0, to_y);
+    rt.pointer_up(to_x + 30.0, to_y);
+    rt.frame(0.0);
+    assert_eq!(rt.state.mail.folder_drag, None);
+    assert_eq!(rt.state.panel, None);
+    assert!(matches!(
+        rt.state.mail.actions.front(),
+        Some(MailAction::Settings { settings, .. })
+            if settings == &json!({"pins": ["INBOX.sent-box"]})
+    ));
+    let b = rt.state.mail.mailbox_mut().unwrap();
+    b.status.as_mut().unwrap().pins = vec!["INBOX.sent-box".into()];
+    let b = rt.state.mail.mailbox().unwrap();
+    let tabs = tab_folders(b);
+    assert_eq!(
+        tabs.iter().map(|f| folder_title(f)).collect::<Vec<_>>(),
+        ["收件箱", "回收站", "sent-box"]
+    );
+    assert_eq!(other_folders(b, &tabs).len(), 2);
+}
+
+fn docked_inbox() -> State {
+    let mut s = fixture();
+    s.panel = None;
+    s.mail.card = None;
+    s.bots = vec![json!({"id": "main", "main": true, "name": "Bot"})];
+    s.selected = Some("main".into());
+    s.backend_session = Some(1);
+    let b = s.mail.mailbox_mut().unwrap();
+    b.letter = None;
+    b.folders.push(Folder {
+        name: "Archive".into(),
+        label: "Archive".into(),
+        role: Some("archive".into()),
+    });
+    b.pages.insert(
+        b.key(),
+        Page {
+            list: vec![
+                Summary {
+                    id: "1".into(),
+                    from: Some("Alice <alice@example.com>".into()),
+                    to: Some("me@example.com".into()),
+                    subject: Some("Invoice #42".into()),
+                    date: Some("2026-04-01T10:00:00Z".into()),
+                    seen: Some(false),
+                    flagged: Some(false),
+                },
+                Summary {
+                    id: "2".into(),
+                    from: Some("Bob <bob@example.com>".into()),
+                    to: Some("me@example.com".into()),
+                    subject: Some("Starred note".into()),
+                    date: Some("2026-04-02T11:00:00Z".into()),
+                    seen: Some(true),
+                    flagged: Some(true),
+                },
+            ],
+            more: false,
+        },
+    );
+    s
+}
+
+fn detached_inbox() -> rune::Runtime<State> {
+    let size = (1180.0, 800.0);
+    let mut rt = rune::App::new(rune::AppSpec::new(
+        "Workbench",
+        size,
+        docked_inbox,
+        crate::view::view,
+    ))
+    .headless_runtime(size, Env::new(false, 1.0));
+    rt.frame(0.0);
+    assert!(folders_anchor(&rt.state).is_some());
+    rt.update(|s, tx| crate::view::island_dock::fixture_detach(s, "mail-1", tx));
+    rt.frame(0.0);
+    assert!(folders_anchor(&rt.state).is_some());
+    rt
+}
+
+#[test]
+fn detached_mail_html_follows_the_open_card() {
+    let mut rt = detached_inbox();
+    rt.state.mail.mailbox_mut().unwrap().letter = Some(Letter {
+        id: "1".into(),
+        html: true,
+        ..Default::default()
+    });
+    open_card(&mut rt.state);
+    let pages = crate::view::island_dock::requests(&rt.state);
+    assert_eq!(pages.len(), usize::from(PAGES));
+    if PAGES {
+        assert_eq!(pages[0].0, "mail-1");
+    }
+    rt.state.panel = None;
+    assert!(crate::view::island_dock::requests(&rt.state).is_empty());
+}
+
+#[test]
+fn detached_mail_opens_a_separate_card() {
+    let mut rt = detached_inbox();
+    let key = rt.shared_window_keys()[0].to_owned();
+    rt.with_window(&key, |w| click(w, "mail-write")).unwrap();
+    rt.frame(0.0);
+    assert_eq!(rt.state.mail.card.as_deref(), Some("mail-1"));
+    assert!(rt.find("mail-card").is_none());
+    assert!(rt.find("mail-widget-mail-1").is_none());
+    let card = rt.state.popouts.panel().unwrap().key().to_owned();
+    assert_ne!(key, card);
+    rt.with_window(&card, |w| {
+        w.frame(0.0);
+        assert!(w.find("mail-card").is_some());
+    })
+    .unwrap();
+}
+
+#[test]
+fn search_bar_submits_query_and_escape_or_clear_restores_folder() {
+    let _guard = crate::desktop::TEXT_OVERLAY_TEST_LOCK.lock().unwrap();
+    let mut rt = runtime(docked_inbox());
+    rt.frame(0.0);
+    assert!(rt.find("mail-search").is_some());
+    assert!(rt.find("mail-search-clear").is_none());
+
+    click(&mut rt, "mail-search/value/input");
+    rt.ime(rune::Ime::Commit("invoice".into()));
+    rt.frame(0.0);
+    assert!(rt.find("mail-search-clear").is_some());
+
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Enter,
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.mail.mailbox().unwrap().query, "invoice");
+    assert!(matches!(
+        rt.state.mail.actions.pop_front(),
+        Some(MailAction::Refresh { q, loaded: 0, .. }) if q == "invoice"
+    ));
+    rt.state.mail.busy = false;
+
+    // Empty search results render a dedicated empty state.
+    let b = rt.state.mail.mailbox_mut().unwrap();
+    let key = b.key();
+    b.pages.insert(key, Page::default());
+    rt.settle_all();
+    rt.frame(0.0);
+    let expected_empty = tr("没有找到匹配的邮件");
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|el| el.text.as_deref() == Some(expected_empty.as_str()))
+    );
+
+    // Escape clears the active search and refreshes back to the full folder.
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Escape,
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.mail.mailbox().unwrap().query, "");
+    assert_eq!(rt.state.mail.mailbox().unwrap().search.text, "");
+    assert!(matches!(
+        rt.state.mail.actions.pop_front(),
+        Some(MailAction::Refresh { q, loaded: 0, .. }) if q.is_empty()
+    ));
+    rt.state.mail.busy = false;
+    rt.frame(0.0);
+
+    // Clear button also clears active search and refreshes.
+    click(&mut rt, "mail-search/value/input");
+    rt.ime(rune::Ime::Commit("bob".into()));
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Enter,
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.0);
+    rt.state.mail.actions.clear();
+    rt.state.mail.busy = false;
+    rt.frame(0.0);
+    click(&mut rt, "mail-search-clear");
+    assert_eq!(rt.state.mail.mailbox().unwrap().query, "");
+    assert!(matches!(
+        rt.state.mail.actions.pop_front(),
+        Some(MailAction::Refresh { q, loaded: 0, .. }) if q.is_empty()
+    ));
+}
+
+#[test]
+fn star_toggle_on_row_and_letter_and_starred_filter() {
+    let mut rt = runtime(docked_inbox());
+    rt.frame(0.0);
+
+    // Starring row 1 preserves read state (`seen: None`).
+    click(&mut rt, "mail-star-1");
+    assert!(matches!(
+        rt.state.mail.actions.pop_front(),
+        Some(MailAction::Mark { ids, seen: None, flagged: Some(true), .. }) if ids == ["1"]
+    ));
+    rt.state.mail.busy = false;
+    rt.frame(0.0);
+
+    // Switching to the Starred filter shows only flagged rows from the folder.
+    click(&mut rt, "mail-filter-Starred");
+    assert_eq!(rt.state.mail.mailbox().unwrap().filter, Filter::Starred);
+    assert!(rt.find("mail-message-1").is_none());
+    assert!(rt.find("mail-message-2").is_some());
+
+    // Switching back to All shows both rows again.
+    click(&mut rt, "mail-filter-All");
+    assert!(rt.find("mail-message-1").is_some());
+    assert!(rt.find("mail-message-2").is_some());
+
+    // Starred filter with 0 starred rows on page 1 still renders mail-older when page.more is true.
+    let mut s_more = docked_inbox();
+    {
+        let b = s_more.mail.mailbox_mut().unwrap();
+        let key = b.key();
+        let page = b.pages.get_mut(&key).unwrap();
+        for row in &mut page.list {
+            row.flagged = Some(false);
+        }
+        page.more = true;
+        b.filter = Filter::Starred;
+    }
+    let mut more_rt = runtime(s_more);
+    more_rt.frame(0.0);
+    assert!(more_rt.find("mail-older").is_some());
+    more_rt.frame(0.0);
+    assert!(matches!(
+        more_rt.state.mail.actions.pop_front(),
+        Some(MailAction::List {
+            skip: 2,
+            filter: Filter::Starred,
+            ..
+        })
+    ));
+    more_rt.update(|s, _| {
+        s.mail.busy = false;
+        s.mail.error = Some("timeout".into());
+    });
+    more_rt.frame(0.0);
+    assert!(more_rt.find("mail-older-retry").is_some());
+
+    // Letter header also has a Star toggle that leaves `seen` untouched.
+    let mut s = fixture();
+    s.mail
+        .mailbox_mut()
+        .unwrap()
+        .letter
+        .as_mut()
+        .unwrap()
+        .flagged = Some(true);
+    let mut card_rt = runtime(s);
+    click(&mut card_rt, "mail-letter-star");
+    assert!(matches!(
+        card_rt.state.mail.actions.pop_front(),
+        Some(MailAction::Mark { ids, seen: None, flagged: Some(false), .. }) if ids == ["1"]
+    ));
+}
+
+#[test]
+fn reply_all_and_forward_initialize_drafts_cleanly() {
+    let mut s = fixture();
+    let l = s.mail.mailbox_mut().unwrap().letter.as_mut().unwrap();
+    l.from = Some("Alice <alice@example.com>".into());
+    l.reply_to = "Alice <alice@example.com>".into();
+    l.to = vec![
+        "owner@example.invalid".into(),
+        "Bob <bob@example.com>".into(),
+    ];
+    l.cc = vec![
+        "Carol <carol@example.com>".into(),
+        "OWNER@EXAMPLE.INVALID".into(),
+    ];
+    l.subject = Some("Launch Plan".into());
+    l.text = "See details.".into();
+    l.message_id = Some("<msg-1@example.com>".into());
+    let mut rt = runtime(s);
+    assert!(rt.find("mail-letter-reply-all").is_some());
+    assert!(rt.find("mail-letter-forward").is_some());
+
+    // Reply-All populates sender + other To, excludes own mailbox address, and sets CC + quote.
+    click(&mut rt, "mail-letter-reply-all");
+    let draft = rt.state.mail.compose().expect("reply-all draft");
+    assert_eq!(
+        draft.to.text,
+        "Alice <alice@example.com>, Bob <bob@example.com>"
+    );
+    assert_eq!(draft.cc.text, "Carol <carol@example.com>");
+    assert_eq!(draft.subject.text, "Re: Launch Plan");
+    assert_eq!(draft.reply_to.as_deref(), Some("1"));
+    assert_eq!(draft.in_reply_to.as_deref(), Some("<msg-1@example.com>"));
+    assert!(draft.text.text.contains("> See details."));
+
+    // Forward opens with empty To, `Fwd: ` subject, and formatted original header + body.
+    rt.state.mail.drafts.clear();
+    rt.state.mail.ui.writing = false;
+    rt.frame(0.0);
+    click(&mut rt, "mail-letter-forward");
+    let draft = rt.state.mail.compose().expect("forward draft");
+    assert!(draft.to.text.is_empty());
+    assert_eq!(draft.subject.text, "Fwd: Launch Plan");
+    assert!(draft.text.text.contains("Forwarded message"));
+    assert!(draft.text.text.contains("From: Alice <alice@example.com>"));
+    assert!(draft.text.text.contains("See details."));
+
+    // Forward avoids duplicate `Fwd:` prefix, and single-recipient mail hides Reply-All.
+    let mut s = fixture();
+    let l = s.mail.mailbox_mut().unwrap().letter.as_mut().unwrap();
+    l.to = vec!["me@example.com".into()];
+    l.cc.clear();
+    l.subject = Some("Fwd: Already Forwarded".into());
+    let mut single_rt = runtime(s);
+    assert!(single_rt.find("mail-letter-reply-all").is_none());
+    click(&mut single_rt, "mail-letter-forward");
+    assert_eq!(
+        single_rt.state.mail.compose().unwrap().subject.text,
+        "Fwd: Already Forwarded"
+    );
+}
+
+#[test]
+fn row_context_menu_and_multiselect_actions() {
+    let mut s = docked_inbox();
+    let unread_labels: Vec<&str> = menu_items(&s, "mail-1", "1")
+        .into_iter()
+        .map(|(label, _, _)| label)
+        .collect();
+    assert_eq!(
+        unread_labels,
+        ["标为已读", "标星", "归档", "引用摘要到聊天", "删除"]
+    );
+
+    let read_starred_labels: Vec<&str> = menu_items(&s, "mail-1", "2")
+        .into_iter()
+        .map(|(label, _, _)| label)
+        .collect();
+    assert_eq!(
+        read_starred_labels,
+        ["标为未读", "取消标星", "归档", "引用摘要到聊天", "删除"]
+    );
+
+    // POP3 mailboxes omit read/unread, star, and archive actions.
+    let mut pop_state = docked_inbox();
+    pop_state
+        .mail
+        .mailbox_mut()
+        .unwrap()
+        .status
+        .as_mut()
+        .unwrap()
+        .protocol = "pop".into();
+    let pop_labels: Vec<&str> = menu_items(&pop_state, "mail-1", "1")
+        .into_iter()
+        .map(|(label, _, _)| label)
+        .collect();
+    assert_eq!(pop_labels, ["引用摘要到聊天", "彻底删除"]);
+
+    // quote_mails_to_chat must not match a same-UID summary from another folder.
+    let mut cross_folder = docked_inbox();
+    {
+        let b = cross_folder.mail.mailbox_mut().unwrap();
+        b.pages.insert(
+            "Sent\0All\0".into(),
+            Page {
+                list: vec![Summary {
+                    id: "99".into(),
+                    from: Some("Other <other@example.com>".into()),
+                    subject: Some("Secret Sent Subject".into()),
+                    ..Default::default()
+                }],
+                more: false,
+            },
+        );
+    }
+    quote_mails_to_chat(&mut cross_folder, "mail-1", &["99".into()]);
+    let cf_scope = cross_folder.composition_scope().unwrap();
+    let cf_reply = cross_folder
+        .composition
+        .references(&cf_scope.conversation)
+        .reply
+        .expect("staged fallback quote");
+    assert!(!cf_reply.text.contains("Secret Sent Subject"));
+
+    let (_, enabled, quote_pick) = menu_items(&s, "mail-1", "1")
+        .into_iter()
+        .find(|(label, _, _)| *label == "引用摘要到聊天")
+        .unwrap();
+    assert!(enabled);
+    let mut tx = rune::Tx::default();
+    quote_pick(&mut s, &mut tx);
+    let scope = s.composition_scope().unwrap();
+    let reply = s
+        .composition
+        .references(&scope.conversation)
+        .reply
+        .expect("staged quote");
+    assert!(reply.text.contains("Invoice #42"));
+    assert!(reply.text.contains("Alice"));
+
+    // Multi-select toolbar exposes read/unread, star, archive, delete, and quote to chat.
+    let b = s.mail.mailbox_mut().unwrap();
+    b.selecting = true;
+    b.selected.insert("1".into());
+    let mut rt = runtime(s);
+    rt.frame(0.0);
+    for key in [
+        "mail-mark-true",
+        "mail-mark-false",
+        "mail-mark-star",
+        "mail-select-archive",
+        "mail-delete",
+        "mail-select-to-chat",
+    ] {
+        assert!(rt.find(key).is_some(), "missing {key}");
+    }
+    click(&mut rt, "mail-mark-false");
+    assert!(matches!(
+        rt.state.mail.actions.pop_front(),
+        Some(MailAction::Mark { ids, seen: Some(false), flagged: None, .. }) if ids == ["1"]
+    ));
+    rt.state.mail.busy = false;
+    rt.frame(0.0);
+    click(&mut rt, "mail-select-archive");
+    assert!(matches!(
+        rt.state.mail.actions.pop_front(),
+        Some(MailAction::Move { ids, to, .. }) if ids == ["1"] && to == "Archive"
+    ));
+}
+
+#[test]
+fn static_mail_head_renders_no_hover_fill() {
+    let mut rt = runtime(fixture());
+    let rect = rt.presented("mail-head").expect("mail-head").0;
+    let head_fills = |rt: &Runtime<State>| {
+        rt.instances
+            .iter()
+            .filter(|inst| {
+                let [x, y, w, h] = inst.rect;
+                inst.params[1] == 0.0
+                    && inst.fill[3] > 0.01
+                    && (x - rect[0]).abs() < 1.0
+                    && (y - rect[1]).abs() < 1.0
+                    && (w - rect[2]).abs() < 1.0
+                    && (h - rect[3]).abs() < 1.0
+            })
+            .count()
+    };
+    let before = head_fills(&rt);
+    rt.pointer_move(rect[0] + 16.0, rect[1] + rect[3] * 0.5);
+    for _ in 0..8 {
+        rt.frame(0.05);
+    }
+    assert_eq!(
+        head_fills(&rt),
+        before,
+        "static mail-head must not gain a hover fill under the pointer"
+    );
+}
+
+#[test]
+fn settings_offer_only_folders_that_can_become_tabs() {
+    let mut s = fixture();
+    s.mail.ui.settings_page = true;
+    let rt = runtime(s);
+    for role in ["sent", "trash", "archive"] {
+        assert!(rt.find(&format!("mail-role-{role}")).is_some(), "{role}");
+    }
+    // Drafts and junk never become tabs, so a box for them would change nothing.
+    for role in ["drafts", "junk"] {
+        assert!(rt.find(&format!("mail-role-{role}")).is_none(), "{role}");
+    }
+    // Save sits under the name and signature it saves, above the boxes that save themselves.
+    let save = rt.presented("mail-save-settings").unwrap().0;
+    let sent = rt.presented("mail-role-sent").unwrap().0;
+    assert!(
+        save[1] < sent[1],
+        "save {save:?} below the folder boxes {sent:?}"
+    );
+}
+
+#[test]
+fn bulk_actions_wrap_inside_a_narrow_widget() {
+    const WIDE: f32 = 244.0;
+    fn narrow(s: &State, _: &mut Cx<State>) -> El {
+        let k = Kit::neutral(false);
+        let id = s.mail.current.clone().unwrap_or_default();
+        el().size(1200.0, 2000.0)
+            .child(widget(s, &k, &id).w(WIDE).h(2000.0))
+    }
+    let mut s = docked_inbox();
+    let b = s.mail.mailbox_mut().unwrap();
+    b.selecting = true;
+    b.selected.insert("1".into());
+    let mut rt = Runtime::new(s, narrow, (1200.0, 2000.0), Env::new(false, 1.0));
+    for _ in 0..4 {
+        rt.frame(0.0);
+    }
+    rt.settle_all();
+    rt.frame(0.0);
+    for key in ["mail-delete", "mail-select-to-chat"] {
+        let rect = rt
+            .presented(key)
+            .unwrap_or_else(|| panic!("missing {key}"))
+            .0;
+        assert!(
+            rect[0] + rect[2] <= WIDE + 0.5,
+            "{key} runs past the widget: {rect:?}"
+        );
+    }
+}
+
+#[test]
+fn a_letter_date_is_written_in_the_owner_language() {
+    let full = |language| when(Some("2026-11-09T12:00:00Z"), language, true);
+    assert!(full("zh").starts_with("2026年11月"), "{}", full("zh"));
+    assert!(full("en").starts_with("November "), "{}", full("en"));
+}

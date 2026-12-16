@@ -2278,37 +2278,31 @@ fn confirm(s: &State, k: &Kit, width: f32, height: f32, id: &str, menu: Menu, ti
             .label(title)
             .window_drag();
     }
-    let radius = crate::theme::glass_radius(s);
     let w = 400.0_f32.min(width - 32.0).max(1.0);
     let h = super::confirm_dialog::height(s, k, title, &details, w)
         .min(height - 32.0)
         .max(1.0);
-    let sheet = crate::theme::surface(super::clip_inside(dialog, [radius; 4]), s, k, 13)
-        .corners([radius; 4])
-        .key("island-popup")
-        .role("alertdialog")
-        .label(title)
-        .absolute((width - w) * 0.5, (height - h) * 0.5)
-        .size(w, h)
-        .modal(true, |s: &mut State| {
+    // As every dialog: the widget behind dims and blurs, so none of it shows through the sheet.
+    super::panels::modal_overlay(
+        s,
+        k,
+        dialog,
+        super::panels::ModalShell {
+            shade_key: Some("island-confirm-shade"),
+            sheet_key: "island-popup",
+            role: "alertdialog",
+            label: title.to_owned(),
+            width: w,
+            height: h,
+            fixed_height: true,
+        },
+        [width, height],
+        |s: &mut State| {
             if popup_dismissible(s) {
                 close_popup(s);
             }
-        });
-    // As every dialog: the widget behind dims and blurs, so none of it shows through the sheet.
-    el().absolute(0.0, 0.0)
-        .size(width, height)
-        .child(
-            crate::theme::shade(
-                el().key("island-confirm-shade")
-                    .absolute(0.0, 0.0)
-                    .size(width, height),
-                s,
-                k,
-            )
-            .a11y_hidden(),
-        )
-        .child(sheet)
+        },
+    )
 }
 
 pub(super) fn popup(s: &State, k: &Kit, width: f32, height: f32) -> Option<El> {
@@ -2482,45 +2476,30 @@ pub(super) fn popup(s: &State, k: &Kit, width: f32, height: f32) -> Option<El> {
     );
     let w = (width.min(360.0) - 24.0).max(1.0);
     let popup_height = if icon { 480.0 } else { 220.0 };
-    let radius = crate::theme::glass_radius(s);
-    let sheet = crate::theme::surface(
-        super::clip_inside(
-            super::parts::bare_scrollbar(
-                k,
-                page.child(footer)
-                    .max_h((height - 32.0).max(1.0))
-                    .scroll(ScrollSpec {
-                        stick_bottom: false,
-                    }),
-            ),
-            [radius; 4],
-        ),
+    let body = super::parts::bare_scrollbar(
+        k,
+        page.child(footer)
+            .max_h((height - 32.0).max(1.0))
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            }),
+    );
+    Some(super::panels::modal_overlay(
         s,
         k,
-        13,
-    )
-    .corners([radius; 4])
-    .key("island-popup")
-    .role("dialog")
-    .label(action_title)
-    .absolute((width - w) * 0.5, (height - popup_height).max(0.0) * 0.5)
-    .w(w)
-    .modal(true, dismiss);
-    Some(
-        el().absolute(0.0, 0.0)
-            .size(width, height)
-            .child(
-                crate::theme::shade(
-                    el().key("island-popup-shade")
-                        .absolute(0.0, 0.0)
-                        .size(width, height),
-                    s,
-                    k,
-                )
-                .a11y_hidden(),
-            )
-            .child(sheet),
-    )
+        body,
+        super::panels::ModalShell {
+            shade_key: Some("island-popup-shade"),
+            sheet_key: "island-popup",
+            role: "dialog",
+            label: action_title,
+            width: w,
+            height: popup_height,
+            fixed_height: false,
+        },
+        [width, height],
+        dismiss,
+    ))
 }
 
 #[cfg(test)]

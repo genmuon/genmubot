@@ -64,11 +64,8 @@ pub mod palette {
     pub const GRAPHITE_400: &str = "#A2A19F";
     pub const GRAPHITE_300: &str = "#BEBDBB";
     /// Indigo preset and chart colours.
-    pub const INDIGO_300: &str = "#A4BBFF";
     pub const INDIGO_400: &str = "#7E9AFE";
-    pub const INDIGO_500: &str = "#5B78FA";
     pub const INDIGO_600: &str = "#3A4FD1";
-    pub const INDIGO_700: &str = "#3245AC";
     /// Info, accent, warning, success, danger.
     pub const SKY_500: &str = "#4C93C9";
     pub const CORAL_300: &str = "#FEA28B";

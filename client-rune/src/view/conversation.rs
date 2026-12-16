@@ -4329,25 +4329,15 @@ pub(super) fn working(s: &State, k: &Kit, task: &str) -> Option<El> {
     let step = working_line(who, task, raw_step);
     let reduced = s.motion.reduced_motion();
     let cat = who["avatar_shape"] == "shape_13";
-    let narrow = super::island_dock::narrow(s);
-    let open_browser = (browsing && s.virtual_browser_active()).then(|| {
-        link_capsule(
-            k,
-            &format!("working-open-browser-{task}"),
-            &tr("查看虚拟浏览器"),
-            k.c.text_accent,
-            Some(&icons::GLOBE),
-        )
-        .on_press(move |s: &mut State| {
-            if narrow {
-                if let Some(bot_id) = super::chat_side::virtual_browser_bot_id(s) {
-                    super::panels::screen::open_virtual_browser_page(s, &bot_id);
-                }
-            } else {
-                super::chat_side::open_tab(s, crate::model::ChatSideTab::Browser);
-            }
+    let open_browser = browsing
+        .then(|| {
+            super::run_steps::open_virtual_browser_link(
+                s,
+                k,
+                format!("working-open-browser-{task}"),
+            )
         })
-    });
+        .flatten();
     let in_reply = writing(s, task);
     let elapsed = (!queued && !in_reply)
         .then(|| thinking_elapsed(s, task))
@@ -4779,27 +4769,9 @@ pub(super) fn task_summary_indexed(
             .child(el().w(1.0).fill(k.c.border_base).a11y_hidden())
             .child(body.py(4.0))
     });
-    let narrow = super::island_dock::narrow(s);
-    let summary_browser =
-        (s.virtual_browser_active() && !open && steps.iter().any(|step| step["kind"] == "web"))
-            .then(|| {
-                link_capsule(
-                    k,
-                    &format!("{key}-open-browser"),
-                    &tr("查看虚拟浏览器"),
-                    k.c.text_accent,
-                    Some(&icons::GLOBE),
-                )
-                .on_press(move |s: &mut State| {
-                    if narrow {
-                        if let Some(bot_id) = super::chat_side::virtual_browser_bot_id(s) {
-                            super::panels::screen::open_virtual_browser_page(s, &bot_id);
-                        }
-                    } else {
-                        super::chat_side::open_tab(s, crate::model::ChatSideTab::Browser);
-                    }
-                })
-            });
+    let summary_browser = (!open && steps.iter().any(|step| step["kind"] == "web"))
+        .then(|| super::run_steps::open_virtual_browser_link(s, k, format!("{key}-open-browser")))
+        .flatten();
     let dev_changes_nudge = hidden_file_count.map(|count| {
         let side_task = task.to_owned();
         let label = t(

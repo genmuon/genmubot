@@ -103,7 +103,7 @@ fn unpriced_tokens(report: &Value) -> u64 {
         .sum()
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn columns(report: &Value, today: NaiveDate) -> (Vec<Column>, bool) {
     columns_in(report, chart_is_priced(report), today)
 }

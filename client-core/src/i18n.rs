@@ -782,16 +782,6 @@ pub fn t_cow<'a>(text: &'a str) -> Cow<'a, str> {
     })
 }
 
-/// Inspects a translated no-placeholder UI string directly from the thread-local dictionary
-/// snapshot with zero heap allocation across all languages.
-pub fn with_t<R>(text: &str, f: impl FnOnce(&str) -> R) -> R {
-    let key = update_error(text).unwrap_or(text);
-    with_words(|words| {
-        let line = words.and_then(|words| words.ui(key)).unwrap_or(key);
-        f(line)
-    })
-}
-
 /// Translates a line sent as an instruction using the dictionary shipped with this app.
 pub fn bundled_t(text: &str, values: &[&str]) -> String {
     with_words(|words| {
@@ -1942,8 +1932,6 @@ mod tests {
         let translated = t_cow("发送");
         assert!(matches!(translated, Cow::Owned(_)));
         assert_eq!(translated.as_ref(), t("发送", &[]));
-        let with_len = with_t("发送", str::len);
-        assert_eq!(with_len, translated.len());
     }
 
     #[test]

@@ -63,14 +63,14 @@ fn normalize_gemini_provider<'a>(
     }
 }
 
-fn is_gemini_source(source: &Value) -> bool {
+pub(crate) fn is_gemini_source(source: &Value) -> bool {
     matches!(source["id"].as_str(), Some("google" | "vertex"))
         || matches!(source["vendor"].as_str(), Some("google" | "vertex"))
         || source["engine"].as_str() == Some("gemini")
         || source["provider"].as_str() == Some("gemini")
 }
 
-fn normalize_gemini_model(model: &str) -> &str {
+pub(crate) fn normalize_gemini_model(model: &str) -> &str {
     let mut current = model.trim();
     loop {
         if let Some(rest) = current.strip_prefix("google/") {
@@ -86,9 +86,21 @@ fn normalize_gemini_model(model: &str) -> &str {
     current
 }
 
-fn matches_model_id(gemini: bool, row_id: &str, candidate: &str) -> bool {
+pub(crate) fn matches_model_id(gemini: bool, row_id: &str, candidate: &str) -> bool {
     row_id == candidate
         || (gemini && normalize_gemini_model(row_id) == normalize_gemini_model(candidate))
+}
+
+pub(crate) fn match_grouped_antigravity_row<'a>(
+    item: &'a Value,
+    selected: &'a str,
+) -> Option<(&'a str, &'a str)> {
+    let base = item["id"].as_str().filter(|id| !id.is_empty())?;
+    let effort = selected.strip_prefix(base)?.strip_prefix('-')?;
+    item["efforts"]
+        .as_array()
+        .is_some_and(|levels| levels.iter().any(|level| level.as_str() == Some(effort)))
+        .then_some((base, effort))
 }
 
 fn hidden(source: &Value, model: &Value) -> bool {
@@ -97,10 +109,8 @@ fn hidden(source: &Value, model: &Value) -> bool {
     source["hidden"].as_array().is_some_and(|ids| {
         ids.iter().any(|entry| {
             entry == model
-                || match (gemini, entry.as_str(), target) {
-                    (true, Some(a), Some(b)) => {
-                        normalize_gemini_model(a) == normalize_gemini_model(b)
-                    }
+                || match (entry.as_str(), target) {
+                    (Some(a), Some(b)) => matches_model_id(gemini, a, b),
                     _ => false,
                 }
         })
@@ -175,14 +185,9 @@ fn models(source: &Value) -> Vec<Value> {
 
 /// Matches a legacy Antigravity `<base>-<effort>` model ID against grouped rows.
 fn grouped_antigravity<'a>(rows: &'a [Value], selected: &'a str) -> Option<(usize, &'a str)> {
-    rows.iter().enumerate().find_map(|(at, item)| {
-        let base = item["id"].as_str().filter(|id| !id.is_empty())?;
-        let effort = selected.strip_prefix(base)?.strip_prefix('-')?;
-        item["efforts"]
-            .as_array()
-            .is_some_and(|levels| levels.iter().any(|level| level.as_str() == Some(effort)))
-            .then_some((at, effort))
-    })
+    rows.iter()
+        .enumerate()
+        .find_map(|(at, item)| Some((at, match_grouped_antigravity_row(item, selected)?.1)))
 }
 
 fn cli_group(bot: &Value, cli: &Value) -> Value {

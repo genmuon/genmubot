@@ -757,7 +757,6 @@ pub(super) fn news_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
             super::context_menu::open(s, target, at)
         });
 
-    let radius = crate::theme::glass_radius(s);
     if super::popout::in_prompt(s) {
         return vec![
             card.key("release-notes")
@@ -776,41 +775,31 @@ pub(super) fn news_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
         w,
         view[1],
     );
-    let (left, top) = ((view[0] - w) * 0.5, (view[1] - h) * 0.5);
-
-    let shade = crate::theme::shade(
-        el().key("release-notes-shade")
-            .absolute(0.0, 0.0)
-            .size(view[0], view[1]),
+    let [shade, probe, sheet] = super::panels::modal_layer(
         s,
         k,
-    )
-    .a11y_hidden()
-    .transition(super::motion::overlay_transition(
-        rune::Transition::opacity(),
-        false,
+        card,
+        super::panels::ModalShell {
+            shade_key: Some("release-notes-shade"),
+            sheet_key: "release-notes",
+            role: "dialog",
+            label: tr("更新速报"),
+            width: w,
+            height: h,
+            fixed_height: true,
+        },
+        "release-notes",
+        view,
         reduced,
-    ));
-    let sheet = crate::theme::surface(super::clip_inside(card, [radius; 4]), s, k, 13)
-        .corners([radius; 4])
-        .key("release-notes")
-        .role("dialog")
-        .label(tr("更新速报"))
-        .absolute(left, top)
-        .size(w, h)
-        .on_pointer_move_local(super::track_window_pointer)
-        .transition(super::motion::anchored_overlay(
-            s,
-            "release-notes",
-            [left, top, w, h],
-            reduced,
-            [0.0, 0.0],
-        ))
-        .modal(true, |s: &mut State| {
+        |s: &mut State| {
             s.release_notes = None;
-        });
-
-    vec![shade, crate::theme::page_probe(s), sheet]
+        },
+    );
+    vec![
+        shade,
+        probe,
+        sheet.on_pointer_move_local(super::track_window_pointer),
+    ]
 }
 
 fn tasks_running(s: &State) -> bool {

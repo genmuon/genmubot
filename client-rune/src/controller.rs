@@ -332,7 +332,7 @@ pub(crate) enum Event {
         groups: Vec<Value>,
         islands: Vec<Value>,
     },
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     Chat {
         view: u64,
         bot: String,
@@ -926,6 +926,26 @@ fn open_url(tx: &mut Tx, url: &str) -> Result<(), String> {
     tx.open_url(url).map_err(|error| error.to_string())
 }
 
+fn open_validated_url(state: &mut State, tx: &mut Tx, url: &str) -> bool {
+    match url::Url::parse(url) {
+        Ok(parsed)
+            if matches!(parsed.scheme(), "http" | "https")
+                && parsed.username().is_empty()
+                && parsed.password().is_none() =>
+        {
+            if let Err(error) = open_url(tx, url) {
+                state.error = Some(error);
+                return true;
+            }
+            false
+        }
+        _ => {
+            state.error = Some("这个链接无法安全打开。".into());
+            true
+        }
+    }
+}
+
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn resolve_terminal_dir(cwd: Option<&str>) -> std::path::PathBuf {
     if let Some(raw) = cwd.map(str::trim).filter(|p| {
@@ -1458,6 +1478,7 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         // mail binds a pending action to the open mailbox before applying its completed result.
         fn chat_key(ev: &Event) -> Option<(u64, &str, Option<&str>, &[Value])> {
             match ev {
+                #[cfg(test)]
                 Event::Chat {
                     view,
                     bot,
@@ -1745,10 +1766,12 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             clear_bridge_snapshot(&bridge);
         }
         let had_preview = state.snapshot_preview;
-        let snapshot_trigger = matches!(
-            &event,
-            Event::Snapshot { .. } | Event::ChatPrepared { .. } | Event::Chat { .. }
-        );
+        let snapshot_trigger = match &event {
+            Event::Snapshot { .. } | Event::ChatPrepared { .. } => true,
+            #[cfg(test)]
+            Event::Chat { .. } => true,
+            _ => false,
+        };
         changed |= apply(state, event, tx);
         if (had_preview || state.snapshot_preview)
             && (state.error.is_some()
@@ -2305,22 +2328,9 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                 crate::desktop::downloads::request_space(state, &path, &name, tx);
                 changed = true;
             }
-            Action::OpenUrl(url) => match url::Url::parse(&url) {
-                Ok(parsed)
-                    if matches!(parsed.scheme(), "http" | "https")
-                        && parsed.username().is_empty()
-                        && parsed.password().is_none() =>
-                {
-                    if let Err(error) = open_url(tx, &url) {
-                        state.error = Some(error.to_string());
-                        changed = true;
-                    }
-                }
-                _ => {
-                    state.error = Some("这个链接无法安全打开。".into());
-                    changed = true;
-                }
-            },
+            Action::OpenUrl(url) => {
+                changed |= open_validated_url(state, tx, &url);
+            }
             Action::OpenTerminal { cwd } => {
                 if let Err(error) = open_terminal(cwd.as_deref()) {
                     state.error = Some(error);
@@ -2342,22 +2352,7 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                     .extract_open_url(&action)
                     .unwrap()
                     .to_owned();
-                match url::Url::parse(&url) {
-                    Ok(parsed)
-                        if matches!(parsed.scheme(), "http" | "https")
-                            && parsed.username().is_empty()
-                            && parsed.password().is_none() =>
-                    {
-                        if let Err(error) = open_url(tx, &url) {
-                            state.error = Some(error.to_string());
-                            changed = true;
-                        }
-                    }
-                    _ => {
-                        state.error = Some("这个链接无法安全打开。".into());
-                        changed = true;
-                    }
-                }
+                changed |= open_validated_url(state, tx, &url);
             }
             Action::SetLanguage(language) => {
                 state.language = genmubot_client_core::i18n::language(&language).into();
@@ -3079,6 +3074,7 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
             groups,
             islands,
         } => apply_snapshot(state, boot, bots, groups, islands),
+        #[cfg(test)]
         Event::Chat {
             view,
             bot,

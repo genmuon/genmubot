@@ -13,7 +13,7 @@ mod windows;
 use genmubot_client_core::StreamResponse;
 use std::collections::VecDeque;
 use std::io::Read;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -208,9 +208,8 @@ pub(crate) struct Feed {
     /// Width and height of the last picture, `w << 32 | h`; zero before the first.
     size: AtomicU64,
     stop: Arc<AtomicBool>,
-    /// Atomic remote audio mute and volume (`f32::to_bits`, `0.0..=1.0`).
+    /// Atomic remote audio mute state.
     audio_muted: Arc<AtomicBool>,
-    audio_volume: Arc<AtomicU32>,
     /// Why it ended, once it has.
     ended: Mutex<Option<String>>,
     /// Live transport, codec, resolution, and rolling FPS.
@@ -238,12 +237,6 @@ impl Feed {
 
     pub(crate) fn set_audio_muted(&self, muted: bool) {
         self.audio_muted.store(muted, Ordering::Release);
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn set_audio_volume(&self, volume: f32) {
-        self.audio_volume
-            .store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Release);
     }
 
     #[cfg(test)]
@@ -308,7 +301,6 @@ pub(crate) fn watch(
         size: AtomicU64::new(0),
         stop: Arc::new(AtomicBool::new(false)),
         audio_muted: Arc::new(AtomicBool::new(false)),
-        audio_volume: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
         ended: Mutex::new(None),
         stats: Mutex::new(VideoStats::default()),
         wake: rune::Live::new([0.0, 0.0]),
@@ -338,11 +330,7 @@ fn read(feed: &Feed, mut reply: impl Read) -> Result<(), String> {
     let mut decoder: Option<(Codec, windows::Decoder)> = None;
     #[cfg(target_os = "android")]
     let mut decoder: Option<(Codec, android::Decoder)> = None;
-    let mut audio_player = audio::AudioPlayer::new(
-        feed.audio_muted.clone(),
-        feed.audio_volume.clone(),
-        feed.stop.clone(),
-    );
+    let mut audio_player = audio::AudioPlayer::new(feed.audio_muted.clone(), feed.stop.clone());
     let broken = || genmubot_client_core::i18n::t("画面已断开", &[]);
     let mut header = [0u8; HEADER];
     let mut picture = Vec::new();
@@ -784,7 +772,6 @@ mod tests {
             size: AtomicU64::new(0),
             stop: Arc::new(AtomicBool::new(false)),
             audio_muted: Arc::new(AtomicBool::new(true)),
-            audio_volume: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
             ended: Mutex::new(None),
             stats: Mutex::new(VideoStats::default()),
             wake: rune::Live::new([0.0, 0.0]),
@@ -851,8 +838,6 @@ mod tests {
         // Audio controls remain atomically accessible.
         feed.set_audio_muted(false);
         assert!(!feed.audio_muted());
-        feed.set_audio_volume(0.5);
-        assert!((f32::from_bits(feed.audio_volume.load(Ordering::Acquire)) - 0.5).abs() < 1e-6);
     }
 
     #[test]
@@ -896,7 +881,6 @@ mod tests {
             size: AtomicU64::new(0),
             stop: Arc::new(AtomicBool::new(false)),
             audio_muted: Arc::new(AtomicBool::new(true)),
-            audio_volume: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
             ended: Mutex::new(None),
             stats: Mutex::new(VideoStats::default()),
             wake: rune::Live::new([0.0, 0.0]),

@@ -525,41 +525,29 @@ pub(super) fn link_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
         ];
     }
     // As mail's own confirmations: a blurred scrim, then the solid sheet risen into place.
-    let radius = crate::theme::glass_radius(s);
     let w = 400.0_f32.min(view[0] - 32.0);
     let h = super::confirm_dialog::height(s, k, &title, &leads, w).min(view[1] - 32.0);
-    let (left, top) = ((view[0] - w) * 0.5, (view[1] - h) * 0.5);
-    let shade = crate::theme::shade(
-        el().key("content-link-shade")
-            .absolute(0.0, 0.0)
-            .size(view[0], view[1]),
+    super::panels::modal_layer(
         s,
         k,
-    )
-    .a11y_hidden()
-    .transition(super::motion::overlay_transition(
-        rune::Transition::opacity(),
-        false,
+        dialog,
+        super::panels::ModalShell {
+            shade_key: Some("content-link-shade"),
+            sheet_key: "content-link-confirmation",
+            role: "alertdialog",
+            label: title,
+            width: w,
+            height: h,
+            fixed_height: true,
+        },
+        "content-link",
+        view,
         reduced,
-    ));
-    let sheet = crate::theme::surface(super::clip_inside(dialog, [radius; 4]), s, k, 13)
-        .corners([radius; 4])
-        .key("content-link-confirmation")
-        .role("alertdialog")
-        .label(title)
-        .absolute(left, top)
-        .size(w, h)
-        .transition(super::motion::anchored_overlay(
-            s,
-            "content-link",
-            [left, top, w, h],
-            reduced,
-            [0.0, 0.0],
-        ))
-        .modal(true, move |s: &mut State| {
+        move |s: &mut State| {
             take_link(s, dismiss.as_deref());
-        });
-    vec![shade, crate::theme::page_probe(s), sheet]
+        },
+    )
+    .into()
 }
 
 /// True when any modal, overlay, or delete confirmation sits above the Mail WebView slot so
