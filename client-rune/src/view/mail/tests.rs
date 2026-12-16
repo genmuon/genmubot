@@ -445,6 +445,8 @@ fn composing_lines_up_the_whole_card_and_uses_the_blank_space_for_typing() {
             assert_eq!(right("mail-compose-send"), end);
             let field_x = rect("mail-draft-to-mail-1")[0];
             assert_eq!(field_x, rect("mail-draft-subject-mail-1")[0]);
+            let label_span = field_x - rect("mail-draft-envelope")[0];
+            assert!(label_span <= 80.0, "label and gap use {label_span} points");
             if show_cc {
                 assert_eq!(field_x, rect("mail-draft-cc-mail-1")[0]);
             }

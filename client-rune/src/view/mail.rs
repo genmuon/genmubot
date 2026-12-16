@@ -1503,7 +1503,15 @@ fn compose(s: &View<'_>, k: &Kit, body: El) -> El {
             .help(tr("添加抄送")),
         );
     }
-    let field = |label: &str, input| super::reader::fact(k, label, input).py(3.0);
+    // Include Cc while hidden so expanding it never shifts the input column.
+    let face = crate::theme::font(k, 12.0, 500.0);
+    let label_width = ["收件人", "抄送", "邮件主题"]
+        .into_iter()
+        .map(|label| rune::text::measure(&tr(label), &[], face, None).0)
+        .fold(0.0, f32::max)
+        .ceil();
+    let field =
+        |label: &str, input| super::reader::fact_with_width(k, label, input, label_width).py(3.0);
     let mut rows = vec![field("收件人", recipients)];
     if d.show_cc {
         let mut cc = row().w_full().center_y().gap(8.0).child(
@@ -2046,14 +2054,10 @@ fn draft_input(
     };
     let edit_id = id.to_string();
     let change_id = id.to_string();
-    let mut input = TextInput::new(edit)
+    let input = TextInput::new(edit)
         .label(tr(label))
         .width(None)
-        .disabled(blocked);
-    if field != "subject" {
-        input = input.placeholder(tr("邮箱地址"));
-    }
-    let input = input
+        .disabled(blocked)
         .on_edit(s.edit(move |s: &mut State| {
             if let Some(d) = s.mail.drafts.get_mut(&edit_id) {
                 match field {

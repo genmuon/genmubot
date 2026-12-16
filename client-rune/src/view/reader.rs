@@ -49,6 +49,10 @@ pub(super) fn bleed(words: El) -> El {
 }
 
 pub(super) fn fact(k: &Kit, label: &str, value: El) -> El {
+    fact_with_width(k, label, value, crate::theme::line(k, 80.0))
+}
+
+pub(super) fn fact_with_width(k: &Kit, label: &str, value: El, width: f32) -> El {
     row()
         .w_full()
         .min_h(32.0)
@@ -59,7 +63,7 @@ pub(super) fn fact(k: &Kit, label: &str, value: El) -> El {
             text(tr(label))
                 .font(font(k, 12.0, 500.0))
                 .color(k.c.text_muted)
-                .w(crate::theme::line(k, 80.0))
+                .w(width)
                 .wrap_anywhere(),
         )
         .child(value.grow(1.0).min_w(0.0))
