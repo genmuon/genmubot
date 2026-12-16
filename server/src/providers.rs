@@ -1096,14 +1096,12 @@ async fn engines(a: &App, machine: bool) -> Value {
             .remove(id)
             .filter(|_| ids.iter().any(|usable| usable == id))
             .unwrap_or_default();
+        let unconfirmed = provider["installed"] == true && a.probes.login_unconfirmed(id);
         let signed_in = answer.status(id, machine);
         let Found {
             account, models, ..
         } = answer;
-        let (signed_in, account) = if signed_in != Some(false)
-            && provider["installed"] == true
-            && a.probes.login_unconfirmed(id)
-        {
+        let (signed_in, account) = if unconfirmed && signed_in != Some(false) {
             provider["login_unconfirmed"] = json!(true);
             (None, None)
         } else {
