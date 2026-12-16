@@ -1029,7 +1029,7 @@ async fn invalid_or_missing_resume_never_starts_an_empty_conversation() {
 
 #[tokio::test]
 async fn replay_of_an_interrupted_step_keeps_results_and_never_replays_tools() {
-    for protocol in [Protocol::OpenAi, Protocol::Anthropic] {
+    for protocol in [Protocol::OpenAi, Protocol::Anthropic, Protocol::Responses] {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let received = requests.clone();
         let app = Router::new().fallback(post(move |Json(body): Json<Value>| {
@@ -1038,6 +1038,15 @@ async fn replay_of_an_interrupted_step_keeps_results_and_never_replays_tools() {
             let n = seen.len();
             async move {
                 let sse = match (protocol, n) {
+                    (Protocol::Responses, 1) => concat!(
+                        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[",
+                        "{\"type\":\"reasoning\",\"id\":\"rs_one\",\"summary\":[],\"encrypted_content\":\"opaque-state\"},",
+                        "{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"one\",\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"note\\\"}\"}],",
+                        "\"usage\":{\"input_tokens\":10,\"input_tokens_details\":{\"cached_tokens\":4},\"output_tokens\":2}}}\n\n"),
+                    (Protocol::Responses, 2) => concat!(
+                        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
+                        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"lost\",\"name\":\"read_file\"}}\n\n"),
+                    (Protocol::Responses, _) => "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"full\"}]}]}}\n\n",
                     (Protocol::OpenAi, 1) => "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"one\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"note\\\"}\"}}]}}]}\n\ndata: [DONE]\n\n",
                     (Protocol::OpenAi, 2) => "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
                     (Protocol::OpenAi, _) => "data: {\"choices\":[{\"delta\":{\"content\":\"full\"},\"finish_reason\":\"stop\"}]}\n\n",
@@ -1091,6 +1100,19 @@ async fn replay_of_an_interrupted_step_keeps_results_and_never_replays_tools() {
             .collect();
         assert_eq!(records.iter().filter(|e| e["type"] == "user").count(), 1);
         let result = records.last().unwrap();
+        if protocol == Protocol::Responses {
+            let input = calls[1]["input"].as_array().unwrap();
+            let last = input.last().unwrap();
+            assert_eq!(last["type"], "function_call_output");
+            assert_eq!(last["call_id"], "one");
+            assert_eq!(input[input.len() - 2]["call_id"], "one");
+            assert_eq!(input[input.len() - 3]["encrypted_content"], "opaque-state");
+            assert_eq!(result["usage"]["input_tokens"], 6);
+            assert_eq!(result["usage"]["cache_read_input_tokens"], 4);
+            assert!(!records
+                .iter()
+                .any(|event| event.to_string().contains("opaque-state")));
+        }
         assert_eq!(result["result"], "full");
         assert_eq!(result["session_id"], "");
         assert_eq!(result["is_error"], false);
@@ -1507,6 +1529,52 @@ async fn openai_block_indices_do_not_collide_when_content_precedes_reasoning_and
 }
 
 #[tokio::test]
+async fn transient_rate_limit_replays_only_the_rejected_request() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    let app = Router::new().route(
+        "/",
+        post(move |Json(body): Json<Value>| {
+            let seen = seen.clone();
+            async move {
+                let mut seen = seen.lock().unwrap();
+                seen.push(body);
+                if seen.len() == 1 {
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [("retry-after", "0")],
+                        Json(json!({"error":{"code":"rate_limit_exceeded"}})),
+                    )
+                        .into_response()
+                } else {
+                    ([("content-type", "text/event-stream")], "data: [DONE]\n\n").into_response()
+                }
+            }
+        }),
+    );
+    let (url, server) = spawn_mock_server(app).await;
+    let client = crate::http_client::no_proxy_no_redirect();
+    let mut call = ModelCall::start();
+    let body = json!({"model":"test", "messages":[{"role":"user","content":"one"}]});
+    let result = send_sse(
+        "k",
+        &mut (),
+        &mut call,
+        |_| (client.post(&url).json(&body), ()),
+        |_, _, _| panic!("rate limits do not change model options"),
+    )
+    .await;
+    assert!(result
+        .map_err(CallError::into_message)
+        .unwrap()
+        .status()
+        .is_success());
+    assert_eq!(*requests.lock().unwrap(), vec![body.clone(), body]);
+    assert_eq!(call.metrics(None)["retries"], 1);
+    server.abort();
+}
+
+#[tokio::test]
 async fn sse_retries_only_non_context_400s_and_scrubs_final_errors() {
     let app = Router::new()
         .route(
@@ -1521,6 +1589,8 @@ async fn sse_retries_only_non_context_400s_and_scrubs_final_errors() {
             "/busy",
             post(|| async { (StatusCode::TOO_MANY_REQUESTS, "busy") }),
         )
+        .route("/cap", post(|| async { (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error":{"code":"project_spend_limit_exceeded","message":"private project name"}}))) }))
+        .route("/burst", post(|| async { (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error":{"type":"rate_limit_error","message":"private project name"}}))) }))
         .route("/plain", post(|| async { "plain test-token" }));
     let (url, server) = spawn_mock_server(app).await;
     let client = crate::http_client::no_proxy_no_redirect();
@@ -1528,6 +1598,8 @@ async fn sse_retries_only_non_context_400s_and_scrubs_final_errors() {
         ("unsupported", 3, "API Error: 400 unsupported [REDACTED]"),
         ("long", 0, "API Error: 400 prompt is too long"),
         ("busy", 0, "API Error: 429 busy"),
+        ("cap", 0, "API Error: 429 insufficient_quota"),
+        ("burst", 0, "API Error: 429 rate_limit_exceeded"),
         (
             "plain",
             0,
@@ -1588,6 +1660,15 @@ async fn non_sse_json_refusal_and_empty_eof_emit_error_instead_of_success() {
                                 _ => "data: {\"choices\":[{\"delta\":{\"content\":\"half\"},\"finish_reason\":\"cancelled\"}]}\n\ndata: [DONE]\n\n",
                             }),
                         ).into_response(),
+                        6..=8 => {
+                            let call = json!({"type":"function_call","call_id":"same","name":"read_file","arguments":"{}"});
+                            let event = match m {
+                                6 => json!({"type":"response.failed","response":{"error":{"message":"upstream refused"}}}),
+                                7 => json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}),
+                                _ => json!({"type":"response.completed","response":{"status":"completed","output":[call,call]}}),
+                            };
+                            ([("content-type","text/event-stream")], format!("data: {event}\n\n")).into_response()
+                        }
                         // 2: premature empty EOF
                         _ => (
                             StatusCode::OK,
@@ -1599,10 +1680,12 @@ async fn non_sse_json_refusal_and_empty_eof_emit_error_instead_of_success() {
             }
         }
     };
-    let app = Router::new().route("/v1/chat/completions", post(handler));
+    let app = Router::new()
+        .route("/v1/chat/completions", post(handler.clone()))
+        .route("/v1/responses", post(handler));
     let (base_url, server_handle) = spawn_mock_server(app).await;
     let ws = tempfile::tempdir().unwrap();
-    let config = Config {
+    let mut config = Config {
         protocol: Protocol::OpenAi,
         base_url: format!("{base_url}/v1"),
         model: "gpt-test".into(),
@@ -1625,16 +1708,33 @@ async fn non_sse_json_refusal_and_empty_eof_emit_error_instead_of_success() {
         (3, "incomplete"),
         (4, "upstream abort"),
         (5, "cancelled"),
+        (6, "upstream refused"),
+        (7, "max_output_tokens"),
+        (8, "duplicate tool call"),
     ] {
+        if case >= 6 {
+            config.protocol = Protocol::Responses;
+        }
         *mode.lock().unwrap() = case;
         let mut out = Vec::new();
-        let err = execute_run(&config, ws.path(), "Hi", "k", None, client, &mut out)
-            .await
-            .unwrap_err();
+        let err = execute_run(
+            &config,
+            ws.path(),
+            "Hi",
+            "sk-test-fixture",
+            None,
+            client,
+            &mut out,
+        )
+        .await
+        .unwrap_err();
         assert!(
             err.contains(expected_substr),
             "case={case} err={err:?} expected={expected_substr:?}"
         );
+        assert!(!std::str::from_utf8(&out)
+            .unwrap()
+            .contains("\"tool_result\""));
         let last: Value = String::from_utf8(out)
             .unwrap()
             .lines()
@@ -1717,10 +1817,22 @@ async fn openai_400_retry_falls_back_independently_for_reasoning_effort_then_str
     };
     let client = crate::http_client::no_proxy_no_redirect();
     let mut out = Vec::new();
-    execute_run(&config, ws.path(), "Hi", "k", None, client, &mut out)
+    let dir = ws.path().join(".genmubot/attachments");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("spec.pdf"), b"%PDF-1.7\npdfbytes").unwrap();
+    let prompt = format!(
+        "Check attachments\n\n{}\n{}",
+        crate::bridge_extras::ATTACHMENT_MARKER,
+        json!([{"filename":"spec.pdf", "path":".genmubot/attachments/spec.pdf"}])
+    );
+    execute_run(&config, ws.path(), &prompt, "k", None, client, &mut out)
         .await
         .unwrap();
-    assert_eq!(requests.lock().unwrap().len(), 3);
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests
+        .iter()
+        .all(|r| r["messages"].to_string().contains("data:application/pdf")));
     server_handle.abort();
 }
 
@@ -1797,6 +1909,30 @@ async fn keyless_remote_https_and_blocked_loopback_ports_are_rejected() {
     .await
     .unwrap_err();
     assert!(err.contains("Missing API key"), "{err}");
+}
+
+#[test]
+fn openrouter_uses_bearer_for_messages_without_changing_other_anthropic_endpoints() {
+    let client = reqwest::Client::new();
+    for (host, bearer) in [
+        ("openrouter.ai", true),
+        ("api.anthropic.com", false),
+        ("openrouter.ai.example.org", false),
+    ] {
+        let url = format!("https://{host}/api/v1/messages");
+        let request = anthropic_headers(client.post(&url), "fixture-key", &url)
+            .build()
+            .unwrap();
+        let headers = request.headers();
+        assert_eq!(headers["anthropic-version"], ANTHROPIC_VERSION);
+        if bearer {
+            assert_eq!(headers["authorization"], "Bearer fixture-key");
+            assert!(!headers.contains_key("x-api-key"));
+        } else {
+            assert_eq!(headers["x-api-key"], "fixture-key");
+            assert!(!headers.contains_key("authorization"));
+        }
+    }
 }
 
 #[test]
@@ -1986,6 +2122,24 @@ async fn anthropic_multimodal_and_400_fallback_order_pdf_thinking_cache_control(
         .any(|b| b["type"] == "image"));
 
     server_handle.abort();
+}
+
+#[test]
+fn responses_files_and_images_have_native_input_shapes() {
+    let mut parts = [
+        json!({"type":"text","text":"describe"}),
+        json!({"type":"image_url","image_url":{"url":"data:image/png;base64,aW1n"}}),
+        json!({"type":"file","file":{"filename":"note.pdf","file_data":"data:application/pdf;base64,cGRm"}}),
+    ];
+    responses::input_parts(&mut parts);
+    assert_eq!(
+        parts,
+        [
+            json!({"type":"input_text","text":"describe"}),
+            json!({"type":"input_image","image_url":"data:image/png;base64,aW1n"}),
+            json!({"type":"input_file","filename":"note.pdf","file_data":"data:application/pdf;base64,cGRm"}),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -2546,7 +2700,7 @@ async fn multimodal_attachments_load_once_and_resume_does_not_reinline_prior_tur
             steps: Vec::new(),
         },
     ];
-    let (oai_msgs, _) = build_openai_messages("sys", &two_turns, &loaded_turn2, true);
+    let (oai_msgs, _) = build_openai_messages("sys", &two_turns, &loaded_turn2, true, None);
     assert_eq!(
         oai_msgs[1]["content"],
         json!("Old turn\n[Attachment: .genmubot/attachments/turn1.png]")
@@ -2937,7 +3091,7 @@ fn compact_turns_for_budget_pass1_and_pass2_preserve_protocol_invariants() {
         let expected = if idx % 2 == 0 { "user" } else { "assistant" };
         assert_eq!(msg["role"], expected, "role mismatch at index {idx}");
     }
-    let (oai_msgs, _) = build_openai_messages("sys", &many_turns, &[], false);
+    let (oai_msgs, _) = build_openai_messages("sys", &many_turns, &[], false, None);
     assert_eq!(oai_msgs[0]["role"], "system");
     assert_eq!(oai_msgs[1]["role"], "user");
     assert_eq!(oai_msgs[2]["role"], "assistant");
@@ -3418,7 +3572,7 @@ fn api_bridge_pass2_non_destructive_at_len_3_and_compacts_single_turn_inputs_thi
         let expected = if i % 2 == 0 { "user" } else { "assistant" };
         assert_eq!(m["role"], expected, "anthropic role mismatch at {i}");
     }
-    let (oai, _) = build_openai_messages("sys", &single_turn, &[], false);
+    let (oai, _) = build_openai_messages("sys", &single_turn, &[], false, None);
     assert_eq!(oai[0]["role"], "system");
     assert_eq!(oai[1]["role"], "user");
     assert_eq!(oai[2]["role"], "assistant");

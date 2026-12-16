@@ -18,7 +18,7 @@ from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-PROTOCOLS = ("openai", "anthropic", "gemini")
+PROTOCOLS = ("openai", "anthropic", "gemini", "responses")
 CASES = ("read", "edit", "false_done", "retry", "repeat", "missing", "changed",
          "replan", "compress", "restart", "mail_restart", "first_restart",
          "cycle", "plan", "model_failure", "error_resume", "follow_up")
@@ -40,6 +40,17 @@ def frames(protocol, number, tool, short):
         if not short:
             reply["usageMetadata"] = {"promptTokenCount": 10, "candidatesTokenCount": 2}
         yield reply
+    elif protocol == "responses":
+        if tool:
+            item = {"type": "function_call", "id": f"fc_{number}", "call_id": call_id,
+                    "name": name, "arguments": json.dumps(args)}
+        else:
+            yield {"type": "response.output_text.delta", "delta": "DONE"}
+            item = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "DONE"}]}
+        yield {"type": "response.output_item.done", "output_index": 0, "item": item}
+        if not short:
+            yield {"type": "response.completed", "response": {"status": "completed", "output": [item],
+                   "usage": {"input_tokens": 10, "output_tokens": 2}}}
     elif protocol == "openai":
         delta = {"content": "DONE"}
         if tool:
@@ -97,12 +108,16 @@ class Fixture(BaseHTTPRequestHandler):
                 return self.reply({"ok": False, "error": "unknown fixture tool"})
             run.mailbox.append(body["arguments"])
             return self.reply({"ok": True, "result": {"receipt": MARK}})
+        if run.protocol == "responses":
+            if (self.path != "/v1/responses" or "messages" in body or body.get("store") is not False
+                    or not body.get("input") or any("name" not in t for t in body.get("tools", []))):
+                return self.reply({"error": {"message": "invalid Responses request"}}, 400)
         if run.warming:
             self.reply("".join("data: " + (f if isinstance(f, str) else json.dumps(f)) + "\n\n"
                                for f in frames(run.protocol, 0, None, False)))
             return
-        prompt = json.dumps([body.get("system"), body.get("systemInstruction"),
-                             body.get("messages", body.get("contents"))])
+        prompt = json.dumps([body.get("system", body.get("instructions")), body.get("systemInstruction"),
+                             body.get("messages", body.get("contents", body.get("input")))])
         case = run.case
         run.requests.append(prompt)
         n = len(run.requests)

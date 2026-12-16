@@ -96,6 +96,7 @@ jobs:
           python3 scripts/test-eval-runtime.py
           cargo build --locked --manifest-path server/Cargo.toml --bin genmubot
           python3 scripts/eval-runtime.py target/debug/genmubot --runs 1 --require-trace
+          python3 scripts/test-provider-routing.py target/debug/genmubot
 
   client-rune-ubuntu:
     name: Client Rune (ubuntu-latest)

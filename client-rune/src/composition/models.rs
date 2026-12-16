@@ -6,6 +6,9 @@
 use genmubot_client_core::i18n::t;
 use serde_json::{Value, json};
 
+pub(crate) const GEMINI_SOURCE_REQUIRED: &str =
+    "请在模型菜单中选择 Google 或 Vertex AI 下的 Gemini 模型";
+
 fn provider(value: &str) -> bool {
     matches!(
         value,
@@ -301,7 +304,7 @@ pub fn vendor_has_visible_models(vendor: &Value) -> bool {
 /// `server/src/providers.rs`); the server's `api-bridge` support for it is a runtime fallback
 /// if the `opencode` binary disappears post-setup.
 pub fn direct_api_engine(engine: &str) -> bool {
-    matches!(engine, "claude" | "codex")
+    matches!(engine, "claude" | "codex" | "gemini")
 }
 
 /// Whether a source lists models and the owner has hidden every one of them.
@@ -352,7 +355,11 @@ fn groups_with_cli(
 ) -> Vec<Value> {
     let mut result = Vec::new();
     for cli in providers {
-        if cli["id"].as_str().is_some_and(provider) && available(cli) && !all_hidden(cli) {
+        if cli["id"] != "gemini"
+            && cli["id"].as_str().is_some_and(provider)
+            && available(cli)
+            && !all_hidden(cli)
+        {
             let mut group = cli_group(bot, cli);
             if let Some(reason) = cli_unavailable(cli) {
                 group["unavailable"] = reason.into();
@@ -364,12 +371,12 @@ fn groups_with_cli(
     result
 }
 
-/// A node's API models: `claude` and `codex` vendors run through the built-in direct API runtime
-/// without requiring an external CLI (unless the host explicitly marks that engine disabled);
-/// other engines still need an installed, enabled CLI.
+/// Native Gemini has no CLI. Other direct API vendors respect the host's enabled flag.
 pub fn node_api_groups(bot: &Value, providers: &[Value], vendors: &[Value]) -> Vec<Value> {
     vendor_groups(Some(bot), vendors, |engine| {
-        if let Some(cli) = providers.iter().find(|cli| cli["id"] == engine) {
+        if engine == "gemini" {
+            true
+        } else if let Some(cli) = providers.iter().find(|cli| cli["id"] == engine) {
             cli["enabled"] == true && (direct_api_engine(engine) || cli["installed"] == true)
         } else {
             direct_api_engine(engine)
@@ -409,7 +416,7 @@ fn vendor_groups(
         let ready = !key_optional_errored
             && vendor_has_credentials(vendor)
             && visible
-            && (engine == "gemini" || engine_runs(engine));
+            && engine_runs(engine);
         if !all_hidden(vendor) && (active.is_some() || ready) {
             let mut group = vendor_group(vendor, active.and_then(|bot| nullable(&bot["model"])));
             if !ready {
@@ -589,6 +596,9 @@ pub(crate) fn pick_listed(bot: &Value, group: &Value, item: &Value) -> Result<Va
         Some(Value::String(id)) if source_id(id) => Some(id.as_str()),
         _ => return Err("模型供应商无效，请重新读取模型列表。".into()),
     };
+    if next_provider == "gemini" && vendor.is_none() {
+        return Err(GEMINI_SOURCE_REQUIRED.into());
+    }
     if vendor.is_some_and(|id| !vendor_engine(id, next_provider)) {
         return Err("此供应商不能使用所选模型引擎。".into());
     }

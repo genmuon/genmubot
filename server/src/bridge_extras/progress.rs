@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::{
     future::Future,
     hash::{DefaultHasher, Hash, Hasher},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 /// Insert only at a complete, saved tool boundary. Keep a failed or edited
@@ -91,8 +91,67 @@ impl Progress {
     }
 }
 
+// A 429 alone does not distinguish a spend cap from a burst. Pass only a
+// known category to the client, without the project or account details.
+pub(crate) fn limit_reason(body: &str) -> Option<&'static str> {
+    let parsed = serde_json::from_str::<Value>(body).ok()?;
+    let error = &parsed["error"];
+    ["code", "type"]
+        .into_iter()
+        .find_map(|field| match error[field].as_str()? {
+            "insufficient_quota"
+            | "credit_balance_exhausted"
+            | "organization_spend_limit_exceeded"
+            | "project_spend_limit_exceeded"
+            | "api_key_spend_limit_exceeded"
+            | "organization_usage_limit_exceeded" => Some("insufficient_quota"),
+            "rate_limit_exceeded" | "rate_limit_error" => Some("rate_limit_exceeded"),
+            _ => None,
+        })
+}
+
+// Retry only an HTTP refusal, before any streamed output or tool dispatch.
+// Never shorten a provider's minimum wait or replay the entire agent turn.
+fn rate_limit_delay(
+    attempt: u8,
+    after: Option<&reqwest::header::HeaderValue>,
+    body: &str,
+) -> Option<Duration> {
+    if attempt >= 2 || limit_reason(body) == Some("insufficient_quota") {
+        return None;
+    }
+    let lower = body.to_ascii_lowercase();
+    if [
+        "perday",
+        "per day",
+        "daily limit",
+        "limit: 0,",
+        "insufficient_quota",
+        "billing_hard_limit_reached",
+    ]
+    .iter()
+    .any(|hint| lower.contains(hint))
+    {
+        return None;
+    }
+    let seconds = |s: &str| Duration::try_from_secs_f64(s.trim().parse().ok()?).ok();
+    let mut delay = Duration::from_secs(1 << attempt);
+    if let Some(value) = after {
+        delay = delay.max(seconds(value.to_str().ok()?)?);
+    }
+    if let Ok(error) = serde_json::from_str::<Value>(body) {
+        for rule in error["error"]["details"].as_array().into_iter().flatten() {
+            if let Some(hint) = rule.get("retryDelay") {
+                delay = delay.max(seconds(hint.as_str()?.strip_suffix('s')?)?);
+            }
+        }
+    }
+    (delay <= Duration::from_secs(30)).then_some(delay)
+}
+
 pub(crate) struct ModelCall {
     start: Instant,
+    rate_retries: u8,
     pub requests: u32,
 }
 
@@ -101,7 +160,21 @@ impl ModelCall {
         Self {
             start: Instant::now(),
             requests: 0,
+            rate_retries: 0,
         }
+    }
+
+    pub async fn retry_rate_limit(
+        &mut self,
+        after: Option<&reqwest::header::HeaderValue>,
+        body: &str,
+    ) -> bool {
+        let Some(delay) = rate_limit_delay(self.rate_retries, after, body) else {
+            return false;
+        };
+        self.rate_retries += 1;
+        tokio::time::sleep(delay).await;
+        true
     }
 
     pub fn metrics(&self, usage: Option<Value>) -> Value {
@@ -185,6 +258,30 @@ pub(crate) fn observation(summary: &mut String, text: &str) {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn limit_wait_respects_both_minima_and_skips_hard_caps() {
+        use reqwest::header::HeaderValue;
+        let wait = |n, header, body: &str| {
+            let h = HeaderValue::from_static(header);
+            rate_limit_delay(n, Some(&h), body)
+        };
+        let google = r#"{"error":{"details":[{"retryDelay":"3.5s"}]}}"#;
+        assert_eq!(wait(0, "2", google), Some(Duration::from_millis(3500)));
+        assert_eq!(wait(1, "5", google), Some(Duration::from_secs(5)));
+        assert_eq!(wait(1, "0", "busy"), Some(Duration::from_secs(2)));
+        assert_eq!(wait(2, "0", "busy"), None);
+        assert_eq!(wait(0, "61", google), None);
+        assert_eq!(wait(0, "invalid", google), None);
+        for error in [
+            json!({"code":"insufficient_quota"}),
+            json!({"type":"project_spend_limit_exceeded"}),
+            json!({"details":[{"violations":[{"quotaId":"RequestsPerDayPerProject"}]}]}),
+            json!({"details":[{"retryDelay":"90s"}]}),
+        ] {
+            assert_eq!(wait(0, "1", &json!({"error":error}).to_string()), None);
+        }
+    }
 
     #[tokio::test]
     async fn only_an_explicit_rejection_can_undo_an_already_saved_follow_up() {

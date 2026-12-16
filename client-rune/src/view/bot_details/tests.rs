@@ -439,7 +439,18 @@ fn a_bot_moves_to_another_desktop_only_after_saying_its_folder_stays() {
             .all(|action| !action.is_mutation())
     );
     // The folder goes along unless left behind.
+    let notice = tr("当前模型不可用时，可能恢复此 Bot 在目标设备上用过的模型，包括付费 API。");
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_ref().is_some_and(|t| t.contains(&notice)))
+    );
     tap(&mut rt, "bot-move-copy");
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_ref().is_some_and(|t| t.contains(&notice)))
+    );
     assert!(matches!(
         rt.state.bot_details.confirm,
         Some(Confirmation::MoveComputer(_, _, false))
@@ -510,6 +521,12 @@ fn in_a_team_only_admins_move_bots_and_a_team_bot_runs_on_an_admins_computer() {
     assert!(rt.find("bot-backup-0-trigger").is_none());
     tap(&mut rt, "bot-computer-trigger");
     tap(&mut rt, "option1");
+    let notice = tr("当前模型不可用时，可能恢复此 Bot 在目标设备上用过的模型，包括付费 API。");
+    assert!(
+        !rt.elements()
+            .iter()
+            .any(|e| e.text.as_ref().is_some_and(|t| t.contains(&notice)))
+    );
     tap(&mut rt, "bot-confirm-accept");
     assert!(rt.state.actions.iter().filter_map(operation).any(|action| matches!(
         action,

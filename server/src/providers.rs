@@ -40,7 +40,7 @@ pub use discovery::{
     codex_config, computer_codex_auth_store, machine_cli_environment, machine_subscription,
 };
 pub use node_vendors::{
-    import as import_node_keys, node_launch, synced as synced_node_keys, NodeContext,
+    import as import_node_keys, node_launch, node_turn, synced as synced_node_keys, NodeContext,
 };
 use node_vendors::{sync_candidates, SyncRequest};
 #[cfg(unix)]
@@ -54,12 +54,13 @@ pub use vendors::{
 };
 pub use vendors::{
     company_key, company_keys, is_key_optional_vendor, is_local_vendor, reset_node_vendor,
-    vendor_for_run, CompanyVendorCatalogue, RunnableVendor, OPENCODE_CONSOLE,
+    CompanyVendorCatalogue, OPENCODE_CONSOLE,
 };
 pub use vendors::{
     create_vendor, delete_vendor, forget_company_keys, key_outcome, launch_vendor, presets,
     update_vendor, vendor_engine, vendor_exists, vendor_name, VendorForm,
 };
+pub(crate) use vendors::{prepare_gemini, resolve_vendor, saved_vendor};
 #[cfg(test)]
 pub use vendors::{LMSTUDIO, OLLAMA};
 
@@ -1535,6 +1536,9 @@ async fn listed(a: &App, on: On, owner: Option<String>, own_cli: bool) -> ApiRes
     Ok(Json(listed))
 }
 async fn choose_default(State(a): State<App>, Path(id): Path<String>) -> ApiResult {
+    if id == "gemini" {
+        return Err(bad(GEMINI_SOURCE_REQUIRED));
+    }
     if !runner::known(&id) {
         return Err(bad("未知的服务商"));
     }
@@ -1756,6 +1760,46 @@ pub fn cat_vendor_candidates(a: &App, c: &Connection) -> Vec<(String, String, Op
     out
 }
 
+/// Old clients could leave an API-only Bot with just its engine. Reattach a
+/// single personal preset, never replace an explicit selection or choose between accounts.
+fn restore_gemini_source(a: &App, c: &Connection, bot: &str) -> rusqlite::Result<bool> {
+    let Some(id) = c
+        .query_row(
+            "SELECT id FROM model_vendors WHERE engine='gemini'
+         GROUP BY engine HAVING count(*)=1 AND error IS NULL",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    if !matches!(id.as_str(), GOOGLE | VERTEX)
+        || team_vendor(a, &id)
+        || stored_key(a, &id).is_none()
+        || initial_vendor_model(c, &id).is_none()
+    {
+        return Ok(false);
+    }
+    Ok(c.execute(
+        "UPDATE bot_metadata SET vendor=?2 WHERE bot_id=?1 AND vendor IS NULL
+         AND EXISTS (SELECT 1 FROM bots WHERE id=?1 AND provider='gemini')",
+        params![bot, id],
+    )? == 1)
+}
+
+/// An API run cannot use a CLI's default. Resolve only within the selected vendor.
+pub(crate) fn initial_vendor_model(c: &Connection, id: &str) -> Option<String> {
+    let raw: String = c
+        .query_row("SELECT models FROM model_vendors WHERE id=?1", [id], |r| {
+            r.get(0)
+        })
+        .ok()?;
+    let listed = normalize_vendor_models(id, serde_json::from_str(&raw).unwrap_or_default());
+    let choices = choices_for(c, id).ok().flatten();
+    preferred_vendor_model(&listed, choices.as_ref(), true)
+}
+
 pub fn preferred(c: &Connection, id: &str) -> Option<String> {
     c.query_row(
         "SELECT preferred FROM provider_choices WHERE id=?1",
@@ -1893,7 +1937,7 @@ pub async fn validate_for(
             return Err(TEAM_OPENCODE_COMPANY_ONLY.into());
         }
     }
-    if use_node && on_node {
+    if use_node && on_node && (provider != "gemini" || choice.vendor.is_some()) {
         return Ok(());
     }
     validate_choice(a, provider, choice).await
@@ -1917,6 +1961,9 @@ pub async fn validate_choice(
     }
     if a.hooks.policy().company_models(a) {
         return company_choice(a, &a.db.lock().unwrap(), provider, &mut choice.clone());
+    }
+    if provider == "gemini" && choice.vendor.is_none() {
+        return Err(GEMINI_SOURCE_REQUIRED.into());
     }
     require_company_vendor_key(a, choice)?;
     let Some(model) = &choice.model else {
@@ -1951,7 +1998,12 @@ pub async fn validate_choice(
                 .as_deref()
                 != Some(provider)
             {
-                return Err("模型供应商不可用，请重新选择".into());
+                return Err(if provider == "gemini" {
+                    GEMINI_SOURCE_REQUIRED
+                } else {
+                    "模型供应商不可用，请重新选择"
+                }
+                .into());
             }
             if explicit {
                 return Ok(());
@@ -1989,7 +2041,12 @@ pub async fn validate_choice(
 /// Whether a chosen model may run, given what was listed. A vendor's saved list is the whole
 /// answer. A CLI's own list that came back empty was not read (its command timed out, say), so
 /// the turn goes on and the CLI refuses a model it doesn't have.
-fn in_catalogue(provider: &str, models: &[Value], model: &str, live: bool) -> Result<(), String> {
+pub fn in_catalogue(
+    provider: &str,
+    models: &[Value],
+    model: &str,
+    live: bool,
+) -> Result<(), String> {
     if (live && models.is_empty())
         || catalogue_entry(models, Some(model), provider == "antigravity").is_some()
         || (provider == "gemini" && {
@@ -2016,6 +2073,8 @@ pub struct ProviderChoices {
     #[serde(default)]
     fast: bool,
 }
+pub(crate) const GEMINI_SOURCE_REQUIRED: &str =
+    "请在模型菜单中选择 Google 或 Vertex AI 下的 Gemini 模型";
 pub const COMPANY_MODEL_REQUIRED: &str = "只能用管理员开放的模型，请在模型菜单里重新选";
 
 pub fn company_default_engine(a: &App, c: &Connection) -> Result<Option<String>, ApiError> {

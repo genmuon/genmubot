@@ -1038,6 +1038,7 @@ fn forgotten(c: &Connection, bot: &str, after: Option<&str>) -> rusqlite::Result
 #[derive(Default)]
 pub struct RunPlan {
     pub resume_id: Option<String>,
+    pub(crate) api_session: bool,
     pub handoff: Option<String>,
 }
 

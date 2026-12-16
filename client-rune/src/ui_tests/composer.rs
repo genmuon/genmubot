@@ -640,6 +640,27 @@ fn moving_personal_and_team_bots_changes_the_open_model_picker() {
 }
 
 #[test]
+fn a_legacy_gemini_tab_can_reselect_google_without_a_cli() {
+    let mut s = state();
+    s.thread = Some("tab-1".into());
+    s.threads = vec![json!({"id":"tab-1","title":"Existing tab"})];
+    s.bots[0]["provider"] = json!("gemini");
+    s.bots[0]["vendor"] = Value::Null;
+    s.bots[0]["model"] = Value::Null;
+    s.bots[0]["can_change_provider"] = json!(true);
+    s.put("/providers", json!({
+        "providers":[{"id":"gemini","installed":true,"enabled":true,"signed_in":true}],
+        "vendors":[{"id":"google","name":"Google","engine":"gemini","has_key":true,"models":[{"id":"gemini-chat"}]}]
+    }));
+    let mut rt = runtime(s, (1120.0, 780.0));
+    rt.tap_key("composer-model");
+    assert!(rt.no("model-gemini-default"));
+    rt.clicks(&["model-vendor-google-gemini-chat", "model-recover-confirm"]);
+    assert!(matches!(last_act(&rt), Some(Action::ChooseModel{id,body})
+        if id=="alpha" && body["provider"]=="gemini" && body["vendor"]=="google" && body["model"]=="gemini-chat"));
+}
+
+#[test]
 fn a_personal_tab_recovers_its_model_after_moving_to_a_different_vendor() {
     use crate::bot_operations::{BotResult, Effect, Resource};
     use crate::controller::{Command, Event, poll, tests::connected};

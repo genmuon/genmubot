@@ -114,6 +114,7 @@ impl NodeVendor {
                 node.vendor.engine = preset.engine.to_owned();
             }
         }
+        node.vendor.models = normalize_vendor_models(&node.vendor.id, node.vendor.models);
         Some(node)
     }
 
@@ -125,20 +126,25 @@ impl NodeVendor {
         Ok(())
     }
 
-    fn row(&self) -> Value {
+    fn models(&self, listed: &[Value]) -> Value {
         let v = &self.vendor;
         let efforts = self
             .choices
             .efforts
             .as_ref()
             .map(|levels| levels.iter().map(|level| json!(level)).collect());
-        let mut row = vendor_models(
+        vendor_models(
             &v.id,
             &v.engine,
-            &v.models,
+            listed,
             efforts.as_ref(),
             self.choices.fast,
-        );
+        )
+    }
+
+    fn row(&self) -> Value {
+        let v = &self.vendor;
+        let mut row = self.models(&v.models);
         row["name"] = json!(v.name);
         row["base_url"] = json!(v.base_url);
         row["has_key"] = json!(!v.api_key.is_empty());
@@ -204,6 +210,16 @@ fn identity(id: &str, form: &VendorForm) -> Result<(String, String, String), Api
 }
 
 pub(super) async fn save(a: &App, node: &NodeContext, id: String, form: VendorForm) -> ApiResult {
+    discover(a, node, id, form, None).await
+}
+
+async fn discover(
+    a: &App,
+    node: &NodeContext,
+    id: String,
+    form: VendorForm,
+    refreshing: Option<&str>,
+) -> ApiResult {
     if a.desktop_primary.is_some() && scoped_preset(&id).is_none() {
         return Err(bad(SCOPED_VENDOR_ONLY));
     }
@@ -211,6 +227,16 @@ pub(super) async fn save(a: &App, node: &NodeContext, id: String, form: VendorFo
     let slot = slot(&node.0, &id);
     let old = a.node_providers.get(&slot);
     let previous = old.as_ref().and_then(NodeVendor::read);
+    // Checking an existing copy must not detach it from its primary.
+    let synced = if let Some(model) = refreshing {
+        let saved = previous.as_ref().ok_or_else(missing)?;
+        if !google_transition(model, &json!(saved.choices)) {
+            return Ok(Json(Value::Null));
+        }
+        saved.vendor.synced.clone()
+    } else {
+        None
+    };
     let key = form.api_key.trim();
     valid_vendor_key(&id, key, false)?;
     if key.is_empty()
@@ -269,8 +295,7 @@ pub(super) async fn save(a: &App, node: &NodeContext, id: String, form: VendorFo
             base_url,
             api_key,
             models,
-            // Saved here: this computer's own from now on.
-            synced: None,
+            synced,
             replaces: None,
         },
         error,
@@ -289,6 +314,9 @@ pub(super) async fn save(a: &App, node: &NodeContext, id: String, form: VendorFo
                 Ok(true)
             })
             .map_err(bad)?;
+        if vendor.vendor.id == GOOGLE {
+            a.probes.bump_vendor_version(&slot);
+        }
         Ok(Json(vendor.row()))
     })
 }
@@ -490,13 +518,43 @@ pub fn sync_candidates(a: &App, ids: &[String]) -> Result<Vec<SyncVendor>, ApiEr
         .collect()
 }
 
-#[allow(dead_code)]
+/// Resolve a real turn after the synchronous permission check. Older desktop
+/// copies have their own key and catalogue, independent of local Bots.
+pub async fn node_turn(
+    a: &App,
+    target: &RemoteTarget,
+    engine: &str,
+    choice: &mut bot_config::ModelChoice,
+) -> Result<runner::Vendor, String> {
+    let vendor = node_launch(a, target, engine, choice)?;
+    let Some(model) = choice.model.as_deref() else {
+        return Ok(vendor);
+    };
+    if vendor.id != GOOGLE
+        || !google_transition(model, &Value::Null)
+        || a.probes.vendor_version(&slot(target, GOOGLE)) != 0
+    {
+        return Ok(vendor);
+    }
+    let node = NodeContext(target.clone());
+    let _ = tokio::time::timeout(
+        Duration::from_secs(3),
+        discover(a, &node, GOOGLE.into(), VendorForm::default(), Some(model)),
+    )
+    .await;
+    node_launch(a, target, engine, choice)
+}
+
 pub fn node_launch(
     a: &App,
     target: &RemoteTarget,
-    id: &str,
     engine: &str,
-) -> Result<(runner::Vendor, Option<String>), String> {
+    choice: &mut bot_config::ModelChoice,
+) -> Result<runner::Vendor, String> {
+    let id = choice
+        .vendor
+        .as_deref()
+        .ok_or("模型供应商不可用，请重新选择")?;
     let slot = slot(target, id);
     let saved = a
         .node_providers
@@ -510,18 +568,97 @@ pub fn node_launch(
                     || (!node.vendor.api_key.is_empty() && scoped_vendor(&node.vendor)))
         })
         .ok_or("该节点尚未配置这个供应商的 API Key")?;
+    // Read the model and its controls from the same node copy as the key.
+    // This computer may also run a personal service with an unrelated catalogue.
+    if choice.model.is_none() || (id == GOOGLE && saved.error.is_none()) {
+        let choices = json!(saved.choices);
+        if choice
+            .model
+            .as_deref()
+            .is_none_or(|id| google_removed(id, &saved.vendor.models, &choices))
+        {
+            choice.model = preferred_vendor_model(&saved.vendor.models, Some(&choices), true);
+        }
+    }
+    if engine == "gemini" && choice.model.is_none() {
+        return Err(GEMINI_SOURCE_REQUIRED.into());
+    }
+    if choice.effort.is_some() || choice.speed.is_some() {
+        if let Some((entry, _)) =
+            catalogue_entry(&saved.vendor.models, choice.model.as_deref(), false)
+        {
+            let row = saved.models(std::slice::from_ref(entry));
+            fit_model(&row["models"][0], choice);
+        }
+    }
     let vendor = saved.vendor;
-    Ok((
-        runner::Vendor {
-            id: vendor.id,
-            name: vendor.name,
-            base_url: vendor.base_url,
-            key: vendor.api_key,
-            company: false,
-            version: 0,
-        },
-        saved.choices.preferred,
-    ))
+    Ok(runner::Vendor {
+        id: vendor.id,
+        name: vendor.name,
+        base_url: vendor.base_url,
+        key: vendor.api_key,
+        company: false,
+        version: 0,
+    })
+}
+
+#[test]
+fn api_node_defaults_stay_with_the_selected_source() {
+    let (a, _dir) = crate::tests::with_bot();
+    let target = RemoteTarget::new(
+        uuid::Uuid::nil(),
+        "owner".into(),
+        String::new(),
+        true,
+        true,
+        false,
+        "fixture".into(),
+        std::sync::Arc::new(()),
+    );
+    a.node_providers
+        .update(&slot(&target, GOOGLE), |entry| {
+            entry.fields.insert(
+                "vendor".into(),
+                json!({
+                    "vendor":{"id":GOOGLE,"base_url":crate::gemini_bridge::DEFAULT_GOOGLE_BASE_URL,
+                        "name":"Google","engine":"opencode","api_key":"test-key",
+                        "models":[{"id":"gemini-first"},{"id":"gemini-second"}]},
+                    "choices":{"hidden":["gemini-first"],"preferred":"gemini-retired"}
+                })
+                .to_string(),
+            );
+        })
+        .unwrap();
+    let select = |id: &str| bot_config::ModelChoice {
+        vendor: Some(id.into()),
+        ..Default::default()
+    };
+    let mut choice = select(GOOGLE);
+    choice.speed = Some("priority".into());
+    choice.effort = Some("unsupported".into());
+    let vendor = node_launch(&a, &target, "gemini", &mut choice).unwrap();
+    assert_eq!(vendor.id, GOOGLE);
+    assert_eq!(choice.model.as_deref(), Some("gemini-second"));
+    assert!(choice.effort.is_none() && choice.speed.is_none());
+    choice.model = Some("gemini-2.5-flash-lite".into());
+    node_launch(&a, &target, "gemini", &mut choice).unwrap();
+    assert_eq!(choice.model.as_deref(), Some("gemini-second"));
+    assert!(node_launch(&a, &target, "gemini", &mut select(VERTEX)).is_err());
+    assert!(node_launch(&a, &target, "opencode", &mut select(GOOGLE)).is_err());
+    for preset in PRESETS.iter().filter(|p| !is_local_vendor(p.id)) {
+        a.node_providers
+            .update(&slot(&target, preset.id), |entry| {
+                entry.fields.insert("vendor".into(), json!({
+                "vendor":{"id":preset.id,"name":preset.name,"engine":preset.engine,
+                "base_url":preset.regions[0].0,"api_key":"fixture-key","models":[{"id":"current"}]},
+                "choices":{"preferred":"retired"}
+            }).to_string());
+            })
+            .unwrap();
+        let mut selected = select(preset.id);
+        node_launch(&a, &target, preset.engine, &mut selected).unwrap();
+        assert_eq!(selected.model.as_deref(), Some("current"), "{}", preset.id);
+    }
 }
 
 #[test]

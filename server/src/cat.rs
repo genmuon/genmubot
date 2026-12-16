@@ -1667,19 +1667,10 @@ mod tests {
         let id = first["id"].as_str().unwrap();
         let backups = |provider| {
             let c = a.db.lock().unwrap();
-            backup_run(
-                &a,
-                &c,
-                id,
-                "t",
-                provider,
-                None,
-                "help",
-                &Default::default(),
-                false,
-                None,
-                bot_config::backups(&c, id),
-            )
+            bot_config::backups(&c, id)
+                .iter()
+                .filter_map(|entry| backup_target(&a, &c, provider, None, None, entry))
+                .collect::<Vec<_>>()
         };
         let set_backups = |order| {
             bot_config::patch(

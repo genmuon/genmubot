@@ -123,7 +123,7 @@ pub(super) fn row(
         .and_then(error)
         .or_else(|| unavailable.map(genmubot_client_core::i18n::t_server))
         .or_else(|| {
-            (!direct_api && effective_engine != "gemini")
+            (!direct_api)
                 .then(|| cli.filter(|p| p["installed"] != true))
                 .flatten()
                 .map(|p| {

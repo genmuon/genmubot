@@ -80,21 +80,47 @@ impl Node {
         }
     }
 
+    /// Only the machine that owns the CLI and API settings can choose a local transport.
+    pub(crate) fn dispatch(&self, launch: &runner::Launch<'_>) -> Result<Dispatch<'_>, String> {
+        match self {
+            Self::Desktop(computer, owner, author) => Ok(Dispatch::Desktop(
+                computer,
+                owner.as_deref(),
+                author.as_deref(),
+            )),
+            _ => launch.route().map(Dispatch::Local),
+        }
+    }
+}
+
+pub(crate) enum Dispatch<'a> {
+    Local(runner::Route),
+    Desktop(&'a str, Option<&'a str>, Option<&'a str>),
+}
+
+impl Dispatch<'_> {
+    pub(crate) fn can_resume(&self, launch: &runner::Launch<'_>, api_session: bool) -> bool {
+        match self {
+            Self::Local(route) => route.can_resume(launch, api_session),
+            Self::Desktop(..) => true,
+        }
+    }
+
     /// Starts the turn there and follows it to its end; its output goes to `sink`.
     #[allow(clippy::too_many_arguments)]
-    pub async fn run(
-        &self,
-        a: &App,
+    pub(crate) async fn run(
+        self,
         task: &str,
         bot: &str,
         launch: runner::Launch<'_>,
-        folder: Option<&std::path::Path>,
-        tools: Value,
+        tools: Option<&Value>,
+        api_session: bool,
         language: &str,
-        execute: Executor,
+        execute: &Executor,
         stop: watch::Receiver<bool>,
         sink: mpsc::Sender<(String, Value)>,
     ) -> Result<(), String> {
+        let a = launch.app;
         // The same command proxy policy goes with a shared Bot to its execution node.
         #[cfg(unix)]
         let blocked_origins = (a.hooks.policy().capped(a, launch.access)
@@ -112,28 +138,21 @@ impl Node {
             origins: blocked_origins.as_deref().unwrap_or(launch.origins),
             ..launch
         };
-        let Self::Desktop(computer, owner, team_author) = self else {
-            if runner::warm_codex_eligible(&launch) {
-                let thread_id =
-                    crate::bot_workbench::thread_of(&a.read_db(), task).unwrap_or_default();
-                return runner::run_warm_codex(
-                    launch,
-                    Some(runner::WarmTurn {
-                        pool: &a.warm_pool,
-                        bot_id: bot,
-                        thread_id: &thread_id,
-                        tools,
-                        execute,
-                    }),
-                    stop,
-                    sink,
-                )
-                .await;
+        let (computer, owner, team_author) = match self {
+            Self::Desktop(computer, owner, team_author) => (computer, owner, team_author),
+            Self::Local(route) => {
+                let warm = tools.map(|tools| runner::WarmTurn {
+                    task,
+                    bot_id: bot,
+                    tools,
+                    execute,
+                });
+                return runner::run_local(launch, route, warm, stop, sink).await;
             }
-            return runner::run(launch, stop, sink).await;
         };
-        let folder =
-            folder.ok_or("这个 Bot 用的是主服务器上已有的文件夹，只能在主服务器上运行。")?;
+        let folder = launch
+            .managed_project
+            .ok_or("这个 Bot 用的是主服务器上已有的文件夹，只能在主服务器上运行。")?;
         a.hooks
             .execution()
             .run_remote_turn(
@@ -142,13 +161,14 @@ impl Node {
                     task,
                     bot,
                     computer,
-                    owner: owner.as_deref(),
-                    team_author: team_author.as_deref(),
+                    owner,
+                    team_author,
+                    api_session,
                     launch,
                     folder,
-                    tools,
+                    tools: tools.cloned().unwrap_or_default(),
                     language,
-                    execute,
+                    execute: execute.clone(),
                     stop,
                     sink,
                 },

@@ -188,6 +188,7 @@ Genmubot 是装在用户自己电脑上的 Bot 工作台：把 Codex、Claude Co
   - 个人版的 OpenCode 提供内置免费模型。有 OpenCode 账号的可以点{登录 Console}，粘贴 OpenCode Console API 密钥并点{保存}。
   - 团队管理员在{公司}→{模型供应商}→{主服务器}选 OpenCode，点{安装}。安装后在同一项填入团队 OpenCode Console 的 API Key，点{登录}，再选择要给团队开放的模型。团队 Bot 在 Linux 主服务器上可以使用这些模型。Mac 执行节点支持按需安装 OpenCode，团队任务暂时在主服务器运行。
 - **内置 API 预设**：右侧支持直接填 API Key 接入 Anthropic、OpenAI、OpenRouter、DeepSeek、Kimi、Z.ai、Qwen、Doubao、MiniMax、SiliconFlow、xAI Grok、Google（AI Studio）、Google Vertex AI 等（有{获取 API Key}链接，保存时自动探测模型，Key 加密存在本设备、不回显）。Google（AI Studio）与 Google Vertex AI（支持 Express API Key 与 GCP 服务账号 JSON）走 Genmubot 内置原生 Gemini 引擎，**无需安装任何外部 CLI**，在 Mac、Windows、Linux 和团队版上均可直接使用；高频自动化任务或团队共用场景推荐优先使用 Google AI Studio / Google Vertex AI，而非个人 Antigravity 订阅。
+  - Google AI Studio 的 API Key 填在{模型供应商}里的 Google。保存后，回到对话，在输入框旁的模型菜单中选择 Google 下的具体型号。旧版个人 Bot 如果丢失了供应商，本机只配置了一个可用的 Gemini 来源时，发消息会自动恢复。若 Google 和 Vertex AI 都已配置，点{选择模型}指定来源。删除 Google 的 Key 会停止使用它，Bot 不会自行改用 Vertex AI。
   - {快速模式}只有 Anthropic 和走 Codex 的供应商有。
 - **自定义 API**：在个人工作台或团队主服务器的供应商列表里点{自定义}，填写{名称}、选择{接口类型}（Anthropic 或 OpenAI 兼容）、填写{接口地址}和 API Key 后点{保存}。Anthropic、OpenAI、DeepSeek、Kimi、Qwen、Z.ai、Doubao、MiniMax、SiliconFlow、xAI Grok、OpenRouter 及自定义中转等 API Key 供应商，在电脑未安装外部 Claude Code / Codex CLI 时会自动通过 Genmubot 内置直连 API 运行时执行，无需额外装 CLI；已安装对应 CLI 时沿用官方 CLI。个人 Claude、Codex、Antigravity 订阅仍统一通过官方 CLI 运行，符合平台规范。
 - 团队管理员在{公司}卡片的{团队设置}组点{模型供应商}，选择团队支持的内置或自定义 API 供应商，直接保存或移除团队共用的 Key。模型显示开关决定对团队开放哪些模型。{团队默认}标记当前默认项。在主服务器的共享供应商中选择{设为团队默认}会影响全团队跟随该默认项的 Bot 和对话。CLI 安装和登录仍由各运行电脑管理。

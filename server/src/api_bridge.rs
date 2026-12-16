@@ -1,8 +1,10 @@
-//! Built-in direct HTTP API runtime for Anthropic Messages and OpenAI Chat Completions.
+//! Built-in direct HTTP API runtime for Anthropic Messages, OpenAI Chat Completions and Responses.
 //!
 //! Runs as `genmubot api-bridge ...` when an API-key vendor is configured without the
 //! corresponding external CLI (`claude` / `codex`) installed. Personal CLI subscriptions
 //! never use this module.
+
+mod responses;
 
 use crate::bridge_extras::progress::{self, ModelCall, Progress};
 use crate::bridge_extras::{
@@ -90,13 +92,23 @@ impl Drop for SecretKey {
 pub enum Protocol {
     Anthropic,
     OpenAi,
+    Responses,
 }
 
 impl Protocol {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::OpenAi => "openai",
+            Self::Responses => "responses",
+        }
+    }
+
     fn parse(value: &str) -> Option<Self> {
         match value {
             "anthropic" => Some(Self::Anthropic),
             "openai" => Some(Self::OpenAi),
+            "responses" => Some(Self::Responses),
             _ => None,
         }
     }
@@ -316,32 +328,58 @@ impl Config {
     }
 }
 
-/// Build the Anthropic Messages endpoint URL without duplicating `/v1`.
-pub fn anthropic_messages_url(base_url: &str) -> String {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    if trimmed.ends_with("/v1/messages") {
-        trimmed.to_owned()
-    } else if trimmed.ends_with("/v1") {
-        format!("{trimmed}/messages")
+/// Claude Code adds /v1 itself. Use the same root for discovery and Messages.
+pub(crate) fn anthropic_root(base_url: &str) -> &str {
+    let base = base_url.trim().trim_end_matches('/');
+    base.strip_suffix("/v1/messages")
+        .or_else(|| base.strip_suffix("/v1"))
+        .filter(|root| !root.ends_with('/'))
+        .unwrap_or(base)
+}
+
+// OpenRouter implements Messages but authenticates as a Bearer gateway.
+pub(crate) fn is_openrouter(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|url| url.host_str() == Some("openrouter.ai"))
+}
+
+pub(crate) fn anthropic_headers(
+    request: reqwest::RequestBuilder,
+    api_key: &str,
+    url: &str,
+) -> reqwest::RequestBuilder {
+    let request = request.header("anthropic-version", ANTHROPIC_VERSION);
+    if api_key.is_empty() {
+        request
+    } else if is_openrouter(url) {
+        request.bearer_auth(api_key)
     } else {
-        format!("{trimmed}/v1/messages")
+        request.header("x-api-key", api_key)
     }
 }
 
-/// Build the OpenAI Chat Completions endpoint URL without duplicating `/v1` or `/chat/completions`.
-pub fn openai_chat_url(base_url: &str) -> String {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    if trimmed.ends_with("/chat/completions") {
-        return trimmed.to_owned();
+pub fn anthropic_messages_url(base_url: &str) -> String {
+    format!("{}/v1/messages", anthropic_root(base_url))
+}
+
+/// Codex, model discovery and Chat Completions share the API prefix.
+pub(crate) fn openai_base_url(base_url: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    if let Some(prefix) = base
+        .strip_suffix("/chat/completions")
+        .or_else(|| base.strip_suffix("/responses"))
+        .filter(|root| !root.ends_with('/'))
+    {
+        return prefix.to_owned();
     }
-    let root_only = reqwest::Url::parse(trimmed)
-        .map(|url| url.path().trim_matches('/').is_empty())
-        .unwrap_or(false);
-    if root_only {
-        format!("{trimmed}/v1/chat/completions")
+    if reqwest::Url::parse(base).is_ok_and(|url| url.path().trim_matches('/').is_empty()) {
+        format!("{base}/v1")
     } else {
-        format!("{trimmed}/chat/completions")
+        base.to_owned()
     }
+}
+
+pub fn openai_chat_url(base_url: &str) -> String {
+    format!("{}/chat/completions", openai_base_url(base_url))
 }
 
 /// Resolve a tool path relative to `workspace`, enforcing canonical confinement when `access != Full`.
@@ -677,20 +715,17 @@ impl ToolContext {
             .collect()
     }
 
-    fn openai_tools(&self) -> Vec<Value> {
-        self.tools
-            .iter()
-            .map(|t| {
-                json!({
-                    "type": "function",
-                    "function": {
-                        "name": t.name,
-                        "description": t.description,
-                        "parameters": t.parameters,
-                    }
-                })
-            })
-            .collect()
+    fn openai_tools(&self, protocol: Protocol) -> Vec<Value> {
+        self.tools.iter().map(|t| {
+            let mut def = json!({"name": t.name, "description": t.description, "parameters": t.parameters});
+            if protocol == Protocol::Responses {
+                def["type"] = "function".into();
+                def["strict"] = false.into();
+                def
+            } else {
+                json!({"type":"function", "function":def})
+            }
+        }).collect()
     }
 
     async fn execute(&self, name: &str, input: &Value) -> (String, bool) {
@@ -2158,8 +2193,12 @@ fn build_openai_messages(
     turns: &[Turn],
     active_attachments: &[crate::bridge_extras::InlineAttachment],
     include_pdf: bool,
+    replay: Option<&responses::Reasoning>,
 ) -> (Vec<Value>, bool) {
-    let mut messages = vec![json!({"role": "system", "content": system})];
+    let mut messages = Vec::new();
+    if replay.is_none() {
+        messages.push(json!({"role": "system", "content": system}));
+    }
     let mut had_pdf = false;
     for (idx, turn) in turns.iter().enumerate() {
         let is_active = idx + 1 == turns.len();
@@ -2182,7 +2221,12 @@ fn build_openai_messages(
                 let mut content = Vec::with_capacity(attachment_parts.len() + 1);
                 content.push(json!({"type": "text", "text": turn.user}));
                 content.extend(attachment_parts);
-                messages.push(json!({"role": "user", "content": content}));
+                if replay.is_some() {
+                    responses::input_parts(&mut content);
+                }
+                let mut user = json!({"role":"user"});
+                user["content"] = Value::Array(content);
+                messages.push(user);
             }
         } else if !turn.attachments.is_empty() {
             let refs = turn
@@ -2201,6 +2245,10 @@ fn build_openai_messages(
             messages.push(json!({"role": "user", "content": turn.user}));
         }
         for step in &turn.steps {
+            if let Some(replay) = replay {
+                responses::push_step(&mut messages, step, replay);
+                continue;
+            }
             let mut text_parts = String::new();
             let mut reasoning_parts = String::new();
             let mut tool_calls = Vec::new();
@@ -2272,10 +2320,48 @@ enum AnthropicBlockAcc {
     },
 }
 
+#[derive(Default)]
 struct StepOutcome {
     blocks: Vec<ContentBlock>,
     usage: UsageTotals,
     malformed_tools: BTreeMap<String, String>,
+}
+
+impl StepOutcome {
+    fn tool(&mut self, id: String, name: String, raw: &str, initial: Option<Value>) {
+        let parsed = if raw.trim().is_empty() {
+            Ok(initial.unwrap_or_else(|| json!({})))
+        } else {
+            serde_json::from_str::<Value>(raw)
+        };
+        let input = match parsed {
+            Ok(value) if value.is_object() => value,
+            other => {
+                let reason = match other {
+                    Ok(_) => format!("Invalid tool arguments for '{name}': expected a JSON object"),
+                    Err(err) => format!("Invalid JSON arguments for tool '{name}': {err}"),
+                };
+                self.malformed_tools.insert(id.clone(), reason);
+                json!({})
+            }
+        };
+        self.blocks.push(ContentBlock::ToolUse { id, name, input });
+    }
+
+    // Reject ambiguous tool results before publishing or executing any call in a batch.
+    fn checked(self) -> Result<Self, CallError> {
+        if self.blocks.len() > 1 {
+            let mut ids = HashSet::new();
+            for block in &self.blocks {
+                if let ContentBlock::ToolUse { id, .. } = block {
+                    if !ids.insert(id) {
+                        return Err(CallError::Other("API Error: duplicate tool call ID".into()));
+                    }
+                }
+            }
+        }
+        Ok(self)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2296,6 +2382,7 @@ impl Default for AnthropicCompat {
 }
 
 struct OpenAiCompat {
+    replay: responses::Reasoning,
     reasoning_effort: bool,
     stream_options: bool,
     pdf_documents: bool,
@@ -2304,6 +2391,7 @@ struct OpenAiCompat {
 impl Default for OpenAiCompat {
     fn default() -> Self {
         Self {
+            replay: Default::default(),
             reasoning_effort: true,
             stream_options: true,
             pdf_documents: true,
@@ -2311,17 +2399,36 @@ impl Default for OpenAiCompat {
     }
 }
 
-struct OpenAiStreamBlocks {
+#[derive(Default)]
+struct OpenAiStream {
     next_index: usize,
     open: Option<(usize, &'static str)>,
+    reasoning: String,
+    text: String,
+    refusal: String,
+    calls: BTreeMap<u64, OpenAiToolCallAcc>,
+    usage: UsageTotals,
 }
 
-impl OpenAiStreamBlocks {
-    fn new() -> Self {
-        Self {
-            next_index: 0,
-            open: None,
-        }
+impl OpenAiStream {
+    fn record_usage(&mut self, u: &Value) {
+        let total = u["prompt_tokens"]
+            .as_u64()
+            .or_else(|| u["input_tokens"].as_u64())
+            .unwrap_or(0);
+        let cached = u
+            .pointer("/prompt_tokens_details/cached_tokens")
+            .or_else(|| u.pointer("/input_tokens_details/cached_tokens"))
+            .or_else(|| u.get("prompt_cache_hit_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .min(total);
+        self.usage.input_tokens = total - cached;
+        self.usage.cache_read_input_tokens = cached;
+        self.usage.output_tokens = u["completion_tokens"]
+            .as_u64()
+            .or_else(|| u["output_tokens"].as_u64())
+            .unwrap_or(0);
     }
 
     async fn emit_delta<W: AsyncWrite + Unpin>(
@@ -2330,6 +2437,11 @@ impl OpenAiStreamBlocks {
         kind: &'static str,
         piece: &str,
     ) -> Result<(), String> {
+        if kind == "thinking" {
+            self.reasoning.push_str(piece);
+        } else {
+            self.text.push_str(piece);
+        }
         let index = match self.open {
             Some((idx, current)) if current == kind => idx,
             _ => {
@@ -2560,17 +2672,10 @@ fn choose_anthropic_400_fallback(
         compat.pdf_documents = false;
         return true;
     }
-    // Without a specific hint, drop cache_control first before stripping thinking or user PDFs.
-    if meta.had_cache_control && compat.cache_control {
+    // Some relays reject the cache hint with no parameter name. In that
+    // narrow case only, retry without the hint, preserving the user's input.
+    if meta.had_cache_control && compat.cache_control && lower.contains("invalid request body") {
         compat.cache_control = false;
-        return true;
-    }
-    if want_thinking {
-        compat.thinking = false;
-        return true;
-    }
-    if meta.had_pdf && compat.pdf_documents {
-        compat.pdf_documents = false;
         return true;
     }
     false
@@ -2623,6 +2728,10 @@ async fn send_sse<Compat, Meta>(
             return Ok(response);
         }
 
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .cloned();
         let bytes = read_response_capped(response, MAX_HTTP_ERROR_BODY_BYTES)
             .await
             .unwrap_or_default();
@@ -2635,6 +2744,14 @@ async fn send_sse<Compat, Meta>(
             if retries < 3 && fallback(compat, meta, &text) {
                 retries += 1;
                 continue;
+            }
+        }
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            if call.retry_rate_limit(retry_after.as_ref(), &text).await {
+                continue;
+            }
+            if let Some(reason) = progress::limit_reason(&text) {
+                return Err(CallError::Other(format!("API Error: 429 {reason}")));
             }
         }
         let detail = extract_error_message(&text, api_key);
@@ -2675,15 +2792,10 @@ async fn call_anthropic<W: AsyncWrite + Unpin>(
                 config.effort.as_deref(),
                 *compat,
             );
-            let mut req = client
-                .post(&url)
-                .header("anthropic-version", ANTHROPIC_VERSION)
-                .header("content-type", "application/json")
-                .json(&body);
-            if !api_key.is_empty() {
-                req = req.header("x-api-key", api_key);
-            }
-            (req, meta)
+            (
+                anthropic_headers(client.post(&url), api_key, &url).json(&body),
+                meta,
+            )
         },
         |compat, meta, text| {
             let want_thinking = compat.thinking && config.effort.is_some();
@@ -2946,8 +3058,10 @@ async fn call_anthropic<W: AsyncWrite + Unpin>(
         )));
     }
 
-    let mut content_blocks = Vec::new();
-    let mut malformed_tools = BTreeMap::new();
+    let mut outcome = StepOutcome {
+        usage,
+        ..Default::default()
+    };
     for (_, acc) in blocks {
         match acc {
             AnthropicBlockAcc::Thinking {
@@ -2955,7 +3069,7 @@ async fn call_anthropic<W: AsyncWrite + Unpin>(
                 signature,
             } => {
                 if !thinking.is_empty() || !signature.is_empty() {
-                    content_blocks.push(ContentBlock::Thinking {
+                    outcome.blocks.push(ContentBlock::Thinking {
                         thinking,
                         signature: (!signature.is_empty()).then_some(signature),
                     });
@@ -2963,7 +3077,7 @@ async fn call_anthropic<W: AsyncWrite + Unpin>(
             }
             AnthropicBlockAcc::Text(text) => {
                 if !text.is_empty() {
-                    content_blocks.push(ContentBlock::Text { text });
+                    outcome.blocks.push(ContentBlock::Text { text });
                 }
             }
             AnthropicBlockAcc::ToolUse {
@@ -2971,44 +3085,10 @@ async fn call_anthropic<W: AsyncWrite + Unpin>(
                 name,
                 json_buf,
                 initial_input,
-            } => {
-                let parsed = if !json_buf.trim().is_empty() {
-                    match serde_json::from_str::<Value>(&json_buf) {
-                        Ok(v) if v.is_object() => v,
-                        Ok(_) => {
-                            malformed_tools.insert(
-                                id.clone(),
-                                format!(
-                                    "Invalid tool arguments for '{name}': expected a JSON object"
-                                ),
-                            );
-                            json!({})
-                        }
-                        Err(err) => {
-                            malformed_tools.insert(
-                                id.clone(),
-                                format!("Invalid JSON arguments for tool '{name}': {err}"),
-                            );
-                            json!({})
-                        }
-                    }
-                } else {
-                    initial_input.unwrap_or_else(|| json!({}))
-                };
-                content_blocks.push(ContentBlock::ToolUse {
-                    id,
-                    name,
-                    input: parsed,
-                });
-            }
+            } => outcome.tool(id, name, &json_buf, initial_input),
         }
     }
-
-    Ok(StepOutcome {
-        blocks: content_blocks,
-        usage,
-        malformed_tools,
-    })
+    outcome.checked()
 }
 
 #[derive(Default)]
@@ -3031,31 +3111,46 @@ async fn call_openai<W: AsyncWrite + Unpin>(
     call: &mut ModelCall,
     out: &mut W,
 ) -> Result<StepOutcome, CallError> {
-    let url = openai_chat_url(&config.base_url);
+    let responses = config.protocol == Protocol::Responses;
+    let url = if responses {
+        format!("{}/responses", openai_base_url(&config.base_url))
+    } else {
+        openai_chat_url(&config.base_url)
+    };
 
     let mut response = send_sse(
         api_key,
         compat,
         call,
         |compat| {
-            let (messages, had_pdf) =
-                build_openai_messages(system, turns, active_attachments, compat.pdf_documents);
-
-            let mut body = json!({
-                "model": config.model,
-                "stream": true,
-                "messages": messages,
-            });
+            let (messages, had_pdf) = build_openai_messages(
+                system,
+                turns,
+                active_attachments,
+                compat.pdf_documents,
+                responses.then_some(&compat.replay),
+            );
+            let effort = config.effort.as_deref().filter(|_| compat.reasoning_effort);
+            let mut body = json!({"model": config.model,"stream":true});
+            if responses {
+                body["input"] = Value::Array(messages);
+                body["instructions"] = system.into();
+                body["store"] = false.into();
+                body["include"] = json!(["reasoning.encrypted_content"]);
+                if let Some(effort) = effort {
+                    body["reasoning"] = json!({"effort":effort});
+                }
+            } else {
+                body["messages"] = Value::Array(messages);
+                if compat.stream_options {
+                    body["stream_options"] = json!({"include_usage": true});
+                }
+                if let Some(effort) = effort {
+                    body["reasoning_effort"] = effort.into();
+                }
+            }
             if !tools.is_empty() {
                 body["tools"] = json!(tools);
-            }
-            if compat.stream_options {
-                body["stream_options"] = json!({"include_usage": true});
-            }
-            if compat.reasoning_effort {
-                if let Some(effort) = config.effort.as_deref() {
-                    body["reasoning_effort"] = json!(effort);
-                }
             }
             let mut req = client
                 .post(&url)
@@ -3066,13 +3161,26 @@ async fn call_openai<W: AsyncWrite + Unpin>(
             }
             (req, had_pdf)
         },
-        |compat, had_pdf, _| {
-            if had_pdf && compat.pdf_documents {
-                compat.pdf_documents = false;
-            } else if compat.reasoning_effort && config.effort.is_some() {
-                compat.reasoning_effort = false;
-            } else if compat.stream_options {
+        |compat, had_pdf, error| {
+            let error = error.to_ascii_lowercase();
+            // A rejected option must not silently remove the user's attachment.
+            if !responses
+                && compat.stream_options
+                && (error.contains("stream_options") || error.contains("include_usage"))
+            {
                 compat.stream_options = false;
+            } else if had_pdf
+                && compat.pdf_documents
+                && (error.contains("file part")
+                    || error.contains("file_data")
+                    || error.contains("pdf"))
+            {
+                compat.pdf_documents = false;
+            } else if compat.reasoning_effort
+                && config.effort.is_some()
+                && (error.contains("reasoning") || error.contains("effort"))
+            {
+                compat.reasoning_effort = false;
             } else {
                 return false;
             }
@@ -3082,12 +3190,7 @@ async fn call_openai<W: AsyncWrite + Unpin>(
     .await?;
 
     let mut decoder = SseDecoder::default();
-    let mut reasoning_buf = String::new();
-    let mut text_buf = String::new();
-    let mut refusal_buf = String::new();
-    let mut tool_calls: BTreeMap<u64, OpenAiToolCallAcc> = BTreeMap::new();
-    let mut usage = UsageTotals::default();
-    let mut stream_blocks = OpenAiStreamBlocks::new();
+    let mut stream = OpenAiStream::default();
     let mut finish_reason: Option<String> = None;
     let mut saw_any_event = false;
     let mut done_marker = false;
@@ -3100,7 +3203,7 @@ async fn call_openai<W: AsyncWrite + Unpin>(
             if trimmed.is_empty() {
                 continue;
             }
-            if trimmed == "[DONE]" {
+            if !responses && trimmed == "[DONE]" {
                 done_marker = true;
                 break;
             }
@@ -3112,6 +3215,16 @@ async fn call_openai<W: AsyncWrite + Unpin>(
                 let detail = extract_error_message(trimmed, api_key);
                 return Err(CallError::Other(format!("API Error: stream {detail}")));
             }
+            if responses {
+                if stream
+                    .response_event(out, v, &mut compat.replay, api_key)
+                    .await?
+                {
+                    done_marker = true;
+                    break;
+                }
+                continue;
+            }
             if let Some(reason) = v
                 .pointer("/choices/0/finish_reason")
                 .and_then(Value::as_str)
@@ -3120,16 +3233,7 @@ async fn call_openai<W: AsyncWrite + Unpin>(
                 finish_reason = Some(reason.to_owned());
             }
             if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
-                let prompt_tokens = u["prompt_tokens"].as_u64().unwrap_or(0);
-                let cached = u
-                    .pointer("/prompt_tokens_details/cached_tokens")
-                    .or_else(|| u.get("prompt_cache_hit_tokens"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0)
-                    .min(prompt_tokens);
-                usage.input_tokens = prompt_tokens.saturating_sub(cached);
-                usage.cache_read_input_tokens = cached;
-                usage.output_tokens = u["completion_tokens"].as_u64().unwrap_or(0);
+                stream.record_usage(u);
             }
             if let Some(delta) = v.pointer("/choices/0/delta") {
                 if let Some(reason) = delta["reasoning_content"]
@@ -3137,20 +3241,18 @@ async fn call_openai<W: AsyncWrite + Unpin>(
                     .or_else(|| delta["reasoning"].as_str())
                     .filter(|s| !s.is_empty())
                 {
-                    reasoning_buf.push_str(reason);
-                    stream_blocks.emit_delta(out, "thinking", reason).await?;
+                    stream.emit_delta(out, "thinking", reason).await?;
                 }
                 if let Some(content) = delta["content"].as_str().filter(|s| !s.is_empty()) {
-                    text_buf.push_str(content);
-                    stream_blocks.emit_delta(out, "text", content).await?;
+                    stream.emit_delta(out, "text", content).await?;
                 }
                 if let Some(refusal) = delta["refusal"].as_str().filter(|s| !s.is_empty()) {
-                    refusal_buf.push_str(refusal);
+                    stream.refusal.push_str(refusal);
                 }
                 if let Some(tcs) = delta["tool_calls"].as_array() {
                     for tc in tcs {
                         let idx = tc["index"].as_u64().unwrap_or(0);
-                        let entry = tool_calls.entry(idx).or_default();
+                        let entry = stream.calls.entry(idx).or_default();
                         if let Some(id) = tc["id"].as_str().filter(|s| !s.is_empty()) {
                             entry.id = id.to_owned();
                         }
@@ -3173,7 +3275,15 @@ async fn call_openai<W: AsyncWrite + Unpin>(
         }
     }
 
-    stream_blocks.close(out).await?;
+    stream.close(out).await?;
+    let OpenAiStream {
+        reasoning: reasoning_buf,
+        text: text_buf,
+        refusal: refusal_buf,
+        calls: tool_calls,
+        usage,
+        ..
+    } = stream;
 
     if !saw_any_event {
         return Err(CallError::Other(
@@ -3205,16 +3315,18 @@ async fn call_openai<W: AsyncWrite + Unpin>(
         )));
     }
 
-    let mut content_blocks = Vec::new();
-    let mut malformed_tools = BTreeMap::new();
+    let mut outcome = StepOutcome {
+        usage,
+        ..Default::default()
+    };
     if !reasoning_buf.is_empty() {
-        content_blocks.push(ContentBlock::Thinking {
+        outcome.blocks.push(ContentBlock::Thinking {
             thinking: reasoning_buf,
             signature: None,
         });
     }
     if !text_buf.is_empty() {
-        content_blocks.push(ContentBlock::Text { text: text_buf });
+        outcome.blocks.push(ContentBlock::Text { text: text_buf });
     }
     for (_, tc) in tool_calls {
         let id = if tc.id.is_empty() {
@@ -3222,42 +3334,9 @@ async fn call_openai<W: AsyncWrite + Unpin>(
         } else {
             tc.id
         };
-        let input = if tc.arguments.trim().is_empty() {
-            json!({})
-        } else {
-            match serde_json::from_str::<Value>(&tc.arguments) {
-                Ok(v) if v.is_object() => v,
-                Ok(_) => {
-                    malformed_tools.insert(
-                        id.clone(),
-                        format!(
-                            "Invalid tool arguments for '{}': expected a JSON object",
-                            tc.name
-                        ),
-                    );
-                    json!({})
-                }
-                Err(err) => {
-                    malformed_tools.insert(
-                        id.clone(),
-                        format!("Invalid JSON arguments for tool '{}': {err}", tc.name),
-                    );
-                    json!({})
-                }
-            }
-        };
-        content_blocks.push(ContentBlock::ToolUse {
-            id,
-            name: tc.name,
-            input,
-        });
+        outcome.tool(id, tc.name, &tc.arguments, None);
     }
-
-    Ok(StepOutcome {
-        blocks: content_blocks,
-        usage,
-        malformed_tools,
-    })
+    outcome.checked()
 }
 
 fn assistant_event_blocks(blocks: &[ContentBlock]) -> Vec<Value> {
@@ -3457,6 +3536,7 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
             &json!({
                 "type": "system",
                 "subtype": "init",
+                "api_bridge": true,
                 "session_id": session_id,
                 "model": config.model,
                 "step_follow_up": persist_session && config.sessions_dir.is_some() && tool_ctx.can_follow_up,
@@ -3474,7 +3554,7 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
         );
         let tools = match config.protocol {
             Protocol::Anthropic => tool_ctx.anthropic_tools(),
-            Protocol::OpenAi => tool_ctx.openai_tools(),
+            Protocol::OpenAi | Protocol::Responses => tool_ctx.openai_tools(config.protocol),
         };
         let prefix_bytes = system
             .len()
@@ -3535,7 +3615,7 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
                         )
                         .await
                     }
-                    Protocol::OpenAi => {
+                    Protocol::OpenAi | Protocol::Responses => {
                         call_openai(
                             client,
                             config,

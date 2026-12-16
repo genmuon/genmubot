@@ -16,7 +16,7 @@ pub(super) const NOT_CHAT: [&str; 12] = [
     "video",
     "moderation",
 ];
-#[derive(Deserialize, serde::Serialize)]
+#[derive(Default, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct VendorForm {
     #[serde(default)]
@@ -118,6 +118,14 @@ pub const OPENCODE_CONSOLE: &str = "opencode-console";
 /// Built-in native Gemini API presets (Google AI Studio and Google Vertex AI).
 pub const GOOGLE: &str = "google";
 pub const VERTEX: &str = "vertex";
+// Google may still list these during a staged retirement. Access varies
+// by project, so a model name alone never means the model is unavailable.
+const GOOGLE_TRANSITIONS: [&str; 4] = [
+    "gemini-2.5-pro",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-4-argon",
+];
 /// Built-in first-class local OpenAI-compatible runtimes (keyless, loopback only).
 pub const OLLAMA: &str = "ollama";
 pub const LMSTUDIO: &str = "lmstudio";
@@ -159,8 +167,8 @@ pub(super) const PRESETS: &[Preset] = &[
         engine: "gemini",
         keys_page: "https://aistudio.google.com/apikey",
         regions: &[(
-            "https://generativelanguage.googleapis.com/v1beta",
-            "https://generativelanguage.googleapis.com/v1beta/openai/models",
+            crate::gemini_bridge::DEFAULT_GOOGLE_BASE_URL,
+            "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000",
         )],
         efforts: &[],
     },
@@ -729,8 +737,8 @@ pub fn vendor_exists(c: &Connection, id: &str) -> rusqlite::Result<bool> {
     Ok(vendor_engine(c, id)?.is_some())
 }
 
-/// The same order for failover and Cat: preferred (even if hidden), first visible,
-/// then first available. Only failover may use a saved preference without a catalogue.
+/// Resolve within one source. Prefer the selection (even if hidden), then the first
+/// visible model, then the first available. Cat requires a known catalogue.
 pub(super) fn preferred_vendor_model(
     listed: &[Value],
     choices: Option<&Value>,
@@ -767,73 +775,6 @@ pub(super) fn preferred_vendor_model(
             .unwrap_or(first)
             .to_owned(),
     )
-}
-
-/// Resolved vendor ready for a backup/failover run.
-pub struct RunnableVendor {
-    pub engine: String,
-    pub vendor: runner::Vendor,
-    pub model: String,
-}
-
-/// Synchronously resolves a saved vendor for failover execution. Returns `None` if the vendor is
-/// missing, unrunnable, missing required credentials, or has no usable model.
-pub fn vendor_for_run(a: &App, c: &Connection, id: &str) -> Option<RunnableVendor> {
-    if is_local_vendor(id) && a.hooks.policy().in_team(a) {
-        return None;
-    }
-    let (name, engine, base_url, models_json): (String, String, String, String) = c
-        .query_row(
-            "SELECT name,engine,base_url,models FROM model_vendors WHERE id=?1",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .ok()?;
-    if clean_url_for(&base_url, &own_loopback_ports(a)).is_err() {
-        return None;
-    }
-    if !runner::known(&engine) {
-        return None;
-    }
-    let runnable = runner::enabled(&engine)
-        || engine == "gemini"
-        || runner::should_use_native_api_bridge_for_vendor(&engine, Some(id), false);
-    if !runnable {
-        return None;
-    }
-    let company = a.hooks.policy().company_models(a);
-    let key = if company || team_vendor(a, id) {
-        company_key(a, id)?
-    } else {
-        match (stored_key(a, id), PRESETS.iter().find(|p| p.id == id)) {
-            (Some(key), _) => key,
-            (None, Some(preset)) if is_key_optional_vendor(preset.id) => String::new(),
-            (None, Some(_)) => return None,
-            (None, None) => String::new(),
-        }
-    };
-    let listed =
-        normalize_vendor_models(id, serde_json::from_str(&models_json).unwrap_or_default());
-    let choices = choices_for(c, id).ok().flatten();
-    let model = preferred_vendor_model(&listed, choices.as_ref(), true)?;
-    let display_name = PRESETS
-        .iter()
-        .find(|p| p.id == id)
-        .map(|p| p.name.to_owned())
-        .unwrap_or(name);
-    let vendor = runner::Vendor {
-        company,
-        id: id.to_owned(),
-        name: display_name,
-        base_url,
-        key,
-        version: a.probes.vendor_version(id),
-    };
-    Some(RunnableVendor {
-        engine,
-        vendor,
-        model,
-    })
 }
 
 /// Loopback ports owned by Genmubot's own API listeners (never valid vendor targets).
@@ -917,13 +858,16 @@ pub(super) async fn probe_custom(
     base_url: &str,
     key: &str,
 ) -> Result<Vec<Value>, String> {
-    // Claude Code adds /v1 itself. Anthropic's list stops at 20 unless told otherwise.
-    let path = if engine == "claude" {
-        "/v1/models?limit=1000"
+    let claude = engine == "claude";
+    let url = if claude {
+        format!(
+            "{}/v1/models?limit=1000",
+            crate::api_bridge::anthropic_root(base_url)
+        )
     } else {
-        "/models"
+        format!("{}/models", crate::api_bridge::openai_base_url(base_url))
     };
-    probe(&format!("{base_url}{path}"), key).await
+    probe(&url, key, claude).await
 }
 
 /// Preserve the difference between a silent vendor (null) and a model with no selector ([]).
@@ -1049,16 +993,18 @@ pub fn vendor_name(c: &Connection, id: &str) -> Option<String> {
             .ok(),
     }
 }
-pub(super) async fn with_key(
+async fn with_key(
     request: reqwest::RequestBuilder,
     key: &str,
+    anthropic_url: Option<&str>,
 ) -> Result<reqwest::Response, String> {
     let mut request = request
         .timeout(Duration::from_secs(10))
-        .header(reqwest::header::USER_AGENT, "genmubot/0.1")
-        .header("anthropic-version", "2023-06-01");
-    if !key.is_empty() {
-        request = request.bearer_auth(key).header("x-api-key", key);
+        .header(reqwest::header::USER_AGENT, "genmubot/0.1");
+    if let Some(url) = anthropic_url {
+        request = crate::api_bridge::anthropic_headers(request, key, url);
+    } else if !key.is_empty() {
+        request = request.bearer_auth(key);
     }
     let response = request.send().await.map_err(|_| "连不上这个地址")?;
     match response.status().as_u16() {
@@ -1066,8 +1012,8 @@ pub(super) async fn with_key(
         _ => Ok(response),
     }
 }
-async fn model_list(url: &str, key: &str) -> Result<Value, String> {
-    let response = with_key(vendor_client().get(url), key).await?;
+async fn model_list(url: &str, key: &str, anthropic: bool) -> Result<Value, String> {
+    let response = with_key(vendor_client().get(url), key, anthropic.then_some(url)).await?;
     match response.status().as_u16() {
         200..=299 => {}
         404 => return Err("这个地址没有模型列表".into()),
@@ -1080,8 +1026,8 @@ async fn model_list(url: &str, key: &str) -> Result<Value, String> {
 }
 
 /// Saving proves nothing, so the address and key are tried right away.
-pub(super) async fn probe(url: &str, key: &str) -> Result<Vec<Value>, String> {
-    let body = model_list(url, key).await?;
+async fn probe(url: &str, key: &str, anthropic: bool) -> Result<Vec<Value>, String> {
+    let body = model_list(url, key, anthropic).await?;
     Ok(body["data"]
         .as_array()
         .ok_or_else(|| "这个地址返回的不是模型列表".to_owned())?
@@ -1175,7 +1121,7 @@ pub(super) async fn probe_local_vendor_with_blocked(
     let parsed = reqwest::Url::parse(&cleaned).map_err(|_| "无效的供应商地址".to_owned())?;
     let client = local_probe_client_for(&parsed).await?;
     let trimmed_base = cleaned.trim_end_matches('/');
-    let models_url = format!("{trimmed_base}/models");
+    let models_url = format!("{}/models", crate::api_bridge::openai_base_url(&cleaned));
     let mut first_error: Option<String> = None;
     let mut models_connected_empty = false;
 
@@ -1244,24 +1190,97 @@ fn opencode_console_models(body: Value) -> Vec<Value> {
         .collect()
 }
 
-/// Gemini models from Google's OpenAI-style list, stored as clean `gemini-*` IDs.
-pub(super) fn google_models(body: Value) -> Vec<Value> {
-    body["data"]
+/// Use the same API family and authentication as the native Gemini bridge.
+pub(super) async fn probe_google(url: &str, key: &str) -> Result<Vec<Value>, String> {
+    let response = vendor_client()
+        .get(url)
+        .timeout(Duration::from_secs(10))
+        .header("x-goog-api-key", key)
+        .send()
+        .await
+        .map_err(|_| "连不上这个地址")?;
+    let status = response.status().as_u16();
+    if status == 401 {
+        return Err(KEY_REJECTED.into());
+    }
+    if !response.status().is_success() {
+        if matches!(status, 400 | 403)
+            && response
+                .json::<Value>()
+                .await
+                .is_ok_and(|body| crate::gemini_bridge::invalid_api_key(&body["error"]))
+        {
+            return Err(KEY_REJECTED.into());
+        }
+        return Err(format!("这个地址返回了 {status}"));
+    }
+    let body = response
+        .json::<Value>()
+        .await
+        .map_err(|_| "这个地址返回的不是模型列表")?;
+    let (mut models, transitions) = google_models(body);
+    // Discovery can include models that no longer accept new projects. Check
+    // those in parallel, without generating replies or probing on each chat.
+    let base = url.split('?').next().unwrap_or(url);
+    let check = transitions.into_iter().map(|id| async move {
+        let response = count_tokens(&format!("{base}/{id}:countTokens"), key)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .ok()?;
+        if response.status() != reqwest::StatusCode::NOT_FOUND {
+            return None;
+        }
+        let body = response.json::<Value>().await.ok()?;
+        (body["error"]["status"] == "NOT_FOUND"
+            && body["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(&id)))
+        .then_some(id)
+    });
+    for denied in futures_util::future::join_all(check)
+        .await
+        .into_iter()
+        .flatten()
+    {
+        models.retain(|m| m["id"] != denied);
+    }
+    Ok(models)
+}
+
+fn count_tokens(url: &str, key: &str) -> reqwest::RequestBuilder {
+    vendor_client()
+        .post(url)
+        .header("x-goog-api-key", key)
+        .json(&json!({"contents":[{"role":"user","parts":[{"text":"hi"}]}]}))
+}
+
+pub(super) fn google_models(body: Value) -> (Vec<Value>, BTreeSet<String>) {
+    let mut transitions = BTreeSet::new();
+    let models = body["models"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|row| {
-            let id = row["id"].as_str()?;
-            let id = crate::gemini_bridge::normalize_model_id(id);
-            if !id.starts_with("gemini-") {
+            let id = crate::gemini_bridge::normalize_model_id(row["name"].as_str()?);
+            let methods = row["supportedGenerationMethods"].as_array()?;
+            if !id.starts_with("gemini-")
+                || !crate::gemini_bridge::valid_model_id(&id)
+                || !methods.iter().any(|op| op == "generateContent")
+            {
                 return None;
             }
-            let mut model = row.clone();
-            model["id"] = json!(id);
-            listed_model(&model)
+            let model = listed_model(&json!({"id":id, "name":row["displayName"]}))?;
+            if GOOGLE_TRANSITIONS.contains(&id.as_str())
+                && methods.iter().any(|op| op == "countTokens")
+            {
+                transitions.insert(id);
+            }
+            Some(model)
         })
         .take(MAX_VENDOR_MODELS)
-        .collect()
+        .collect();
+    (models, transitions)
 }
 
 pub(super) fn curated_vertex_models() -> Vec<Value> {
@@ -1364,12 +1383,9 @@ async fn probe_vertex(base: &str, list: &str, key: &str) -> Result<Vec<Value>, S
     }
 
     let probe_url = format!("{base}/publishers/google/models/gemini-2.5-flash:countTokens");
-    let count_resp = vendor_client()
-        .post(probe_url)
+    let count_resp = count_tokens(&probe_url, trimmed)
         .timeout(Duration::from_secs(10))
         .header(reqwest::header::USER_AGENT, "genmubot/0.1")
-        .header("x-goog-api-key", trimmed)
-        .json(&json!({"contents":[{"role":"user","parts":[{"text":"hi"}]}]}))
         .send()
         .await
         .map_err(|_| "连不上这个地址".to_owned())?;
@@ -1390,29 +1406,25 @@ pub(super) async fn find_region(
     let claude = preset.engine == "claude";
     let mut refused = Err(KEY_REJECTED.to_string());
     for (base, list) in preset.regions {
-        if claude {
-            let messages = format!("{base}/v1/messages");
-            let request = vendor_client().post(messages).json(&json!({}));
-            if let Err(error) = with_key(request, key).await {
+        // Anthropic's own model list is authenticated. Relay catalogues can be public.
+        if claude && preset.id != "anthropic" {
+            let messages = crate::api_bridge::anthropic_messages_url(base);
+            let request = vendor_client().post(&messages).json(&json!({}));
+            if let Err(error) = with_key(request, key, Some(&messages)).await {
                 refused = Err(error);
                 continue;
             }
         }
         let models = if preset.id == OPENCODE_CONSOLE {
-            model_list(list, key).await.map(opencode_console_models)
-        } else if preset.id == GOOGLE {
-            // Google answers a bad key with 400, not 401.
-            model_list(list, key)
+            model_list(list, key, false)
                 .await
-                .map(google_models)
-                .map_err(|error| match error.ends_with(" 400") {
-                    true => KEY_REJECTED.into(),
-                    false => error,
-                })
+                .map(opencode_console_models)
+        } else if preset.id == GOOGLE {
+            probe_google(list, key).await
         } else if preset.id == VERTEX {
             probe_vertex(base, list, key).await
         } else {
-            probe(list, key).await
+            probe(list, key, preset.id == "anthropic").await
         };
         match models {
             Ok(models) if !models.is_empty() => return (base, Ok(models)),
@@ -1661,6 +1673,12 @@ async fn save_vendor_in(
         "INSERT INTO model_vendors(id,name,engine,base_url,models,error) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(id) DO UPDATE SET name=excluded.name,engine=excluded.engine,base_url=excluded.base_url,models=excluded.models,error=excluded.error",
         params![id, name, engine, base_url, models, error],
     )?;
+    if id == GOOGLE && !company && error.is_none() {
+        refresh_google_choices(
+            &tx,
+            &serde_json::from_str::<Vec<Value>>(&models).unwrap_or_default(),
+        )?;
+    }
     let save_key = || {
         if write_key {
             store
@@ -1707,33 +1725,147 @@ async fn save_vendor_in(
     add_choices(&mut row, choices_for(&c, id)?.as_ref());
     Ok(Json(row))
 }
-/// Bots on a vendor that is gone go back to their CLI's own default.
-fn leave_vendor(c: &Connection, id: &str, computer: Option<&str>) -> rusqlite::Result<()> {
-    if c.table_exists(Some("main"), "bot_computers")? {
-        c.execute(
-            "INSERT INTO bot_execution_versions SELECT bot_id,1 FROM bot_metadata
-             WHERE vendor=?1 AND (SELECT computer FROM bot_computers WHERE bot_id=bot_metadata.bot_id) IS ?2
-             ON CONFLICT(bot_id) DO UPDATE SET generation=generation+1",
-            params![id, computer],
-        )?;
-        c.execute(
-            "UPDATE bot_metadata SET vendor=NULL,model=NULL,effort=NULL,speed=NULL
-             WHERE vendor=?1 AND (SELECT computer FROM bot_computers WHERE bot_id=bot_metadata.bot_id) IS ?2",
-            params![id, computer],
-        )?;
-    } else if computer.is_none() {
-        c.execute(
-            "INSERT INTO bot_execution_versions SELECT bot_id,1 FROM bot_metadata
-             WHERE vendor=?1
-             ON CONFLICT(bot_id) DO UPDATE SET generation=generation+1",
-            params![id],
-        )?;
-        c.execute(
-            "UPDATE bot_metadata SET vendor=NULL,model=NULL,effort=NULL,speed=NULL
-             WHERE vendor=?1",
-            params![id],
-        )?;
+fn vendor_scope(c: &Connection) -> rusqlite::Result<&'static str> {
+    Ok(if c.table_exists(Some("main"), "bot_computers")? {
+        "(SELECT computer FROM bot_computers WHERE bot_id=bot_metadata.bot_id) IS ?2"
+    } else {
+        "?2 IS NULL"
+    })
+}
+
+pub(super) fn google_transition(model: &str, choices: &Value) -> bool {
+    GOOGLE_TRANSITIONS.contains(&model)
+        && !choices["added"]
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|id| id == model))
+}
+
+pub(super) fn google_removed(model: &str, listed: &[Value], choices: &Value) -> bool {
+    !listed.is_empty()
+        && google_transition(model, choices)
+        && !listed.iter().any(|row| row["id"] == model)
+}
+
+// A catalogue saved by an older client may never have checked project access.
+// Reuse a normal refresh before claiming the first affected turn, so its
+// history and the actual request agree. No check for other models or accounts.
+pub(crate) async fn prepare_gemini(a: &App, bot: &str, task: &str) -> rusqlite::Result<()> {
+    let policy = a.hooks.policy();
+    if policy.in_team(a) || policy.shared(a) || policy.company_models(a) {
+        return Ok(());
     }
+    {
+        let c = a.db();
+        if a.hooks.execution().chosen(a, &c, bot).is_some()
+            || crate::market::traded(&c, bot).is_some()
+        {
+            return Ok(());
+        }
+        let thread = crate::bot_workbench::thread_of(&c, task).unwrap_or_default();
+        let mut choice = crate::bot_workbench::thread_choice(a, &c, bot, &thread);
+        if choice.vendor.is_none() && restore_gemini_source(a, &c, bot)? {
+            choice = crate::bot_workbench::thread_choice(a, &c, bot, &thread);
+        }
+        if choice.vendor.as_deref() != Some(GOOGLE) {
+            return Ok(());
+        }
+        let Some(id) = choice.model.or_else(|| initial_vendor_model(&c, GOOGLE)) else {
+            return Ok(());
+        };
+        if !GOOGLE_TRANSITIONS.contains(&id.as_str()) {
+            return Ok(());
+        }
+        let options = choices_for(&c, GOOGLE)?.unwrap_or_default();
+        if !google_transition(&id, &options) || stored_key(a, GOOGLE).is_none() {
+            return Ok(());
+        }
+        // A Bot can return from a different device after this refresh.
+        if a.probes.vendor_version(GOOGLE) != 0 {
+            let raw = c
+                .query_row(
+                    "SELECT models FROM model_vendors WHERE id=?1 AND error IS NULL",
+                    [GOOGLE],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?;
+            if let Some(listed) = raw.and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok()) {
+                if google_removed(&id, &listed, &options) {
+                    let tx = c.unchecked_transaction()?;
+                    refresh_google_choices(&tx, &listed)?;
+                    tx.commit()?;
+                }
+            }
+            return Ok(());
+        }
+    }
+    let _ = tokio::time::timeout(
+        Duration::from_secs(3),
+        save_vendor(a, GOOGLE, VendorForm::default()),
+    )
+    .await;
+    Ok(())
+}
+
+// Repair local saved selections in the same transaction as a successful
+// refresh. The desktop has its own catalogue and resolves its choices there.
+pub(super) fn refresh_google_choices(c: &Connection, listed: &[Value]) -> rusqlite::Result<()> {
+    let choices = choices_for(c, GOOGLE)?.unwrap_or_default();
+    let Some(next) = preferred_vendor_model(listed, Some(&choices), false) else {
+        return Ok(());
+    };
+    let removed: Vec<_> = GOOGLE_TRANSITIONS
+        .into_iter()
+        .filter(|id| google_removed(id, listed, &choices))
+        .collect();
+    if removed.is_empty() {
+        return Ok(());
+    }
+    let scope = vendor_scope(c)?;
+    let removed = json!(removed).to_string();
+    let args = params![removed, rusqlite::types::Null, next];
+    c.execute(
+        &format!(
+            "UPDATE bot_metadata SET model=?3,effort=NULL,speed=NULL
+         WHERE vendor='google' AND model IN (SELECT value FROM json_each(?1)) AND {scope}"
+        ),
+        args,
+    )?;
+    c.execute(
+        &format!(
+            "UPDATE thread_models SET model=?3,effort=NULL,speed=NULL
+         WHERE vendor='google' AND model IN (SELECT value FROM json_each(?1)) AND thread_id IN (
+             SELECT t.id FROM bot_threads t JOIN bot_metadata ON bot_metadata.bot_id=t.bot_id
+             WHERE bot_metadata.vendor='google' AND {scope})"
+        ),
+        args,
+    )?;
+    Ok(())
+}
+
+/// Invalidate affected launches and fall back to a standalone CLI only where one exists.
+fn leave_vendor(c: &Connection, id: &str, computer: Option<&str>) -> rusqlite::Result<()> {
+    let scope = vendor_scope(c)?;
+    c.execute(
+        &format!(
+            "INSERT INTO bot_execution_versions SELECT bot_id,1 FROM bot_metadata
+             WHERE vendor=?1 AND {scope}
+             ON CONFLICT(bot_id) DO UPDATE SET generation=generation+1"
+        ),
+        params![id, computer],
+    )?;
+    // Removing a local Gemini preset revokes the key immediately. There is no
+    // standalone CLI to switch to. Keep the source so reconnecting the same
+    // preset can resume its Bots without ever picking a different account.
+    if computer.is_none() && matches!(id, GOOGLE | VERTEX) && !vendor_exists(c, id)? {
+        return Ok(());
+    }
+    c.execute(
+        &format!(
+            "UPDATE bot_metadata SET vendor=NULL,model=NULL,effort=NULL,speed=NULL
+             WHERE vendor=?1 AND {scope}"
+        ),
+        params![id, computer],
+    )?;
     Ok(())
 }
 
@@ -1914,50 +2046,61 @@ pub async fn company_keys(
     }
     Ok(())
 }
-/// Read when a run starts, so a changed key or address counts from the next message.
-pub async fn launch_vendor(a: &App, id: &str) -> Result<runner::Vendor, String> {
+pub(crate) fn saved_vendor(a: &App, c: &Connection, id: &str) -> Result<runner::Vendor, String> {
     if is_local_vendor(id) && a.hooks.policy().in_team(a) {
         return Err("找不到这个供应商".into());
     }
-    let (name, base_url, stored, company, version) = {
-        let c = a.db.lock().unwrap();
-        let (name, base_url) = c
-            .query_row(
-                "SELECT name,base_url FROM model_vendors WHERE id=?1",
-                [id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            )
-            .map_err(|_| "This bot's model vendor no longer exists")?;
-        clean_url_for(&base_url, &own_loopback_ports(a)).map_err(|err| err.1)?;
-        let company = a.hooks.policy().company_models(a);
-        let stored = if company || team_vendor(a, id) {
-            company_key(a, id).ok_or(super::COMPANY_MODEL_REQUIRED)?
-        } else {
-            match (stored_key(a, id), PRESETS.iter().find(|p| p.id == id)) {
-                (Some(key), _) => key,
-                // Key-optional local presets (Ollama / LM Studio) run keyless by default.
-                (None, Some(preset)) if is_key_optional_vendor(preset.id) => String::new(),
-                // A preset is its key and nothing else, so without one there is nothing to send. A
-                // custom address may be a server on this machine that asks for none.
-                (None, Some(preset)) => {
-                    return Err(format!(
-                        "还没给 {} 填 API Key，到设置的模型供应商页填上再发消息",
-                        preset.name
-                    ))
-                }
-                (None, None) => String::new(),
+    let (name, base_url) = c
+        .query_row(
+            "SELECT name,base_url FROM model_vendors WHERE id=?1",
+            [id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .map_err(|_| "This bot's model vendor no longer exists")?;
+    clean_url_for(&base_url, &own_loopback_ports(a)).map_err(|err| err.1)?;
+    let company = a.hooks.policy().company_models(a);
+    let key = if company || team_vendor(a, id) {
+        company_key(a, id).ok_or(super::COMPANY_MODEL_REQUIRED)?
+    } else {
+        match (stored_key(a, id), PRESETS.iter().find(|p| p.id == id)) {
+            (Some(key), _) => key,
+            // Key-optional local presets (Ollama / LM Studio) run keyless by default.
+            (None, Some(preset)) if is_key_optional_vendor(preset.id) => String::new(),
+            // A preset is its key and nothing else, so without one there is nothing to send. A
+            // custom address may be a server on this machine that asks for none.
+            (None, Some(preset)) => {
+                return Err(format!(
+                    "还没给 {} 填 API Key，到设置的模型供应商页填上再发消息",
+                    preset.name
+                ))
             }
-        };
-        let version = a.probes.vendor_version(id);
-        (name, base_url, stored, company, version)
+            (None, None) => String::new(),
+        }
     };
-    let key = a.connectors.store.resolve(a, &stored).await?;
     Ok(runner::Vendor {
         company,
         id: id.to_owned(),
-        name,
+        name: PRESETS
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.name.to_owned())
+            .unwrap_or(name),
         base_url,
         key,
-        version,
+        version: a.probes.vendor_version(id),
     })
+}
+
+pub(crate) async fn resolve_vendor(a: &App, vendor: &mut runner::Vendor) -> Result<(), String> {
+    if vendor.key.starts_with("op://") {
+        vendor.key = a.connectors.store.resolve(a, &vendor.key).await?;
+    }
+    Ok(())
+}
+
+/// Read when a run starts, so a changed key or address counts from the next message.
+pub async fn launch_vendor(a: &App, id: &str) -> Result<runner::Vendor, String> {
+    let mut vendor = saved_vendor(a, &a.read_db(), id)?;
+    resolve_vendor(a, &mut vendor).await?;
+    Ok(vendor)
 }

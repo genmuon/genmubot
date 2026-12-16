@@ -3266,24 +3266,11 @@ fn a_spent_engine_hands_the_turn_to_its_backup_with_the_recent_turns() {
     let mut c = a.db.lock().unwrap();
     saved_task(&a, &mut c, "one", "question one", "completed");
     let next = saved_task(&a, &mut c, "new", "p", "queued");
-    let plan = RunPlan {
-        resume_id: Some("session-1".into()),
-        handoff: None,
-    };
     let backup = |c: &Connection| {
-        crate::backup_run(
-            &a,
-            c,
-            "b",
-            &next,
-            "codex",
-            None,
-            "p",
-            &plan,
-            false,
-            None,
-            bot_config::backups(c, "b"),
-        )
+        bot_config::backups(c, "b")
+            .iter()
+            .filter_map(|entry| crate::backup_target(&a, c, "codex", None, None, entry))
+            .collect::<Vec<_>>()
     };
     assert!(backup(&c).is_empty());
     c.execute("INSERT INTO bot_backups VALUES('b',0,'codex')", [])
@@ -3298,8 +3285,19 @@ fn a_spent_engine_hands_the_turn_to_its_backup_with_the_recent_turns() {
     assert_eq!(order, ["claude", "opencode"], "in the owner's order");
     let first = backup(&c).swap_remove(0);
     assert_eq!(first.provider, "claude");
-    assert!(first.prompt.contains("question one") && first.prompt.ends_with('p'));
-    assert!(!first.prompt.contains(crate::CODEX_QUESTIONS));
+    let plan = plan_without_cli_session(&c, "b", &next).unwrap();
+    let prompt = crate::turn_prompt(
+        &a,
+        &c,
+        &next,
+        &first.provider,
+        "p",
+        plan.handoff.as_deref(),
+        false,
+        false,
+    );
+    assert!(prompt.contains("question one") && prompt.ends_with('p'));
+    assert!(!prompt.contains(crate::CODEX_QUESTIONS));
     // The run is then the backup's: the bot's own engine doesn't resume it next time.
     task_context::hand_to(&c, &next, "claude").unwrap();
     let (provider, project, _) = task_context::get(&c, &next).unwrap();

@@ -867,31 +867,51 @@ pub async fn stop(State(a): State<App>, Path(id): Path<String>, headers: HeaderM
 // After a crash, init can point at an older session. Look up only the latest
 // marker without copying or deserializing potentially large tool results.
 fn last_batch_saved(c: &Connection, id: &str) -> rusqlite::Result<Option<bool>> {
-    let latest: Option<(String, Option<bool>)> = c
+    let latest: Option<(bool, Option<bool>)> = c
         .prepare_cached(
-            "SELECT json_extract(data,'$.type'),
-                    CASE WHEN json_type(data,'$.checkpoint_saved') IN ('true','false')
+            "SELECT kind='output' AND json_extract(data,'$.type')='assistant',
+                    CASE WHEN kind='output' AND json_type(data,'$.checkpoint_saved') IN ('true','false')
                          THEN json_extract(data,'$.checkpoint_saved') END
              FROM events
-             WHERE task_id=?1 AND kind='output'
-               AND json_extract(data,'$.type') IN ('assistant','user')
+             WHERE task_id=?1 AND (kind='fallback' OR
+                 (kind='output' AND json_extract(data,'$.type') IN ('assistant','user')))
              ORDER BY id DESC LIMIT 1",
         )?
         .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
         .optional()?;
     Ok(match latest {
-        Some((kind, _)) if kind == "assistant" => Some(false),
+        Some((true, _)) => Some(false),
         Some((_, saved)) => saved,
         None => None,
     })
 }
-fn native_session(c: &Connection, id: &str) -> rusqlite::Result<Option<String>> {
+fn native_session(c: &Connection, id: &str) -> rusqlite::Result<Option<(String, bool)>> {
     let (provider, _, _) = task_context::get(c, id)?;
-    let mut query = c.prepare_cached("SELECT data FROM events WHERE task_id=?1 AND kind='output' AND json_extract(data,'$.type') IN ('thread.started','system','result') ORDER BY id DESC")?;
-    for data in query.query_map([id], |r| r.get::<_, String>(0))? {
-        if let Ok(v) = serde_json::from_str::<Value>(&data?) {
-            if v["type"] == "system" && last_batch_saved(c, id)? == Some(false) {
-                return Ok(None);
+    // Each attempt owns its checkpoint. Stop at the takeover marker even if
+    // the last attempt failed before producing its first event.
+    let mut query = c.prepare_cached(
+        "SELECT kind, data FROM events WHERE task_id=?1 AND (kind='fallback' OR
+          (kind='output' AND json_extract(data,'$.type') IN ('thread.started','system','result')))
+         ORDER BY id DESC",
+    )?;
+    let mut api_session = false;
+    let mut rows = query.query([id])?;
+    while let Some(row) = rows.next()? {
+        if row.get_ref(0)?.as_str()? == "fallback" {
+            break;
+        }
+        let data = row.get_ref(1)?.as_str()?;
+        if let Ok(v) = serde_json::from_str::<Value>(data) {
+            api_session |= v["usage"]["api_bridge"] == true || v["api_bridge"] == true;
+            if v["type"] == "system" {
+                // Bridges announce an ID before the first request. Stopping there does
+                // not create a session. Native CLIs may already own a live session.
+                let saved = last_batch_saved(c, id)?;
+                if saved == Some(false)
+                    || ((api_session || provider == "gemini") && saved != Some(true))
+                {
+                    return Ok(None);
+                }
             }
             // Only an explicit missing checkpoint overrides init. A native CLI may
             // report a failed request even though it already started a live session.
@@ -913,7 +933,7 @@ fn native_session(c: &Connection, id: &str) -> rusqlite::Result<Option<String>> 
                 .and_then(Value::as_str)
                 .filter(|s| runner::valid_session_id(s))
             {
-                return Ok(Some(id.to_owned()));
+                return Ok(Some((id.to_owned(), api_session)));
             }
         }
     }
@@ -1696,6 +1716,88 @@ fn finish_task_with_fallback(
     }
     Ok(Some((status, reported)))
 }
+/// Feedback and the memory change cursor belong to the turn, not to an engine.
+/// Keep the disk snapshot only while a resumed session might need a fresh start.
+struct TurnInput {
+    notes: String,
+    feedback: String,
+    resume_disk: Option<memory::NoteDiskData>,
+}
+
+impl TurnInput {
+    fn capture(
+        a: &App,
+        c: &Connection,
+        bot: &str,
+        task: &str,
+        disk: Option<memory::NoteDiskData>,
+        resumed: bool,
+    ) -> Self {
+        let feedback = disk
+            .as_ref()
+            .and_then(|_| reactions::note(c, bot, task).ok())
+            .unwrap_or_default();
+        let mut input = Self {
+            notes: String::new(),
+            feedback,
+            resume_disk: disk,
+        };
+        input.read_notes(a, c, bot, task, resumed);
+        input
+    }
+
+    fn read_notes(&mut self, a: &App, c: &Connection, bot: &str, task: &str, resumed: bool) {
+        let Some(disk) = &self.resume_disk else {
+            return;
+        };
+        let thread = bot_workbench::thread_of(c, task);
+        self.notes = memory::note_with_disk(
+            a,
+            c,
+            bot,
+            thread.as_deref().unwrap_or_default(),
+            resumed,
+            disk,
+        )
+        .unwrap_or_default();
+        if !resumed {
+            self.resume_disk = None;
+        }
+    }
+
+    fn render(
+        &self,
+        a: &App,
+        provider: &str,
+        asked: &str,
+        handoff: Option<&str>,
+        in_room: bool,
+        compact: bool,
+    ) -> String {
+        let vault = if !compact && a.hooks.policy().shared(a) {
+            "此任务若有 GENMUBOT_VAULT_DIR，目录中的只读文件是管理员为当前团队 Bot 配置的密钥。按名称把文件交给需要认证的命令使用，不要读取内容到对话或把它复制到工作目录。环境变量未设置时，这次任务没有可用的团队保险箱文件。\n\n"
+        } else {
+            ""
+        };
+        // Codex's built-in question UI isn't visible here, even on a resumed thread.
+        let questions = if !compact && provider == "codex" && !in_room {
+            CODEX_QUESTIONS
+        } else {
+            ""
+        };
+        [
+            vault,
+            questions,
+            &self.notes,
+            &self.feedback,
+            handoff.unwrap_or_default(),
+            asked,
+        ]
+        .concat()
+    }
+}
+
+#[cfg(test)]
 /// What the engine is told: the notes, then the earlier turns when it starts over, then the message.
 #[allow(clippy::too_many_arguments)]
 fn turn_prompt(
@@ -1711,194 +1813,95 @@ fn turn_prompt(
     let bot: String = c
         .query_row("SELECT bot_id FROM tasks WHERE id=?1", [task], |r| r.get(0))
         .unwrap_or_default();
-    let disk = if bot_workbench::turn_compact_mode(c, task) {
-        memory::NoteDiskData::default()
-    } else {
+    let compact = bot_workbench::turn_compact_mode(c, task);
+    let disk = (!compact).then(|| {
         memory::NoteDiskPaths::from_conn(a, c, &bot)
             .map(memory::NoteDiskPaths::load)
             .unwrap_or_default()
-    };
-    turn_prompt_with_disk(
-        a, c, task, provider, asked, handoff, resumed, in_room, &disk,
-    )
+    });
+    TurnInput::capture(a, c, &bot, task, disk, resumed)
+        .render(a, provider, asked, handoff, in_room, compact)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn turn_prompt_with_disk(
-    a: &crate::App,
+/// Only the next actual attempt owns a resolved vendor. The queue contains IDs.
+struct BackupTarget {
+    provider: String,
+    choice: bot_config::ModelChoice,
+    vendor: Option<runner::Vendor>,
+}
+
+impl BackupTarget {
+    fn name(&self) -> Option<&str> {
+        self.vendor.as_ref().map(|vendor| vendor.name.as_str())
+    }
+}
+
+fn personal_backups(a: &App, remote: bool) -> bool {
+    !a.hooks.policy().company_models(a) || (remote && a.hooks.policy().shared(a))
+}
+
+/// Machine subscriptions and remote API vendors choose defaults on the node.
+fn default_model(
     c: &Connection,
-    task: &str,
-    provider: &str,
-    asked: &str,
-    handoff: Option<&str>,
-    resumed: bool,
-    in_room: bool,
-    disk: &memory::NoteDiskData,
-) -> String {
-    let bot: String = c
-        .query_row("SELECT bot_id FROM tasks WHERE id=?1", [task], |r| r.get(0))
-        .unwrap_or_default();
-    let bot = bot.as_str();
-    let mut prompt = format!("{}{asked}", handoff.unwrap_or(""));
-    if bot_workbench::turn_compact_mode(c, task) {
-        return prompt;
+    engine: &str,
+    vendor: Option<&str>,
+    computer: Option<(&str, bool)>,
+) -> Option<String> {
+    match (computer, vendor) {
+        (Some(_), Some(_)) => None,
+        (Some((_, true)), None) if runner::machine_provider(engine) => None,
+        (Some((host, _)), None) => providers::preferred_on(c, host, engine),
+        (None, Some(id)) => providers::initial_vendor_model(c, id),
+        (None, None) => providers::preferred(c, engine),
     }
-    if let Ok(note) = reactions::note(c, bot, task) {
-        prompt = format!("{note}{prompt}");
-    }
-    let thread = bot_workbench::thread_of(c, task);
-    if let Ok(note) = memory::note_with_disk(
-        a,
-        c,
-        bot,
-        thread.as_deref().unwrap_or_default(),
-        resumed,
-        disk,
-    ) {
-        prompt = format!("{note}{prompt}");
-    }
-    // Codex offers its own question tools, which nothing here can show. They can't be switched
-    // off, and `developer_instructions` never reaches a resumed thread, so this rides on the turn.
-    if provider == "codex" && !in_room {
-        prompt = format!("{CODEX_QUESTIONS}{prompt}");
-    }
-    if a.hooks.policy().shared(a) {
-        prompt = format!(
-            "此任务若有 GENMUBOT_VAULT_DIR，目录中的只读文件是管理员为当前团队 Bot 配置的密钥。按名称把文件交给需要认证的命令使用，不要读取内容到对话或把它复制到工作目录。环境变量未设置时，这次任务没有可用的团队保险箱文件。\n\n{prompt}"
-        );
-    }
-    prompt
-}
-/// One resolved backup target for upstream auto-failover: either a CLI engine or an API vendor.
-pub struct BackupTarget {
-    pub provider: String,
-    pub prompt: String,
-    pub choice: bot_config::ModelChoice,
-    pub vendor: Option<runner::Vendor>,
-    pub vendor_name: Option<String>,
 }
 
-enum PlannedBackup {
-    Cli(String),
-    Vendor {
-        id: String,
-        runnable: providers::RunnableVendor,
-    },
-}
-
-/// The engines/vendors, prompts and models to try in the owner's order when the bot's own engine
-/// hits a rate limit or transient upstream outage. Each is a new session, so it gets the recent
-/// turns like any handoff.
-/// A remote target pairs its computer ID with whether it is also a personal primary.
-#[allow(clippy::too_many_arguments)]
-fn backup_run(
-    a: &crate::App,
+fn backup_target(
+    a: &App,
     c: &Connection,
-    bot: &str,
-    task: &str,
     provider: &str,
     primary_vendor: Option<&str>,
-    asked: &str,
-    plan: &bot_workbench::RunPlan,
-    in_room: bool,
     computer: Option<(&str, bool)>,
-    order: Vec<String>,
-) -> Vec<BackupTarget> {
-    // Saved backups are personal CLIs or personal API vendors; company policy owns its own models
-    // (on the server and on non-shared member work computers, matching `claim_and_plan_turn`).
-    if a.hooks.policy().company_models(a) && (computer.is_none() || !a.hooks.policy().shared(a)) {
-        return Vec::new();
-    }
-    if market::traded(c, bot).is_some() {
-        return Vec::new();
-    }
-    let planned: Vec<PlannedBackup> = order
-        .into_iter()
-        .filter_map(|entry| {
-            if let Some(vid) = entry.strip_prefix("vendor:") {
-                if computer.is_some() || primary_vendor == Some(vid) {
-                    return None;
-                }
-                let runnable = providers::vendor_for_run(a, c, vid)?;
-                Some(PlannedBackup::Vendor {
-                    id: vid.to_owned(),
-                    runnable,
-                })
-            } else {
-                if primary_vendor.is_none() && entry == provider {
-                    return None;
-                }
-                if !runner::known(&entry)
-                    || (computer.is_none()
-                        && (!runner::enabled(&entry) || !runner::cli_installed(a, &entry)))
-                {
-                    return None;
-                }
-                Some(PlannedBackup::Cli(entry))
-            }
-        })
-        .collect();
-    if planned.is_empty() {
-        return Vec::new();
-    }
-    let handoff = match &plan.handoff {
-        Some(handoff) => Some(handoff.clone()),
-        None => bot_workbench::handoff(c, bot, task).ok().flatten(),
+    entry: &str,
+) -> Option<BackupTarget> {
+    let (provider, vendor_id) = if let Some(id) = entry.strip_prefix("vendor:") {
+        if computer.is_some() || primary_vendor == Some(id) {
+            return None;
+        }
+        let engine = providers::vendor_engine(c, id).ok().flatten()?;
+        if !runner::known(&engine) {
+            return None;
+        }
+        (engine, Some(id))
+    } else {
+        if (primary_vendor.is_none() && provider == entry)
+            || !runner::known_cli(entry)
+            || (computer.is_none() && (!runner::enabled(entry) || !runner::cli_installed(a, entry)))
+        {
+            return None;
+        }
+        (entry.to_owned(), None)
     };
-    planned
-        .into_iter()
-        .map(|entry| match entry {
-            PlannedBackup::Cli(to) => {
-                let prompt =
-                    turn_prompt(a, c, task, &to, asked, handoff.as_deref(), false, in_room);
-                let mut choice = bot_config::ModelChoice {
-                    // The first choice of the computer it runs on.
-                    model: match computer {
-                        Some((_, true)) if runner::machine_provider(&to) => None,
-                        Some((computer, _)) => providers::preferred_on(c, computer, &to),
-                        None => providers::preferred(c, &to),
-                    },
-                    ..Default::default()
-                };
-                if computer.is_none() {
-                    providers::fit_choice(a, c, &to, &mut choice);
-                }
-                BackupTarget {
-                    provider: to,
-                    prompt,
-                    choice,
-                    vendor: None,
-                    vendor_name: None,
-                }
-            }
-            PlannedBackup::Vendor { id, runnable } => {
-                let prompt = turn_prompt(
-                    a,
-                    c,
-                    task,
-                    &runnable.engine,
-                    asked,
-                    handoff.as_deref(),
-                    false,
-                    in_room,
-                );
-                let mut choice = bot_config::ModelChoice {
-                    model: Some(runnable.model),
-                    vendor: Some(id),
-                    ..Default::default()
-                };
-                providers::fit_choice(a, c, &runnable.engine, &mut choice);
-                let vendor_name = Some(runnable.vendor.name.clone());
-                BackupTarget {
-                    provider: runnable.engine,
-                    prompt,
-                    choice,
-                    vendor: Some(runnable.vendor),
-                    vendor_name,
-                }
-            }
-        })
-        .collect()
+    let model = default_model(c, &provider, vendor_id, computer);
+    let vendor = if let Some(id) = vendor_id {
+        model.as_ref()?;
+        Some(providers::saved_vendor(a, c, id).ok()?)
+    } else {
+        None
+    };
+    let mut choice = bot_config::ModelChoice {
+        model,
+        vendor: vendor_id.map(str::to_owned),
+        ..Default::default()
+    };
+    if computer.is_none() {
+        providers::fit_choice(a, c, &provider, &mut choice);
+    }
+    Some(BackupTarget {
+        provider,
+        choice,
+        vendor,
+    })
 }
 
 fn has_http_status_indicator(lower: &str, code: &str) -> bool {
@@ -2389,19 +2392,17 @@ struct ClaimedTurn {
     computer_use: bool,
     managed: Option<std::path::PathBuf>,
     choice: bot_config::ModelChoice,
-    mention_check: Result<bool, String>,
-    resolved: Option<Result<(), String>>,
+    blocked: Option<String>,
+    company: bool,
     plan_mode: bool,
     compact_mode: bool,
     keep_awake: bool,
     traded: Option<market::Traded>,
-    over_cap: Option<String>,
-    backup: Vec<BackupTarget>,
+    backup: Vec<String>,
+    isolated_desktop: bool,
     computer: Option<String>,
     desktop_owner: Option<String>,
     team_author: Option<String>,
-    desktop_error: Option<String>,
-    fallback_to_server: bool,
     language: &'static str,
 }
 
@@ -2459,11 +2460,12 @@ fn claim_and_plan_turn(
     };
     // The tools the run is given follow the same cap as the engine.
     access = a.hooks.policy().capped(a, access).min(actor_access);
+    let traded = market::traded(&c, bot);
     let selected = a
         .hooks
         .execution()
         .chosen(a, &c, bot)
-        .filter(|_| market::traded(&c, bot).is_none());
+        .filter(|_| traded.is_none());
     let shared = a.hooks.policy().shared(a);
     let (desktop_owner, team_author, desktop_error) =
         match team_desktop.filter(|(computer, _, _)| selected.as_ref() == Some(computer)) {
@@ -2536,12 +2538,8 @@ fn claim_and_plan_turn(
             access = runner::Access::ReadOnly;
         }
     }
-    let mut choice = bot_workbench::thread_choice(
-        a,
-        &c,
-        bot,
-        &bot_workbench::thread_of(&c, id).unwrap_or_default(),
-    );
+    let thread = bot_workbench::thread_of(&c, id).unwrap_or_default();
+    let mut choice = bot_workbench::thread_choice(a, &c, bot, &thread);
     if company && computer.is_some() {
         access = access.min(runner::Access::Workspace);
     }
@@ -2580,50 +2578,42 @@ fn claim_and_plan_turn(
                 mentions.apply_model(&meta.provider, &mut choice)
             }
         });
+    // The company catalogue still governs members' personal Bots on their execution nodes.
+    let resolved = if company {
+        a.hooks
+            .policy()
+            .resolve_company_model(
+                a,
+                &c,
+                bot,
+                Some(&thread),
+                mentions
+                    .as_ref()
+                    .ok()
+                    .and_then(|mentions| mentions.as_ref()),
+            )
+            .map(|(engine, model)| {
+                meta.provider = engine;
+                choice = model;
+            })
+    } else {
+        if choice.model.is_none() {
+            choice.model = default_model(
+                &c,
+                &meta.provider,
+                choice.vendor.as_deref(),
+                computer.as_deref().map(|host| (host, isolated_desktop)),
+            );
+        }
+        if computer.is_none() {
+            providers::fit_choice(a, &c, &meta.provider, &mut choice);
+        }
+        Ok(())
+    };
     let host_subscription = isolated_desktop
         && !company
         && choice.vendor.is_none()
         && runner::machine_provider(&meta.provider);
-    // The company catalogue still governs members' personal Bots on their execution nodes.
-    let resolved = if company {
-        let thread = bot_workbench::thread_of(&c, id).unwrap_or_default();
-        Some(
-            a.hooks
-                .policy()
-                .resolve_company_model(
-                    a,
-                    &c,
-                    bot,
-                    Some(&thread),
-                    mentions
-                        .as_ref()
-                        .ok()
-                        .and_then(|mentions| mentions.as_ref()),
-                )
-                .map(|(engine, model)| {
-                    meta.provider = engine;
-                    choice = model;
-                }),
-        )
-    } else {
-        if choice.model.is_none() {
-            choice.model = match (&computer, &choice.vendor) {
-                (Some(computer), None) if !host_subscription => {
-                    providers::preferred_on(&c, computer, &meta.provider)
-                }
-                // Machine subscriptions and remote API vendors choose defaults on the node.
-                (Some(_), _) => None,
-                (None, vendor) => {
-                    providers::preferred(&c, vendor.as_deref().unwrap_or(&meta.provider))
-                }
-            };
-        }
-        // Only this computer's CLIs say here what they list.
-        if computer.is_none() {
-            providers::fit_choice(a, &c, &meta.provider, &mut choice);
-        }
-        None
-    };
     if isolated_desktop && !host_subscription {
         access = access.min(runner::Access::Workspace);
     }
@@ -2641,26 +2631,23 @@ fn claim_and_plan_turn(
     // lock may consume the editable prompt and start the turn.
     let saved = (|| -> rusqlite::Result<_> {
         let tx = c.unchecked_transaction()?;
-        let plan = match &resolved {
-            Some(Ok(())) => {
-                let plan = bot_workbench::plan_start(
-                    &tx,
-                    bot,
-                    id,
-                    Some(&meta.provider),
-                    choice.vendor.as_deref(),
-                    execution,
-                )?;
+        let plan = if resolved.is_err() {
+            bot_workbench::RunPlan::default()
+        } else if host_subscription || team_author.is_some() {
+            bot_workbench::plan_without_cli_session(&tx, bot, id)?
+        } else {
+            let plan = bot_workbench::plan_start(
+                &tx,
+                bot,
+                id,
+                company.then_some(meta.provider.as_str()),
+                choice.vendor.as_deref(),
+                execution,
+            )?;
+            if company {
                 task_context::select_queued_engine(&tx, id, &meta.provider)?;
-                plan
             }
-            Some(Err(_)) => bot_workbench::RunPlan::default(),
-            None if host_subscription || team_author.is_some() => {
-                bot_workbench::plan_without_cli_session(&tx, bot, id)?
-            }
-            None => {
-                bot_workbench::plan_start(&tx, bot, id, None, choice.vendor.as_deref(), execution)?
-            }
+            plan
         };
         bot_workbench::freeze_queued_prompt(&tx, id)?;
         let prompt = tx.query_row(
@@ -2738,21 +2725,14 @@ fn claim_and_plan_turn(
             _ => prompt,
         }
     };
-    let backup = backup_run(
-        a,
-        &c,
-        bot,
-        id,
-        &meta.provider,
-        choice.vendor.as_deref(),
-        &asked,
-        &plan,
-        in_room,
-        computer
-            .as_deref()
-            .map(|computer| (computer, isolated_desktop)),
-        std::mem::take(&mut meta.backup_order),
-    );
+    let backup = if matches!(mention_check, Ok(false))
+        && traded.is_none()
+        && personal_backups(a, computer.is_some())
+    {
+        std::mem::take(&mut meta.backup_order)
+    } else {
+        Vec::new()
+    };
     let managed = bot_config::managed_project(a, &c, bot, &meta.project);
     Some(ClaimedTurn {
         plan,
@@ -2764,58 +2744,82 @@ fn claim_and_plan_turn(
         computer_use,
         managed,
         choice,
-        mention_check,
-        resolved,
+        blocked: mention_check
+            .err()
+            .or(desktop_error)
+            .or_else(|| fleet::over_cap(&c, bot, shared))
+            .or_else(|| {
+                (fallback_to_server && !cfg!(unix)).then(|| "这个团队服务没有隔离执行环境。".into())
+            })
+            .or_else(|| resolved.err()),
+        company,
         plan_mode,
         compact_mode,
         keep_awake: settings::keep_awake(&c),
-        traded: market::traded(&c, bot),
-        over_cap: fleet::over_cap(&c, bot, a.hooks.policy().shared(a)),
+        traded,
         backup,
+        isolated_desktop,
         computer,
         desktop_owner,
         team_author,
-        desktop_error,
-        fallback_to_server,
         language: settings::language(&c).map_or("zh", |(code, _)| code),
     })
 }
 
 struct PreparedTurn {
-    plan: bot_workbench::RunPlan,
-    #[cfg_attr(not(unix), allow(dead_code))]
-    asked: String,
-    prompt: String,
-    in_room: bool,
-    access: runner::Access,
-    bot_access: runner::Access,
-    connectors: Option<Vec<String>>,
-    computer_use: bool,
-    managed: Option<std::path::PathBuf>,
-    choice: bot_config::ModelChoice,
-    plan_mode: bool,
-    compact_mode: bool,
-    keep_awake: bool,
-    traded: Option<market::Traded>,
-    backup: Vec<BackupTarget>,
-    computer: Option<String>,
-    desktop_owner: Option<String>,
-    team_author: Option<String>,
-    language: &'static str,
-    vendor: Result<Option<runner::Vendor>, String>,
+    claimed: ClaimedTurn,
+    disk: Option<memory::NoteDiskData>,
+    vendor: Option<runner::Vendor>,
 }
 
 async fn prepare_turn_launch(
     a: &App,
-    id: &str,
     bot: &str,
     provider: &str,
     mut claimed: ClaimedTurn,
-) -> PreparedTurn {
+) -> Result<PreparedTurn, String> {
+    if let Some(error) = claimed.blocked.take() {
+        return Err(error);
+    }
+    if claimed.traded.is_some_and(|t| t.paused) {
+        return Err("平台下架了这个 Bot。要继续用，到 Bot 详情里点继续运行。".into());
+    }
+    if claimed.computer.is_some() {
+        // The execution device checks its own platform and CLI, never the coordinator's.
+        if !runner::known(provider) {
+            return Err(runner::UNAVAILABLE.into());
+        }
+        if claimed.managed.is_none() {
+            return Err("这个 Bot 用的是主服务器上已有的文件夹，只能在主服务器上运行。".into());
+        }
+    } else {
+        runner::check_launch_mode(
+            provider,
+            claimed.bot_access,
+            claimed.choice.vendor.is_some(),
+            claimed.traded.is_some(),
+            false,
+            claimed.plan_mode || claimed.compact_mode,
+        )?;
+    }
+    if !claimed.company && claimed.computer.is_none() {
+        if provider == "gemini" && claimed.choice.model.is_none() {
+            return Err(providers::GEMINI_SOURCE_REQUIRED.into());
+        }
+        providers::validate_choice(a, provider, &claimed.choice).await?;
+        // Only live CLI discovery can change the model controls since claim.
+        if claimed.choice.vendor.is_none() {
+            providers::fit_choice(a, &a.read_db(), provider, &mut claimed.choice);
+        }
+    }
+    let vendor = match (&claimed.computer, &claimed.choice.vendor) {
+        (None, Some(id)) => Some(providers::launch_vendor(a, id).await?),
+        _ => None,
+    };
     let (is_cat, disk_paths) = {
         let c = a.read_db();
         let is_cat = cat::is(&c, bot).unwrap_or(false);
-        let disk_paths = if bot_workbench::turn_compact_mode(&c, id) {
+        let disk_paths = if claimed.compact_mode {
             None
         } else {
             memory::NoteDiskPaths::from_conn(a, &c, bot).ok()
@@ -2829,124 +2833,28 @@ async fn prepare_turn_launch(
     };
     let app_io = a.clone();
     let bot_io = bot.to_owned();
-    let (disk, workspace_check) = tokio::task::spawn_blocking(move || {
+    let disk = tokio::task::spawn_blocking(move || {
         if is_cat {
             let _ = cat::keep(&app_io.db(), &bot_io);
         }
-        let disk = disk_paths
-            .map(memory::NoteDiskPaths::load)
-            .unwrap_or_default();
-        let workspace_check = match scrub_path {
-            Some(Some(path)) => market::scrub(&path)
-                .map_err(|e| format!("Could not prepare the traded bot's workspace: {e}")),
-            Some(None) => Err("The traded bot's workspace is unavailable".into()),
-            None => Ok(()),
-        };
-        (disk, workspace_check)
+        if let Some(path) = scrub_path {
+            let path = path.ok_or("The traded bot's workspace is unavailable")?;
+            market::scrub(&path)
+                .map_err(|e| format!("Could not prepare the traded bot's workspace: {e}"))?;
+        }
+        Ok::<_, String>(
+            disk_paths
+                .map(memory::NoteDiskPaths::load)
+                .unwrap_or_default(),
+        )
     })
     .await
-    .unwrap_or_else(|_| {
-        (
-            memory::NoteDiskData::default(),
-            Err("The turn launch task failed".into()),
-        )
-    });
-    let prompt = {
-        let c = a.db.lock().unwrap();
-        turn_prompt_with_disk(
-            a,
-            &c,
-            id,
-            provider,
-            &claimed.asked,
-            claimed.plan.handoff.as_deref(),
-            claimed.plan.resume_id.is_some(),
-            claimed.in_room,
-            &disk,
-        )
-    };
-    let launch_check = if let Some(error) = claimed.desktop_error {
-        Err(error)
-    } else if claimed.fallback_to_server && !cfg!(unix) {
-        Err("这个团队服务没有隔离执行环境。".into())
-    } else if claimed.computer.is_some() {
-        // What that computer's platform allows, it says itself when it starts the run.
-        if runner::known(provider) {
-            Ok(())
-        } else {
-            Err(runner::UNAVAILABLE.into())
-        }
-    } else if a.cli.upgrading(provider) {
-        Err("CLI 正在升级，请稍后重新发送消息。".into())
-    } else {
-        runner::check_launch_mode(
-            provider,
-            claimed.bot_access,
-            claimed.choice.vendor.is_some(),
-            claimed.traded.is_some(),
-            false,
-            claimed.plan_mode || claimed.compact_mode,
-        )
-        .map_err(str::to_owned)
-    };
-    let choice_check = if let Err(error) = launch_check {
-        Err(error)
-    } else if let Some(resolved) = claimed.resolved {
-        resolved
-    } else if claimed.computer.is_some() {
-        // The desktop's own CLI says whether it has the model.
-        Ok(())
-    } else {
-        let checked = providers::validate_choice(a, provider, &claimed.choice).await;
-        if checked.is_ok() {
-            providers::fit_choice(a, &a.read_db(), provider, &mut claimed.choice);
-        }
-        checked
-    };
-    let backup = if matches!(&claimed.mention_check, Ok(false)) {
-        claimed.backup
-    } else {
-        Vec::new()
-    };
-    let choice_check = claimed.mention_check.map(|_| ()).and(choice_check);
-    let vendor = match &claimed.choice.vendor {
-        _ if workspace_check.is_err() => Err(workspace_check.unwrap_err()),
-        _ if choice_check.is_err() => Err(choice_check.unwrap_err()),
-        _ if claimed.over_cap.is_some() => Err(claimed.over_cap.unwrap()),
-        _ if claimed.computer.is_some() && claimed.managed.is_none() => {
-            Err("这个 Bot 用的是主服务器上已有的文件夹，只能在主服务器上运行。".into())
-        }
-        _ if claimed.traded.is_some_and(|t| t.paused) => {
-            Err("平台下架了这个 Bot。要继续用，到 Bot 详情里点继续运行。".into())
-        }
-        Some(vendor_id) if claimed.computer.is_none() => {
-            providers::launch_vendor(a, vendor_id).await.map(Some)
-        }
-        Some(_) => Ok(None),
-        None => Ok(None),
-    };
-    PreparedTurn {
-        plan: claimed.plan,
-        asked: claimed.asked,
-        prompt,
-        in_room: claimed.in_room,
-        access: claimed.access,
-        bot_access: claimed.bot_access,
-        connectors: claimed.connectors,
-        computer_use: claimed.computer_use,
-        managed: claimed.managed,
-        choice: claimed.choice,
-        plan_mode: claimed.plan_mode,
-        compact_mode: claimed.compact_mode,
-        keep_awake: claimed.keep_awake,
-        traded: claimed.traded,
-        backup,
-        computer: claimed.computer,
-        desktop_owner: claimed.desktop_owner,
-        team_author: claimed.team_author,
-        language: claimed.language,
+    .map_err(|_| "The turn launch task failed")??;
+    Ok(PreparedTurn {
+        disk: (!claimed.compact_mode).then_some(disk),
+        claimed,
         vendor,
-    }
+    })
 }
 
 struct TurnCheckpoints {
@@ -2966,7 +2874,7 @@ async fn start_turn_checkpoints(
     bot: &str,
     data: &std::path::Path,
     meta: &WorkerTaskMeta,
-    prepared: &PreparedTurn,
+    prepared: &ClaimedTurn,
     team_workspace: bool,
     sandbox: Option<&str>,
 ) -> TurnCheckpoints {
@@ -3097,40 +3005,109 @@ async fn finish_turn_checkpoints(
     }
 }
 
+impl ClaimedTurn {
+    fn backup(&self, a: &App, bot: &str, primary: &str, entry: &str) -> Option<BackupTarget> {
+        if !personal_backups(a, self.computer.is_some()) {
+            return None;
+        }
+        let c = a.read_db();
+        // A queued ID is a ceiling. Check the current list before reading a vendor.
+        let allowed: bool = c
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM bot_backups WHERE bot_id=?1 AND provider=?2)",
+            )
+            .ok()?
+            .query_row(params![bot, entry], |r| r.get(0))
+            .ok()?;
+        if !allowed {
+            return None;
+        }
+        backup_target(
+            a,
+            &c,
+            primary,
+            self.choice.vendor.as_deref(),
+            self.computer
+                .as_deref()
+                .map(|host| (host, self.isolated_desktop)),
+            entry,
+        )
+    }
+
+    fn dispatch<'n>(
+        &self,
+        id: &str,
+        bot: &str,
+        node: &'n node::Node,
+        launch: &runner::Launch<'_>,
+        takeover: bool,
+        fresh: &mut Option<bot_workbench::RunPlan>,
+    ) -> Result<node::Dispatch<'n>, String> {
+        let a = launch.app;
+        if self.computer.is_none() {
+            providers::check_company_launch(a, launch.provider, launch.choice)?;
+        }
+        let dispatch = node.dispatch(launch)?;
+        #[cfg(unix)]
+        if let Some(run) = node.sandbox().filter(|_| !self.compact_mode) {
+            if a.hooks
+                .execution()
+                .stage_vault(
+                    a,
+                    std::path::Path::new(launch.project),
+                    run,
+                    false,
+                    &launch.vault_keys,
+                )
+                .map_err(|e| format!("Cannot prepare this workload: {e}"))?
+            {
+                *fresh = Some(
+                    bot_workbench::ephemeral_cli(&a.db(), bot, id)
+                        .map_err(|e| format!("Cannot record this workload: {e}"))?,
+                );
+            }
+        }
+        // CLI and HTTP checkpoints are separate even with identical provider and vendor IDs.
+        if fresh.is_none()
+            && self.plan.resume_id.is_some()
+            && (takeover || !dispatch.can_resume(launch, self.plan.api_session))
+        {
+            *fresh = Some(
+                bot_workbench::plan_without_cli_session(&a.db(), bot, id)
+                    .map_err(|e| format!("Cannot prepare a handoff: {e}"))?,
+            );
+        }
+        Ok(dispatch)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-#[cfg_attr(not(unix), allow(unused_variables))]
 async fn run_turn_engine_loop(
-    a: &App,
     id: &str,
     bot: &str,
-    provider: &str,
-    project: &str,
-    prepared: &PreparedTurn,
-    vendor: Option<&runner::Vendor>,
+    prepared: &ClaimedTurn,
+    mut disk: Option<memory::NoteDiskData>,
     node: &node::Node,
-    sandbox: Option<&str>,
     team_workspace: bool,
     remote_tools: Option<&Value>,
     execute: &tool_proxy::Executor,
-    launch: runner::Launch<'_>,
-    again: &runner::Launch<'_>,
-    backup: Vec<BackupTarget>,
+    launch: &runner::Launch<'_>,
     stop_rx: &watch::Receiver<bool>,
     tx: &tokio::sync::mpsc::Sender<(String, Value)>,
 ) -> (Result<(), String>, Option<String>, bool) {
+    let a = launch.app;
+    let provider = launch.provider;
+    let sandbox = node.sandbox();
+    let mut input = None;
+    let mut fresh = None;
+    let mut progress = None;
     // With a backup in reserve, the output passes through here on its way to be
     // saved, so a takeover knows what was done and its marker lands after all of it.
     // Backups take over in the owner's order for as long as each one fails over too.
-    let mut reserve = backup.into_iter();
+    let mut reserve = prepared.backup.iter();
     let mut seen = Vec::new();
     // The backup target that took over last.
     let mut took: Option<BackupTarget> = None;
-    // Display name of the vendor the current attempt ran on, updated across failover hops.
-    let mut from_vendor = prepared
-        .choice
-        .vendor
-        .as_deref()
-        .and_then(|id| providers::vendor_name(&a.read_db(), id));
     let mut result;
     let mut engine_ran = false;
     loop {
@@ -3139,115 +3116,45 @@ async fn run_turn_engine_loop(
             .map_or((provider, &prepared.choice), |target| {
                 (target.provider.as_str(), &target.choice)
             });
-        let checked = match prepared.computer {
-            Some(_) => Ok(()),
-            None => providers::check_company_launch(a, engine, selected),
+        let active_vendor = took
+            .as_ref()
+            .map_or(launch.vendor, |target| target.vendor.as_ref());
+        let mut now = runner::Launch {
+            provider: engine,
+            choice: selected,
+            vendor: active_vendor,
+            ..launch.clone()
         };
-        if let Err(reason) = checked {
-            result = Err(reason);
-            break;
-        }
-        #[cfg(unix)]
-        let private_prompt = match async {
-            if prepared.compact_mode {
-                return Ok::<_, String>(None);
-            }
-            let Some(run) = sandbox else {
-                return Ok(None);
-            };
-            if !a
-                .hooks
-                .execution()
-                .stage_vault(
-                    a,
-                    std::path::Path::new(project),
-                    run,
-                    false,
-                    &launch.vault_keys,
-                )
-                .map_err(|e| format!("Cannot prepare this workload: {e}"))?
-            {
-                return Ok(None);
-            }
-            if took.is_some() {
-                let c = a.db.lock().unwrap();
-                let _ = bot_workbench::ephemeral_cli(&c, bot, id)
-                    .map_err(|e| format!("Cannot record this workload: {e}"))?;
-                return Ok(None);
-            }
-            let disk_paths = {
-                let c = a.read_db();
-                if bot_workbench::turn_compact_mode(&c, id) {
-                    None
-                } else {
-                    memory::NoteDiskPaths::from_conn(a, &c, bot).ok()
-                }
-            };
-            let disk = tokio::task::spawn_blocking(move || {
-                disk_paths
-                    .map(memory::NoteDiskPaths::load)
-                    .unwrap_or_default()
-            })
-            .await
-            .unwrap_or_default();
-            let c = a.db.lock().unwrap();
-            let plan = bot_workbench::ephemeral_cli(&c, bot, id)
-                .map_err(|e| format!("Cannot record this workload: {e}"))?;
-            Ok(Some(turn_prompt_with_disk(
-                a,
-                &c,
-                id,
-                engine,
-                &prepared.asked,
-                plan.handoff.as_deref(),
-                false,
-                prepared.in_room,
-                &disk,
-            )))
-        }
-        .await
-        {
-            Ok(prompt) => prompt,
+        let dispatch = match prepared.dispatch(id, bot, node, &now, took.is_some(), &mut fresh) {
+            Ok(dispatch) => dispatch,
             Err(error) => {
                 result = Err(error);
                 break;
             }
         };
-        let last = reserve.len() == 0;
-        let (sink, relay) = if last {
-            (tx.clone(), None)
-        } else {
-            let (tap, mut taken) = tokio::sync::mpsc::channel::<(String, Value)>(128);
-            let out = tx.clone();
-            let relay = tokio::spawn(async move {
-                let mut seen = Vec::new();
-                while let Some((kind, data)) = taken.recv().await {
-                    seen.extend(handed_over(&kind, &data));
-                    if out.send((kind, data)).await.is_err() {
-                        seen.push(json!({"truncated":true}));
-                        break;
-                    }
-                }
-                seen
-            });
-            (tap, Some(relay))
-        };
-        let mut now = match &took {
-            None => launch.clone(),
-            Some(target) => runner::Launch {
-                provider: &target.provider,
-                prompt: &target.prompt,
-                resume_id: None,
-                choice: &target.choice,
-                vendor: target.vendor.as_ref(),
-                ..again.clone()
-            },
-        };
-        #[cfg(unix)]
-        if let Some(private_prompt) = &private_prompt {
-            now.prompt = private_prompt;
-            now.resume_id = None;
+        // No speculative prompt, including for an attempt denied at preflight. A takeover
+        // always starts fresh and reuses this turn's feedback even if the first CLI resumed.
+        let plan = fresh.as_ref().unwrap_or(&prepared.plan);
+        let input = input.get_or_insert_with(|| {
+            TurnInput::capture(a, &a.db(), bot, id, disk.take(), plan.resume_id.is_some())
+        });
+        if plan.resume_id.is_none() && input.resume_disk.is_some() {
+            input.read_notes(a, &a.db(), bot, id, false);
         }
+        let mut body = input.render(
+            a,
+            engine,
+            &prepared.asked,
+            plan.handoff.as_deref(),
+            prepared.in_room,
+            prepared.compact_mode,
+        );
+        if let Some(done) = progress.as_deref() {
+            body.push_str("\n\n");
+            body.push_str(done);
+        }
+        now.prompt = &body;
+        now.resume_id = plan.resume_id.as_deref();
         let (prompt, mut directory);
         if !prepared.compact_mode {
             if runner::project_tools_unavailable(now.provider, now.managed_project.is_some()) {
@@ -3265,42 +3172,53 @@ async fn run_turn_engine_loop(
             }
         }
         engine_ran = true;
-        let ran = node.run(
-            a,
-            id,
-            bot,
-            now,
-            prepared.managed.as_deref(),
-            remote_tools.cloned().unwrap_or_default(),
-            prepared.language,
-            execute.clone(),
-            stop_rx.clone(),
-            sink,
-        );
-        result = ran.await;
+        let run = |sink| {
+            dispatch.run(
+                id,
+                bot,
+                now,
+                remote_tools,
+                plan.api_session,
+                prepared.language,
+                execute,
+                stop_rx.clone(),
+                sink,
+            )
+        };
+        result = if reserve.len() == 0 {
+            run(tx.clone()).await
+        } else {
+            if took.is_some() {
+                seen.push(json!({"type": "fallback"}));
+            }
+            // Keep output and takeover in one cancellation scope. Drain the bounded tap
+            // before recording a switch, even when the provider has already returned.
+            let (tap, mut stream) = tokio::sync::mpsc::channel::<(String, Value)>(128);
+            let forward = async {
+                while let Some((kind, data)) = stream.recv().await {
+                    seen.extend(handed_over(&kind, &data));
+                    if tx.send((kind, data)).await.is_err() {
+                        seen.push(json!({"truncated":true}));
+                        break;
+                    }
+                }
+            };
+            tokio::join!(run(tap), forward).0
+        };
         // What the engine found of the owner's key shows in settings.
         // Company keys are the entry's to check; local key-optional vendors never mark KEY_REJECTED.
-        let active_vendor = took
-            .as_ref()
-            .map_or(vendor, |target| target.vendor.as_ref());
         if let Some(active) = active_vendor
             .filter(|vendor| !vendor.company && !providers::is_local_vendor(&vendor.id))
         {
             providers::key_outcome(a, &active.id, active.version, &result);
         }
-        if let Some(relay) = relay {
-            if took.is_some() {
-                seen.push(json!({"type": "fallback"}));
-            }
-            // A lost relay must not look like an empty, safe transcript.
-            seen.extend(
-                relay
-                    .await
-                    .unwrap_or_else(|_| vec![json!({"truncated":true})]),
-            );
-        }
-        let stopped = *stop_rx.borrow();
-        let Some(mut target) = next_backup(&result, stopped, &mut reserve) else {
+        let Some(mut target) = next_backup(
+            &result,
+            *stop_rx.borrow(),
+            &mut reserve
+                .by_ref()
+                .filter_map(|entry| prepared.backup(a, bot, provider, entry)),
+        ) else {
             break;
         };
         let reason = result
@@ -3308,59 +3226,42 @@ async fn run_turn_engine_loop(
             .err()
             .and_then(|err| failover_reason(err))
             .unwrap_or("limited");
-        if let Some(vendor) = target
-            .vendor
-            .as_mut()
-            .filter(|vendor| vendor.key.starts_with("op://"))
-        {
-            match a.connectors.store.resolve(a, &vendor.key).await {
-                Ok(resolved) => vendor.key = resolved,
-                Err(error) => {
-                    result = Err(error);
-                    break;
-                }
-            }
-        }
-        target.prompt = match done_so_far_for(&seen, reason) {
-            Ok(done) => done.map_or(target.prompt.clone(), |done| {
-                format!("{}\n\n{done}", target.prompt)
-            }),
+        progress = match done_so_far_for(&seen, reason) {
+            Ok(done) => done,
             Err(error) => {
                 result = Err(error);
                 break;
             }
         };
-        let from = took
-            .as_ref()
-            .map_or_else(|| provider.to_owned(), |was| was.provider.clone());
-        let uses_cli = target.vendor.as_ref().is_none_or(|v| {
-            target.provider != "gemini"
-                && !runner::should_use_native_api_bridge_for_vendor(
-                    &target.provider,
-                    Some(&v.id),
-                    runner::cli_installed(a, &target.provider),
-                )
-        });
-        // If company models policy flipped on mid-turn, abort failover rather than reusing stale
-        // personal target credentials or personal CLIs.
-        let company_enforced = a.hooks.policy().company_models(a)
-            && (prepared.computer.is_none() || !a.hooks.policy().shared(a));
-        let moved = if company_enforced {
-            false
+        if let Some(vendor) = target.vendor.as_mut() {
+            if let Err(error) = providers::resolve_vendor(a, vendor).await {
+                result = Err(error);
+                break;
+            }
+        }
+        if *stop_rx.borrow() || !personal_backups(a, prepared.computer.is_some()) {
+            break;
+        }
+        let moved = task_context::hand_to(&a.db(), id, &target.provider).is_ok();
+        let remote_name = if took.is_none() && active_vendor.is_none() {
+            selected
+                .vendor
+                .as_deref()
+                .and_then(|id| providers::vendor_name(&a.read_db(), id))
         } else {
-            let c = a.db.lock().unwrap();
-            (!uses_cli || !a.cli.upgrading(&target.provider))
-                && task_context::hand_to(&c, id, &target.provider).is_ok()
+            None
         };
         if !moved
             || tx
                 .send((
                     "fallback".into(),
                     fallback_event(
-                        &from,
-                        from_vendor.as_deref(),
+                        engine,
+                        active_vendor
+                            .map(|v| v.name.as_str())
+                            .or(remote_name.as_deref()),
                         &target.provider,
-                        target.vendor_name.as_deref(),
+                        target.name(),
                         &target.choice,
                         reason,
                     ),
@@ -3370,7 +3271,6 @@ async fn run_turn_engine_loop(
         {
             break;
         }
-        from_vendor = target.vendor_name.clone();
         if sandbox.is_some() {
             let _ = tx.send((runner::LINES_RESET.into(), Value::Null)).await;
         }
@@ -3389,12 +3289,16 @@ async fn execute_prepared_turn(
     id: &str,
     bot: &str,
     meta: &mut WorkerTaskMeta,
-    mut prepared: PreparedTurn,
+    prepared: Result<PreparedTurn, String>,
     stop_rx: &watch::Receiver<bool>,
     tx: tokio::sync::mpsc::Sender<(String, Value)>,
 ) -> (Result<(), String>, Option<Option<hooks::Slot>>, bool) {
-    let vendor = match std::mem::replace(&mut prepared.vendor, Ok(None)) {
-        Ok(vendor) => vendor,
+    let PreparedTurn {
+        claimed: mut prepared,
+        disk,
+        vendor,
+    } = match prepared {
+        Ok(ready) => ready,
         Err(reason) => {
             drop(tx);
             return (Err(reason), None, false);
@@ -3502,7 +3406,7 @@ async fn execute_prepared_turn(
         bot_id: Some(bot),
         provider: &meta.provider,
         project: &meta.project,
-        prompt: &prepared.prompt,
+        prompt: &prepared.asked,
         connector_directory: (!prepared.compact_mode && team_workspace)
             .then_some(hooks::SERVER_WORKSPACE_REQUIRED),
         resume_id: prepared.plan.resume_id.as_deref(),
@@ -3535,32 +3439,34 @@ async fn execute_prepared_turn(
         scoped_desktop_profile: None,
         team_desktop: false,
     };
-    let again = launch.clone();
     let checkpoints =
         start_turn_checkpoints(a, id, bot, &data, meta, &prepared, team_workspace, sandbox).await;
     let _ = memory::capture_turn_baseline_async(a, bot, id).await;
-    let backup = std::mem::take(&mut prepared.backup);
     let (result, took_provider, allow_compact_fallback) = run_turn_engine_loop(
-        a,
         id,
         bot,
-        &meta.provider,
-        &meta.project,
         &prepared,
-        vendor.as_ref(),
+        disk,
         &node,
-        sandbox,
         team_workspace,
         remote_tools.as_ref(),
         &execute,
-        launch,
-        &again,
-        backup,
+        &launch,
         stop_rx,
         &tx,
     )
     .await;
-    finish_turn_checkpoints(a, id, bot, &meta.project, sandbox, &again, checkpoints, &tx).await;
+    finish_turn_checkpoints(
+        a,
+        id,
+        bot,
+        &meta.project,
+        sandbox,
+        &launch,
+        checkpoints,
+        &tx,
+    )
+    .await;
     drop(tx);
     if let Some(to) = took_provider {
         meta.provider = to;
@@ -3589,10 +3495,19 @@ pub async fn worker(a: &App, id: &str, bot: &str, mut stop_rx: watch::Receiver<b
     if *stop_rx.borrow() || !a.hooks.policy().ready(a) {
         return;
     }
+    if meta.provider == "gemini" {
+        tokio::select! {
+            result = providers::prepare_gemini(a, bot, id) => if let Err(error) = result {
+                pause_for_storage_failure(a, &error);
+                return;
+            },
+            _ = stop_rx.changed() => return,
+        }
+    }
     let Some(claimed) = claim_and_plan_turn(a, id, bot, &mut meta, &stop_rx) else {
         return;
     };
-    let prepared = prepare_turn_launch(a, id, bot, &meta.provider, claimed).await;
+    let prepared = prepare_turn_launch(a, bot, &meta.provider, claimed).await;
     let (tx, writer) = spawn_writer(a, id);
     let (result, slot, allow_compact_fallback) =
         execute_prepared_turn(a, id, bot, &mut meta, prepared, &stop_rx, tx).await;
@@ -5720,25 +5635,27 @@ mod m4_perf_tests {
             computer_use: false,
             managed: Some(project.clone()),
             choice: bot_config::ModelChoice::default(),
-            mention_check: Ok(false),
-            resolved: Some(Ok(())),
+            blocked: None,
+            company: true,
             plan_mode: false,
             compact_mode: false,
             keep_awake: false,
             traded: None,
-            over_cap: None,
             backup: Vec::new(),
+            isolated_desktop: false,
             computer: None,
             desktop_owner: None,
             team_author: None,
-            desktop_error: None,
-            fallback_to_server: false,
             language: "zh",
         };
 
-        let prepared = prepare_turn_launch(&a, "t1", "b1", "codex", claimed).await;
-        assert!(prepared.prompt.contains("Remembered fact"));
-        assert!(prepared.prompt.contains("hello"));
+        let prepared = prepare_turn_launch(&a, "b1", "codex", claimed)
+            .await
+            .unwrap();
+        let input = TurnInput::capture(&a, &a.db(), "b1", "t1", prepared.disk, false);
+        let prompt = input.render(&a, "codex", &prepared.claimed.asked, None, false, false);
+        assert!(prompt.contains("Remembered fact"));
+        assert!(prompt.contains("hello"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
