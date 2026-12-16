@@ -258,11 +258,17 @@ pub(super) struct Found {
     checking: std::sync::atomic::AtomicBool,
 }
 async fn check(a: App) {
+    crate::service::wait_terminal_path().await;
     let mut found = Vec::new();
     let client = crate::http_client::shared();
     for (id, name, binary) in runner::ENGINES {
         let present = crate::readiness::installed(&a, binary);
         if package(id).is_none() || !runner::enabled(id) || !present {
+            continue;
+        }
+        #[cfg(windows)]
+        if readiness::windows_external(binary).is_some() {
+            // The managed installer cannot upgrade an external installation in place.
             continue;
         }
         drop_broken_copy(&a, id, binary).await;

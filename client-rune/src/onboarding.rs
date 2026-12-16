@@ -1815,6 +1815,12 @@ impl Onboarding {
                 }
             }
             Kind::Providers => {
+                let first = self.account.is_some()
+                    && self.providers.is_empty()
+                    && self.picked.is_empty()
+                    && self.own_models.is_none()
+                    && !self.vendor_open
+                    && self.main["vendor"].is_null();
                 self.providers = value["providers"]
                     .as_array()
                     .into_iter()
@@ -1844,6 +1850,22 @@ impl Onboarding {
                         .and_then(|item| item["id"].as_str().map(str::to_owned));
                 }
                 let providers = &self.providers;
+                // A new workbench can already have a usable CLI. Keep the main Bot's
+                // engine when possible. Free models still require an explicit choice.
+                if first
+                    && let Some(ready) = providers
+                        .iter()
+                        .filter(|item| {
+                            connected_cli(item)
+                                && (item["id"] != "opencode" || item["account"].is_string())
+                        })
+                        .min_by_key(|item| item["id"] != self.main["provider"])
+                        .and_then(|item| item["id"].as_str())
+                {
+                    self.picked.push(ready.to_owned());
+                    self.model_action();
+                    return;
+                }
                 let selection_ready = std::mem::take(&mut self.setup_finished)
                     && !self.picked.is_empty()
                     && self.picked.iter().all(|id| {
@@ -5602,6 +5624,64 @@ mod tests {
             flow.main["access"].is_null(),
             "provider selection does not grant Full access"
         );
+    }
+
+    #[test]
+    fn first_login_reuses_a_verified_cli_and_never_queues_install_or_login() {
+        let setup = |provider: &str, windows: bool| Onboarding {
+            session: Some(7),
+            account: Some("owner".into()),
+            main: json!({"id":"main","provider":provider,"vendor":null}),
+            phase: Phase::Models,
+            requires_full: windows,
+            ..Default::default()
+        };
+        let ready = json!({"providers":[
+            {"id":"opencode","enabled":true,"installed":true,"signed_in":true,"free":true},
+            {"id":"codex","enabled":true,"installed":true,"signed_in":true},
+            {"id":"claude","enabled":true,"installed":true,"signed_in":true}
+        ]});
+        let mut flow = setup("claude", false);
+        flow.reply(Kind::Providers, Ok(ready.clone()));
+        assert_eq!(flow.picked, ["claude"]);
+        assert!(matches!(
+            flow.take_request(),
+            Some(Request::Complete { .. })
+        ));
+
+        let mut flow = setup("cursor", true);
+        flow.reply(Kind::Providers, Ok(ready.clone()));
+        assert!(matches!(flow.take_request(), Some(Request::Call {
+            call: Call::SetProvider { provider, vendor: None, .. }, ..
+        }) if provider == "codex"));
+        flow.reply(Kind::SetProvider, Ok(json!({})));
+        assert!(flow.phase == Phase::Bot && !flow.allow_full);
+        assert!(flow.take_request().is_none());
+
+        let mut flow = setup("codex", false);
+        let mut one = ready.clone();
+        one["providers"][1]["signed_in"] = Value::Null;
+        flow.reply(Kind::Providers, Ok(one));
+        assert_eq!(flow.picked, ["claude"]);
+        assert!(matches!(flow.take_request(), Some(Request::Call {
+            call: Call::SetProvider { provider, .. }, ..
+        }) if provider == "claude"));
+
+        let mut flow = setup("codex", false);
+        flow.reply(
+            Kind::Providers,
+            Ok(json!({"providers":[ready["providers"][0]]})),
+        );
+        assert!(flow.take_request().is_none());
+        flow.reply(Kind::Providers, Ok(ready.clone()));
+        assert!(
+            flow.take_request().is_none(),
+            "refresh respects an open setup screen"
+        );
+        let mut flow = setup("claude", false);
+        flow.main["vendor"] = json!("configured-api");
+        flow.reply(Kind::Providers, Ok(ready));
+        assert!(flow.take_request().is_none());
     }
 
     #[test]

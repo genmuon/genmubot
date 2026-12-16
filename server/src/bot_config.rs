@@ -1203,10 +1203,12 @@ pub async fn ensure_main(a: &App) -> Result<(), ApiError> {
         // Leave their records alone: the owner can transfer the main role.
         return Ok(());
     }
+    // Only first launch needs to choose a CLI. Wait for the same PATH used by turns.
+    crate::service::wait_terminal_path().await;
     let catalog = runner::catalog(a);
     let mut provider = None;
     for id in installed_bot_engines(&catalog, a.hooks.policy().in_team(a)) {
-        if providers::signed_in(a, id).await != Some(false) {
+        if providers::signed_in(a, id).await == Some(true) {
             provider = Some(id);
             break;
         }

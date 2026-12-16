@@ -431,7 +431,22 @@ async fn steps(
     install: bool,
     machine: bool,
 ) -> Result<(), String> {
-    if install && provider == "opencode" && a.hooks.policy().shared(a) {
+    crate::service::wait_terminal_path().await;
+    let team_opencode = provider == "opencode" && a.hooks.policy().shared(a);
+    if install {
+        // A button can outlive its inventory snapshot (e.g. a first login or a node switch).
+        // Finish the job and refresh the provider without running an installer or another OAuth flow.
+        readiness::clear_installed_cache();
+        let available = if team_opencode {
+            a.hooks.execution().team_opencode(a).is_some()
+        } else {
+            runner::cli_installed(a, provider)
+        };
+        if available {
+            return Ok(());
+        }
+    }
+    if install && team_opencode {
         let mut command = providers::cli(a, "bash");
         command.args([
             "-e",
@@ -774,9 +789,6 @@ pub fn install_now(a: &App, id: &str, target: LoginTarget) -> ApiResult {
     }
     if installer(id).is_none() {
         return Err(bad("未知的引擎"));
-    }
-    if installed(a, id) {
-        return Err(conflict("这个 CLI 已经装好了"));
     }
     start(a, id, true, target)
 }
@@ -1620,7 +1632,9 @@ fn plan_uninstall_windows(provider: &str) -> Result<std::path::PathBuf, ApiError
     let Some(target) = target else {
         return Err(conflict("该 CLI 由系统或包管理器安装，请在终端中卸载。"));
     };
-    if std::fs::symlink_metadata(&target).is_err() && windows_install_still_present(provider) {
+    if readiness::external_provider(provider)
+        || (std::fs::symlink_metadata(&target).is_err() && windows_install_still_present(provider))
+    {
         return Err(conflict("该 CLI 由系统或包管理器安装，请在终端中卸载。"));
     }
     Ok(target)
@@ -1744,6 +1758,30 @@ mod tests {
         assert!(exchange(std::future::ready(Ok(())), rx, limit)
             .await
             .is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_stale_install_request_reuses_the_now_present_cli_on_each_target() {
+        let (mut a, _dir) = crate::tests::with_bot();
+        a.catalog_override = Some(json!(runner::ENGINES.map(|(id, _, _)| json!({
+            "id":id, "installed":true, "enabled":true
+        }))));
+        for target in [
+            LoginTarget::Local,
+            LoginTarget::Remote,
+            LoginTarget::Machine,
+        ] {
+            for (id, _, _) in runner::ENGINES {
+                let job = a.cli.begin(id, "installing").unwrap();
+                set_up(a.clone(), id.to_owned(), job.clone(), true, target).await;
+                assert_eq!(
+                    a.cli
+                        .with(id, &job, |j| (j.stage, j.url.is_some(), j.stdin.is_some())),
+                    Some(("done", false, false)),
+                    "{id}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

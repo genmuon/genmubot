@@ -347,9 +347,11 @@ pub fn signed_in_lately(p: &Probes, id: &str) -> Option<bool> {
 }
 /// At startup, so the first time the page opens it does not wait either.
 pub fn warm(a: &App) {
-    let providers = runner::catalog(a);
-    let ids = providers.as_array().into_iter().flatten();
-    recheck(a, ids.filter_map(|provider| usable(a, provider)).collect());
+    let a = a.clone();
+    tokio::spawn(async move {
+        // Share the terminal PATH barrier and one login probe with the first foreground read.
+        engines(&a, false).await;
+    });
 }
 fn login_target(remote: bool) -> cli_setup::LoginTarget {
     if remote {
@@ -391,7 +393,10 @@ pub fn management(a: &App) -> Router<App> {
                 node: Option<axum::Extension<hooks::WorkSide>>, peer: Option<axum::Extension<crate::hooks::Peer>>| async move {
                 match there(&a, on, &uri, "POST", None).await {
                     Some(answer) => answer,
-                    None => cli_setup::sign_in_now(&a, &id, login_target(node.is_some() || peer.is_some())).into_response(),
+                    None => {
+                        crate::service::wait_terminal_path().await;
+                        cli_setup::sign_in_now(&a, &id, login_target(node.is_some() || peer.is_some())).into_response()
+                    }
                 }
             }),
         )
@@ -1027,6 +1032,7 @@ pub fn company_catalogue(a: &App, c: &Connection) -> rusqlite::Result<CompanyCat
 /// The CLIs on this computer, whether each is signed in and what it can run: all of the providers
 /// page that is the computer's own. Another desktop answers it for work computers.
 async fn engines(a: &App, machine: bool) -> Value {
+    crate::service::wait_terminal_path().await;
     let mut providers = runner::catalog(a);
     let ids: Vec<String> = providers
         .as_array()
@@ -1153,6 +1159,7 @@ pub async fn sign_in_machine_cli(
     Path(id): Path<String>,
     axum::Extension(node): axum::Extension<NodeContext>,
 ) -> ApiResult {
+    crate::service::wait_terminal_path().await;
     with_machine_owner(&a, &node, || {
         cli_setup::sign_in_now(&a, &id, cli_setup::LoginTarget::Machine)
     })
@@ -1209,6 +1216,7 @@ pub async fn engines_here(
     State(a): State<App>,
     node: Option<axum::Extension<NodeContext>>,
 ) -> ApiResult {
+    crate::service::wait_terminal_path().await;
     if let Some(axum::Extension(node)) = node.as_ref().filter(|_| a.desktop_primary.is_some()) {
         // Its owner sees this Mac's CLIs as its own providers page has them; other admins only
         // which there are, with no sign-in or account of the owner's.

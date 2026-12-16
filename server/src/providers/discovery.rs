@@ -391,10 +391,13 @@ fn configure_windows_cli(command: &mut Command, profile: &Profile, binary: &std:
     match binary.file_name().and_then(std::ffi::OsStr::to_str) {
         Some("claude.exe") => readiness::configure_windows_claude(command, profile),
         Some("codex.exe") => {
-            command.env("CODEX_HOME", &profile.codex);
+            command
+                .env("CODEX_HOME", &profile.codex)
+                .env("HOME", profile.cli_home())
+                .env("USERPROFILE", profile.cli_home());
         }
         Some("opencode.exe") => readiness::configure_windows_opencode(command, profile, binary),
-        Some("agy.exe") => {
+        Some("agy.exe" | "agent.exe") => {
             command
                 .env("HOME", profile.cli_home())
                 .env("USERPROFILE", profile.cli_home());
