@@ -2953,8 +2953,9 @@ struct TurnCheckpoints {
     private_work: Option<(std::path::PathBuf, std::path::PathBuf)>,
     checkpoint: Option<(std::path::PathBuf, std::path::PathBuf)>,
     since: i64,
-    watching: Option<checkpoints::PendingWatch>,
-    private_before: Option<tokio::task::JoinHandle<Option<checkpoints::Snapshot>>>,
+    before: Option<checkpoints::Snapshot>,
+    watching: Option<checkpoints::Watch>,
+    private_before: Option<checkpoints::Snapshot>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3002,32 +3003,29 @@ async fn start_turn_checkpoints(
         let root = std::path::PathBuf::from(&meta.project);
         (checkpoints::store(data, &root), root)
     });
-    let (since, watching) = match &checkpoint {
+    let (since, before, watching) = match &checkpoint {
         Some((store, root)) => {
             let since = a
                 .read_db()
                 .query_row("SELECT COALESCE(MAX(id),0) FROM events", [], |r| r.get(0))
                 .unwrap_or_default();
             let every = std::time::Duration::from_secs(3);
-            (
-                since,
-                Some(checkpoints::watch_after_baseline(
-                    id,
-                    store.clone(),
-                    root.clone(),
-                    every,
-                )),
-            )
+            match checkpoints::watch_after_baseline(id, store.clone(), root.clone(), every).await {
+                Some((before, watching)) => (since, Some(before), Some(watching)),
+                None => (since, None, None),
+            }
         }
-        None => (0, None),
+        None => (0, None, None),
     };
-    let private_before = private_work
-        .as_ref()
-        .map(|(store, root)| tokio::spawn(checkpoints::team_baseline(store.clone(), root.clone())));
+    let private_before = match &private_work {
+        Some((store, root)) => checkpoints::team_baseline(store.clone(), root.clone()).await,
+        None => None,
+    };
     TurnCheckpoints {
         private_work,
         checkpoint,
         since,
+        before,
         watching,
         private_before,
     }
@@ -3044,17 +3042,12 @@ async fn finish_turn_checkpoints(
     mut cp: TurnCheckpoints,
     tx: &tokio::sync::mpsc::Sender<(String, Value)>,
 ) {
-    let watch_before = match &mut cp.watching {
-        Some(watching) => watching.finish().await,
-        None => None,
-    };
-    let private_before = match cp.private_before.take() {
-        Some(handle) => handle.await.ok().flatten(),
-        None => None,
-    };
+    if let Some(watching) = &mut cp.watching {
+        watching.stop().await;
+    }
     let (target, before, view_only) = match cp.private_work {
-        Some(root) => (Some(root), private_before, true),
-        None => (cp.checkpoint, watch_before, false),
+        Some(root) => (Some(root), cp.private_before.take(), true),
+        None => (cp.checkpoint, cp.before.take(), false),
     };
     if let (Some((store, root)), Some(before)) = (target, before) {
         // The same keys the run's output hides, the provider's own included.
@@ -5750,7 +5743,7 @@ mod m4_perf_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn start_turn_checkpoints_does_not_block_turn_launch_and_awaits_baseline_on_finish() {
+    async fn watch_after_baseline_captures_before_immediate_edit() {
         let data = tempfile::tempdir().unwrap();
         let work = tempfile::tempdir().unwrap();
         let root = work.path().to_path_buf();
@@ -5758,15 +5751,17 @@ mod m4_perf_tests {
             std::fs::write(root.join(format!("item-{i}.txt")), format!("v0-{i}\n")).unwrap();
         }
         let store = checkpoints::store(data.path(), &root);
-        let mut watching = checkpoints::watch_after_baseline(
-            "t-nonblock",
+        let (before, mut watching) = checkpoints::watch_after_baseline(
+            "t-baseline-first",
             store.clone(),
             root.clone(),
             std::time::Duration::from_millis(20),
-        );
-        // Baseline handle is returned immediately and completes before finish.
-        let before = watching.finish().await.expect("baseline snapshot");
+        )
+        .await
+        .expect("baseline snapshot");
+        // An immediate edit right after watch_after_baseline returns must be captured as a change.
         std::fs::write(root.join("item-0.txt"), "v1-0\n").unwrap();
+        watching.stop().await;
         let after = checkpoints::take_without_sweep(&store, &root).unwrap();
         let diff = checkpoints::changes(&store, &root, &before, &after, &[]).unwrap();
         assert_eq!(diff["files"].as_array().unwrap().len(), 1);

@@ -3,7 +3,7 @@ use crate::model::State;
 use rune::{El, SurfaceFit, el, text};
 use serde_json::Value;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     fmt::Write,
     rc::Rc,
     sync::{
@@ -42,17 +42,18 @@ pub(crate) fn hover_control(s: &State, control: &str, inside: bool) {
 }
 
 pub(crate) fn poll(s: &State, now: f64, tx: &mut rune::Tx) -> bool {
-    drain_ready_mips(s);
+    let sprites_ready = drain_ready_mips(s);
     s.characters.pressed(crate::desktop::primary_pointer_down());
-    s.characters.poll(
-        now,
-        // A phone host draws frames only while its view is on screen; without this the clock
-        // stays at 0 and every idle face is frozen mid-pose (one name lands mid-spin, upside down).
-        cfg!(any(target_os = "ios", target_os = "android"))
-            || (s.fixture && s.boot["_rune_fixture_animation"] == true)
-            || crate::desktop::visible(),
-        tx,
-    )
+    sprites_ready
+        | s.characters.poll(
+            now,
+            // A phone host draws frames only while its view is on screen; without this the clock
+            // stays at 0 and every idle face is frozen mid-pose (one name lands mid-spin, upside down).
+            cfg!(any(target_os = "ios", target_os = "android"))
+                || (s.fixture && s.boot["_rune_fixture_animation"] == true)
+                || crate::desktop::visible(),
+            tx,
+        )
 }
 
 /// How far gear is drawn past the head's 56-unit canvas on every side, in art units. Hats stand
@@ -621,7 +622,8 @@ struct ReadySpriteMips {
 struct SpriteCacheState {
     entries: HashMap<String, SpriteEntry>,
     order: VecDeque<String>,
-    pending: HashSet<String>,
+    pending: HashMap<String, u64>,
+    next_job_id: u64,
     ready_mips: Vec<ReadySpriteMips>,
     generation: u64,
     wake: Option<SpriteWake>,
@@ -702,7 +704,6 @@ impl SpritePool {
     }
 }
 
-#[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
 pub(crate) fn set_wake(wake: Option<SpriteWake>) {
     sprite_cache()
         .lock()
@@ -718,19 +719,20 @@ pub(crate) fn clear_sprite_cache() {
     cache.generation = cache.generation.wrapping_add(1);
     cache.entries.clear();
     cache.order.clear();
+    cache.pending.clear();
     cache.ready_mips.clear();
 }
 
-fn drain_ready_mips(s: &State) {
+fn drain_ready_mips(s: &State) -> bool {
     let Some(image_cache) = &s.images else {
-        return;
+        return false;
     };
     let ready = {
         let mut cache = sprite_cache()
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         if cache.ready_mips.is_empty() {
-            return;
+            return false;
         }
         let generation = cache.generation;
         let items = std::mem::take(&mut cache.ready_mips);
@@ -744,9 +746,11 @@ fn drain_ready_mips(s: &State) {
             })
             .collect::<Vec<_>>()
     };
+    let drained = !ready.is_empty();
     for item in ready {
         image_cache.rgba_into(&item.pixels, item.width, item.height, item.rgba);
     }
+    drained
 }
 
 fn make_sprite_room(cache: &mut SpriteCacheState, key: &str) {
@@ -758,6 +762,7 @@ fn make_sprite_room(cache: &mut SpriteCacheState, key: &str) {
                 break;
             };
             if cache.entries.remove(&victim).is_some() {
+                cache.pending.remove(&victim);
                 dropped += 1;
             }
         }
@@ -782,7 +787,7 @@ fn picture(
     for (name, tint) in layers {
         let _ = write!(key, ":{name}={}", tint.as_deref().unwrap_or(""));
     }
-    let (pixels, spawn_job) = {
+    let (pixels, job_id) = {
         let mut cache = sprite_cache()
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
@@ -791,7 +796,6 @@ fn picture(
         }
         make_sprite_room(&mut cache, &key);
         let pixels = rune::Pixels::new();
-        let generation = cache.generation;
         cache.entries.insert(
             key.clone(),
             SpriteEntry {
@@ -799,38 +803,45 @@ fn picture(
             },
         );
         cache.order.push_back(key.clone());
-        let should_spawn = cache.pending.insert(key.clone());
-        (pixels, should_spawn.then_some(generation))
+        let job_id = if cache.pending.contains_key(&key) {
+            None
+        } else {
+            cache.next_job_id = cache.next_job_id.wrapping_add(1);
+            let id = cache.next_job_id;
+            cache.pending.insert(key.clone(), id);
+            Some(id)
+        };
+        (pixels, job_id)
     };
-    if let Some(generation) = spawn_job {
+    if let Some(job_id) = job_id {
         let layers = layers.to_vec();
-        let target = pixels.clone();
         SpritePool::global().spawn(move || {
             let decoded = material.picture(&layers);
             let wake = {
                 let mut cache = sprite_cache()
                     .lock()
                     .unwrap_or_else(|poison| poison.into_inner());
-                cache.pending.remove(&key);
+                if cache.pending.get(&key) == Some(&job_id) {
+                    cache.pending.remove(&key);
+                }
                 if let Some((width, height, rgba)) = decoded {
                     let rgba: Arc<[u8]> = Arc::from(rgba);
-                    target.set_shared(width, height, Arc::clone(&rgba));
-                    if cache.generation == generation
-                        && cache
-                            .entries
-                            .get(&key)
-                            .is_some_and(|entry| entry.pixels.signature().0 == target.signature().0)
-                    {
+                    if let Some(entry) = cache.entries.get(&key) {
+                        let current = entry.pixels.clone();
+                        let generation = cache.generation;
+                        current.set_shared(width, height, Arc::clone(&rgba));
                         cache.ready_mips.push(ReadySpriteMips {
                             key,
-                            pixels: target,
+                            pixels: current,
                             width,
                             height,
                             rgba,
                             generation,
                         });
+                        cache.wake.clone()
+                    } else {
+                        None
                     }
-                    cache.wake.clone()
                 } else {
                     None
                 }
@@ -2269,8 +2280,9 @@ mod tests {
         );
         assert!(wakes.load(Ordering::Acquire) >= 1);
 
-        // Drain mips and verify cache hit returns populated Pixels immediately.
-        drain_ready_mips(&s);
+        // Drain mips and verify it reports readiness and populates cached Pixels immediately.
+        assert!(drain_ready_mips(&s));
+        assert!(!drain_ready_mips(&s));
         let cached = sprite_cache()
             .lock()
             .unwrap()
@@ -2282,6 +2294,27 @@ mod tests {
         let (w, h) = cached.size();
         assert!(w > 0 && h > 0, "decoded plate must have non-zero size");
         assert!(w <= material::MAX_PLATE_SIDE && h <= material::MAX_PLATE_SIDE);
+
+        // Clearing while a decode is in flight and requesting the same sprite again must still
+        // populate the new cache entry (no stale pending suppression or blank placeholder).
+        clear_sprite_cache();
+        let _el1 = picture(&s, 56.0, material::Material::Glass, &layers);
+        clear_sprite_cache();
+        let _el2 = picture(&s, 56.0, material::Material::Glass, &layers);
+        let _ = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("re-requested sprite after clear must wake");
+        assert!(drain_ready_mips(&s));
+        let repopulated = sprite_cache()
+            .lock()
+            .unwrap()
+            .entries
+            .values()
+            .next()
+            .map(|entry| entry.pixels.clone())
+            .expect("repopulated entry must exist");
+        let (rw, rh) = repopulated.size();
+        assert!(rw > 0 && rh > 0, "repopulated plate must not stay blank");
 
         clear_sprite_cache();
         set_wake(None);

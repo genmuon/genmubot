@@ -1800,89 +1800,17 @@ impl Drop for Watch {
     }
 }
 
-/// Captures the turn baseline concurrently with turn launch, then watches live changes until
-/// [`PendingWatch::finish`] is awaited.
-pub struct PendingWatch {
-    task: String,
-    active: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    stop: Option<tokio::sync::oneshot::Sender<()>>,
-    looking: Option<tokio::task::JoinHandle<Option<Snapshot>>>,
-}
-
-pub fn watch_after_baseline(
+/// Captures the turn baseline (deferring retention sweep to the background) and then starts
+/// watching live changes against that baseline.
+pub async fn watch_after_baseline(
     task: &str,
     store: PathBuf,
     root: PathBuf,
     every: Duration,
-) -> PendingWatch {
-    let (stop, mut stopped) = tokio::sync::oneshot::channel();
-    let id = task.to_owned();
-    let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let still_active = active.clone();
-    let looking = tokio::spawn(async move {
-        let before = take_async(store.clone(), root.clone()).await?;
-        let before_arc = std::sync::Arc::new(before.clone());
-        let mut wait = every;
-        loop {
-            tokio::select! {
-                biased;
-                _ = &mut stopped => break,
-                _ = tokio::time::sleep(wait) => {}
-            }
-            if !still_active.load(std::sync::atomic::Ordering::SeqCst) {
-                break;
-            }
-            let (store, root, before_ref) = (store.clone(), root.clone(), before_arc.clone());
-            let started = Instant::now();
-            let found =
-                tokio::task::spawn_blocking(move || live_changes(&store, &root, &before_ref)).await;
-            wait = every.max(started.elapsed() * 10);
-            let Ok(Some(found)) = found else { continue };
-            let mut live = LIVE.lock().unwrap();
-            if !still_active.load(std::sync::atomic::Ordering::SeqCst) {
-                break;
-            }
-            match found {
-                Some(files) => {
-                    live.insert(id.clone(), files);
-                }
-                None => {
-                    live.remove(&id);
-                }
-            }
-        }
-        Some(before)
-    });
-    PendingWatch {
-        task: task.to_owned(),
-        active,
-        stop: Some(stop),
-        looking: Some(looking),
-    }
-}
-
-impl PendingWatch {
-    /// Signals watch loop to stop and awaits the baseline snapshot (without aborting baseline I/O).
-    pub async fn finish(&mut self) -> Option<Snapshot> {
-        self.stop.take();
-        if let Some(looking) = self.looking.take() {
-            looking.await.ok().flatten()
-        } else {
-            None
-        }
-    }
-}
-
-impl Drop for PendingWatch {
-    fn drop(&mut self) {
-        if let Some(looking) = &self.looking {
-            looking.abort();
-        }
-        let mut live = LIVE.lock().unwrap();
-        self.active
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        live.remove(&self.task);
-    }
+) -> Option<(Snapshot, Watch)> {
+    let before = take_async(store.clone(), root.clone()).await?;
+    let watching = watch(task, store, root, before.clone(), every);
+    Some((before, watching))
 }
 
 #[cfg(test)]
@@ -2974,7 +2902,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_baseline_watch_completes_before_finish_and_preserves_revert() {
+    async fn watch_after_baseline_completes_baseline_before_returning_and_preserves_revert() {
         let data = tempfile::tempdir().unwrap();
         let work = tempfile::tempdir().unwrap();
         let root = work.path().to_path_buf();
@@ -2983,29 +2911,26 @@ mod tests {
         }
         let store = store(data.path(), &root);
 
-        // Start baseline + watch concurrently without blocking on initial take_async.
-        let mut watching = watch_after_baseline(
+        // Baseline must already be captured when watch_after_baseline resolves, so an immediate
+        // workspace mutation cannot race with the baseline snapshot.
+        let (before, mut watching) = watch_after_baseline(
             "concurrent-task",
             store.clone(),
             root.clone(),
             Duration::from_millis(5),
-        );
-
-        // Wait until the baseline manifest exists, then edit a file to exercise live watch + finish.
-        let manifest = store.join("manifest.json");
-        let until = Instant::now() + Duration::from_secs(5);
-        while !manifest.exists() {
-            assert!(Instant::now() < until, "baseline did not materialize");
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        )
+        .await
+        .expect("baseline snapshot returned");
+        assert!(store.join("manifest.json").exists());
 
         std::fs::write(root.join("f0.txt"), "edited-0\n").unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
         while live("concurrent-task").is_none() {
             assert!(Instant::now() < until, "live watch did not detect edit");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
 
-        let before = watching.finish().await.expect("baseline snapshot returned");
+        watching.stop().await;
         drop(watching);
         assert!(live("concurrent-task").is_none());
 
@@ -3024,24 +2949,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn watch_after_baseline_immediate_finish_does_not_drop_baseline() {
+    async fn watch_after_baseline_immediate_stop_preserves_baseline() {
         let data = tempfile::tempdir().unwrap();
         let work = tempfile::tempdir().unwrap();
         let root = work.path().to_path_buf();
         std::fs::write(root.join("one.txt"), "hello\n").unwrap();
         let store = store(data.path(), &root);
 
-        let mut watching = watch_after_baseline(
+        let (before, mut watching) = watch_after_baseline(
             "fast-turn",
             store.clone(),
             root.clone(),
             Duration::from_secs(3),
-        );
-        // Immediately finish before the watch interval fires: baseline must still complete cleanly.
-        let before = watching
-            .finish()
-            .await
-            .expect("baseline must finish cleanly even when stopped immediately");
+        )
+        .await
+        .expect("baseline must complete before watch starts");
+        watching.stop().await;
         assert!(before.files.contains_key("one.txt"));
         assert!(store.join("manifest.json").exists());
     }

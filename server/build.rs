@@ -135,6 +135,45 @@ fn collect_rust_string_literals(text: &str, out: &mut std::collections::BTreeSet
                 continue;
             }
         }
+        if bytes[i] == b'r' {
+            let is_raw_prefix = i == 0
+                || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_')
+                || (matches!(bytes[i - 1], b'b' | b'c')
+                    && (i == 1 || (!bytes[i - 2].is_ascii_alphanumeric() && bytes[i - 2] != b'_')));
+            if is_raw_prefix {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j] == b'#' {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'"' {
+                    let is_plain_str = i == 0 || !matches!(bytes[i - 1], b'b' | b'c');
+                    let hashes = j - (i + 1);
+                    let content_start = j + 1;
+                    i = content_start;
+                    let mut content_end = None;
+                    while i < bytes.len() {
+                        if bytes[i] == b'"'
+                            && i + 1 + hashes <= bytes.len()
+                            && bytes[i + 1..i + 1 + hashes].iter().all(|&b| b == b'#')
+                        {
+                            content_end = Some(i);
+                            i += 1 + hashes;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if is_plain_str {
+                        if let Some(end) = content_end {
+                            let literal = &text[content_start..end];
+                            if !literal.is_empty() && literal.len() <= 256 {
+                                out.insert(literal.to_owned());
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
         if bytes[i] == b'"' && (i == 0 || bytes[i - 1] != b'\'') {
             i += 1;
             let mut literal = String::new();
@@ -151,20 +190,22 @@ fn collect_rust_string_literals(text: &str, out: &mut std::collections::BTreeSet
                         break;
                     }
                     match bytes[i] {
-                        b'"' => literal.push('"'),
-                        b'\\' => literal.push('\\'),
-                        b'n' => literal.push('\n'),
-                        b'r' => literal.push('\r'),
-                        b't' => literal.push('\t'),
+                        b'"' if valid => literal.push('"'),
+                        b'\\' if valid => literal.push('\\'),
+                        b'n' if valid => literal.push('\n'),
+                        b'r' if valid => literal.push('\r'),
+                        b't' if valid => literal.push('\t'),
+                        b'"' | b'\\' | b'n' | b'r' | b't' => {}
                         _ => {
                             valid = false;
-                            break;
                         }
                     }
-                    i += 1;
+                    i += text[i..].chars().next().map_or(1, char::len_utf8);
                 } else {
                     let ch = text[i..].chars().next().unwrap();
-                    literal.push(ch);
+                    if valid {
+                        literal.push(ch);
+                    }
                     i += ch.len_utf8();
                 }
             }

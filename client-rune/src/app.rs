@@ -228,10 +228,6 @@ fn run_with_hooks(hooks: std::sync::Arc<dyn crate::hooks::ClientHooks>) -> Resul
         .in_window_popup_menus(true)
         .on_popup_menu(view::context_menu::open_popup);
     let handle = app.handle();
-    {
-        let wake = handle.clone();
-        crate::art::set_wake(Some(std::sync::Arc::new(move || wake.wake())));
-    }
     // macOS hands links over as Apple events, to the running app.
     // A URL event doesn't show a hidden window, so an invite brings it forward.
     app = app.on_open_url(|state, link, _| {

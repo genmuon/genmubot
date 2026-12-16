@@ -69,7 +69,10 @@ pub(crate) fn follow_language(language: &str, tx: &mut Tx) {
 
 pub fn workbench(poll: fn(&mut State, f64, &mut Tx) -> bool) -> AppSpec<State> {
     AppSpec {
-        setup: Some(|state, wake| state.images = Some(rune::ImageCache::new(wake))),
+        setup: Some(|state, wake| {
+            crate::art::set_wake(Some(std::sync::Arc::clone(&wake)));
+            state.images = Some(rune::ImageCache::new(wake));
+        }),
         fonts: fonts(),
         families: (sans("zh"), MONO),
         min_size: Some((380.0, 500.0)),

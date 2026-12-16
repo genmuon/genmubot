@@ -524,14 +524,17 @@ pub async fn restore(
             if restored.len() > SHARED_LIMIT {
                 return Err(bad("共享记忆最大 8 KB"));
             }
+            let db = a.db.clone();
             let live = a.space.live.clone();
             let restored_for_live = restored.clone();
             tokio::task::spawn_blocking(move || {
-                live.replace_text("shared", &restored_for_live, || Ok::<_, ApiError>(()))
+                live.replace_text("shared", &restored_for_live, || -> Result<(), ApiError> {
+                    set_shared(&db.lock().unwrap(), &restored_for_live, "before_restore")?;
+                    Ok(())
+                })
             })
             .await
             .map_err(|_| bad("没能保存记忆文件"))??;
-            set_shared(&a.db.lock().unwrap(), &restored, "before_restore")?;
         }
         MemoryScope::BotFile { bot, name, path } => {
             if restored.len() > BOT_LIMIT {

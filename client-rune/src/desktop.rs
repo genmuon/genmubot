@@ -851,7 +851,10 @@ fn next_wake_delay_inner(state: &State, now: Instant) -> Option<Duration> {
         #[cfg(updates)]
         let (next_update, auto_install_active) = {
             let phase = desktop.updater.phase();
-            let client_waiting = cfg!(target_os = "macos") && desktop.updater.client_waiting();
+            #[cfg(target_os = "macos")]
+            let client_waiting = desktop.updater.client_waiting();
+            #[cfg(not(target_os = "macos"))]
+            let client_waiting = false;
             let auto_install = desktop.auto_install.is_some()
                 || matches!(
                     phase,
