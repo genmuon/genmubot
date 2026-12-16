@@ -582,6 +582,7 @@ pub(crate) enum Event {
         session: u32,
         id: String,
         operation: String,
+        another_installation: bool,
         new_vendor: bool,
         computer: Option<String>,
         code_job: Option<String>,
@@ -3457,12 +3458,23 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
             session,
             id,
             operation,
+            another_installation,
             new_vendor,
             computer,
             code_job,
-        } => apply_provider_saved(
-            state, session, id, operation, new_vendor, computer, code_job,
-        ),
+        } => {
+            if another_installation
+                && state.backend_session == Some(session)
+                && state.providers_computer == computer
+            {
+                state.notice = Some(crate::theme::tr(
+                    "已卸载当前版本。这台电脑上还有另一份 CLI。",
+                ));
+            }
+            apply_provider_saved(
+                state, session, id, operation, new_vendor, computer, code_job,
+            )
+        }
         Event::OwnerAvatarSaved { session, avatar } => {
             if state.backend_session != Some(session) {
                 return false;
@@ -5739,7 +5751,7 @@ fn apply_provider_saved(
     }
     if matches!(
         operation.as_str(),
-        "choices" | "vendor-save" | "vendor-delete" | "sync-key"
+        "choices" | "vendor-save" | "vendor-delete" | "sync-key" | "logout" | "uninstall"
     ) {
         let settings = crate::model::providers_on(computer.as_deref());
         refresh_provider_catalogues(state, computer.as_deref(), &settings);

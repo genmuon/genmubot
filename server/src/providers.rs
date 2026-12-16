@@ -1048,6 +1048,12 @@ async fn engines(a: &App, machine: bool) -> Value {
             .filter(|_| ids.iter().any(|usable| usable == id))
             .unwrap_or_default();
         let signed_in = answer.status(id, machine);
+        let uninstall_reason = (provider["installed"] == true)
+            .then(|| cli_setup::uninstall_reason(a, id))
+            .flatten();
+        if let Some(reason) = uninstall_reason {
+            provider["uninstall_reason"] = reason.into();
+        }
         let Found {
             account, models, ..
         } = answer;

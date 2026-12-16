@@ -532,6 +532,7 @@ fn a_sync_receipt_names_its_target_until_the_source_changes() {
         session: 0,
         id: "openai".into(),
         operation: operation.into(),
+        another_installation: false,
         new_vendor: false,
         computer: computer.map(str::to_owned),
         code_job: None,
@@ -541,6 +542,27 @@ fn a_sync_receipt_names_its_target_until_the_source_changes() {
     assert_eq!(state.edits["vendor-sync-done-openai"].text, "studio");
     apply(&mut state, saved("vendor-save", None), &mut tx);
     assert!(!state.edits.contains_key("vendor-sync-done-openai"));
+}
+
+#[test]
+fn another_installation_is_reported_only_on_the_affected_computer() {
+    let (mut state, _, _) = connected();
+    let receipt = |session, computer: Option<&str>| Event::ProviderSaved {
+        session,
+        id: "claude".into(),
+        operation: "uninstall".into(),
+        another_installation: true,
+        new_vendor: false,
+        computer: computer.map(str::to_owned),
+        code_job: None,
+    };
+    let mut tx = Tx::default();
+    state.notice = None;
+    assert!(!apply(&mut state, receipt(9, None), &mut tx));
+    apply(&mut state, receipt(0, Some("other")), &mut tx);
+    assert!(state.notice.is_none());
+    apply(&mut state, receipt(0, None), &mut tx);
+    assert!(state.notice.is_some());
 }
 
 #[test]
@@ -556,6 +578,7 @@ fn an_old_provider_code_receipt_cannot_clear_a_new_sessions_input() {
             session: 9,
             id: "codex".into(),
             operation: "code".into(),
+            another_installation: false,
             new_vendor: false,
             computer: None,
             code_job: Some("old-job".into()),
@@ -569,6 +592,7 @@ fn an_old_provider_code_receipt_cannot_clear_a_new_sessions_input() {
             session: 0,
             id: "codex".into(),
             operation: "code".into(),
+            another_installation: false,
             new_vendor: false,
             computer: None,
             code_job: None,

@@ -6,6 +6,10 @@ Settings installs each CLI and starts its sign-in, or do both yourself. Genmubot
 
 ## Installing and signing in
 
+Signing out affects every bot and terminal that shares the login on the selected computer. After Claude Code signs out, Genmubot checks the CLI's current status before reporting the result. If the check is inconclusive, refresh the provider page to check again.
+
+Settings offers uninstall only when it can remove the active installation. Use the original installer or package manager for system installations. Removing one copy may reveal another on the same computer. Genmubot reports that copy and leaves it installed.
+
 The buttons run fixed commands, and nothing from the request reaches them:
 
 | | Install | Sign in |
