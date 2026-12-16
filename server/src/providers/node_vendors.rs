@@ -511,6 +511,11 @@ pub fn node_launch(
         })
         .ok_or("该节点尚未配置这个供应商的 API Key")?;
     let vendor = saved.vendor;
+    let preferred = if engine == "gemini" {
+        preferred_vendor_model(&vendor.models, Some(&json!(saved.choices)), true)
+    } else {
+        saved.choices.preferred
+    };
     Ok((
         runner::Vendor {
             id: vendor.id,
@@ -520,8 +525,42 @@ pub fn node_launch(
             company: false,
             version: 0,
         },
-        saved.choices.preferred,
+        preferred,
     ))
+}
+
+#[test]
+fn gemini_node_defaults_stay_with_the_selected_source() {
+    let (a, _dir) = crate::tests::with_bot();
+    let target = RemoteTarget::new(
+        uuid::Uuid::nil(),
+        "owner".into(),
+        String::new(),
+        true,
+        true,
+        false,
+        "fixture".into(),
+        std::sync::Arc::new(()),
+    );
+    a.node_providers
+        .update(&slot(&target, GOOGLE), |entry| {
+            entry.fields.insert(
+                "vendor".into(),
+                json!({
+                    "vendor":{"id":GOOGLE,"base_url":crate::gemini_bridge::DEFAULT_GOOGLE_BASE_URL,
+                        "name":"Google","engine":"opencode","api_key":"test-key",
+                        "models":[{"id":"gemini-first"},{"id":"gemini-second"}]},
+                    "choices":{"hidden":["gemini-first"],"preferred":"gemini-retired"}
+                })
+                .to_string(),
+            );
+        })
+        .unwrap();
+    let (vendor, preferred) = node_launch(&a, &target, GOOGLE, "gemini").unwrap();
+    assert_eq!(vendor.id, GOOGLE);
+    assert_eq!(preferred.as_deref(), Some("gemini-second"));
+    assert!(node_launch(&a, &target, VERTEX, "gemini").is_err());
+    assert!(node_launch(&a, &target, GOOGLE, "opencode").is_err());
 }
 
 #[test]

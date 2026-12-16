@@ -1394,24 +1394,6 @@ async fn create_inner(
 ) -> ApiResult {
     create_initialized(a, b, builtin, system, prepare, |_, _| Ok(())).await
 }
-fn initial_vendor_model(c: &Connection, vendor: &str) -> Option<String> {
-    providers::preferred(c, vendor).or_else(|| {
-        let raw: String = c
-            .query_row(
-                "SELECT models FROM model_vendors WHERE id=?1",
-                [vendor],
-                |r| r.get(0),
-            )
-            .ok()?;
-        let models: Vec<Value> = serde_json::from_str(&raw).ok()?;
-        models.iter().find_map(|m| {
-            m["id"]
-                .as_str()
-                .filter(|id| valid_choice(id))
-                .map(str::to_owned)
-        })
-    })
-}
 async fn create_initialized(
     a: App,
     b: NewBot,
@@ -1576,10 +1558,12 @@ async fn create_initialized(
             ));
         }
         tx.execute(
-            "INSERT INTO bots(id,name,provider,project) VALUES(?1,?2,COALESCE(?3,(SELECT value FROM app_settings WHERE key='default_provider'),(SELECT b.provider FROM bots b JOIN bot_metadata m ON m.bot_id=b.id WHERE m.is_main=1),'codex'),?4)",
+            "INSERT INTO bots(id,name,provider,project) VALUES(?1,?2,COALESCE(?3,(SELECT value FROM app_settings WHERE key='default_provider' AND value!='gemini'),(SELECT b.provider FROM bots b JOIN bot_metadata m ON m.bot_id=b.id WHERE m.is_main=1),'codex'),?4)",
             params![id, b.name.trim(), provider, project.to_string_lossy()],
         )?;
-        let initial_model = vendor.as_deref().and_then(|v| initial_vendor_model(&tx, v));
+        let initial_model = vendor
+            .as_deref()
+            .and_then(|v| providers::initial_vendor_model(&tx, v));
         tx.execute(
             "INSERT INTO bot_metadata(bot_id,avatar_shape,avatar_emoji,avatar_angle,avatar_body,avatar_face,avatar_material,vendor,model) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             params![
@@ -2273,7 +2257,7 @@ fn apply_patch_field(
                             && !(providers::is_local_vendor(vid) && a.hooks.policy().in_team(a))
                             && providers::vendor_exists(tx, vid)?
                     } else {
-                        runner::known(entry)
+                        runner::known_cli(entry)
                     };
                     if !valid {
                         fine = false;

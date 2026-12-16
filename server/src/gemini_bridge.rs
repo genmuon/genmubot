@@ -1668,10 +1668,14 @@ impl SseAssembler {
     fn process_chunk(&mut self, chunk: &Value, out: &mut Vec<Value>) {
         if let Some(err_obj) = chunk.get("error").filter(|v| v.is_object()) {
             let code = err_obj["code"].as_i64();
-            let msg = err_obj["message"]
-                .as_str()
-                .or_else(|| err_obj["status"].as_str())
-                .unwrap_or("Upstream stream error");
+            let msg = if invalid_api_key(err_obj) {
+                "invalid_api_key"
+            } else {
+                err_obj["message"]
+                    .as_str()
+                    .or_else(|| err_obj["status"].as_str())
+                    .unwrap_or("Upstream stream error")
+            };
             self.stream_error = Some(match code {
                 Some(c) => format!("API Error: {c} {msg}"),
                 None => format!("API Error: 502 {msg}"),
@@ -1795,17 +1799,19 @@ fn scrub_error(text: &str, secrets: &[String]) -> String {
     utf8_prefix(single_line.trim(), 300).to_owned()
 }
 
+pub(crate) fn invalid_api_key(error: &Value) -> bool {
+    error["details"]
+        .as_array()
+        .is_some_and(|details| details.iter().any(|d| d["reason"] == "API_KEY_INVALID"))
+}
+
 fn extract_api_error_message(body: &str, secrets: &[String]) -> String {
-    let raw = serde_json::from_str::<Value>(body)
-        .ok()
-        .and_then(|v| {
-            v.pointer("/error/message")
-                .and_then(Value::as_str)
-                .or_else(|| v.pointer("/0/error/message").and_then(Value::as_str))
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| body.to_owned());
-    scrub_error(&raw, secrets)
+    let parsed = serde_json::from_str::<Value>(body).unwrap_or_default();
+    let error = &parsed.get(0).unwrap_or(&parsed)["error"];
+    if invalid_api_key(error) {
+        return "invalid_api_key".into();
+    }
+    scrub_error(error["message"].as_str().unwrap_or(body), secrets)
 }
 
 fn load_session(dir: &Path, id: &str) -> Result<Vec<Value>, String> {
@@ -2530,7 +2536,10 @@ fn run_bridge_inner<'a>(
                             .and_then(Value::as_object)
                             .is_some_and(|p| !p.is_empty());
                         if has_props {
-                            decl["parameters"] = sanitized;
+                            // MCP inputs can contain open maps (e.g. connector arguments or table
+                            // rows). Gemini's OpenAPI parameters reject objects without named
+                            // fields. The JSON Schema form allows those keys to stay dynamic.
+                            decl["parametersJsonSchema"] = sanitized;
                         }
                     }
                     mcp_tools.insert(name.to_owned());
@@ -3518,7 +3527,11 @@ dK0Hj/rEB9f6KPUBp4Kys8U=
         // Start a mock Genmubot MCP lease server to verify dynamic MCP schema + dispatch.
         let lease_file = workspace.path().join("lease.json");
         let execute: crate::tool_proxy::Executor = Arc::new(|name, args| {
-            Box::pin(async move { Ok(json!({"mcp_tool": name, "echo": args["msg"]})) })
+            Box::pin(async move {
+                assert_eq!(args["rows"], json!([{"sku":"A","count":3}]));
+                assert_eq!(args["options"], json!({"custom":true}));
+                Ok(json!({"mcp_tool": name, "echo": args["msg"]}))
+            })
         });
         let _lease = crate::tool_proxy::ToolLease::start(
             json!([{
@@ -3529,7 +3542,9 @@ dK0Hj/rEB9f6KPUBp4Kys8U=
                     "type": "object",
                     "additionalProperties": false,
                     "properties": {
-                        "msg": {"type": "string", "default": "hi"}
+                        "msg": {"type": "string", "default": "hi"},
+                        "options": {"type": "object"},
+                        "rows": {"type": "array", "items": {"type": "object"}}
                     },
                     "required": ["msg"]
                 }
@@ -3569,7 +3584,10 @@ dK0Hj/rEB9f6KPUBp4Kys8U=
                                                     "thoughtSignature": "sig-turn-1"
                                                 },
                                                 {
-                                                    "functionCall": {"name": "ping_mcp", "args": {"msg": "pong"}}
+                                                    "functionCall": {"name": "ping_mcp", "args": {
+                                                        "msg": "pong", "options": {"custom":true},
+                                                        "rows": [{"sku":"A","count":3}]
+                                                    }}
                                                 }
                                             ]
                                         }
@@ -3663,7 +3681,25 @@ dK0Hj/rEB9f6KPUBp4Kys8U=
             );
             // Verify MCP tool schema was sanitized (no additionalProperties / $schema / default).
             let decls_str = guard[0]["tools"].to_string();
-            assert!(decls_str.contains("ping_mcp"));
+            let ping = guard[0]["tools"][0]["functionDeclarations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|d| d["name"] == "ping_mcp")
+                .unwrap();
+            assert!(ping.get("parameters").is_none());
+            let props = &ping["parametersJsonSchema"]["properties"];
+            assert_eq!(props["options"]["type"], "object");
+            assert_eq!(props["rows"]["items"]["type"], "object");
+            assert_eq!(
+                guard[1]["contents"][2]["parts"][1]["functionResponse"]["name"],
+                "ping_mcp"
+            );
+            assert!(
+                guard[1]["contents"][2]["parts"][1]["functionResponse"]["response"]
+                    .to_string()
+                    .contains("pong")
+            );
             assert!(!decls_str.contains("additionalProperties"));
             assert!(!decls_str.contains("$schema"));
             // Verify thoughtSignature survived into turn 2 history!
@@ -3713,6 +3749,21 @@ dK0Hj/rEB9f6KPUBp4Kys8U=
         // History has: user1, model(fc), user(fr), model(answer), user2 => 5 entries.
         assert_eq!(guard[2]["contents"].as_array().unwrap().len(), 5);
         assert_eq!(emitted2.last().unwrap()["result"], "Resumed turn complete.");
+    }
+
+    #[test]
+    fn gemini_key_rejections_use_structured_details_in_http_and_stream_errors() {
+        let chunk = json!({"error":{"code":400,"message":"private detail",
+            "details":[{}, {"reason":"API_KEY_INVALID"}]}});
+        for body in [chunk.to_string(), json!([chunk]).to_string()] {
+            assert_eq!(extract_api_error_message(&body, &[]), "invalid_api_key");
+        }
+        let mut stream = SseAssembler::new("gemini-chat".into());
+        stream.process_chunk(&chunk, &mut Vec::new());
+        assert_eq!(
+            stream.stream_error.as_deref(),
+            Some("API Error: 400 invalid_api_key")
+        );
     }
 
     #[tokio::test]

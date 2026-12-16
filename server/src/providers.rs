@@ -1481,6 +1481,9 @@ async fn listed(a: &App, on: On, owner: Option<String>, own_cli: bool) -> ApiRes
     Ok(Json(listed))
 }
 async fn choose_default(State(a): State<App>, Path(id): Path<String>) -> ApiResult {
+    if id == "gemini" {
+        return Err(bad(GEMINI_SOURCE_REQUIRED));
+    }
     if !runner::known(&id) {
         return Err(bad("未知的服务商"));
     }
@@ -1702,6 +1705,18 @@ pub fn cat_vendor_candidates(a: &App, c: &Connection) -> Vec<(String, String, Op
     out
 }
 
+/// Native Gemini has no CLI to supply a default. Resolve only within the selected vendor.
+pub(crate) fn initial_vendor_model(c: &Connection, id: &str) -> Option<String> {
+    let raw: String = c
+        .query_row("SELECT models FROM model_vendors WHERE id=?1", [id], |r| {
+            r.get(0)
+        })
+        .ok()?;
+    let listed = normalize_vendor_models(id, serde_json::from_str(&raw).unwrap_or_default());
+    let choices = choices_for(c, id).ok().flatten();
+    preferred_vendor_model(&listed, choices.as_ref(), true)
+}
+
 pub fn preferred(c: &Connection, id: &str) -> Option<String> {
     c.query_row(
         "SELECT preferred FROM provider_choices WHERE id=?1",
@@ -1839,7 +1854,7 @@ pub async fn validate_for(
             return Err(TEAM_OPENCODE_COMPANY_ONLY.into());
         }
     }
-    if use_node && on_node {
+    if use_node && on_node && (provider != "gemini" || choice.vendor.is_some()) {
         return Ok(());
     }
     validate_choice(a, provider, choice).await
@@ -1863,6 +1878,9 @@ pub async fn validate_choice(
     }
     if a.hooks.policy().company_models(a) {
         return company_choice(a, &a.db.lock().unwrap(), provider, &mut choice.clone());
+    }
+    if provider == "gemini" && choice.vendor.is_none() {
+        return Err(GEMINI_SOURCE_REQUIRED.into());
     }
     require_company_vendor_key(a, choice)?;
     let Some(model) = &choice.model else {
@@ -1897,7 +1915,12 @@ pub async fn validate_choice(
                 .as_deref()
                 != Some(provider)
             {
-                return Err("模型供应商不可用，请重新选择".into());
+                return Err(if provider == "gemini" {
+                    GEMINI_SOURCE_REQUIRED
+                } else {
+                    "模型供应商不可用，请重新选择"
+                }
+                .into());
             }
             if explicit {
                 return Ok(());
@@ -1962,6 +1985,8 @@ pub struct ProviderChoices {
     #[serde(default)]
     fast: bool,
 }
+pub(crate) const GEMINI_SOURCE_REQUIRED: &str =
+    "请在模型菜单中选择 Google 或 Vertex AI 下的 Gemini 模型";
 pub const COMPANY_MODEL_REQUIRED: &str = "只能用管理员开放的模型，请在模型菜单里重新选";
 
 pub fn company_default_engine(a: &App, c: &Connection) -> Result<Option<String>, ApiError> {

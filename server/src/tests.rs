@@ -959,6 +959,96 @@ async fn a_reply_opened_in_a_browser_cannot_run_as_the_app() {
     assert_eq!(r.headers()["content-security-policy"], "sandbox");
 }
 #[cfg(unix)]
+#[tokio::test]
+async fn gemini_keeps_the_selected_api_source_and_resolves_a_tab_without_a_model() {
+    let (a, _dir) = with_bot();
+    let add_google = || {
+        a.db().execute(
+            "INSERT INTO model_vendors(id,name,engine,base_url,models) VALUES('google','Google','gemini','https://generativelanguage.googleapis.com/v1beta',?1)",
+            [json!([{"id":"gemini-hidden"},{"id":"gemini-chat"}]).to_string()],
+        ).unwrap();
+        a.db()
+            .execute(
+                "INSERT INTO provider_choices(id,hidden) VALUES('google','[\"gemini-hidden\"]')",
+                [],
+            )
+            .unwrap();
+        a.connectors
+            .store
+            .update("vendor:google", |entry| {
+                entry.fields.insert("api_key".into(), "fixture-key".into());
+            })
+            .unwrap();
+    };
+    add_google();
+    let patch = |body| bot_config::patch(State(a.clone()), Path("b".into()), Json(body));
+    let _ = patch(json!({"provider":"gemini","vendor":"google","model":"gemini-chat"}))
+        .await
+        .unwrap();
+    let (running, failed) = worker_launch_events(&a, "", "selected").await;
+    assert_eq!(running["vendor"], "google");
+    assert!(
+        failed
+            .to_string()
+            .contains("Engines never start in unit tests"),
+        "{failed}"
+    );
+    let _ = providers::delete_vendor(State(a.clone()), Path("google".into()))
+        .await
+        .unwrap();
+    assert!(providers::launch_vendor(&a, "google").await.is_err());
+    let (running, failed) = worker_launch_events(&a, "", "removed").await;
+    assert_eq!(running["vendor"], "google");
+    assert_eq!(failed["message"], providers::GEMINI_SOURCE_REQUIRED);
+    add_google();
+    let (running, failed) = worker_launch_events(&a, "", "reconnected").await;
+    assert_eq!(running["vendor"], "google");
+    assert_eq!(running["model"], "gemini-chat");
+    assert!(
+        failed
+            .to_string()
+            .contains("Engines never start in unit tests"),
+        "{failed}"
+    );
+    let _ = bot_workbench::pick_thread_model(
+        State(a.clone()),
+        Path(("b".into(), "tab".into())),
+        Json(json!({"model":null})),
+    )
+    .await
+    .unwrap();
+    let (running, _) = worker_launch_events(&a, "tab", "default").await;
+    assert_eq!(running["vendor"], "google");
+    assert_eq!(running["model"], "gemini-chat");
+}
+
+#[tokio::test]
+async fn gemini_is_not_a_standalone_cli() {
+    let (mut a, dir) = with_bot();
+    a.workspace_root = Arc::new(dir.path().join("bot-workspaces"));
+    let patch = |body| bot_config::patch(State(a.clone()), Path("b".into()), Json(body));
+    assert_eq!(
+        patch(json!({"provider":"gemini"})).await.unwrap_err().1,
+        providers::GEMINI_SOURCE_REQUIRED
+    );
+    assert!(patch(json!({"backups":["gemini"]})).await.is_err());
+    let new_bot = serde_json::from_value(json!({"name":"Test","provider":"gemini"})).unwrap();
+    assert_eq!(
+        bot_config::create(a.clone(), new_bot).await.unwrap_err().1,
+        providers::GEMINI_SOURCE_REQUIRED
+    );
+    a.db()
+        .execute(
+            "INSERT OR REPLACE INTO app_settings(key,value) VALUES('default_provider','gemini')",
+            [],
+        )
+        .unwrap();
+    let inherited = serde_json::from_value(json!({"name":"Inherit"})).unwrap();
+    let Json(created) = bot_config::create(a, inherited).await.unwrap();
+    assert_eq!(created["provider"], "codex");
+}
+
+#[cfg(unix)]
 // Exercise the worker's model and engine selection. The runner never starts a real CLI in tests.
 async fn worker_launch_events(a: &App, thread: &str, request: &str) -> (Value, Value) {
     let id = {

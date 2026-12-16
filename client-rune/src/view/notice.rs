@@ -216,6 +216,27 @@ pub(super) fn recovery_button(
             },
         ));
     }
+    if mentions(
+        message,
+        &[crate::composition::models::GEMINI_SOURCE_REQUIRED],
+    ) && s.selected.as_deref() == Some(id)
+        && !bot["team"].is_object()
+        && bot["can_change_provider"] != false
+        && super::panels::extras::model_target(s, Some(id)).is_some()
+    {
+        let id = id.to_owned();
+        return Some(super::button_off(
+            format!("choose-model-error-{task}"),
+            tr("选择模型"),
+            k,
+            disabled,
+            move |s| {
+                if s.selected.as_deref() == Some(&id) {
+                    super::panels::extras::open_model_picker(s, &id);
+                }
+            },
+        ));
+    }
     if !manages_providers(s)
         || !super::bot_details::has_side_settings(bot)
         || !provider_setup_error(message)
@@ -417,6 +438,32 @@ mod tests {
 
     fn failed_turn(s: &State, _: &mut rune::Cx<State>) -> El {
         super::super::timeline::message_row(s, 0, &crate::theme::kit(false), 640.0)
+    }
+
+    #[test]
+    fn gemini_recovery_opens_the_model_picker_and_never_replays_a_turn() {
+        let state = State {
+            ready: true,
+            selected: Some("helper".into()),
+            bots: vec![json!({"id":"helper","provider":"gemini"})],
+            composer: TextEdit::new("unsent draft"),
+            messages: vec![json!({
+                "role":"assistant","task_id":"job","failed":true,
+                "run":{"provider":"gemini"},
+                "text":tr(crate::composition::models::GEMINI_SOURCE_REQUIRED)
+            })],
+            ..Default::default()
+        };
+        let mut rt = Runtime::new(state, failed_turn, (640.0, 400.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        let (x, y) = rt.find("choose-model-error-job").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.panel.as_deref(), Some("composer-model"));
+        assert_eq!(rt.state.model_menu.target.as_deref(), Some("helper"));
+        assert_eq!(rt.state.composer.text, "unsent draft");
+        assert!(rt.state.actions.iter().all(|action| !action.is_mutation()));
     }
 
     #[test]

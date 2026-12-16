@@ -381,6 +381,17 @@ fn catalogue(s: &State, bot: &Value, data: &Value) -> Vec<Value> {
     }
 }
 
+fn missing_gemini_source(bot: &Value, data: &Value) -> bool {
+    data["company"] != true
+        && bot["provider"] == "gemini"
+        && (!bot["vendor"].is_string()
+            || data["vendors"].as_array().is_some_and(|vendors| {
+                !vendors
+                    .iter()
+                    .any(|v| v["id"] == bot["vendor"] && models::vendor_has_credentials(v))
+            }))
+}
+
 fn missing_node_model(bot: &Value, data: &Value, groups: &[Value]) -> bool {
     bot["computer"].is_string()
         && data["providers"].is_array()
@@ -561,11 +572,11 @@ pub(in crate::view) fn model_chips(s: &State, k: &Kit, narrow: bool) -> El {
                     .any(|cli| cli["id"] == provider && cli["installed"] == false)
             });
         let company = &bot["shown_company_model"];
-        let unavailable = (data["isolated_primary"] == true && s.node_model_unavailable(id))
-            || company["available"] == false
+        let source_unavailable = company["available"] == false
             || s.node_model_unavailable(id)
-            || missing_node_model(bot, data, &groups)
-            || current["unavailable"] == true;
+            || missing_gemini_source(bot, data)
+            || missing_node_model(bot, data, &groups);
+        let unavailable = source_unavailable || current["unavailable"] == true;
         let mut caption = if data["isolated_primary"] == true && s.node_model_unavailable(id) {
             let name = if name.is_empty() || name == tr("默认") {
                 tr("默认模型")
@@ -573,10 +584,7 @@ pub(in crate::view) fn model_chips(s: &State, k: &Kit, narrow: bool) -> El {
                 name.to_owned()
             };
             genmubot_client_core::i18n::t("{0}（不可用）", &[&name])
-        } else if company["available"] == false
-            || s.node_model_unavailable(id)
-            || missing_node_model(bot, data, &groups)
-        {
+        } else if source_unavailable {
             tr("模型已不可用")
         } else if missing {
             tr("未安装")
@@ -659,17 +667,21 @@ pub(in crate::view) fn model_chips(s: &State, k: &Kit, narrow: bool) -> El {
         });
         let id = id.to_owned();
         chips = chips.child(chip.on_press(move |s: &mut State| {
-            s.edits.remove(MODEL_SEARCH);
-            s.model_menu = ModelMenuState {
-                target: Some(id.clone()),
-                ..Default::default()
-            };
-            super::super::open_panel(s, "composer-model", None);
-            let path = s.providers_path(Some(&id));
-            s.read_chat_models(path, true);
+            open_model_picker(s, &id);
         }));
     }
     chips
+}
+
+pub(in crate::view) fn open_model_picker(s: &mut State, id: &str) {
+    s.edits.remove(MODEL_SEARCH);
+    s.model_menu = ModelMenuState {
+        target: Some(id.to_owned()),
+        ..Default::default()
+    };
+    super::super::open_panel(s, "composer-model", None);
+    let path = s.providers_path(Some(id));
+    s.read_chat_models(path, true);
 }
 
 fn write_model(s: &mut State, id: &str, body: &Value) {
@@ -1063,7 +1075,10 @@ pub(in crate::view) fn model_menu(s: &State, k: &Kit, height: f32) -> Menu {
     let chosen = &bot["shown_company_model"];
     let status = s.model_change_status(id);
     let in_tab = !company && tab_of(s, &bot).is_some();
-    let recover = in_tab && s.node_model_unavailable(id);
+    // Older Bots can retain the native Gemini engine without its API source.
+    // A tab-only model patch cannot restore the missing vendor.
+    let missing_gemini = missing_gemini_source(&bot, data);
+    let recover = in_tab && (s.node_model_unavailable(id) || missing_gemini);
     let blocked = stale
         || !s.ready
         || s.computer_move_pending(id)
@@ -1183,6 +1198,7 @@ pub(in crate::view) fn model_menu(s: &State, k: &Kit, height: f32) -> Menu {
     }
     if !(stale || company && groups.is_empty())
         && (recover
+            || missing_gemini
             || current["unavailable"] == true
             || chosen["available"] == false
             || missing_node_model(&bot, data, &groups))

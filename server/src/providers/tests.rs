@@ -3,6 +3,12 @@ use std::collections::BTreeSet;
 use tokio::io::AsyncReadExt;
 /// Answers one request with `body` and hands back what it was sent.
 async fn vendor_stub(body: &'static str) -> (String, tokio::task::JoinHandle<String>) {
+    vendor_reply(200, body).await
+}
+async fn vendor_reply(
+    status: u16,
+    body: &'static str,
+) -> (String, tokio::task::JoinHandle<String>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     let served = tokio::spawn(async move {
@@ -10,7 +16,7 @@ async fn vendor_stub(body: &'static str) -> (String, tokio::task::JoinHandle<Str
         let mut seen = vec![0; 4096];
         let n = stream.read(&mut seen).await.unwrap();
         let reply = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            "HTTP/1.1 {status} Reply\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
             body.len()
         );
         stream.write_all(reply.as_bytes()).await.unwrap();
@@ -647,14 +653,65 @@ fn a_saved_vendor_filter_cannot_give_an_unrelated_model_a_slider() {
     }
 }
 
+#[tokio::test]
+async fn google_discovers_generate_content_models_with_the_native_key_header() {
+    let (url, served) = vendor_stub(r#"{"models":[
+        {"name":"models/gemini-chat","displayName":"Gemini Chat","supportedGenerationMethods":["generateContent","countTokens"]},
+        {"name":"models/gemini-other","supportedGenerationMethods":["countTokens"]},
+        {"name":"models/gemini-speech-tts","supportedGenerationMethods":["generateContent"]},
+        {"name":"models/gemini-unsafe/path","supportedGenerationMethods":["generateContent"]}
+    ]}"#).await;
+    let preset = PRESETS.iter().find(|p| p.id == GOOGLE).unwrap();
+    let path = preset.regions[0]
+        .1
+        .strip_prefix(preset.regions[0].0)
+        .unwrap();
+    let models = probe_google(&format!("{url}{path}"), "fixture-key")
+        .await
+        .unwrap();
+    let request = served.await.unwrap().to_ascii_lowercase();
+    assert!(request.starts_with("get /models?pagesize=1000 http/"));
+    assert!(request.contains("x-goog-api-key: fixture-key"));
+    assert_eq!(request.matches("fixture-key").count(), 1);
+    assert_eq!(
+        models,
+        vec![json!({"id":"gemini-chat","name":"Gemini Chat","efforts":null})]
+    );
+}
+
+#[tokio::test]
+async fn google_distinguishes_key_rejection_from_other_http_errors() {
+    for (status, body, rejected) in [
+        (
+            400,
+            r#"{"error":{"details":[{"reason":"API_KEY_INVALID"}]}}"#,
+            true,
+        ),
+        (
+            400,
+            r#"{"error":{"message":"API_KEY_INVALID quoted_secret","status":"INVALID_ARGUMENT"}}"#,
+            false,
+        ),
+        (401, "unauthorized", true),
+        (403, r#"{"error":{"status":"PERMISSION_DENIED"}}"#, false),
+        (429, r#"{"error":{"status":"RESOURCE_EXHAUSTED"}}"#, false),
+    ] {
+        let (url, served) = vendor_reply(status, body).await;
+        let reason = probe_google(&url, "fixture-key").await.unwrap_err();
+        served.await.unwrap();
+        assert_eq!(reason == KEY_REJECTED, rejected, "{status}");
+        assert!(rejected || reason == format!("这个地址返回了 {status}"));
+    }
+}
+
 #[test]
 fn google_and_vertex_use_native_gemini_engine_and_clean_model_ids() {
-    let list = json!({"data":[
-        {"id":"models/gemini-2.5-pro"},
-        {"id":"google/gemini-2.5-flash"},
-        {"id":"models/gemini-embedding-001"},
-        {"id":"models/imagen-4.0-generate-001"},
-        {"id":"models/gemma-3-27b-it"}
+    let list = json!({"models":[
+        {"name":"models/gemini-2.5-pro","supportedGenerationMethods":["generateContent"]},
+        {"name":"google/gemini-2.5-flash","supportedGenerationMethods":["generateContent"]},
+        {"name":"models/gemini-embedding-001","supportedGenerationMethods":["embedContent"]},
+        {"name":"models/imagen-4.0-generate-001","supportedGenerationMethods":["generateContent"]},
+        {"name":"models/gemma-3-27b-it","supportedGenerationMethods":["generateContent"]}
     ]});
     assert_eq!(
         google_models(list),

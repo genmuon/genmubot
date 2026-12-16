@@ -1412,6 +1412,25 @@ pub fn scrub_text(raw: &str, api_key: &str) -> String {
     scrub_text_with_secrets(raw, api_key, &extra)
 }
 
+// A 429 alone does not distinguish a spend cap from a burst. Pass only a
+// known category to the client, without the project or account details.
+fn limit_reason(body: &str) -> Option<&'static str> {
+    let parsed = serde_json::from_str::<Value>(body).ok()?;
+    let error = &parsed["error"];
+    ["code", "type"]
+        .into_iter()
+        .find_map(|field| match error[field].as_str()? {
+            "insufficient_quota"
+            | "credit_balance_exhausted"
+            | "organization_spend_limit_exceeded"
+            | "project_spend_limit_exceeded"
+            | "api_key_spend_limit_exceeded"
+            | "organization_usage_limit_exceeded" => Some("insufficient_quota"),
+            "rate_limit_exceeded" | "rate_limit_error" => Some("rate_limit_exceeded"),
+            _ => None,
+        })
+}
+
 fn extract_error_message(body: &str, api_key: &str) -> String {
     let parsed = serde_json::from_str::<Value>(body).ok();
     let msg = parsed
@@ -2635,6 +2654,11 @@ async fn send_sse<Compat, Meta>(
             if retries < 3 && fallback(compat, meta, &text) {
                 retries += 1;
                 continue;
+            }
+        }
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            if let Some(reason) = limit_reason(&text) {
+                return Err(CallError::Other(format!("API Error: 429 {reason}")));
             }
         }
         let detail = extract_error_message(&text, api_key);

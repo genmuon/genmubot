@@ -141,8 +141,11 @@ pub fn check_launch_mode(
     Ok(())
 }
 
+pub(crate) fn known_cli(provider: &str) -> bool {
+    ENGINES.iter().any(|(id, _, _)| *id == provider)
+}
 pub fn known(provider: &str) -> bool {
-    provider == "gemini" || ENGINES.iter().any(|(id, _, _)| *id == provider)
+    provider == "gemini" || known_cli(provider)
 }
 /// Only Codex and Claude wall off the owner's data; the rest have just their own sandbox.
 pub fn walled(provider: &str) -> bool {
@@ -1008,7 +1011,7 @@ fn cli_model_args(
     }
     let Some(vendor) = launch.vendor else {
         if provider == "gemini" {
-            return Err("A Gemini run requires a configured Google or Vertex AI vendor".into());
+            return Err(crate::providers::GEMINI_SOURCE_REQUIRED.into());
         }
         return Ok(None);
     };
@@ -1903,7 +1906,7 @@ pub async fn run(
         if provider == "gemini" {
             let vendor = launch
                 .vendor
-                .ok_or("A Gemini run requires a configured Google or Vertex AI vendor")?;
+                .ok_or(crate::providers::GEMINI_SOURCE_REQUIRED)?;
             let lease_cfg = launch
                 .lease
                 .map(crate::tool_proxy::ProxyConfig::from_lease)

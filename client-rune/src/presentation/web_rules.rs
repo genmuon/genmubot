@@ -491,8 +491,36 @@ fn failed(entry: &Value) -> bool {
             .is_some_and(|frame| has_error(&frame) || frame["type"] == "error")
 }
 
+const LIMIT_UNKNOWN: &str = "模型的额度用完了或请求太频繁，过一会儿再试";
+const SPEND_LIMIT: &str = "当前 API 项目的额度或消费已达上限，请检查用量和账单";
+const RATE_LIMIT: &str = "请求太频繁，请稍后重试";
+
 /// `vendor`: the run went through a model vendor (an API key, often a relay), not the CLI's sign-in.
 fn plain_cause(text: &str, vendor: bool, http_status: Option<u16>) -> String {
+    // Saved failures from clients that could persist a Gemini choice without a vendor.
+    if http_status.is_none()
+        && text == "A Gemini run requires a configured Google or Vertex AI vendor"
+    {
+        return t(crate::composition::models::GEMINI_SOURCE_REQUIRED, &[]);
+    }
+    // Only exact bridge categories refine the status. Never echo an upstream body.
+    if vendor {
+        match (http_status, text.trim()) {
+            (
+                Some(400 | 403),
+                "API Error: 400 invalid_api_key" | "API Error: 403 invalid_api_key",
+            ) => {
+                return t(
+                    "模型供应商拒绝了这次请求，到设置的模型供应商页检查 API Key 和模型",
+                    &[],
+                );
+            }
+            (Some(400), _) => return t("模型供应商无法处理这次请求，请检查所选模型和参数", &[]),
+            (Some(429), "API Error: 429 insufficient_quota") => return t(SPEND_LIMIT, &[]),
+            (Some(429), "API Error: 429 rate_limit_exceeded") => return t(RATE_LIMIT, &[]),
+            _ => {}
+        }
+    }
     // An explicit status takes precedence over phrases quoted in the provider's body.
     let text = if http_status.is_some() { "" } else { text };
     let lower = text.to_lowercase();
@@ -536,7 +564,7 @@ fn plain_cause(text: &str, vendor: bool, http_status: Option<u16>) -> String {
         || standalone_429
         || any(&["usage limit", "quota", "too many requests"])
     {
-        "模型的额度用完了或请求太频繁，过一会儿再试"
+        LIMIT_UNKNOWN
     } else if matches!(http_status, Some(500..=599))
         || any(&[
             "server_error",
@@ -755,6 +783,13 @@ pub fn ending(records: &[&Value]) -> Option<Ending> {
             .rev()
             .find_map(http_status_from_prefix)
             .filter(|&code| vendor || matches!(code, 401 | 403));
+    }
+    // The runner also emits its generic limit marker for failover. Prefer the API detail.
+    if http_status == Some(429)
+        && (reasons.contains(&t(SPEND_LIMIT, &[])) || reasons.contains(&t(RATE_LIMIT, &[])))
+    {
+        let generic = t(LIMIT_UNKNOWN, &[]);
+        reasons.retain(|reason| reason != &generic);
     }
     // A CLI may emit a generic authentication_failed before the actual denial.
     if !vendor && http_status == Some(403) {

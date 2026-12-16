@@ -159,8 +159,8 @@ pub(super) const PRESETS: &[Preset] = &[
         engine: "gemini",
         keys_page: "https://aistudio.google.com/apikey",
         regions: &[(
-            "https://generativelanguage.googleapis.com/v1beta",
-            "https://generativelanguage.googleapis.com/v1beta/openai/models",
+            crate::gemini_bridge::DEFAULT_GOOGLE_BASE_URL,
+            "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000",
         )],
         efforts: &[],
     },
@@ -1244,21 +1244,54 @@ fn opencode_console_models(body: Value) -> Vec<Value> {
         .collect()
 }
 
-/// Gemini models from Google's OpenAI-style list, stored as clean `gemini-*` IDs.
+/// Use the same API family and authentication as the native Gemini bridge.
+pub(super) async fn probe_google(url: &str, key: &str) -> Result<Vec<Value>, String> {
+    let response = vendor_client()
+        .get(url)
+        .timeout(Duration::from_secs(10))
+        .header("x-goog-api-key", key)
+        .send()
+        .await
+        .map_err(|_| "连不上这个地址")?;
+    let status = response.status().as_u16();
+    if status == 401 {
+        return Err(KEY_REJECTED.into());
+    }
+    if !response.status().is_success() {
+        if matches!(status, 400 | 403)
+            && response
+                .json::<Value>()
+                .await
+                .is_ok_and(|body| crate::gemini_bridge::invalid_api_key(&body["error"]))
+        {
+            return Err(KEY_REJECTED.into());
+        }
+        return Err(format!("这个地址返回了 {status}"));
+    }
+    let body = response
+        .json::<Value>()
+        .await
+        .map_err(|_| "这个地址返回的不是模型列表")?;
+    Ok(google_models(body))
+}
+
 pub(super) fn google_models(body: Value) -> Vec<Value> {
-    body["data"]
+    body["models"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|row| {
-            let id = row["id"].as_str()?;
-            let id = crate::gemini_bridge::normalize_model_id(id);
-            if !id.starts_with("gemini-") {
+            let id = crate::gemini_bridge::normalize_model_id(row["name"].as_str()?);
+            if !id.starts_with("gemini-")
+                || !crate::gemini_bridge::valid_model_id(&id)
+                || !row["supportedGenerationMethods"]
+                    .as_array()?
+                    .iter()
+                    .any(|m| m == "generateContent")
+            {
                 return None;
             }
-            let mut model = row.clone();
-            model["id"] = json!(id);
-            listed_model(&model)
+            listed_model(&json!({"id":id, "name":row["displayName"]}))
         })
         .take(MAX_VENDOR_MODELS)
         .collect()
@@ -1401,14 +1434,7 @@ pub(super) async fn find_region(
         let models = if preset.id == OPENCODE_CONSOLE {
             model_list(list, key).await.map(opencode_console_models)
         } else if preset.id == GOOGLE {
-            // Google answers a bad key with 400, not 401.
-            model_list(list, key)
-                .await
-                .map(google_models)
-                .map_err(|error| match error.ends_with(" 400") {
-                    true => KEY_REJECTED.into(),
-                    false => error,
-                })
+            probe_google(list, key).await
         } else if preset.id == VERTEX {
             probe_vertex(base, list, key).await
         } else {
@@ -1707,33 +1733,34 @@ async fn save_vendor_in(
     add_choices(&mut row, choices_for(&c, id)?.as_ref());
     Ok(Json(row))
 }
-/// Bots on a vendor that is gone go back to their CLI's own default.
+/// Invalidate affected launches and fall back to a standalone CLI only where one exists.
 fn leave_vendor(c: &Connection, id: &str, computer: Option<&str>) -> rusqlite::Result<()> {
-    if c.table_exists(Some("main"), "bot_computers")? {
-        c.execute(
+    let scope = if c.table_exists(Some("main"), "bot_computers")? {
+        "(SELECT computer FROM bot_computers WHERE bot_id=bot_metadata.bot_id) IS ?2"
+    } else {
+        "?2 IS NULL"
+    };
+    c.execute(
+        &format!(
             "INSERT INTO bot_execution_versions SELECT bot_id,1 FROM bot_metadata
-             WHERE vendor=?1 AND (SELECT computer FROM bot_computers WHERE bot_id=bot_metadata.bot_id) IS ?2
-             ON CONFLICT(bot_id) DO UPDATE SET generation=generation+1",
-            params![id, computer],
-        )?;
-        c.execute(
-            "UPDATE bot_metadata SET vendor=NULL,model=NULL,effort=NULL,speed=NULL
-             WHERE vendor=?1 AND (SELECT computer FROM bot_computers WHERE bot_id=bot_metadata.bot_id) IS ?2",
-            params![id, computer],
-        )?;
-    } else if computer.is_none() {
-        c.execute(
-            "INSERT INTO bot_execution_versions SELECT bot_id,1 FROM bot_metadata
-             WHERE vendor=?1
-             ON CONFLICT(bot_id) DO UPDATE SET generation=generation+1",
-            params![id],
-        )?;
-        c.execute(
-            "UPDATE bot_metadata SET vendor=NULL,model=NULL,effort=NULL,speed=NULL
-             WHERE vendor=?1",
-            params![id],
-        )?;
+             WHERE vendor=?1 AND {scope}
+             ON CONFLICT(bot_id) DO UPDATE SET generation=generation+1"
+        ),
+        params![id, computer],
+    )?;
+    // Removing a local Gemini preset revokes the key immediately. There is no
+    // standalone CLI to switch to. Keep the source so reconnecting the same
+    // preset can resume its Bots without ever picking a different account.
+    if computer.is_none() && matches!(id, GOOGLE | VERTEX) && !vendor_exists(c, id)? {
+        return Ok(());
     }
+    c.execute(
+        &format!(
+            "UPDATE bot_metadata SET vendor=NULL,model=NULL,effort=NULL,speed=NULL
+             WHERE vendor=?1 AND {scope}"
+        ),
+        params![id, computer],
+    )?;
     Ok(())
 }
 

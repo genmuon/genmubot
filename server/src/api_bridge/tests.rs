@@ -1521,6 +1521,8 @@ async fn sse_retries_only_non_context_400s_and_scrubs_final_errors() {
             "/busy",
             post(|| async { (StatusCode::TOO_MANY_REQUESTS, "busy") }),
         )
+        .route("/cap", post(|| async { (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error":{"code":"project_spend_limit_exceeded","message":"private project name"}}))) }))
+        .route("/burst", post(|| async { (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error":{"type":"rate_limit_error","message":"private project name"}}))) }))
         .route("/plain", post(|| async { "plain test-token" }));
     let (url, server) = spawn_mock_server(app).await;
     let client = crate::http_client::no_proxy_no_redirect();
@@ -1528,6 +1530,8 @@ async fn sse_retries_only_non_context_400s_and_scrubs_final_errors() {
         ("unsupported", 3, "API Error: 400 unsupported [REDACTED]"),
         ("long", 0, "API Error: 400 prompt is too long"),
         ("busy", 0, "API Error: 429 busy"),
+        ("cap", 0, "API Error: 429 insufficient_quota"),
+        ("burst", 0, "API Error: 429 rate_limit_exceeded"),
         (
             "plain",
             0,

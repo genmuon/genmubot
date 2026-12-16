@@ -1828,7 +1828,7 @@ fn backup_run(
                 if primary_vendor.is_none() && entry == provider {
                     return None;
                 }
-                if !runner::known(&entry)
+                if !runner::known_cli(&entry)
                     || (computer.is_none()
                         && (!runner::enabled(&entry) || !runner::cli_installed(a, &entry)))
                 {
@@ -2613,6 +2613,9 @@ fn claim_and_plan_turn(
                 }
                 // Machine subscriptions and remote API vendors choose defaults on the node.
                 (Some(_), _) => None,
+                (None, Some(vendor)) if meta.provider == "gemini" => {
+                    providers::initial_vendor_model(&c, vendor)
+                }
                 (None, vendor) => {
                     providers::preferred(&c, vendor.as_deref().unwrap_or(&meta.provider))
                 }
@@ -2897,7 +2900,11 @@ async fn prepare_turn_launch(
         // The desktop's own CLI says whether it has the model.
         Ok(())
     } else {
-        let checked = providers::validate_choice(a, provider, &claimed.choice).await;
+        let checked = if provider == "gemini" && claimed.choice.model.is_none() {
+            Err(providers::GEMINI_SOURCE_REQUIRED.into())
+        } else {
+            providers::validate_choice(a, provider, &claimed.choice).await
+        };
         if checked.is_ok() {
             providers::fit_choice(a, &a.read_db(), provider, &mut claimed.choice);
         }
