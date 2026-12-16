@@ -272,7 +272,10 @@ mod tests {
             );
             assert_eq!(task(&c, "old").unwrap()["provider"], "codex");
             assert_eq!(
-                native_session(&c, "old").unwrap().as_deref(),
+                native_session(&c, "old")
+                    .unwrap()
+                    .map(|(id, _)| id)
+                    .as_deref(),
                 Some("codex-original")
             );
             c.execute("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('new','b','prompt','stopped','new')",[]).unwrap();
@@ -297,9 +300,30 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                native_session(&c, "new").unwrap().as_deref(),
+                native_session(&c, "new")
+                    .unwrap()
+                    .map(|(id, _)| id)
+                    .as_deref(),
                 Some("claude-session")
             );
+            // A second attempt may have ended before it could save any session.
+            // Never resume a previous provider's session in that case.
+            event(
+                &c,
+                "new",
+                "output",
+                json!({"type":"user","checkpoint_saved":true}),
+            )
+            .unwrap();
+            event(
+                &c,
+                "new",
+                "fallback",
+                json!({"to":"claude","vendor":"other"}),
+            )
+            .unwrap();
+            assert!(native_session(&c, "new").unwrap().is_none());
+            assert_eq!(crate::last_batch_saved(&c, "new").unwrap(), None);
             assert!(c
                 .execute(
                     "UPDATE task_context SET provider='cursor' WHERE task_id='old'",

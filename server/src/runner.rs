@@ -82,34 +82,95 @@ pub(crate) fn runs_on_windows(provider: &str) -> bool {
     )
 }
 
-/// Personal subscriptions always use the official CLI. API vendors can fall back to
-/// direct HTTP when their CLI is absent. Local runtimes always use direct HTTP.
-pub fn should_use_native_api_bridge_for_vendor(
-    provider: &str,
-    vendor_id: Option<&str>,
-    cli_installed: bool,
-) -> bool {
-    let Some(id) = vendor_id else {
-        return false;
-    };
-    if crate::providers::is_local_vendor(id) {
-        return true;
-    }
-    if cli_installed {
-        return false;
-    }
-    matches!(provider, "claude" | "codex")
-        || (provider == "opencode" && id == crate::providers::OPENCODE_CONSOLE)
+use crate::api_bridge::Protocol;
+
+/// A launch has one transport. Only an API base supporting both transports
+/// needs a binary probe; a subscription never silently becomes a paid API call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    Cli,
+    Api(Protocol),
+    Gemini,
 }
 
-/// A complete endpoint names the wire protocol. Installing a CLI must not
-/// turn Chat Completions into Responses or add a second Messages auth header.
-pub(crate) fn use_api_bridge(provider: &str, vendor: Option<&Vendor>, cli_installed: bool) -> bool {
-    let Some(vendor) = vendor else { return false };
-    let base = vendor.base_url.trim_end_matches('/');
-    (provider == "codex" && base.ends_with("/chat/completions"))
-        || (provider == "claude" && (base.ends_with("/v1/messages") || base.ends_with("/v1")))
-        || should_use_native_api_bridge_for_vendor(provider, Some(&vendor.id), cli_installed)
+impl Route {
+    /// The launch host owns checkpoint files. The server owns only the visible chat.
+    pub fn can_resume(self, launch: &Launch<'_>, api_session: bool) -> bool {
+        let Some(id) = launch.resume_id else {
+            return true;
+        };
+        if !valid_session_id(id) {
+            return false;
+        }
+        let sessions = match self {
+            Self::Cli => return !api_session,
+            Self::Api(_) if !api_session => return false,
+            // The sandbox mounts its own persistent directories on launch.
+            Self::Api(_) | Self::Gemini if launch.run.is_some() => return true,
+            Self::Api(_) => api_sessions_dir,
+            Self::Gemini => gemini_sessions_dir,
+        };
+        sessions(launch.data, launch.bot_id, Path::new(launch.project))
+            .join(format!("{id}.json"))
+            .is_file()
+    }
+}
+
+fn route(provider: &str, vendor: Option<(&str, &str)>, installed: impl FnOnce() -> bool) -> Route {
+    if provider == "gemini" {
+        return Route::Gemini;
+    }
+    let Some((id, base)) = vendor else {
+        return Route::Cli;
+    };
+    if crate::providers::is_local_vendor(id) {
+        return Route::Api(Protocol::OpenAi);
+    }
+    let base = base.trim_end_matches('/');
+    let (protocol, explicit) = match provider {
+        "claude" => (
+            Protocol::Anthropic,
+            base.ends_with("/v1/messages") || base.ends_with("/v1"),
+        ),
+        "codex" if base.ends_with("/responses") => (Protocol::Responses, false),
+        "codex" => (Protocol::OpenAi, base.ends_with("/chat/completions")),
+        "opencode" if id == crate::providers::OPENCODE_CONSOLE => (Protocol::OpenAi, false),
+        _ => return Route::Cli,
+    };
+    if explicit || !installed() {
+        Route::Api(protocol)
+    } else {
+        Route::Cli
+    }
+}
+
+fn local_route(
+    app: &crate::App,
+    provider: &str,
+    vendor: Option<&Vendor>,
+    team_opencode: bool,
+) -> Result<Route, String> {
+    let team_binary = team_opencode && app.hooks.execution().team_opencode(app).is_some();
+    let route = route(
+        provider,
+        vendor.map(|v| (v.id.as_str(), v.base_url.as_str())),
+        || {
+            if team_opencode {
+                team_binary
+            } else {
+                cli_installed(app, provider)
+            }
+        },
+    );
+    if route == Route::Cli {
+        if team_opencode && !team_binary {
+            return Err("请先由管理员在主服务器安装 OpenCode。".into());
+        }
+        if app.cli.upgrading(provider) {
+            return Err("CLI 正在升级，请稍后重新发送消息。".into());
+        }
+    }
+    Ok(route)
 }
 
 pub fn project_tools_unavailable(provider: &str, managed: bool) -> bool {
@@ -756,11 +817,10 @@ pub fn clear_local_vault_runs(data: &Path) -> std::io::Result<()> {
 /// Parameters for opting a local Codex turn into the in-process warm `codex app-server` pool.
 #[allow(dead_code)]
 pub struct WarmTurn<'a> {
-    pub pool: &'a std::sync::Arc<warm_pool::WarmPool>,
     pub bot_id: &'a str,
-    pub thread_id: &'a str,
-    pub tools: Value,
-    pub execute: crate::tool_proxy::Executor,
+    pub task: &'a str,
+    pub tools: &'a Value,
+    pub execute: &'a crate::tool_proxy::Executor,
 }
 
 /// Hard-bypass gate: only local Unix non-sandboxed, non-direct, keyless, non-review Codex turns
@@ -791,35 +851,46 @@ impl Drop for KeepAwake {
     }
 }
 
-/// Execute a Codex turn using `warm.pool` when eligible; hard-bypasses directly to cold [`run`]
-/// on Windows, Docker/team sandboxes, direct Codex (`traded_codex` / `ScopedDesktopProfile::Machine`),
-/// turns with `vault_keys`, PR reviews, non-Codex providers, or when `warm` is `None`.
-#[allow(dead_code)]
-pub async fn run_warm_codex(
+impl Launch<'_> {
+    fn team_opencode(&self) -> bool {
+        cfg!(target_os = "linux")
+            && self.provider == "opencode"
+            && self.lease.is_some()
+            && self.run.is_some()
+            && !self.team_desktop
+            && self.app.hooks.policy().in_team(self.app)
+    }
+
+    pub fn route(&self) -> Result<Route, String> {
+        local_route(self.app, self.provider, self.vendor, self.team_opencode())
+    }
+}
+
+pub async fn run(
     launch: Launch<'_>,
+    stop: watch::Receiver<bool>,
+    tx: mpsc::Sender<(String, Value)>,
+) -> Result<(), String> {
+    let route = launch.route()?;
+    run_local(launch, route, None, stop, tx).await
+}
+
+/// Run on the same launch host that selected this route. Remote orders resolve
+/// the transport there before checking whether a checkpoint can be used.
+pub async fn run_local(
+    launch: Launch<'_>,
+    route: Route,
     warm: Option<WarmTurn<'_>>,
     stop: watch::Receiver<bool>,
     tx: mpsc::Sender<(String, Value)>,
 ) -> Result<(), String> {
-    if use_api_bridge(
-        launch.provider,
-        launch.vendor,
-        crate::readiness::installed(launch.app, "codex"),
-    ) {
-        return run(launch, stop, tx).await;
-    }
-    let Some(warm) = warm.filter(|_| warm_codex_eligible(&launch)) else {
-        return run(launch, stop, tx).await;
-    };
-    #[cfg(not(unix))]
-    {
-        let _ = warm;
-        run(launch, stop, tx).await
-    }
     #[cfg(unix)]
-    {
-        run_warm_codex_unix(launch, warm, stop, tx).await
+    if let Some(warm) = warm.filter(|_| route == Route::Cli && warm_codex_eligible(&launch)) {
+        return run_warm_codex_unix(launch, warm, stop, tx).await;
     }
+    #[cfg(not(unix))]
+    let _ = warm;
+    run_cold(launch, route, stop, tx).await
 }
 
 fn check_scope(launch: &Launch<'_>, read_only_mode: bool) -> Result<(), &'static str> {
@@ -1106,7 +1177,7 @@ async fn run_warm_codex_unix(
         false,
         launch.traded.is_some(),
         true,
-        crate::approvals::permission::in_tools(&warm.tools),
+        crate::approvals::permission::in_tools(warm.tools),
     );
     let mut walls = Walls {
         shared: shared_project(&launch),
@@ -1138,10 +1209,10 @@ async fn run_warm_codex_unix(
         .or_else(crate::service::resolved_path);
     let Some(executable_path) = crate::readiness::executable_on_path("codex", cli_path.as_deref())
     else {
-        return run(launch, stop, tx).await;
+        return run_cold(launch, Route::Cli, stop, tx).await;
     };
     let Some(executable_id) = warm_pool::executable_identity(&executable_path) else {
-        return run(launch, stop, tx).await;
+        return run_cold(launch, Route::Cli, stop, tx).await;
     };
     let configure_env = |command: &mut Command| -> Result<(), &'static str> {
         configure_environment(command, scoped_desktop)?;
@@ -1156,10 +1227,13 @@ async fn run_warm_codex_unix(
     } else {
         "never".to_owned()
     };
+    let thread_id =
+        crate::bot_workbench::thread_of(&launch.app.read_db(), warm.task).unwrap_or_default();
+    let pool = &launch.app.warm_pool;
     let warm_key = warm_pool::WarmKey {
         provider: "codex".into(),
         bot_id: warm.bot_id.to_owned(),
-        thread_id: warm.thread_id.to_owned(),
+        thread_id: thread_id.clone(),
         project: project.clone(),
         executable_id,
         effective_access: launch.access,
@@ -1184,77 +1258,70 @@ async fn run_warm_codex_unix(
         ),
         vendor_hash: launch.vendor.map(warm_pool::hash_vendor),
         walls_hash: warm_pool::hash_walls(&walls, &sandbox, vault_boundary),
-        tools_schema_hash: warm_pool::hash_tools_schema(&warm.tools),
+        tools_schema_hash: warm_pool::hash_tools_schema(warm.tools),
         env_hash,
         team_policy_epoch: warm_pool::team_policy_epoch(team_policy.as_ref()),
     };
     if *stop.borrow() {
         return Err("Stopped before launch".into());
     }
-    let slot = (warm.bot_id.to_owned(), warm.thread_id.to_owned());
-    let mut codex = Some(
-        match warm.pool.checkout(&slot, &warm_key, launch.resume_id) {
-            Some(existing) => existing,
-            None => {
-                let warm_lease =
-                    crate::tool_proxy::WarmToolLease::start(&launch.data.join("leases")).await?;
-                let own = own_program(&launch)?;
-                let (_, mut args) = adapter_with_plan(
+    let slot = (warm.bot_id.to_owned(), thread_id);
+    let mut codex = Some(match pool.checkout(&slot, &warm_key, launch.resume_id) {
+        Some(existing) => existing,
+        None => {
+            let warm_lease =
+                crate::tool_proxy::WarmToolLease::start(&launch.data.join("leases")).await?;
+            let own = own_program(&launch)?;
+            let (_, mut args) =
+                adapter_with_plan("codex", "", launch.resume_id, capped_access, read_only_mode)?;
+            codex_cli_args(&mut args, managed_mcp, false);
+            args.splice(0..0, sandbox);
+            if asks {
+                ask_args("codex", walls.exits, &mut args);
+            }
+            let vendor_key =
+                cli_model_args(&launch, &mut args, Some(warm_lease.lease_path()), false)?;
+            args.splice(0..0, mcp_args("codex", &own, warm_lease.lease_path())?);
+            let (program, boundary) = local_vault::command(
+                vault_boundary,
+                executable_path,
+                Some(vault_root.as_path()),
+                None,
+                None,
+                os_sandbox_writes(
+                    &launch,
                     "codex",
-                    "",
-                    launch.resume_id,
-                    capped_access,
-                    read_only_mode,
-                )?;
-                codex_cli_args(&mut args, managed_mcp, false);
-                args.splice(0..0, sandbox);
-                if asks {
-                    ask_args("codex", walls.exits, &mut args);
-                }
-                let vendor_key =
-                    cli_model_args(&launch, &mut args, Some(warm_lease.lease_path()), false)?;
-                args.splice(0..0, mcp_args("codex", &own, warm_lease.lease_path())?);
-                let (program, boundary) = local_vault::command(
                     vault_boundary,
-                    executable_path,
-                    Some(vault_root.as_path()),
+                    &project,
+                    &walls,
+                    Some(warm_lease.lease_path()),
+                    vendor_key.as_ref(),
                     None,
                     None,
-                    os_sandbox_writes(
-                        &launch,
-                        "codex",
-                        vault_boundary,
-                        &project,
-                        &walls,
-                        Some(warm_lease.lease_path()),
-                        vendor_key.as_ref(),
-                        None,
-                        None,
-                    ),
-                );
-                let mut command = Command::from(
-                    launch
-                        .app
-                        .hooks
-                        .execution()
-                        .run_command(launch.app, program, Some(&project))
-                        .map_err(|error| format!("Cannot prepare this workload: {error}"))?,
-                );
-                command.args(boundary);
-                configure_env(&mut command)?;
+                ),
+            );
+            let mut command = Command::from(
                 launch
                     .app
                     .hooks
-                    .policy()
-                    .with_policy(launch.app, team_policy.as_ref(), || {
-                        crate::codex_bridge::WarmCodex::spawn(
-                            command, &args, &project, warm_lease, vendor_key,
-                        )
-                    })
-                    .ok_or(crate::hooks::TEAM_POLICY_CHANGED)??
-            }
-        },
-    );
+                    .execution()
+                    .run_command(launch.app, program, Some(&project))
+                    .map_err(|error| format!("Cannot prepare this workload: {error}"))?,
+            );
+            command.args(boundary);
+            configure_env(&mut command)?;
+            launch
+                .app
+                .hooks
+                .policy()
+                .with_policy(launch.app, team_policy.as_ref(), || {
+                    crate::codex_bridge::WarmCodex::spawn(
+                        command, &args, &project, warm_lease, vendor_key,
+                    )
+                })
+                .ok_or(crate::hooks::TEAM_POLICY_CHANGED)??
+        }
+    });
     let kind = if launch.team_desktop {
         "desktop"
     } else {
@@ -1315,8 +1382,8 @@ async fn run_warm_codex_unix(
         .unwrap()
         .run_turn(
             &prompt,
-            warm.tools,
-            warm.execute,
+            warm.tools.clone(),
+            warm.execute.clone(),
             &mut stop,
             launch
                 .app
@@ -1352,19 +1419,21 @@ async fn run_warm_codex_unix(
     if reusable && !*stop.borrow() {
         if let Some(mut codex) = codex.take() {
             if codex.is_alive() {
-                warm.pool.checkin(slot, warm_key, codex);
+                pool.checkin(slot, warm_key, codex);
             }
         }
     }
     Ok(())
 }
 
-pub async fn run(
+async fn run_cold(
     mut launch: Launch<'_>,
+    route: Route,
     mut stop: watch::Receiver<bool>,
     tx: mpsc::Sender<(String, Value)>,
 ) -> Result<(), String> {
     let provider = launch.provider;
+    let team_opencode = launch.team_opencode();
     let plan_mode = launch.plan_mode;
     let read_only_mode = launch.plan_mode || launch.compact_mode;
     let scoped_desktop = launch.scoped_desktop_profile;
@@ -1374,27 +1443,7 @@ pub async fn run(
     };
     check_scope(&launch, read_only_mode)?;
     let managed_mcp = managed_mcp(launch.app, launch.team_desktop);
-    let team_sandbox = launch.app.hooks.policy().in_team(launch.app)
-        && launch.run.is_some()
-        && !launch.team_desktop;
-    let team_opencode = cfg!(target_os = "linux")
-        && team_sandbox
-        && provider == "opencode"
-        && launch.lease.is_some();
     let team_policy = checked_policy(&launch, team_opencode)?;
-    let opencode_console_vendor = launch
-        .vendor
-        .is_some_and(|v| v.id == crate::providers::OPENCODE_CONSOLE);
-    let team_opencode_binary = team_opencode
-        && launch
-            .app
-            .hooks
-            .execution()
-            .team_opencode(launch.app)
-            .is_some();
-    if team_opencode && !team_opencode_binary && !opencode_console_vendor {
-        return Err("请先由管理员在主服务器安装 OpenCode。".into());
-    }
     let capped_access = cap_access(&mut launch, team_opencode, read_only_mode)?;
     #[cfg(windows)]
     if provider == "opencode"
@@ -1473,13 +1522,7 @@ pub async fn run(
     }
     // A relay-supplied session ID must never open a personal session in the machine's CLI.
     let resume = launch.resume_id.filter(|_| machine_profile.is_none());
-    let cli_installed = match provider {
-        "claude" | "codex" => crate::readiness::installed(launch.app, provider),
-        "opencode" if team_opencode => team_opencode_binary,
-        "opencode" => crate::readiness::installed(launch.app, "opencode"),
-        _ => false,
-    };
-    let use_api_bridge = use_api_bridge(provider, launch.vendor, cli_installed);
+    let use_api_bridge = matches!(route, Route::Api(_));
     let (binary, mut args) = if use_api_bridge {
         (
             match provider {
@@ -1692,13 +1735,8 @@ pub async fn run(
         } else {
             None
         };
-    let program = if use_api_bridge {
+    let program = if let Route::Api(protocol) = route {
         let vendor = launch.vendor.expect("api bridge requires vendor");
-        let protocol = if provider == "claude" {
-            "anthropic"
-        } else {
-            "openai"
-        };
         let raw_model = launch
             .choice
             .model
@@ -1745,7 +1783,7 @@ pub async fn run(
         args = vec![
             "api-bridge".to_owned(),
             "--protocol".to_owned(),
-            protocol.to_owned(),
+            protocol.as_str().to_owned(),
             "--base-url".to_owned(),
             vendor.base_url.clone(),
             "--model".to_owned(),
@@ -1826,7 +1864,7 @@ pub async fn run(
             ask_args(provider, walls.exits, &mut args);
         }
         vendor_key = cli_model_args(&launch, &mut args, launch.lease, team_opencode)?;
-        if provider == "gemini" && launch.run.is_none() {
+        if route == Route::Gemini && launch.run.is_none() {
             let dir = gemini_sessions_dir(launch.data, launch.bot_id, &project);
             crate::service::private_dir(std::fs::DirBuilder::new().recursive(true))
                 .create(&dir)

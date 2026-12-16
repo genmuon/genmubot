@@ -1548,7 +1548,10 @@ fn assert_saved_session_and_reply(provider: &str, saved: &[Value], session: &str
         crate::event(&c, "t", "output", value.clone()).unwrap();
     }
     assert_eq!(
-        crate::native_session(&c, "t").unwrap().as_deref(),
+        crate::native_session(&c, "t")
+            .unwrap()
+            .map(|(id, _)| id)
+            .as_deref(),
         Some(session)
     );
     assert_eq!(
@@ -2863,14 +2866,6 @@ fn loopback_ports_are_the_apis_local_listeners() {
 
 #[test]
 fn explicit_api_endpoints_keep_their_protocol_with_an_installed_cli() {
-    let mut vendor = Vendor {
-        company: false,
-        id: "custom".into(),
-        name: "Custom".into(),
-        base_url: String::new(),
-        key: "fixture-key".into(),
-        version: 1,
-    };
     for (engine, suffix, direct) in [
         ("codex", "/v1/chat/completions", true),
         ("codex", "/relay/chat/completions/", true),
@@ -2881,19 +2876,72 @@ fn explicit_api_endpoints_keep_their_protocol_with_an_installed_cli() {
         ("claude", "/anthropic", false),
         ("claude", "", false),
     ] {
-        vendor.base_url = format!("https://models.example{suffix}");
+        let url = format!("https://models.example{suffix}");
+        let source = Some(("custom", url.as_str()));
+        let protocol = if engine == "codex" {
+            Protocol::OpenAi
+        } else {
+            Protocol::Anthropic
+        };
+        let actual = route(engine, source, || {
+            assert!(!direct, "an explicit API address must never probe a CLI");
+            true
+        });
         assert_eq!(
-            use_api_bridge(engine, Some(&vendor), true),
-            direct,
+            actual,
+            if direct {
+                Route::Api(protocol)
+            } else {
+                Route::Cli
+            },
             "{engine} {suffix}"
         );
-        assert!(use_api_bridge(engine, Some(&vendor), false));
-        assert!(!use_api_bridge(engine, None, true));
+        let fallback = route(engine, source, || false);
+        let wire = if suffix == "/v1/responses" {
+            "responses"
+        } else {
+            protocol.as_str()
+        };
+        assert!(
+            matches!(fallback, Route::Api(p) if p.as_str() == wire),
+            "{engine} {suffix}: {fallback:?}"
+        );
+        assert_eq!(route(engine, None, || panic!("subscription")), Route::Cli);
     }
 }
 
 #[test]
-fn should_use_native_api_bridge_exhaustive_matrix_never_bypasses_subscriptions() {
+fn upgrading_a_cli_only_blocks_launches_that_will_run_it() {
+    let a = crate::solo_app();
+    a.cli.begin("codex", "upgrading").unwrap();
+    let vendor = Vendor {
+        company: false,
+        id: "custom".into(),
+        name: "Custom".into(),
+        base_url: "https://models.example/v1/chat/completions".to_owned(),
+        key: "fixture-key".into(),
+        version: 1,
+    };
+    assert_eq!(
+        local_route(&a, "codex", Some(&vendor), false).unwrap(),
+        Route::Api(Protocol::OpenAi)
+    );
+    assert!(local_route(&a, "codex", None, false)
+        .unwrap_err()
+        .contains("升级"));
+    assert_eq!(local_route(&a, "claude", None, false).unwrap(), Route::Cli);
+    for id in ["google", "vertex"] {
+        assert_eq!(
+            route("gemini", Some((id, "")), || panic!(
+                "Gemini has no CLI dependency"
+            )),
+            Route::Gemini
+        );
+    }
+}
+
+#[test]
+fn subscription_and_vendor_routes_are_distinct_even_on_a_new_device() {
     let providers = [
         "claude",
         "codex",
@@ -2906,10 +2954,11 @@ fn should_use_native_api_bridge_exhaustive_matrix_never_bypasses_subscriptions()
     for provider in providers {
         for has_vendor in [false, true] {
             for cli_installed in [false, true] {
-                let got = should_use_native_api_bridge_for_vendor(
-                    provider,
-                    has_vendor.then_some("custom"),
-                    cli_installed,
+                let got = matches!(
+                    route(provider, has_vendor.then_some(("custom", "")), || {
+                        cli_installed
+                    }),
+                    Route::Api(_)
                 );
                 let expected =
                     has_vendor && matches!(provider, "claude" | "codex") && !cli_installed;
@@ -2990,7 +3039,10 @@ fn opencode_console_falls_back_to_api_bridge_when_opencode_binary_is_absent() {
             Some("google"),
         ] {
             for cli_installed in [false, true] {
-                let got = should_use_native_api_bridge_for_vendor(provider, vendor, cli_installed);
+                let got = matches!(
+                    route(provider, vendor.map(|id| (id, "")), || cli_installed),
+                    Route::Api(_)
+                );
                 let expected = !cli_installed
                     && match (provider, vendor) {
                         ("claude" | "codex", Some(_)) => true,
@@ -3247,12 +3299,12 @@ fn local_vendors_always_use_native_api_bridge_even_when_codex_cli_installed() {
         for cli_installed in [false, true] {
             for local in [crate::providers::OLLAMA, crate::providers::LMSTUDIO] {
                 assert!(
-                    should_use_native_api_bridge_for_vendor(provider, Some(local), cli_installed),
+                    route(provider, Some((local,"")), || panic!("local vendor")) == Route::Api(Protocol::OpenAi),
                     "local vendor {local} must ALWAYS run via native api-bridge (provider={provider} cli_installed={cli_installed})"
                 );
             }
             assert!(
-                !should_use_native_api_bridge_for_vendor(provider, None, cli_installed),
+                route(provider, None, || cli_installed) == Route::Cli,
                 "personal subscriptions must never bypass official CLI"
             );
         }

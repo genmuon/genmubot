@@ -1029,7 +1029,7 @@ async fn invalid_or_missing_resume_never_starts_an_empty_conversation() {
 
 #[tokio::test]
 async fn replay_of_an_interrupted_step_keeps_results_and_never_replays_tools() {
-    for protocol in [Protocol::OpenAi, Protocol::Anthropic] {
+    for protocol in [Protocol::OpenAi, Protocol::Anthropic, Protocol::Responses] {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let received = requests.clone();
         let app = Router::new().fallback(post(move |Json(body): Json<Value>| {
@@ -1038,6 +1038,15 @@ async fn replay_of_an_interrupted_step_keeps_results_and_never_replays_tools() {
             let n = seen.len();
             async move {
                 let sse = match (protocol, n) {
+                    (Protocol::Responses, 1) => concat!(
+                        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[",
+                        "{\"type\":\"reasoning\",\"id\":\"rs_one\",\"summary\":[],\"encrypted_content\":\"opaque-state\"},",
+                        "{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"one\",\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"note\\\"}\"}],",
+                        "\"usage\":{\"input_tokens\":10,\"input_tokens_details\":{\"cached_tokens\":4},\"output_tokens\":2}}}\n\n"),
+                    (Protocol::Responses, 2) => concat!(
+                        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
+                        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"lost\",\"name\":\"read_file\"}}\n\n"),
+                    (Protocol::Responses, _) => "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"full\"}]}]}}\n\n",
                     (Protocol::OpenAi, 1) => "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"one\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"note\\\"}\"}}]}}]}\n\ndata: [DONE]\n\n",
                     (Protocol::OpenAi, 2) => "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
                     (Protocol::OpenAi, _) => "data: {\"choices\":[{\"delta\":{\"content\":\"full\"},\"finish_reason\":\"stop\"}]}\n\n",
@@ -1091,6 +1100,19 @@ async fn replay_of_an_interrupted_step_keeps_results_and_never_replays_tools() {
             .collect();
         assert_eq!(records.iter().filter(|e| e["type"] == "user").count(), 1);
         let result = records.last().unwrap();
+        if protocol == Protocol::Responses {
+            let input = calls[1]["input"].as_array().unwrap();
+            let last = input.last().unwrap();
+            assert_eq!(last["type"], "function_call_output");
+            assert_eq!(last["call_id"], "one");
+            assert_eq!(input[input.len() - 2]["call_id"], "one");
+            assert_eq!(input[input.len() - 3]["encrypted_content"], "opaque-state");
+            assert_eq!(result["usage"]["input_tokens"], 6);
+            assert_eq!(result["usage"]["cache_read_input_tokens"], 4);
+            assert!(!records
+                .iter()
+                .any(|event| event.to_string().contains("opaque-state")));
+        }
         assert_eq!(result["result"], "full");
         assert_eq!(result["session_id"], "");
         assert_eq!(result["is_error"], false);
@@ -2632,7 +2654,7 @@ async fn multimodal_attachments_load_once_and_resume_does_not_reinline_prior_tur
             steps: Vec::new(),
         },
     ];
-    let (oai_msgs, _) = build_openai_messages("sys", &two_turns, &loaded_turn2, true);
+    let (oai_msgs, _) = build_openai_messages("sys", &two_turns, &loaded_turn2, true, None);
     assert_eq!(
         oai_msgs[1]["content"],
         json!("Old turn\n[Attachment: .genmubot/attachments/turn1.png]")
@@ -3023,7 +3045,7 @@ fn compact_turns_for_budget_pass1_and_pass2_preserve_protocol_invariants() {
         let expected = if idx % 2 == 0 { "user" } else { "assistant" };
         assert_eq!(msg["role"], expected, "role mismatch at index {idx}");
     }
-    let (oai_msgs, _) = build_openai_messages("sys", &many_turns, &[], false);
+    let (oai_msgs, _) = build_openai_messages("sys", &many_turns, &[], false, None);
     assert_eq!(oai_msgs[0]["role"], "system");
     assert_eq!(oai_msgs[1]["role"], "user");
     assert_eq!(oai_msgs[2]["role"], "assistant");
@@ -3504,7 +3526,7 @@ fn api_bridge_pass2_non_destructive_at_len_3_and_compacts_single_turn_inputs_thi
         let expected = if i % 2 == 0 { "user" } else { "assistant" };
         assert_eq!(m["role"], expected, "anthropic role mismatch at {i}");
     }
-    let (oai, _) = build_openai_messages("sys", &single_turn, &[], false);
+    let (oai, _) = build_openai_messages("sys", &single_turn, &[], false, None);
     assert_eq!(oai[0]["role"], "system");
     assert_eq!(oai[1]["role"], "user");
     assert_eq!(oai[2]["role"], "assistant");

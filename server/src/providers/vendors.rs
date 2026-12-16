@@ -769,73 +769,6 @@ pub(super) fn preferred_vendor_model(
     )
 }
 
-/// Resolved vendor ready for a backup/failover run.
-pub struct RunnableVendor {
-    pub engine: String,
-    pub vendor: runner::Vendor,
-    pub model: String,
-}
-
-/// Synchronously resolves a saved vendor for failover execution. Returns `None` if the vendor is
-/// missing, unrunnable, missing required credentials, or has no usable model.
-pub fn vendor_for_run(a: &App, c: &Connection, id: &str) -> Option<RunnableVendor> {
-    if is_local_vendor(id) && a.hooks.policy().in_team(a) {
-        return None;
-    }
-    let (name, engine, base_url, models_json): (String, String, String, String) = c
-        .query_row(
-            "SELECT name,engine,base_url,models FROM model_vendors WHERE id=?1",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .ok()?;
-    if clean_url_for(&base_url, &own_loopback_ports(a)).is_err() {
-        return None;
-    }
-    if !runner::known(&engine) {
-        return None;
-    }
-    let runnable = runner::enabled(&engine)
-        || engine == "gemini"
-        || runner::should_use_native_api_bridge_for_vendor(&engine, Some(id), false);
-    if !runnable {
-        return None;
-    }
-    let company = a.hooks.policy().company_models(a);
-    let key = if company || team_vendor(a, id) {
-        company_key(a, id)?
-    } else {
-        match (stored_key(a, id), PRESETS.iter().find(|p| p.id == id)) {
-            (Some(key), _) => key,
-            (None, Some(preset)) if is_key_optional_vendor(preset.id) => String::new(),
-            (None, Some(_)) => return None,
-            (None, None) => String::new(),
-        }
-    };
-    let listed =
-        normalize_vendor_models(id, serde_json::from_str(&models_json).unwrap_or_default());
-    let choices = choices_for(c, id).ok().flatten();
-    let model = preferred_vendor_model(&listed, choices.as_ref(), true)?;
-    let display_name = PRESETS
-        .iter()
-        .find(|p| p.id == id)
-        .map(|p| p.name.to_owned())
-        .unwrap_or(name);
-    let vendor = runner::Vendor {
-        company,
-        id: id.to_owned(),
-        name: display_name,
-        base_url,
-        key,
-        version: a.probes.vendor_version(id),
-    };
-    Some(RunnableVendor {
-        engine,
-        vendor,
-        model,
-    })
-}
-
 /// Loopback ports owned by Genmubot's own API listeners (never valid vendor targets).
 pub(super) fn own_loopback_ports(a: &App) -> Vec<u16> {
     let mut ports = crate::runner::loopback_ports(&a.origins());
@@ -1180,7 +1113,7 @@ pub(super) async fn probe_local_vendor_with_blocked(
     let parsed = reqwest::Url::parse(&cleaned).map_err(|_| "无效的供应商地址".to_owned())?;
     let client = local_probe_client_for(&parsed).await?;
     let trimmed_base = cleaned.trim_end_matches('/');
-    let models_url = format!("{trimmed_base}/models");
+    let models_url = format!("{}/models", crate::api_bridge::openai_base_url(&cleaned));
     let mut first_error: Option<String> = None;
     let mut models_connected_empty = false;
 
@@ -1949,50 +1882,61 @@ pub async fn company_keys(
     }
     Ok(())
 }
-/// Read when a run starts, so a changed key or address counts from the next message.
-pub async fn launch_vendor(a: &App, id: &str) -> Result<runner::Vendor, String> {
+pub(crate) fn saved_vendor(a: &App, c: &Connection, id: &str) -> Result<runner::Vendor, String> {
     if is_local_vendor(id) && a.hooks.policy().in_team(a) {
         return Err("找不到这个供应商".into());
     }
-    let (name, base_url, stored, company, version) = {
-        let c = a.db.lock().unwrap();
-        let (name, base_url) = c
-            .query_row(
-                "SELECT name,base_url FROM model_vendors WHERE id=?1",
-                [id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            )
-            .map_err(|_| "This bot's model vendor no longer exists")?;
-        clean_url_for(&base_url, &own_loopback_ports(a)).map_err(|err| err.1)?;
-        let company = a.hooks.policy().company_models(a);
-        let stored = if company || team_vendor(a, id) {
-            company_key(a, id).ok_or(super::COMPANY_MODEL_REQUIRED)?
-        } else {
-            match (stored_key(a, id), PRESETS.iter().find(|p| p.id == id)) {
-                (Some(key), _) => key,
-                // Key-optional local presets (Ollama / LM Studio) run keyless by default.
-                (None, Some(preset)) if is_key_optional_vendor(preset.id) => String::new(),
-                // A preset is its key and nothing else, so without one there is nothing to send. A
-                // custom address may be a server on this machine that asks for none.
-                (None, Some(preset)) => {
-                    return Err(format!(
-                        "还没给 {} 填 API Key，到设置的模型供应商页填上再发消息",
-                        preset.name
-                    ))
-                }
-                (None, None) => String::new(),
+    let (name, base_url) = c
+        .query_row(
+            "SELECT name,base_url FROM model_vendors WHERE id=?1",
+            [id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .map_err(|_| "This bot's model vendor no longer exists")?;
+    clean_url_for(&base_url, &own_loopback_ports(a)).map_err(|err| err.1)?;
+    let company = a.hooks.policy().company_models(a);
+    let key = if company || team_vendor(a, id) {
+        company_key(a, id).ok_or(super::COMPANY_MODEL_REQUIRED)?
+    } else {
+        match (stored_key(a, id), PRESETS.iter().find(|p| p.id == id)) {
+            (Some(key), _) => key,
+            // Key-optional local presets (Ollama / LM Studio) run keyless by default.
+            (None, Some(preset)) if is_key_optional_vendor(preset.id) => String::new(),
+            // A preset is its key and nothing else, so without one there is nothing to send. A
+            // custom address may be a server on this machine that asks for none.
+            (None, Some(preset)) => {
+                return Err(format!(
+                    "还没给 {} 填 API Key，到设置的模型供应商页填上再发消息",
+                    preset.name
+                ))
             }
-        };
-        let version = a.probes.vendor_version(id);
-        (name, base_url, stored, company, version)
+            (None, None) => String::new(),
+        }
     };
-    let key = a.connectors.store.resolve(a, &stored).await?;
     Ok(runner::Vendor {
         company,
         id: id.to_owned(),
-        name,
+        name: PRESETS
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.name.to_owned())
+            .unwrap_or(name),
         base_url,
         key,
-        version,
+        version: a.probes.vendor_version(id),
     })
+}
+
+pub(crate) async fn resolve_vendor(a: &App, vendor: &mut runner::Vendor) -> Result<(), String> {
+    if vendor.key.starts_with("op://") {
+        vendor.key = a.connectors.store.resolve(a, &vendor.key).await?;
+    }
+    Ok(())
+}
+
+/// Read when a run starts, so a changed key or address counts from the next message.
+pub async fn launch_vendor(a: &App, id: &str) -> Result<runner::Vendor, String> {
+    let mut vendor = saved_vendor(a, &a.read_db(), id)?;
+    resolve_vendor(a, &mut vendor).await?;
+    Ok(vendor)
 }

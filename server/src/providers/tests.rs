@@ -385,6 +385,31 @@ fn company_policy_accepts_custom_identifiers_without_enabling_local_vendors_or_c
 }
 
 #[tokio::test]
+async fn local_model_discovery_uses_the_generation_prefix() {
+    for suffix in ["", "/v1/", "/v1/chat/completions", "/custom/v1"] {
+        let (root, served) = vendor_stub(r#"{"data":[{"id":"chat"}]}"#).await;
+        let base = format!("{root}{suffix}");
+        let models = probe_local_vendor(LMSTUDIO, &base, "").await.unwrap();
+        assert_eq!(models[0]["id"], "chat");
+        let prefix = if suffix.starts_with("/custom") {
+            "/custom/v1"
+        } else {
+            "/v1"
+        };
+        let request = served.await.unwrap();
+        assert!(
+            request.starts_with(&format!("GET {prefix}/models ")),
+            "{}",
+            request.lines().next().unwrap()
+        );
+        assert_eq!(
+            crate::api_bridge::openai_chat_url(&base),
+            format!("{root}{prefix}/chat/completions")
+        );
+    }
+}
+
+#[tokio::test]
 async fn custom_model_discovery_matches_the_generation_url_and_uses_one_key_header() {
     for (engine, suffix, path) in [
         ("codex", "", "/v1/models"),
@@ -1727,10 +1752,10 @@ async fn local_vendors_ollama_and_lmstudio_presets_keyless_save_probe_and_isolat
     assert_eq!(launched.key, "");
     {
         let c = a.db.lock().unwrap();
-        let runnable = vendor_for_run(&a, &c, OLLAMA).unwrap();
-        assert_eq!(runnable.engine, "codex");
-        assert_eq!(runnable.vendor.key, "");
-        assert_eq!(runnable.model, "llama3.2:latest");
+        let runnable = crate::backup_target(&a, &c, "claude", None, None, "vendor:ollama").unwrap();
+        assert_eq!(runnable.provider, "codex");
+        assert_eq!(runnable.vendor.unwrap().key, "");
+        assert_eq!(runnable.choice.model.as_deref(), Some("llama3.2:latest"));
         let cat_cands = cat_vendor_candidates(&a, &c);
         assert!(cat_cands.iter().any(|(id, eng, model)| id == OLLAMA
             && eng == "codex"

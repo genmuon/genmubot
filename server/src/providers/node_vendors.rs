@@ -114,6 +114,7 @@ impl NodeVendor {
                 node.vendor.engine = preset.engine.to_owned();
             }
         }
+        node.vendor.models = normalize_vendor_models(&node.vendor.id, node.vendor.models);
         Some(node)
     }
 
@@ -125,20 +126,25 @@ impl NodeVendor {
         Ok(())
     }
 
-    fn row(&self) -> Value {
+    fn models(&self, listed: &[Value]) -> Value {
         let v = &self.vendor;
         let efforts = self
             .choices
             .efforts
             .as_ref()
             .map(|levels| levels.iter().map(|level| json!(level)).collect());
-        let mut row = vendor_models(
+        vendor_models(
             &v.id,
             &v.engine,
-            &v.models,
+            listed,
             efforts.as_ref(),
             self.choices.fast,
-        );
+        )
+    }
+
+    fn row(&self) -> Value {
+        let v = &self.vendor;
+        let mut row = self.models(&v.models);
         row["name"] = json!(v.name);
         row["base_url"] = json!(v.base_url);
         row["has_key"] = json!(!v.api_key.is_empty());
@@ -494,9 +500,13 @@ pub fn sync_candidates(a: &App, ids: &[String]) -> Result<Vec<SyncVendor>, ApiEr
 pub fn node_launch(
     a: &App,
     target: &RemoteTarget,
-    id: &str,
     engine: &str,
-) -> Result<(runner::Vendor, Option<String>), String> {
+    choice: &mut bot_config::ModelChoice,
+) -> Result<runner::Vendor, String> {
+    let id = choice
+        .vendor
+        .as_deref()
+        .ok_or("模型供应商不可用，请重新选择")?;
     let slot = slot(target, id);
     let saved = a
         .node_providers
@@ -510,19 +520,32 @@ pub fn node_launch(
                     || (!node.vendor.api_key.is_empty() && scoped_vendor(&node.vendor)))
         })
         .ok_or("该节点尚未配置这个供应商的 API Key")?;
+    // Read the model and its controls from the same node copy as the key.
+    // This computer may also run a personal service with an unrelated catalogue.
+    if choice.model.is_none() {
+        choice.model =
+            preferred_vendor_model(&saved.vendor.models, Some(&json!(saved.choices)), true);
+    }
+    if engine == "gemini" && choice.model.is_none() {
+        return Err(GEMINI_SOURCE_REQUIRED.into());
+    }
+    if choice.effort.is_some() || choice.speed.is_some() {
+        if let Some((entry, _)) =
+            catalogue_entry(&saved.vendor.models, choice.model.as_deref(), false)
+        {
+            let row = saved.models(std::slice::from_ref(entry));
+            fit_model(&row["models"][0], choice);
+        }
+    }
     let vendor = saved.vendor;
-    let preferred = preferred_vendor_model(&vendor.models, Some(&json!(saved.choices)), true);
-    Ok((
-        runner::Vendor {
-            id: vendor.id,
-            name: vendor.name,
-            base_url: vendor.base_url,
-            key: vendor.api_key,
-            company: false,
-            version: 0,
-        },
-        preferred,
-    ))
+    Ok(runner::Vendor {
+        id: vendor.id,
+        name: vendor.name,
+        base_url: vendor.base_url,
+        key: vendor.api_key,
+        company: false,
+        version: 0,
+    })
 }
 
 #[test]
@@ -552,11 +575,19 @@ fn api_node_defaults_stay_with_the_selected_source() {
             );
         })
         .unwrap();
-    let (vendor, preferred) = node_launch(&a, &target, GOOGLE, "gemini").unwrap();
+    let select = |id: &str| bot_config::ModelChoice {
+        vendor: Some(id.into()),
+        ..Default::default()
+    };
+    let mut choice = select(GOOGLE);
+    choice.speed = Some("priority".into());
+    choice.effort = Some("unsupported".into());
+    let vendor = node_launch(&a, &target, "gemini", &mut choice).unwrap();
     assert_eq!(vendor.id, GOOGLE);
-    assert_eq!(preferred.as_deref(), Some("gemini-second"));
-    assert!(node_launch(&a, &target, VERTEX, "gemini").is_err());
-    assert!(node_launch(&a, &target, GOOGLE, "opencode").is_err());
+    assert_eq!(choice.model.as_deref(), Some("gemini-second"));
+    assert!(choice.effort.is_none() && choice.speed.is_none());
+    assert!(node_launch(&a, &target, "gemini", &mut select(VERTEX)).is_err());
+    assert!(node_launch(&a, &target, "opencode", &mut select(GOOGLE)).is_err());
     for preset in PRESETS.iter().filter(|p| !is_local_vendor(p.id)) {
         a.node_providers
             .update(&slot(&target, preset.id), |entry| {
@@ -567,8 +598,9 @@ fn api_node_defaults_stay_with_the_selected_source() {
             }).to_string());
             })
             .unwrap();
-        let (_, model) = node_launch(&a, &target, preset.id, preset.engine).unwrap();
-        assert_eq!(model.as_deref(), Some("current"), "{}", preset.id);
+        let mut selected = select(preset.id);
+        node_launch(&a, &target, preset.engine, &mut selected).unwrap();
+        assert_eq!(selected.model.as_deref(), Some("current"), "{}", preset.id);
     }
 }
 

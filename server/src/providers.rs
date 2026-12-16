@@ -57,12 +57,13 @@ pub use vendors::{
 };
 pub use vendors::{
     company_key, company_keys, is_key_optional_vendor, is_local_vendor, reset_node_vendor,
-    vendor_for_run, CompanyVendorCatalogue, RunnableVendor, OPENCODE_CONSOLE,
+    CompanyVendorCatalogue, OPENCODE_CONSOLE,
 };
 pub use vendors::{
     create_vendor, delete_vendor, forget_company_keys, key_outcome, launch_vendor, presets,
     update_vendor, vendor_engine, vendor_exists, vendor_name, VendorForm,
 };
+pub(crate) use vendors::{resolve_vendor, saved_vendor};
 #[cfg(test)]
 pub use vendors::{LMSTUDIO, OLLAMA};
 

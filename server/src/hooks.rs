@@ -548,6 +548,7 @@ pub struct RemoteTurn<'a> {
     pub computer: &'a str,
     pub owner: Option<&'a str>,
     pub team_author: Option<&'a str>,
+    pub api_session: bool,
     pub launch: runner::Launch<'a>,
     pub folder: &'a FsPath,
     pub tools: Value,

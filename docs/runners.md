@@ -44,7 +44,9 @@ Claude Code receives `--model`, `--effort` and `fastMode` in settings. Codex rec
 
 ## Vendors
 
-A vendor is another address and key, run through Claude Code or Codex. Cursor has no equivalent. A preset needs only the key. A custom vendor needs a name, an interface and an address, Anthropic for Claude Code, OpenAI Responses for Codex. The key is stored with the connector credentials. On Unix each run writes it to a 0600 file beside the lease and removes it afterwards. The CLI reads it through a command, keeping it out of arguments and inherited environment variables. An `op://` reference works as a key.
+A vendor identifies a model source. The Bot records its ID. The execution host resolves that ID, the model and its settings against its own available sources. It chooses one runner per attempt, shared by cold and warm launches. The primary and any authorized backups use the same lookup. A backup key is resolved only on failover. Stopping a task or removing a backup prevents that handover.
+
+A preset needs only the key. A custom vendor needs a name, an interface and an address. The key is stored with the connector credentials. For CLI runs on Unix, Genmubot writes it to a 0600 file beside the lease and removes it afterwards. The CLI reads it through a command, keeping it out of arguments and inherited environment variables. An `op://` reference works as a key.
 
 Windows supports Responses vendors through Codex on the owner's explicitly confirmed Full-access bots. The runner sets a separate `CODEX_HOME` under `data/vendor-codex/<vendor-id>`, removes inherited account-authentication variables and supplies the selected key only to that run's child environment through Codex's supported `env_key` setting. No temporary key file is written. The commands Codex starts do not inherit it (`shell_environment_policy.exclude`; checked with codex-cli 0.174.0 on macOS, not on Windows). The provider sets `requires_openai_auth=false`, so it uses that key independently of the owner's ChatGPT login. Same-vendor conversations keep their Codex session state in that separate home. Full-access tools share the server's OS privileges and must be trusted with the configured vendor. Review and market bots retain their existing launch restrictions and Windows process termination stays inside the existing Job Object. [Codex configuration](https://developers.openai.com/codex/config-reference), [Codex environment variables](https://developers.openai.com/codex/environment-variables).
 
@@ -53,7 +55,7 @@ Windows supports Responses vendors through Codex on the owner's explicitly confi
 
 **Presets** in `server/src/providers/vendors.rs` own their regional addresses. The vendor ID is the preset ID. Saving a key checks the provider's model list. Claude-compatible relays can expose a public list, so the region check also sends an empty Messages request to verify the key without generating a reply. Discovery and generation use the same API prefix and authentication scheme. A supplied `/v1` or full endpoint is normalized once. The owner can add a model ID manually if the list is unavailable.
 
-Explicit Chat Completions URLs ending in `/chat/completions` and Messages URLs ending in `/v1/messages` or the Anthropic API prefix `/v1` select the built-in HTTP runner even when a CLI is installed. This preserves the chosen protocol and sends a single API key header. For a Claude gateway that accepts only `x-api-key`, use its Messages URL. The unversioned Claude gateway root keeps the CLI path when installed. Its [official key helper](https://code.claude.com/docs/en/llm-gateway-connect) sends both credential headers. A subscription continues to use its CLI.
+Explicit Chat Completions URLs ending in `/chat/completions` and Messages URLs ending in `/v1/messages` or the Anthropic API prefix `/v1` select the built-in HTTP runner even when a CLI is installed. This preserves the chosen protocol and sends a single API key header. For a Claude gateway that accepts only `x-api-key`, use its Messages URL. The unversioned Claude gateway root keeps the CLI path when installed. Its [official key helper](https://code.claude.com/docs/en/llm-gateway-connect) sends both credential headers. An explicit `/responses` endpoint uses Codex when available. Without Codex it uses the built-in Responses runner at that same endpoint. Discovery and generation share the API prefix. A subscription continues to use its CLI.
 
 **Gemini** runs through the selected Google AI Studio or Vertex AI source. AI Studio uses [ListModels](https://ai.google.dev/api/models#method:-models.list) and keeps Gemini models that support `generateContent`. A personal Bot from an older version may have lost its source. A local turn restores it only when there is exactly one configured Gemini source with a usable key and model. If the choice is ambiguous, select the source in the model picker. Removing a key stops requests until that source is configured again.
 
@@ -140,6 +142,8 @@ every active turn.
 
 A session ID comes only from the run's own output and must look like one. The next message resumes it: Codex through the app server's `thread/resume` (the runner still writes `exec resume ID` with Codex options before it, and the bridge translates), `claude --resume ID`, `agent --resume ID`, `agy --conversation ID`, `opencode run --session ID`. If there is nothing to resume, recent turns are handed over as background; see [bots](bot-workbench.md).
 
+An API checkpoint belongs to the built-in runner. A CLI session belongs to the CLI. When switching between them, or if a local API checkpoint is missing, the executing host starts with the visible conversation history. The normal resume path only needs a session ID and the source of that session.
+
 The built-in OpenAI, Anthropic and Gemini runners save each complete tool batch in the existing session file before reporting its results. The next turn may use that checkpoint when the engine, vendor, execution scope and history still match. Runs with unsaved batches, ephemeral credentials or unsupported attachments can fall back to the visible handover. A handover can carry the latest reported checklist and up to 12 recent action IDs and statuses. Treat a checklist as a hint and verify effects before continuing.
 
 On an explicit retry, the connector ledger also checks earlier attempts by the same author in that conversation. Matching completed, pending or uncertain actions return their existing acknowledgements. This never grants new approval. A fresh request is independent. Arbitrary shell commands and external effects that happened before a receipt was recorded can still need manual verification.
@@ -156,9 +160,11 @@ Run the real engine and workspace tools against repeatable local model responses
 cargo build --locked --manifest-path server/Cargo.toml --bin genmubot
 python3 scripts/eval-runtime.py target/debug/genmubot --require-trace --runs 3 --output results.json
 python3 scripts/test-eval-runtime.py
+# Run on a Unix test host without Codex or Claude Code installed.
+python3 scripts/test-provider-routing.py target/debug/genmubot
 ```
 
-The report separates control cases from task completion and recovery rates. It includes wall-clock time, error counts, retries and usage. Loopback token counts come from fixed test responses and have no billable cost. CI runs one pass of every protocol. Use the same script, machine and build profile to compare revisions.
+The routing test starts a temporary server and exercises failover, cancellation, lost checkpoints and an HTTP to CLI round trip. The runtime evaluation covers Chat Completions, Responses, Messages and Gemini. The report separates control cases from task completion and recovery rates. It includes wall-clock time, error counts, retries and usage. Loopback token counts come from fixed test responses and have no billable cost. CI runs one pass of every protocol. Use the same script, machine and build profile to compare revisions.
 
 For real tasks, save one JSON object per line next to the artifacts. Supply a trusted expected SHA-256 for every required file, the final task status, elapsed milliseconds and a copy of the step trace. Set `recovery` for a task that included a fault. The example expects an empty file named `done.txt`.
 
