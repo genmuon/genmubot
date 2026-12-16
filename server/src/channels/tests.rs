@@ -87,7 +87,7 @@ async fn only_the_chat_that_sends_the_code_is_heard_and_each_message_once() {
     let a = fixture(d.path().to_str().unwrap(), "slack", None, None);
     let calls = Calls::default();
     let base = serve(|_| recorded(&calls, |_, _| json!({"ok":true}))).await;
-    let client = Client::Slack(Slack {
+    let client: Client = Arc::new(Slack {
         base: base.clone(),
         bot: "xoxb-1".into(),
         app: "xapp-1".into(),
@@ -253,7 +253,7 @@ async fn a_long_or_failed_catch_up_loses_nothing() {
             .route("/conversations.replies", replies)
     })
     .await;
-    let slack = Client::Slack(Slack {
+    let slack: Client = Arc::new(Slack {
         base,
         bot: "xoxb-1".into(),
         app: "xapp-1".into(),
@@ -779,7 +779,7 @@ async fn revoked_slack_bot_token_marks_link_broken_during_catch_up_and_delivery(
         })
     })
     .await;
-    let client = Client::Slack(Slack {
+    let client: Client = Arc::new(Slack {
         base: delivery_base,
         bot: "xoxb-revoked".into(),
         app: "xapp-valid".into(),
@@ -1600,7 +1600,7 @@ mod inline_approval_tests {
         let a = fixture(d.path().to_str().unwrap(), "slack", Some("D1"), Some("1.0"));
         let calls = Calls::default();
         let base = serve(|_| recorded(&calls, |_, _| json!({"ok":true}))).await;
-        let client = Client::Slack(Slack {
+        let client: Client = Arc::new(Slack {
             base,
             bot: "xoxb-1".into(),
             app: "xapp-1".into(),
@@ -1778,7 +1778,7 @@ mod inline_approval_tests {
         let a = fixture(d.path().to_str().unwrap(), "slack", Some("D1"), Some("1.0"));
         let calls = Calls::default();
         let base = serve(|_| recorded(&calls, |_, _| json!({"ok":true}))).await;
-        let client = Client::Slack(Slack {
+        let client: Client = Arc::new(Slack {
             base,
             bot: "xoxb-1".into(),
             app: "xapp-1".into(),
@@ -1980,7 +1980,7 @@ mod inline_approval_tests {
         let a = fixture(d.path().to_str().unwrap(), "slack", Some("D1"), Some("1.0"));
         let calls = Calls::default();
         let base = serve(|_| recorded(&calls, |_, _| json!({"ok":true}))).await;
-        let client = Client::Slack(Slack {
+        let client: Client = Arc::new(Slack {
             base,
             bot: "xoxb-1".into(),
             app: "xapp-1".into(),
@@ -2068,7 +2068,7 @@ mod inline_approval_tests {
         let a = fixture(d.path().to_str().unwrap(), "slack", Some("D1"), Some("1.0"));
         let calls = Calls::default();
         let base = serve(|_| recorded(&calls, |_, _| json!({"ok":true}))).await;
-        let client = Client::Slack(Slack {
+        let client: Client = Arc::new(Slack {
             base,
             bot: "xoxb-1".into(),
             app: "xapp-1".into(),
@@ -2324,7 +2324,7 @@ async fn retry_only_the_failed_file_and_report_missing_content() {
         })
     })
     .await;
-    let client = Client::Discord(Discord {
+    let client: Client = Arc::new(Discord {
         base,
         token: "fixture".into(),
     });

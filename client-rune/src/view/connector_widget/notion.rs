@@ -577,32 +577,30 @@ pub(crate) fn layer(s: &State, k: &Kit, [width, height]: [f32; 2]) -> Option<El>
         |s| s.connector_widgets.notion.deleting = false,
         delete,
     );
-    let radius = crate::theme::glass_radius(s);
     let w = 400.0_f32.min(width - 32.0).max(1.0);
     let h = super::super::confirm_dialog::height(s, k, &title, &details, w)
         .min(height - 32.0)
         .max(1.0);
-    let sheet = crate::theme::surface(super::super::clip_inside(dialog, [radius; 4]), s, k, 13)
-        .corners([radius; 4])
-        .key("notion-delete")
-        .role("alertdialog")
-        .label(title)
-        .absolute((width - w) * 0.5, (height - h) * 0.5)
-        .size(w, h)
-        .modal(true, |s: &mut State| {
+    Some(super::super::panels::modal_overlay(
+        s,
+        k,
+        dialog,
+        super::super::panels::ModalShell {
+            shade_key: None,
+            sheet_key: "notion-delete",
+            role: "alertdialog",
+            label: title,
+            width: w,
+            height: h,
+            fixed_height: true,
+        },
+        [width, height],
+        |s: &mut State| {
             if !writing(s) {
                 s.connector_widgets.notion.deleting = false;
             }
-        });
-    Some(
-        el().absolute(0.0, 0.0)
-            .size(width, height)
-            .child(
-                crate::theme::shade(el().absolute(0.0, 0.0).size(width, height), s, k)
-                    .a11y_hidden(),
-            )
-            .child(sheet),
-    )
+        },
+    ))
 }
 
 /// Cached sidebar pages that can serve as a parent for a newly created page.

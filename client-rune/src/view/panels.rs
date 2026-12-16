@@ -2082,6 +2082,98 @@ pub(in crate::view) fn stacked_w(
     )
 }
 
+/// Keys, ARIA metadata, and dimensions for a modal surface over a blurred scrim.
+pub(in crate::view) struct ModalShell {
+    pub shade_key: Option<&'static str>,
+    pub sheet_key: &'static str,
+    pub role: &'static str,
+    pub label: String,
+    pub width: f32,
+    pub height: f32,
+    pub fixed_height: bool,
+}
+
+fn modal_shade(s: &State, k: &Kit, key: Option<&'static str>, bounds: [f32; 2]) -> El {
+    let mut base = el().absolute(0.0, 0.0).size(bounds[0], bounds[1]);
+    if let Some(key) = key {
+        base = base.key(key);
+    }
+    crate::theme::shade(base, s, k).a11y_hidden()
+}
+
+fn modal_surface(
+    s: &State,
+    k: &Kit,
+    body: El,
+    shell: ModalShell,
+    bounds: [f32; 2],
+) -> (El, [f32; 4]) {
+    let radius = crate::theme::glass_radius(s);
+    let left = (bounds[0] - shell.width) * 0.5;
+    let top = if shell.fixed_height {
+        (bounds[1] - shell.height) * 0.5
+    } else {
+        (bounds[1] - shell.height).max(0.0) * 0.5
+    };
+    let sheet = crate::theme::surface(super::clip_inside(body, [radius; 4]), s, k, 13)
+        .corners([radius; 4])
+        .key(shell.sheet_key)
+        .role(shell.role)
+        .label(shell.label)
+        .absolute(left, top);
+    let sheet = if shell.fixed_height {
+        sheet.size(shell.width, shell.height)
+    } else {
+        sheet.w(shell.width)
+    };
+    (sheet, [left, top, shell.width, shell.height])
+}
+
+/// Container-scoped blurred scrim + centered modal surface.
+pub(in crate::view) fn modal_overlay(
+    s: &State,
+    k: &Kit,
+    body: El,
+    shell: ModalShell,
+    bounds: [f32; 2],
+    close: impl Fn(&mut State) + 'static,
+) -> El {
+    let shade = modal_shade(s, k, shell.shade_key, bounds);
+    let (sheet, _) = modal_surface(s, k, body, shell, bounds);
+    el().absolute(0.0, 0.0)
+        .size(bounds[0], bounds[1])
+        .child(shade)
+        .child(sheet.modal(true, close))
+}
+
+/// Window-level animated scrim + page probe + centered modal surface.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::view) fn modal_layer(
+    s: &State,
+    k: &Kit,
+    body: El,
+    shell: ModalShell,
+    anchor: &str,
+    view: [f32; 2],
+    reduced: bool,
+    close: impl Fn(&mut State) + 'static,
+) -> [El; 3] {
+    let shade = modal_shade(s, k, shell.shade_key, view).transition(
+        super::motion::overlay_transition(rune::Transition::opacity(), false, reduced),
+    );
+    let (sheet, rect) = modal_surface(s, k, body, shell, view);
+    let sheet = sheet
+        .transition(super::motion::anchored_overlay(
+            s,
+            anchor,
+            rect,
+            reduced,
+            [0.0, 0.0],
+        ))
+        .modal(true, close);
+    [shade, crate::theme::page_probe(s), sheet]
+}
+
 /// The new-bot dialog's height, `width` wide: it hugs its content.
 pub(super) fn new_bot_height(s: &State, k: &Kit, width: f32) -> f32 {
     let mut height = if team_bot(s) {

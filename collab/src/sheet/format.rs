@@ -67,7 +67,7 @@ fn bare(code: &str) -> String {
     out
 }
 
-pub fn is_date(code: &str) -> bool {
+pub(super) fn is_date(code: &str) -> bool {
     let bare = bare(code.split(';').next().unwrap_or_default()).to_lowercase();
     bare.contains(['y', 'd', 'h', 's'])
         || (bare.contains('m') && !bare.contains('0') && !bare.contains('#'))

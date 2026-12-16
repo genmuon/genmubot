@@ -62,19 +62,6 @@ pub(crate) fn saved_mode(saved: Option<String>) -> String {
         .unwrap_or_else(|| MODE_AUTO.to_owned())
 }
 
-pub fn modes_all(c: &Connection) -> rusqlite::Result<HashMap<String, String>> {
-    let mut stmt = c.prepare_cached("SELECT room_id, mode FROM room_settings")?;
-    let mut modes = HashMap::new();
-    let mut rows = stmt.query([])?;
-    while let Some(r) = rows.next()? {
-        let mode: String = r.get(1)?;
-        if VALID_MODES.contains(&mode.as_str()) {
-            modes.insert(r.get(0)?, mode);
-        }
-    }
-    Ok(modes)
-}
-
 /// Everyone still around, in the order they were added.
 pub fn members(c: &Connection, room: &str) -> rusqlite::Result<Vec<(String, String)>> {
     let mut q = c.prepare("SELECT b.id,b.name FROM room_members r JOIN bots b ON b.id=r.bot_id LEFT JOIN bot_metadata m ON m.bot_id=b.id WHERE r.room_id=?1 AND m.deleted_at IS NULL AND (SELECT deleted_at FROM bot_metadata WHERE bot_id=?1) IS NULL ORDER BY r.position")?;

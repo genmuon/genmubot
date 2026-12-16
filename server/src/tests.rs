@@ -58,6 +58,8 @@ async fn a_hosted_connector_sign_in_is_turned_around_to_the_guarded_callback() {
 #[cfg(windows)]
 #[tokio::test]
 async fn the_desktop_listener_refuses_existing_owners_and_forced_port_reuse() {
+    use crate::bootstrap::bind_listener;
+
     let foreign = bind_listener(false, 0).await.unwrap();
     assert!(bind_listener(true, foreign.local_addr().unwrap().port())
         .await

@@ -13,6 +13,7 @@ use yrs::{
 pub mod live;
 pub mod sheet;
 pub mod table;
+pub mod zip;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {

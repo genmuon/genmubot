@@ -292,25 +292,59 @@ impl Uploads {
         }
     }
 
-    pub(super) fn space(&self, request: crate::view::space::Request, api: Result<Api, String>) {
+    fn spawn_event(&self, work: impl FnOnce(&mpsc::Sender<Event>) -> Event + Send + 'static) {
         let output = self.results.clone();
         self.pool.spawn(move || {
-            let reply = api.and_then(|client| crate::view::space::run(&client, &request.op));
-            let _ = output.send(Event::Space { request, reply });
+            let event = work(&output);
+            let _ = output.send(event);
         });
     }
 
-    pub(super) fn read_market(&self, read: crate::view::market::Read, api: Result<Api, String>) {
+    fn spawn_api<C, T>(
+        &self,
+        api: Result<Api, String>,
+        ctx: C,
+        run: impl FnOnce(Api, &C) -> Result<T, String> + Send + 'static,
+        event: impl FnOnce(C, Result<T, String>) -> Event + Send + 'static,
+    ) where
+        C: Send + 'static,
+    {
+        self.spawn_event(move |_| {
+            let reply = api.and_then(|client| run(client, &ctx));
+            event(ctx, reply)
+        });
+    }
+
+    fn spawn_write(&self, work: impl FnOnce() -> Event + Send + 'static) {
         let output = self.results.clone();
+        let write = self.writes.clone();
         self.pool.spawn(move || {
-            let reply = api.and_then(|client| {
-                if client.session() != Some(read.session) || !client.is_current() {
+            let _write = write;
+            let _ = output.send(work());
+        });
+    }
+
+    pub(super) fn space(&self, request: crate::view::space::Request, api: Result<Api, String>) {
+        self.spawn_api(
+            api,
+            request,
+            |client, r| crate::view::space::run(&client, &r.op),
+            |request, reply| Event::Space { request, reply },
+        );
+    }
+
+    pub(super) fn read_market(&self, read: crate::view::market::Read, api: Result<Api, String>) {
+        self.spawn_api(
+            api,
+            read,
+            |client, r| {
+                if client.session() != Some(r.session) || !client.is_current() {
                     return Err("后台已经重启，请重新读取市场。".into());
                 }
-                client.get_slow(&read.path()?, 30)
-            });
-            let _ = output.send(Event::MarketRead { read, reply });
-        });
+                client.get_slow(&r.path()?, 30)
+            },
+            |read, reply| Event::MarketRead { read, reply },
+        );
     }
 
     pub(super) fn read_background(
@@ -318,12 +352,12 @@ impl Uploads {
         read: crate::view::bot_details::background::Read,
         api: Result<Api, String>,
     ) {
-        let output = self.results.clone();
-        self.pool.spawn(move || {
-            let result =
-                api.and_then(|client| crate::view::bot_details::background::fetch(&client, &read));
-            let _ = output.send(Event::BackgroundRead { read, result });
-        });
+        self.spawn_api(
+            api,
+            read,
+            |client, r| crate::view::bot_details::background::fetch(&client, r),
+            |read, result| Event::BackgroundRead { read, result },
+        );
     }
 
     pub(super) fn drain(&mut self, mut emit: impl FnMut(Event)) {
@@ -344,10 +378,7 @@ impl Uploads {
         operation: u64,
         action: crate::bot_operations::BotAction,
     ) {
-        let output = self.results.clone();
-        let write = self.writes.clone();
-        self.pool.spawn(move || {
-            let _write = write;
+        self.spawn_write(move || {
             let result = api
                 .map_err(|message| crate::bot_operations::BotError {
                     message,
@@ -355,11 +386,11 @@ impl Uploads {
                     readback: None,
                 })
                 .and_then(|api| crate::bot_operations::execute(&api, &action));
-            let _ = output.send(Event::BotOperation {
+            Event::BotOperation {
                 action: super::CapturedBotAction(action),
                 result,
                 move_receipt: Some((session, operation)),
-            });
+            }
         });
     }
 
@@ -368,11 +399,12 @@ impl Uploads {
         read: crate::view::local_chats::Read,
         api: Result<Api, String>,
     ) {
-        let output = self.results.clone();
-        self.pool.spawn(move || {
-            let reply = api.and_then(|client| crate::view::local_chats::fetch(&client, &read));
-            let _ = output.send(Event::LocalChatsRead { read, reply });
-        });
+        self.spawn_api(
+            api,
+            read,
+            |client, r| crate::view::local_chats::fetch(&client, r),
+            |read, reply| Event::LocalChatsRead { read, reply },
+        );
     }
 
     pub(super) fn read_connector_widget(
@@ -381,15 +413,16 @@ impl Uploads {
         path: String,
         api: Result<Api, String>,
     ) {
-        let output = self.results.clone();
-        self.pool.spawn(move || {
-            let value = api.and_then(|client| crate::view::connector_widget::fetch(&client, &path));
-            let _ = output.send(Event::ConnectorWidgetRead {
+        self.spawn_api(
+            api,
+            path,
+            |client, p| crate::view::connector_widget::fetch(&client, p),
+            move |path, value| Event::ConnectorWidgetRead {
                 session,
                 path,
                 value,
-            });
-        });
+            },
+        );
     }
 
     /// A Notion page saved or deleted: as slow as Notion is, and answered as a read is.
@@ -400,15 +433,16 @@ impl Uploads {
         body: serde_json::Value,
         api: Result<Api, String>,
     ) {
-        let output = self.results.clone();
-        self.pool.spawn(move || {
-            let value = api.and_then(|client| client.post_slow(&path, body, 60));
-            let _ = output.send(Event::ConnectorWidgetRead {
+        self.spawn_api(
+            api,
+            path,
+            move |client, p| client.post_slow(p, body, 60),
+            move |path, value| Event::ConnectorWidgetRead {
                 session,
                 path,
                 value,
-            });
-        });
+            },
+        );
     }
 
     pub(super) fn read_chat_models(
@@ -418,16 +452,17 @@ impl Uploads {
         read: u64,
         api: Result<Api, String>,
     ) {
-        let output = self.results.clone();
-        self.pool.spawn(move || {
-            let value = api.and_then(|client| client.get_slow(&path, 55));
-            let _ = output.send(Event::ChatModels {
+        self.spawn_api(
+            api,
+            path,
+            |client, p| client.get_slow(p, 55),
+            move |path, value| Event::ChatModels {
                 session,
                 path,
                 read,
                 value,
-            });
-        });
+            },
+        );
     }
 
     pub(super) fn read_panel(&mut self, session: u32, path: String, api: Result<Api, String>) {
@@ -436,37 +471,39 @@ impl Uploads {
         if catalogue && !self.catalogues.insert((session, path.clone())) {
             return;
         }
-        let output = self.results.clone();
-        self.pool.spawn(move || {
-            let value = api.and_then(|client| {
+        self.spawn_api(
+            api,
+            path,
+            move |client, p| {
                 if catalogue {
-                    client.get(&path)
+                    client.get(p)
                 } else {
-                    client.get_slow(&path, 30)
+                    client.get_slow(p, 30)
                 }
-            });
-            let _ = output.send(Event::PanelFor {
+            },
+            move |path, value| Event::PanelFor {
                 session,
                 path,
                 value,
-            });
-        });
+            },
+        );
     }
 
     pub(super) fn export_thread_copy(&self, session: u32, path: String, api: Result<Api, String>) {
-        let output = self.results.clone();
-        self.pool.spawn(move || {
-            let result = api
-                .and_then(|client| client.get_slow(&path, 30))
-                .and_then(|value| {
+        self.spawn_api(
+            api,
+            path,
+            |client, p| {
+                client.get_slow(p, 30).and_then(|value| {
                     value["markdown"]
                         .as_str()
                         .filter(|md| !md.is_empty())
                         .map(str::to_owned)
                         .ok_or_else(|| genmubot_client_core::i18n::t("导出内容为空。", &[]))
-                });
-            let _ = output.send(Event::ThreadExportCopied { session, result });
-        });
+                })
+            },
+            move |_, result| Event::ThreadExportCopied { session, result },
+        );
     }
 
     pub(super) fn read_github_preview(
@@ -475,15 +512,16 @@ impl Uploads {
         read: crate::model::GithubPreviewRead,
         api: Result<Api, String>,
     ) {
-        let output = self.results.clone();
-        self.pool.spawn(move || {
-            let value = api.and_then(|client| client.get_slow(&read.path, 30));
-            let _ = output.send(Event::GithubPreviewRead {
+        self.spawn_api(
+            api,
+            read,
+            |client, r| client.get_slow(&r.path, 30),
+            move |read, value| Event::GithubPreviewRead {
                 session,
                 read,
                 value,
-            });
-        });
+            },
+        );
     }
 
     pub(super) fn read_vault_item(
@@ -493,16 +531,17 @@ impl Uploads {
         ticket: String,
         api: Result<Api, String>,
     ) {
-        let output = self.results.clone();
-        self.pool.spawn(move || {
-            let value = api.and_then(|client| client.get_slow(&path, 30));
-            let _ = output.send(Event::VaultItem {
+        self.spawn_api(
+            api,
+            path,
+            |client, p| client.get_slow(p, 30),
+            move |path, value| Event::VaultItem {
                 session,
                 path,
                 ticket,
                 value,
-            });
-        });
+            },
+        );
     }
 
     pub(super) fn read_repositories(
@@ -510,11 +549,12 @@ impl Uploads {
         read: crate::view::repositories::Read,
         api: Result<Api, String>,
     ) {
-        let output = self.results.clone();
-        self.pool.spawn(move || {
-            let reply = api.and_then(|client| crate::view::repositories::fetch(&client, &read));
-            let _ = output.send(Event::RepositoryRead { read, reply });
-        });
+        self.spawn_api(
+            api,
+            read,
+            |client, r| crate::view::repositories::fetch(&client, r),
+            |read, reply| Event::RepositoryRead { read, reply },
+        );
     }
 
     pub(super) fn read_connector_repositories(
@@ -522,11 +562,12 @@ impl Uploads {
         read: crate::view::panels::connections::RepositoryRead,
         api: Result<Api, String>,
     ) {
-        let output = self.results.clone();
-        self.pool.spawn(move || {
-            let reply = api.and_then(|client| client.get_slow(read.path, 30));
-            let _ = output.send(Event::ConnectorRepositories { read, reply });
-        });
+        self.spawn_api(
+            api,
+            read,
+            |client, r| client.get_slow(r.path, 30),
+            |read, reply| Event::ConnectorRepositories { read, reply },
+        );
     }
 
     pub(super) fn read_bot_pulls(
@@ -534,8 +575,7 @@ impl Uploads {
         read: crate::view::bot_pulls::Read,
         api: Result<Api, String>,
     ) {
-        let output = self.results.clone();
-        self.pool.spawn(move || {
+        self.spawn_event(move |output| {
             let reply = api.and_then(|client| {
                 crate::view::bot_pulls::fetch(&client, &read, |links| {
                     let _ = output.send(Event::BotPullsRead {
@@ -544,7 +584,7 @@ impl Uploads {
                     });
                 })
             });
-            let _ = output.send(Event::BotPullsRead { read, reply });
+            Event::BotPullsRead { read, reply }
         });
     }
 
@@ -553,12 +593,12 @@ impl Uploads {
         request: crate::view::panels::screen::Request,
         api: Result<Api, String>,
     ) {
-        let output = self.results.clone();
-        self.pool.spawn(move || {
-            let reply =
-                api.and_then(|client| crate::view::panels::screen::fetch(&client, &request));
-            let _ = output.send(Event::Screen { request, reply });
-        });
+        self.spawn_api(
+            api,
+            request,
+            |client, r| crate::view::panels::screen::fetch(&client, r),
+            |request, reply| Event::Screen { request, reply },
+        );
     }
 
     pub(super) fn wait_connector(
@@ -566,14 +606,15 @@ impl Uploads {
         request: crate::view::panels::connections::Request,
         api: Result<Api, String>,
     ) {
-        let output = self.results.clone();
-        self.pool.spawn(move || {
-            let reply = api.and_then(|api| request.execute(&api));
-            let _ = output.send(Event::Connector {
+        self.spawn_api(
+            api,
+            request,
+            |client, r| r.execute(&client),
+            |request, reply| Event::Connector {
                 scope: request.scope,
                 reply,
-            });
-        });
+            },
+        );
     }
 }
 

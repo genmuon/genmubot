@@ -560,12 +560,18 @@ impl Chat {
             .into();
         body["older"] = self.older.into();
         body["next_cursor"] = self.cursor.into();
+        let thinking = self.thinking_entries(bot, thread, room);
+        body["replying"] = (!thinking.is_empty()).into();
+        body["thinking"] = thinking.into();
+        body
+    }
+
+    fn thinking_entries(&self, bot: &str, thread: Option<&str>, room: bool) -> Vec<Value> {
         let actions = self.body["actions"]
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let thinking: Vec<Value> = self
-            .replying_tasks(bot, thread, room)
+        self.replying_tasks(bot, thread, room)
             .map(|task| {
                 let id = task["id"].as_str().unwrap_or("");
                 let step = crate::presentation::queue_ahead(&self.entries, id)
@@ -578,32 +584,11 @@ impl Chat {
                     "plan": crate::presentation::plan(&self.entries, id, actions),
                 })
             })
-            .collect();
-        body["replying"] = (!thinking.is_empty()).into();
-        body["thinking"] = thinking.into();
-        body
+            .collect()
     }
 
     fn prepare(&self, bot: &str, thread: Option<&str>, room: bool) -> super::PreparedChat {
-        let actions_slice = self.body["actions"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let thinking: Vec<Value> = self
-            .replying_tasks(bot, thread, room)
-            .map(|task| {
-                let id = task["id"].as_str().unwrap_or("");
-                let step = crate::presentation::queue_ahead(&self.entries, id)
-                    .map(|ahead| format!("queued:{ahead}"))
-                    .or_else(|| crate::presentation::running_step(&self.entries, id));
-                json!({
-                    "id": id,
-                    "bot_id": task["bot_id"],
-                    "step": step,
-                    "plan": crate::presentation::plan(&self.entries, id, actions_slice),
-                })
-            })
-            .collect();
+        let thinking = self.thinking_entries(bot, thread, room);
         let running = !thinking.is_empty();
         let mut body = self.body.clone();
         let actions = match body.get_mut("actions").map(Value::take) {

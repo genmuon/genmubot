@@ -5,9 +5,10 @@
 //! - Plain Markdown / agent rules (`CLAUDE.md`, `AGENTS.md`, `.cursorrules`, `.windsurfrules`, `*.md`, `*.txt`, `*.mdc`)
 use super::{Source, EXPORT_MESSAGES, MEMORY_LIMIT};
 use base64::Engine as _;
+use genmubot_collab::zip::{Zip, ZipError, ZipLimits};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::HashSet, io::Read};
+use std::collections::HashSet;
 
 /// Max JSON request size for `/api/local-chats/upgrade` and `/preview` (fits base64-encoded 20 MiB ZIP).
 pub const REQUEST_LIMIT: usize = 32 * 1024 * 1024;
@@ -386,39 +387,25 @@ fn decode_file_bytes(file: &ImportedFile) -> Result<Vec<u8>, String> {
     }
 }
 
-/// Bounded Central-Directory ZIP reader built directly on `flate2` (zero extra dependencies).
+/// Bounded Central-Directory ZIP reader backed by `genmubot_collab::zip`.
 fn parse_zip(
     zip_label: &str,
     zip: &[u8],
     remaining_budget: &mut usize,
     out: &mut ParsedFiles,
 ) -> Result<(), String> {
-    let le = |at: usize, bytes: usize| -> Option<usize> {
-        let field = zip.get(at..at.checked_add(bytes)?)?;
-        Some(field.iter().rev().fold(0usize, |n, b| n << 8 | *b as usize))
-    };
-    let last = zip
-        .len()
-        .checked_sub(22)
-        .ok_or_else(|| "导入的文件内容无效".to_owned())?;
-    let end = (last.saturating_sub(65_535)..=last)
-        .rev()
-        .find(|&at| {
-            zip.get(at..at + 4) == Some(b"PK\x05\x06")
-                && le(at + 20, 2).is_some_and(|comment_len| {
-                    at.checked_add(22).and_then(|n| n.checked_add(comment_len)) == Some(zip.len())
-                })
-        })
-        .ok_or_else(|| "导入的文件内容无效".to_owned())?;
-    let raw_total_entries = le(end + 10, 2).ok_or_else(|| "导入的文件内容无效".to_owned())?;
-    let cd_size = le(end + 12, 4).ok_or_else(|| "导入的文件内容无效".to_owned())?;
-    let cd_offset = le(end + 16, 4).ok_or_else(|| "导入的文件内容无效".to_owned())?;
-    let cd_end = cd_offset
-        .checked_add(cd_size)
-        .filter(|&e| e <= end)
-        .ok_or_else(|| "导入的文件内容无效".to_owned())?;
-    if raw_total_entries > MAX_ZIP_ENTRIES {
-        let overflow = raw_total_entries - MAX_ZIP_ENTRIES;
+    let archive = Zip::open_with_limits(
+        zip,
+        ZipLimits {
+            max_entries: MAX_ZIP_ENTRIES,
+            max_entry_bytes: *remaining_budget,
+            max_total_bytes: *remaining_budget,
+            truncate_entries: true,
+        },
+    )
+    .map_err(|_| "导入的文件内容无效".to_owned())?;
+    if archive.raw_entry_count > MAX_ZIP_ENTRIES {
+        let overflow = archive.raw_entry_count - MAX_ZIP_ENTRIES;
         out.skipped.push(SkippedItem {
             source: zip_label.to_owned(),
             reason: format!("压缩包条目超过 {MAX_ZIP_ENTRIES} 个上限，已忽略其余条目"),
@@ -426,8 +413,6 @@ fn parse_zip(
         });
         out.skipped_files += overflow;
     }
-    let total_entries = raw_total_entries.min(MAX_ZIP_ENTRIES);
-    let mut at = cd_offset;
     let before_sources = out.sources.len();
     let before_memory = out.memory.len();
     let before_skipped = out.skipped.len();
@@ -435,57 +420,17 @@ fn parse_zip(
     let mut text_docs_added = 0usize;
     let mut seen_ranges: Vec<(usize, usize)> = Vec::new();
 
-    for _ in 0..total_entries {
-        if at.checked_add(4).and_then(|e| zip.get(at..e)) != Some(b"PK\x01\x02") {
-            return Err("导入的文件内容无效".into());
-        }
-        let (Some(method), Some(crc)) = (
-            at.checked_add(10).and_then(|i| le(i, 2)),
-            at.checked_add(16).and_then(|i| le(i, 4)),
-        ) else {
-            return Err("导入的文件内容无效".into());
-        };
-        let (Some(packed_len), Some(unpacked_len)) = (
-            at.checked_add(20).and_then(|i| le(i, 4)),
-            at.checked_add(24).and_then(|i| le(i, 4)),
-        ) else {
-            return Err("导入的文件内容无效".into());
-        };
-        let (Some(named), Some(extra), Some(comment)) = (
-            at.checked_add(28).and_then(|i| le(i, 2)),
-            at.checked_add(30).and_then(|i| le(i, 2)),
-            at.checked_add(32).and_then(|i| le(i, 2)),
-        ) else {
-            return Err("导入的文件内容无效".into());
-        };
-        let Some(name_start) = at.checked_add(46) else {
-            return Err("导入的文件内容无效".into());
-        };
-        let Some(name_end) = name_start.checked_add(named) else {
-            return Err("导入的文件内容无效".into());
-        };
-        let Some(next_at) = name_end
-            .checked_add(extra)
-            .and_then(|n| n.checked_add(comment))
-            .filter(|&n| n <= cd_end)
-        else {
-            return Err("导入的文件内容无效".into());
-        };
-
-        let Some(raw_name) = zip.get(name_start..name_end) else {
-            return Err("导入的文件内容无效".into());
-        };
-        let Ok(entry_name) = std::str::from_utf8(raw_name) else {
+    for entry in &archive.entries {
+        if !entry.name_utf8 {
             out.skipped.push(SkippedItem {
                 source: zip_label.to_owned(),
                 reason: "跳过文件名不是有效 UTF-8 的压缩包条目".into(),
                 count: 1,
             });
             out.skipped_files += 1;
-            at = next_at;
             continue;
-        };
-        let normalized = entry_name.replace('\\', "/");
+        }
+        let normalized = entry.name.replace('\\', "/");
         let is_dir = normalized.ends_with('/');
         let is_macosx = normalized.starts_with("__MACOSX/") || normalized.contains("/__MACOSX/");
         let entry_label = safe_label(&normalized);
@@ -498,6 +443,7 @@ fn parse_zip(
                     "memories.json" | "genmubot-migration.json"
                 ));
         let wanted_text = !wanted_json && !is_dir && !is_macosx && is_text_rules_name(&base_lower);
+        let unpacked_len = entry.size as usize;
 
         if (wanted_json || wanted_text) && unpacked_len > 0 {
             if matched_entries >= MAX_ZIP_MATCHED_ENTRIES {
@@ -507,7 +453,6 @@ fn parse_zip(
                     count: 1,
                 });
                 out.skipped_files += 1;
-                at = next_at;
                 continue;
             }
             if wanted_text && text_docs_added >= FILE_LIMIT {
@@ -517,7 +462,6 @@ fn parse_zip(
                     count: 1,
                 });
                 out.skipped_files += 1;
-                at = next_at;
                 continue;
             }
             let entry_cap = if wanted_json {
@@ -528,25 +472,9 @@ fn parse_zip(
             if unpacked_len > entry_cap {
                 return Err("导入的文件过大".into());
             }
-            let Some(local) = at.checked_add(42).and_then(|i| le(i, 4)) else {
-                return Err("导入的文件内容无效".into());
-            };
-            if local.checked_add(4).and_then(|e| zip.get(local..e)) != Some(b"PK\x03\x04") {
-                return Err("导入的文件内容无效".into());
-            }
-            let Some(data_start) = local
-                .checked_add(30)
-                .and_then(|n| n.checked_add(le(local.checked_add(26)?, 2)?))
-                .and_then(|n| n.checked_add(le(local.checked_add(28)?, 2)?))
-            else {
-                return Err("导入的文件内容无效".into());
-            };
-            let Some(data_end) = data_start
-                .checked_add(packed_len)
-                .filter(|&e| e <= cd_offset)
-            else {
-                return Err("导入的文件内容无效".into());
-            };
+            let (local, data_end) = archive
+                .entry_span(entry)
+                .map_err(|_| "导入的文件内容无效".to_owned())?;
             if seen_ranges
                 .iter()
                 .any(|&(start, stop)| local < stop && start < data_end)
@@ -554,37 +482,12 @@ fn parse_zip(
                 return Err("导入的文件内容无效".into());
             }
             seen_ranges.push((local, data_end));
-            let Some(packed) = zip.get(data_start..data_end) else {
-                return Err("导入的文件内容无效".into());
-            };
-            let mut extracted = Vec::with_capacity(unpacked_len.min(1024 * 1024));
-            match method {
-                0 => {
-                    if packed.len() > entry_cap {
-                        return Err("导入的文件过大".into());
-                    }
-                    if packed_len != unpacked_len {
-                        return Err("导入的文件内容无效".into());
-                    }
-                    extracted.extend_from_slice(packed);
-                }
-                8 => {
-                    let decoder = flate2::read::DeflateDecoder::new(packed);
-                    decoder
-                        .take(entry_cap as u64 + 1)
-                        .read_to_end(&mut extracted)
-                        .map_err(|_| "导入的文件内容无效".to_owned())?;
-                }
-                _ => return Err("导入的文件内容无效".into()),
-            }
-            if extracted.len() > entry_cap {
-                return Err("导入的文件过大".into());
-            }
-            let mut sum = flate2::Crc::new();
-            sum.update(&extracted);
-            if extracted.len() != unpacked_len || sum.sum() as usize != crc {
-                return Err("导入的文件内容无效".into());
-            }
+            let extracted = archive
+                .read_entry_capped(entry, entry_cap, true)
+                .map_err(|err| match err {
+                    ZipError::SizeLimitExceeded => "导入的文件过大".to_owned(),
+                    _ => "导入的文件内容无效".to_owned(),
+                })?;
             *remaining_budget = remaining_budget.saturating_sub(extracted.len());
             matched_entries += 1;
 
@@ -595,7 +498,6 @@ fn parse_zip(
                     count: 1,
                 });
                 out.skipped_files += 1;
-                at = next_at;
                 continue;
             };
             if wanted_json {
@@ -622,7 +524,6 @@ fn parse_zip(
                 }
             }
         }
-        at = next_at;
     }
 
     if out.sources.len() == before_sources

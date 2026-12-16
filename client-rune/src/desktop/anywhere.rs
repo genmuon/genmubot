@@ -686,7 +686,7 @@ impl Popup {
         self.view.send_key = shown.send_key;
     }
 
-    fn open_card(&mut self, id: u64, bot: String, words: String, initial: Option<String>) {
+    fn open_popup(&mut self, id: u64, bot: String, words: String, quick_ask: bool) {
         if self.view.images.is_none()
             && let Some(wake) = self.wake.clone()
         {
@@ -697,7 +697,7 @@ impl Popup {
             id,
             bot,
             words,
-            quick_ask: false,
+            quick_ask,
             answer: Answer::default(),
             sent: false,
             asking: false,
@@ -707,6 +707,10 @@ impl Popup {
         POPUP_OPEN.store(true, Ordering::Release);
         self.edit = TextEdit::default();
         self.edit.focused = true;
+    }
+
+    fn open_card(&mut self, id: u64, bot: String, words: String, initial: Option<String>) {
+        self.open_popup(id, bot, words, false);
         if let Some(text) = initial {
             self.ask(text);
         }
@@ -714,26 +718,7 @@ impl Popup {
 
     /// Opens the floating popup in Spotlight-style Quick-Ask mode (no selected words required).
     fn open_quick_ask(&mut self, id: u64, bot: String) {
-        if self.view.images.is_none()
-            && let Some(wake) = self.wake.clone()
-        {
-            self.view.images = Some(rune::ImageCache::new(wake));
-        }
-        self.text_menu = None;
-        self.card = Some(Card {
-            id,
-            bot,
-            words: String::new(),
-            quick_ask: true,
-            answer: Answer::default(),
-            sent: false,
-            asking: false,
-            question: String::new(),
-            notice: None,
-        });
-        POPUP_OPEN.store(true, Ordering::Release);
-        self.edit = TextEdit::default();
-        self.edit.focused = true;
+        self.open_popup(id, bot, String::new(), true);
     }
 
     /// Toggles Quick-Ask mode: closes the popup if Quick-Ask is already open; otherwise opens it

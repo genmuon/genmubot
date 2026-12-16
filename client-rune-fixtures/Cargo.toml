@@ -13,3 +13,11 @@ rune = { git = "https://github.com/genmuon/rune", rev = "aa8ae9550d9471c49d718c7
 serde_json = "1"
 
 [workspace]
+
+[patch.crates-io]
+# Vendored patches required by Rune's own Cargo.toml (Cargo does not inherit `[patch]` from dependencies).
+wgpu-hal = { git = "https://github.com/genmuon/rune", rev = "aa8ae9550d9471c49d718c71ec4604b2f702829e" }
+naga = { git = "https://github.com/genmuon/rune", rev = "aa8ae9550d9471c49d718c71ec4604b2f702829e" }
+winit = { git = "https://github.com/genmuon/rune", rev = "aa8ae9550d9471c49d718c71ec4604b2f702829e" }
+sctk-adwaita = { git = "https://github.com/genmuon/rune", rev = "aa8ae9550d9471c49d718c71ec4604b2f702829e" }
+parley_engine = { git = "https://github.com/genmuon/rune", rev = "aa8ae9550d9471c49d718c71ec4604b2f702829e" }

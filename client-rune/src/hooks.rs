@@ -291,10 +291,6 @@ pub trait SessionHooks: Send + Sync {
 
     fn account_reset(&self, _s: &mut State) {}
 
-    fn account_refresh_plan(&self, _s: &mut State) -> bool {
-        false
-    }
-
     #[allow(dead_code)]
     fn account_refresh_after_order(&self, _s: &mut State) -> bool {
         false
@@ -648,8 +644,6 @@ pub trait RuntimeHooks: Send + Sync {
     fn live_panel_path(&self, _state: &State, _panel: Option<&str>) -> Option<String> {
         None
     }
-
-    fn on_appearance_revoked(&self, _state: &mut State) {}
 
     fn on_owned_team_deleted(&self, _state: &mut State, _id: &str) {}
 

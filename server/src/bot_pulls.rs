@@ -114,6 +114,7 @@ const TRACKED_PULL_SELECT: &str = "SELECT p.bot_id,
          LEFT JOIN bot_metadata m ON m.bot_id = p.bot_id
          LEFT JOIN bot_pull_follows f ON f.bot_id = p.bot_id";
 
+#[cfg(test)]
 pub fn tracked_for_pull(
     c: &Connection,
     repo: &str,

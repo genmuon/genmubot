@@ -28,8 +28,12 @@ pub async fn start(child: &mut Child, input: &[u8]) -> io::Result<OwnedHandle> {
     Ok(job)
 }
 
-/// Setup retains this same owned pipe so a login code can reach the contained CLI.
-pub async fn start_setup(child: &mut Child) -> io::Result<(OwnedHandle, ChildStdin)> {
+/// Attaches `child` to an unnamed Windows Job Object configured with
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so dropping the returned handle terminates the tree.
+pub(crate) fn attach_kill_on_close_job(
+    child: &Child,
+    missing_err: &str,
+) -> io::Result<OwnedHandle> {
     // SAFETY: null security attributes and a null name are documented inputs (default
     // descriptor, unnamed job); the returned handle is checked for null below.
     let raw = unsafe { CreateJobObjectW(null(), null()) };
@@ -56,12 +60,18 @@ pub async fn start_setup(child: &mut Child) -> io::Result<(OwnedHandle, ChildStd
     }
     let handle = child
         .raw_handle()
-        .ok_or_else(|| io::Error::other("Missing bridge process"))?;
+        .ok_or_else(|| io::Error::other(missing_err))?;
     // SAFETY: `job` is a live job handle; `handle` is the child's process handle, which tokio
-    // keeps open while `child` (borrowed mutably here) has not been reaped.
+    // keeps open while `child` has not been reaped.
     if unsafe { AssignProcessToJobObject(job.as_raw_handle(), handle) } == 0 {
         return Err(io::Error::last_os_error());
     }
+    Ok(job)
+}
+
+/// Setup retains this same owned pipe so a login code can reach the contained CLI.
+pub async fn start_setup(child: &mut Child) -> io::Result<(OwnedHandle, ChildStdin)> {
+    let job = attach_kill_on_close_job(child, "Missing bridge process")?;
     let mut stdin = child
         .stdin
         .take()

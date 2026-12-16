@@ -168,37 +168,61 @@ impl Thumbs {
     }
 }
 
+fn decode_oriented_image(
+    bytes: &[u8],
+    allowed: Option<&[image::ImageFormat]>,
+) -> Option<(
+    Option<image::ImageFormat>,
+    image::metadata::Orientation,
+    image::DynamicImage,
+)> {
+    use image::{ImageDecoder, ImageReader};
+    let mut reader = ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let format = reader.format();
+    if let Some(allowed) = allowed
+        && !format.is_some_and(|fmt| allowed.contains(&fmt))
+    {
+        return None;
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_000);
+    limits.max_image_height = Some(16_000);
+    limits.max_alloc = Some(THUMB_DECODE_PIXELS * 4);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().ok()?;
+    let (w, h) = decoder.dimensions();
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > THUMB_DECODE_PIXELS {
+        return None;
+    }
+    let orientation = decoder.orientation().ok()?;
+    let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
+    img.apply_orientation(orientation);
+    Some((format, orientation, img))
+}
+
+fn encode_rgba_png(rgba: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+    use image::ImageEncoder;
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
+        .ok()?;
+    Some(png)
+}
+
 /// Decodes and downscales static raster thumbnails off the UI thread so full-resolution images
 /// and raw multi-megabyte payloads are never retained in `THUMBS`. GIFs, SVGs, and unrecognized
 /// formats fall back safely to `PreparedThumbnail::Raw`.
 fn prepare_thumbnail(raw: Vec<u8>) -> PreparedThumbnail {
-    use image::{ImageDecoder, ImageEncoder, ImageFormat, ImageReader};
+    use image::ImageFormat;
 
     type DecodedThumbnail = (u32, u32, Vec<u8>, Vec<u8>, bool);
     let decoded = (|| -> Option<DecodedThumbnail> {
-        let mut reader = ImageReader::new(std::io::Cursor::new(&raw))
-            .with_guessed_format()
-            .ok()?;
-        let format = reader.format()?;
-        if !matches!(
-            format,
-            ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP
-        ) {
-            return None;
-        }
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(16_000);
-        limits.max_image_height = Some(16_000);
-        limits.max_alloc = Some(THUMB_DECODE_PIXELS * 4);
-        reader.limits(limits);
-        let mut decoder = reader.into_decoder().ok()?;
-        let (w, h) = decoder.dimensions();
-        if w == 0 || h == 0 || u64::from(w) * u64::from(h) > THUMB_DECODE_PIXELS {
-            return None;
-        }
-        let orientation = decoder.orientation().ok()?;
-        let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
-        img.apply_orientation(orientation);
+        let (format, orientation, mut img) = decode_oriented_image(
+            &raw,
+            Some(&[ImageFormat::Png, ImageFormat::Jpeg, ImageFormat::WebP]),
+        )?;
         let resized = img.width() > THUMB_MAX_SIDE || img.height() > THUMB_MAX_SIDE;
         if resized {
             img = img.thumbnail(THUMB_MAX_SIDE, THUMB_MAX_SIDE);
@@ -207,17 +231,13 @@ fn prepare_thumbnail(raw: Vec<u8>) -> PreparedThumbnail {
         let (width, height) = rgba.dimensions();
         let raw_rgba = rgba.into_raw();
         let png = if !resized
-            && format == ImageFormat::Png
+            && format == Some(ImageFormat::Png)
             && orientation == image::metadata::Orientation::NoTransforms
             && raw.len() <= 512 * 1024
         {
             raw.clone()
         } else {
-            let mut encoded = Vec::new();
-            image::codecs::png::PngEncoder::new(&mut encoded)
-                .write_image(&raw_rgba, width, height, image::ExtendedColorType::Rgba8)
-                .ok()?;
-            encoded
+            encode_rgba_png(&raw_rgba, width, height)?
         };
         Some((width, height, raw_rgba, png, resized))
     })();
@@ -287,34 +307,10 @@ fn clipboard_image_from_bytes(bytes: &[u8]) -> Option<rune::ClipboardImage> {
     if let Some(direct) = rune::ClipboardImage::from_png(bytes) {
         return Some(direct);
     }
-    use image::{ImageDecoder, ImageEncoder, ImageReader};
-    let mut reader = ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(16_000);
-    limits.max_image_height = Some(16_000);
-    limits.max_alloc = Some(THUMB_DECODE_PIXELS * 4);
-    reader.limits(limits);
-    let mut decoder = reader.into_decoder().ok()?;
-    let (w, h) = decoder.dimensions();
-    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > THUMB_DECODE_PIXELS {
-        return None;
-    }
-    let orientation = decoder.orientation().ok()?;
-    let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
-    img.apply_orientation(orientation);
+    let (_, _, img) = decode_oriented_image(bytes, None)?;
     let rgba = img.into_rgba8();
     let (width, height) = rgba.dimensions();
-    let mut png = Vec::new();
-    image::codecs::png::PngEncoder::new(&mut png)
-        .write_image(
-            rgba.as_raw(),
-            width,
-            height,
-            image::ExtendedColorType::Rgba8,
-        )
-        .ok()?;
+    let png = encode_rgba_png(rgba.as_raw(), width, height)?;
     rune::ClipboardImage::from_png(png)
 }
 
@@ -731,28 +727,20 @@ pub fn request_view(state: &mut State, route: String, name: &str, tx: &mut Tx) {
     });
 }
 
-/// Saves already-fetched bytes (such as exported CSV) to the configured download folder or via
-/// the native Save As dialog, returning `false` when unavailable so the caller can fall back.
-pub fn save_bytes(
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(any(target_os = "ios", target_os = "android"), allow(unused_variables))]
+fn spawn_save_job(
     state: &mut State,
     name: &str,
-    bytes: Vec<u8>,
-    notice: String,
+    thread_name: &'static str,
+    open: bool,
+    phone: &'static str,
+    notice: Option<String>,
+    cancelled: Arc<Mutex<bool>>,
     tx: &mut Tx,
+    current: impl Fn() -> bool + Send + 'static,
+    fetch: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
 ) -> bool {
-    if state.fixture || cfg!(test) {
-        return false;
-    }
-    let cancelled = DOWNLOADS.with(|slot| {
-        let slot = slot.borrow();
-        if slot.pending.is_some() {
-            return None;
-        }
-        Some(slot.cancelled.clone())
-    });
-    let Some(cancelled) = cancelled else {
-        return false;
-    };
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     let (direct, use_dialog) = {
         let folder = Path::new(&state.download_folder);
@@ -777,7 +765,7 @@ pub fn save_bytes(
     );
     let (send, receive) = mpsc::sync_channel(1);
     match std::thread::Builder::new()
-        .name("rune-export".into())
+        .name(thread_name.into())
         .spawn(move || {
             #[cfg(not(any(target_os = "ios", target_os = "android")))]
             let path = match (direct, dialog) {
@@ -789,15 +777,19 @@ pub fn save_bytes(
             let path = direct;
             let result = match path {
                 None => Ok(false),
-                Some(path) => fetch_and_save(&path, use_dialog, &cancelled, || true, || Ok(bytes))
+                Some(path) => fetch_and_save(&path, use_dialog, &cancelled, current, fetch)
                     .and_then(|saved| {
-                        shown("save", saved.is_some(), saved.as_deref().unwrap_or(&path))
+                        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+                        if open && let Some(saved) = &saved {
+                            crate::desktop::open_file(saved);
+                        }
+                        shown(phone, saved.is_some(), saved.as_deref().unwrap_or(&path))
                     }),
             };
             let _ = send.send(result);
         }) {
         Ok(_) => {
-            DOWNLOADS.with(|slot| slot.borrow_mut().pending = Some((Some(notice), receive)));
+            DOWNLOADS.with(|slot| slot.borrow_mut().pending = Some((notice, receive)));
             tx.wake_after(Duration::from_millis(50));
             true
         }
@@ -805,10 +797,41 @@ pub fn save_bytes(
     }
 }
 
+/// Saves already-fetched bytes (such as exported CSV) to the configured download folder or via
+/// the native Save As dialog, returning `false` when unavailable so the caller can fall back.
+pub fn save_bytes(
+    state: &mut State,
+    name: &str,
+    bytes: Vec<u8>,
+    notice: String,
+    tx: &mut Tx,
+) -> bool {
+    if state.fixture || cfg!(test) {
+        return false;
+    }
+    let Some(cancelled) = DOWNLOADS.with(|slot| {
+        let slot = slot.borrow();
+        slot.pending.is_none().then(|| slot.cancelled.clone())
+    }) else {
+        return false;
+    };
+    spawn_save_job(
+        state,
+        name,
+        "rune-export",
+        false,
+        "save",
+        Some(notice),
+        cancelled,
+        tx,
+        || true,
+        || Ok(bytes),
+    )
+}
+
 /// `open`: show the saved file on a desktop. A phone's shell shows or files it itself: `phone`
 /// is what it is asked to do, `save` (an iPhone shows it, Android files it in Downloads) or
 /// `view` (shown only).
-#[cfg_attr(any(target_os = "ios", target_os = "android"), allow(unused_variables))]
 fn request_file(
     state: &mut State,
     name: &str,
@@ -840,64 +863,20 @@ fn request_file(
             return;
         }
     };
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
-    let (direct, use_dialog) = {
-        let folder = Path::new(&state.download_folder);
-        let direct = (!state.download_folder.is_empty() && folder.is_dir())
-            .then(|| folder.join(filename(name)));
-        let use_dialog = direct.is_none();
-        (direct, use_dialog)
-    };
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
-    let dialog = use_dialog.then(|| {
-        crate::view::file_dialog(state, tx, |picker| {
-            picker.set_file_name(filename(name)).save_file()
-        })
-    });
-    #[cfg(any(target_os = "ios", target_os = "android"))]
-    let (direct, use_dialog) = (
-        crate::hooks::default_hooks()
-            .mobile()
-            .scratch()
-            .map(|folder| folder.join(filename(name))),
-        false,
-    );
-    let (send, receive) = mpsc::sync_channel(1);
-    match std::thread::Builder::new()
-        .name("rune-download".into())
-        .spawn(move || {
-            #[cfg(not(any(target_os = "ios", target_os = "android")))]
-            let path = match (direct, dialog) {
-                (Some(path), _) => Some(path),
-                (None, Some(dialog)) => pollster::block_on(dialog).map(|f| f.path().to_owned()),
-                (None, None) => None,
-            };
-            #[cfg(any(target_os = "ios", target_os = "android"))]
-            let path = direct;
-            let result = match path {
-                None => Ok(false),
-                Some(path) => fetch_and_save(
-                    &path,
-                    use_dialog,
-                    &cancelled,
-                    || api.is_current(),
-                    || fetch(&api),
-                )
-                .and_then(|saved| {
-                    #[cfg(not(any(target_os = "ios", target_os = "android")))]
-                    if open && let Some(saved) = &saved {
-                        crate::desktop::open_file(saved);
-                    }
-                    shown(phone, saved.is_some(), saved.as_deref().unwrap_or(&path))
-                }),
-            };
-            let _ = send.send(result);
-        }) {
-        Ok(_) => {
-            DOWNLOADS.with(|slot| slot.borrow_mut().pending = Some((None, receive)));
-            tx.wake_after(Duration::from_millis(50));
-        }
-        Err(_) => state.error = Some("无法打开保存对话框，请重试。".into()),
+    let check_api = api.clone();
+    if !spawn_save_job(
+        state,
+        name,
+        "rune-download",
+        open,
+        phone,
+        None,
+        cancelled,
+        tx,
+        move || check_api.is_current(),
+        move || fetch(&api),
+    ) {
+        state.error = Some("无法打开保存对话框，请重试。".into());
     }
 }
 

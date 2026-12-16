@@ -13,16 +13,8 @@ pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T
 
 /// Pluggable extension for company-scoped space operations (e.g. entry socket proxy in enterprise).
 pub trait SpaceExtension: Send + Sync {
-    #[allow(dead_code)]
-    fn socket_name(&self) -> &'static str {
-        "entry.sock"
-    }
     fn approval_connector(&self) -> &'static str {
         "company-space"
-    }
-    #[allow(dead_code)]
-    fn writable_thread(&self, _author: &str, _bot: &str, _thread: &str) -> bool {
-        false
     }
     fn writable_turn(&self, _c: &Connection, _bot: &str, _task: &str) -> rusqlite::Result<bool> {
         Ok(false)
@@ -38,10 +30,6 @@ pub trait SpaceExtension: Send + Sync {
     }
     fn available_socket<'a>(&'a self, _a: &'a crate::App) -> BoxFuture<'a, Option<PathBuf>> {
         Box::pin(async { None })
-    }
-    #[allow(dead_code)]
-    fn reachable_at<'a>(&'a self, _a: &'a crate::App, _path: &'a FsPath) -> BoxFuture<'a, bool> {
-        Box::pin(async { false })
     }
     fn available_for_private_turn<'a>(
         &'a self,
@@ -764,11 +752,6 @@ fn untitled_for(language: &str, kind: &str) -> &'static str {
 }
 
 /// A new table's fields, in the owner's language.
-pub fn starter_table(c: &Connection) -> String {
-    let language = settings::language(c).map_or("zh", |(code, _)| code);
-    starter_table_for(language)
-}
-
 fn starter_table_for(language: &str) -> String {
     let (name, status, date, options) = match language {
         "en" => ("Name", "Status", "Date", ["To do", "In progress", "Done"]),

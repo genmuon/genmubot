@@ -617,7 +617,12 @@ mod tests {
 
         let a = crate::solo_app();
         let temp = tempfile::tempdir().unwrap();
-        let prefix = temp.path().join("selected npm prefix");
+        // Match upgrade_command's canonical executable even when TMPDIR is a symlink.
+        let prefix = temp
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("selected npm prefix");
         let npm = prefix.join("bin/npm");
         std::fs::create_dir_all(npm.parent().unwrap()).unwrap();
         std::fs::write(&npm, "").unwrap();

@@ -60,37 +60,18 @@ fn grouped_antigravity_preferred<'a>(
         return None;
     }
     listed_models(provider).find_map(|model| {
-        let base = model["id"].as_str().filter(|id| !id.is_empty())?;
-        let effort = pref.strip_prefix(base)?.strip_prefix('-')?;
-        model["efforts"]
-            .as_array()
-            .is_some_and(|levels| levels.iter().any(|level| level.as_str() == Some(effort)))
-            .then_some((model, base, effort))
+        let (base, effort) =
+            crate::composition::models::match_grouped_antigravity_row(model, pref)?;
+        Some((model, base, effort))
     })
 }
 
-fn is_gemini_source(p: &Value) -> bool {
-    matches!(p["id"].as_str(), Some("google" | "vertex")) || p["engine"].as_str() == Some("gemini")
-}
-
-fn normalize_gemini_model(model: &str) -> &str {
-    let mut current = model.trim();
-    loop {
-        if let Some(rest) = current.strip_prefix("google/") {
-            current = rest;
-        } else if let Some(rest) = current.strip_prefix("models/") {
-            current = rest;
-        } else if let Some(rest) = current.strip_prefix("publishers/google/models/") {
-            current = rest;
-        } else {
-            break;
-        }
-    }
-    current
-}
-
 fn matches_model_id(p: &Value, a: &str, b: &str) -> bool {
-    a == b || (is_gemini_source(p) && normalize_gemini_model(a) == normalize_gemini_model(b))
+    crate::composition::models::matches_model_id(
+        crate::composition::models::is_gemini_source(p),
+        a,
+        b,
+    )
 }
 
 fn is_hidden(p: &Value, hidden: &[String], id: &str) -> bool {

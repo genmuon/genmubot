@@ -362,7 +362,6 @@ pub fn native_picker_with<T: Send + 'static>(
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-#[allow(dead_code)]
 pub(in crate::view) fn native_picker(
     s: &mut State,
     tx: &mut rune::Tx,

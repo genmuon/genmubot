@@ -75,13 +75,6 @@ impl AssistantPreview {
     }
 }
 
-pub fn preview_output_line(output: &Value) -> Option<String> {
-    if output["truncated"] == true || output_failed(output) {
-        return None;
-    }
-    message_line(output)
-}
-
 pub fn preview_text_line(content: &str) -> Option<String> {
     let text: String = content
         .split_whitespace()
@@ -126,6 +119,97 @@ pub(super) struct ListPreviews {
     event_ids: Option<String>,
 }
 
+macro_rules! preview_select_cols {
+    () => {
+        "CASE WHEN ce.kind='user_message' THEN
+           COALESCE(NULLIF(TRIM(COALESCE(json_extract(m.payload,'$.display_content'),ce.content)), ''),
+              (SELECT a.filename FROM task_attachments ta JOIN attachments a ON a.id=ta.attachment_id
+               WHERE ta.task_id=ce.task_id ORDER BY ta.position LIMIT 1))
+         WHEN e.kind='bot_file' THEN json_extract(e.data,'$.file.filename') END,
+         CASE WHEN e.kind='output' THEN e.data END,
+         ce.event_id"
+    };
+}
+
+macro_rules! preview_entry_joins {
+    ($ce:literal, $m:literal, $e:literal, $x:literal) => {
+        concat!(
+            "FROM bot_chat_entries ",
+            $ce,
+            "
+             LEFT JOIN bot_messages ",
+            $m,
+            " ON ",
+            $m,
+            ".task_id=",
+            $ce,
+            ".task_id
+             LEFT JOIN events ",
+            $e,
+            " ON ",
+            $e,
+            ".id=",
+            $ce,
+            ".event_id
+             LEFT JOIN thread_tasks ",
+            $x,
+            " ON ",
+            $x,
+            ".task_id=",
+            $ce,
+            ".task_id"
+        )
+    };
+}
+
+macro_rules! preview_visible_where {
+    ($ce:literal, $m:literal, $e:literal, $x:literal, $event_ids_param:literal) => {
+        concat!(
+            "json_extract(",
+            $m,
+            ".payload,'$.hidden') IS NULL
+             AND COALESCE(",
+            $x,
+            ".thread_id,'') NOT LIKE 'bg:%'
+             AND NOT EXISTS(SELECT 1 FROM closed_bot_threads WHERE thread_id=",
+            $x,
+            ".thread_id)
+             AND ((",
+            $ce,
+            ".kind='user_message' AND COALESCE(",
+            $m,
+            ".origin,'user') IN ('user','notice','room'))
+                  OR ",
+            $e,
+            ".kind='bot_file'
+                  OR (",
+            $e,
+            ".kind='output' AND (json_extract(",
+            $e,
+            ".data,'$.type') IN ('assistant','result')
+                      OR (",
+            $event_ids_param,
+            " IS NOT NULL AND ",
+            $ce,
+            ".event_id IN (SELECT value FROM json_each(",
+            $event_ids_param,
+            "))
+                          AND json_extract(",
+            $e,
+            ".data,'$.type')='stream_event' AND EXISTS(
+                          SELECT 1 FROM tasks WHERE id=",
+            $ce,
+            ".task_id AND status='running'))
+                      OR (json_extract(",
+            $e,
+            ".data,'$.type') IN ('item.started','item.updated','item.completed')
+                          AND json_extract(",
+            $e,
+            ".data,'$.item.type')='agent_message'))))"
+        )
+    };
+}
+
 impl ListPreviews {
     fn resolve_row(
         &self,
@@ -148,47 +232,38 @@ impl ListPreviews {
         message_line(&output)
     }
 
+    fn first_visible_row(&self, mut rows: rusqlite::Rows<'_>) -> rusqlite::Result<String> {
+        while let Some(row) = rows.next()? {
+            if let Some(text) = self.resolve_row(row.get(0)?, row.get(1)?, row.get(2)?) {
+                return Ok(text);
+            }
+        }
+        Ok(String::new())
+    }
+
     /// Batched preview resolution for all active bots in one index-seeking query, falling back
     /// per-bot only when a bot's newest candidate row yields no visible preview text.
     pub(super) fn latest_messages_all(
         &self,
         c: &Connection,
     ) -> rusqlite::Result<HashMap<String, String>> {
-        let mut query = c.prepare_cached(
-            "SELECT b.id,
-               CASE WHEN ce.kind='user_message' THEN
-                 COALESCE(NULLIF(TRIM(COALESCE(json_extract(m.payload,'$.display_content'),ce.content)), ''),
-                    (SELECT a.filename FROM task_attachments ta JOIN attachments a ON a.id=ta.attachment_id
-                     WHERE ta.task_id=ce.task_id ORDER BY ta.position LIMIT 1))
-               WHEN e.kind='bot_file' THEN json_extract(e.data,'$.file.filename') END,
-               CASE WHEN e.kind='output' THEN e.data END,
-               ce.event_id,
-               ce.id
+        let mut query = c.prepare_cached(concat!(
+            "SELECT b.id, ",
+            preview_select_cols!(),
+            ", ce.id
              FROM bots b
              LEFT JOIN bot_metadata bm ON bm.bot_id=b.id
              LEFT JOIN bot_chat_entries ce ON ce.id = (
-                 SELECT ce2.id
-                 FROM bot_chat_entries ce2
-                 LEFT JOIN bot_messages m2 ON m2.task_id=ce2.task_id
-                 LEFT JOIN events e2 ON e2.id=ce2.event_id
-                 LEFT JOIN thread_tasks x2 ON x2.task_id=ce2.task_id
-                 WHERE ce2.bot_id=b.id AND json_extract(m2.payload,'$.hidden') IS NULL
-                   AND COALESCE(x2.thread_id,'') NOT LIKE 'bg:%'
-                   AND NOT EXISTS(SELECT 1 FROM closed_bot_threads WHERE thread_id=x2.thread_id)
-                   AND ((ce2.kind='user_message' AND COALESCE(m2.origin,'user') IN ('user','notice','room'))
-                        OR e2.kind='bot_file'
-                        OR (e2.kind='output' AND (json_extract(e2.data,'$.type') IN ('assistant','result')
-                            OR (?1 IS NOT NULL AND ce2.event_id IN (SELECT value FROM json_each(?1))
-                                AND json_extract(e2.data,'$.type')='stream_event' AND EXISTS(
-                                SELECT 1 FROM tasks WHERE id=ce2.task_id AND status='running'))
-                            OR (json_extract(e2.data,'$.type') IN ('item.started','item.updated','item.completed')
-                                AND json_extract(e2.data,'$.item.type')='agent_message'))))
-                 ORDER BY ce2.id DESC LIMIT 1
+                 SELECT ce2.id ",
+            preview_entry_joins!("ce2", "m2", "e2", "x2"),
+            " WHERE ce2.bot_id=b.id AND ",
+            preview_visible_where!("ce2", "m2", "e2", "x2", "?1"),
+            " ORDER BY ce2.id DESC LIMIT 1
              )
              LEFT JOIN bot_messages m ON m.task_id=ce.task_id
              LEFT JOIN events e ON e.id=ce.event_id
              WHERE bm.deleted_at IS NULL",
-        )?;
+        ))?;
         let mut results = HashMap::new();
         let mut fallback_bots = Vec::new();
         let mut rows = query.query(params![self.event_ids])?;
@@ -222,39 +297,17 @@ impl ListPreviews {
         bot: &str,
         before_id: i64,
     ) -> rusqlite::Result<String> {
-        let mut query = c.prepare_cached(
-            "SELECT
-               CASE WHEN ce.kind='user_message' THEN
-                 COALESCE(NULLIF(TRIM(COALESCE(json_extract(m.payload,'$.display_content'),ce.content)), ''),
-                    (SELECT a.filename FROM task_attachments ta JOIN attachments a ON a.id=ta.attachment_id
-                     WHERE ta.task_id=ce.task_id ORDER BY ta.position LIMIT 1))
-               WHEN e.kind='bot_file' THEN json_extract(e.data,'$.file.filename') END,
-               CASE WHEN e.kind='output' THEN e.data END,
-               ce.event_id
-             FROM bot_chat_entries ce
-             LEFT JOIN bot_messages m ON m.task_id=ce.task_id
-             LEFT JOIN events e ON e.id=ce.event_id
-             LEFT JOIN thread_tasks x ON x.task_id=ce.task_id
-             WHERE ce.bot_id=?1 AND ce.id<?2 AND json_extract(m.payload,'$.hidden') IS NULL
-               AND COALESCE(x.thread_id,'') NOT LIKE 'bg:%'
-               AND NOT EXISTS(SELECT 1 FROM closed_bot_threads WHERE thread_id=x.thread_id)
-               AND ((ce.kind='user_message' AND COALESCE(m.origin,'user') IN ('user','notice','room'))
-                    OR e.kind='bot_file'
-                    OR (e.kind='output' AND (json_extract(e.data,'$.type') IN ('assistant','result')
-                        OR (?3 IS NOT NULL AND ce.event_id IN (SELECT value FROM json_each(?3))
-                            AND json_extract(e.data,'$.type')='stream_event' AND EXISTS(
-                            SELECT 1 FROM tasks WHERE id=ce.task_id AND status='running'))
-                        OR (json_extract(e.data,'$.type') IN ('item.started','item.updated','item.completed')
-                            AND json_extract(e.data,'$.item.type')='agent_message'))))
-             ORDER BY ce.id DESC",
-        )?;
-        let mut rows = query.query(params![bot, before_id, self.event_ids])?;
-        while let Some(row) = rows.next()? {
-            if let Some(text) = self.resolve_row(row.get(0)?, row.get(1)?, row.get(2)?) {
-                return Ok(text);
-            }
-        }
-        Ok(String::new())
+        let mut query = c.prepare_cached(concat!(
+            "SELECT ",
+            preview_select_cols!(),
+            " ",
+            preview_entry_joins!("ce", "m", "e", "x"),
+            " WHERE ce.bot_id=?1 AND ce.id<?2 AND ",
+            preview_visible_where!("ce", "m", "e", "x", "?3"),
+            " ORDER BY ce.id DESC",
+        ))?;
+        let res = self.first_visible_row(query.query(params![bot, before_id, self.event_ids])?);
+        res
     }
 
     /// Seek from the newest entry for this bot and stop on the first visible message.
@@ -269,52 +322,31 @@ impl ListPreviews {
         if tabs == Some(&[]) && admin.is_none() {
             return Ok(String::new());
         }
-        let mut query = c.prepare_cached(
-        "SELECT
-           CASE WHEN ce.kind='user_message' THEN
-             COALESCE(NULLIF(TRIM(COALESCE(json_extract(m.payload,'$.display_content'),ce.content)), ''),
-                (SELECT a.filename FROM task_attachments ta JOIN attachments a ON a.id=ta.attachment_id
-                 WHERE ta.task_id=ce.task_id ORDER BY ta.position LIMIT 1))
-           WHEN e.kind='bot_file' THEN json_extract(e.data,'$.file.filename') END,
-           CASE WHEN e.kind='output' THEN e.data END,
-           ce.event_id
-         FROM bot_chat_entries ce
-         LEFT JOIN bot_messages m ON m.task_id=ce.task_id
-         LEFT JOIN events e ON e.id=ce.event_id
-         LEFT JOIN thread_tasks x ON x.task_id=ce.task_id
-         WHERE ce.bot_id=?1 AND json_extract(m.payload,'$.hidden') IS NULL
-           AND COALESCE(x.thread_id,'') NOT LIKE 'bg:%'
-           AND NOT EXISTS(SELECT 1 FROM closed_bot_threads WHERE thread_id=x.thread_id)
-           AND (?2 IS NULL OR COALESCE(x.thread_id,'') IN (SELECT value FROM json_each(?2))
-                OR (?3 IS NOT NULL AND x.thread_id IN (
-                    SELECT s.tab FROM (
-                        SELECT starts.thread_id AS tab, MIN(first.rowid) AS first_id
-                        FROM bot_messages first JOIN thread_tasks starts ON starts.task_id=first.task_id
-                        WHERE first.bot_id=?1 AND first.author IS NOT NULL AND starts.thread_id NOT LIKE 'u-%'
-                        GROUP BY starts.thread_id
-                    ) s JOIN bot_messages author ON author.rowid=s.first_id WHERE author.author=?3)))
-           AND ((ce.kind='user_message' AND COALESCE(m.origin,'user') IN ('user','notice','room'))
-                OR e.kind='bot_file'
-                OR (e.kind='output' AND (json_extract(e.data,'$.type') IN ('assistant','result')
-                    OR (?4 IS NOT NULL AND ce.event_id IN (SELECT value FROM json_each(?4))
-                        AND json_extract(e.data,'$.type')='stream_event' AND EXISTS(
-                        SELECT 1 FROM tasks WHERE id=ce.task_id AND status='running'))
-                    OR (json_extract(e.data,'$.type') IN ('item.started','item.updated','item.completed')
-                        AND json_extract(e.data,'$.item.type')='agent_message'))))
-         ORDER BY ce.id DESC",
-    )?;
-        let mut rows = query.query(params![
+        let mut query = c.prepare_cached(concat!(
+            "SELECT ",
+            preview_select_cols!(),
+            " ",
+            preview_entry_joins!("ce", "m", "e", "x"),
+            " WHERE ce.bot_id=?1
+               AND (?2 IS NULL OR COALESCE(x.thread_id,'') IN (SELECT value FROM json_each(?2))
+                    OR (?3 IS NOT NULL AND x.thread_id IN (
+                        SELECT s.tab FROM (
+                            SELECT starts.thread_id AS tab, MIN(first.rowid) AS first_id
+                            FROM bot_messages first JOIN thread_tasks starts ON starts.task_id=first.task_id
+                            WHERE first.bot_id=?1 AND first.author IS NOT NULL AND starts.thread_id NOT LIKE 'u-%'
+                            GROUP BY starts.thread_id
+                        ) s JOIN bot_messages author ON author.rowid=s.first_id WHERE author.author=?3)))
+               AND ",
+            preview_visible_where!("ce", "m", "e", "x", "?4"),
+            " ORDER BY ce.id DESC",
+        ))?;
+        let res = self.first_visible_row(query.query(params![
             bot,
             tabs.map(|tabs| json!(tabs).to_string()),
             admin,
             self.event_ids
-        ])?;
-        while let Some(row) = rows.next()? {
-            if let Some(text) = self.resolve_row(row.get(0)?, row.get(1)?, row.get(2)?) {
-                return Ok(text);
-            }
-        }
-        Ok(String::new())
+        ])?);
+        res
     }
 }
 

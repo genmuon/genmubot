@@ -47,6 +47,9 @@ pub trait ExternalChannel: Send + Sync {
         Box::pin(async { Ok(Vec::new()) })
     }
     fn spawn_listener(&self, a: App, bot: String, id: String) -> tokio::task::JoinHandle<()>;
+    fn after_connect(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
     fn is_duplicate(&self, id: &str, seen: Option<&str>) -> bool {
         seen == Some(id)
     }
@@ -80,15 +83,225 @@ pub trait ChannelAdapter: Send + Sync {
     }
 }
 
-/// Registry of pluggable external channel adapters attached to `App`.
-#[derive(Default)]
+impl ExternalChannel for Api {
+    fn kind(&self) -> &'static str {
+        "telegram"
+    }
+    fn me(&self) -> BoxFuture<'_, Result<Me, ApiError>> {
+        Box::pin(Api::me(self))
+    }
+    fn text<'a>(&'a self, chat: &'a str, text: &'a str) -> BoxFuture<'a, Result<(), u16>> {
+        Box::pin(Api::text(self, chat, text))
+    }
+    fn approval<'a>(
+        &'a self,
+        chat: &'a str,
+        text: &'a str,
+        action_id: &'a str,
+        lang: &'a str,
+    ) -> BoxFuture<'a, Result<(), u16>> {
+        Box::pin(Api::approval(self, chat, text, action_id, lang))
+    }
+    fn file<'a>(
+        &'a self,
+        chat: &'a str,
+        name: &'a str,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'a, Result<(), u16>> {
+        Box::pin(Api::file(self, chat, name, bytes))
+    }
+    fn typing<'a>(&'a self, chat: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(Api::typing(self, chat))
+    }
+    fn download<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Vec<u8>, u16>> {
+        Box::pin(Api::download(self, url))
+    }
+    fn spawn_listener(&self, a: App, bot: String, id: String) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(telegram::listen(a, bot, id, self.clone()))
+    }
+    fn after_connect(&self) -> BoxFuture<'_, ()> {
+        Box::pin(Api::clear_webhook(self))
+    }
+    fn is_duplicate(&self, _id: &str, _seen: Option<&str>) -> bool {
+        // Telegram's poll already hands each update once, and its numbers restart after a quiet week.
+        false
+    }
+    fn map_download_error(&self, status: u16) -> AttachError {
+        if status == 400 {
+            AttachError::Refused("Telegram 只让机器人下载 20 MB 以内的文件".into())
+        } else {
+            AttachError::Refused("文件没能从 Telegram 下载下来，请再发一次".into())
+        }
+    }
+}
+
+impl ExternalChannel for Slack {
+    fn kind(&self) -> &'static str {
+        "slack"
+    }
+    fn me(&self) -> BoxFuture<'_, Result<Me, ApiError>> {
+        Box::pin(Slack::me(self))
+    }
+    fn text<'a>(&'a self, chat: &'a str, text: &'a str) -> BoxFuture<'a, Result<(), u16>> {
+        Box::pin(Slack::text(self, chat, text))
+    }
+    fn file<'a>(
+        &'a self,
+        chat: &'a str,
+        name: &'a str,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'a, Result<(), u16>> {
+        Box::pin(Slack::file(self, chat, name, bytes))
+    }
+    fn download<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Vec<u8>, u16>> {
+        Box::pin(Slack::download(self, url))
+    }
+    fn missed<'a>(
+        &'a self,
+        chat: &'a str,
+        seen: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Heard>, u16>> {
+        Box::pin(Slack::missed(self, chat, seen))
+    }
+    fn spawn_listener(&self, a: App, bot: String, id: String) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(slack::listen(a, bot, id, self.clone()))
+    }
+    fn is_duplicate(&self, id: &str, seen: Option<&str>) -> bool {
+        !newer(id, seen)
+    }
+}
+
+impl ExternalChannel for Discord {
+    fn kind(&self) -> &'static str {
+        "discord"
+    }
+    fn me(&self) -> BoxFuture<'_, Result<Me, ApiError>> {
+        Box::pin(Discord::me(self))
+    }
+    fn text<'a>(&'a self, chat: &'a str, text: &'a str) -> BoxFuture<'a, Result<(), u16>> {
+        Box::pin(Discord::text(self, chat, text))
+    }
+    fn file<'a>(
+        &'a self,
+        chat: &'a str,
+        name: &'a str,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'a, Result<(), u16>> {
+        Box::pin(Discord::file(self, chat, name, bytes))
+    }
+    fn typing<'a>(&'a self, chat: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(Discord::typing(self, chat))
+    }
+    fn download<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Vec<u8>, u16>> {
+        Box::pin(Discord::download(self, url))
+    }
+    fn missed<'a>(
+        &'a self,
+        chat: &'a str,
+        seen: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Heard>, u16>> {
+        Box::pin(Discord::missed(self, chat, seen))
+    }
+    fn spawn_listener(&self, a: App, bot: String, id: String) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(discord::listen(a, bot, id, self.clone()))
+    }
+    fn is_duplicate(&self, id: &str, seen: Option<&str>) -> bool {
+        !newer(id, seen)
+    }
+    fn map_download_error(&self, _status: u16) -> AttachError {
+        AttachError::Refused("文件没能下载下来，请再发一次".into())
+    }
+}
+
+struct TelegramAdapter;
+impl ChannelAdapter for TelegramAdapter {
+    fn kind(&self) -> &'static str {
+        "telegram"
+    }
+    fn create_link(&self, _bot_name: &str) -> String {
+        String::new()
+    }
+    fn setup_steps(&self) -> &'static [&'static str] {
+        &[]
+    }
+    fn conflict_error(&self) -> &'static str {
+        "这个 Telegram 机器人已经连着别的 Bot"
+    }
+    fn room_refused_error(&self) -> &'static str {
+        "群不能连接 Telegram"
+    }
+    fn build_client(&self, token: &str, _app_token: &str) -> Arc<dyn ExternalChannel> {
+        Arc::new(Api::new(token))
+    }
+}
+
+struct SlackAdapter;
+impl ChannelAdapter for SlackAdapter {
+    fn kind(&self) -> &'static str {
+        "slack"
+    }
+    fn create_link(&self, bot_name: &str) -> String {
+        slack::create_link(bot_name)
+    }
+    fn setup_steps(&self) -> &'static [&'static str] {
+        slack::STEPS
+    }
+    fn uses_app_token(&self) -> bool {
+        true
+    }
+    fn conflict_error(&self) -> &'static str {
+        "这个 Slack 应用已经连着别的 Bot"
+    }
+    fn room_refused_error(&self) -> &'static str {
+        "群不能连接 Slack"
+    }
+    fn build_client(&self, token: &str, app_token: &str) -> Arc<dyn ExternalChannel> {
+        Arc::new(Slack::new(token, app_token))
+    }
+}
+
+struct DiscordAdapter;
+impl ChannelAdapter for DiscordAdapter {
+    fn kind(&self) -> &'static str {
+        "discord"
+    }
+    fn create_link(&self, _bot_name: &str) -> String {
+        discord::CREATE.to_owned()
+    }
+    fn setup_steps(&self) -> &'static [&'static str] {
+        discord::STEPS
+    }
+    fn conflict_error(&self) -> &'static str {
+        "这个 Discord 机器人已经连着别的 Bot"
+    }
+    fn room_refused_error(&self) -> &'static str {
+        "群不能连接 Discord"
+    }
+    fn build_client(&self, token: &str, _app_token: &str) -> Arc<dyn ExternalChannel> {
+        Arc::new(Discord::new(token))
+    }
+}
+
+/// Registry of built-in (`telegram`, `slack`, `discord`) and pluggable external channel adapters.
 pub struct ChannelRegistry {
     adapters: Vec<Arc<dyn ChannelAdapter>>,
 }
 
+impl Default for ChannelRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ChannelRegistry {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            adapters: vec![
+                Arc::new(TelegramAdapter),
+                Arc::new(SlackAdapter),
+                Arc::new(DiscordAdapter),
+            ],
+        }
     }
 
     #[allow(dead_code)]
@@ -110,20 +323,14 @@ impl ChannelRegistry {
     }
 
     pub fn resolve_kind(&self, kind: &str) -> Option<Kind> {
-        match kind {
-            "telegram" => Some(Kind::Telegram),
-            "slack" => Some(Kind::Slack),
-            "discord" => Some(Kind::Discord),
-            other => self
-                .adapter(other)
-                .map(|adapter| Kind::External(adapter.kind())),
-        }
+        self.adapter(kind)
+            .map(|adapter| Kind::from_name(adapter.kind()))
     }
 
     pub fn outside(&self, request: &str) -> bool {
-        ["telegram", "slack", "discord"]
-            .into_iter()
-            .chain(self.adapters.iter().map(|adapter| adapter.kind()))
+        self.adapters
+            .iter()
+            .map(|adapter| adapter.kind())
             .any(|kind| {
                 let prefix = format!("{kind}:");
                 request.starts_with(&prefix)
@@ -1081,6 +1288,14 @@ pub enum Kind {
     External(&'static str),
 }
 impl Kind {
+    fn from_name(name: &'static str) -> Self {
+        match name {
+            "telegram" => Kind::Telegram,
+            "slack" => Kind::Slack,
+            "discord" => Kind::Discord,
+            other => Kind::External(other),
+        }
+    }
     pub fn name(self) -> &'static str {
         match self {
             Kind::Telegram => "telegram",
@@ -1101,87 +1316,16 @@ impl Kind {
     }
 }
 
-#[derive(Clone)]
-enum Client {
-    Telegram(Api),
-    Slack(Slack),
-    Discord(Discord),
-    External(Arc<dyn ExternalChannel>),
+type Client = Arc<dyn ExternalChannel>;
+
+fn client_kind(client: &Client) -> Kind {
+    Kind::from_name(client.kind())
 }
-impl Client {
-    fn kind(&self) -> Kind {
-        match self {
-            Client::Telegram(_) => Kind::Telegram,
-            Client::Slack(_) => Kind::Slack,
-            Client::Discord(_) => Kind::Discord,
-            Client::External(ch) => Kind::External(ch.kind()),
-        }
-    }
-    async fn text(&self, chat: &str, text: &str) -> Result<(), u16> {
-        match self {
-            Client::Telegram(telegram) => telegram.text(chat, text).await,
-            Client::Slack(slack) => slack.text(chat, text).await,
-            Client::Discord(discord) => discord.text(chat, text).await,
-            Client::External(ch) => ch.text(chat, text).await,
-        }
-    }
-    async fn approval(
-        &self,
-        chat: &str,
-        text: &str,
-        action_id: &str,
-        lang: &str,
-    ) -> Result<(), u16> {
-        match self {
-            // Do not pass raw approval summaries through `telegram::readable`, which strips
-            // Markdown tokens (`**`, `` ` ``, `~~`, `[...](...)`) and would mutate shell globs.
-            Client::Telegram(telegram) => telegram.approval(chat, text, action_id, lang).await,
-            Client::Slack(slack) => slack.text(chat, text).await,
-            Client::Discord(discord) => discord.text(chat, text).await,
-            Client::External(ch) => ch.approval(chat, text, action_id, lang).await,
-        }
-    }
-    async fn file(&self, chat: &str, name: &str, bytes: Vec<u8>) -> Result<(), u16> {
-        match self {
-            Client::Telegram(telegram) => telegram.file(chat, name, bytes).await,
-            Client::Slack(slack) => slack.file(chat, name, bytes).await,
-            Client::Discord(discord) => discord.file(chat, name, bytes).await,
-            Client::External(ch) => ch.file(chat, name, bytes).await,
-        }
-    }
-    async fn typing(&self, chat: &str) {
-        match self {
-            Client::Telegram(telegram) => telegram.typing(chat).await,
-            Client::Slack(_) => {}
-            Client::Discord(discord) => discord.typing(chat).await,
-            Client::External(ch) => ch.typing(chat).await,
-        }
-    }
-    async fn download(&self, url: &str) -> Result<Vec<u8>, u16> {
-        match self {
-            Client::Telegram(telegram) => telegram.download(url).await,
-            Client::Slack(slack) => slack.download(url).await,
-            Client::Discord(discord) => discord.download(url).await,
-            Client::External(ch) => ch.download(url).await,
-        }
-    }
-    /// All the private chat's messages after `seen`, oldest first.
-    async fn missed(&self, chat: &str, seen: &str) -> Result<Vec<Heard>, u16> {
-        let mut heard = match self {
-            // Telegram keeps what was not yet asked for.
-            Client::Telegram(_) => Ok(Vec::new()),
-            Client::Slack(slack) => slack.missed(chat, seen).await,
-            Client::Discord(discord) => discord.missed(chat, seen).await,
-            Client::External(ch) => ch.missed(chat, seen).await,
-        }?;
-        heard.sort_by(|a, b| (a.id.len(), &a.id).cmp(&(b.id.len(), &b.id)));
-        Ok(heard)
-    }
-}
+
 /// What the owner sent while no socket was open. False when it couldn't be read: the socket is
 /// then left alone, since one live message would move `seen` past everything missed.
 async fn catch_up(a: &App, bot: &str, id: &str, client: &Client) -> bool {
-    let found = link(&a.db(), bot, client.kind());
+    let found = link(&a.db(), bot, client_kind(client));
     let Some((chat, seen)) = found
         .ok()
         .flatten()
@@ -1189,7 +1333,7 @@ async fn catch_up(a: &App, bot: &str, id: &str, client: &Client) -> bool {
     else {
         return true;
     };
-    let missed = match client.missed(&chat, &seen).await {
+    let mut missed = match client.missed(&chat, &seen).await {
         Ok(missed) => missed,
         Err(401) => {
             broke(a, id);
@@ -1197,6 +1341,7 @@ async fn catch_up(a: &App, bot: &str, id: &str, client: &Client) -> bool {
         }
         Err(_) => return false,
     };
+    missed.sort_by(|a, b| (a.id.len(), &a.id).cmp(&(b.id.len(), &b.id)));
     for heard in missed {
         if !hear_incoming(a, bot, id, client, heard, false).await {
             return false;
@@ -1299,8 +1444,7 @@ pub async fn hear_external(
     ch: &Arc<dyn ExternalChannel>,
     heard: Heard,
 ) -> bool {
-    let client = Client::External(Arc::clone(ch));
-    hear(a, bot, link_id, &client, heard).await
+    hear(a, bot, link_id, ch, heard).await
 }
 
 async fn hear_incoming(
@@ -1314,7 +1458,7 @@ async fn hear_incoming(
     if !a.hooks.policy().accepting_work(a) {
         return false;
     }
-    let kind = client.kind();
+    let kind = client_kind(client);
     let found = link(&a.db(), bot, kind);
     let Ok(Some(found)) = found else {
         return true;
@@ -1341,14 +1485,7 @@ async fn hear_incoming(
         }
         return true;
     };
-    // Telegram's poll already hands each update once, and its numbers restart after a quiet week.
-    // External channels define their own duplicate check (e.g. exact match for opaque message IDs).
-    let again = match client {
-        Client::Telegram(_) => false,
-        Client::Slack(_) | Client::Discord(_) => !newer(&heard.id, found.seen.as_deref()),
-        Client::External(ch) => ch.is_duplicate(&heard.id, found.seen.as_deref()),
-    };
-    if owner != heard.chat || again {
+    if owner != heard.chat || client.is_duplicate(&heard.id, found.seen.as_deref()) {
         return true;
     }
     let mark_seen = || {
@@ -1731,7 +1868,7 @@ async fn try_channel_approval(
     if decision.code.is_none() && !allow_bare_approval {
         return ChannelApprovalOutcome::NotHandled;
     }
-    let channel_kind = client.kind().name();
+    let channel_kind = client.kind();
     enum Resolution {
         NotHandled,
         Notice(String),
@@ -1897,19 +2034,10 @@ async fn attach(
     let bytes = client
         .download(&file.url)
         .await
-        .map_err(|status| match client {
-            Client::Slack(_) if status == 401 => AttachError::Broken,
-            Client::Telegram(_) if status == 400 => {
-                AttachError::Refused("Telegram 只让机器人下载 20 MB 以内的文件".into())
-            }
-            Client::Telegram(_) => {
-                AttachError::Refused("文件没能从 Telegram 下载下来，请再发一次".into())
-            }
-            Client::External(ch) => ch.map_download_error(status),
-            _ => AttachError::Refused("文件没能下载下来，请再发一次".into()),
-        })?;
+        .map_err(|status| client.map_download_error(status))?;
     // A Telegram retry must match the name recorded before the channel migration.
-    let name = if client.kind() == Kind::Telegram && attachments::validate_name(&file.name).is_ok()
+    let name = if client_kind(client) == Kind::Telegram
+        && attachments::validate_name(&file.name).is_ok()
     {
         file.name
     } else {
@@ -1957,7 +2085,7 @@ enum Delivery {
 /// A chat refusal is final, or one blocked chat would stall the queue; 401 breaks the link.
 async fn deliver(a: &App, client: &Client, chat: &str, item: Out) -> Delivery {
     let sent = match item {
-        Out::Text(text) if client.kind() == Kind::Telegram => {
+        Out::Text(text) if client_kind(client) == Kind::Telegram => {
             client.text(chat, &telegram::readable(&text)).await
         }
         Out::Text(text) => client.text(chat, &text).await,
@@ -1990,7 +2118,7 @@ async fn speak_once(
     client: &Client,
     typed: &mut Option<Instant>,
 ) -> bool {
-    let kind = client.kind();
+    let kind = client_kind(client);
     let work = {
         let c = a.db.lock().unwrap();
         link(&c, bot, kind).and_then(|current| {
@@ -2066,26 +2194,11 @@ async fn speak(a: App, bot: String, id: String, client: Client) {
 
 fn start(a: &App, bot: String, id: String, client: Client) {
     tokio::spawn(speak(a.clone(), bot.clone(), id.clone(), client.clone()));
-    match client {
-        Client::Telegram(api) => tokio::spawn(telegram::listen(a.clone(), bot, id, api)),
-        Client::Slack(slack) => tokio::spawn(slack::listen(a.clone(), bot, id, slack)),
-        Client::Discord(discord) => tokio::spawn(discord::listen(a.clone(), bot, id, discord)),
-        Client::External(ch) => ch.spawn_listener(a.clone(), bot, id),
-    };
+    client.spawn_listener(a.clone(), bot, id);
 }
 fn client_of(a: &App, bot: &str, kind: Kind) -> Option<Client> {
     let entry = a.connectors.store.get(&kind.vault(bot))?;
-    Some(match kind {
-        Kind::Telegram => Client::Telegram(Api::new(entry.fields.get("token")?)),
-        Kind::Slack => Client::Slack(Slack::new(
-            entry.fields.get("token")?,
-            entry.fields.get("app_token")?,
-        )),
-        Kind::Discord => Client::Discord(Discord::new(entry.fields.get("token")?)),
-        Kind::External(name) => {
-            Client::External(a.channels.adapter(name)?.load_client(&entry.fields)?)
-        }
-    })
+    a.channels.adapter(kind.name())?.load_client(&entry.fields)
 }
 pub fn spawn_all(a: &App) {
     let links = {
@@ -2151,14 +2264,9 @@ fn view(
         return Ok(json!({"telegram":row}));
     }
     let name: String = c.query_row("SELECT name FROM bots WHERE id=?1", [bot], |r| r.get(0))?;
-    let (create, steps) = match kind {
-        Kind::Slack => (slack::create_link(&name), slack::STEPS),
-        Kind::Discord => (discord::CREATE.to_owned(), discord::STEPS),
-        Kind::External(id) => match registry.adapter(id) {
-            Some(adapter) => (adapter.create_link(&name), adapter.setup_steps()),
-            None => (String::new(), &[][..]),
-        },
-        Kind::Telegram => unreachable!(),
+    let (create, steps) = match registry.adapter(kind.name()) {
+        Some(adapter) => (adapter.create_link(&name), adapter.setup_steps()),
+        None => (String::new(), &[][..]),
     };
     Ok(json!({kind.name():row,"create":create,"steps":steps}))
 }
@@ -2191,15 +2299,11 @@ fn save_link(
     let replaced: Option<String> = {
         let c = a.db.lock().unwrap();
         if taken(&c, kind, &me.account, bot)? {
-            return Err(conflict(match kind {
-                Kind::Telegram => "这个 Telegram 机器人已经连着别的 Bot",
-                Kind::Slack => "这个 Slack 应用已经连着别的 Bot",
-                Kind::Discord => "这个 Discord 机器人已经连着别的 Bot",
-                Kind::External(id) => a
-                    .channels
-                    .adapter(id)
+            return Err(conflict(
+                a.channels
+                    .adapter(kind.name())
                     .map_or("已经设置好了", |adapter| adapter.conflict_error()),
-            }));
+            ));
         }
         c.query_row(
             "SELECT bot_id FROM channel_links WHERE kind=?1 AND account=?2 AND bot_id<>?3",
@@ -2212,14 +2316,10 @@ fn save_link(
         .store
         .update(&kind.vault(bot), |entry| {
             entry.fields.insert("token".into(), token.to_owned());
-            let save_app_token = match kind {
-                Kind::Slack => true,
-                Kind::External(id) => a
-                    .channels
-                    .adapter(id)
-                    .is_some_and(|adapter| adapter.uses_app_token()),
-                _ => false,
-            };
+            let save_app_token = a
+                .channels
+                .adapter(kind.name())
+                .is_some_and(|adapter| adapter.uses_app_token());
             if save_app_token {
                 entry
                     .fields
@@ -2257,15 +2357,10 @@ fn refuse_rooms(a: &App, bot: &str, kind: Kind) -> Result<(), ApiError> {
             .unwrap()
             .query_row("SELECT provider FROM bots WHERE id=?1", [bot], |r| r.get(0))?;
     if provider == rooms::PROVIDER {
-        return Err(bad(match kind {
-            Kind::Telegram => "群不能连接 Telegram",
-            Kind::Slack => "群不能连接 Slack",
-            Kind::Discord => "群不能连接 Discord",
-            Kind::External(id) => a
-                .channels
-                .adapter(id)
-                .map_or("请求无效", |adapter| adapter.room_refused_error()),
-        }));
+        return Err(bad(a
+            .channels
+            .adapter(kind.name())
+            .map_or("请求无效", |adapter| adapter.room_refused_error())));
     }
     Ok(())
 }
@@ -2278,18 +2373,11 @@ async fn connect(
     owner: Option<String>,
 ) -> ApiResult {
     let (token, app_token) = (connect.token.trim(), connect.app_token.trim());
-    let client = match kind {
-        Kind::Telegram => Client::Telegram(Api::new(token)),
-        Kind::Slack => Client::Slack(Slack::new(token, app_token)),
-        Kind::Discord => Client::Discord(Discord::new(token)),
-        Kind::External(id) => {
-            let adapter = a
-                .channels
-                .adapter(id)
-                .ok_or_else(|| unknown("未知的渠道"))?;
-            Client::External(adapter.build_client(token, app_token))
-        }
-    };
+    let adapter = a
+        .channels
+        .adapter(kind.name())
+        .ok_or_else(|| unknown("未知的渠道"))?;
+    let client = adapter.build_client(token, app_token);
     connect_client(a, bot, client, token, app_token, owner).await
 }
 async fn connect_client(
@@ -2300,18 +2388,11 @@ async fn connect_client(
     app_token: &str,
     owner: Option<String>,
 ) -> ApiResult {
-    let kind = client.kind();
+    let kind = client_kind(&client);
     refuse_rooms(&a, &bot, kind)?;
-    let me = match &client {
-        Client::Telegram(telegram) => telegram.me().await?,
-        Client::Slack(slack) => slack.me().await?,
-        Client::Discord(discord) => discord.me().await?,
-        Client::External(ch) => ch.me().await?,
-    };
+    let me = client.me().await?;
     let (id, result) = save_link(&a, &bot, kind, token, app_token, me, owner)?;
-    if let Client::Telegram(telegram) = &client {
-        telegram.clear_webhook().await;
-    }
+    client.after_connect().await;
     start(&a, bot, id, client);
     Ok(Json(result))
 }
@@ -2339,9 +2420,6 @@ pub fn forget_all(a: &App) -> Result<(), ApiError> {
         let rows = q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
         rows
     };
-    keys.extend(a.connectors.store.ids("telegram:"));
-    keys.extend(a.connectors.store.ids("slack:"));
-    keys.extend(a.connectors.store.ids("discord:"));
     for adapter in a.channels.adapters() {
         keys.extend(a.connectors.store.ids(&format!("{}:", adapter.kind())));
     }
@@ -2390,17 +2468,14 @@ pub fn routes(registry: &ChannelRegistry) -> Router<App> {
         .delete(move |State(a): State<App>, Path(bot): Path<String>| disconnect(a, bot, kind))
     }
     let mut router = Router::new()
-        .route("/api/bots/{id}/telegram", one(Kind::Telegram))
         .route("/api/bots/{id}/telegram/create", post(telegram::create))
         .route(
             "/api/bots/{id}/telegram/look",
             post(telegram::dress_up).layer(DefaultBodyLimit::max(telegram::PHOTO_LIMIT)),
-        )
-        .route("/api/bots/{id}/slack", one(Kind::Slack))
-        .route("/api/bots/{id}/discord", one(Kind::Discord));
+        );
     for adapter in registry.adapters() {
         let path = format!("/api/bots/{{id}}/{}", adapter.kind());
-        router = router.route(&path, one(Kind::External(adapter.kind())));
+        router = router.route(&path, one(Kind::from_name(adapter.kind())));
     }
     router
 }

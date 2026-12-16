@@ -218,43 +218,75 @@ fn directives(policy: &str) -> Result<std::collections::BTreeMap<&str, Vec<&str>
     Ok(directives)
 }
 
+type PolicyMap<'a> = std::collections::BTreeMap<&'a str, Vec<&'a str>>;
+
+fn validate_headers<'a>(
+    page: &'a SandboxedPage,
+    limit: usize,
+    failed: &str,
+) -> Result<PolicyMap<'a>, String> {
+    if page.body.len() > limit {
+        return Err(failed.to_string());
+    }
+    let header = |name: &str| {
+        let mut found = page
+            .headers
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case(name));
+        let (_, value) = found.next()?;
+        if found.next().is_some() || value.contains(['\r', '\n']) {
+            None
+        } else {
+            Some(value.as_str())
+        }
+    };
+    if header("content-type") != Some("text/html; charset=utf-8")
+        || header("referrer-policy") != Some("no-referrer")
+        || header("cache-control") != Some("no-store")
+    {
+        return Err(failed.to_string());
+    }
+    directives(header("content-security-policy").ok_or_else(|| failed.to_string())?)
+}
+
+fn is_safe_script_source(source: &str) -> bool {
+    if source == "'none'" {
+        return true;
+    }
+    ["'nonce-", "'sha256-", "'sha384-", "'sha512-"]
+        .iter()
+        .any(|prefix| {
+            source
+                .strip_prefix(prefix)
+                .and_then(|tail| tail.strip_suffix('\''))
+                .is_some_and(|token| {
+                    !token.is_empty()
+                        && token.len() <= 256
+                        && token
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"+/=_-".contains(&b))
+                })
+        })
+}
+
 impl Document {
     pub fn from_backend(spec: &ContentSpec, page: SandboxedPage) -> Result<Self, String> {
-        let failed = || "后台返回了不安全的内容视图。".to_string();
+        let failed = "后台返回了不安全的内容视图。";
         if matches!(
             spec,
             ContentSpec::LocalDocument { .. } | ContentSpec::CodePreview { .. }
-        ) || page.body.len() > DOCUMENT_LIMIT
-        {
-            return Err(failed());
+        ) {
+            return Err(failed.to_string());
         }
-        let header = |name: &str| {
-            let mut found = page
-                .headers
-                .iter()
-                .filter(|(key, _)| key.eq_ignore_ascii_case(name));
-            let (_, value) = found.next()?;
-            if found.next().is_some() || value.contains(['\r', '\n']) {
-                None
-            } else {
-                Some(value.as_str())
-            }
-        };
-        if header("content-type") != Some("text/html; charset=utf-8")
-            || header("referrer-policy") != Some("no-referrer")
-            || header("cache-control") != Some("no-store")
-        {
-            return Err(failed());
-        }
-        let policy = directives(header("content-security-policy").ok_or_else(failed)?)?;
-        let sandbox = policy.get("sandbox").ok_or_else(failed)?;
+        let policy = validate_headers(&page, DOCUMENT_LIMIT, failed)?;
+        let sandbox = policy.get("sandbox").ok_or_else(|| failed.to_string())?;
         let none = |name| {
             policy
                 .get(name)
                 .is_some_and(|values| values.as_slice() == ["'none'"])
         };
         if !none("frame-src") {
-            return Err(failed());
+            return Err(failed.to_string());
         }
         match spec {
             ContentSpec::Mail { .. } => {
@@ -270,10 +302,80 @@ impl Document {
                     || !none("script-src")
                     || !none("object-src")
                 {
-                    return Err(failed());
+                    return Err(failed.to_string());
                 }
             }
             ContentSpec::LocalDocument { .. } | ContentSpec::CodePreview { .. } => unreachable!(),
+        }
+        Ok(Self {
+            headers: page.headers,
+            body: page.body,
+        })
+    }
+
+    fn validate_local_envelope(
+        page: SandboxedPage,
+        allow_local_frame: bool,
+        failed: &str,
+    ) -> Result<Self, String> {
+        // A 25 MiB attachment becomes roughly 34 MiB of base64 plus the bundled renderer.
+        let policy = validate_headers(&page, LOCAL_DOCUMENT_LIMIT, failed)?;
+        let sandbox = policy.get("sandbox").ok_or_else(|| failed.to_string())?;
+        if sandbox.iter().any(|flag| *flag != "allow-scripts") {
+            return Err(failed.to_string());
+        }
+        for name in [
+            "default-src",
+            "connect-src",
+            "object-src",
+            "base-uri",
+            "form-action",
+        ] {
+            if policy
+                .get(name)
+                .is_none_or(|values| values.as_slice() != ["'none'"])
+            {
+                return Err(failed.to_string());
+            }
+        }
+        let frame_ok = if allow_local_frame {
+            policy.get("frame-src").is_some_and(|values| {
+                !values.is_empty()
+                    && !(values.contains(&"'none'") && values.len() > 1)
+                    && values
+                        .iter()
+                        .all(|source| ["'none'", "'self'", "about:"].contains(source))
+            })
+        } else {
+            policy
+                .get("frame-src")
+                .is_some_and(|values| values.as_slice() == ["'none'"])
+        };
+        if !frame_ok {
+            return Err(failed.to_string());
+        }
+        if let Some(scripts) = policy.get("script-src") {
+            if scripts.is_empty() || scripts.iter().any(|source| !is_safe_script_source(source)) {
+                return Err(failed.to_string());
+            }
+        } else if !sandbox.is_empty() {
+            return Err(failed.to_string());
+        }
+        for name in ["img-src", "media-src", "font-src"] {
+            if policy.get(name).is_some_and(|values| {
+                values
+                    .iter()
+                    .any(|source| !["'none'", "data:", "blob:"].contains(source))
+            }) {
+                return Err(failed.to_string());
+            }
+        }
+        if policy.get("worker-src").is_some_and(|values| {
+            values
+                .iter()
+                .any(|source| !["'none'", "blob:"].contains(source))
+        }) {
+            return Err(failed.to_string());
         }
         Ok(Self {
             headers: page.headers,
@@ -285,196 +387,13 @@ impl Document {
     /// not sanitize arbitrary attachment HTML: `documents.rs` must construct the DOM
     /// from parsed runs/blocks and keep all attachment strings out of executable code.
     pub fn from_local(page: SandboxedPage) -> Result<Self, String> {
-        let failed = || "本地文件预览缺少隔离策略。".to_string();
-        // A 25 MiB attachment becomes roughly 34 MiB of base64 plus the bundled renderer.
-        if page.body.len() > LOCAL_DOCUMENT_LIMIT {
-            return Err(failed());
-        }
-        let header = |name: &str| {
-            let mut found = page
-                .headers
-                .iter()
-                .filter(|(key, _)| key.eq_ignore_ascii_case(name));
-            let (_, value) = found.next()?;
-            if found.next().is_some() || value.contains(['\r', '\n']) {
-                None
-            } else {
-                Some(value.as_str())
-            }
-        };
-        if header("content-type") != Some("text/html; charset=utf-8")
-            || header("referrer-policy") != Some("no-referrer")
-            || header("cache-control") != Some("no-store")
-        {
-            return Err(failed());
-        }
-        let policy = directives(header("content-security-policy").ok_or_else(failed)?)?;
-        let sandbox = policy.get("sandbox").ok_or_else(failed)?;
-        if sandbox.iter().any(|flag| *flag != "allow-scripts") {
-            return Err(failed());
-        }
-        for name in [
-            "default-src",
-            "connect-src",
-            "frame-src",
-            "object-src",
-            "base-uri",
-            "form-action",
-        ] {
-            if policy
-                .get(name)
-                .is_none_or(|values| values.as_slice() != ["'none'"])
-            {
-                return Err(failed());
-            }
-        }
-        if let Some(scripts) = policy.get("script-src") {
-            let safe_source = |source: &&str| {
-                if *source == "'none'" {
-                    return true;
-                }
-                ["'nonce-", "'sha256-", "'sha384-", "'sha512-"]
-                    .iter()
-                    .any(|prefix| {
-                        source
-                            .strip_prefix(prefix)
-                            .and_then(|tail| tail.strip_suffix('\''))
-                            .is_some_and(|token| {
-                                !token.is_empty()
-                                    && token.len() <= 256
-                                    && token
-                                        .bytes()
-                                        .all(|b| b.is_ascii_alphanumeric() || b"+/=_-".contains(&b))
-                            })
-                    })
-            };
-            if scripts.is_empty() || scripts.iter().any(|source| !safe_source(source)) {
-                return Err(failed());
-            }
-        } else if !sandbox.is_empty() {
-            return Err(failed());
-        }
-        for name in ["img-src", "media-src", "font-src"] {
-            if policy.get(name).is_some_and(|values| {
-                values
-                    .iter()
-                    .any(|source| !["'none'", "data:", "blob:"].contains(source))
-            }) {
-                return Err(failed());
-            }
-        }
-        if policy.get("worker-src").is_some_and(|values| {
-            values
-                .iter()
-                .any(|source| !["'none'", "blob:"].contains(source))
-        }) {
-            return Err(failed());
-        }
-        Ok(Self {
-            headers: page.headers,
-            body: page.body,
-        })
+        Self::validate_local_envelope(page, false, "本地文件预览缺少隔离策略。")
     }
 
     /// Accepts only the bundled offline code-preview envelope: zero network, zero
     /// `allow-same-origin`, zero `unsafe-eval`, and strictly local `frame-src` for HTML `srcdoc`.
     pub fn from_code_preview(page: SandboxedPage) -> Result<Self, String> {
-        let failed = || "代码预览缺少隔离策略。".to_string();
-        if page.body.len() > LOCAL_DOCUMENT_LIMIT {
-            return Err(failed());
-        }
-        let header = |name: &str| {
-            let mut found = page
-                .headers
-                .iter()
-                .filter(|(key, _)| key.eq_ignore_ascii_case(name));
-            let (_, value) = found.next()?;
-            if found.next().is_some() || value.contains(['\r', '\n']) {
-                None
-            } else {
-                Some(value.as_str())
-            }
-        };
-        if header("content-type") != Some("text/html; charset=utf-8")
-            || header("referrer-policy") != Some("no-referrer")
-            || header("cache-control") != Some("no-store")
-        {
-            return Err(failed());
-        }
-        let policy = directives(header("content-security-policy").ok_or_else(failed)?)?;
-        let sandbox = policy.get("sandbox").ok_or_else(failed)?;
-        if sandbox.iter().any(|flag| *flag != "allow-scripts") {
-            return Err(failed());
-        }
-        for name in [
-            "default-src",
-            "connect-src",
-            "object-src",
-            "base-uri",
-            "form-action",
-        ] {
-            if policy
-                .get(name)
-                .is_none_or(|values| values.as_slice() != ["'none'"])
-            {
-                return Err(failed());
-            }
-        }
-        if policy.get("frame-src").is_none_or(|values| {
-            values.is_empty()
-                || (values.contains(&"'none'") && values.len() > 1)
-                || values
-                    .iter()
-                    .any(|source| !["'none'", "'self'", "about:"].contains(source))
-        }) {
-            return Err(failed());
-        }
-        if let Some(scripts) = policy.get("script-src") {
-            let safe_source = |source: &&str| {
-                if *source == "'none'" {
-                    return true;
-                }
-                ["'nonce-", "'sha256-", "'sha384-", "'sha512-"]
-                    .iter()
-                    .any(|prefix| {
-                        source
-                            .strip_prefix(prefix)
-                            .and_then(|tail| tail.strip_suffix('\''))
-                            .is_some_and(|token| {
-                                !token.is_empty()
-                                    && token.len() <= 256
-                                    && token
-                                        .bytes()
-                                        .all(|b| b.is_ascii_alphanumeric() || b"+/=_-".contains(&b))
-                            })
-                    })
-            };
-            if scripts.is_empty() || scripts.iter().any(|source| !safe_source(source)) {
-                return Err(failed());
-            }
-        } else if !sandbox.is_empty() {
-            return Err(failed());
-        }
-        for name in ["img-src", "media-src", "font-src"] {
-            if policy.get(name).is_some_and(|values| {
-                values
-                    .iter()
-                    .any(|source| !["'none'", "data:", "blob:"].contains(source))
-            }) {
-                return Err(failed());
-            }
-        }
-        if policy.get("worker-src").is_some_and(|values| {
-            values
-                .iter()
-                .any(|source| !["'none'", "blob:"].contains(source))
-        }) {
-            return Err(failed());
-        }
-        Ok(Self {
-            headers: page.headers,
-            body: page.body,
-        })
+        Self::validate_local_envelope(page, true, "代码预览缺少隔离策略。")
     }
 }
 

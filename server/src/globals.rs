@@ -48,7 +48,7 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ("islands.rs", "static SECRET_CLIENT", "An HTTP client holds no one's state."),
     ("islands.rs", "static TEST_CLIENT", "A test-hook HTTP client holds no one's state."),
     ("islands.rs", "static TEST_SECRET_CLIENT", "A test-hook HTTP client holds no one's state."),
-    ("lib.rs", "service::home()", "The process's own crash reports, at startup."),
+    ("bootstrap.rs", "service::home()", "The process's own crash reports, at startup."),
     ("lib.rs", "static ACTIVE_BUNDLE", "Edition extension bundle registered once at process startup; contains no per-user state."),
     ("lib.rs", "static OSS", "Pure OSS fallback extension bundle; stateless default hooks."),
     ("local_chats/sources.rs", "static HEADS", "Keyed by absolute path and the file's size and time; each person's folders are their own paths."),

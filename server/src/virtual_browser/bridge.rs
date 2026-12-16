@@ -290,15 +290,6 @@ fn surface_input(parsed: ScreenInput) -> Result<SurfaceInput, String> {
     Ok(input)
 }
 
-/// Dispatches an owner input event to a bot's virtual browser surface (requires active takeover).
-pub async fn handle_input(
-    surfaces: &VirtualSurfaceManager,
-    bot_id: &str,
-    input_json: Value,
-) -> Result<Value, String> {
-    send_owner_input(surfaces, bot_id, parse_surface_input(&input_json)?).await
-}
-
 /// The HTTP route already validated the display and refreshed the owner's lease.
 pub(crate) async fn handle_screen_input(
     surfaces: &VirtualSurfaceManager,

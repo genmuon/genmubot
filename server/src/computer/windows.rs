@@ -194,6 +194,9 @@ pub(super) fn target_monitor(display: Option<&str>) -> Option<Monitor> {
     select_monitor(&desktop::monitors(), display)
 }
 
+#[cfg(windows)]
+pub(super) use desktop::capture_region_bgra;
+
 #[cfg(not(test))]
 mod desktop {
     use super::{Button, Desktop, Event, Monitor, MouseButton, MAX_CLIPBOARD_BYTES};
@@ -385,27 +388,39 @@ mod desktop {
         super::select_monitor(&monitors(), display)
     }
 
-    /// The selected (or primary) display with the pointer in it, as a JPEG.
-    pub(super) fn screen(display: Option<&str>) -> Result<String, String> {
-        use base64::Engine;
-        let failed = || "无法截取屏幕。".to_owned();
-        let monitor = target_monitor(display).ok_or_else(failed)?;
-        let (origin_x, origin_y, w, h) = (monitor.left, monitor.top, monitor.width, monitor.height);
-        if w <= 0 || h <= 0 {
-            return Err(failed());
+    /// Captures the `(origin_x, origin_y, src_w, src_h)` desktop rectangle into `pixels` as
+    /// top-down 32-bit BGRA scaled to `(dst_w, dst_h)`, compositing the live cursor when visible.
+    pub(in crate::computer) fn capture_region_bgra(
+        origin_x: i32,
+        origin_y: i32,
+        src_w: i32,
+        src_h: i32,
+        dst_w: i32,
+        dst_h: i32,
+        pixels: &mut Vec<u8>,
+    ) -> bool {
+        if src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0 {
+            return false;
         }
-        // Larger than what a bot is shown: text has to stay readable on a phone.
-        let scale = (1600.0 / f64::from(w.max(h))).min(1.0);
-        let fit = |n: i32| ((f64::from(n) * scale) as i32).max(1);
-        let (tw, th) = (fit(w), fit(h));
-        let mut pixels = vec![0u8; tw as usize * th as usize * 4];
-        // SAFETY: GDI objects created here are released before the block ends (GDI calls on a
-        // null handle just fail); `pixels` holds tw * th 32-bit pixels, the top-down DIB that
-        // GetDIBits writes.
-        let copied = unsafe {
+        pixels.resize(dst_w as usize * dst_h as usize * 4, 0);
+        // SAFETY: each GDI handle is null-checked and released on every path; `pixels` holds
+        // `dst_w * dst_h` 32-bit pixels matching the top-down DIB that `GetDIBits` writes.
+        unsafe {
             let screen = GetDC(std::ptr::null_mut());
+            if screen.is_null() {
+                return false;
+            }
             let memory = CreateCompatibleDC(screen);
-            let bitmap = CreateCompatibleBitmap(screen, tw, th);
+            if memory.is_null() {
+                ReleaseDC(std::ptr::null_mut(), screen);
+                return false;
+            }
+            let bitmap = CreateCompatibleBitmap(screen, dst_w, dst_h);
+            if bitmap.is_null() {
+                DeleteDC(memory);
+                ReleaseDC(std::ptr::null_mut(), screen);
+                return false;
+            }
             let old = SelectObject(memory, bitmap);
             SetStretchBltMode(memory, HALFTONE);
             SetBrushOrgEx(memory, 0, 0, std::ptr::null_mut());
@@ -413,13 +428,13 @@ mod desktop {
                 memory,
                 0,
                 0,
-                tw,
-                th,
+                dst_w,
+                dst_h,
                 screen,
                 origin_x,
                 origin_y,
-                w,
-                h,
+                src_w,
+                src_h,
                 SRCCOPY | CAPTUREBLT,
             ) != 0;
             // A copy of the screen leaves the pointer out. Subtract cursor hotspot and monitor origin.
@@ -427,7 +442,7 @@ mod desktop {
                 cbSize: size_of::<CURSORINFO>() as u32,
                 ..Default::default()
             };
-            if GetCursorInfo(&mut cursor) != 0 && cursor.flags & CURSOR_SHOWING != 0 {
+            if copied && GetCursorInfo(&mut cursor) != 0 && cursor.flags & CURSOR_SHOWING != 0 {
                 let mut icon_info = ICONINFO::default();
                 let (hot_x, hot_y) = if GetIconInfo(cursor.hCursor, &mut icon_info) != 0 {
                     if !icon_info.hbmMask.is_null() {
@@ -442,13 +457,13 @@ mod desktop {
                 };
                 let rel_x = cursor.ptScreenPos.x - origin_x - hot_x;
                 let rel_y = cursor.ptScreenPos.y - origin_y - hot_y;
-                if rel_x >= -64 && rel_x < w + 64 && rel_y >= -64 && rel_y < h + 64 {
-                    let x = (f64::from(rel_x) * scale) as i32;
-                    let y = (f64::from(rel_y) * scale) as i32;
+                if rel_x >= -64 && rel_x < src_w + 64 && rel_y >= -64 && rel_y < src_h + 64 {
+                    let scale_x = f64::from(dst_w) / f64::from(src_w);
+                    let scale_y = f64::from(dst_h) / f64::from(src_h);
                     DrawIconEx(
                         memory,
-                        x,
-                        y,
+                        (f64::from(rel_x) * scale_x) as i32,
+                        (f64::from(rel_y) * scale_y) as i32,
                         cursor.hCursor,
                         0,
                         0,
@@ -459,35 +474,53 @@ mod desktop {
                 }
             }
             SelectObject(memory, old);
-            let mut info = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: tw,
-                    // Top row first.
-                    biHeight: -th,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB,
+            if copied {
+                let mut info = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: dst_w,
+                        // Top row first.
+                        biHeight: -dst_h,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB,
+                        ..Default::default()
+                    },
                     ..Default::default()
-                },
-                ..Default::default()
-            };
-            let rows = GetDIBits(
-                memory,
-                bitmap,
-                0,
-                th as u32,
-                pixels.as_mut_ptr().cast(),
-                &mut info,
-                DIB_RGB_COLORS,
-            );
-            copied &= rows == th;
+                };
+                let rows = GetDIBits(
+                    memory,
+                    bitmap,
+                    0,
+                    dst_h as u32,
+                    pixels.as_mut_ptr().cast(),
+                    &mut info,
+                    DIB_RGB_COLORS,
+                );
+                copied = rows == dst_h;
+            }
             DeleteObject(bitmap);
             DeleteDC(memory);
             ReleaseDC(std::ptr::null_mut(), screen);
             copied
-        };
-        if !copied {
+        }
+    }
+
+    /// The selected (or primary) display with the pointer in it, as a JPEG.
+    pub(super) fn screen(display: Option<&str>) -> Result<String, String> {
+        use base64::Engine;
+        let failed = || "无法截取屏幕。".to_owned();
+        let monitor = target_monitor(display).ok_or_else(failed)?;
+        let (origin_x, origin_y, w, h) = (monitor.left, monitor.top, monitor.width, monitor.height);
+        if w <= 0 || h <= 0 {
+            return Err(failed());
+        }
+        // Larger than what a bot is shown: text has to stay readable on a phone.
+        let scale = (1600.0 / f64::from(w.max(h))).min(1.0);
+        let fit = |n: i32| ((f64::from(n) * scale) as i32).max(1);
+        let (tw, th) = (fit(w), fit(h));
+        let mut pixels = Vec::new();
+        if !capture_region_bgra(origin_x, origin_y, w, h, tw, th, &mut pixels) {
             return Err(failed());
         }
         let mut jpeg = Vec::new();
@@ -810,6 +843,19 @@ mod desktop {
                 main: false,
             },
         ]
+    }
+
+    #[cfg(windows)]
+    pub(in crate::computer) fn capture_region_bgra(
+        _origin_x: i32,
+        _origin_y: i32,
+        _src_w: i32,
+        _src_h: i32,
+        _dst_w: i32,
+        _dst_h: i32,
+        _pixels: &mut Vec<u8>,
+    ) -> bool {
+        false
     }
 
     pub(super) fn screen(display: Option<&str>) -> Result<String, String> {

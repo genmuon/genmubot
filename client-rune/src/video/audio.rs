@@ -8,7 +8,7 @@
 //! - `[8..10]` `u16` channels (`1` or `2`)
 //! - `[10..18]` `u64` presentation timestamp in microseconds
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub(crate) const FLAG_AUDIO: u8 = 0x04;
@@ -216,7 +216,6 @@ impl AudioRingBuffer {
 struct AudioShared {
     ring: Mutex<AudioRingBuffer>,
     muted: Arc<AtomicBool>,
-    volume: Arc<AtomicU32>,
     stopped: Arc<AtomicBool>,
 }
 
@@ -225,22 +224,19 @@ impl AudioShared {
         sample_rate: u32,
         channels: u16,
         muted: Arc<AtomicBool>,
-        volume: Arc<AtomicU32>,
         stopped: Arc<AtomicBool>,
     ) -> Self {
         Self {
             ring: Mutex::new(AudioRingBuffer::new(sample_rate, channels)),
             muted,
-            volume,
             stopped,
         }
     }
 
     fn drain_nonblocking(&self, dst: &mut [i16]) {
         let muted = self.muted.load(Ordering::Relaxed) || self.stopped.load(Ordering::Acquire);
-        let volume = f32::from_bits(self.volume.load(Ordering::Relaxed));
         if let Ok(mut ring) = self.ring.try_lock() {
-            ring.drain(dst, muted, volume);
+            ring.drain(dst, muted, 1.0);
         } else {
             dst.fill(0);
         }
@@ -253,7 +249,6 @@ impl AudioShared {
 /// stops and disposes the platform audio queue cleanly.
 pub(crate) struct AudioPlayer {
     muted: Arc<AtomicBool>,
-    volume: Arc<AtomicU32>,
     stopped: Arc<AtomicBool>,
     shared: Option<Arc<AudioShared>>,
     sample_rate: u32,
@@ -265,14 +260,9 @@ pub(crate) struct AudioPlayer {
 }
 
 impl AudioPlayer {
-    pub(crate) fn new(
-        muted: Arc<AtomicBool>,
-        volume: Arc<AtomicU32>,
-        stopped: Arc<AtomicBool>,
-    ) -> Self {
+    pub(crate) fn new(muted: Arc<AtomicBool>, stopped: Arc<AtomicBool>) -> Self {
         Self {
             muted,
-            volume,
             stopped,
             shared: None,
             sample_rate: 0,
@@ -307,10 +297,9 @@ impl AudioPlayer {
             {
                 let mut sink = [0i16; 256];
                 let muted = self.muted.load(Ordering::Relaxed);
-                let vol = f32::from_bits(self.volume.load(Ordering::Relaxed));
                 while ring.samples.len() > ring.capacity / 2 {
                     let take = sink.len().min(ring.samples.len());
-                    ring.drain(&mut sink[..take], muted, vol);
+                    ring.drain(&mut sink[..take], muted, 1.0);
                 }
             }
         }
@@ -329,7 +318,6 @@ impl AudioPlayer {
                 sample_rate,
                 channels,
                 self.muted.clone(),
-                self.volume.clone(),
                 self.stopped.clone(),
             )));
         }

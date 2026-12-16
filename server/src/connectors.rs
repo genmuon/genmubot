@@ -268,7 +268,7 @@ fn parse_mcp_json_config_with_skips(raw: &str) -> Result<ParsedMcpImport, String
     Ok(ParsedMcpImport { specs, skipped })
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn parse_mcp_json_config(raw: &str) -> Result<Vec<ImportedMcpSpec>, String> {
     let ParsedMcpImport { specs, skipped } = parse_mcp_json_config_with_skips(raw)?;
     if specs.is_empty() {
