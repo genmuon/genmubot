@@ -5551,7 +5551,6 @@ async fn run_server(desktop: bool) -> Result<(), Box<dyn std::error::Error>> {
             let warm_app = a.clone();
             service::spawn_terminal_path(Some(Box::new(move |changed| {
                 if changed {
-                    providers::warm(&warm_app);
                     warm_app.sync.bump_boot();
                 }
             })));

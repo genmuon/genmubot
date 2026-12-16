@@ -402,7 +402,7 @@ pub(crate) fn model_picker(s: &mut State) {
             .as_array()
             .unwrap()
             .iter()
-            .find(|item| item["id"] == id)
+            .find(|item| models::resolved_id(item) == Some(id))
             .unwrap();
         let target = ModelTarget {
             bot: bot_id.clone(),

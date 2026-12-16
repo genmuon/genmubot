@@ -760,34 +760,12 @@ fn more_menu(s: &State, k: &Kit) -> Option<[El; 2]> {
         .find(|p| p["id"] == open)
     {
         let id = provider["id"].as_str().unwrap_or("").to_owned();
-        let usable = provider["installed"] == true;
-        let console = provider["team_console"] == true;
-        let isolated = isolated_primary(s);
-        let can_configure = !console && (!isolated || installable(s, provider));
-        let job = cli_job(s, &id);
-        let stage = job.and_then(|j| j["stage"].as_str()).unwrap_or("");
-        let active = matches!(stage, "installing" | "signing_in" | "upgrading");
-        let failed = cli_job_failed(provider, job);
-        let failed_output = failed
-            .then(|| {
-                job.and_then(|j| j["output"].as_str())
-                    .filter(|v| !v.is_empty())
-            })
-            .flatten();
-        let opencode = id == "opencode";
-        let needs_key = opencode && provider["account"].is_null();
-        let signed_in_for_logout = if opencode {
-            !needs_key
-        } else {
-            provider["signed_in"] == true || provider["account"].is_string()
-        };
-        let can_logout = can_configure && usable && !active && signed_in_for_logout;
-        let can_uninstall = usable
-            && !active
-            && (can_configure
-                || (console
-                    && s.team().is_some_and(|team| team["admin"] == true)
-                    && s.providers_computer.is_none()));
+        let CliManagement {
+            can_logout,
+            can_uninstall,
+            failed_output,
+            ..
+        } = cli_management(s, provider, cli_job(s, &id));
 
         if failed_output.is_some() {
             let output_key = format!("provider-output-{id}");
@@ -1471,16 +1449,64 @@ fn opencode_check_failed(provider: &Value, job: Option<&Value>) -> bool {
         && job.is_some_and(|job| job["stage"] == "failed" && job["error"].is_string())
 }
 
+/// Keep the detail row, overflow menu and any pending confirmation on the same snapshot.
+struct CliManagement<'a> {
+    can_configure: bool,
+    active: bool,
+    can_logout: bool,
+    can_uninstall: bool,
+    uninstall_reason: Option<&'a str>,
+    failed_output: Option<&'a str>,
+}
+
+fn cli_management<'a>(s: &State, provider: &'a Value, job: Option<&'a Value>) -> CliManagement<'a> {
+    let console = provider["team_console"] == true;
+    let can_configure = !console && (!isolated_primary(s) || installable(s, provider));
+    let active = matches!(
+        job.and_then(|j| j["stage"].as_str()),
+        Some("installing" | "signing_in" | "upgrading")
+    );
+    let ready = provider["installed"] == true && !active;
+    let signed_in = if provider["id"] == "opencode" {
+        !provider["account"].is_null()
+    } else {
+        provider["signed_in"]
+            .as_bool()
+            .unwrap_or_else(|| provider["account"].is_string())
+    };
+    let manages_install = ready
+        && (can_configure
+            || (console
+                && s.team().is_some_and(|team| team["admin"] == true)
+                && s.providers_computer.is_none()));
+    let uninstall_reason = provider["uninstall_reason"]
+        .as_str()
+        .filter(|text| manages_install && !text.is_empty());
+    CliManagement {
+        can_configure,
+        active,
+        can_logout: can_configure && ready && signed_in,
+        can_uninstall: manages_install && uninstall_reason.is_none(),
+        uninstall_reason,
+        failed_output: job
+            .and_then(|j| j["output"].as_str())
+            .filter(|text| !text.is_empty() && cli_job_failed(provider, job)),
+    }
+}
+
 fn cli_row(s: &State, k: &Kit, provider: &Value, job: Option<&Value>, wide: bool) -> El {
     let id = provider["id"].as_str().unwrap_or("");
     // Whether Bots may run it (`enabled`) is the model menu's to say, not this page's.
     let usable = provider["installed"] == true;
-    let console = provider["team_console"] == true;
-    let isolated = isolated_primary(s);
-    // An isolated Mac's CLIs are its owner's to install, sign in and upgrade, as anywhere else.
-    let can_configure = !console && (!isolated || installable(s, provider));
+    let CliManagement {
+        can_configure,
+        active,
+        can_logout,
+        can_uninstall,
+        uninstall_reason,
+        failed_output,
+    } = cli_management(s, provider, job);
     let stage = job.and_then(|job| job["stage"].as_str()).unwrap_or("");
-    let active = matches!(stage, "installing" | "signing_in" | "upgrading");
     let opencode = id == "opencode";
     let needs_key = opencode && provider["account"].is_null();
     let key_open =
@@ -1561,30 +1587,13 @@ fn cli_row(s: &State, k: &Kit, provider: &Value, job: Option<&Value>, wide: bool
             move |s| request(s, &target, "default", json!({})),
         ));
     }
-    let failed_output = failed
-        .then(|| {
-            job.and_then(|job| job["output"].as_str())
-                .filter(|v| !v.is_empty())
-        })
-        .flatten();
-    let signed_in_for_logout = if opencode {
-        !needs_key
-    } else {
-        provider["signed_in"] == true || provider["account"].is_string()
-    };
-    let can_logout = can_configure && usable && !active && signed_in_for_logout;
-    let can_uninstall = usable
-        && !active
-        && (can_configure
-            || (console
-                && s.team().is_some_and(|team| team["admin"] == true)
-                && s.providers_computer.is_none()));
     if failed_output.is_some() || can_logout || can_uninstall {
         actions.push(more_trigger(k));
     }
     let reason = provider["unavailable_reason"]
         .as_str()
-        .filter(|reason| !reason.is_empty());
+        .filter(|reason| !reason.is_empty())
+        .or(uninstall_reason);
     let mut hero_rows = vec![head(
         k,
         id,
@@ -1595,20 +1604,20 @@ fn cli_row(s: &State, k: &Kit, provider: &Value, job: Option<&Value>, wide: bool
     )];
     if let Some(reason) = reason {
         hero_rows.push(
-            row().w_full().px(16.0).py(10.0).child(
+            col().w_full().px(16.0).py(10.0).child(
                 label(genmubot_client_core::i18n::t_server(reason), k)
-                    .wrap_anywhere()
+                    .w_full()
                     .key("provider-machine-unavailable"),
             ),
         );
     }
     if free_check_failed && let Some(error) = job.and_then(|job| job["error"].as_str()) {
         hero_rows.push(
-            row()
+            col()
                 .w_full()
                 .px(16.0)
                 .py(10.0)
-                .child(label(genmubot_client_core::i18n::t_server(error), k)),
+                .child(label(genmubot_client_core::i18n::t_server(error), k).w_full()),
         );
     }
     if key_open {
@@ -1770,13 +1779,15 @@ fn cli_confirmations(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
     };
     let found = providers.iter().find_map(|provider| {
         let id = provider["id"].as_str()?;
-        if s.edits
-            .contains_key(&format!("provider-confirm-logout-{id}"))
+        let actions = cli_management(s, provider, cli_job(s, id));
+        if actions.can_logout
+            && s.edits
+                .contains_key(&format!("provider-confirm-logout-{id}"))
         {
             Some((provider, "logout"))
-        } else if s
-            .edits
-            .contains_key(&format!("provider-confirm-uninstall-{id}"))
+        } else if actions.can_uninstall
+            && s.edits
+                .contains_key(&format!("provider-confirm-uninstall-{id}"))
         {
             Some((provider, "uninstall"))
         } else {
@@ -1795,9 +1806,9 @@ fn cli_confirmations(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
         format!("{} {name}", tr("退出登录"))
     };
     let details = tr(if uninstall {
-        "将移除本机用户目录中安装的 CLI 程序，并退出当前登录状态。如有需要可随时重新安装。"
+        "只卸载所选电脑上当前使用的这份 CLI。保留登录状态和其他安装。"
     } else {
-        "退出后，使用该 CLI 的 Bot 将无法继续调用，可随时重新登录。"
+        "退出所选电脑上的 CLI 会影响共用这次登录的 Bot 和终端。可随时重新登录。"
     });
     let confirm_word = tr(if uninstall {
         "卸载 CLI"
@@ -1989,10 +2000,14 @@ mod tests {
     }
 
     fn render_providers(s: State) -> rune::Runtime<State> {
+        render_providers_at(s, (1180.0, 900.0))
+    }
+
+    fn render_providers_at(s: State, size: (f32, f32)) -> rune::Runtime<State> {
         let mut rt = rune::Runtime::new(
             s,
             |s: &State, _: &mut rune::Cx<State>| providers(s, &crate::theme::kit(false), false),
-            (1180.0, 900.0),
+            size,
             rune::Env::new(false, 1.0),
         );
         rt.frame(0.0);
@@ -2522,6 +2537,52 @@ mod tests {
             let rt = render_providers(remote);
             assert!(rt.find("vendor-save-ollama").is_none());
         }
+    }
+
+    #[test]
+    fn an_external_install_explains_removal_without_a_doomed_action() {
+        let mut s = State {
+            ready: true,
+            fixture: true,
+            panel: Some("providers".into()),
+            ..Default::default()
+        };
+        let reason = "无法确认此 CLI 的安装来源，未更改任何文件。";
+        let mut provider = json!({"id":"claude","name":"Claude Code","installed":true,
+            "enabled":true,"signed_in":true,"uninstall_reason":reason,"models":[]});
+        let actions = cli_management(&s, &provider, None);
+        assert!(actions.can_logout && !actions.can_uninstall);
+        assert_eq!(actions.uninstall_reason, Some(reason));
+        provider["signed_in"] = false.into();
+        // A stale account label must not bring back the sign-out action.
+        provider["account"] = "previous".into();
+        s.panel_cache
+            .insert("/providers".into(), json!({"providers":[provider]}));
+        s.edits
+            .insert("providers-open".into(), TextEdit::new("claude"));
+        s.edits.insert(
+            "provider-confirm-uninstall-claude".into(),
+            TextEdit::new("on"),
+        );
+        let k = crate::theme::kit(false);
+        assert!(cli_confirmations(&s, &k, [920.0, 720.0]).is_empty());
+        // A longer localized message needs to fit inside the narrow card.
+        s.panel_cache.get_mut("/providers").unwrap()["providers"][0]["uninstall_reason"] =
+            reason.repeat(2).into();
+        let rt = render_providers_at(s, (390.0, 760.0));
+        let info = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("provider-machine-unavailable"))
+            .unwrap();
+        let [x, _, width, height] = info.rect;
+        assert!(
+            x >= 0.0 && x + width <= 390.0 && height > 30.0,
+            "{:?}",
+            info.rect
+        );
+        assert!(rt.find("provider-more-trigger").is_none());
+        assert!(rt.find("provider-login-claude").is_some());
     }
 
     #[test]

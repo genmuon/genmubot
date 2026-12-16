@@ -778,6 +778,75 @@ async fn company_custom_vendor_rejects_keyless_or_endpoint_change_and_strips_ech
     assert_eq!(models[0]["id"], "safe-model");
 }
 #[tokio::test]
+async fn only_changing_the_active_cli_preference_releases_old_bot_and_tab_models() {
+    for (provider, vendor, node, preferred, reset) in [
+        ("codex", None, None, Some("next"), true),
+        ("codex", None, None, None, true),
+        ("codex", None, None, Some("before"), false),
+        ("codex", None, Some("other"), Some("next"), false),
+        ("claude", None, None, Some("next"), false),
+        ("codex", Some("api"), None, Some("next"), false),
+    ] {
+        let (a, _dir) = crate::tests::with_bot();
+        {
+            let c = a.db();
+            c.execute(
+                "INSERT INTO provider_choices(id,preferred) VALUES('codex','before')",
+                [],
+            )
+            .unwrap();
+            c.execute("UPDATE bots SET provider=?1 WHERE id='b'", [provider])
+                .unwrap();
+            c.execute(
+                "INSERT INTO bot_metadata(bot_id,vendor,model,effort,speed)
+                      VALUES('b',?1,'old','high','fast')",
+                [vendor],
+            )
+            .unwrap();
+            c.execute("INSERT INTO bot_threads(id,bot_id) VALUES('t','b')", [])
+                .unwrap();
+            c.execute(
+                "INSERT INTO thread_models(thread_id,provider,vendor,model,effort,speed)
+                      VALUES('t',?1,?2,'tab','low','fast')",
+                params![provider, vendor],
+            )
+            .unwrap();
+        }
+        let _ = set_choices(
+            State(a.clone()),
+            Path("codex".into()),
+            Query(On {
+                computer: node.map(str::to_owned),
+            }),
+            Json(ProviderChoices {
+                preferred: preferred.map(str::to_owned),
+                hidden: vec!["hidden".into()],
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let c = a.db();
+        let main = bot_config::model_choice(&c, "b");
+        let tab = crate::bot_workbench::thread_choice(&a, &c, "b", "t");
+        assert_eq!(main.model.as_deref(), (!reset).then_some("old"));
+        assert_eq!(tab.model.as_deref(), (!reset).then_some("tab"));
+        assert_eq!(main.vendor.as_deref(), vendor);
+        assert_eq!(tab.vendor.as_deref(), vendor);
+        assert_eq!(main.effort.as_deref(), (!reset).then_some("high"));
+        assert_eq!(tab.speed.as_deref(), (!reset).then_some("fast"));
+        assert_eq!(
+            super::preferred(&c, "codex").as_deref(),
+            if node.is_none() {
+                preferred
+            } else {
+                Some("before")
+            }
+        );
+    }
+}
+
+#[tokio::test]
 async fn the_owners_choices_shape_what_a_provider_offers() {
     let (a, _dir) = crate::tests::with_bot();
     let (url, served) = vendor_stub(
@@ -1150,10 +1219,9 @@ fn the_page_shows_the_last_answers_and_asks_again_only_when_due() {
         ),
     ]);
     assert!(keep(&mut heard, 3, &answers, start));
-    let (found, due) = reuse(&heard, &ids, start + RECHECK / 2).unwrap();
+    let found = reuse(&heard, &ids, start + RECHECK / 2).unwrap();
     assert_eq!(found["claude"].signed_in, Some(true));
-    assert!(!due);
-    assert!(reuse(&heard, &ids, start + RECHECK).unwrap().1);
+    assert!(reuse(&heard, &ids, start + RECHECK).is_none());
     // A CLI that can answer now and was never asked is asked, not shown as nothing.
     assert!(reuse(&heard, &["cursor".to_owned()], start).is_none());
     // Answers asked for before a sign-in moved the era on are dropped.

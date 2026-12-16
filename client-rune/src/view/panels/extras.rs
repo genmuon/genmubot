@@ -139,7 +139,6 @@ pub(crate) struct ModelMenuState {
     pub(crate) target: Option<String>,
     all: bool,
     filter: Option<String>,
-    mode: bool,
     effort_preview: Option<f32>,
     /// A Bot-wide model choice waiting for confirmation: its name and the change.
     pub(crate) asked: Option<(String, Value)>,
@@ -691,7 +690,6 @@ fn write_model(s: &mut State, id: &str, body: &Value) {
         {
             previous.remember(&mut s.model_history);
         }
-        s.model_menu.mode = false;
         s.model_menu.all = false;
         s.model_menu.filter = None;
         s.edits.remove(MODEL_SEARCH);
@@ -754,7 +752,20 @@ fn room_member_ids(bot: &Value) -> impl Iterator<Item = &str> {
 pub(crate) fn chat_model_node_changed(s: &mut State, bot: &str) {
     if s.selected.as_deref() == Some(bot) {
         s.company_conversation_model = Value::Null;
+        if s.bots
+            .iter()
+            .any(|b| b["id"] == bot && b["vendor"].is_null())
+        {
+            // The assignment can arrive before the updated conversation list.
+            for tab in &mut s.threads {
+                if tab["model"]["model"].is_string() {
+                    tab["model"] = Value::Null;
+                }
+            }
+            s.chat_ui_fingerprint = None;
+        }
     }
+    s.model_changes.retain(|target, _| target.bot != bot);
     s.pending_composer_speeds
         .retain(|target, _| target.bot != bot);
     if s.model_menu.target.as_deref() == Some(bot) {
@@ -1298,12 +1309,7 @@ pub(in crate::view) fn model_menu(s: &State, k: &Kit, height: f32) -> Menu {
     let active = choices
         .active()
         .filter(|_| !filtered && !recover && chosen["available"] != false);
-    let selectable_mode = company && (inherited_name.is_some() || team_name.is_some());
-    if selectable_mode && !filtered && (s.model_menu.mode || active.is_none()) {
-        // When the old choice disappeared, following a default must remain reachable.
-        if let Some(choice) = active {
-            menu = picker::mode_header(k, choice);
-        }
+    if company && !filtered {
         if let Some(name) = inherited_name {
             let id = id.to_owned();
             let follow = genmubot_client_core::i18n::t("跟随 Bot 默认 · {0}", &[name]);
@@ -1327,33 +1333,9 @@ pub(in crate::view) fn model_menu(s: &State, k: &Kit, height: f32) -> Menu {
                 .disabled(blocked || (following && status.is_none()));
             fixed += 32.0;
         }
-        if let Some(choice) = active {
-            let id = id.to_owned();
-            let name = choice.name().to_owned();
-            let patch = json!({"model":{"vendor":choice.group["vendor"],"model":choice.item["id"]},
-                "effort":chosen["effort"],"speed":chosen["speed"]});
-            let fixed_model = !following && !inherited;
-            return menu
-                .item("model-mode-pin", tr("固定模型"), move |s| {
-                    select_model(s, &id, &patch, shared.then_some(name.as_str()));
-                })
-                .checked(fixed_model)
-                .disabled(blocked || fixed_model);
-        }
     }
     let show_scope = !filtered && !recover && !groups.is_empty() && (shared || scoped || in_tab);
     let computer = picker::node_name(s, &bot);
-    let mode = if selectable_mode {
-        Some(if inherited {
-            "跟随 Bot 默认"
-        } else if following {
-            "跟随团队默认"
-        } else {
-            "固定模型"
-        })
-    } else {
-        None
-    };
     let choice_base = if recover {
         s.bots.iter().find(|row| row["id"] == id).unwrap_or(&bot)
     } else {
@@ -1398,13 +1380,13 @@ pub(in crate::view) fn model_menu(s: &State, k: &Kit, height: f32) -> Menu {
             blocked || body.is_none() || (!company && !here && bot["can_change_provider"] == false);
         let id = id.to_owned();
         let ask = (recover || (shared && (!picked || status.is_some()))).then(|| choice.label());
-        let detail = header.then_some((if show_scope { "" } else { computer.as_str() }, mode));
-        let option = choice.row(k, picked || header, detail, off, !browse);
+        let detail = header.then_some(if show_scope { "" } else { computer.as_str() });
+        let option = choice.row(k, picked || header, detail, !browse);
         if off {
             option.disabled(true).focusable(false).opacity(0.45)
-        } else if header && status.is_none() && mode.is_some() {
-            option.on_press(|s: &mut State| s.model_menu.mode = true)
-        } else if company && picked && status.is_none() {
+        } else if (header && company && !picked)
+            || ((header || (company && picked)) && status.is_none())
+        {
             option.disabled(true)
         } else {
             option.on_press(move |s: &mut State| {

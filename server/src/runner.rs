@@ -2132,12 +2132,12 @@ pub async fn run(
         if provider == "claude" {
             crate::readiness::configure_windows_claude(&mut command, launch.profile);
         }
-        if let ("opencode", Some(executable)) =
-            (provider, crate::readiness::windows_opencode_path())
-        {
+        if let ("opencode", Some(executable)) = (provider, crate::readiness::windows_opencode()) {
             crate::readiness::configure_windows_opencode(&mut command, launch.profile, &executable);
         }
-        if matches!(provider, "cursor" | "antigravity") {
+        if matches!(provider, "cursor" | "antigravity")
+            || (provider == "codex" && launch.vendor.is_none())
+        {
             // The same home as their sign-in in the setup worker (`cli_setup::windows::command`).
             command
                 .env("HOME", launch.profile.cli_home())

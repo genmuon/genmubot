@@ -79,16 +79,20 @@ try {
         # Autostart entries are written by the app; seed a matching entry here and verify uninstall removes it.
         $probe = 'com.genmubot.rune.selftest'
         New-ItemProperty -LiteralPath $runKey -Name $probe -Value "`"$installDir\GenmubotRune.exe`" --rune-background" -Force | Out-Null
-        New-Item -ItemType Directory -Force -Path (Join-Path $env:LOCALAPPDATA 'Programs\Genmubot\Claude') | Out-Null
+        $cliFolder = Join-Path $env:LOCALAPPDATA 'Programs\Genmubot\Claude'
+        New-Item -ItemType Directory -Force -Path $cliFolder | Out-Null
+        $sentinel = Join-Path $cliFolder ([guid]::NewGuid().ToString())
+        Set-Content -LiteralPath $sentinel -Value 'independent CLI'
         $process = Start-Process -FilePath (Join-Path $installDir 'GenmubotUninstall.exe') -ArgumentList '--uninstall', '/S', '--purge' -Wait -PassThru
         if ($process.ExitCode -ne 0) { throw "卸载退出码 $($process.ExitCode)" }
         # The installed uninstaller and its folder are removed a moment after it exits.
         Start-Sleep -Seconds 4
+        if ((Get-Content -LiteralPath $sentinel) -ne 'independent CLI') { throw "卸载影响了 CLI" }
+        Remove-Item -LiteralPath $sentinel
         $left = @(
             $installDir,
             $profilePath,
             (Join-Path $env:LOCALAPPDATA 'Genmubot Rune'),
-            (Join-Path $env:LOCALAPPDATA 'Programs\Genmubot'),
             (Join-Path ([Environment]::GetFolderPath('Programs')) 'Genmubot.lnk'),
             (Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'Genmubot.lnk')
         ) | Where-Object { Test-Path -LiteralPath $_ }

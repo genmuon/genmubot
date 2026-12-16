@@ -2943,6 +2943,52 @@ fn remote_login_input_survives_primary_updates_but_never_follows_another_job() {
 }
 
 #[test]
+fn a_node_move_drops_only_local_cli_picks_and_ignores_late_receipts() {
+    for from in [Value::Null, json!("studio"), json!("laptop")] {
+        for to in [Value::Null, json!("studio"), json!("laptop")] {
+            if from == to {
+                continue;
+            }
+            let mut state = State {
+                backend_session: Some(3),
+                selected: Some("b".into()),
+                bots: vec![json!({"id":"b","computer":to,"provider":"codex"})],
+                threads: vec![json!({"id":"tab","title":"Kept","model":{"model":"old"}})],
+                ..State::default()
+            };
+            crate::view::panels::chat_model_node_changed(&mut state, "b");
+            assert_eq!(state.threads[0]["title"], "Kept");
+            assert_eq!(state.threads[0]["model"], Value::Null);
+            for device in [from.clone(), to.clone()] {
+                let current = device == to;
+                apply_bot_saved(
+                    &mut state,
+                    3,
+                    "b".into(),
+                    json!({"id":"b","computer":device,"model":"choice","provider":"codex"}),
+                    false,
+                );
+                assert_eq!(state.bots[0]["model"].is_string(), current);
+                assert_eq!(
+                    apply_tab_model_saved(
+                        &mut state,
+                        3,
+                        "b".into(),
+                        "tab".into(),
+                        json!({"computer":device,"model":{"model":"override"}})
+                    ),
+                    current
+                );
+                assert_eq!(state.threads[0]["model"].is_object(), current);
+            }
+            state.bots[0]["vendor"] = json!("vendor");
+            crate::view::panels::chat_model_node_changed(&mut state, "b");
+            assert_eq!(state.threads[0]["model"]["model"], "override");
+        }
+    }
+}
+
+#[test]
 fn refreshing_a_machine_cli_reloads_only_its_bots_model_catalogues() {
     let mut state = State {
         boot: json!({"team":{"admin":true}}),

@@ -150,7 +150,7 @@ pub async fn pick(
         }
     };
     let (model, effort, speed) = (text("model")?, text("effort")?, text("speed")?);
-    let (provider, vendor) = {
+    let (provider, vendor, computer) = {
         let c = a.read_db();
         if thread.is_empty() {
             return Err(unknown("找不到这段对话"));
@@ -166,6 +166,7 @@ pub async fn pick(
         (
             found["provider"].as_str().unwrap_or_default().to_owned(),
             bot_config::model_choice(&c, &bot).vendor,
+            found["computer"].clone(),
         )
     };
     // Older clients send desktop-hosted team Bot changes through this tab endpoint.
@@ -190,6 +191,9 @@ pub async fn pick(
         return Err(unknown("找不到这个接口"));
     }
     let current = choice(&a, &c, &bot, &thread);
+    if found["computer"] != computer {
+        return Err(conflict("检查时 Bot 的模型设置变了，请重新选择模型"));
+    }
     if found["provider"] != provider || current.vendor != vendor {
         return Err(conflict("Bot 的引擎变了，请重新选择"));
     }
@@ -226,7 +230,7 @@ pub async fn pick(
     tx.commit()?;
     crate::sync_hub::bump_chat_for_thread(&a, &bot, &thread);
     Ok(Json(
-        json!({"id":thread,"model":picked(&c, &bot, &thread, vendor.as_deref())?}),
+        json!({"id":thread,"computer":computer,"model":picked(&c, &bot, &thread, vendor.as_deref())?}),
     ))
 }
 fn deserialize_some<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>

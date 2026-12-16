@@ -31,8 +31,9 @@ pub(super) fn command(a: &App, operation: &str) -> Result<Command, String> {
         .args(["--internal-windows-cli-setup", operation])
         .env("HOME", &a.profile.home)
         .env("USERPROFILE", &a.profile.home)
-        .env("CODEX_HOME", &a.profile.codex);
-    if let ("login-claude", Some(home)) = (operation, &a.profile.history) {
+        .env("CODEX_HOME", &a.profile.codex)
+        .env("CLAUDE_CONFIG_DIR", &a.profile.claude);
+    if let Some(home) = &a.profile.history {
         command.env("GENMUBOT_LOCAL_CHATS_HOME", home);
     }
     Ok(command)
@@ -358,6 +359,9 @@ pub(super) fn managed_install(
     provider: &str,
 ) -> Result<(Command, tempfile::TempDir), String> {
     let operation = windows_install_operation(provider).ok_or("Unknown managed CLI")?;
+    if readiness::external_provider(provider) {
+        return Err("这个 CLI 已经装好了".into());
+    }
     let destination = match provider {
         "claude" => readiness::windows_claude_path(),
         "codex" => readiness::windows_managed_codex_root().map(|root| root.join("active-version")),

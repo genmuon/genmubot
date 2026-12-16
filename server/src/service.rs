@@ -27,8 +27,17 @@ impl Profile {
         let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
         let history = var("GENMUBOT_LOCAL_CHATS_HOME");
         let cli = Self::cli_home_of(&home, history.as_deref());
+        let codex = var("CODEX_HOME").unwrap_or_else(|| {
+            let standard = cli.join(".codex");
+            // Preserve a pre-existing app-only Windows setup until the account has its own.
+            if cfg!(windows) && home != cli && !standard.is_dir() && home.join(".codex").is_dir() {
+                home.join(".codex")
+            } else {
+                standard
+            }
+        });
         Profile {
-            codex: var("CODEX_HOME").unwrap_or_else(|| cli.join(".codex")),
+            codex,
             claude: var("CLAUDE_CONFIG_DIR").unwrap_or_else(|| cli.join(".claude")),
             history,
             home,
@@ -37,12 +46,11 @@ impl Profile {
     /// Where this computer's CLIs are signed in and keep their settings: the account's own home,
     /// as in its terminal. A CLI belongs to the computer, not to Genmubot, so the desktop app's
     /// accounts all run the one that is there; only Genmubot's data has a home per account.
-    /// Windows still gives Genmubot's CLIs a profile of their own (`readiness`).
     pub fn cli_home(&self) -> &Path {
         Self::cli_home_of(&self.home, self.history.as_deref())
     }
     fn cli_home_of<'a>(home: &'a Path, history: Option<&'a Path>) -> &'a Path {
-        history.filter(|_| cfg!(unix)).unwrap_or(home)
+        history.filter(|path| path.is_absolute()).unwrap_or(home)
     }
     /// This computer's CLIs as their own home holds them.
     pub fn computer_cli(&self) -> Profile {
@@ -321,14 +329,27 @@ pub async fn wait_terminal_path() {
 /// Engines installed without Homebrew land in ~/.local/bin, or OpenCode's own folder, which the
 /// server's PATH may not include.
 pub fn add_cli_path() {
-    if !crate::runner::ENABLED {
-        return;
-    }
     // Where installs land: the home this computer's CLIs live in (`Profile::cli_home`).
     let profile = Profile::from_env();
     let home = profile.cli_home();
     let mut overlay = PATH_OVERLAY.write().unwrap_or_else(|e| e.into_inner());
     overlay.extend_suffix([home.join(".local/bin"), home.join(".opencode/bin")]);
+    #[cfg(windows)]
+    {
+        // Give setup workers and task bridges the same fallback paths as discovery.
+        if let Some(local) = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        {
+            overlay.extend_suffix([local.join("Programs/OpenAI/Codex/bin")]);
+        }
+        if let Some(roaming) = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        {
+            overlay.extend_suffix([roaming.join("npm")]);
+        }
+    }
 }
 /// An app opened from Finder (or a Linux app menu) gets a bare PATH, so CLIs installed with nvm,
 /// Homebrew and the like look missing. The desktop backend takes what a fresh terminal finds
@@ -749,6 +770,81 @@ pub mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(1), wait_terminal_path())
             .await
             .expect("idle wait_terminal_path must return immediately");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_first_provider_list_uses_the_login_shell_before_probing_any_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        // Run this case alone. The PATH overlay models one desktop process.
+        if std::env::var_os("COLD_CLI_FIXTURE").is_none() {
+            let root = tempfile::tempdir().unwrap();
+            for (dir, script) in [
+                ("early", "echo early > \"$HOME/wrong-copy\"; exit 1"),
+                (
+                    "terminal",
+                    "if [ \"$1\" = auth ]; then echo auth >> \"$HOME/status-checks\"; fi\necho '{\"loggedIn\":true}'",
+                ),
+            ] {
+                let bin = root.path().join(dir);
+                fs::create_dir(&bin).unwrap();
+                let cli = bin.join("claude");
+                fs::write(&cli, format!("#!/bin/sh\n{script}\n")).unwrap();
+                fs::set_permissions(cli, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env_clear()
+                .env("COLD_CLI_FIXTURE", "1")
+                .env("HOME", root.path())
+                .env("PATH", root.path().join("early"))
+                .env("TMPDIR", root.path())
+                .current_dir(root.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(root.path().join("verified").exists());
+            assert!(!root.path().join("wrong-copy").exists());
+            return;
+        }
+        let (a, _folder) = crate::tests::with_bot();
+        begin_terminal_path();
+        crate::providers::warm(&a);
+        let listing = crate::providers::engines_here(axum::extract::State(a.clone()), None);
+        tokio::pin!(listing);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), &mut listing)
+                .await
+                .is_err()
+        );
+        PATH_OVERLAY
+            .write()
+            .unwrap()
+            .set_prefix([home().join("terminal")]);
+        finish_terminal_path();
+        let response = listing.await.unwrap().0;
+        let mut claude = response["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["id"] == "claude");
+        assert_eq!(claude.next().unwrap()["signed_in"], true);
+        assert!(claude.next().is_none());
+        let second = crate::providers::engines_here(axum::extract::State(a.clone()), None)
+            .await
+            .unwrap();
+        assert_eq!(second.0["providers"], response["providers"]);
+        assert_eq!(
+            fs::read_to_string(home().join("status-checks")).unwrap(),
+            "auth\n"
+        );
+        assert_eq!(crate::providers::signed_in(&a, "claude").await, Some(true));
+        fs::write(home().join("verified"), b"ok").unwrap();
     }
 
     #[cfg(unix)]
