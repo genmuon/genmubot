@@ -335,8 +335,8 @@ pub fn init(handle: AppHandle<State>, config: &configuration::Configuration) -> 
     DESKTOP.with(|slot| {
         if let Some(desktop) = slot.borrow_mut().as_mut() {
             let startup_updates = crate::hooks::default_hooks()
-                .session()
-                .startup_updates_enabled();
+                .policy()
+                .startup_updates_enabled;
             if startup_updates {
                 desktop.updater.check();
             }

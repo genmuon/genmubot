@@ -627,7 +627,7 @@ pub(super) fn decider(
             return Err(ApiError(StatusCode::NOT_FOUND, "这段主对话已经归档".into()));
         }
         if decision == TeamDecision::Answer {
-            policy.central_task_visible(c, headers, task)?;
+            policy.central_check_task(crate::hooks::CentralTaskCheck::Visible, c, headers, task)?;
         } else if !policy.central_approval_thread(
             &thread,
             main,

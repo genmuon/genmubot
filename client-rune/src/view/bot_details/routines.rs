@@ -1,4 +1,13 @@
 use super::*;
+use crate::model::RoutineChange;
+use crate::theme::FocusHalo as _;
+use serde_json::json;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::view) enum CardMode {
+    BotDetails,
+    Center,
+}
 
 pub(in crate::view) fn moment(seconds: i64) -> String {
     let Some(time) = chrono::DateTime::from_timestamp(seconds, 0) else {
@@ -101,6 +110,7 @@ pub(in crate::view) fn schedule(value: &str) -> String {
     }
     value.into()
 }
+
 pub(in crate::view) fn format_duration(ms: i64) -> String {
     if ms < 1000 {
         format!("{ms}ms")
@@ -124,6 +134,17 @@ pub(in crate::view) fn run_status(value: &str) -> String {
     })
 }
 
+fn run_tone(status: &str) -> super::super::badge::Tone {
+    use super::super::badge::Tone;
+    match status {
+        "completed" => Tone::Success,
+        "failed" => Tone::Danger,
+        "stopped" | "interrupted" => Tone::Warning,
+        "silent" => Tone::Plain,
+        _ => Tone::Iris,
+    }
+}
+
 pub(in crate::view) fn schedule_summary(routine: &Value) -> String {
     let one_off = routine["schedule"] == "@once";
     let ran_once = one_off && routine["last_run_at"].is_i64();
@@ -137,6 +158,502 @@ pub(in crate::view) fn schedule_summary(routine: &Value) -> String {
         ),
         None => schedule(routine["schedule"].as_str().unwrap_or("")),
     }
+}
+
+fn card_disabled(s: &State, mode: CardMode, bot_id: &str) -> bool {
+    match mode {
+        CardMode::BotDetails => locked(s) || s.computer_move_pending(bot_id),
+        CardMode::Center => !s.ready || s.busy,
+    }
+}
+
+fn dispatch_routine(s: &mut State, mode: CardMode, bot_id: &str, change: RoutineChange) {
+    if card_disabled(s, mode, bot_id) {
+        return;
+    }
+    if mode == CardMode::BotDetails {
+        s.error = None;
+    }
+    s.dispatch(Action::Routine {
+        bot_id: bot_id.to_owned(),
+        change,
+    });
+}
+
+pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: CardMode) -> El {
+    use super::super::panels::routines::{
+        PAGE, PATH, fix_button, jump_to_bot, open_edit, runs_path, runs_request_path,
+    };
+    let rid = routine["id"].as_str().unwrap_or("").to_owned();
+    let bot_id = routine["bot_id"].as_str().unwrap_or("").to_owned();
+    let bot_value = s.bots.iter().find(|b| b["id"].as_str() == Some(&bot_id));
+    let prefix = match mode {
+        CardMode::BotDetails => "bot-routine",
+        CardMode::Center => "routines",
+    };
+    let card_key = match mode {
+        CardMode::BotDetails => format!("bot-routine-{rid}"),
+        CardMode::Center => format!("routines-card-{rid}"),
+    };
+    let name = routine["name"].as_str().unwrap_or("").to_owned();
+    let prompt = routine["prompt"].as_str().unwrap_or("");
+    let enabled = routine["enabled"] == true;
+    let quiet = routine["quiet"] == true;
+    let failures = routine["failure_count"].as_u64().unwrap_or(0);
+    let last_error = routine["last_error"].as_str().unwrap_or("").to_owned();
+    let one_off = routine["schedule"] == "@once";
+    let ran_once = one_off && routine["last_run_at"].is_i64();
+    let paused = !ran_once && !enabled && failures >= 3;
+    let disabled = card_disabled(s, mode, &bot_id);
+
+    let mut subtitle = schedule_summary(routine);
+    if enabled
+        && routine["watch"].as_str().is_none()
+        && !one_off
+        && let Some(at) = routine["next_run_at"].as_i64()
+    {
+        subtitle += &genmubot_client_core::i18n::t(" · 下次 {0}", &[&moment(at)]);
+    }
+
+    let bot_pill = (mode == CardMode::Center).then(|| {
+        let bot_name = routine["bot_name"]
+            .as_str()
+            .filter(|n| !n.is_empty())
+            .or_else(|| bot_value.and_then(|b| b["name"].as_str()))
+            .unwrap_or(&bot_id)
+            .to_owned();
+        let jump_bot_id = bot_id.clone();
+        let avatar_el = match bot_value {
+            Some(bot) => crate::art::avatar(s, bot, 16.0, k.dark),
+            None => rune::icon(&super::super::panels::icons::BOT, 14.0)
+                .color(k.c.text_muted)
+                .a11y_hidden(),
+        };
+        row()
+            .key(format!("routines-bot-pill-{rid}"))
+            .role("button")
+            .label(genmubot_client_core::i18n::t("跳到 {0}", &[&bot_name]))
+            .focusable(true)
+            .h(24.0)
+            .px(7.0)
+            .gap(5.0)
+            .center_y()
+            .radius(crate::theme::radius::PILL)
+            .fill(crate::theme::tint(k))
+            .hover(crate::theme::hover_fill(k))
+            .focus_halo(k, crate::theme::radius::PILL)
+            .child(avatar_el)
+            .child(
+                text(bot_name)
+                    .font(font(k, 12.0, 500.0))
+                    .color(k.c.text_base)
+                    .truncate(),
+            )
+            .on_press(move |s: &mut State| {
+                jump_to_bot(s, &jump_bot_id, None);
+            })
+    });
+
+    let title_size = if mode == CardMode::Center { 14.0 } else { 13.0 };
+    let title_lh = if mode == CardMode::Center { 19.6 } else { 18.2 };
+    let title_block = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(if mode == CardMode::Center { 4.0 } else { 0.0 })
+        .child(
+            row()
+                .w_full()
+                .gap(if mode == CardMode::Center { 8.0 } else { 6.0 })
+                .center_y()
+                .flex_wrap()
+                .child(
+                    text(name.clone())
+                        .font(font(k, title_size, 500.0).lh(crate::theme::line(k, title_lh)))
+                        .color(k.c.text_base),
+                )
+                .children(bot_pill),
+        )
+        .child(
+            text(subtitle)
+                .font(font(k, 12.0, 400.0).lh(crate::theme::line(k, 16.8)))
+                .color(k.c.text_muted),
+        );
+
+    let toggle_rid = rid.clone();
+    let toggle_bot = bot_id.clone();
+    let control = if paused {
+        super::super::panels::small_action(
+            k,
+            &format!("{prefix}-resume-{rid}"),
+            "恢复运行",
+            disabled,
+            move |s| {
+                dispatch_routine(
+                    s,
+                    mode,
+                    &toggle_bot,
+                    RoutineChange::Update {
+                        id: toggle_rid.clone(),
+                        body: json!({ "enabled": true }),
+                    },
+                );
+            },
+        )
+    } else {
+        crate::theme::Toggle::new(enabled)
+            .label(genmubot_client_core::i18n::t("启用 {0}", &[&name]))
+            .hide_label()
+            .disabled(disabled || ran_once)
+            .on_toggle(move |s: &mut State| {
+                dispatch_routine(
+                    s,
+                    mode,
+                    &toggle_bot,
+                    RoutineChange::Update {
+                        id: toggle_rid.clone(),
+                        body: json!({ "enabled": !enabled }),
+                    },
+                );
+            })
+            .build(k)
+            .key(format!("{prefix}-enabled-{rid}"))
+    };
+
+    let (hx, hy) = if mode == CardMode::Center {
+        (12.0, 8.0)
+    } else {
+        (10.0, 3.0)
+    };
+    let mut card = crate::theme::card(k).key(card_key).min_w(0.0).child(
+        row()
+            .w_full()
+            .min_h(if mode == CardMode::Center { 36.0 } else { 32.0 })
+            .px(hx)
+            .py(hy)
+            .gap(if mode == CardMode::Center { 10.0 } else { 8.0 })
+            .center_y()
+            .child(title_block)
+            .child(control),
+    );
+
+    if mode == CardMode::Center && !prompt.trim().is_empty() {
+        card = card.child(
+            text(prompt.trim().to_owned())
+                .font(font(k, 12.0, 400.0).lh(crate::theme::line(k, 16.8)))
+                .color(k.c.text_weak)
+                .max_lines(2)
+                .px(12.0)
+                .pb(8.0),
+        );
+    }
+
+    card = card.child(crate::theme::hairline(k));
+
+    let quiet_rid = rid.clone();
+    let quiet_bot = bot_id.clone();
+    let quiet_toggle = crate::theme::Toggle::new(quiet)
+        .label(genmubot_client_core::i18n::t("{0} 有事才说", &[&name]))
+        .hide_label()
+        .disabled(disabled)
+        .on_toggle(move |s: &mut State| {
+            dispatch_routine(
+                s,
+                mode,
+                &quiet_bot,
+                RoutineChange::Update {
+                    id: quiet_rid.clone(),
+                    body: json!({ "quiet": !quiet }),
+                },
+            );
+        })
+        .build(k)
+        .key(format!("{prefix}-quiet-{rid}"));
+    card = card.child(match mode {
+        CardMode::BotDetails => line("有事才说", k).child(quiet_toggle),
+        CardMode::Center => super::super::panels::settings_row("有事才说", quiet_toggle, k),
+    });
+
+    if failures > 0 {
+        let warning = if paused {
+            tr("连续失败 3 次，已自动暂停")
+        } else {
+            genmubot_client_core::i18n::t("已连续失败 {0} 次。", &[&failures.to_string()])
+        };
+        let retry_bot = bot_id.clone();
+        let retry_rid = rid.clone();
+        let retry_label = if paused {
+            "恢复并重试"
+        } else {
+            "立即重试"
+        };
+        let mut block = col()
+            .key(format!("{prefix}-error-{rid}"))
+            .w_full()
+            .gap(6.0)
+            .px(10.0)
+            .pb(8.0)
+            .role("alert")
+            .child(
+                copy(warning, k)
+                    .color(crate::theme::danger(k))
+                    .w_full()
+                    .min_w(0.0),
+            );
+        if !last_error.is_empty() {
+            block = block.child(
+                copy(last_error, k)
+                    .color(crate::theme::danger(k))
+                    .w_full()
+                    .min_w(0.0),
+            );
+        }
+        card = card.child(
+            block.child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .justify_end()
+                    .flex_wrap()
+                    .child(super::super::panels::small_action(
+                        k,
+                        &format!("{prefix}-retry-{rid}"),
+                        retry_label,
+                        disabled,
+                        move |s| {
+                            dispatch_routine(
+                                s,
+                                mode,
+                                &retry_bot,
+                                RoutineChange::Retry(retry_rid.clone()),
+                            );
+                        },
+                    ))
+                    .child(fix_button(
+                        s,
+                        k,
+                        format!("{prefix}-ai-fix-{rid}"),
+                        &bot_id,
+                        routine,
+                    )),
+            ),
+        );
+    }
+
+    let is_team_bot = bot_value.is_some_and(|b| b["team"].is_object())
+        || (bot_value.is_none() && s.team().is_some());
+    let expanded = s.routines.runs.contains(&rid);
+    let runs_rid = rid.clone();
+    let runs_cache = runs_path(&rid);
+    let runs_req = runs_request_path(&rid, &bot_id, is_team_bot);
+    card = card.child(
+        row().mx(10.0).mb(8.0).child(
+            super::super::quiet_disclosure(
+                k,
+                format!("{prefix}-runs-{rid}"),
+                tr("运行记录"),
+                expanded,
+            )
+            .on_press(move |s: &mut State| {
+                if s.routines.runs.remove(&runs_rid) {
+                    s.routines.runs_errors.remove(&runs_cache);
+                    return;
+                }
+                s.routines.runs.insert(runs_rid.clone());
+                s.routines.runs_errors.remove(&runs_cache);
+                s.dispatch(Action::ReadPanel(runs_req.clone()));
+            }),
+        ),
+    );
+
+    if expanded {
+        let mut runs_body = col().w_full().gap(6.0);
+        let history_path = runs_path(&rid);
+        if let Some(err) = s.routines.runs_errors.get(&history_path) {
+            let retry_cache = history_path.clone();
+            let retry_req = runs_request_path(&rid, &bot_id, is_team_bot);
+            runs_body = runs_body
+                .child(copy(err.clone(), k).color(crate::theme::danger(k)))
+                .child(super::super::panels::small_action(
+                    k,
+                    &format!("{prefix}-runs-retry-{rid}"),
+                    "重试",
+                    disabled,
+                    move |s| {
+                        s.routines.runs_errors.remove(&retry_cache);
+                        s.dispatch(Action::ReadPanel(retry_req.clone()));
+                    },
+                ));
+        } else if let Some(runs) = s
+            .panel_cache
+            .get(&history_path)
+            .and_then(|value| value["runs"].as_array())
+        {
+            if runs.is_empty() {
+                runs_body = runs_body.child(super::super::empty_note(k, "还没有运行过"));
+            }
+            for (index, run) in runs.iter().enumerate() {
+                let raw_status = run["status"].as_str().unwrap_or("");
+                let status_text = run_status(raw_status);
+                let reply = run["reply"].as_str();
+                let run_error = run["error"].as_str().filter(|e| !e.is_empty());
+                let duration = run["duration_ms"].as_i64().map(format_duration);
+                let jump_bot = bot_id.clone();
+                let jump_thread = run["thread"]
+                    .as_str()
+                    .filter(|thread| !thread.is_empty())
+                    .map(str::to_owned);
+                let time_label = run["at"].as_i64().map(|at| match &duration {
+                    Some(dur) => format!("{} · {dur}", moment(at)),
+                    None => moment(at),
+                });
+                let retry_failed = (raw_status == "failed").then(|| {
+                    let retry_bot = bot_id.clone();
+                    let retry_rid = rid.clone();
+                    let link = super::super::text_link(
+                        k,
+                        &format!("{prefix}-run-retry-{rid}-{index}"),
+                        &tr("重试"),
+                        move |s| {
+                            dispatch_routine(
+                                s,
+                                mode,
+                                &retry_bot,
+                                RoutineChange::Retry(retry_rid.clone()),
+                            );
+                        },
+                    );
+                    if disabled {
+                        link.disabled(true).opacity(0.45)
+                    } else {
+                        link
+                    }
+                });
+                let header_row = row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .flex_wrap()
+                    .child(super::super::badge::badge(
+                        status_text,
+                        run_tone(raw_status),
+                        k,
+                    ))
+                    .children(time_label.map(|label| muted(label, k).grow(1.0).min_w(0.0)))
+                    .children(retry_failed)
+                    .child(super::super::text_link(
+                        k,
+                        &format!("{prefix}-run-jump-{rid}-{index}"),
+                        &tr("跳到对话"),
+                        move |s| {
+                            jump_to_bot(s, &jump_bot, jump_thread.as_deref());
+                        },
+                    ));
+                let record = col()
+                    .key(format!("{prefix}-run-{rid}-{index}"))
+                    .w_full()
+                    .gap(3.0)
+                    .child(header_row)
+                    .children(
+                        run_error.map(|err| copy(err.to_owned(), k).color(crate::theme::danger(k))),
+                    )
+                    .children(reply.map(|text_body| copy(text_body, k)));
+                runs_body = runs_body.child(record);
+            }
+        } else {
+            runs_body = runs_body.child(muted(tr("正在读取…"), k));
+        }
+        card = card.child(
+            row()
+                .w_full()
+                .pl(22.0)
+                .pr(10.0)
+                .mb(8.0)
+                .child(el().w(1.0).h_full().fill(crate::theme::separator(k)))
+                .child(runs_body.pl(10.0).py(2.0).grow(1.0).min_w(0.0)),
+        );
+    }
+
+    let run_rid = rid.clone();
+    let run_bot = bot_id.clone();
+    let run_disabled = disabled || paused || ran_once;
+    let run_now = super::super::text_link(
+        k,
+        &format!("{prefix}-run-{rid}"),
+        &tr("立即运行"),
+        move |s| {
+            if paused || ran_once {
+                return;
+            }
+            dispatch_routine(s, mode, &run_bot, RoutineChange::Run(run_rid.clone()));
+        },
+    );
+
+    let edit_snapshot = routine.clone();
+    let edit_bot = bot_id.clone();
+    let edit_link = super::super::tinted_link(
+        k,
+        &format!("{prefix}-edit-{rid}"),
+        &tr("编辑"),
+        k.c.text_base,
+        move |s| {
+            if card_disabled(s, mode, &edit_bot) {
+                return;
+            }
+            open_edit(s, &edit_snapshot);
+            if mode == CardMode::BotDetails {
+                super::super::panels::open(s, PAGE, Some(PATH));
+            }
+        },
+    );
+
+    let del_rid = rid.clone();
+    let del_bot = bot_id.clone();
+    let del_name = name.clone();
+    let delete_link = super::super::tinted_link(
+        k,
+        &format!("{prefix}-delete-{rid}"),
+        &tr("删除"),
+        crate::theme::danger(k),
+        move |s| {
+            if card_disabled(s, mode, &del_bot) {
+                return;
+            }
+            match mode {
+                CardMode::BotDetails => {
+                    s.bot_details.confirm = Some(Confirmation::DeleteRoutine(del_rid.clone()));
+                }
+                CardMode::Center => {
+                    s.routines.confirm_delete =
+                        Some((del_rid.clone(), del_bot.clone(), del_name.clone()));
+                }
+            }
+        },
+    );
+
+    let dim = |link: El, off: bool| {
+        if off {
+            link.disabled(true).opacity(0.45)
+        } else {
+            link
+        }
+    };
+
+    card.child(crate::theme::hairline(k)).child(
+        row()
+            .w_full()
+            .min_h(32.0)
+            .pl(10.0)
+            .pr(if mode == CardMode::Center { 6.0 } else { 4.0 })
+            .py(2.0)
+            .gap(4.0)
+            .center_y()
+            .justify_end()
+            .flex_wrap()
+            .fill(crate::theme::well_fill(k))
+            .child(dim(run_now, run_disabled))
+            .child(dim(edit_link, disabled))
+            .child(dim(delete_link, disabled)),
+    )
 }
 
 pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
@@ -179,15 +696,7 @@ pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
                 "bot-routines-reload",
                 tr("重新读取"),
                 !s.ready,
-                move |s| {
-                    request(
-                        s,
-                        BotAction::ReadRoutines {
-                            bot: target.clone(),
-                        },
-                        Resource::Routines(target.clone()),
-                    )
-                },
+                move |s| super::read_routines(s, &target),
             )
             .self_start(),
         );
@@ -196,411 +705,12 @@ pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
         return page.child(super::super::empty_note(k, "没有定时任务"));
     }
     for routine in items {
-        let Some(rid) = routine["id"].as_str() else {
-            continue;
-        };
-        if routine["bot_id"].as_str() != Some(&id) {
-            continue;
-        }
-        let bot_sleeping = bot["sleeping"] == true
-            || routine["bot_sleeping"] == true
-            || super::super::quota::sleeping(s, &id);
-        let name = routine["name"].as_str().unwrap_or("");
-        let enabled = routine["enabled"] == true;
-        let quiet = routine["quiet"] == true;
-        let failures = routine["failure_count"].as_u64().unwrap_or(0);
-        let one_off = routine["schedule"] == "@once";
-        let ran_once = one_off && routine["last_run_at"].is_i64();
-        let paused = !ran_once && !enabled && failures >= 3;
-        let watch = routine["watch"].as_str();
-        let base_schedule = schedule_summary(routine);
-        let mut subtitle = base_schedule.clone();
-        if enabled
-            && watch.is_none()
-            && !one_off
-            && let Some(at) = routine["next_run_at"].as_i64()
+        if routine["id"].as_str().is_none_or(str::is_empty)
+            || routine["bot_id"].as_str() != Some(&id)
         {
-            subtitle += &genmubot_client_core::i18n::t(" · 下次 {0}", &[&moment(at)]);
+            continue;
         }
-        let title = col()
-            .grow(1.0)
-            .min_w(0.0)
-            .child(
-                row()
-                    .w_full()
-                    .gap(6.0)
-                    .center_y()
-                    .flex_wrap()
-                    .child(
-                        text(name.to_owned())
-                            .font(font(k, 13.0, 500.0).lh(crate::theme::line(k, 18.2)))
-                            .color(k.c.text_base),
-                    )
-                    .children(bot_sleeping.then(|| {
-                        super::super::badge::badge(
-                            tr("已休眠"),
-                            super::super::badge::Tone::Plain,
-                            k,
-                        )
-                        .key(format!("bot-routine-sleeping-{rid}"))
-                    })),
-            )
-            .child(
-                text(subtitle)
-                    .font(font(k, 12.0, 400.0).lh(crate::theme::line(k, 16.8)))
-                    .color(k.c.text_muted),
-            );
-        let target = id.clone();
-        let routine_id = rid.to_owned();
-        let control = if paused {
-            button(
-                k,
-                format!("bot-routine-resume-{rid}"),
-                tr("恢复运行"),
-                disabled,
-                move |s| {
-                    queue(
-                        s,
-                        BotAction::SetRoutineEnabled {
-                            bot: target.clone(),
-                            routine: routine_id.clone(),
-                            enabled: true,
-                        },
-                    )
-                },
-            )
-        } else {
-            crate::theme::Toggle::new(enabled)
-                .label(genmubot_client_core::i18n::t("启用 {0}", &[name]))
-                .hide_label()
-                .disabled(disabled || ran_once)
-                .on_toggle(move |s: &mut State| {
-                    queue(
-                        s,
-                        BotAction::SetRoutineEnabled {
-                            bot: target.clone(),
-                            routine: routine_id.clone(),
-                            enabled: !enabled,
-                        },
-                    )
-                })
-                .build(k)
-                .key(format!("bot-routine-enabled-{rid}"))
-        };
-        let mut item = crate::theme::card(k)
-            .key(format!("bot-routine-{rid}"))
-            .min_w(0.0)
-            .child(
-                row()
-                    .w_full()
-                    .min_h(32.0)
-                    .px(10.0)
-                    .py(3.0)
-                    .gap(8.0)
-                    .center_y()
-                    .child(title)
-                    .child(control),
-            )
-            .child(crate::theme::hairline(k));
-        let target = id.clone();
-        let routine_id = rid.to_owned();
-        item = item.child(
-            line("有事才说", k).child(
-                crate::theme::Toggle::new(quiet)
-                    .label(genmubot_client_core::i18n::t("{0} 有事才说", &[name]))
-                    .hide_label()
-                    .disabled(disabled)
-                    .on_toggle(move |s: &mut State| {
-                        queue(
-                            s,
-                            BotAction::SetRoutineQuiet {
-                                bot: target.clone(),
-                                routine: routine_id.clone(),
-                                quiet: !quiet,
-                            },
-                        )
-                    })
-                    .build(k)
-                    .key(format!("bot-routine-quiet-{rid}")),
-            ),
-        );
-        if failures > 0 {
-            let warning = if paused {
-                tr("连续失败 3 次，已自动暂停")
-            } else {
-                genmubot_client_core::i18n::t("已连续失败 {0} 次。", &[&failures.to_string()])
-            };
-            let last_error = routine["last_error"].as_str().unwrap_or("").to_owned();
-            let retry_bot = id.clone();
-            let retry_rid = rid.to_owned();
-            let retry_label = if paused {
-                "恢复并重试"
-            } else {
-                "立即重试"
-            };
-            // The message gets the full card width; the buttons wrap below it instead of
-            // squeezing it into a column a few characters wide.
-            let mut block = col().w_full().gap(6.0).px(10.0).pb(8.0).child(
-                copy(warning, k)
-                    .color(crate::theme::danger(k))
-                    .w_full()
-                    .min_w(0.0),
-            );
-            if !last_error.is_empty() {
-                block = block.child(
-                    copy(last_error, k)
-                        .color(crate::theme::danger(k))
-                        .w_full()
-                        .min_w(0.0),
-                );
-            }
-            item = item.child(
-                block.child(
-                    row()
-                        .w_full()
-                        .gap(6.0)
-                        .justify_end()
-                        .flex_wrap()
-                        .child(super::super::panels::small_action(
-                            k,
-                            &format!("bot-routine-retry-{rid}"),
-                            retry_label,
-                            locked(s) || bot_sleeping,
-                            move |s| {
-                                queue(
-                                    s,
-                                    BotAction::RetryRoutine {
-                                        bot: retry_bot.clone(),
-                                        routine: retry_rid.clone(),
-                                    },
-                                );
-                            },
-                        ))
-                        .child(super::super::panels::routines::fix_button(
-                            s,
-                            k,
-                            format!("bot-routine-ai-fix-{rid}"),
-                            &id,
-                            routine,
-                        )),
-                ),
-            );
-        }
-        let target = id.clone();
-        let routine_id = rid.to_owned();
-        let expanded = s.bot_details.runs.contains(rid);
-        item = item.child(
-            row().mx(10.0).mb(8.0).child(
-                super::super::quiet_disclosure(
-                    k,
-                    format!("bot-routine-runs-{rid}"),
-                    tr("运行记录"),
-                    expanded,
-                )
-                .on_press(move |s: &mut State| {
-                    if s.bot_details.runs.remove(&routine_id) {
-                        return;
-                    }
-                    s.bot_details.runs.insert(routine_id.clone());
-                    request(
-                        s,
-                        BotAction::ReadRoutineRuns {
-                            bot: target.clone(),
-                            routine: routine_id.clone(),
-                        },
-                        Resource::RoutineRuns {
-                            bot: target.clone(),
-                            routine: routine_id.clone(),
-                        },
-                    );
-                }),
-            ),
-        );
-        if expanded {
-            let mut runs_body = col().w_full().gap(5.0);
-            let history_path = Resource::RoutineRuns {
-                bot: id.clone(),
-                routine: rid.into(),
-            }
-            .path();
-            if let Some(error) = error(s, &history_path, k) {
-                runs_body = runs_body.child(error);
-            }
-            if let Some(runs) = s
-                .panel_cache
-                .get(&history_path)
-                .and_then(|value| value["runs"].as_array())
-            {
-                if runs.is_empty() {
-                    runs_body = runs_body.child(super::super::empty_note(k, "还没有运行过"));
-                }
-                for (index, run) in runs.iter().enumerate() {
-                    let raw_status = run["status"].as_str().unwrap_or("");
-                    let state = run_status(raw_status);
-                    let reply = run["reply"].as_str();
-                    let run_error = run["error"].as_str().filter(|e| !e.is_empty());
-                    let duration = run["duration_ms"].as_i64().map(format_duration);
-                    let jump_bot = id.clone();
-                    let jump_thread = run["thread"]
-                        .as_str()
-                        .filter(|thread| !thread.is_empty())
-                        .map(str::to_owned);
-                    let meta_text = run["at"].as_i64().map(|at| {
-                        let mut parts = vec![moment(at)];
-                        if reply.is_some() || run_error.is_some() {
-                            parts.push(state.clone());
-                        }
-                        if let Some(dur) = &duration {
-                            parts.push(dur.clone());
-                        }
-                        parts.join(" · ")
-                    });
-                    let jump = super::super::text_link(
-                        k,
-                        &format!("bot-routine-run-jump-{rid}-{index}"),
-                        &tr("跳到对话"),
-                        move |s| {
-                            super::super::panels::routines::jump_to_bot(
-                                s,
-                                &jump_bot,
-                                jump_thread.as_deref(),
-                            );
-                        },
-                    );
-                    let retry_failed = (raw_status == "failed").then(|| {
-                        let retry_bot = id.clone();
-                        let retry_rid = rid.to_owned();
-                        let retry_off = disabled || bot_sleeping;
-                        let link = super::super::text_link(
-                            k,
-                            &format!("bot-routine-run-retry-{rid}-{index}"),
-                            &tr("重试"),
-                            move |s| {
-                                if !locked(s) && !bot_sleeping {
-                                    queue(
-                                        s,
-                                        BotAction::RetryRoutine {
-                                            bot: retry_bot.clone(),
-                                            routine: retry_rid.clone(),
-                                        },
-                                    );
-                                }
-                            },
-                        );
-                        if retry_off {
-                            link.disabled(true).opacity(0.45)
-                        } else {
-                            link
-                        }
-                    });
-                    let mut record = col()
-                        .w_full()
-                        .gap(3.0)
-                        .key(format!("bot-routine-run-{rid}-{index}"));
-                    if let Some(err) = run_error {
-                        record = record.child(copy(err, k).color(crate::theme::danger(k)));
-                    }
-                    if let Some(reply_text) = reply {
-                        record = record.child(copy(reply_text, k));
-                    } else if run_error.is_none() {
-                        record = record.child(copy(&state, k));
-                    }
-                    let meta = row()
-                        .w_full()
-                        .gap(6.0)
-                        .center_y()
-                        .flex_wrap()
-                        .children(meta_text.map(|line| muted(line, k).grow(1.0).min_w(0.0)))
-                        .children(retry_failed)
-                        .child(jump);
-                    record = record.child(meta);
-                    runs_body = runs_body.child(record);
-                }
-            } else {
-                runs_body = runs_body.child(muted(tr("正在读取…"), k));
-            }
-            item = item.child(
-                row()
-                    .w_full()
-                    .pl(22.0)
-                    .pr(10.0)
-                    .mb(8.0)
-                    .child(el().w(1.0).h_full().fill(crate::theme::separator(k)))
-                    .child(runs_body.pl(10.0).py(2.0).grow(1.0).min_w(0.0)),
-            );
-        }
-        let target = id.clone();
-        let routine_id = rid.to_owned();
-        let delete_id = rid.to_owned();
-        let run_now = super::super::text_link(
-            k,
-            &format!("bot-routine-run-{rid}"),
-            &tr("立即运行"),
-            move |s| {
-                if paused || ran_once || bot_sleeping {
-                    return;
-                }
-                queue(
-                    s,
-                    BotAction::RunRoutineNow {
-                        bot: target.clone(),
-                        routine: routine_id.clone(),
-                    },
-                )
-            },
-        );
-        let delete = super::super::tinted_link(
-            k,
-            &format!("bot-routine-delete-{rid}"),
-            &tr("删除"),
-            crate::theme::danger(k),
-            move |s| {
-                if !locked(s) {
-                    s.bot_details.confirm = Some(Confirmation::DeleteRoutine(delete_id.clone()))
-                }
-            },
-        );
-        let edit_routine = routine.clone();
-        let edit_btn = super::super::tinted_link(
-            k,
-            &format!("bot-routine-edit-{rid}"),
-            &tr("编辑"),
-            k.c.text_base,
-            move |s| {
-                if !locked(s) {
-                    super::super::panels::routines::open_edit(s, &edit_routine);
-                    super::super::panels::open(
-                        s,
-                        super::super::panels::routines::PAGE,
-                        Some(super::super::panels::routines::PATH),
-                    );
-                }
-            },
-        );
-        let dim = |link: El, off: bool| {
-            if off {
-                link.disabled(true).opacity(0.45)
-            } else {
-                link
-            }
-        };
-        item = item.child(crate::theme::hairline(k)).child(
-            row()
-                .w_full()
-                .min_h(32.0)
-                .pl(10.0)
-                .pr(4.0)
-                .py(2.0)
-                .gap(4.0)
-                .center_y()
-                .justify_end()
-                .flex_wrap()
-                .fill(crate::theme::well_fill(k))
-                .child(dim(run_now, disabled || paused || ran_once || bot_sleeping))
-                .child(dim(edit_btn, disabled))
-                .child(dim(delete, disabled)),
-        );
-        page = page.child(item);
+        page = page.child(routine_card(s, k, routine, CardMode::BotDetails));
     }
     page
 }

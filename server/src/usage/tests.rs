@@ -726,7 +726,7 @@ fn seed_prices(usage: &Usage, doc: &Value) {
     let c = usage.open().unwrap();
     c.execute(
         "INSERT OR REPLACE INTO meta VALUES('prices',?1,?2)",
-        params![approvals::now(), json!(table).to_string()],
+        params![crate::time_util::now(), json!(table).to_string()],
     )
     .unwrap();
 }
@@ -1044,7 +1044,7 @@ async fn csv_export_formats_rows_includes_antigravity_and_escapes_formulas() {
             }
         }),
     );
-    let now_ms = approvals::now() * 1000;
+    let now_ms = crate::time_util::now() * 1000;
     usage
         .open()
         .unwrap()
@@ -1145,7 +1145,7 @@ async fn api_bridge_runs_are_merged_and_priced_without_double_counting_cli_runs(
             [serde_json::to_string(&prices).unwrap()],
         )
         .unwrap();
-        let now_ms = approvals::now() * 1000;
+        let now_ms = crate::time_util::now() * 1000;
         // One regular external CLI transcript call (already tracked in `calls`).
         u.execute(
             "INSERT INTO calls VALUES('cli-req-1','claude','claude-sonnet-4-6','',?1,1000,0,0,200,0,'')",
@@ -1536,7 +1536,7 @@ async fn api_bridge_spend_counts_toward_budget_without_double_counting_and_price
     // Seed one regular CLI call in `calls` ($0.45).
     {
         let u = usage.open().unwrap();
-        let now_ms = approvals::now() * 1000;
+        let now_ms = crate::time_util::now() * 1000;
         u.execute(
             "INSERT INTO calls VALUES('cli-b-1','claude','claude-sonnet-4-6','',?1,100000,0,0,10000,0,'')",
             [now_ms],

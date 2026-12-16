@@ -1,6 +1,5 @@
 //! SSRF-protected web fetch, HTML-to-text conversion, and web search backends.
-use super::office::{decode_xml_entity, xml_local_name};
-use super::utf8_prefix;
+use crate::bridge_shared::truncate_utf8;
 use serde_json::{json, Value};
 use std::{
     net::{IpAddr, SocketAddr},
@@ -333,17 +332,13 @@ pub(super) async fn fetch_http_bytes_with_timeout(
         .map_err(|_| "Web request failed: Request timed out".to_owned())?
 }
 
-fn truncate_utf8(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
-    }
-    let mut out = utf8_prefix(text, max_bytes).to_owned();
-    out.push_str("\n...[truncated]");
-    out
-}
-
 pub(super) fn decode_html_entity(entity: &str) -> Option<char> {
     match entity {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
         "nbsp" => Some(' '),
         "ndash" => Some('\u{2013}'),
         "mdash" => Some('\u{2014}'),
@@ -351,7 +346,16 @@ pub(super) fn decode_html_entity(entity: &str) -> Option<char> {
         "copy" => Some('\u{00A9}'),
         "reg" => Some('\u{00AE}'),
         "trade" => Some('\u{2122}'),
-        _ => decode_xml_entity(entity),
+        _ => {
+            let rest = entity.strip_prefix('#')?;
+            let code = if let Some(hex) = rest.strip_prefix('x').or_else(|| rest.strip_prefix('X'))
+            {
+                u32::from_str_radix(hex, 16).ok()?
+            } else {
+                rest.parse::<u32>().ok()?
+            };
+            char::from_u32(code).filter(|&c| c != '\0')
+        }
     }
 }
 
@@ -727,12 +731,6 @@ fn find_html_attr(tag_attrs: &str, mut match_name: impl FnMut(&str) -> bool) -> 
 
 pub(super) fn extract_html_attr(tag_attrs: &str, attr_name: &str) -> Option<String> {
     find_html_attr(tag_attrs, |name| name.eq_ignore_ascii_case(attr_name))
-}
-
-pub(super) fn extract_xml_prefixed_attr(tag_attrs: &str, local_name: &str) -> Option<String> {
-    find_html_attr(tag_attrs, |name| {
-        name.contains(':') && xml_local_name(name).eq_ignore_ascii_case(local_name)
-    })
 }
 
 fn tag_has_class(tag_attrs: &str, target: &str) -> bool {

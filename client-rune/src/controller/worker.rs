@@ -1,6 +1,6 @@
 //! Blocking IO stays off Rune's rendering thread. Mutations are submitted once.
 use super::uploads::WorkerPool;
-use super::{Action, Command, Event, SendOrigin, WorkbenchConnection, provider_actions};
+use super::{Action, Command, Event, SendOrigin, UiApply, WorkbenchConnection, provider_actions};
 use crate::{
     composition::{HttpAction, Method, Scope, encode},
     model::{SearchLocation, TeamChange, TeamReply},
@@ -23,7 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn wake_worker(wake: &Weak<mpsc::Sender<Command>>) {
+pub(super) fn wake_worker(wake: &Weak<mpsc::Sender<Command>>) {
     if let Some(tx) = wake.upgrade() {
         let _ = tx.send(Command::Wake);
     }
@@ -1375,6 +1375,38 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
         self.uploads_active_until = Some(Instant::now() + Duration::from_secs(2));
     }
 
+    fn spawn_ui(&mut self, work: impl FnOnce(&dyn Fn(UiApply)) -> UiApply + Send + 'static) {
+        self.uploads.run_ui(self.wake.clone(), work);
+        self.note_uploads_activity();
+    }
+
+    fn spawn_scoped<C: Send + 'static, T>(
+        &mut self,
+        session: u32,
+        ctx: C,
+        run: impl FnOnce(&Api, &C) -> Result<T, String> + Send + 'static,
+        apply: impl FnOnce(C, Result<T, String>) -> UiApply + Send + 'static,
+    ) {
+        let api = mutation_api(&self.api, session).cloned();
+        self.spawn_ui(move |_| {
+            let reply = api.and_then(|client| run(&client, &ctx));
+            apply(ctx, reply)
+        });
+    }
+
+    fn spawn_current<C: Send + 'static, T>(
+        &mut self,
+        ctx: C,
+        run: impl FnOnce(&Api, &C) -> Result<T, String> + Send + 'static,
+        apply: impl FnOnce(C, Result<T, String>) -> UiApply + Send + 'static,
+    ) {
+        let api = self.api.clone().ok_or_else(|| "后台尚未连接。".to_owned());
+        self.spawn_ui(move |_| {
+            let reply = api.and_then(|client| run(&client, &ctx));
+            apply(ctx, reply)
+        });
+    }
+
     fn sync_wait_active(&self) -> bool {
         self.sync_wait_supported
             && self.sync_revisions.is_some()
@@ -2017,10 +2049,9 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                 LoopStep::SkipPoll
             }
             Ok(Command::Resume | Command::Wake) => LoopStep::Poll, // Wake the worker; the signal lives outside the queue.
-            Ok(Command::ReadBackground(read)) => {
-                let client = mutation_api(&self.api, read.session).cloned();
-                self.uploads.read_background(read, client);
-                self.note_uploads_activity();
+            Ok(Command::Async(job)) => {
+                let client = mutation_api(&self.api, job.session).cloned();
+                self.spawn_ui(move |_| (job.run)(client));
                 LoopStep::Poll
             }
             Ok(Command::Onboarding(request)) => self.handle_onboarding(request),
@@ -2064,18 +2095,6 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                         link: Arc::new(link),
                     });
                 }
-                LoopStep::Poll
-            }
-            Ok(Command::Space(request)) => {
-                let client = mutation_api(&self.api, request.session).cloned();
-                self.uploads.space(request, client);
-                self.note_uploads_activity();
-                LoopStep::Poll
-            }
-            Ok(Command::MarketRead(read)) => {
-                let client = mutation_api(&self.api, read.session).cloned();
-                self.uploads.read_market(read, client);
-                self.note_uploads_activity();
                 LoopStep::Poll
             }
             Ok(Command::Attachment(action)) => {
@@ -2604,11 +2623,11 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                 }
             }
             Action::Connector(request) => {
+                let scope = request.scope.clone();
                 let reply = mutation_api(&self.api, session).and_then(|api| request.execute(api));
-                self.emit(Event::Connector {
-                    scope: request.scope,
-                    reply,
-                });
+                self.emit(Event::Ui(UiApply::state(move |state| {
+                    crate::view::panels::connections::finish(state, &scope, reply, Instant::now())
+                })));
                 self.emit(Event::Finished {
                     operation,
                     reply: Ok(()),
@@ -2831,7 +2850,7 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
         }
         // The space moves while the backend starts again (`space::root` on the server).
         if (panel == Some(crate::view::panels::storage::PATH)
-            || (panel.is_some() && panel == self.hooks.navigation().primary_server_path()))
+            || (panel.is_some() && panel == self.hooks.policy().primary_server_path))
             && result
                 .as_ref()
                 .is_ok_and(|value| value["restart_required"] == true)
@@ -3153,7 +3172,7 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
             TeamReply::Inline(path) => (path, result.clone()),
             TeamReply::WithTeamStatus(page) => {
                 if result.is_ok()
-                    && let Some(status) = self.hooks.runtime().team_status_path()
+                    && let Some(status) = self.hooks.policy().team_status_path
                 {
                     self.emit(Event::PanelFor {
                         session,
@@ -3297,94 +3316,125 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                 self.next_chat = Instant::now();
             }
             Action::ReadPanel(path) => return self.handle_read_panel(session, path),
-            Action::ExportUsageCsv { days } => {
-                let reply = mutation_api(&self.api, session)
-                    .and_then(|client| client.get(&format!("/usage/export?days={days}")));
-                self.emit(Event::UsageCsvExported { session, reply });
-            }
-            Action::ConnectorWrite(path, body) => {
-                self.uploads.write_connector_widget(
-                    session,
-                    path,
-                    body,
-                    mutation_api(&self.api, session).cloned(),
-                );
-                self.note_uploads_activity();
-            }
-            Action::ReadVaultItem { path, ticket } => {
-                self.uploads.read_vault_item(
-                    session,
-                    path,
-                    ticket,
-                    mutation_api(&self.api, session).cloned(),
-                );
-                self.note_uploads_activity();
-            }
-            Action::ReadGithubPreview(read) if crate::view::github_ci_read(&read.path) => {
-                self.uploads.read_github_preview(
+            Action::ExportUsageCsv { days } => self.spawn_scoped(
+                session,
+                days,
+                |c, d| c.get(&format!("/usage/export?days={d}")),
+                move |_, r| {
+                    UiApply::new(move |s, tx| super::apply_usage_csv_exported(s, tx, session, r))
+                },
+            ),
+            Action::ConnectorWrite(path, body) => self.spawn_scoped(
+                session,
+                path,
+                move |c, p| c.post_slow(p, body, 60),
+                move |p, v| {
+                    UiApply::state(move |s| super::apply_connector_widget_read(s, session, p, v))
+                },
+            ),
+            Action::ReadVaultItem { path, ticket } => self.spawn_scoped(
+                session,
+                (path, ticket),
+                |c, (p, _)| c.get_slow(p, 30),
+                move |(p, t), v| {
+                    UiApply::state(move |s| {
+                        s.backend_session == Some(session)
+                            && crate::view::vault::detail_answered(s, &p, &t, v)
+                    })
+                },
+            ),
+            Action::ReadGithubPreview(read) if crate::view::github_ci_read(&read.path) => self
+                .spawn_scoped(
                     session,
                     read,
-                    mutation_api(&self.api, session).cloned(),
-                );
-                self.note_uploads_activity();
-            }
-            Action::ReadChatModels { path, read } => {
-                self.uploads.read_chat_models(
-                    session,
-                    path,
-                    read,
-                    mutation_api(&self.api, session).cloned(),
-                );
-                self.note_uploads_activity();
-            }
+                    |c, r| c.get_slow(&r.path, 30),
+                    move |r, v| {
+                        UiApply::new(move |s, tx| {
+                            super::apply_github_preview_read(s, tx, session, r, v)
+                        })
+                    },
+                ),
+            Action::ReadChatModels { path, read } => self.spawn_scoped(
+                session,
+                path,
+                |c, p| c.get_slow(p, 55),
+                move |p, v| {
+                    UiApply::state(move |s| super::apply_chat_models(s, session, p, read, v))
+                },
+            ),
             Action::ReadRepositories(read) => {
-                self.uploads.read_repositories(
-                    read,
-                    self.api.clone().ok_or_else(|| "后台尚未连接。".to_owned()),
-                );
-                self.note_uploads_activity();
+                self.spawn_current(read, crate::view::repositories::fetch, |r, reply| {
+                    UiApply::state(move |s| crate::view::repositories::apply(s, r, reply))
+                })
             }
-            Action::ReadConnectorRepositories(read) => {
-                let client = mutation_api(&self.api, read.session).cloned();
-                self.uploads.read_connector_repositories(read, client);
-                self.note_uploads_activity();
-            }
+            Action::ReadConnectorRepositories(read) => self.spawn_scoped(
+                read.session,
+                read,
+                |c, r| c.get_slow(r.path, 30),
+                |r, reply| {
+                    UiApply::state(move |s| {
+                        crate::view::panels::connections::repositories_read(s, r, reply)
+                    })
+                },
+            ),
             Action::ReadBotPulls(read) => {
-                self.uploads.read_bot_pulls(
-                    read,
-                    self.api.clone().ok_or_else(|| "后台尚未连接。".to_owned()),
-                );
-                self.note_uploads_activity();
+                let api = self.api.clone().ok_or_else(|| "后台尚未连接。".to_owned());
+                self.spawn_ui(move |emit| {
+                    let reply = api.and_then(|client| {
+                        crate::view::bot_pulls::fetch(&client, &read, |links| {
+                            let partial = read.clone();
+                            emit(UiApply::state(move |s| {
+                                crate::view::bot_pulls::apply(s, partial, Ok(links))
+                            }));
+                        })
+                    });
+                    UiApply::state(move |s| crate::view::bot_pulls::apply(s, read, reply))
+                });
             }
             Action::Screen(request) => {
-                self.uploads.screen(
-                    request,
-                    self.api.clone().ok_or_else(|| "后台尚未连接。".to_owned()),
-                );
-                self.note_uploads_activity();
+                self.spawn_current(request, crate::view::panels::screen::fetch, |req, reply| {
+                    UiApply::state(move |s| crate::view::panels::screen::apply(s, req, reply))
+                })
             }
-            Action::ConnectorWait(request) => {
-                let client = mutation_api(&self.api, request.scope.session).cloned();
-                self.uploads.wait_connector(request, client);
-                self.note_uploads_activity();
-            }
+            Action::ConnectorWait(request) => self.spawn_scoped(
+                request.scope.session,
+                request,
+                |c, req| req.execute(c),
+                |req, reply| {
+                    UiApply::state(move |s| {
+                        crate::view::panels::connections::finish(
+                            s,
+                            &req.scope,
+                            reply,
+                            Instant::now(),
+                        )
+                    })
+                },
+            ),
             Action::SearchChats(read) => {
-                let reply = self
+                let api = self
                     .api
                     .as_ref()
-                    .filter(|client| client.session() == Some(read.session) && client.is_current())
-                    .ok_or_else(|| "搜索会话已经改变。".to_owned())
-                    .and_then(|client| {
-                        client.get(&format!("/search?q={}&scope=all", encode(&read.words)))
-                    })
-                    .and_then(parse_search_results);
-                self.emit(Event::SearchResults { read, reply });
+                    .filter(|c| c.session() == Some(read.session) && c.is_current())
+                    .cloned()
+                    .ok_or_else(|| "搜索会话已经改变。".to_owned());
+                self.spawn_ui(move |_| {
+                    let reply = api
+                        .and_then(|c| {
+                            c.get(&format!("/search?q={}&scope=all", encode(&read.words)))
+                        })
+                        .and_then(parse_search_results);
+                    UiApply::state(move |s| super::search::receive(s, read, reply))
+                });
             }
-            Action::ReadLocalChats(read) => {
-                self.uploads
-                    .read_local_chats(read.clone(), mutation_api(&self.api, read.session).cloned());
-                self.note_uploads_activity();
-            }
+            Action::ReadLocalChats(read) => self.spawn_scoped(
+                read.session,
+                read,
+                crate::view::local_chats::fetch,
+                |r, reply| {
+                    UiApply::state(move |s| crate::view::local_chats::read_finished(s, r, reply))
+                },
+            ),
             Action::FindOlder(location) => {
                 let scope = &location.scope;
                 let conversation = &scope.conversation;
@@ -3441,21 +3491,38 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                 if let Some(thread) = thread.as_deref().filter(|t| !t.is_empty()) {
                     path.push_str(&format!("?thread={}", encode(thread)));
                 }
-                self.uploads.export_thread_copy(
+                self.spawn_scoped(
                     session,
                     path,
-                    mutation_api(&self.api, session).cloned(),
+                    |c, p| {
+                        c.get_slow(p, 30).and_then(|v| {
+                            v["markdown"]
+                                .as_str()
+                                .filter(|md| !md.is_empty())
+                                .map(str::to_owned)
+                                .ok_or_else(|| genmubot_client_core::i18n::t("导出内容为空。", &[]))
+                        })
+                    },
+                    move |_, r| {
+                        UiApply::new(move |s, tx| {
+                            super::apply_thread_export_copied(s, tx, session, r)
+                        })
+                    },
                 );
-                self.note_uploads_activity();
             }
             Action::Ext(payload) => {
                 let api = mutation_api(&self.api, session).cloned();
                 let raw_emit = self.emit.clone();
                 let emit: Arc<dyn Fn(crate::hooks::HookEvent) + Send + Sync> =
                     Arc::new(move |event| raw_emit(event.into()));
-                self.hooks
-                    .runtime()
-                    .handle_worker_action(session, api, payload.payload, emit);
+                let spawn_fn = |job: Box<dyn FnOnce() + Send>| self.uploads.spawn_boxed(job);
+                self.hooks.runtime().handle_worker_action(
+                    session,
+                    api,
+                    payload.payload,
+                    crate::hooks::WorkerSpawner::new(&spawn_fn),
+                    emit,
+                );
             }
             _ => self.emit(Event::ReadError("这个操作没有通过操作队列提交。".into())),
         }
@@ -3466,12 +3533,14 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
         // An app's widget waits on GitHub, Google or Notion: off this loop, so a slow
         // reply does not hold up sends and chat.
         if crate::view::connector_widget::reads(&path) {
-            self.uploads.read_connector_widget(
+            self.spawn_scoped(
                 session,
                 path,
-                mutation_api(&self.api, session).cloned(),
+                |c, p| crate::view::connector_widget::fetch(c, p),
+                move |p, v| {
+                    UiApply::state(move |s| super::apply_connector_widget_read(s, session, p, v))
+                },
             );
-            self.note_uploads_activity();
             return LoopStep::Poll;
         }
         if async_panel_read(&path) {
@@ -3518,7 +3587,7 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
             Err("这个页面尚未接通。".into())
         };
         // Its data is in place: the backend starts again as the primary.
-        if self.hooks.navigation().primary_server_path() == Some(path.as_str())
+        if self.hooks.policy().primary_server_path == Some(path.as_str())
             && value
                 .as_ref()
                 .is_ok_and(|value| value["restart_required"] == true)
@@ -5611,7 +5680,6 @@ fn mutate(
             let path = crate::view::connector_widget::at(&kind, "/islands/connector");
             api.post(&path, json!({"connector": connector}))
         }
-        Action::KeepEntitlements(body) => api.post("/entitlements/keep", body),
         Action::SaveSettings(body) => api.patch("/settings", body),
         Action::MovePrimary(body) => api.post_slow("/desktop-setup/move", body, 65),
         Action::OldData(import) => api.post(crate::view::old_data::PATH, json!({"import": import})),
@@ -5970,7 +6038,8 @@ fn async_panel_read(path: &str) -> bool {
         || crate::model::team_connectors_read(path)
         || crate::hooks::default_hooks()
             .runtime()
-            .is_async_panel_read(path)
+            .panel_route(path)
+            .async_read
         || crate::view::bot_details::preview::reads(path)
         || matches!(
             path,
@@ -5989,7 +6058,8 @@ fn team_reply_is_scoped(path: &str, inline: bool) -> bool {
     inline
         || crate::hooks::default_hooks()
             .runtime()
-            .is_scoped_team_reply(path)
+            .panel_route(path)
+            .scoped_team_reply
         || crate::view::vault::replies(path)
         || path == crate::view::connector_widget::TEAM_SETTINGS
         || crate::model::team_deployment_read(path)
@@ -5998,7 +6068,8 @@ fn team_reply_is_scoped(path: &str, inline: bool) -> bool {
 fn plain_read_is_scoped(path: &str) -> bool {
     crate::hooks::default_hooks()
         .runtime()
-        .is_scoped_plain_read(path)
+        .panel_route(path)
+        .scoped_plain_read
         || matches!(
             path,
             crate::view::panels::storage::BACKUPS | crate::model::USAGE_BUDGET
@@ -6011,7 +6082,10 @@ fn plain_read_is_scoped(path: &str) -> bool {
 }
 
 fn usage_read(path: &str) -> bool {
-    crate::hooks::default_hooks().runtime().is_usage_read(path)
+    crate::hooks::default_hooks()
+        .runtime()
+        .panel_route(path)
+        .usage_read
         || path == crate::model::USAGE_STORAGE
         || path.starts_with(crate::model::USAGE_LIMITS)
         || crate::model::USAGE_RANGES
@@ -6021,9 +6095,7 @@ fn usage_read(path: &str) -> bool {
 
 /// A page the worker reads with a plain `GET`; any other `ReadPanel` is not wired up.
 fn plain_read(path: &str) -> bool {
-    crate::hooks::default_hooks()
-        .runtime()
-        .allows_plain_read(path)
+    crate::hooks::default_hooks().runtime().panel_route(path).plain_read
         || [
             "/genmu",
             crate::view::old_data::PATH,
@@ -6068,7 +6140,8 @@ fn panel_reply(path: &str, result: &Result<Value, String>) -> Option<Result<Valu
         Ok(value) => Some(Ok(value.clone())),
         Err(error) => crate::hooks::default_hooks()
             .runtime()
-            .panel_reply_keeps_error(path)
+            .panel_route(path)
+            .keeps_error
             .then(|| Err(error.clone())),
     }
 }

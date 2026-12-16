@@ -721,6 +721,69 @@ fn shared_skill_form(s: &State, k: &Kit) -> El {
         )
 }
 
+fn skill_lead(
+    k: &Kit,
+    title: String,
+    description: &str,
+    enabled: bool,
+    active_icon: rune::Color,
+    inactive_icon: rune::Color,
+) -> (El, El) {
+    let icon_box = el()
+        .size(32.0, 32.0)
+        .radius(crate::theme::radius::MD)
+        .fill(k.c.layer_02)
+        .center()
+        .child(rune::icon(&icons::SPARKLES, 16.0).color(if enabled {
+            active_icon
+        } else {
+            inactive_icon
+        }));
+    let body = col()
+        .min_w(0.0)
+        .grow(1.0)
+        .child(
+            text(title)
+                .font(crate::theme::font(k, 13.0, 500.0))
+                .color(if enabled {
+                    k.c.text_base
+                } else {
+                    k.c.text_muted
+                })
+                .max_lines(1),
+        )
+        .children((!description.is_empty()).then(|| {
+            text(description.to_owned())
+                .font(crate::theme::font(k, 12.0, 400.0))
+                .color(if enabled {
+                    k.c.text_weak
+                } else {
+                    k.c.text_muted
+                })
+                .max_lines(2)
+        }));
+    (icon_box, body)
+}
+
+fn skill_toggle(
+    k: &Kit,
+    key: String,
+    label_key: &str,
+    enabled: bool,
+    disabled: bool,
+    on_toggle: impl Fn(&mut State) + 'static,
+) -> El {
+    let label = tr(label_key);
+    crate::theme::Toggle::new(enabled)
+        .label(label.clone())
+        .hide_label()
+        .disabled(disabled)
+        .on_toggle(on_toggle)
+        .build(k)
+        .help(label)
+        .key(key)
+}
+
 fn shared_skill_row(s: &State, skill: &Value, k: &Kit) -> El {
     let name = str_at(skill, "name").to_owned();
     let title = {
@@ -744,26 +807,24 @@ fn shared_skill_row(s: &State, skill: &Value, k: &Kit) -> El {
         row()
             .gap(6.0)
             .center_y()
-            .child(
-                crate::theme::Toggle::new(enabled)
-                    .label(tr("启用共享技能"))
-                    .hide_label()
-                    .disabled(busy || name.is_empty())
-                    .on_toggle(move |s: &mut State| {
-                        s.error = None;
-                        s.edits.remove(SHARED_SKILL_DELETE);
-                        s.dispatch(Action::Team {
-                            path: format!("/shared-skills/{}", crate::model::segment(&toggle_name)),
-                            change: TeamChange::Patch(serde_json::json!({
-                                "enabled": !enabled,
-                            })),
-                            reply: TeamReply::Inline(SKILL_CHANGED.into()),
-                        });
-                    })
-                    .build(k)
-                    .help(tr("启用共享技能"))
-                    .key(format!("shared-skill-toggle-{name}")),
-            )
+            .child(skill_toggle(
+                k,
+                format!("shared-skill-toggle-{name}"),
+                "启用共享技能",
+                enabled,
+                busy || name.is_empty(),
+                move |s: &mut State| {
+                    s.error = None;
+                    s.edits.remove(SHARED_SKILL_DELETE);
+                    s.dispatch(Action::Team {
+                        path: format!("/shared-skills/{}", crate::model::segment(&toggle_name)),
+                        change: TeamChange::Patch(serde_json::json!({
+                            "enabled": !enabled,
+                        })),
+                        reply: TeamReply::Inline(SKILL_CHANGED.into()),
+                    });
+                },
+            ))
             .child(super::super::icon_button_off(
                 format!("shared-skill-delete-{name}"),
                 tr("删除"),
@@ -818,6 +879,14 @@ fn shared_skill_row(s: &State, skill: &Value, k: &Kit) -> El {
                     .key(format!("shared-skill-delete-confirm-{name}")),
             )
     });
+    let (icon_box, body) = skill_lead(
+        k,
+        title,
+        description,
+        enabled,
+        k.c.text_accent,
+        k.c.text_muted,
+    );
     crate::theme::card(k)
         .key(format!("shared-skill-{name}"))
         .grow(1.0)
@@ -832,42 +901,8 @@ fn shared_skill_row(s: &State, skill: &Value, k: &Kit) -> El {
                 .min_h(46.0)
                 .gap(8.0)
                 .center_y()
-                .child(
-                    el().size(32.0, 32.0)
-                        .radius(crate::theme::radius::MD)
-                        .fill(k.c.layer_02)
-                        .center()
-                        .child(rune::icon(&icons::SPARKLES, 16.0).color(if enabled {
-                            k.c.text_accent
-                        } else {
-                            k.c.text_muted
-                        })),
-                )
-                .child(
-                    col()
-                        .min_w(0.0)
-                        .grow(1.0)
-                        .child(
-                            text(title)
-                                .font(crate::theme::font(k, 13.0, 500.0))
-                                .color(if enabled {
-                                    k.c.text_base
-                                } else {
-                                    k.c.text_muted
-                                })
-                                .max_lines(1),
-                        )
-                        .children((!description.is_empty()).then(|| {
-                            text(description.to_owned())
-                                .font(crate::theme::font(k, 12.0, 400.0))
-                                .color(if enabled {
-                                    k.c.text_weak
-                                } else {
-                                    k.c.text_muted
-                                })
-                                .max_lines(2)
-                        })),
-                )
+                .child(icon_box)
+                .child(body)
                 .children(row_actions),
         )
         .children(confirm_bar)
@@ -889,61 +924,34 @@ fn skill_row(s: &State, skill: &Value, k: &Kit) -> El {
     let name = str_at(skill, "name").to_owned();
     let description = str_at(skill, "description");
     let enabled = skill["enabled"].as_bool().unwrap_or(true);
-    let busy = s.busy;
-    let can_mutate = !busy && !bot.is_empty() && !stem.is_empty();
+    let can_mutate = !s.busy && !bot.is_empty() && !stem.is_empty();
     let open_path = path.clone();
+    let (icon_box, body) = skill_lead(
+        k,
+        name.clone(),
+        description,
+        enabled,
+        k.c.text_weak,
+        k.c.text_faint,
+    );
     let open = crate::view::list_row::pressable(k, false)
         .key(format!("skill-open-{path}"))
         .role("button")
-        .label(name.clone())
+        .label(name)
         .min_h(46.0)
         .min_w(0.0)
         .grow(1.0)
         .w(0.0)
         .gap(8.0)
         .center_y()
-        .child(
-            el().size(32.0, 32.0)
-                .radius(crate::theme::radius::MD)
-                .fill(k.c.layer_02)
-                .center()
-                .child(rune::icon(&icons::SPARKLES, 16.0).color(if enabled {
-                    k.c.text_weak
-                } else {
-                    k.c.text_faint
-                })),
-        )
-        .child(
-            col()
-                .min_w(0.0)
-                .grow(1.0)
-                .child(
-                    text(name)
-                        .font(crate::theme::font(k, 13.0, 500.0))
-                        .color(if enabled {
-                            k.c.text_base
-                        } else {
-                            k.c.text_muted
-                        })
-                        .max_lines(1),
-                )
-                .children((!description.is_empty()).then(|| {
-                    text(description.to_owned())
-                        .font(crate::theme::font(k, 12.0, 400.0))
-                        .color(if enabled {
-                            k.c.text_weak
-                        } else {
-                            k.c.text_muted
-                        })
-                        .max_lines(2)
-                })),
-        )
+        .child(icon_box)
+        .child(body)
         .on_press(move |s: &mut State| {
             super::super::stage::close(s);
             crate::view::space::show(s, &open_path);
         });
     let (share_bot, share_stem) = (bot.clone(), stem.clone());
-    let (toggle_bot, toggle_stem) = (bot.clone(), stem.clone());
+    let (toggle_bot, toggle_stem) = (bot, stem);
     row()
         .key(format!("skill-{path}"))
         .min_h(46.0)
@@ -971,29 +979,27 @@ fn skill_row(s: &State, skill: &Value, k: &Kit) -> El {
                 });
             },
         ))
-        .child(
-            crate::theme::Toggle::new(enabled)
-                .label(tr("启用技能"))
-                .hide_label()
-                .disabled(!can_mutate)
-                .on_toggle(move |s: &mut State| {
-                    s.error = None;
-                    s.dispatch(Action::Team {
-                        path: format!(
-                            "/bots/{}/skills/{}",
-                            crate::model::segment(&toggle_bot),
-                            crate::model::segment(&toggle_stem)
-                        ),
-                        change: TeamChange::Patch(serde_json::json!({
-                            "enabled": !enabled,
-                        })),
-                        reply: TeamReply::Inline(SKILL_CHANGED.into()),
-                    });
-                })
-                .build(k)
-                .help(tr("启用技能"))
-                .key(format!("skill-toggle-{path}")),
-        )
+        .child(skill_toggle(
+            k,
+            format!("skill-toggle-{path}"),
+            "启用技能",
+            enabled,
+            !can_mutate,
+            move |s: &mut State| {
+                s.error = None;
+                s.dispatch(Action::Team {
+                    path: format!(
+                        "/bots/{}/skills/{}",
+                        crate::model::segment(&toggle_bot),
+                        crate::model::segment(&toggle_stem)
+                    ),
+                    change: TeamChange::Patch(serde_json::json!({
+                        "enabled": !enabled,
+                    })),
+                    reply: TeamReply::Inline(SKILL_CHANGED.into()),
+                });
+            },
+        ))
 }
 
 /// A pasted GitHub link: one key per Bot that can take the skill.

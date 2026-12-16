@@ -1,7 +1,8 @@
 //! Office document (DOCX, XLSX, PPTX) text extraction and unified Office/PDF dispatch.
 use super::pdf::extract_pdf_text;
 use super::utf8_prefix;
-use super::web::{decode_entities, extract_html_attr, extract_xml_prefixed_attr};
+use genmubot_collab::ooxml::{parse_rels, rel_id, with_xml_lenient};
+use genmubot_collab::roxmltree;
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
@@ -135,140 +136,6 @@ fn read_office_zip_string(
         .map_err(|e| e.to_string())
 }
 
-pub(super) fn decode_xml_entity(entity: &str) -> Option<char> {
-    match entity {
-        "amp" => Some('&'),
-        "lt" => Some('<'),
-        "gt" => Some('>'),
-        "quot" => Some('"'),
-        "apos" => Some('\''),
-        _ => {
-            let rest = entity.strip_prefix('#')?;
-            let code = if let Some(hex) = rest.strip_prefix('x').or_else(|| rest.strip_prefix('X'))
-            {
-                u32::from_str_radix(hex, 16).ok()?
-            } else {
-                rest.parse::<u32>().ok()?
-            };
-            char::from_u32(code).filter(|&c| c != '\0')
-        }
-    }
-}
-
-pub(super) fn xml_local_name(tag: &str) -> &str {
-    tag.rsplit_once(':').map_or(tag, |(_, local)| local)
-}
-
-enum XmlToken<'a> {
-    OpenTag(&'a str, &'a str),
-    SelfClosingTag(&'a str, &'a str),
-    CloseTag(&'a str),
-    Text(&'a str),
-    CData(&'a str),
-}
-
-fn find_xml_tag_end(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut i = start;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == q {
-                quote = None;
-            }
-        } else if b == b'"' || b == b'\'' {
-            quote = Some(b);
-        } else if b == b'>' {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-fn next_xml_token<'a>(xml: &'a str, pos: &mut usize) -> Option<XmlToken<'a>> {
-    let bytes = xml.as_bytes();
-    while *pos < bytes.len() {
-        if bytes[*pos] == b'<' {
-            let start = *pos;
-            if bytes[start..].starts_with(b"<!--") {
-                if let Some(rel) = bytes[start + 4..].windows(3).position(|w| w == b"-->") {
-                    *pos = start + 4 + rel + 3;
-                } else {
-                    *pos = bytes.len();
-                }
-                continue;
-            }
-            if bytes[start..].starts_with(b"<![CDATA[") {
-                let inner_start = start + 9;
-                if let Some(rel) = bytes[inner_start..].windows(3).position(|w| w == b"]]>") {
-                    let inner = &xml[inner_start..inner_start + rel];
-                    *pos = inner_start + rel + 3;
-                    return Some(XmlToken::CData(inner));
-                }
-                let inner = &xml[inner_start..];
-                *pos = bytes.len();
-                return Some(XmlToken::CData(inner));
-            }
-            if bytes[start..].starts_with(b"<?") {
-                if let Some(rel) = bytes[start + 2..].windows(2).position(|w| w == b"?>") {
-                    *pos = start + 2 + rel + 2;
-                } else {
-                    *pos = bytes.len();
-                }
-                continue;
-            }
-            if bytes[start..].starts_with(b"<!") {
-                if let Some(gt) = find_xml_tag_end(bytes, start + 2) {
-                    *pos = gt + 1;
-                } else {
-                    *pos = bytes.len();
-                }
-                continue;
-            }
-            let Some(gt) = find_xml_tag_end(bytes, start + 1) else {
-                *pos = bytes.len();
-                return None;
-            };
-            let inside = xml[start + 1..gt].trim();
-            *pos = gt + 1;
-            if inside.is_empty() {
-                continue;
-            }
-            if let Some(rest) = inside.strip_prefix('/') {
-                let name = rest
-                    .split(|c: char| c.is_ascii_whitespace())
-                    .next()
-                    .unwrap_or("");
-                return Some(XmlToken::CloseTag(name));
-            }
-            let (body, self_closing) = match inside.strip_suffix('/') {
-                Some(stripped) => (stripped.trim_end(), true),
-                None => (inside, false),
-            };
-            let name_end = body
-                .find(|c: char| c.is_ascii_whitespace())
-                .unwrap_or(body.len());
-            let name = &body[..name_end];
-            let attrs = body[name_end..].trim();
-            if self_closing {
-                return Some(XmlToken::SelfClosingTag(name, attrs));
-            }
-            return Some(XmlToken::OpenTag(name, attrs));
-        } else {
-            let start = *pos;
-            let next = bytes[start..]
-                .iter()
-                .position(|&b| b == b'<')
-                .map(|rel| start + rel)
-                .unwrap_or(bytes.len());
-            *pos = next;
-            return Some(XmlToken::Text(&xml[start..next]));
-        }
-    }
-    None
-}
-
 pub(super) fn normalize_office_lines(raw: &str) -> String {
     let mut lines: Vec<String> = Vec::new();
     let mut prev_blank = true;
@@ -290,96 +157,99 @@ pub(super) fn normalize_office_lines(raw: &str) -> String {
     lines.join("\n")
 }
 
-fn extract_word_or_slide_xml(xml: &str, handle_cr: bool, out: &mut BoundedOutput) {
-    let mut pos = 0;
-    let mut in_t = false;
-    let mut mc_fallback_depth: usize = 0;
-    let mut row_has_cell_stack: Vec<bool> = Vec::new();
-    let mut cell_has_text_stack: Vec<bool> = Vec::new();
-
-    while let Some(tok) = next_xml_token(xml, &mut pos) {
-        if out.is_full() {
-            break;
+fn walk_word_or_slide_element(
+    node: roxmltree::Node<'_, '_>,
+    handle_cr: bool,
+    row_has_cell: &mut Vec<bool>,
+    cell_has_text: &mut Vec<bool>,
+    out: &mut BoundedOutput,
+) {
+    if out.is_full() || !node.is_element() {
+        return;
+    }
+    match node.tag_name().name() {
+        "Fallback" => {}
+        "t" => {
+            for child in node.children() {
+                if let Some(t) = child.text() {
+                    if !t.is_empty() {
+                        out.push_str(t);
+                        if let Some(last) = cell_has_text.last_mut() {
+                            *last = true;
+                        }
+                    }
+                }
+                if out.is_full() {
+                    break;
+                }
+            }
         }
-        match tok {
-            XmlToken::OpenTag(tag, _) if xml_local_name(tag) == "Fallback" => {
-                mc_fallback_depth += 1;
-                continue;
+        "tab" => out.push('\t'),
+        "br" => out.push('\n'),
+        "cr" if handle_cr => out.push('\n'),
+        "p" => {
+            if cell_has_text.last().copied().unwrap_or(false) {
+                out.push(' ');
             }
-            XmlToken::CloseTag(tag) if xml_local_name(tag) == "Fallback" => {
-                mc_fallback_depth = mc_fallback_depth.saturating_sub(1);
-                continue;
+            for child in node.children() {
+                if out.is_full() {
+                    break;
+                }
+                walk_word_or_slide_element(child, handle_cr, row_has_cell, cell_has_text, out);
             }
-            _ if mc_fallback_depth > 0 => continue,
-            XmlToken::OpenTag(tag, _) => match xml_local_name(tag) {
-                "t" => in_t = true,
-                "p" if cell_has_text_stack.last().copied().unwrap_or(false) => out.push(' '),
-                "tr" => {
-                    if cell_has_text_stack.last().copied().unwrap_or(false) {
-                        out.push(' ');
-                    }
-                    row_has_cell_stack.push(false);
-                }
-                "tc" => {
-                    if row_has_cell_stack.last().copied().unwrap_or(false) {
-                        out.push_str(" | ");
-                    }
-                    cell_has_text_stack.push(false);
-                }
-                "tab" => out.push('\t'),
-                "br" => out.push('\n'),
-                "cr" if handle_cr => out.push('\n'),
-                _ => {}
-            },
-            XmlToken::SelfClosingTag(tag, _) => match xml_local_name(tag) {
-                "tab" => out.push('\t'),
-                "br" => out.push('\n'),
-                "cr" if handle_cr => out.push('\n'),
-                "tc" => {
-                    if row_has_cell_stack.last().copied().unwrap_or(false) {
-                        out.push_str(" | ");
-                    }
-                    if let Some(last) = row_has_cell_stack.last_mut() {
-                        *last = true;
-                    }
-                }
-                _ => {}
-            },
-            XmlToken::CloseTag(tag) => match xml_local_name(tag) {
-                "t" => in_t = false,
-                "tc" => {
-                    cell_has_text_stack.pop();
-                    if let Some(last) = row_has_cell_stack.last_mut() {
-                        *last = true;
-                    }
-                }
-                "tr" => {
-                    row_has_cell_stack.pop();
-                    if cell_has_text_stack.is_empty() {
-                        out.push('\n');
-                    }
-                }
-                "p" if cell_has_text_stack.is_empty() => out.push('\n'),
-                _ => {}
-            },
-            XmlToken::Text(raw) if in_t => {
-                let decoded = decode_entities(raw, decode_xml_entity);
-                if !decoded.is_empty() {
-                    out.push_str(&decoded);
-                    if let Some(last) = cell_has_text_stack.last_mut() {
-                        *last = true;
-                    }
-                }
+            if !out.is_full() && cell_has_text.is_empty() {
+                out.push('\n');
             }
-            XmlToken::CData(raw) if in_t && !raw.is_empty() => {
-                out.push_str(raw);
-                if let Some(last) = cell_has_text_stack.last_mut() {
-                    *last = true;
-                }
+        }
+        "tr" => {
+            if cell_has_text.last().copied().unwrap_or(false) {
+                out.push(' ');
             }
-            _ => {}
+            row_has_cell.push(false);
+            for child in node.children() {
+                if out.is_full() {
+                    break;
+                }
+                walk_word_or_slide_element(child, handle_cr, row_has_cell, cell_has_text, out);
+            }
+            row_has_cell.pop();
+            if !out.is_full() && cell_has_text.is_empty() {
+                out.push('\n');
+            }
+        }
+        "tc" => {
+            if row_has_cell.last().copied().unwrap_or(false) {
+                out.push_str(" | ");
+            }
+            cell_has_text.push(false);
+            for child in node.children() {
+                if out.is_full() {
+                    break;
+                }
+                walk_word_or_slide_element(child, handle_cr, row_has_cell, cell_has_text, out);
+            }
+            cell_has_text.pop();
+            if let Some(last) = row_has_cell.last_mut() {
+                *last = true;
+            }
+        }
+        _ => {
+            for child in node.children() {
+                if out.is_full() {
+                    break;
+                }
+                walk_word_or_slide_element(child, handle_cr, row_has_cell, cell_has_text, out);
+            }
         }
     }
+}
+
+fn extract_word_or_slide_xml(xml: &str, handle_cr: bool, out: &mut BoundedOutput) {
+    let _ = with_xml_lenient(xml, |root| {
+        let mut row_has_cell = Vec::new();
+        let mut cell_has_text = Vec::new();
+        walk_word_or_slide_element(root, handle_cr, &mut row_has_cell, &mut cell_has_text, out);
+    });
 }
 
 fn collect_numbered_docx_parts(names: &[String], prefix: &str) -> Vec<String> {
@@ -442,72 +312,6 @@ fn extract_docx_text(bytes: &[u8], max_bytes: usize) -> Result<ExtractedDocument
     }
 
     Ok(finalize_extracted(out.buf, out.truncated, max_bytes))
-}
-
-pub(super) fn normalize_ooxml_target(base_dir: &str, target: &str) -> String {
-    let normalized = target.trim().replace('\\', "/");
-    if let Some(abs) = normalized.strip_prefix('/') {
-        let mut parts: Vec<&str> = Vec::new();
-        for seg in abs.split('/') {
-            match seg {
-                "" | "." => {}
-                ".." => {
-                    parts.pop();
-                }
-                other => parts.push(other),
-            }
-        }
-        return parts.join("/");
-    }
-    let mut trimmed = normalized.as_str();
-    while let Some(rest) = trimmed.strip_prefix("./") {
-        trimmed = rest;
-    }
-    let base_prefix = format!("{base_dir}/");
-    if trimmed.starts_with(&base_prefix) {
-        let mut parts: Vec<&str> = Vec::new();
-        for seg in trimmed.split('/') {
-            match seg {
-                "" | "." => {}
-                ".." => {
-                    parts.pop();
-                }
-                other => parts.push(other),
-            }
-        }
-        return parts.join("/");
-    }
-    let mut parts: Vec<&str> = base_dir.split('/').filter(|s| !s.is_empty()).collect();
-    for seg in trimmed.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            other => parts.push(other),
-        }
-    }
-    parts.join("/")
-}
-
-fn parse_ooxml_rels(xml: &str, base_dir: &str) -> HashMap<String, String> {
-    let mut rels = HashMap::new();
-    let mut pos = 0;
-    while let Some(tok) = next_xml_token(xml, &mut pos) {
-        let (tag, attrs) = match tok {
-            XmlToken::OpenTag(t, a) | XmlToken::SelfClosingTag(t, a) => (t, a),
-            _ => continue,
-        };
-        if xml_local_name(tag) == "Relationship" {
-            if let (Some(id), Some(target)) = (
-                extract_html_attr(attrs, "Id"),
-                extract_html_attr(attrs, "Target"),
-            ) {
-                rels.insert(id, normalize_ooxml_target(base_dir, &target));
-            }
-        }
-    }
-    rels
 }
 
 fn push_sanitized_xlsx_cell(dst: &mut String, val: &str, max_bytes: usize) -> bool {
@@ -605,30 +409,28 @@ fn parse_pptx_slides_from_presentation(
     rels: &HashMap<String, String>,
     entry_names: &[String],
 ) -> Vec<(usize, String)> {
-    let mut slides = Vec::new();
-    let mut seen = HashSet::new();
-    let mut pos = 0;
-    while let Some(tok) = next_xml_token(xml, &mut pos) {
-        let (tag, attrs) = match tok {
-            XmlToken::OpenTag(t, a) | XmlToken::SelfClosingTag(t, a) => (t, a),
-            _ => continue,
-        };
-        if xml_local_name(tag) == "sldId" {
-            if let Some(rid) = extract_xml_prefixed_attr(attrs, "id") {
-                if let Some(target) = rels.get(&rid) {
-                    if let Some(actual) =
-                        entry_names.iter().find(|n| n.eq_ignore_ascii_case(target))
-                    {
-                        let key = actual.to_ascii_lowercase();
-                        if seen.insert(key) {
-                            slides.push((slides.len() + 1, actual.clone()));
+    with_xml_lenient(xml, |root| {
+        let mut slides = Vec::new();
+        let mut seen = HashSet::new();
+        for node in root.descendants() {
+            if node.tag_name().name() == "sldId" {
+                if let Some(rid) = rel_id(node) {
+                    if let Some(target) = rels.get(rid) {
+                        if let Some(actual) =
+                            entry_names.iter().find(|n| n.eq_ignore_ascii_case(target))
+                        {
+                            let key = actual.to_ascii_lowercase();
+                            if seen.insert(key) {
+                                slides.push((slides.len() + 1, actual.clone()));
+                            }
                         }
                     }
                 }
             }
         }
-    }
-    slides
+        slides
+    })
+    .unwrap_or_default()
 }
 
 fn extract_pptx_slide_notes(
@@ -643,7 +445,7 @@ fn extract_pptx_slide_notes(
     let Some(rels_xml) = read_office_zip_string(zip, &rels_path)? else {
         return Ok((String::new(), false));
     };
-    let rels = parse_ooxml_rels(&rels_xml, dir);
+    let rels = parse_rels(&rels_xml, dir);
     let Some(notes_path) = rels
         .values()
         .find(|target| target.to_ascii_lowercase().contains("notesslide"))
@@ -663,7 +465,7 @@ fn extract_pptx_text(bytes: &[u8], max_bytes: usize) -> Result<ExtractedDocument
     let zip = open_office_zip(bytes)?;
     let entry_names = zip.entry_names_normalized();
     let pres_rels = match read_office_zip_string(&zip, "ppt/_rels/presentation.xml.rels")? {
-        Some(xml) => parse_ooxml_rels(&xml, "ppt"),
+        Some(xml) => parse_rels(&xml, "ppt"),
         None => HashMap::new(),
     };
     let mut slides = match read_office_zip_string(&zip, "ppt/presentation.xml")? {

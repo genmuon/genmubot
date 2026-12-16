@@ -1,10 +1,6 @@
 //! Core command, input, and reply types for the isolated virtual browser surface.
 
 use serde::{Deserialize, Serialize};
-use std::future::Future;
-use std::pin::Pin;
-
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

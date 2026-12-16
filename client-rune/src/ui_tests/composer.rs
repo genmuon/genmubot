@@ -338,13 +338,6 @@ fn room_header_controls_appear_only_for_active_rooms_and_dispatch_mode_and_summa
     let offline_rt = runtime(offline, (1180.0, 800.0));
     assert!(offline_rt.no(conversation::ROOM_MODE_PILL));
     assert!(offline_rt.no(conversation::ROOM_SUMMARIZE_BTN));
-
-    // Legacy sleeping_groups entitlements do not hide personal room controls.
-    let mut asleep = room_state();
-    asleep.boot["entitlements"] = json!({"sleeping_groups": ["room"]});
-    let asleep_rt = runtime(asleep, (1180.0, 800.0));
-    assert!(asleep_rt.has(conversation::ROOM_MODE_PILL));
-    assert!(asleep_rt.has(conversation::ROOM_SUMMARIZE_BTN));
 }
 
 #[test]
@@ -374,7 +367,7 @@ fn room_header_menus_never_fall_through_to_settings_modal_and_hide_for_chat_only
     assert!(admin_rt.has(conversation::ROOM_MODE_PILL));
     assert!(admin_rt.has(conversation::ROOM_SUMMARIZE_BTN));
 
-    // When ROOM_MODE_MENU / ROOM_SUMMARIZE_MENU cannot render (offline, sleeping, chat_only,
+    // When ROOM_MODE_MENU / ROOM_SUMMARIZE_MENU cannot render (offline, chat_only,
     // or switched to 1-on-1 bot), view must NOT fall through to the 760x560 settings modal.
     for menu in [
         conversation::ROOM_MODE_MENU,
@@ -384,12 +377,6 @@ fn room_header_menus_never_fall_through_to_settings_modal_and_hide_for_chat_only
         offline.ready = false;
         offline.panel = Some(menu.into());
         let rt = runtime(offline, (1180.0, 800.0));
-        assert!(rt.no("settings-modal") && rt.no("modal-shade"));
-
-        let mut sleeping = make_room(None);
-        sleeping.boot["entitlements"] = json!({"sleeping_groups": ["room"]});
-        sleeping.panel = Some(menu.into());
-        let rt = runtime(sleeping, (1180.0, 800.0));
         assert!(rt.no("settings-modal") && rt.no("modal-shade"));
 
         let mut member = make_room(Some("member"));
@@ -735,13 +722,11 @@ fn a_personal_tab_recovers_its_model_after_moving_to_a_different_vendor() {
     assert_eq!(path, "/providers?computer=node-b");
     rt.frame(0.0);
     assert!(rt.no("model-vendor-vendor-a-old-tab"));
+    let value = Ok(listing("vendor-b", &["new-model"]));
     events
-        .send(Event::ChatModels {
-            session: 0,
-            path,
-            read,
-            value: Ok(listing("vendor-b", &["new-model"])),
-        })
+        .send(Event::Ui(crate::controller::UiApply::state(move |s| {
+            crate::controller::apply_chat_models(s, 0, path, read, value)
+        })))
         .unwrap();
     poll_rt(&mut rt);
     let _ = commands.try_iter().count();

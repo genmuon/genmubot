@@ -79,10 +79,6 @@ impl Default for RoomDraft {
     }
 }
 
-fn asleep(s: &State, bot: &Value) -> bool {
-    super::quota::sleeping(s, bot["id"].as_str().unwrap_or_default())
-}
-
 fn choosable(bot: &Value) -> bool {
     bot["id"].is_string()
         && !bot["members"].is_array()
@@ -93,7 +89,7 @@ fn choosable(bot: &Value) -> bool {
 pub(super) fn can_create(s: &State) -> bool {
     s.bots
         .iter()
-        .filter(|bot| choosable(bot) && !asleep(s, bot))
+        .filter(|bot| choosable(bot))
         .take(FEWEST)
         .count()
         == FEWEST
@@ -194,7 +190,7 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
             continue;
         };
         let selected = room.members.iter().any(|member| member == id);
-        if !selected && (!choosable(bot) || asleep(s, bot)) {
+        if !selected && !choosable(bot) {
             continue;
         }
         let name = bot["name"].as_str().unwrap_or("Bot");

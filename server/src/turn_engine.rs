@@ -2037,7 +2037,10 @@ async fn start_turn_checkpoints(
         .then(|| {
             let db = a.read_db();
             let thread = bot_workbench::thread_of(&db, id).ok()?;
-            if !a.hooks.policy().central_private_development_thread(&thread) {
+            if !a.hooks.policy().central_thread_matches(
+                &thread,
+                crate::hooks::CentralThreadQuery::PrivateDevelopment,
+            ) {
                 return None;
             }
             let home = a.hooks.execution().task_home_name(&db, bot, id).ok()?;

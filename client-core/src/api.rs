@@ -411,10 +411,6 @@ impl Api {
         let status = response.status;
         let text = String::from_utf8(response.body).map_err(|_| Self::interrupted(mutation))?;
         let status_text = status.to_string();
-        if status == 402 && mutation {
-            // The plan's limit, whatever the reason: the caller sends the owner to the account page.
-            return Err(t("已达到当前套餐的使用限制。", &[]).into());
-        }
         let success = (200..300).contains(&status);
         let mut body: Value = match serde_json::from_str(&text) {
             Ok(body) => body,

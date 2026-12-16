@@ -1,6 +1,7 @@
 //! A Space page or table that several people edit at once: the shared document the server and
 //! every client keep while the file is open (docs/space.md). The file stays the truth: a
 //! document is made from it and written back to it.
+pub use roxmltree;
 pub use similar;
 pub use yrs;
 use yrs::updates::decoder::Decode;
@@ -11,6 +12,7 @@ use yrs::{
 };
 
 pub mod live;
+pub mod ooxml;
 pub mod sheet;
 pub mod table;
 pub mod zip;

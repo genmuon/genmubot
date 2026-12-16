@@ -37,15 +37,12 @@ pub(super) fn page(s: &State, k: &Kit) -> El {
     {
         advanced_rows.push(copy_row(s, k, "storage-data", "应用数据位置", data_dir));
     }
-    let here = s.hooks.navigation().primary_server_always_local()
-        || s.hooks
-            .navigation()
-            .primary_server_path()
-            .is_some_and(|path| {
-                s.panel_cache
-                    .get(path)
-                    .is_some_and(|progress| progress["here"] == true)
-            });
+    let here = s.hooks.policy().primary_server_always_local
+        || s.hooks.policy().primary_server_path.is_some_and(|path| {
+            s.panel_cache
+                .get(path)
+                .is_some_and(|progress| progress["here"] == true)
+        });
     if personal_desktop(s)
         && here
         && let Some(kept) = s.panel_cache.get(PATH)

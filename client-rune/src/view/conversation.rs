@@ -304,22 +304,21 @@ pub(super) fn start_new_thread_shortcut(s: &mut State) -> bool {
         return false;
     };
     let bot = s.bots.iter().find(|b| b["id"].as_str() == Some(id));
-    if !can_start_thread(s, id, bot) {
+    if !can_start_thread(s, bot) {
         return false;
     }
     s.dispatch(Action::NewThread);
     true
 }
 
-pub(crate) fn can_start_thread(s: &State, bot_id: &str, bot: Option<&Value>) -> bool {
+pub(crate) fn can_start_thread(s: &State, bot: Option<&Value>) -> bool {
     let Some(bot) = bot else {
         return false;
     };
     let is_room = bot["members"].is_array();
     let is_special = bot["special"].as_str().is_some_and(|v| !v.is_empty());
-    let is_sleeping = super::quota::sleeping(s, bot_id);
     let allowed = !s.chat_only() || can_start_private_thread(s);
-    !is_room && !is_special && !is_sleeping && allowed
+    !is_room && !is_special && allowed
 }
 
 pub(super) fn cycle_thread(s: &mut State, delta: isize) -> bool {
@@ -342,72 +341,7 @@ pub(super) fn cycle_thread(s: &mut State, delta: isize) -> bool {
 }
 
 fn visible_bot_ids(s: &State) -> Vec<String> {
-    let mut bots: Vec<usize> = s
-        .bots
-        .iter()
-        .enumerate()
-        .filter(|(_, b)| {
-            b["hidden"] != true
-                && b["deleted"] != true
-                && b["id"]
-                    .as_str()
-                    .is_some_and(|id| !id.is_empty() && !super::quota::sleeping(s, id))
-        })
-        .map(|(i, _)| i)
-        .collect();
-    bots.sort_by_key(|i| s.bots[*i]["main"] != true);
-    let pinned: Vec<usize> = bots
-        .iter()
-        .copied()
-        .filter(|i| s.bots[*i]["pinned"] == true)
-        .collect();
-    bots.retain(|i| !pinned.contains(i));
-    let is_team = |i: &usize| s.bots[*i]["team"].is_object();
-    let needs = |i: &usize| {
-        s.bots[*i]["pending_actions"].as_u64().unwrap_or(0) > 0
-            || (s.bots[*i]["unread"] == true
-                && s.bots[*i]["unread_failed"].as_bool().unwrap_or_else(|| {
-                    !s.bots[*i]["team"].is_object() && s.bots[*i]["last_failed"] == true
-                }))
-    };
-    let (team_pinned, personal_pinned): (Vec<_>, Vec<_>) = pinned.into_iter().partition(is_team);
-    let (team, personal): (Vec<_>, Vec<_>) = bots.into_iter().partition(is_team);
-    let (waiting, normal): (Vec<_>, Vec<_>) = personal.into_iter().partition(needs);
-
-    let mut ordered = Vec::with_capacity(
-        personal_pinned.len() + waiting.len() + team_pinned.len() + team.len() + normal.len(),
-    );
-    ordered.extend(personal_pinned);
-    ordered.extend(waiting);
-    ordered.extend(team_pinned);
-    if !team.is_empty() {
-        let dept_of = |i: &usize| s.bots[*i]["team"]["department"].as_str().map(str::to_owned);
-        let mut departments: Vec<Option<String>> = team.iter().map(dept_of).collect();
-        departments.sort_by_key(|id| (id.is_none(), id.clone()));
-        departments.dedup();
-        for department in departments {
-            ordered.extend(team.iter().copied().filter(|i| dept_of(i) == department));
-        }
-    }
-    let mut group_ids: Vec<Option<&str>> = vec![None];
-    group_ids.extend(s.groups.iter().filter_map(|g| g["id"].as_str().map(Some)));
-    for gid in group_ids {
-        ordered.extend(
-            normal
-                .iter()
-                .copied()
-                .filter(|i| s.bots[*i]["group_id"].as_str().filter(|v| !v.is_empty()) == gid),
-        );
-    }
-    for i in normal {
-        if !ordered.contains(&i) {
-            ordered.push(i);
-        }
-    }
-    ordered
-        .into_iter()
-        .filter_map(|i| s.bots[i]["id"].as_str().map(str::to_owned))
-        .collect()
+    super::sidebar::ordered_visible_bot_ids(s)
 }
 
 pub(super) fn switch_visible_bot(s: &mut State, index: usize) -> bool {
@@ -1003,7 +937,7 @@ pub(super) fn thread_menu(s: &State, k: &Kit, narrow: bool) -> Option<menu::Menu
     let bot_id = s.selected.as_deref()?;
     let bot = s.bots.iter().find(|item| item["id"] == bot_id);
     let choices = conversation_choices(s, bot_id);
-    let can_new = can_start_thread(s, bot_id, bot);
+    let can_new = can_start_thread(s, bot);
     if choices.len() < 2 && !can_new {
         return None;
     }
@@ -1369,11 +1303,11 @@ impl MoreMenuFlags {
     }
 }
 
-fn more_menu_flags(s: &State, id: &str, bot: Option<&Value>, narrow: bool) -> MoreMenuFlags {
+fn more_menu_flags(s: &State, bot: Option<&Value>, narrow: bool) -> MoreMenuFlags {
     let room = bot.is_some_and(|b| b["members"].is_array());
     MoreMenuFlags {
         managing: !s.chat_only(),
-        new_thread: can_start_thread(s, id, bot),
+        new_thread: can_start_thread(s, bot),
         closing: !room && thread_closable(s, bot),
         readiness: has_readiness_sheet(s, bot, narrow),
         computer_grants: bot.is_some_and(|bot| bot_details::has_team_computer_grants(s, bot)),
@@ -1386,7 +1320,7 @@ pub(super) fn more_menu(s: &State, viewport_width: f32, narrow: bool) -> Option<
     let bot = s.bots.iter().find(|bot| bot["id"] == id);
     let room = bot.is_some_and(|b| b["members"].is_array());
     let team = bot.is_some_and(|b| b["team"].is_object());
-    let flags = more_menu_flags(s, &id, bot, narrow);
+    let flags = more_menu_flags(s, bot, narrow);
     if !flags.any() {
         return None;
     }
@@ -2167,19 +2101,12 @@ pub(super) fn context_menu(s: &State, k: &Kit) -> Option<menu::Menu> {
     Some(list)
 }
 
-fn room_header_pills(
-    s: &State,
-    k: &Kit,
-    bot_id: &str,
-    bot: Option<&Value>,
-    narrow: bool,
-    spare: f32,
-) -> Vec<El> {
+fn room_header_pills(s: &State, k: &Kit, bot: Option<&Value>, narrow: bool, spare: f32) -> Vec<El> {
     let mut pills = Vec::new();
     let Some(bot) = bot.filter(|b| b["members"].is_array()) else {
         return pills;
     };
-    if !s.ready || crate::model::chat_only(bot) || super::quota::sleeping(s, bot_id) {
+    if !s.ready || crate::model::chat_only(bot) {
         return pills;
     }
     let compact = narrow || spare < 360.0;
@@ -2287,11 +2214,7 @@ fn room_header_pills(
 pub(super) fn room_mode_menu(s: &State) -> Option<menu::Menu> {
     let id = s.selected.as_deref()?;
     let bot = s.bots.iter().find(|b| b["id"] == id)?;
-    if !bot["members"].is_array()
-        || !s.ready
-        || crate::model::chat_only(bot)
-        || super::quota::sleeping(s, id)
-    {
+    if !bot["members"].is_array() || !s.ready || crate::model::chat_only(bot) {
         return None;
     }
     let current = super::room::normalize_mode(bot["room_mode"].as_str());
@@ -2327,11 +2250,7 @@ pub(super) fn room_mode_menu(s: &State) -> Option<menu::Menu> {
 pub(super) fn room_summarize_menu(s: &State, k: &Kit) -> Option<menu::Menu> {
     let id = s.selected.as_deref()?;
     let bot = s.bots.iter().find(|b| b["id"] == id)?;
-    if !bot["members"].is_array()
-        || !s.ready
-        || crate::model::chat_only(bot)
-        || super::quota::sleeping(s, id)
-    {
+    if !bot["members"].is_array() || !s.ready || crate::model::chat_only(bot) {
         return None;
     }
     let disabled = s.messages.is_empty() || s.chat_loading || s.running || s.busy || !s.ready;
@@ -2529,7 +2448,7 @@ fn heading(
         );
     }
     let choices = conversation_choices(s, bot_id);
-    let picker = choices.len() > 1 || can_start_thread(s, bot_id, bot);
+    let picker = choices.len() > 1 || can_start_thread(s, bot);
     let mut title = None;
     let mut pending = 0_u64;
     for (index, (target, saved)) in choices.into_iter().enumerate() {
@@ -2698,7 +2617,7 @@ fn chat_tools(
             .help(format!("{label} · {context} · {title}")),
         );
     }
-    if more_menu_flags(s, bot_id, bot, narrow).any() {
+    if more_menu_flags(s, bot, narrow).any() {
         s.motion.mark_mounted_anchor(MORE_MENU);
         keys.push(
             round_icon_button(
@@ -2713,7 +2632,7 @@ fn chat_tools(
         );
     }
     let pills = if room {
-        room_header_pills(s, k, bot_id, bot, narrow, spare)
+        room_header_pills(s, k, bot, narrow, spare)
     } else {
         dev_context_pills(
             s,
@@ -2910,7 +2829,6 @@ pub(super) fn chat(
         );
     } else if s.messages.is_empty() {
         let is_cat = bot.is_some_and(|b| b["special"] == "cat");
-        let is_sleeping = super::quota::sleeping(s, bot_id);
         let is_room = bot.is_some_and(|b| b["members"].is_array());
         let mut empty = col()
             .key("chat-empty")
@@ -2924,7 +2842,7 @@ pub(super) fn chat(
                     .unwrap_or_else(el),
             )
             .child(text(name).font(font(k, 20.0, 600.0)).color(k.c.text_base));
-        if s.ready && !is_cat && !is_sleeping && !archived(s) {
+        if s.ready && !is_cat && !archived(s) {
             const ROOM_STARTERS: [&str; 3] = [
                 "大家先各自说说看法",
                 "分工梳理这件事的方案",
@@ -4191,7 +4109,7 @@ fn cat_starters(s: &State, k: &Kit, bot: Option<&Value>) -> Option<El> {
     }
     let third = if s.team().is_some() {
         (&icons::USERS, tr("团队版怎么协作"))
-    } else if s.hooks.navigation().shows_account_entry() {
+    } else if s.hooks.policy().shows_account_entry {
         (&super::action_card::MONITOR, tr("怎么用手机连电脑"))
     } else {
         (&super::panels::icons::BOXES, tr("怎么接入自定义模型"))
@@ -4257,13 +4175,11 @@ fn model_setup_link(s: &State, k: &Kit, bot: Option<&Value>) -> Option<El> {
 }
 
 fn main_bot_starters(s: &State, k: &Kit, bot: Option<&Value>) -> Option<El> {
-    let bot_id = s.selected.as_deref().unwrap_or("");
     if !s.ready
         || s.running
         || s.chat_loading
         || s.messages.is_empty()
         || archived(s)
-        || super::quota::sleeping(s, bot_id)
         || !bot
             .is_some_and(|b| b["main"] == true && b["special"] != "cat" && !b["members"].is_array())
         || s.messages.iter().any(|m| m["role"] == "user")
@@ -6147,10 +6063,9 @@ mod tests {
         assert!(super::super::window_key(&mut s, &cmd('k'), &mut tx));
         assert_eq!(s.panel.as_deref(), None);
 
-        // Cmd+K must NOT close non-search panels (Remote Screen, quota keep, new-bot, providers, vault).
+        // Cmd+K must NOT close non-search panels (Remote Screen, new-bot, providers, vault).
         for protected_panel in [
             super::super::panels::screen::PAGE,
-            super::super::quota::KEEP,
             "new-bot",
             "providers",
             "vault",

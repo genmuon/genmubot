@@ -251,7 +251,10 @@ pub fn routes() -> Router<App> {
 }
 
 async fn move_progress(State(a): State<App>) -> ApiResult {
-    a.hooks.lifecycle().primary_move_progress(&a).await
+    a.hooks
+        .lifecycle()
+        .primary_move(&a, crate::hooks::PrimaryMoveAction::Progress)
+        .await
 }
 
 async fn move_start(
@@ -261,7 +264,7 @@ async fn move_start(
 ) -> ApiResult {
     a.hooks
         .lifecycle()
-        .primary_move_start(&a, headers, body)
+        .primary_move(&a, crate::hooks::PrimaryMoveAction::Start { headers, body })
         .await
 }
 

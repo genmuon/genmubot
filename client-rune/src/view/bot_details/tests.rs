@@ -1265,6 +1265,13 @@ fn computer_permission_and_handover_requests_require_explicit_buttons() {
 }
 #[test]
 fn routine_automatic_pause_requires_resume_and_delete_requires_confirm() {
+    use crate::model::RoutineChange;
+    fn unscoped(action: &Action) -> &Action {
+        match action {
+            Action::Scoped { action, .. } => action.as_ref(),
+            other => other,
+        }
+    }
     let mut s = state();
     s.bot_details.tab = Some(Tab::Routines);
     s.panel_cache.insert("/bots/bot/routines".into(),json!({"routines":[{"id":"daily","bot_id":"bot","name":"Daily","schedule":"0 9 * * *","enabled":false,"quiet":false,"failure_count":3,"last_error":"fixture"}]}));
@@ -1272,34 +1279,39 @@ fn routine_automatic_pause_requires_resume_and_delete_requires_confirm() {
     tap(&mut rt, "bot-routine-run-daily");
     assert!(rt.state.actions.is_empty());
     tap(&mut rt, "bot-routine-resume-daily");
-    assert!(
-        rt.state
-            .actions
-            .iter()
-            .filter_map(operation)
-            .any(|action| matches!(action, BotAction::SetRoutineEnabled { enabled: true, .. }))
-    );
+    assert!(rt.state.actions.iter().map(unscoped).any(|action| matches!(
+        action,
+        Action::Routine {
+            bot_id,
+            change: RoutineChange::Update { id, body }
+        } if bot_id == "bot" && id == "daily" && body["enabled"] == true
+    )));
     rt.state.actions.clear();
     tap(&mut rt, "bot-routine-quiet-daily");
-    assert!(
-        rt.state
-            .actions
-            .iter()
-            .filter_map(operation)
-            .any(|action| matches!(action, BotAction::SetRoutineQuiet { quiet: true, .. }))
-    );
+    assert!(rt.state.actions.iter().map(unscoped).any(|action| matches!(
+        action,
+        Action::Routine {
+            bot_id,
+            change: RoutineChange::Update { id, body }
+        } if bot_id == "bot" && id == "daily" && body["quiet"] == true
+    )));
     rt.state.actions.clear();
     tap(&mut rt, "bot-routine-runs-daily");
-    assert!(
-        rt.state.actions.iter().filter_map(operation).any(
-            |action| matches!(action,BotAction::ReadRoutineRuns{routine,..} if routine=="daily")
-        )
-    );
+    assert!(rt.state.actions.iter().map(unscoped).any(|action| matches!(
+        action,
+        Action::ReadPanel(path) if path == "/routines/daily/runs"
+    )));
     rt.state.actions.clear();
     tap(&mut rt, "bot-routine-delete-daily");
     assert!(rt.state.actions.is_empty());
     tap(&mut rt, "bot-confirm-accept");
-    assert!(rt.state.actions.iter().filter_map(operation).any(|action|matches!(action,BotAction::DeleteRoutine{bot,routine,intent:Intent::DeleteRoutine{bot:confirmed_bot,routine:confirmed_routine}} if bot==confirmed_bot&&routine==confirmed_routine&&routine=="daily")));
+    assert!(rt.state.actions.iter().map(unscoped).any(|action| matches!(
+        action,
+        Action::Routine {
+            bot_id,
+            change: RoutineChange::Delete(id)
+        } if bot_id == "bot" && id == "daily"
+    )));
 }
 #[test]
 fn process_stop_is_a_scoped_server_request_and_failed_signal_does_not_claim_exit() {
@@ -1429,7 +1441,7 @@ fn bot_library_reads_only_the_open_bot_and_downloads_the_selected_workspace_file
     assert_eq!(rt.state.panel.as_deref(), Some("bot-settings"));
     tap(&mut rt, "bot-library-file-工作文档/A ? #.bin-download");
     assert!(rt.state.actions.iter().any(|action| matches!(
-        action, Action::DownloadWorkspaceFile { bot, path, name }
+        action, Action::Download(crate::model::DownloadTarget::Workspace { bot, path, name })
             if bot == "bot" && path == "工作文档/A ? #.bin" && name == "A ? #.bin"
     )));
 }
@@ -2533,38 +2545,6 @@ fn bot_details_page_title_vertically_aligns_with_back_and_close_buttons() {
         (title - close).abs() < 0.5,
         "title center {title} drifted from close center {close}"
     );
-}
-
-#[test]
-fn retry_routine_maps_to_routines_resource_and_refreshes_expanded_runs() {
-    let action = BotAction::RetryRoutine {
-        bot: "bot".into(),
-        routine: "r1".into(),
-    };
-    assert_eq!(
-        resource_for(&action),
-        Some(Resource::Routines("bot".into()))
-    );
-
-    let mut s = state();
-    s.bot_details.runs.insert("r1".into());
-    apply_result(
-        &mut s,
-        &crate::bot_operations::BotResult {
-            resource: Resource::Routines("bot".into()),
-            value: json!({"started": true}),
-            effect: crate::bot_operations::Effect::RoutineChanged {
-                bot: "bot".into(),
-                routine: "r1".into(),
-            },
-            readback: None,
-            refresh_workbench: true,
-        },
-    );
-    assert!(s.actions.iter().filter_map(operation).any(|op| matches!(
-        op,
-        BotAction::ReadRoutineRuns { bot, routine } if bot == "bot" && routine == "r1"
-    )));
 }
 
 #[test]

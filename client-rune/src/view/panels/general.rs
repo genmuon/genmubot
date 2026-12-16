@@ -96,7 +96,7 @@ pub(super) fn switch(
 }
 
 fn machine(s: &State) -> &Value {
-    s.panel_cache.get("/settings").unwrap_or(&s.panel_data)
+    s.panel_cache.get("/settings").unwrap_or(&Value::Null)
 }
 
 fn is_open(s: &State, key: &str) -> bool {

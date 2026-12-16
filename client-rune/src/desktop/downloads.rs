@@ -269,6 +269,7 @@ pub fn picture(key: &str) -> Option<rune::Image> {
     })
 }
 
+#[cfg(any(test, feature = "fixtures"))]
 #[doc(hidden)]
 pub fn seed_picture(key: &str) {
     let cache = rune::ImageCache::new(Arc::new(|| {}));

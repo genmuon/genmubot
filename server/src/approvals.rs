@@ -1,6 +1,7 @@
 //! Connector writes wait for the owner. The bot keeps going; the outcome comes back as a message.
 use super::*;
 use crate::connectors::Request as ConnectorRequest;
+use crate::time_util::now;
 use rusqlite::OptionalExtension;
 use sha2::{Digest, Sha256};
 
@@ -302,7 +303,7 @@ pub async fn decide_from_channel(
             }
             return Ok(already_handled());
         }
-        if action["expires_at"].as_i64().unwrap_or(0) <= now() {
+        if action["expires_at"].as_i64().unwrap_or(0) <= crate::time_util::now() {
             return Err(crate::channels::channel_locale(
                 lang,
                 "这个操作已过期，请让 Bot 重新提交",
@@ -749,9 +750,6 @@ fn present(a: &App, mut action: Value) -> Value {
     action
 }
 
-pub fn now() -> i64 {
-    crate::time_util::now()
-}
 pub fn init(c: &Connection) -> rusqlite::Result<()> {
     c.execute_batch("CREATE TABLE IF NOT EXISTS connector_actions(id TEXT PRIMARY KEY,bot_id TEXT NOT NULL REFERENCES bots(id),task_id TEXT NOT NULL REFERENCES tasks(id),connector TEXT NOT NULL,request TEXT NOT NULL,payload_hash TEXT NOT NULL,status TEXT NOT NULL,result TEXT,created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),expires_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS connector_actions_bot ON connector_actions(bot_id,status);
@@ -1435,7 +1433,7 @@ fn create_record(
     let id = Uuid::new_v4().to_string();
     c.execute(
         "INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,expires_at) VALUES(?1,?2,?3,?4,?5,?6,'pending',?7)",
-        params![id, bot, task, request.connector, text, hash, now() + LIFETIME_SECONDS],
+        params![id, bot, task, request.connector, text, hash, crate::time_util::now() + LIFETIME_SECONDS],
     )?;
     if card {
         action_event(
@@ -1565,7 +1563,10 @@ pub(crate) fn team_pending_for(
          WHERE a.status='pending' AND a.expires_at>?2
            AND a.bot_id IN (SELECT key FROM json_each(?1))",
     )?;
-    let mut rows = query.query(params![serde_json::to_string(&mains).unwrap(), now()])?;
+    let mut rows = query.query(params![
+        serde_json::to_string(&mains).unwrap(),
+        crate::time_util::now()
+    ])?;
     let mut counts = HashMap::<String, TeamPending>::new();
     while let Some(row) = rows.next()? {
         let bot: String = row.get(0)?;
@@ -1640,7 +1641,10 @@ fn waiting_cards(a: &crate::App, c: &Connection, questions: bool) -> rusqlite::R
     // The shared entry filters by reader after this query.
     let limit = if a.hooks.policy().shared(a) { -1 } else { 20 };
     let mut rows = q
-        .query_map(params![QUESTION, questions, now(), limit], |r| row(a, r))?
+        .query_map(
+            params![QUESTION, questions, crate::time_util::now(), limit],
+            |r| row(a, r),
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for action in &mut rows {
         ownership(a, c, action)?;
@@ -1901,7 +1905,7 @@ pub fn sweep(c: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
             "SELECT id,task_id FROM connector_actions WHERE status='pending' AND expires_at<=?1",
         )?;
         let rows = q
-            .query_map(params![now()], |r| {
+            .query_map(params![crate::time_util::now()], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })?
             .collect::<Result<Vec<_>, _>>()?;

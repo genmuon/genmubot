@@ -55,8 +55,6 @@ pub(crate) struct Activity {
     pub reading: bool,
     pub idle: bool,
     pub blink: bool,
-    /// Asleep past the plan's limit: eyes shut, z's rising (bf-cat-doze).
-    pub sleeping: bool,
     pub mood: Mood,
 }
 
@@ -737,20 +735,6 @@ pub(super) fn sample(
             p.glad = 1.0;
         }
         Mood::None => {}
-    }
-    if activity.sleeping {
-        p = Pose {
-            eyes: [[1.0, 0.1]; 2],
-            zzz: true,
-            ..Pose::default()
-        };
-        if !reduced {
-            let q = smooth(cycle(now, 3.4), &[(0.0, 0.0), (50.0, 1.0), (100.0, 0.0)]);
-            p.y = 1.6 * q;
-            p.turn = 4.0 * q;
-            p.scale = [1.0 + 0.03 * q, 1.0 - 0.03 * q];
-        }
-        return p;
     }
     if pressed {
         p.eyes = [[1.3; 2]; 2];

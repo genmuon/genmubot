@@ -3,8 +3,8 @@ use crate::view::quick_action;
 use crate::{
     model::{
         Action, AttachmentScope, CatalogueRead, ChatReadPoint, ModelChangeStatus, ModelTarget,
-        SearchLocation, SearchRead, SearchResults, SendOrigin, State, USAGE_BUDGET, USAGE_RANGES,
-        USAGE_STORAGE, USAGE_TODAY, WAITING,
+        SearchLocation, SendOrigin, State, USAGE_BUDGET, USAGE_RANGES, USAGE_STORAGE, USAGE_TODAY,
+        WAITING,
     },
     presentation,
 };
@@ -212,10 +212,73 @@ impl Drop for Bridge {
     }
 }
 
+pub(crate) struct UiApply(crate::hooks::UiApplyFn);
+
+impl UiApply {
+    pub(crate) fn new(f: impl FnOnce(&mut State, &mut Tx) -> bool + Send + 'static) -> Self {
+        Self(Box::new(f))
+    }
+
+    pub(crate) fn state(f: impl FnOnce(&mut State) -> bool + Send + 'static) -> Self {
+        Self(Box::new(move |state, _| f(state)))
+    }
+
+    pub(crate) fn run(self, state: &mut State, tx: &mut Tx) -> bool {
+        (self.0)(state, tx)
+    }
+}
+
+impl std::fmt::Debug for UiApply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UiApply(..)")
+    }
+}
+
+type AsyncRunFn = Box<dyn FnOnce(Result<genmubot_client_core::Api, String>) -> UiApply + Send>;
+
+pub(super) struct AsyncJob {
+    pub(super) session: u32,
+    #[cfg(test)]
+    pub(super) background: Option<crate::view::bot_details::background::Read>,
+    pub(super) run: AsyncRunFn,
+}
+
+impl AsyncJob {
+    fn new(
+        session: u32,
+        run: impl FnOnce(Result<genmubot_client_core::Api, String>) -> UiApply + Send + 'static,
+    ) -> Self {
+        Self {
+            session,
+            #[cfg(test)]
+            background: None,
+            run: Box::new(run),
+        }
+    }
+
+    fn background(read: crate::view::bot_details::background::Read) -> Self {
+        let session = read.session;
+        #[cfg(test)]
+        let background = Some(read.clone());
+        Self {
+            session,
+            #[cfg(test)]
+            background,
+            run: Box::new(move |api| {
+                let result = api
+                    .and_then(|client| crate::view::bot_details::background::fetch(&client, &read));
+                UiApply::state(move |state| {
+                    crate::view::bot_details::background::receive(state, read, result)
+                })
+            }),
+        }
+    }
+}
+
 pub(super) enum Command {
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     RestartAfterInstall(u32),
-    ReadBackground(crate::view::bot_details::background::Read),
+    Async(AsyncJob),
     Onboarding(crate::onboarding::Request),
     Action(Action),
     ChatShown {
@@ -224,8 +287,6 @@ pub(super) enum Command {
         point: ChatReadPoint,
     },
     Attachment(Action),
-    MarketRead(crate::view::market::Read),
-    Space(crate::view::space::Request),
     OpenDocument {
         session: u32,
         path: String,
@@ -302,10 +363,7 @@ pub(crate) struct PreparedChat {
 
 #[cfg_attr(test, derive(Debug))]
 pub(crate) enum Event {
-    BackgroundRead {
-        read: crate::view::bot_details::background::Read,
-        result: Result<rune::Pixels, String>,
-    },
+    Ui(UiApply),
     Onboarding(crate::onboarding::Response),
     BotOperation {
         action: CapturedBotAction,
@@ -358,40 +416,12 @@ pub(crate) enum Event {
         tab: String,
         result: Result<Value, String>,
     },
-    Space {
-        request: crate::view::space::Request,
-        reply: Result<crate::view::space::Reply, String>,
-    },
     DocumentOpened {
         session: u32,
         path: String,
         link: std::sync::Arc<crate::view::space::Link>,
     },
     DocumentChanged,
-    MarketRead {
-        read: crate::view::market::Read,
-        reply: Result<Value, String>,
-    },
-    RepositoryRead {
-        read: crate::view::repositories::Read,
-        reply: Result<Value, String>,
-    },
-    ConnectorRepositories {
-        read: crate::view::panels::connections::RepositoryRead,
-        reply: Result<Value, String>,
-    },
-    BotPullsRead {
-        read: crate::view::bot_pulls::Read,
-        reply: Result<Value, String>,
-    },
-    Screen {
-        request: crate::view::panels::screen::Request,
-        reply: Result<crate::view::panels::screen::Answer, String>,
-    },
-    Connector {
-        scope: crate::view::panels::connections::Scope,
-        reply: Result<crate::view::panels::connections::Answer, String>,
-    },
     MarketPurchase {
         purchase: crate::view::market::Purchase,
         reply: Result<Value, String>,
@@ -399,14 +429,6 @@ pub(crate) enum Event {
     MarketSeller {
         request: crate::view::market::SellerRequest,
         reply: Result<Value, String>,
-    },
-    SearchResults {
-        read: SearchRead,
-        reply: Result<SearchResults, String>,
-    },
-    LocalChatsRead {
-        read: crate::view::local_chats::Read,
-        reply: Result<crate::view::local_chats::ReadReply, String>,
     },
     LocalChatsUpgraded {
         session: u32,
@@ -421,32 +443,9 @@ pub(crate) enum Event {
         path: String,
         value: Result<Value, String>,
     },
-    ConnectorWidgetRead {
-        session: u32,
-        path: String,
-        value: Result<Value, String>,
-    },
-    /// A page read off the worker's loop, for the session that asked.
-    ChatModels {
-        session: u32,
-        path: String,
-        read: u64,
-        value: Result<Value, String>,
-    },
     PanelFor {
         session: u32,
         path: String,
-        value: Result<Value, String>,
-    },
-    GithubPreviewRead {
-        session: u32,
-        read: crate::model::GithubPreviewRead,
-        value: Result<Value, String>,
-    },
-    VaultItem {
-        session: u32,
-        path: String,
-        ticket: String,
         value: Result<Value, String>,
     },
     Sent {
@@ -501,10 +500,6 @@ pub(crate) enum Event {
         reply: Result<Value, String>,
     },
     UsageBudgetSaved {
-        session: u32,
-        reply: Result<Value, String>,
-    },
-    UsageCsvExported {
         session: u32,
         reply: Result<Value, String>,
     },
@@ -601,10 +596,6 @@ pub(crate) enum Event {
         thread: String,
         value: Value,
     },
-    ThreadExportCopied {
-        session: u32,
-        result: Result<String, String>,
-    },
     ThreadExportedToSpace {
         session: u32,
         value: Value,
@@ -633,6 +624,7 @@ impl From<crate::hooks::HookEvent> for Event {
     fn from(event: crate::hooks::HookEvent) -> Self {
         match event {
             crate::hooks::HookEvent::Ext(ext) => Self::Ext(ext),
+            crate::hooks::HookEvent::Ui(apply) => Self::Ui(UiApply(apply)),
             crate::hooks::HookEvent::Finished { operation, reply } => {
                 Self::Finished { operation, reply }
             }
@@ -651,6 +643,7 @@ impl From<crate::hooks::HookEvent> for Event {
 
 /// Test helpers for downstream UI crates driving controller events without exposing internal
 /// worker commands.
+#[cfg(any(test, feature = "fixtures"))]
 #[doc(hidden)]
 pub mod test_support {
     use super::*;
@@ -1452,9 +1445,7 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                     Some(state.backend_session.unwrap_or(0)),
                 );
             }
-            if matches!(action, Action::OpenUrl(_))
-                || state.hooks.runtime().extract_open_url(&action).is_some()
-            {
+            if matches!(action, Action::OpenUrl(_)) {
                 state.error = Some("合成场景不会打开外部链接。".into());
             }
             if matches!(action, Action::OpenTerminal { .. }) {
@@ -1891,7 +1882,9 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     changed |= crate::view::bot_details::sync_side_bot(state);
     if let Some(read) = crate::view::bot_details::background::next_read(state) {
-        let _ = bridge.commands.send(Command::ReadBackground(read));
+        let _ = bridge
+            .commands
+            .send(Command::Async(AsyncJob::background(read)));
     }
     changed |= poll_mail(state, tx);
     changed |= search::poll(state, now, tx);
@@ -1973,47 +1966,12 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             if matches!(&action, Action::ReadPanel(path) if path == USAGE_STORAGE) {
                 continue;
             }
-            let message = "后台已经重启，请检查当前状态后手动重试。".to_owned();
-            if let Some((target, switches)) = model_operation {
-                state.pending_composer_speeds.remove(&target);
-                if switches {
-                    state
-                        .model_changes
-                        .insert(target, ModelChangeStatus::Failed);
-                }
-            }
-            crate::view::panels::connections::dispatch_error(state, &action, &message);
-            {
-                let hooks = Arc::clone(&state.hooks);
-                hooks
-                    .runtime()
-                    .on_action_dispatch_error(state, &action, &message);
-            }
-            crate::view::local_chats::dispatch_error(state, &action, &message);
-            crate::view::space::page::dispatch_error(state, &action, &message);
-            fail_dev_dispatch(state, &action, &message);
-            fail_usage_or_backup(state, &action, &message);
-            if let Action::BotOperation(action) = &action {
-                crate::view::bot_details::apply_error(
-                    state,
-                    action,
-                    &crate::bot_operations::BotError {
-                        message: message.clone(),
-                        mutation_attempted: false,
-                        readback: None,
-                    },
-                );
-            }
-            if let Action::Send {
-                origin: crate::model::SendOrigin::Widget,
-                key,
-                ..
-            } = &action
-            {
-                crate::view::selection_bar::outcome(state, key, Err(message.clone()));
-            }
-            state.error = Some(message);
-            changed = true;
+            changed |= fail_action_dispatch(
+                state,
+                &action,
+                "后台已经重启，请检查当前状态后手动重试。",
+                true,
+            );
             continue;
         }
         if let Action::EditQueued { scope, .. }
@@ -2305,29 +2263,58 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                 }
             }
             Action::Space(request) => {
-                if bridge.commands.send(Command::Space(request)).is_err() {
+                let job = AsyncJob::new(request.session, move |api| {
+                    let reply =
+                        api.and_then(|client| crate::view::space::run(&client, &request.op));
+                    UiApply::state(move |s| crate::view::space::receive(s, request, reply))
+                });
+                if bridge.commands.send(Command::Async(job)).is_err() {
                     state.ready = false;
                     state.status = "后台连接已结束。".into();
                     changed = true;
                 }
             }
             Action::ReadMarket(read) => {
-                if bridge.commands.send(Command::MarketRead(read)).is_err() {
+                let job = AsyncJob::new(read.session, move |api| {
+                    let reply = api.and_then(|client| {
+                        if client.session() != Some(read.session) || !client.is_current() {
+                            return Err("后台已经重启，请重新读取市场。".into());
+                        }
+                        client.get_slow(&read.path()?, 30)
+                    });
+                    UiApply::state(move |s| crate::view::market::receive(s, &read, reply))
+                });
+                if bridge.commands.send(Command::Async(job)).is_err() {
                     state.ready = false;
                     state.status = "后台连接已结束。".into();
                     changed = true;
                 }
             }
-            Action::DownloadFile { bot, id, name } => {
-                crate::desktop::downloads::request(state, &bot, &id, &name, tx);
-                changed = true;
-            }
-            Action::DownloadWorkspaceFile { bot, path, name } => {
-                crate::desktop::downloads::request_workspace(state, &bot, &path, &name, tx);
-                changed = true;
-            }
-            Action::DownloadSpaceFile { path, name } => {
-                crate::desktop::downloads::request_space(state, &path, &name, tx);
+            Action::Download(target) => {
+                match target {
+                    crate::model::DownloadTarget::File { bot, id, name } => {
+                        crate::desktop::downloads::request(state, &bot, &id, &name, tx);
+                    }
+                    crate::model::DownloadTarget::Workspace { bot, path, name } => {
+                        crate::desktop::downloads::request_workspace(state, &bot, &path, &name, tx);
+                    }
+                    crate::model::DownloadTarget::Space { path, name } => {
+                        crate::desktop::downloads::request_space(state, &path, &name, tx);
+                    }
+                    crate::model::DownloadTarget::Bytes {
+                        route,
+                        name,
+                        limit,
+                        open,
+                    } => {
+                        crate::desktop::downloads::request_bytes_save(
+                            state, route, &name, limit, open, tx,
+                        );
+                    }
+                    crate::model::DownloadTarget::View { route, name } => {
+                        crate::desktop::downloads::request_view(state, route, &name, tx);
+                    }
+                }
                 changed = true;
             }
             Action::OpenUrl(url) => {
@@ -2338,23 +2325,6 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                     state.error = Some(error);
                     changed = true;
                 }
-            }
-            Action::Ext(ref ext)
-                if {
-                    let hooks = Arc::clone(&state.hooks);
-                    hooks.runtime().handle_ui_action(state, ext, tx)
-                } =>
-            {
-                changed = true;
-            }
-            Action::Ext(_) if state.hooks.runtime().extract_open_url(&action).is_some() => {
-                let url = state
-                    .hooks
-                    .runtime()
-                    .extract_open_url(&action)
-                    .unwrap()
-                    .to_owned();
-                changed |= open_validated_url(state, tx, &url);
             }
             Action::SetLanguage(language) => {
                 state.language = genmubot_client_core::i18n::language(&language).into();
@@ -2378,67 +2348,12 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                         || tab_waits_for_source
                         || (state.busy && !model_choice && !matches!(&action, Action::Stop(_))))
                 {
-                    if let Some((target, switches)) = model_operation {
-                        changed |= state.pending_composer_speeds.remove(&target).is_some();
-                        if switches {
-                            state
-                                .model_changes
-                                .insert(target, ModelChangeStatus::Failed);
-                            changed = true;
-                        }
-                    }
-                    if matches!(
-                        action,
-                        Action::TakeMailApproval { .. }
-                            | Action::SetRoomMode { .. }
-                            | Action::SummarizeRoom { .. }
-                    ) {
-                        state.error = Some(
-                            if state.ready {
-                                "有其他操作正在进行，请稍后重试。"
-                            } else {
-                                "后台尚未连接，请检查当前状态后再操作。"
-                            }
-                            .into(),
-                        );
-                        changed = true;
-                    }
-                    changed |= crate::view::panels::connections::dispatch_error(
-                        state,
-                        &action,
-                        "有其他操作正在进行，请稍后重试。",
-                    );
-                    changed |= crate::view::local_chats::dispatch_error(
-                        state,
-                        &action,
-                        "有其他操作正在进行，请稍后重试。",
-                    );
-                    changed |= {
-                        let hooks = Arc::clone(&state.hooks);
-                        hooks.runtime().on_action_dispatch_error(
-                            state,
-                            &action,
-                            "有其他操作正在进行，请稍后重试。",
-                        )
-                    };
                     let reject_msg = if state.ready {
                         "有其他操作正在进行，请稍后重试。"
                     } else {
                         "后台尚未连接，请检查当前状态后再操作。"
                     };
-                    changed |= crate::view::space::page::dispatch_error(state, &action, reject_msg);
-                    changed |= fail_dev_dispatch(state, &action, reject_msg);
-                    changed |= fail_usage_or_backup(state, &action, reject_msg);
-                    let busy = || Err("有其他操作正在进行，请稍后重试。".into());
-                    changed |= match &action {
-                        Action::MarketPurchase(purchase) => {
-                            crate::view::market::purchase_result(state, purchase, busy())
-                        }
-                        Action::MarketSeller(request) => {
-                            crate::view::market::seller_result(state, request, busy())
-                        }
-                        _ => false,
-                    };
+                    changed |= fail_action_dispatch(state, &action, reject_msg, false);
                     continue;
                 }
                 if mutation {
@@ -2448,31 +2363,12 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                 }
                 let command = if mutation {
                     let Some(session) = bridge.session else {
-                        {
-                            let hooks = Arc::clone(&state.hooks);
-                            hooks.runtime().on_action_dispatch_error(
-                                state,
-                                &action,
-                                "后台尚未连接，请检查当前状态后再操作。",
-                            );
-                        }
-                        crate::view::space::page::dispatch_error(
+                        changed |= fail_action_dispatch(
                             state,
                             &action,
                             "后台尚未连接，请检查当前状态后再操作。",
+                            false,
                         );
-                        fail_dev_dispatch(state, &action, "后台尚未连接，请检查当前状态后再操作。");
-                        fail_usage_or_backup(
-                            state,
-                            &action,
-                            "后台尚未连接，请检查当前状态后再操作。",
-                        );
-                        if matches!(
-                            action,
-                            Action::SetRoomMode { .. } | Action::SummarizeRoom { .. }
-                        ) {
-                            state.error = Some("后台尚未连接，请检查当前状态后再操作。".into());
-                        }
                         state.busy = false;
                         continue;
                     };
@@ -2542,37 +2438,7 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                 };
                 if let Err(mpsc::SendError(command)) = bridge.commands.send(command) {
                     if let Command::Mutation { action, .. } | Command::Action(action) = command {
-                        if matches!(action, Action::AccountSignOut) {
-                            state.leave_after_sign_out = None;
-                        }
-                        if matches!(action, Action::TakeMailApproval { .. }) {
-                            state.error = Some("后台连接已结束。".into());
-                        }
-                        {
-                            let hooks = Arc::clone(&state.hooks);
-                            hooks.runtime().on_action_dispatch_error(
-                                state,
-                                &action,
-                                "后台连接已结束。",
-                            );
-                        }
-                        crate::view::panels::connections::dispatch_error(
-                            state,
-                            &action,
-                            "后台连接已结束。",
-                        );
-                        crate::view::local_chats::dispatch_error(
-                            state,
-                            &action,
-                            "后台连接已结束。",
-                        );
-                        crate::view::space::page::dispatch_error(
-                            state,
-                            &action,
-                            "后台连接已结束。",
-                        );
-                        fail_dev_dispatch(state, &action, "后台连接已结束。");
-                        fail_usage_or_backup(state, &action, "后台连接已结束。");
+                        fail_action_dispatch(state, &action, "后台连接已结束。", false);
                     }
                     bridge.pending_operations.clear();
                     state.pending_computer_moves.clear();
@@ -2690,7 +2556,85 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
-pub(crate) fn fail_usage_or_backup(state: &mut State, action: &Action, message: &str) -> bool {
+pub(crate) fn fail_action_dispatch(
+    state: &mut State,
+    action: &Action,
+    message: &str,
+    surface_all: bool,
+) -> bool {
+    let inner = match action {
+        Action::Scoped { action, .. } => action.as_ref(),
+        other => other,
+    };
+    let mut changed = false;
+    if let Some((target, switches)) = state.model_operation(inner) {
+        changed |= state.pending_composer_speeds.remove(&target).is_some();
+        if switches {
+            state
+                .model_changes
+                .insert(target, ModelChangeStatus::Failed);
+            changed = true;
+        }
+    }
+    if matches!(inner, Action::AccountSignOut) {
+        state.leave_after_sign_out = None;
+    }
+    changed |= crate::view::panels::connections::dispatch_error(state, inner, message);
+    changed |= {
+        let hooks = Arc::clone(&state.hooks);
+        hooks
+            .runtime()
+            .on_action_dispatch_error(state, inner, message)
+    };
+    changed |= crate::view::local_chats::dispatch_error(state, inner, message);
+    changed |= crate::view::space::page::dispatch_error(state, inner, message);
+    changed |= fail_dev_dispatch(state, inner, message);
+    changed |= fail_usage_or_backup(state, inner, message);
+    changed |= match inner {
+        Action::MarketPurchase(purchase) => {
+            crate::view::market::purchase_result(state, purchase, Err(message.to_owned()))
+        }
+        Action::MarketSeller(request) => {
+            crate::view::market::seller_result(state, request, Err(message.to_owned()))
+        }
+        _ => false,
+    };
+    if let Action::BotOperation(op) = inner {
+        crate::view::bot_details::apply_error(
+            state,
+            op,
+            &crate::bot_operations::BotError {
+                message: message.to_owned(),
+                mutation_attempted: false,
+                readback: None,
+            },
+        );
+        changed = true;
+    }
+    if let Action::Send {
+        origin: SendOrigin::Widget,
+        key,
+        ..
+    } = inner
+    {
+        crate::view::selection_bar::outcome(state, key, Err(message.to_owned()));
+        changed = true;
+    }
+    if surface_all
+        || matches!(
+            inner,
+            Action::TakeMailApproval { .. }
+                | Action::SetRoomMode { .. }
+                | Action::SummarizeRoom { .. }
+        )
+    {
+        state.error = Some(message.to_owned());
+        changed = true;
+    }
+    changed
+}
+
+fn fail_usage_or_backup(state: &mut State, action: &Action, message: &str) -> bool {
     let inner = match action {
         Action::Scoped { action, .. } => action.as_ref(),
         other => other,
@@ -3024,9 +2968,7 @@ fn refresh_provider_catalogues(state: &mut State, computer: Option<&str>, settin
 
 fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
     match event {
-        Event::BackgroundRead { read, result } => {
-            crate::view::bot_details::background::receive(state, read, result)
-        }
+        Event::Ui(apply) => apply.run(state, tx),
         Event::Ext(payload) => {
             let hooks = Arc::clone(&state.hooks);
             hooks.runtime().handle_ui_event(state, payload.0)
@@ -3118,7 +3060,6 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
             state.chat_read_error = Some(error);
             changed
         }
-        Event::Space { request, reply } => crate::view::space::receive(state, request, reply),
         Event::DocumentOpened {
             session,
             path,
@@ -3134,29 +3075,11 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
             true
         }
         Event::DocumentChanged => true,
-        Event::MarketRead { read, reply } => crate::view::market::receive(state, &read, reply),
-        Event::RepositoryRead { read, reply } => {
-            crate::view::repositories::apply(state, read, reply)
-        }
-        Event::ConnectorRepositories { read, reply } => {
-            crate::view::panels::connections::repositories_read(state, read, reply)
-        }
-        Event::BotPullsRead { read, reply } => crate::view::bot_pulls::apply(state, read, reply),
-        Event::Screen { request, reply } => {
-            crate::view::panels::screen::apply(state, request, reply)
-        }
-        Event::Connector { scope, reply } => {
-            crate::view::panels::connections::finish(state, &scope, reply, Instant::now())
-        }
         Event::MarketPurchase { purchase, reply } => {
             crate::view::market::purchase_result(state, &purchase, reply)
         }
         Event::MarketSeller { request, reply } => {
             crate::view::market::seller_result(state, &request, reply)
-        }
-        Event::SearchResults { read, reply } => search::receive(state, read, reply),
-        Event::LocalChatsRead { read, reply } => {
-            crate::view::local_chats::read_finished(state, read, reply)
         }
         Event::LocalChatsUpgraded {
             session,
@@ -3164,49 +3087,6 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
             reply,
         } => crate::view::local_chats::upgrade_finished(state, session, sequence, reply),
         Event::SearchPage { location, reply } => apply_search_page(state, location, reply, tx),
-        Event::ConnectorWidgetRead {
-            session,
-            path,
-            value,
-        } => {
-            if state.backend_session != Some(session) {
-                return false;
-            }
-            crate::view::connector_widget::answer(state, path, value);
-            true
-        }
-        Event::ChatModels {
-            session,
-            path,
-            read,
-            value,
-        } => apply_chat_models(state, session, path, read, value),
-        // A recognition that outlives a sign-out or company switch must not install the old
-        // company's draft; the reset already cleared `recognizing`.
-        Event::VaultItem {
-            session,
-            path,
-            ticket,
-            value,
-        } => {
-            state.backend_session == Some(session)
-                && crate::view::vault::detail_answered(state, &path, &ticket, value)
-        }
-        Event::GithubPreviewRead {
-            session,
-            read,
-            value,
-        } => {
-            if state.backend_session != Some(session) {
-                return false;
-            }
-            if let Some(url) = crate::view::github_preview_answered(state, read, value)
-                && let Err(error) = open_url(tx, &url)
-            {
-                state.error = Some(error);
-            }
-            true
-        }
         Event::PanelFor {
             session,
             path,
@@ -3319,36 +3199,6 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
             }
             true
         }
-        Event::UsageCsvExported { session, reply } => {
-            if state.backend_session != Some(session) {
-                return false;
-            }
-            state.usage.export_busy = false;
-            match reply {
-                Ok(value) => {
-                    let filename = value["filename"]
-                        .as_str()
-                        .filter(|name| !name.is_empty())
-                        .unwrap_or("usage.csv");
-                    let csv = value["csv"].as_str().unwrap_or_default();
-                    let notice = genmubot_client_core::i18n::t("已导出 {0}", &[filename]);
-                    if !crate::desktop::downloads::save_bytes(
-                        state,
-                        filename,
-                        csv.as_bytes().to_vec(),
-                        notice,
-                        tx,
-                    ) {
-                        tx.copy(csv.to_owned());
-                        state.notice = Some(crate::theme::tr("已复制 CSV 到剪贴板"));
-                    }
-                }
-                Err(error) => {
-                    state.error = Some(error);
-                }
-            }
-            true
-        }
         Event::BackupFinished {
             session,
             created,
@@ -3391,12 +3241,8 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
             apply_attachment_removed(state, scope, id, reply)
         }
         Event::Finished { reply, .. } => {
-            match reply {
-                Err(error) if error == crate::view::quota::upgrade_message() => {
-                    crate::view::quota::open_upgrade(state)
-                }
-                Err(error) => state.error = Some(error),
-                Ok(()) => {}
+            if let Err(error) = reply {
+                state.error = Some(error);
             }
             // A decision made in the Bot list or conversation takes its card away, whichever way it went.
             if !state.waiting.is_empty() {
@@ -3486,21 +3332,6 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
             thread,
             value,
         } => apply_thread_meta_saved(state, session, bot, thread, value),
-        Event::ThreadExportCopied { session, result } => {
-            if state.backend_session != Some(session) {
-                return false;
-            }
-            match result {
-                Ok(markdown) => {
-                    tx.copy(markdown);
-                    state.notice = Some(crate::theme::tr("已复制整段对话 (Markdown)"));
-                }
-                Err(error) => {
-                    state.error = Some(error);
-                }
-            }
-            true
-        }
         Event::ThreadExportedToSpace { session, value } => {
             if state.backend_session != Some(session) {
                 return false;
@@ -3532,8 +3363,14 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
                 let runs_key = crate::view::panels::routines::runs_path(&rid);
                 state.routines.runs.remove(&rid);
                 state.routines.runs_errors.remove(&runs_key);
-                state.bot_details.runs.remove(&rid);
                 state.routines.confirm_delete = None;
+                if matches!(
+                    state.bot_details.confirm,
+                    Some(crate::view::bot_details::Confirmation::DeleteRoutine(ref id))
+                        if id == &rid
+                ) {
+                    state.bot_details.confirm = None;
+                }
                 state.panel_cache.remove(&runs_key);
             }
             true
@@ -3565,7 +3402,7 @@ fn apply_onboarding(state: &mut State, response: crate::onboarding::Response, tx
                 session,
                 result,
                 restore,
-                state.hooks.session().local_only_skips_login(),
+                state.hooks.policy().local_only_skips_login,
             )
         }
         Response::Call(kind, result) => {
@@ -3659,16 +3496,6 @@ fn apply_bot_operation(
                 state.thread_of.remove(id);
             }
             crate::view::bot_details::apply_result(state, &result);
-            if matches!(
-                result.effect,
-                crate::bot_operations::Effect::RoutineChanged { .. }
-            ) && (state.panel.as_deref() == Some(crate::view::panels::routines::PAGE)
-                || state
-                    .panel_cache
-                    .contains_key(crate::view::panels::routines::PATH))
-            {
-                read_once(state, crate::view::panels::routines::PATH);
-            }
             if let crate::bot_operations::BotAction::SetHidden { bot, hidden: true } = &action.0
                 && state.selected.as_ref() == Some(bot)
             {
@@ -3709,7 +3536,7 @@ fn apply_connected(state: &mut State, session: u32) -> bool {
         if crate::view::panels::storage::personal_desktop(state) {
             let hooks = Arc::clone(&state.hooks);
             hooks.navigation().on_storage_panel_opened(state);
-            if !hooks.navigation().primary_server_always_local() {
+            if !hooks.policy().primary_server_always_local {
                 state.dispatch(Action::ReadPanel(crate::view::panels::storage::PATH.into()));
             }
         }
@@ -3852,7 +3679,6 @@ fn apply_session_reset(state: &mut State) -> bool {
     {
         state.panel = None;
     }
-    state.panel_data = Value::Null;
     state.panel_cache.clear();
     state.providers_computers_checked = None;
     state.connector_widgets.reading.clear();
@@ -3963,7 +3789,6 @@ fn apply_snapshot(
             .runtime()
             .on_snapshot_team_after(state, team_access_changed, team_changed);
     }
-    crate::view::quota::prompt(state);
     if !state.bots_loaded && crate::view::old_data::asks(state) {
         read_once(state, crate::view::old_data::PATH);
     }
@@ -4057,11 +3882,11 @@ fn apply_snapshot(
         state.waiting_retry = Some((Instant::now() + waiting_wait(failed), failed));
         read_once(state, WAITING);
     }
-    if state.selected.as_deref().is_some_and(|id| {
-        // Gone, or asleep past the plan's limit: its chat would only answer 402.
-        !state.bots.iter().any(|b| b["id"].as_str() == Some(id))
-            || crate::view::quota::sleeping(state, id)
-    }) {
+    if state
+        .selected
+        .as_deref()
+        .is_some_and(|id| !state.bots.iter().any(|b| b["id"].as_str() == Some(id)))
+    {
         state.deselect_bot();
         return true;
     }
@@ -4814,7 +4639,7 @@ fn apply_search_page(
     }
 }
 
-fn apply_chat_models(
+pub(crate) fn apply_chat_models(
     state: &mut State,
     session: u32,
     path: String,
@@ -4839,6 +4664,94 @@ fn apply_chat_models(
             state
                 .chat_model_reads
                 .insert(path, CatalogueRead::Failed(error));
+        }
+    }
+    true
+}
+
+pub(crate) fn apply_connector_widget_read(
+    state: &mut State,
+    session: u32,
+    path: String,
+    value: Result<Value, String>,
+) -> bool {
+    if state.backend_session != Some(session) {
+        return false;
+    }
+    crate::view::connector_widget::answer(state, path, value);
+    true
+}
+
+pub(super) fn apply_github_preview_read(
+    state: &mut State,
+    tx: &mut Tx,
+    session: u32,
+    read: crate::model::GithubPreviewRead,
+    value: Result<Value, String>,
+) -> bool {
+    if state.backend_session != Some(session) {
+        return false;
+    }
+    if let Some(url) = crate::view::github_preview_answered(state, read, value)
+        && let Err(error) = open_url(tx, &url)
+    {
+        state.error = Some(error);
+    }
+    true
+}
+
+pub(super) fn apply_usage_csv_exported(
+    state: &mut State,
+    tx: &mut Tx,
+    session: u32,
+    reply: Result<Value, String>,
+) -> bool {
+    if state.backend_session != Some(session) {
+        return false;
+    }
+    state.usage.export_busy = false;
+    match reply {
+        Ok(value) => {
+            let filename = value["filename"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .unwrap_or("usage.csv");
+            let csv = value["csv"].as_str().unwrap_or_default();
+            let notice = genmubot_client_core::i18n::t("已导出 {0}", &[filename]);
+            if !crate::desktop::downloads::save_bytes(
+                state,
+                filename,
+                csv.as_bytes().to_vec(),
+                notice,
+                tx,
+            ) {
+                tx.copy(csv.to_owned());
+                state.notice = Some(crate::theme::tr("已复制 CSV 到剪贴板"));
+            }
+        }
+        Err(error) => {
+            state.error = Some(error);
+        }
+    }
+    true
+}
+
+pub(super) fn apply_thread_export_copied(
+    state: &mut State,
+    tx: &mut Tx,
+    session: u32,
+    result: Result<String, String>,
+) -> bool {
+    if state.backend_session != Some(session) {
+        return false;
+    }
+    match result {
+        Ok(markdown) => {
+            tx.copy(markdown);
+            state.notice = Some(crate::theme::tr("已复制整段对话 (Markdown)"));
+        }
+        Err(error) => {
+            state.error = Some(error);
         }
     }
     true
@@ -4920,12 +4833,6 @@ pub fn apply_panel(state: &mut State, path: String, value: Result<Value, String>
         crate::view::bot_details::preview::answered(state, path, value);
         return true;
     }
-    {
-        let hooks = Arc::clone(&state.hooks);
-        if let Some(handled) = hooks.runtime().on_panel_reply(state, &path, &value) {
-            return handled;
-        }
-    }
     if path == crate::view::connector_widget::TEAM_SETTINGS {
         crate::view::connector_widget::saved_team_settings(state, value);
         return true;
@@ -4933,8 +4840,11 @@ pub fn apply_panel(state: &mut State, path: String, value: Result<Value, String>
     if crate::view::vault::replies(&path) {
         return crate::view::vault::answered(state, &path, value);
     }
-    if !state.hooks.runtime().panel_precheck(state, &path, &value) {
-        return false;
+    {
+        let hooks = Arc::clone(&state.hooks);
+        if let Some(handled) = hooks.runtime().filter_panel_reply(state, &path, &value) {
+            return handled;
+        }
     }
     if path == crate::view::old_data::PATH {
         state.old_data_due = value
@@ -4968,12 +4878,15 @@ pub fn apply_panel(state: &mut State, path: String, value: Result<Value, String>
     if let Some(handled) = apply_panel_usage(state, &path, &value) {
         return handled;
     }
-    if crate::model::development_readiness_read(&path) {
+    if crate::model::development_readiness_read(&path)
+        || crate::view::panels::routines::reads_bot_routines(&path)
+    {
         state.bot_details.reading.remove(&path);
     }
     if crate::model::team_connectors_read(&path)
         || crate::model::team_deployment_read(&path)
         || crate::model::development_readiness_read(&path)
+        || crate::view::panels::routines::reads_bot_routines(&path)
     {
         match &value {
             Ok(_) => state.bot_details.errors.remove(&path),
@@ -4989,17 +4902,13 @@ pub fn apply_panel(state: &mut State, path: String, value: Result<Value, String>
         && (page != Some("providers")
             || !path.starts_with("/providers")
             || path == state.providers_page());
-    let token = {
-        let hooks = Arc::clone(&state.hooks);
-        hooks.runtime().before_panel_apply(state, &path, &value)
+    let hooks = Arc::clone(&state.hooks);
+    let mut default_apply = |state: &mut State, reply: Result<Value, String>| {
+        apply_panel_default(state, &path, reply, active)
     };
-    match value {
-        Ok(value) => {
-            apply_panel_ok(state, path, value, active, token);
-            true
-        }
-        Err(error) => apply_panel_err(state, path, error, active, token),
-    }
+    hooks
+        .runtime()
+        .apply_panel_reply(state, &path, value, active, &mut default_apply)
 }
 
 fn apply_panel_usage(state: &mut State, path: &str, value: &Result<Value, String>) -> Option<bool> {
@@ -5038,127 +4947,94 @@ fn apply_panel_usage(state: &mut State, path: &str, value: &Result<Value, String
     None
 }
 
-fn apply_panel_ok(
+fn apply_panel_default(
     state: &mut State,
-    path: String,
-    value: Value,
+    path: &str,
+    reply: Result<Value, String>,
     active: bool,
-    token: Box<dyn std::any::Any>,
-) {
-    if crate::model::is_providers_read(&path) {
-        let old = state.panel_cache.get(&path).unwrap_or(&Value::Null);
-        let node = path.strip_prefix("/providers?computer=");
-        if node.is_some() && path == state.providers_page() {
-            retain_login_input(&mut state.edits, old, &value);
-        }
-        if old["providers"] != value["providers"]
-            || old["choices"] != value["choices"]
-            || old["machine_cli_subscriptions"] != value["machine_cli_subscriptions"]
-        {
-            refresh_provider_catalogues(state, node, &path);
-        }
-    }
-    if active && !state.hooks.runtime().panel_skips_panel_data(&path) {
-        state.panel_data = value.clone();
-    }
-    {
-        let hooks = Arc::clone(&state.hooks);
-        hooks.runtime().on_panel_ok_pre_cache(state, &path, &value);
-    }
-    if crate::view::space::page::memory_restore_answered(state, &path, &Ok(value.clone())) {
-        return;
-    }
-    crate::view::market::sheet::answered(state, &path);
-    let hooks = Arc::clone(&state.hooks);
-    let cached_default = match hooks.runtime().on_panel_ok(state, &path, value) {
-        Ok(()) => false,
-        Err(value) => {
-            let github_ci = crate::view::github_ci_read(&path);
-            let ci_path = github_ci.then(|| path.clone());
-            if crate::view::panels::routines::reads_runs(&path) {
-                state.routines.runs_errors.remove(&path);
+) -> crate::hooks::PanelDefaultOutcome {
+    use crate::hooks::PanelDefaultOutcome;
+
+    match reply {
+        Ok(value) => {
+            if crate::model::is_providers_read(path) {
+                let old = state.panel_cache.get(path).unwrap_or(&Value::Null);
+                let node = path.strip_prefix("/providers?computer=");
+                if node.is_some() && path == state.providers_page() {
+                    retain_login_input(&mut state.edits, old, &value);
+                }
+                if old["providers"] != value["providers"]
+                    || old["choices"] != value["choices"]
+                    || old["machine_cli_subscriptions"] != value["machine_cli_subscriptions"]
+                {
+                    refresh_provider_catalogues(state, node, path);
+                }
+            }
+            if crate::view::space::page::memory_restore_answered(state, path, &Ok(value.clone())) {
+                return PanelDefaultOutcome::Handled(true);
+            }
+            crate::view::market::sheet::answered(state, path);
+            let github_ci = crate::view::github_ci_read(path);
+            if crate::view::panels::routines::reads_runs(path) {
+                state.routines.runs_errors.remove(path);
             }
             if path == crate::view::panels::storage::BACKUPS {
                 state.backup_error = None;
             }
-            state.panel_cache.insert(path.clone(), value);
-            if let Some(ci_path) = ci_path {
-                crate::view::changes::ci_answered(state, &ci_path, Instant::now());
+            state.panel_cache.insert(path.to_owned(), value);
+            if github_ci {
+                crate::view::changes::ci_answered(state, path, Instant::now());
             }
-            true
+            PanelDefaultOutcome::CachedOk
         }
-    };
-    hooks
-        .runtime()
-        .after_panel_ok(state, &path, cached_default, token);
-}
-
-fn apply_panel_err(
-    state: &mut State,
-    path: String,
-    error: String,
-    active: bool,
-    token: Box<dyn std::any::Any>,
-) -> bool {
-    if crate::view::space::page::memory_restore_answered(state, &path, &Err(error.clone())) {
-        return true;
-    }
-    if path == crate::view::panels::storage::BACKUPS {
-        state.backup_error = Some(error);
-        return true;
-    }
-    if path.starts_with("/memory/history?") {
-        state.panel_cache.insert(path, json!({"error": error}));
-        return true;
-    }
-    if crate::view::github_ci_read(&path) || crate::model::dev_workbench_read(&path) {
-        let github_ci = crate::view::github_ci_read(&path);
-        let ci_path = github_ci.then(|| path.clone());
-        state.panel_cache.insert(path, json!({"error":error}));
-        if let Some(ci_path) = ci_path {
-            crate::view::changes::ci_answered(state, &ci_path, Instant::now());
+        Err(error) => {
+            if crate::view::space::page::memory_restore_answered(state, path, &Err(error.clone())) {
+                return PanelDefaultOutcome::Handled(true);
+            }
+            if path == crate::view::panels::storage::BACKUPS {
+                state.backup_error = Some(error);
+                return PanelDefaultOutcome::Handled(true);
+            }
+            if path.starts_with("/memory/history?") {
+                state
+                    .panel_cache
+                    .insert(path.to_owned(), json!({"error": error}));
+                return PanelDefaultOutcome::Handled(true);
+            }
+            if crate::view::github_ci_read(path) || crate::model::dev_workbench_read(path) {
+                let github_ci = crate::view::github_ci_read(path);
+                state
+                    .panel_cache
+                    .insert(path.to_owned(), json!({"error": error}));
+                if github_ci {
+                    crate::view::changes::ci_answered(state, path, Instant::now());
+                }
+                return PanelDefaultOutcome::Handled(true);
+            }
+            if crate::view::panels::routines::reads_runs(path) {
+                state.panel_cache.remove(path);
+                state.routines.runs_errors.insert(path.to_owned(), error);
+                return PanelDefaultOutcome::Handled(true);
+            }
+            if path == crate::view::panels::providers::TEAM_SYNC_NODES {
+                return PanelDefaultOutcome::Handled(state.panel_cache.remove(path).is_some());
+            }
+            if crate::model::reads_bot_bookmarks(path) {
+                state.panel_cache.remove(path);
+                return PanelDefaultOutcome::Handled(false);
+            }
+            if crate::model::is_providers_read(path) {
+                let removed = state.panel_cache.remove(path).is_some();
+                if !active {
+                    return PanelDefaultOutcome::Handled(removed);
+                }
+            }
+            PanelDefaultOutcome::UnhandledErr {
+                surface_by_default: active
+                    || crate::view::space::access::showing(state, path)
+                    || crate::view::market::sheet::reads(state, path),
+            }
         }
-        return true;
-    }
-    if crate::view::panels::routines::reads_runs(&path) {
-        state.panel_cache.remove(&path);
-        state.routines.runs_errors.insert(path, error);
-        return true;
-    }
-    {
-        let hooks = Arc::clone(&state.hooks);
-        if let Some(handled) = hooks.runtime().on_panel_err(state, &path, &error, active) {
-            return handled;
-        }
-    }
-    if path == crate::view::panels::providers::TEAM_SYNC_NODES {
-        return state.panel_cache.remove(&path).is_some();
-    }
-    if crate::model::reads_bot_bookmarks(&path) {
-        state.panel_cache.remove(&path);
-        return false;
-    }
-    if crate::model::is_providers_read(&path) {
-        let removed = state.panel_cache.remove(&path).is_some();
-        if !active {
-            return removed;
-        }
-        state.panel_data = Value::Null;
-    }
-    let removed = state.hooks.runtime().panel_err_removes_cache(&path)
-        && state.panel_cache.remove(&path).is_some();
-    if active
-        || state
-            .hooks
-            .runtime()
-            .panel_err_should_surface(state, &path, token.as_ref())
-        || crate::view::space::access::showing(state, &path)
-        || crate::view::market::sheet::reads(state, &path)
-    {
-        state.error = Some(error);
-        true
-    } else {
-        removed
     }
 }
 
@@ -5935,7 +5811,6 @@ fn apply_preferences(state: &mut State, session: u32, value: Value) -> bool {
     state.thread = None;
     if !state.selection_explicitly_cleared
         && let Some(id) = value["selected"].as_str()
-        && !crate::view::quota::sleeping(state, id)
     {
         state.selected = Some(id.into());
         state.thread = state.thread_of.get(id).cloned();
@@ -6021,7 +5896,6 @@ fn reset_business_state(state: &mut State) {
     state.opening.clear();
     state.pages.clear();
     state.grid = Default::default();
-    state.quota = Default::default();
     crate::view::panels::connections::reset_session(state);
     state.plan_mode.clear();
     state.clear_messages();
@@ -6049,7 +5923,6 @@ fn reset_business_state(state: &mut State) {
     state.menu_over = None;
     state.selection = None;
     state.panel = None;
-    state.panel_data = Value::Null;
     state.panel_cache.clear();
     state.providers_computer = None;
     state.providers_computers_checked = None;

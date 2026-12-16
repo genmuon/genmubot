@@ -214,7 +214,7 @@ pub fn init(c: &Connection) -> rusqlite::Result<()> {
 fn granted(c: &Connection, bot: &str, computer: &str, app: &str) -> rusqlite::Result<bool> {
     c.query_row(
         "SELECT count(*) FROM computer_grants WHERE bot_id=?1 AND computer=?2 AND app=?3 AND (expires_at IS NULL OR expires_at>?4)",
-        params![bot, computer, app, approvals::now()],
+        params![bot, computer, app, crate::time_util::now()],
         |r| r.get::<_, i64>(0),
     )
     .map(|n| n > 0)
@@ -234,7 +234,7 @@ fn task_granted(
         ordinary &= granted(c, source, computer, app)?;
         let temporary: bool = c.query_row(
             "SELECT EXISTS(SELECT 1 FROM connector_actions WHERE task_id=?1 AND connector=?2 AND status='executed' AND json_extract(request,'$.body.task_only')=1 AND json_extract(request,'$.body.computer')=?3 AND json_extract(request,'$.body.app')=?4 AND json_extract(result,'$.expires_at')>?5 AND bot_id=?6)",
-            params![ancestor, CONNECTOR, computer, app, approvals::now(), bot], |r| r.get(0),
+            params![ancestor, CONNECTOR, computer, app, crate::time_util::now(), bot], |r| r.get(0),
         )?;
         if temporary {
             return Ok(true);
@@ -249,7 +249,7 @@ fn read_grants(c: &Connection, bot: Option<&str>) -> rusqlite::Result<HashMap<St
          WHERE {filter} (expires_at IS NULL OR expires_at>?1) ORDER BY bot_id,name",
     ))?;
     let mut out: HashMap<String, Vec<Value>> = HashMap::new();
-    let now = approvals::now();
+    let now = crate::time_util::now();
     let mut rows = match bot {
         Some(id) => q.query(params![now, id])?,
         None => q.query([now])?,
@@ -389,10 +389,10 @@ pub fn allow(
         return Err(crate::hooks::TEAM_OWN_COMPUTER_OFF.into());
     }
     if body["task_only"] == true {
-        return Ok(json!({"status":200,"expires_at":approvals::now() + ONCE_SECONDS}));
+        return Ok(json!({"status":200,"expires_at":crate::time_util::now() + ONCE_SECONDS}));
     }
     let text = |key: &str| body[key].as_str().unwrap_or("");
-    let expires = (!always).then(|| approvals::now() + ONCE_SECONDS);
+    let expires = (!always).then(|| crate::time_util::now() + ONCE_SECONDS);
     a.db.lock()
         .unwrap()
         .execute(

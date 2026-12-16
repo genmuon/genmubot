@@ -139,9 +139,7 @@ fn main_bot_id(s: &State) -> Option<String> {
             && bot["special"] != "cat"
             && !bot["members"].is_array()
             && !bot["team"].is_object()
-            && bot["id"]
-                .as_str()
-                .is_some_and(|id| !id.is_empty() && !super::quota::sleeping(s, id))
+            && bot["id"].as_str().is_some_and(|id| !id.is_empty())
     };
     s.bots
         .iter()
@@ -226,11 +224,7 @@ fn execute(s: &mut State, action: &CatAction) {
             }
             CatTarget::NewGroup => {
                 if super::room::can_create(s) {
-                    if super::quota::at_limit(s, "groups") {
-                        super::quota::open_upgrade(s);
-                    } else {
-                        super::room::open(s, None);
-                    }
+                    super::room::open(s, None);
                 }
             }
             CatTarget::Account => {

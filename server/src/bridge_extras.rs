@@ -10,13 +10,11 @@ mod web;
 
 pub use fs::read_file_bounded;
 pub(crate) use fs::{persist_session, read_session, FileVersions, NO_HISTORY};
-#[cfg(test)]
-use office::{
-    decode_xml_entity, normalize_ooxml_target, MAX_ZIP_ENTRIES, MAX_ZIP_ENTRY_UNCOMPRESSED,
-};
 pub use office::{
     extract_office_or_pdf_text, is_office_or_pdf_path, ExtractedDocument, MAX_OFFICE_READ_BYTES,
 };
+#[cfg(test)]
+use office::{MAX_ZIP_ENTRIES, MAX_ZIP_ENTRY_UNCOMPRESSED};
 #[cfg(test)]
 use pdf::{
     parse_pdf_cmap, scan_pdf_font_metadata_slice, MAX_PDF_FONT_SCANS, MAX_PDF_INDIRECT_FONT_DICTS,
@@ -33,8 +31,8 @@ use std::collections::HashMap;
 #[cfg(test)]
 use web::{
     collect_web_search_secrets, decode_entities, decode_html_entity, extract_html_attr,
-    extract_xml_prefixed_attr, fetch_http_bytes_with_timeout, web_search_with_backend,
-    SearchBackend, MAX_FETCH_BODY_BYTES, MAX_REDIRECTS,
+    fetch_http_bytes_with_timeout, web_search_with_backend, SearchBackend, MAX_FETCH_BODY_BYTES,
+    MAX_REDIRECTS,
 };
 pub use web::{
     fetch_url_inner, html_to_text, parse_duckduckgo_html, tool_fetch_url, tool_web_search,

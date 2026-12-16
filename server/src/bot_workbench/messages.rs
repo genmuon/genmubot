@@ -241,7 +241,7 @@ fn awaits_card(c: &Connection, task: &str) -> rusqlite::Result<bool> {
     c.query_row(
         "SELECT EXISTS(SELECT 1 FROM connector_actions WHERE status='pending' AND connector<>?2
          AND expires_at>?3 AND (task_id=?1 OR task_id IN (SELECT value FROM json_each(?4))))",
-        params![task, approvals::QUESTION, approvals::now(), family],
+        params![task, approvals::QUESTION, crate::time_util::now(), family],
         |r| r.get(0),
     )
 }

@@ -521,7 +521,7 @@ fn each_chat_hears_its_own_runs_the_routines_and_that_a_card_waits_in_the_app() 
     };
     let web = task_of("web");
     let slack_task = task_of("slack:1");
-    let future = approvals::now() + 3600;
+    let future = crate::time_util::now() + 3600;
     let insert_card = |id: &str, task: &str, connector: &str, status: &str, expires_at: i64| {
         c.execute(
             "INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,expires_at)
@@ -829,7 +829,7 @@ fn pending_uses_configured_app_language_and_covers_all_supported_languages() {
     };
     let web = task_of("web");
     let slack_task = task_of("slack:1");
-    let future = approvals::now() + 3600;
+    let future = crate::time_util::now() + 3600;
     for (id, connector) in [("a-live", "permission"), ("q-live", approvals::QUESTION)] {
         c.execute(
             "INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,expires_at)
@@ -1797,7 +1797,7 @@ mod inline_approval_tests {
                 [d.path().to_str().unwrap()],
             )
             .unwrap();
-            let future = approvals::now() + 3600;
+            let future = crate::time_util::now() + 3600;
             let req = json!({
                 "connector": "permission",
                 "method": "TOOL",
@@ -2006,7 +2006,7 @@ mod inline_approval_tests {
             c.execute(
                 "INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,expires_at)
                  VALUES(?1,'b',?2,'permission',?3,'h','pending',?4)",
-                params![approval_id, task, req.to_string(), approvals::now() + 3600],
+                params![approval_id, task, req.to_string(), crate::time_util::now() + 3600],
             )
             .unwrap();
             event(
@@ -2094,7 +2094,7 @@ mod inline_approval_tests {
             c.execute(
                 "INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,expires_at)
                  VALUES(?1,'b',?2,'permission',?3,'h','pending',?4)",
-                params![id_a, task, req.to_string(), approvals::now() + 3600],
+                params![id_a, task, req.to_string(), crate::time_util::now() + 3600],
             )
             .unwrap();
             event(
@@ -2143,7 +2143,7 @@ mod inline_approval_tests {
             c.execute(
                 "INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,expires_at)
                  VALUES(?1,'b',?2,'permission',?3,'h','pending',?4)",
-                params![id_b, task, req_b.to_string(), approvals::now() + 3600],
+                params![id_b, task, req_b.to_string(), crate::time_util::now() + 3600],
             )
             .unwrap();
             event(
@@ -2197,7 +2197,7 @@ mod inline_approval_tests {
 
         // 4. Bare "allow" whose sent_at timestamp is earlier than Action B's created_at MUST NOT
         //    approve it.
-        let older_ts = approvals::now() - 120;
+        let older_ts = crate::time_util::now() - 120;
         assert!(
             hear(
                 &a,
@@ -2261,7 +2261,7 @@ mod inline_approval_tests {
         c.execute(
             "INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,expires_at)
              VALUES(?1,'b',?2,'github','{}','h','executed',?3)",
-            params![auto_id, task, approvals::now() + 3600],
+            params![auto_id, task, crate::time_util::now() + 3600],
         )
         .unwrap();
         event(
@@ -2278,7 +2278,7 @@ mod inline_approval_tests {
         c.execute(
             "INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,expires_at)
              VALUES(?1,'b',?2,'github','{}','h','executed',?3)",
-            params![manual_id, task, approvals::now() + 3600],
+            params![manual_id, task, crate::time_util::now() + 3600],
         )
         .unwrap();
         event(

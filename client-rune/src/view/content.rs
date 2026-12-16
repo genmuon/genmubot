@@ -1,6 +1,6 @@
 //! File viewer chrome for native previews and the restricted document webview.
 use super::*;
-use crate::{content_host::ContentSpec, desktop::content::Request};
+use crate::{content_host::ContentSpec, desktop::content::Request, model::DownloadTarget};
 
 pub(crate) mod image_region;
 
@@ -19,7 +19,11 @@ pub(super) fn open_bot_file(s: &mut State, link: &str, from: Option<&str>) -> bo
     if crate::attachments::file_kind(&name).is_some() {
         open(s, Request::WorkspaceFile { bot, path, name });
     } else {
-        s.dispatch(Action::DownloadWorkspaceFile { bot, path, name });
+        s.dispatch(Action::Download(DownloadTarget::Workspace {
+            bot,
+            path,
+            name,
+        }));
     }
     true
 }
@@ -153,10 +157,12 @@ fn take_link(s: &mut State, widget: Option<&str>) -> Option<String> {
 /// What a phone, with no web view to preview in, does with a file that is not a picture.
 fn on_phone(s: &State, request: &Request) -> Option<Action> {
     match request {
-        Request::CompanyFile { route, name } => s
-            .hooks
-            .runtime()
-            .view_company_file_action(route.clone(), name.clone()),
+        Request::CompanyFile { route, name } => s.hooks.policy().shows_company_stage.then(|| {
+            Action::Download(DownloadTarget::View {
+                route: route.clone(),
+                name: name.clone(),
+            })
+        }),
         _ => download_of(s, request).map(|(_, action)| action),
     }
 }
@@ -166,32 +172,35 @@ fn download_of<'a>(s: &State, request: &'a Request) -> Option<(&'a str, Action)>
     Some(match request {
         Request::File { bot, id, name } => (
             name,
-            Action::DownloadFile {
+            Action::Download(DownloadTarget::File {
                 bot: bot.clone(),
                 id: id.clone(),
                 name: name.clone(),
-            },
+            }),
         ),
         Request::WorkspaceFile { bot, path, name } => (
             name,
-            Action::DownloadWorkspaceFile {
+            Action::Download(DownloadTarget::Workspace {
                 bot: bot.clone(),
                 path: path.clone(),
                 name: name.clone(),
-            },
+            }),
         ),
         Request::SpaceFile { path, name } => (
             name,
-            Action::DownloadSpaceFile {
+            Action::Download(DownloadTarget::Space {
                 path: path.clone(),
                 name: name.clone(),
-            },
+            }),
         ),
         Request::Receipt { id, name } => (
             name,
-            s.hooks
-                .runtime()
-                .download_receipt_action(*id, name.clone())?,
+            Action::Download(DownloadTarget::Bytes {
+                route: s.hooks.decorators().receipt_route(*id)?,
+                name: name.clone(),
+                limit: crate::attachments::MAX_FILE_BYTES,
+                open: false,
+            }),
         ),
         Request::Page(_) | Request::CompanyFile { .. } | Request::CodePreview { .. } => {
             return None;
@@ -235,10 +244,7 @@ fn pane(s: &State, k: &Kit, widget: Option<&str>) -> El {
             _ => tr("附件"),
         },
     };
-    let ice = widget.is_some_and(|id| super::quota::frozen(s, id));
-    let connector = item
-        .filter(|_| !ice)
-        .and_then(super::connector_widget::kind);
+    let connector = item.and_then(super::connector_widget::kind);
     // The sheet's own preview and a letter's page keep the reading layout's sides; a file's
     // preview page sets its own (documents.rs, viewer.css).
     let bleed = widget.is_none()
@@ -246,9 +252,7 @@ fn pane(s: &State, k: &Kit, widget: Option<&str>) -> El {
             super::space::sheet::attachment(request).is_some()
                 || matches!(request, Request::Page(_))
         });
-    let slot = if ice {
-        super::quota::frozen_body(k)
-    } else if let Some(kind) = connector {
+    let slot = if let Some(kind) = connector {
         super::connector_widget::body(s, k, widget.unwrap_or_default(), kind)
     } else if let Some(id) = widget {
         super::widget::body(s, k, id)
@@ -319,10 +323,10 @@ fn pane(s: &State, k: &Kit, widget: Option<&str>) -> El {
     )
     .children(
         widget
-            .filter(|_| !ice && connector.is_none())
+            .filter(|_| connector.is_none())
             .and_then(|id| super::widget::refresh_key(s, k, id)),
     )
-    .children(inline.filter(|_| !ice && connector.is_none()).map(|id| {
+    .children(inline.filter(|_| connector.is_none()).map(|id| {
         let id = id.to_owned();
         icon_button_off(
             format!("island-edit-{id}"),
@@ -336,7 +340,7 @@ fn pane(s: &State, k: &Kit, widget: Option<&str>) -> El {
     }))
     .children(
         inline
-            .filter(|_| !ice && !read_only)
+            .filter(|_| !read_only)
             .map(|id| super::island_dock::more_key(k, id, key_size, !s.ready || s.busy)),
     )
     .children(
@@ -711,7 +715,7 @@ mod tests {
 
     #[test]
     fn space_file_preview_shows_download_button_and_dispatches_download_space_file() {
-        use super::{Action, Request, download_of, panel};
+        use super::{Action, DownloadTarget, Request, download_of, panel};
         let request = Request::SpaceFile {
             path: "reports/q4-summary.pdf".into(),
             name: "q4-summary.pdf".into(),
@@ -719,7 +723,7 @@ mod tests {
         let state = State::default();
         assert!(matches!(
             download_of(&state, &request),
-            Some(("q4-summary.pdf", Action::DownloadSpaceFile { path, name }))
+            Some(("q4-summary.pdf", Action::Download(DownloadTarget::Space { path, name })))
                 if path == "reports/q4-summary.pdf" && name == "q4-summary.pdf"
         ));
 
@@ -747,7 +751,7 @@ mod tests {
         rt.frame(0.0);
         assert!(matches!(
             rt.state.actions.as_slice(),
-            [Action::DownloadSpaceFile { path, name }]
+            [Action::Download(DownloadTarget::Space { path, name })]
                 if path == "reports/q4-summary.pdf" && name == "q4-summary.pdf"
         ));
     }

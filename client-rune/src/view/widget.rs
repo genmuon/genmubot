@@ -285,7 +285,6 @@ impl Live {
         super::island_dock::parked(s, id)
             && !self.busy()
             && self.run.session == s.widgets.session
-            && !super::quota::frozen(s, id)
             && island(s, id).is_some_and(|item| {
                 is_widget(item)
                     && item["version"] == self.run.version
@@ -693,7 +692,7 @@ fn extract_kept(reply: &Value) -> Value {
 fn shown(s: &State) -> Vec<String> {
     super::island_dock::shown_ids(s)
         .into_iter()
-        .filter(|id| island(s, id).is_some_and(is_widget) && !super::quota::frozen(s, id))
+        .filter(|id| island(s, id).is_some_and(is_widget))
         .collect()
 }
 

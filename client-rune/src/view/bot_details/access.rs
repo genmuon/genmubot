@@ -1340,7 +1340,7 @@ fn ssh_card(s: &State, k: &Kit, bot: &Value, path: String) -> El {
         }
         if can_manage
             && let Some(id) = bot["id"].as_str()
-            && s.hooks.decorators().team_vault_available()
+            && s.hooks.policy().team_vault_available
             && crate::view::vault::chat_destination(s, id)
                 == Some(crate::view::vault::Destination::Team)
         {
@@ -1436,81 +1436,50 @@ fn grants_card(s: &State, k: &Kit, bot: &Value) -> Option<El> {
             )),
         );
     }
-    if let Some(grants) = tool_grants {
-        let lines = grants.iter().enumerate().map(|(index, grant)| {
+    let render_grant_row =
+        |index: usize, grant: &Value, prefix: &str, max_chars: usize, tag: El| -> El {
             let target = id.clone();
             let connector = grant["connector"].as_str().unwrap_or("").to_owned();
             let tool = grant["tool"].as_str().unwrap_or("").to_owned();
-            let app = connector_catalog(s, bot)
-                .into_iter()
-                .flatten()
-                .find(|item| item["id"] == connector.as_str())
-                .and_then(|item| item["name"].as_str())
-                .map_or_else(
-                    || {
-                        if connector == "permission" {
-                            tr("引擎权限")
-                        } else {
-                            connector.clone()
-                        }
-                    },
-                    genmubot_client_core::i18n::t_server,
-                );
-            let grant = (connector.clone(), tool.clone());
-            let expandable = tool.contains('\n') || tool.chars().count() > 24;
-            let open = expandable && s.bot_details.open_tool_grant.as_ref() == Some(&grant);
+            let grant_key = (connector.clone(), tool.clone());
+            let expandable = tool.contains('\n') || tool.chars().count() > max_chars;
+            let open = expandable && s.bot_details.open_tool_grant.as_ref() == Some(&grant_key);
             let revoke = genmubot_client_core::i18n::t("撤销 {0}", &[&tool]);
             let details = open.then(|| {
                 copy(&tool, k)
-                    .key(format!("bot-tool-content-{index}"))
+                    .key(format!("{prefix}-content-{index}"))
                     .w_full()
                     .min_w(0.0)
                     .pb(6.0)
             });
+            let base_row = row().min_h(28.0).grow(1.0).min_w(0.0).gap(6.0).center_y();
             let toggle = if expandable {
-                row()
-                    .key(format!("bot-tool-toggle-{index}"))
+                base_row
+                    .key(format!("{prefix}-toggle-{index}"))
                     .role("button")
                     .label(tool.clone())
                     .expanded(open)
                     .focusable(true)
-                    .min_h(28.0)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(6.0)
-                    .center_y()
                     .radius(crate::theme::radius::SM)
                     .hover(crate::theme::hover_fill(k))
                     .focus_halo(k, crate::theme::radius::SM)
                     .child(crate::view::disclosure_chevron(k, open))
                     .child(copy(&tool, k).max_lines(1).grow(1.0).min_w(0.0))
-                    .child(
-                        muted(app, k)
-                            .max_lines(1)
-                            .key(format!("bot-tool-app-{index}")),
-                    )
+                    .child(tag)
                     .on_press(move |s: &mut State| {
                         let current = &mut s.bot_details.open_tool_grant;
-                        *current = (current.as_ref() != Some(&grant)).then(|| grant.clone());
+                        *current =
+                            (current.as_ref() != Some(&grant_key)).then(|| grant_key.clone());
                     })
             } else {
-                row()
-                    .min_h(28.0)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(6.0)
-                    .center_y()
+                base_row
                     .child(copy(&tool, k).max_lines(1).grow(1.0).min_w(0.0))
-                    .child(
-                        muted(app, k)
-                            .max_lines(1)
-                            .key(format!("bot-tool-app-{index}")),
-                    )
+                    .child(tag)
             };
             let line = row().gap(8.0).py(2.0).center_y().child(toggle).child(
                 button(
                     k,
-                    format!("bot-tool-revoke-{index}"),
+                    format!("{prefix}-revoke-{index}"),
                     tr("撤销"),
                     disabled,
                     move |s| {
@@ -1527,6 +1496,29 @@ fn grants_card(s: &State, k: &Kit, bot: &Value) -> Option<El> {
                 .label(revoke),
             );
             col().child(line).children(details)
+        };
+    if let Some(grants) = tool_grants {
+        let lines = grants.iter().enumerate().map(|(index, grant)| {
+            let connector = grant["connector"].as_str().unwrap_or("");
+            let app = connector_catalog(s, bot)
+                .into_iter()
+                .flatten()
+                .find(|item| item["id"] == connector)
+                .and_then(|item| item["name"].as_str())
+                .map_or_else(
+                    || {
+                        if connector == "permission" {
+                            tr("引擎权限")
+                        } else {
+                            connector.to_owned()
+                        }
+                    },
+                    genmubot_client_core::i18n::t_server,
+                );
+            let tag = muted(app, k)
+                .max_lines(1)
+                .key(format!("bot-tool-app-{index}"));
+            render_grant_row(index, grant, "bot-tool", 24, tag)
         });
         section = section
             .child(heading("已允许的工具", k))
@@ -1540,20 +1532,17 @@ fn grants_card(s: &State, k: &Kit, bot: &Value) -> Option<El> {
     if let Some(grants) = thread_grants {
         let current_bot = s.selected.as_deref() == Some(id.as_str());
         let lines = grants.iter().enumerate().map(|(index, grant)| {
-            let target = id.clone();
-            let connector = grant["connector"].as_str().unwrap_or("").to_owned();
-            let tool = grant["tool"].as_str().unwrap_or("").to_owned();
+            let connector = grant["connector"].as_str().unwrap_or("");
             let thread = grant["thread"]
                 .as_str()
                 .filter(|t| !t.is_empty())
                 .or_else(|| connector.strip_prefix("permission@"))
-                .unwrap_or("")
-                .to_owned();
+                .unwrap_or("");
             let thread_label = current_bot
                 .then(|| {
                     s.threads
                         .iter()
-                        .find(|t| t["id"].as_str() == Some(thread.as_str()))
+                        .find(|t| t["id"].as_str() == Some(thread))
                         .and_then(|t| t["title"].as_str())
                         .filter(|title| !title.is_empty())
                         .map(str::to_owned)
@@ -1562,83 +1551,16 @@ fn grants_card(s: &State, k: &Kit, bot: &Value) -> Option<El> {
                 .unwrap_or_else(|| {
                     if thread.is_empty() {
                         tr("对话")
-                    } else if is_uuid_like(&thread) {
+                    } else if is_uuid_like(thread) {
                         tr("历史对话")
                     } else {
                         let short: String = thread.chars().take(8).collect();
                         genmubot_client_core::i18n::t("对话 {0}", &[&short])
                     }
                 });
-            let grant_key = (connector.clone(), tool.clone());
-            let expandable = tool.contains('\n') || tool.chars().count() > 15;
-            let open = expandable && s.bot_details.open_tool_grant.as_ref() == Some(&grant_key);
-            let revoke = genmubot_client_core::i18n::t("撤销 {0}", &[&tool]);
-            let details = open.then(|| {
-                copy(&tool, k)
-                    .key(format!("bot-thread-grant-content-{index}"))
-                    .w_full()
-                    .min_w(0.0)
-                    .pb(6.0)
-            });
-            let toggle = if expandable {
-                row()
-                    .key(format!("bot-thread-grant-toggle-{index}"))
-                    .role("button")
-                    .label(tool.clone())
-                    .expanded(open)
-                    .focusable(true)
-                    .min_h(28.0)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(6.0)
-                    .center_y()
-                    .radius(crate::theme::radius::SM)
-                    .hover(crate::theme::hover_fill(k))
-                    .focus_halo(k, crate::theme::radius::SM)
-                    .child(crate::view::disclosure_chevron(k, open))
-                    .child(copy(&tool, k).max_lines(1).grow(1.0).min_w(0.0))
-                    .child(
-                        crate::view::badge::badge(thread_label, crate::view::badge::Tone::Plain, k)
-                            .key(format!("bot-thread-grant-thread-{index}")),
-                    )
-                    .on_press(move |s: &mut State| {
-                        let current = &mut s.bot_details.open_tool_grant;
-                        *current =
-                            (current.as_ref() != Some(&grant_key)).then(|| grant_key.clone());
-                    })
-            } else {
-                row()
-                    .min_h(28.0)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(6.0)
-                    .center_y()
-                    .child(copy(&tool, k).max_lines(1).grow(1.0).min_w(0.0))
-                    .child(
-                        crate::view::badge::badge(thread_label, crate::view::badge::Tone::Plain, k)
-                            .key(format!("bot-thread-grant-thread-{index}")),
-                    )
-            };
-            let line = row().gap(8.0).py(2.0).center_y().child(toggle).child(
-                button(
-                    k,
-                    format!("bot-thread-grant-revoke-{index}"),
-                    tr("撤销"),
-                    disabled,
-                    move |s| {
-                        queue(
-                            s,
-                            BotAction::RevokeToolGrant {
-                                bot: target.clone(),
-                                connector: connector.clone(),
-                                tool: tool.clone(),
-                            },
-                        )
-                    },
-                )
-                .label(revoke),
-            );
-            col().child(line).children(details)
+            let tag = crate::view::badge::badge(thread_label, crate::view::badge::Tone::Plain, k)
+                .key(format!("bot-thread-grant-thread-{index}"));
+            render_grant_row(index, grant, "bot-thread-grant", 15, tag)
         });
         section = section
             .child(heading("仅单次对话允许", k))

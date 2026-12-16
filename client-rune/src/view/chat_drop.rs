@@ -87,7 +87,6 @@ impl Carry {
             && self.view == s.chat_view
             && s.ready
             && target(s).is_some_and(|bot| bot["id"] == self.bot)
-            && !quota::sleeping(s, &self.bot)
             && self.item.available(s)
             && (matches!(self.item, Item::Card { .. })
                 || s.selected.is_none()

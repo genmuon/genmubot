@@ -80,13 +80,6 @@ pub fn verified_periods(c: &Connection, owner: &str) -> rusqlite::Result<Option<
     .map(Option::flatten)
 }
 
-#[derive(Clone, Copy)]
-pub enum Kind {
-    Bot,
-    Group,
-    Island,
-}
-
 pub fn status(_a: &crate::App, c: &Connection) -> rusqlite::Result<Value> {
     let counts = c.prepare_cached(
         "SELECT count(*) FILTER (WHERE b.provider<>'room'
@@ -118,30 +111,6 @@ pub fn status(_a: &crate::App, c: &Connection) -> rusqlite::Result<Value> {
         "sleeping_groups": [],
         "frozen_islands": [],
     }))
-}
-
-// The extension API still exposes these checks. Local workbenches have no plan cap.
-pub fn create(_a: &crate::App, _c: &Connection, _kind: Kind) -> Result<(), ApiError> {
-    Ok(())
-}
-
-pub fn execution(
-    _a: &crate::App,
-    _c: &Connection,
-    _bot: &str,
-    _room: Option<&str>,
-) -> Result<(), ApiError> {
-    Ok(())
-}
-
-async fn keep() -> ApiResult {
-    Err(conflict(
-        "这次套餐到期的保留名单已经确定，或暂时不需要选择。",
-    ))
-}
-
-pub fn routes() -> Router<App> {
-    Router::new().route("/api/entitlements/keep", post(keep))
 }
 
 #[cfg(test)]
@@ -190,11 +159,6 @@ mod tests {
         assert_eq!(free["sleeping_bots"], json!([]));
         assert_eq!(free["sleeping_groups"], json!([]));
         assert_eq!(free["frozen_islands"], json!([]));
-        assert!(create(&a, &c, Kind::Bot).is_ok());
-        assert!(create(&a, &c, Kind::Group).is_ok());
-        assert!(create(&a, &c, Kind::Island).is_ok());
-        assert!(execution(&a, &c, "b12", None).is_ok());
-        assert!(execution(&a, &c, "b1", Some("g3")).is_ok());
         c.execute(
             "INSERT INTO bot_metadata(bot_id,deleted_at) VALUES('b1','gone'),('g2','gone')",
             [],

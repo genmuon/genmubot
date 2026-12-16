@@ -736,7 +736,7 @@ impl Usage {
                     .optional()
             })
             .map_err(|e| e.to_string())?;
-        if at.is_some_and(|at| approvals::now() - at < PRICE_SECONDS) {
+        if at.is_some_and(|at| crate::time_util::now() - at < PRICE_SECONDS) {
             return Ok(());
         }
         let response = crate::http_client::shared()
@@ -756,7 +756,7 @@ impl Usage {
             return Err("price list is not usable".into());
         }
         cache_context_windows(&windows);
-        let now = approvals::now();
+        let now = crate::time_util::now();
         self.open()
             .and_then(|c| {
                 c.execute(
@@ -919,7 +919,11 @@ impl Usage {
         let c = self.open()?;
         c.execute(
             "INSERT OR REPLACE INTO meta VALUES(?1,?2,?3)",
-            params![BUDGET_META_KEY, approvals::now(), json!(config).to_string()],
+            params![
+                BUDGET_META_KEY,
+                crate::time_util::now(),
+                json!(config).to_string()
+            ],
         )?;
         Ok(())
     }
@@ -1902,7 +1906,7 @@ async fn elsewhere(
 ) -> (Option<Value>, i64) {
     let key = (computer.to_owned(), days);
     let kept = THEIRS.lock().unwrap().get(&key).cloned();
-    let now = approvals::now();
+    let now = crate::time_util::now();
     if let Some((report, at)) = &kept {
         if !online || now - at < THEIRS_FOR {
             return (Some(report.clone()), *at);

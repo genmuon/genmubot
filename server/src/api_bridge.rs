@@ -6,31 +6,37 @@
 
 mod responses;
 
-use crate::bridge_extras::progress::{self, ModelCall, Progress};
+use crate::bridge_extras::progress::{self, ModelCall};
+use crate::bridge_extras::{classify_reqwest_error, read_response_capped, zeroize_string};
+#[cfg(test)]
 use crate::bridge_extras::{
-    classify_reqwest_error, finish_conversation_summary, finish_summary, read_response_capped,
-    remember_tool_name, start_conversation_summary, start_summary, utf8_prefix, zeroize_bytes,
-    zeroize_string, COMPACT_STEPS_CONTINUE, COMPACT_STEP_SUMMARY_PREFIX, COMPACT_SUMMARY_MAX_BYTES,
-    COMPACT_SUMMARY_PREFIX,
+    is_sensitive_env_key, strip_sensitive_env, COMPACT_STEPS_CONTINUE, COMPACT_STEP_SUMMARY_PREFIX,
+    COMPACT_SUMMARY_MAX_BYTES, COMPACT_SUMMARY_PREFIX,
+};
+use crate::bridge_shared::{
+    self, assistant_event_blocks, compact_turns_emergency, load_turn_session, read_bridge_launch,
+    resolve_mcp_lease, run_agent_turn_loop, save_turn_session, scrub_with_secrets, truncate_utf8,
+    AdapterStep, AdapterToolCall, AdapterToolReply, AsyncWriterSink, BridgeUsage,
+    BuiltinSchemaStyle, CallError, ContentBlock, EventSink, GrepOpts, LocalBoxFuture, LoopOpts,
+    NoopEventSink, ProviderAdapter, ReadFileOpts, SseDecoder, Step, StepOutcome,
+    StreamBlockEmitter, ToolResultBlock, Turn, BUILTIN_TOOL_NAMES,
 };
 #[cfg(test)]
-use crate::bridge_extras::{is_sensitive_env_key, strip_sensitive_env};
-#[cfg(test)]
-use crate::bridge_shared::MAX_EDIT_FILE_BYTES;
 use crate::bridge_shared::{
-    self, truncate_utf8, BuiltinSchemaStyle, GrepOpts, ReadFileOpts, SecretString,
-    BUILTIN_TOOL_NAMES, COMPACT_TOOL_RESULT_THRESHOLD_BYTES,
+    compact_turns_for_budget, estimate_turns_bytes, scrub_with_secrets as scrub_text_with_secrets,
+    step_summary_text, summarize_folded_steps, summarize_folded_turns, MAX_EDIT_FILE_BYTES,
+    MAX_SSE_LINE_BYTES,
 };
 use crate::runner::{valid_session_id, Access};
 use crate::tool_proxy::ProxyConfig;
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    sync::{Arc, Mutex},
+    time::Duration,
 };
-use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::AsyncWrite;
 #[cfg(test)]
 use tokio::process::Command;
 
@@ -47,8 +53,6 @@ const MAX_ERROR_MSG_BYTES: usize = 4096;
 const STREAM_CHUNK_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_LIST_ENTRIES: usize = 200;
 const MAX_GREP_MATCHES: usize = 100;
-const MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
-const MAX_SSE_EVENT_DATA_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_MAX_TOKENS: u64 = 16_384;
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
@@ -353,52 +357,6 @@ pub fn resolve_tool_path(workspace: &Path, raw: &str, access: Access) -> Result<
     bridge_shared::resolve_tool_path(workspace, raw, access, true)
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-struct SessionFile<T = Vec<Turn>> {
-    version: u32,
-    turns: T,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-struct Turn {
-    user: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    attachments: Vec<String>,
-    steps: Vec<Step>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-struct Step {
-    assistant: Vec<ContentBlock>,
-    #[serde(default)]
-    tool_results: Vec<ToolResultBlock>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum ContentBlock {
-    Thinking {
-        thinking: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        signature: Option<String>,
-    },
-    Text {
-        text: String,
-    },
-    ToolUse {
-        id: String,
-        name: String,
-        input: Value,
-    },
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-struct ToolResultBlock {
-    tool_use_id: String,
-    content: String,
-    is_error: bool,
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct UsageTotals {
     input_tokens: u64,
@@ -407,8 +365,8 @@ struct UsageTotals {
     cache_creation_input_tokens: u64,
 }
 
-impl UsageTotals {
-    fn add(&mut self, other: Self) {
+impl BridgeUsage for UsageTotals {
+    fn add_from(&mut self, other: &Self) {
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
         self.cache_read_input_tokens = self
@@ -419,7 +377,7 @@ impl UsageTotals {
             .saturating_add(other.cache_creation_input_tokens);
     }
 
-    fn to_json(self) -> Value {
+    fn to_json(&self) -> Value {
         json!({
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
@@ -509,50 +467,36 @@ impl ToolContext {
             subagent_depth,
         );
         let mut mcp_names = HashSet::new();
-        // Subagents strictly never receive MCP tools or tool leases.
-        let proxy = if subagent_depth > 0 {
-            None
-        } else {
-            lease_config.or_else(|| lease.and_then(|path| ProxyConfig::from_lease(path).ok()))
-        };
-        let mut can_follow_up = false;
-        if let Some(proxy) = &proxy {
-            if let Ok((listed, supported)) = proxy.bridge_tools().await {
-                can_follow_up = supported;
-                if let Some(arr) = listed.as_array() {
-                    for entry in arr {
-                        let Some(orig_name) = entry["name"].as_str().filter(|s| !s.is_empty())
-                        else {
-                            continue;
-                        };
-                        if orig_name == crate::approvals::permission::TOOL {
-                            continue;
-                        }
-                        let exposed =
-                            if !no_builtin_tools && BUILTIN_TOOL_NAMES.contains(&orig_name) {
-                                format!("mcp__genmubot__{orig_name}")
-                            } else {
-                                orig_name.to_owned()
-                            };
-                        let description = entry["description"]
-                            .as_str()
-                            .unwrap_or("Genmubot MCP tool")
-                            .to_owned();
-                        let parameters = entry
-                            .get("inputSchema")
-                            .filter(|v| v.is_object())
-                            .cloned()
-                            .unwrap_or_else(|| json!({"type":"object","properties":{}}));
-                        mcp_names.insert(orig_name.to_owned());
-                        tools.push(ToolDef {
-                            name: exposed,
-                            mcp_name: Some(orig_name.to_owned()),
-                            description,
-                            parameters,
-                        });
-                    }
-                }
+        let (proxy, listed, can_follow_up) =
+            resolve_mcp_lease(subagent_depth, lease_config, lease, None).await;
+        for entry in listed {
+            let Some(orig_name) = entry["name"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if orig_name == crate::approvals::permission::TOOL {
+                continue;
             }
+            let exposed = if !no_builtin_tools && BUILTIN_TOOL_NAMES.contains(&orig_name) {
+                format!("mcp__genmubot__{orig_name}")
+            } else {
+                orig_name.to_owned()
+            };
+            let description = entry["description"]
+                .as_str()
+                .unwrap_or("Genmubot MCP tool")
+                .to_owned();
+            let parameters = entry
+                .get("inputSchema")
+                .filter(|v| v.is_object())
+                .cloned()
+                .unwrap_or_else(|| json!({"type":"object","properties":{}}));
+            mcp_names.insert(orig_name.to_owned());
+            tools.push(ToolDef {
+                name: exposed,
+                mcp_name: Some(orig_name.to_owned()),
+                description,
+                parameters,
+            });
         }
         Self {
             workspace,
@@ -572,7 +516,7 @@ impl ToolContext {
     }
 
     fn scrub(&self, raw: &str) -> String {
-        scrub_text_with_secrets(raw, &self.api_key, &self.extra_secrets)
+        scrub_with_secrets(raw, &self.api_key, &self.extra_secrets)
     }
 
     fn anthropic_tools(&self) -> Vec<Value> {
@@ -882,23 +826,10 @@ fn format_mcp_value(value: &Value) -> String {
     value.to_string()
 }
 
-fn scrub_text_with_secrets(raw: &str, api_key: &str, extra_secrets: &[String]) -> String {
-    let mut secrets: Vec<&str> = Vec::with_capacity(extra_secrets.len() + 1);
-    if !api_key.is_empty() {
-        secrets.push(api_key);
-    }
-    for s in extra_secrets {
-        if !s.is_empty() {
-            secrets.push(s.as_str());
-        }
-    }
-    crate::bridge_extras::scrub_secrets(raw, &secrets)
-}
-
 /// Scrub sensitive credentials from upstream errors or tool outputs without truncating output.
 pub fn scrub_text(raw: &str, api_key: &str) -> String {
     let extra = crate::bridge_extras::web_search_secret_values();
-    scrub_text_with_secrets(raw, api_key, &extra)
+    scrub_with_secrets(raw, api_key, &extra)
 }
 
 fn extract_error_message(body: &str, api_key: &str) -> String {
@@ -921,125 +852,6 @@ fn extract_error_message(body: &str, api_key: &str) -> String {
         "Upstream request failed".into()
     } else {
         scrubbed
-    }
-}
-
-/// UTF-8-safe raw byte-line Server-Sent Events decoder.
-#[derive(Default)]
-struct SseDecoder {
-    buf: Vec<u8>,
-    event: String,
-    data_lines: Vec<String>,
-    data_bytes: usize,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct SseEvent {
-    event: String,
-    data: String,
-}
-
-impl SseDecoder {
-    async fn read_batch(
-        &mut self,
-        response: &mut reqwest::Response,
-    ) -> Result<(Vec<SseEvent>, bool), CallError> {
-        let chunk = tokio::time::timeout(STREAM_CHUNK_TIMEOUT, response.chunk())
-            .await
-            .map_err(|_| CallError::Interrupted("API Error: stream timed out".to_owned()))?
-            .map_err(|e| {
-                CallError::Interrupted(format!("API Error: stream {}", classify_reqwest_error(&e)))
-            })?;
-        Ok(match chunk {
-            Some(bytes) => (self.push_chunk(&bytes)?, false),
-            None => (self.finish()?, true),
-        })
-    }
-
-    fn push_chunk(&mut self, bytes: &[u8]) -> Result<Vec<SseEvent>, String> {
-        let mut events = Vec::new();
-        let mut rest = bytes;
-        while !rest.is_empty() {
-            if let Some(pos) = rest.iter().position(|&b| b == b'\n') {
-                let piece = &rest[..pos];
-                if self.buf.len().saturating_add(piece.len()) > MAX_SSE_LINE_BYTES {
-                    self.buf.clear();
-                    return Err("SSE line exceeded maximum size".into());
-                }
-                self.buf.extend_from_slice(piece);
-                let mut line = std::mem::take(&mut self.buf);
-                if line.ends_with(b"\r") {
-                    line.pop();
-                }
-                let text = String::from_utf8_lossy(&line).into_owned();
-                self.process_line(&text, &mut events)?;
-                rest = &rest[pos + 1..];
-            } else {
-                if self.buf.len().saturating_add(rest.len()) > MAX_SSE_LINE_BYTES {
-                    self.buf.clear();
-                    return Err("SSE line exceeded maximum size".into());
-                }
-                self.buf.extend_from_slice(rest);
-                break;
-            }
-        }
-        Ok(events)
-    }
-
-    fn finish(&mut self) -> Result<Vec<SseEvent>, String> {
-        let mut events = Vec::new();
-        if !self.buf.is_empty() {
-            let mut line = std::mem::take(&mut self.buf);
-            if line.ends_with(b"\r") {
-                line.pop();
-            }
-            let text = String::from_utf8_lossy(&line).into_owned();
-            self.process_line(&text, &mut events)?;
-        }
-        if !self.data_lines.is_empty() {
-            events.push(SseEvent {
-                event: std::mem::take(&mut self.event),
-                data: self.data_lines.join("\n"),
-            });
-            self.data_lines.clear();
-            self.data_bytes = 0;
-        }
-        Ok(events)
-    }
-
-    fn process_line(&mut self, line: &str, events: &mut Vec<SseEvent>) -> Result<(), String> {
-        if line.is_empty() {
-            if !self.data_lines.is_empty() {
-                events.push(SseEvent {
-                    event: std::mem::take(&mut self.event),
-                    data: self.data_lines.join("\n"),
-                });
-                self.data_lines.clear();
-                self.data_bytes = 0;
-            } else {
-                self.event.clear();
-            }
-            return Ok(());
-        }
-        if line.starts_with(':') {
-            return Ok(());
-        }
-        if let Some(rest) = line.strip_prefix("event:") {
-            self.event = rest.strip_prefix(' ').unwrap_or(rest).to_owned();
-        } else if let Some(rest) = line.strip_prefix("data:") {
-            let piece = rest.strip_prefix(' ').unwrap_or(rest);
-            let added = piece
-                .len()
-                .saturating_add(usize::from(!self.data_lines.is_empty()));
-            if self.data_bytes.saturating_add(added) > MAX_SSE_EVENT_DATA_BYTES {
-                self.data_lines.clear();
-                self.data_bytes = 0;
-                return Err("SSE event data exceeded maximum size".into());
-            }
-            self.data_bytes += added;
-            self.data_lines.push(piece.to_owned());
-        }
-        Ok(())
     }
 }
 
@@ -1090,402 +902,6 @@ fn system_prompt(
             "You are a helpful AI assistant running inside Genmubot. {access_desc}{web_note}{subagent_note}"
         )
     }
-}
-
-const COMPACT_TOOL_INPUT_THRESHOLD_BYTES: usize = 1024;
-const COMPACT_TOOL_RESULT_EXCERPT_BYTES: usize = 240;
-fn is_summary_turn(turn: &Turn) -> bool {
-    turn.user.starts_with(COMPACT_SUMMARY_PREFIX)
-}
-
-fn is_steps_continue_turn(turn: &Turn) -> bool {
-    turn.user == COMPACT_STEPS_CONTINUE
-}
-
-fn step_summary_text(step: &Step) -> Option<&str> {
-    match step.assistant.as_slice() {
-        [ContentBlock::Text { text }]
-            if step.tool_results.is_empty() && text.starts_with(COMPACT_STEP_SUMMARY_PREFIX) =>
-        {
-            Some(text)
-        }
-        _ => None,
-    }
-}
-
-fn estimate_attachments_bytes(
-    active_attachments: &[crate::bridge_extras::InlineAttachment],
-) -> usize {
-    active_attachments
-        .iter()
-        .map(|a| {
-            a.base64_data
-                .len()
-                .saturating_add(a.filename.len())
-                .saturating_add(a.mime_type.len())
-                .saturating_add(64)
-        })
-        .fold(0usize, usize::saturating_add)
-}
-
-fn estimate_turns_bytes(
-    turns: &[Turn],
-    system_bytes: usize,
-    active_attachments: &[crate::bridge_extras::InlineAttachment],
-) -> usize {
-    let mut total = system_bytes.saturating_add(estimate_attachments_bytes(active_attachments));
-    for turn in turns {
-        total = total.saturating_add(turn.user.len());
-        for att in &turn.attachments {
-            total = total.saturating_add(att.len().saturating_add(16));
-        }
-        for step in &turn.steps {
-            for block in &step.assistant {
-                match block {
-                    ContentBlock::Thinking {
-                        thinking,
-                        signature,
-                    } => {
-                        total = total.saturating_add(thinking.len());
-                        if let Some(sig) = signature {
-                            total = total.saturating_add(sig.len());
-                        }
-                    }
-                    ContentBlock::Text { text } => {
-                        total = total.saturating_add(text.len());
-                    }
-                    ContentBlock::ToolUse { id, name, input } => {
-                        total = total
-                            .saturating_add(id.len())
-                            .saturating_add(name.len())
-                            .saturating_add(input.to_string().len());
-                    }
-                }
-            }
-            for r in &step.tool_results {
-                total = total
-                    .saturating_add(r.tool_use_id.len())
-                    .saturating_add(r.content.len());
-            }
-        }
-    }
-    total
-}
-
-// Summarize a completed turn as one line, or each step of the active turn individually.
-fn append_folded_steps(summary: &mut String, steps: &[Step], turn: Option<usize>) {
-    use std::fmt::Write;
-    let mut tools = Vec::new();
-    let mut last_text = "";
-    for block in steps.iter().flat_map(|s| &s.assistant) {
-        match block {
-            ContentBlock::Text { text } => {
-                let text = text.trim();
-                if !text.is_empty() {
-                    last_text = text;
-                }
-            }
-            ContentBlock::ToolUse { name, .. } => remember_tool_name(&mut tools, name),
-            ContentBlock::Thinking { .. } => {}
-        }
-    }
-    if tools.is_empty() && last_text.is_empty() {
-        return;
-    }
-    if !summary.is_empty() {
-        summary.push('\n');
-    }
-    if let Some(number) = turn {
-        let _ = write!(summary, "- Turn {number} assistant: ");
-    } else {
-        summary.push_str("- Step: ");
-    }
-    if !tools.is_empty() {
-        let _ = write!(summary, "[tools: {}]", tools.join(", "));
-        if turn.is_none() {
-            let errors = steps
-                .iter()
-                .flat_map(|s| &s.tool_results)
-                .filter(|r| r.is_error)
-                .count();
-            if errors > 0 {
-                let _ = write!(summary, " ({errors} error)");
-            }
-        }
-        if turn.is_some() || !last_text.is_empty() {
-            summary.push(' ');
-        }
-    }
-    summary.push_str(utf8_prefix(
-        last_text,
-        if turn.is_some() { 300 } else { 240 },
-    ));
-    for step in steps {
-        for result in step.tool_results.iter().filter(|r| !r.is_error) {
-            progress::observation(summary, &result.content);
-        }
-    }
-}
-
-fn latest_plan<'a>(steps: impl DoubleEndedIterator<Item = &'a Step>) -> Option<Value> {
-    steps
-        .flat_map(|s| &s.assistant)
-        .rev()
-        .find_map(|block| match block {
-            ContentBlock::ToolUse { name, input, .. } => {
-                crate::bot_workbench::reported_plan(name, input)
-            }
-            _ => None,
-        })
-}
-
-fn summarize_folded_turns(folded: &[Turn]) -> Turn {
-    use std::fmt::Write;
-    let (prev_user, prev_assistant, turns) = match folded {
-        [prev, rest @ ..] if is_summary_turn(prev) => {
-            let assistant = match prev.steps.first().and_then(|s| s.assistant.first()) {
-                Some(ContentBlock::Text { text }) => Some(text.as_str()),
-                _ => None,
-            };
-            (Some(prev.user.as_str()), assistant, rest)
-        }
-        _ => (None, None, folded),
-    };
-    let (mut user, mut assistant) = start_conversation_summary(prev_user, prev_assistant);
-    for (idx, turn) in turns.iter().enumerate() {
-        let number = idx + 1;
-        if !is_steps_continue_turn(turn) {
-            let snippet = crate::bridge_extras::compact_tool_output(turn.user.trim(), 1024);
-            if !snippet.is_empty() {
-                let _ = write!(user, "\n- Turn {number} user: {snippet}");
-            }
-        }
-        append_folded_steps(&mut assistant, &turn.steps, Some(number));
-    }
-    progress::pin_plan(
-        &mut assistant,
-        latest_plan(turns.iter().flat_map(|turn| &turn.steps)),
-    );
-    let (user, text) = finish_conversation_summary(user, assistant);
-    Turn {
-        user,
-        attachments: Vec::new(),
-        steps: vec![Step {
-            assistant: vec![ContentBlock::Text { text }],
-            tool_results: Vec::new(),
-        }],
-    }
-}
-
-fn summarize_folded_steps(steps: &[Step], existing_summary: Option<&str>) -> String {
-    let mut summary = start_summary(COMPACT_STEP_SUMMARY_PREFIX, existing_summary);
-    for step in steps {
-        append_folded_steps(&mut summary, std::slice::from_ref(step), None);
-    }
-    progress::pin_plan(&mut summary, latest_plan(steps.iter()));
-    finish_summary(
-        summary,
-        COMPACT_STEP_SUMMARY_PREFIX,
-        COMPACT_SUMMARY_MAX_BYTES / 2,
-    )
-}
-
-/// Automatic in-loop context window compaction for Anthropic/OpenAI turns.
-/// Returns `true` if any compaction occurred.
-fn compact_turns_for_budget(
-    turns: &mut Vec<Turn>,
-    system_bytes: usize,
-    active_attachments: &[crate::bridge_extras::InlineAttachment],
-    budget_tokens: u64,
-) -> bool {
-    compact_turns_inner(
-        turns,
-        system_bytes,
-        active_attachments,
-        budget_tokens,
-        false,
-    )
-}
-
-/// Aggressive single-shot compaction triggered reactively on HTTP 400 context-length errors.
-fn compact_turns_emergency(
-    turns: &mut Vec<Turn>,
-    system_bytes: usize,
-    active_attachments: &[crate::bridge_extras::InlineAttachment],
-) -> bool {
-    compact_turns_inner(turns, system_bytes, active_attachments, 0, true)
-}
-
-fn compact_turns_inner(
-    turns: &mut Vec<Turn>,
-    system_bytes: usize,
-    active_attachments: &[crate::bridge_extras::InlineAttachment],
-    budget_tokens: u64,
-    emergency: bool,
-) -> bool {
-    if turns.is_empty()
-        || !bridge_shared::should_start_compaction(
-            estimate_turns_bytes(turns, system_bytes, active_attachments),
-            budget_tokens,
-            emergency,
-        )
-    {
-        return false;
-    }
-
-    let mut compacted = crate::memory::compact_notes(
-        turns
-            .iter_mut()
-            .rev()
-            .filter(|turn| !is_steps_continue_turn(turn))
-            .map(|turn| &mut turn.user),
-    );
-    let turn_count = turns.len();
-    let keep_recent_steps = if emergency { 1 } else { 2 };
-
-    // Pass 1: Compact older tool results (> 600B), oversized older ToolUse.input payloads (> 1 KiB),
-    // and drop old Thinking blocks in older turns/steps while preserving the latest `keep_recent_steps`
-    // of the active turn verbatim and keeping every `tool_use_id` and `is_error` intact.
-    for (t_idx, turn) in turns.iter_mut().enumerate() {
-        let is_current = t_idx + 1 == turn_count;
-        let compact_step_limit = if is_current {
-            turn.steps.len().saturating_sub(keep_recent_steps)
-        } else {
-            turn.steps.len()
-        };
-        for step in &mut turn.steps[..compact_step_limit] {
-            for r in &mut step.tool_results {
-                if !r.content.starts_with("[compacted earlier tool result (")
-                    && r.content.len() > COMPACT_TOOL_RESULT_THRESHOLD_BYTES
-                {
-                    let orig_len = r.content.len();
-                    let excerpt = progress::excerpt(&r.content);
-                    r.content = format!(
-                        "[compacted earlier tool result ({orig_len} bytes): {excerpt} ...]"
-                    );
-                    compacted = true;
-                }
-            }
-            for block in &mut step.assistant {
-                if let ContentBlock::ToolUse { name, input, .. } = block {
-                    if input.get("_compacted").and_then(Value::as_bool) != Some(true) {
-                        let serialized = input.to_string();
-                        if serialized.len() > COMPACT_TOOL_INPUT_THRESHOLD_BYTES {
-                            if let Some(plan) = crate::bot_workbench::reported_plan(name, input) {
-                                let field = if input["todos"].is_array() {
-                                    "todos"
-                                } else {
-                                    "steps"
-                                };
-                                let short = json!({(field):plan["steps"]});
-                                if *input != short {
-                                    *input = short;
-                                    compacted = true;
-                                }
-                                continue;
-                            }
-                            let excerpt =
-                                utf8_prefix(&serialized, COMPACT_TOOL_RESULT_EXCERPT_BYTES);
-                            let mut obj = serde_json::Map::new();
-                            obj.insert("_compacted".into(), json!(true));
-                            obj.insert("original_bytes".into(), json!(serialized.len()));
-                            if let Some(path) = input.get("path").and_then(Value::as_str) {
-                                obj.insert("path".into(), json!(utf8_prefix(path, 200)));
-                            }
-                            obj.insert("excerpt".into(), json!(excerpt));
-                            *input = Value::Object(obj);
-                            compacted = true;
-                        }
-                    }
-                }
-            }
-            let has_non_thinking = step
-                .assistant
-                .iter()
-                .any(|b| !matches!(b, ContentBlock::Thinking { .. }));
-            if has_non_thinking {
-                let before = step.assistant.len();
-                step.assistant
-                    .retain(|b| !matches!(b, ContentBlock::Thinking { .. }));
-                if step.assistant.len() < before {
-                    compacted = true;
-                }
-            }
-        }
-    }
-
-    // Pass 2: If still > 80% of budget (or in emergency recovery):
-    // Step 2A: Fold oldest completed turns into a bounded structured summary turn (<= 12 KiB),
-    // NEVER re-folding an already-compacted summary turn unless at least one real turn is absorbed.
-    // Step 2B: If still over budget, fold older middle tool steps inside the active turn while
-    // keeping its original user prompt and latest tool steps (with 1-to-1 tool_use/tool_result
-    // pairing) completely intact.
-    let over_pass2 = |ts: &[Turn]| -> bool {
-        bridge_shared::exceeds_pass2_budget(
-            estimate_turns_bytes(ts, system_bytes, active_attachments),
-            budget_tokens,
-            emergency,
-        )
-    };
-
-    if !over_pass2(turns) {
-        return compacted;
-    }
-    let keep_turns = if emergency && !turns.last().is_some_and(is_steps_continue_turn) {
-        1
-    } else {
-        2
-    };
-    let fold_end = turns.len().saturating_sub(keep_turns);
-    if fold_end > 1 || (fold_end == 1 && !is_summary_turn(&turns[0])) {
-        let summary_turn = summarize_folded_turns(&turns[..fold_end]);
-        if fold_end > 1
-            || estimate_turns_bytes(std::slice::from_ref(&summary_turn), 0, &[])
-                < estimate_turns_bytes(&turns[..1], 0, &[])
-        {
-            turns.splice(0..fold_end, std::iter::once(summary_turn));
-            compacted = true;
-            if !over_pass2(turns) {
-                return true;
-            }
-        }
-    }
-
-    let previous = match turns.as_slice() {
-        [.., head, tail] if is_steps_continue_turn(tail) => {
-            head.steps.first().and_then(step_summary_text)
-        }
-        _ => None,
-    };
-    let active = turns.len() - 1;
-    let steps = &turns[active].steps;
-    let minimum = if emergency || previous.is_some() {
-        keep_recent_steps + 1
-    } else {
-        5
-    };
-    if steps.len() < minimum {
-        return compacted;
-    }
-    let fold_count = steps.len() - keep_recent_steps;
-    let text = summarize_folded_steps(&steps[..fold_count], previous);
-    let summary = Step {
-        assistant: vec![ContentBlock::Text { text }],
-        tool_results: Vec::new(),
-    };
-    if previous.is_some() {
-        turns[active - 1].steps[0] = summary;
-        turns[active].steps.drain(..fold_count);
-    } else {
-        let remaining = turns[active].steps.split_off(fold_count);
-        turns[active].steps = vec![summary];
-        turns.push(Turn {
-            user: COMPACT_STEPS_CONTINUE.to_owned(),
-            attachments: Vec::new(),
-            steps: remaining,
-        });
-    }
-    true
 }
 
 fn anthropic_thinking_budget(effort: &str) -> u64 {
@@ -1741,17 +1157,6 @@ fn build_openai_messages(
     (messages, had_pdf)
 }
 
-async fn emit_json<W: AsyncWrite + Unpin>(out: &mut W, value: &Value) -> Result<(), String> {
-    let mut bytes = value.to_string().into_bytes();
-    bytes.push(b'\n');
-    out.write_all(&bytes)
-        .await
-        .map_err(|e| format!("Failed to write output: {e}"))?;
-    out.flush()
-        .await
-        .map_err(|e| format!("Failed to flush output: {e}"))
-}
-
 enum AnthropicBlockAcc {
     Text(String),
     Thinking {
@@ -1766,49 +1171,7 @@ enum AnthropicBlockAcc {
     },
 }
 
-#[derive(Default)]
-struct StepOutcome {
-    blocks: Vec<ContentBlock>,
-    usage: UsageTotals,
-    malformed_tools: BTreeMap<String, String>,
-}
-
-impl StepOutcome {
-    fn tool(&mut self, id: String, name: String, raw: &str, initial: Option<Value>) {
-        let parsed = if raw.trim().is_empty() {
-            Ok(initial.unwrap_or_else(|| json!({})))
-        } else {
-            serde_json::from_str::<Value>(raw)
-        };
-        let input = match parsed {
-            Ok(value) if value.is_object() => value,
-            other => {
-                let reason = match other {
-                    Ok(_) => format!("Invalid tool arguments for '{name}': expected a JSON object"),
-                    Err(err) => format!("Invalid JSON arguments for tool '{name}': {err}"),
-                };
-                self.malformed_tools.insert(id.clone(), reason);
-                json!({})
-            }
-        };
-        self.blocks.push(ContentBlock::ToolUse { id, name, input });
-    }
-
-    // Reject ambiguous tool results before publishing or executing any call in a batch.
-    fn checked(self) -> Result<Self, CallError> {
-        if self.blocks.len() > 1 {
-            let mut ids = HashSet::new();
-            for block in &self.blocks {
-                if let ContentBlock::ToolUse { id, .. } = block {
-                    if !ids.insert(id) {
-                        return Err(CallError::Other("API Error: duplicate tool call ID".into()));
-                    }
-                }
-            }
-        }
-        Ok(self)
-    }
-}
+type ApiStepOutcome = StepOutcome<UsageTotals>;
 
 #[derive(Clone, Copy, Debug)]
 struct AnthropicCompat {
@@ -1847,8 +1210,7 @@ impl Default for OpenAiCompat {
 
 #[derive(Default)]
 struct OpenAiStream {
-    next_index: usize,
-    open: Option<(usize, &'static str)>,
+    emitter: StreamBlockEmitter,
     reasoning: String,
     text: String,
     refusal: String,
@@ -1877,9 +1239,9 @@ impl OpenAiStream {
             .unwrap_or(0);
     }
 
-    async fn emit_delta<W: AsyncWrite + Unpin>(
+    async fn emit_delta(
         &mut self,
-        out: &mut W,
+        out: &mut dyn EventSink,
         kind: &'static str,
         piece: &str,
     ) -> Result<(), String> {
@@ -1888,62 +1250,19 @@ impl OpenAiStream {
         } else {
             self.text.push_str(piece);
         }
-        let index = match self.open {
-            Some((idx, current)) if current == kind => idx,
-            _ => {
-                self.close(out).await?;
-                let idx = self.next_index;
-                self.next_index += 1;
-                let content_block = if kind == "thinking" {
-                    json!({"type": "thinking", "thinking": ""})
-                } else {
-                    json!({"type": "text", "text": ""})
-                };
-                emit_json(
-                    out,
-                    &json!({
-                        "type": "stream_event",
-                        "event": {
-                            "type": "content_block_start",
-                            "index": idx,
-                            "content_block": content_block
-                        }
-                    }),
-                )
-                .await?;
-                self.open = Some((idx, kind));
-                idx
-            }
-        };
-        let delta = if kind == "thinking" {
-            json!({"type": "thinking_delta", "thinking": piece})
-        } else {
-            json!({"type": "text_delta", "text": piece})
-        };
-        emit_json(
-            out,
-            &json!({
-                "type": "stream_event",
-                "event": {
-                    "type": "content_block_delta",
-                    "index": index,
-                    "delta": delta
-                }
-            }),
-        )
-        .await
+        let mut events = Vec::with_capacity(3);
+        self.emitter.push_delta(kind, piece, false, &mut events);
+        for ev in &events {
+            out.emit(ev).await?;
+        }
+        Ok(())
     }
 
-    async fn close<W: AsyncWrite + Unpin>(&mut self, out: &mut W) -> Result<(), String> {
-        if let Some((idx, _)) = self.open.take() {
-            emit_json(
-                out,
-                &json!({
-                    "type": "stream_event",
-                    "event": {"type": "content_block_stop", "index": idx}
-                }),
-            )
-            .await?;
+    async fn close(&mut self, out: &mut dyn EventSink) -> Result<(), String> {
+        let mut events = Vec::with_capacity(1);
+        self.emitter.push_close(&mut events);
+        for ev in &events {
+            out.emit(ev).await?;
         }
         Ok(())
     }
@@ -2127,32 +1446,6 @@ fn choose_anthropic_400_fallback(
     false
 }
 
-enum CallError {
-    Interrupted(String),
-    ContextLength(String),
-    Other(String),
-}
-
-impl CallError {
-    fn into_message(self) -> String {
-        match self {
-            Self::ContextLength(msg) | Self::Interrupted(msg) | Self::Other(msg) => msg,
-        }
-    }
-}
-
-impl From<String> for CallError {
-    fn from(msg: String) -> Self {
-        Self::Other(msg)
-    }
-}
-
-impl From<&str> for CallError {
-    fn from(msg: &str) -> Self {
-        Self::Other(msg.to_owned())
-    }
-}
-
 // The provider decides which optional feature can be dropped from the next request.
 // Context-length failures go straight to history compaction without changing those options.
 async fn send_sse<Compat, Meta>(
@@ -2210,7 +1503,7 @@ async fn send_sse<Compat, Meta>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn call_anthropic<W: AsyncWrite + Unpin>(
+async fn call_anthropic(
     client: &reqwest::Client,
     config: &Config,
     api_key: &str,
@@ -2220,8 +1513,8 @@ async fn call_anthropic<W: AsyncWrite + Unpin>(
     tools: &[Value],
     compat: &mut AnthropicCompat,
     call: &mut ModelCall,
-    out: &mut W,
-) -> Result<StepOutcome, CallError> {
+    out: &mut dyn EventSink,
+) -> Result<ApiStepOutcome, CallError> {
     let url = anthropic_messages_url(&config.base_url);
 
     let mut response = send_sse(
@@ -2258,7 +1551,9 @@ async fn call_anthropic<W: AsyncWrite + Unpin>(
     let mut saw_any_event = false;
 
     loop {
-        let (events, done_stream) = decoder.read_batch(&mut response).await?;
+        let (events, done_stream) = decoder
+            .read_batch(&mut response, STREAM_CHUNK_TIMEOUT)
+            .await?;
 
         for ev in events {
             let trimmed = ev.data.trim();
@@ -2296,17 +1591,14 @@ async fn call_anthropic<W: AsyncWrite + Unpin>(
                         Some("text") => {
                             let initial = cb["text"].as_str().unwrap_or_default().to_owned();
                             blocks.insert(index, AnthropicBlockAcc::Text(initial.clone()));
-                            emit_json(
-                                out,
-                                &json!({
-                                    "type": "stream_event",
-                                    "event": {
-                                        "type": "content_block_start",
-                                        "index": index,
-                                        "content_block": {"type": "text", "text": initial}
-                                    }
-                                }),
-                            )
+                            out.emit(&json!({
+                                "type": "stream_event",
+                                "event": {
+                                    "type": "content_block_start",
+                                    "index": index,
+                                    "content_block": {"type": "text", "text": initial}
+                                }
+                            }))
                             .await?;
                         }
                         Some("thinking") => {
@@ -2319,17 +1611,14 @@ async fn call_anthropic<W: AsyncWrite + Unpin>(
                                     signature: sig,
                                 },
                             );
-                            emit_json(
-                                out,
-                                &json!({
-                                    "type": "stream_event",
-                                    "event": {
-                                        "type": "content_block_start",
-                                        "index": index,
-                                        "content_block": {"type": "thinking", "thinking": initial}
-                                    }
-                                }),
-                            )
+                            out.emit(&json!({
+                                "type": "stream_event",
+                                "event": {
+                                    "type": "content_block_start",
+                                    "index": index,
+                                    "content_block": {"type": "thinking", "thinking": initial}
+                                }
+                            }))
                             .await?;
                         }
                         Some("tool_use") => {
@@ -2369,17 +1658,14 @@ async fn call_anthropic<W: AsyncWrite + Unpin>(
                                 } else {
                                     blocks.insert(index, AnthropicBlockAcc::Text(piece.to_owned()));
                                 }
-                                emit_json(
-                                    out,
-                                    &json!({
-                                        "type": "stream_event",
-                                        "event": {
-                                            "type": "content_block_delta",
-                                            "index": index,
-                                            "delta": {"type": "text_delta", "text": piece}
-                                        }
-                                    }),
-                                )
+                                out.emit(&json!({
+                                    "type": "stream_event",
+                                    "event": {
+                                        "type": "content_block_delta",
+                                        "index": index,
+                                        "delta": {"type": "text_delta", "text": piece}
+                                    }
+                                }))
                                 .await?;
                             }
                         }
@@ -2398,17 +1684,14 @@ async fn call_anthropic<W: AsyncWrite + Unpin>(
                                         },
                                     );
                                 }
-                                emit_json(
-                                    out,
-                                    &json!({
-                                        "type": "stream_event",
-                                        "event": {
-                                            "type": "content_block_delta",
-                                            "index": index,
-                                            "delta": {"type": "thinking_delta", "thinking": piece}
-                                        }
-                                    }),
-                                )
+                                out.emit(&json!({
+                                    "type": "stream_event",
+                                    "event": {
+                                        "type": "content_block_delta",
+                                        "index": index,
+                                        "delta": {"type": "thinking_delta", "thinking": piece}
+                                    }
+                                }))
                                 .await?;
                             }
                         }
@@ -2439,13 +1722,10 @@ async fn call_anthropic<W: AsyncWrite + Unpin>(
                         blocks.get(&index),
                         Some(AnthropicBlockAcc::Text(_) | AnthropicBlockAcc::Thinking { .. })
                     ) {
-                        emit_json(
-                            out,
-                            &json!({
-                                "type": "stream_event",
-                                "event": {"type": "content_block_stop", "index": index}
-                            }),
-                        )
+                        out.emit(&json!({
+                            "type": "stream_event",
+                            "event": {"type": "content_block_stop", "index": index}
+                        }))
                         .await?;
                     }
                 }
@@ -2504,7 +1784,7 @@ async fn call_anthropic<W: AsyncWrite + Unpin>(
         )));
     }
 
-    let mut outcome = StepOutcome {
+    let mut outcome = ApiStepOutcome {
         usage,
         ..Default::default()
     };
@@ -2545,7 +1825,7 @@ struct OpenAiToolCallAcc {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn call_openai<W: AsyncWrite + Unpin>(
+async fn call_openai(
     client: &reqwest::Client,
     config: &Config,
     api_key: &str,
@@ -2555,8 +1835,8 @@ async fn call_openai<W: AsyncWrite + Unpin>(
     tools: &[Value],
     compat: &mut OpenAiCompat,
     call: &mut ModelCall,
-    out: &mut W,
-) -> Result<StepOutcome, CallError> {
+    out: &mut dyn EventSink,
+) -> Result<ApiStepOutcome, CallError> {
     let responses = config.protocol == Protocol::Responses;
     let url = if responses {
         format!("{}/responses", openai_base_url(&config.base_url))
@@ -2642,7 +1922,9 @@ async fn call_openai<W: AsyncWrite + Unpin>(
     let mut done_marker = false;
 
     loop {
-        let (events, done_stream) = decoder.read_batch(&mut response).await?;
+        let (events, done_stream) = decoder
+            .read_batch(&mut response, STREAM_CHUNK_TIMEOUT)
+            .await?;
 
         for ev in events {
             let trimmed = ev.data.trim();
@@ -2761,7 +2043,7 @@ async fn call_openai<W: AsyncWrite + Unpin>(
         )));
     }
 
-    let mut outcome = StepOutcome {
+    let mut outcome = ApiStepOutcome {
         usage,
         ..Default::default()
     };
@@ -2785,47 +2067,274 @@ async fn call_openai<W: AsyncWrite + Unpin>(
     outcome.checked()
 }
 
-fn assistant_event_blocks(blocks: &[ContentBlock]) -> Vec<Value> {
-    blocks
-        .iter()
-        .map(|b| match b {
-            ContentBlock::Thinking {
-                thinking,
-                signature,
-            } => {
-                let mut obj = json!({"type": "thinking", "thinking": thinking});
-                if let Some(sig) = signature {
-                    obj["signature"] = json!(sig);
-                }
-                obj
-            }
-            ContentBlock::Text { text } => json!({"type": "text", "text": text}),
-            ContentBlock::ToolUse { id, name, input } => json!({
-                "type": "tool_use",
-                "id": id,
-                "name": name,
-                "input": input,
-            }),
-        })
-        .collect()
+struct ApiAdapter<'a> {
+    config: &'a Config,
+    workspace: &'a Path,
+    api_key: &'a str,
+    client: &'a reqwest::Client,
+    tool_ctx: ToolContext,
+    system: String,
+    tools: Vec<Value>,
+    prefix_bytes: usize,
+    active_attachments: Vec<crate::bridge_extras::InlineAttachment>,
+    turns: Vec<Turn>,
+    anthropic_compat: AnthropicCompat,
+    openai_compat: OpenAiCompat,
 }
 
-fn load_session(dir: Option<&Path>, id: &str) -> Result<Vec<Turn>, String> {
-    use crate::bridge_extras::NO_HISTORY;
-    let saved: SessionFile = crate::bridge_extras::read_session(dir.ok_or(NO_HISTORY)?, id)?;
-    if saved.version != 1
-        || saved.turns.is_empty()
-        || saved.turns.iter().any(|t| t.steps.is_empty())
-    {
-        return Err(NO_HISTORY.into());
+impl ProviderAdapter for ApiAdapter<'_> {
+    type Usage = UsageTotals;
+    type HistoryStep = Vec<ContentBlock>;
+    type ToolRecord = ToolResultBlock;
+    type BatchReadOutput = (String, bool);
+
+    fn compact_for_budget(&mut self, budget_tokens: u64) {
+        bridge_shared::compact_turns_for_budget(
+            &mut self.turns,
+            self.prefix_bytes,
+            &self.active_attachments,
+            budget_tokens,
+        );
     }
-    Ok(saved.turns)
-}
 
-fn save_session(dir: Option<&Path>, id: &str, turns: &[Turn]) -> Result<(), String> {
-    let Some(dir) = dir else { return Ok(()) };
-    let turns = &turns[turns.len().saturating_sub(MAX_SAVED_TURNS)..];
-    crate::bridge_extras::persist_session(dir, id, &SessionFile { version: 1, turns })
+    fn compact_emergency(&mut self) -> bool {
+        compact_turns_emergency(&mut self.turns, self.prefix_bytes, &self.active_attachments)
+    }
+
+    fn call_model<'b>(
+        &'b mut self,
+        _iteration: usize,
+        hint: Option<&'static str>,
+        _suppress_stream: bool,
+        model_call: &'b mut ModelCall,
+        sink: &'b mut dyn EventSink,
+    ) -> bridge_shared::ModelStepFuture<'b, Self::Usage, Self::HistoryStep> {
+        Box::pin(async move {
+            let reminder = hint.map(|h| format!("{}\n{h}", self.system));
+            let instructions = reminder.as_deref().unwrap_or(&self.system);
+            let outcome = match self.config.protocol {
+                Protocol::Anthropic => {
+                    call_anthropic(
+                        self.client,
+                        self.config,
+                        self.api_key,
+                        instructions,
+                        &self.turns,
+                        &self.active_attachments,
+                        &self.tools,
+                        &mut self.anthropic_compat,
+                        model_call,
+                        sink,
+                    )
+                    .await?
+                }
+                Protocol::OpenAi | Protocol::Responses => {
+                    call_openai(
+                        self.client,
+                        self.config,
+                        self.api_key,
+                        instructions,
+                        &self.turns,
+                        &self.active_attachments,
+                        &self.tools,
+                        &mut self.openai_compat,
+                        model_call,
+                        sink,
+                    )
+                    .await?
+                }
+            };
+            let step_text: String = outcome
+                .blocks
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let assistant_message = (!outcome.blocks.is_empty()).then(|| {
+                json!({
+                    "content": assistant_event_blocks(&outcome.blocks),
+                })
+            });
+            let mut malformed = outcome.malformed_tools;
+            let tool_calls = outcome
+                .blocks
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::ToolUse { id, name, input } => Some(AdapterToolCall {
+                        id: id.clone(),
+                        name: name.clone(),
+                        input: input.clone(),
+                        malformed_error: malformed.remove(id),
+                    }),
+                    _ => None,
+                })
+                .collect();
+            let step_usage = (outcome.usage != UsageTotals::default()).then_some(outcome.usage);
+            Ok(AdapterStep {
+                step_usage,
+                stream_error: None,
+                step_text,
+                assistant_message,
+                history_step: outcome.blocks,
+                tool_calls,
+            })
+        })
+    }
+
+    fn format_call_error(&self, raw_err: &str) -> String {
+        truncate_utf8(&scrub_text(raw_err, self.api_key), MAX_ERROR_MSG_BYTES)
+    }
+
+    fn check_final_turn(
+        &self,
+        step: &AdapterStep<Self::Usage, Self::HistoryStep>,
+        _final_text: &str,
+    ) -> Result<(), (String, bool)> {
+        if step.history_step.is_empty() {
+            Err((
+                "API Error: upstream returned an empty response".into(),
+                true,
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn record_final_step(&mut self, history_step: Self::HistoryStep) {
+        if let Some(current) = self.turns.last_mut() {
+            current.steps.push(Step {
+                assistant: history_step,
+                tool_results: Vec::new(),
+            });
+        }
+    }
+
+    fn can_batch_builtin_read(&self, call: &AdapterToolCall) -> Option<String> {
+        (!self.config.no_builtin_tools
+            && call.malformed_error.is_none()
+            && self.tool_ctx.resolve_mcp_name(&call.name).is_none())
+        .then(|| call.name.clone())
+    }
+
+    fn run_batch_builtin_read<'b>(
+        &'b self,
+        name: String,
+        input: Value,
+    ) -> LocalBoxFuture<'b, Self::BatchReadOutput> {
+        Box::pin(async move { self.tool_ctx.execute(&name, &input).await })
+    }
+
+    fn finish_batch_read(
+        &self,
+        call: &AdapterToolCall,
+        (content, is_error): Self::BatchReadOutput,
+    ) -> AdapterToolReply<Self::ToolRecord> {
+        AdapterToolReply::from_text(&call.id, content, is_error)
+    }
+
+    fn is_builtin_subagent(&self, name: &str) -> bool {
+        name == "spawn_subagent" && self.tool_ctx.resolve_mcp_name(name).is_none()
+    }
+
+    fn format_malformed_or_quota_error(
+        &self,
+        call: &AdapterToolCall,
+        err: String,
+        _is_subagent: bool,
+    ) -> AdapterToolReply<Self::ToolRecord> {
+        AdapterToolReply::from_text(&call.id, self.tool_ctx.scrub(&err), true)
+    }
+
+    fn run_subagents<'b>(
+        &'b mut self,
+        call: &'b AdapterToolCall,
+        tasks: Vec<crate::bridge_extras::SubagentTask>,
+    ) -> LocalBoxFuture<'b, (AdapterToolReply<Self::ToolRecord>, Self::Usage)> {
+        Box::pin(async move {
+            let (content, is_error, sub_usage) = run_spawn_subagent(
+                self.config,
+                self.workspace,
+                self.api_key,
+                self.client,
+                &self.tool_ctx,
+                tasks,
+            )
+            .await;
+            (
+                AdapterToolReply::from_text(&call.id, content, is_error),
+                sub_usage,
+            )
+        })
+    }
+
+    fn execute_tool<'b>(
+        &'b self,
+        call: &'b AdapterToolCall,
+    ) -> LocalBoxFuture<'b, AdapterToolReply<Self::ToolRecord>> {
+        Box::pin(async move {
+            let (content, is_error) = self.tool_ctx.execute(&call.name, &call.input).await;
+            AdapterToolReply::from_text(&call.id, content, is_error)
+        })
+    }
+
+    fn is_builtin_for_progress(&self, name: &str) -> bool {
+        self.tool_ctx.resolve_mcp_name(name).is_none()
+    }
+
+    fn record_tool_step(
+        &mut self,
+        history_step: Self::HistoryStep,
+        records: Vec<Self::ToolRecord>,
+    ) {
+        if let Some(current) = self.turns.last_mut() {
+            current.steps.push(Step {
+                assistant: history_step,
+                tool_results: records,
+            });
+        }
+    }
+
+    fn user_tool_results_message(&self, result_blocks: Vec<Value>) -> Value {
+        json!({ "content": result_blocks })
+    }
+
+    fn save_session_opt(&self, session_id: &str) -> Option<Result<(), String>> {
+        self.config
+            .sessions_dir
+            .as_deref()
+            .map(|dir| save_turn_session(Some(dir), session_id, &self.turns, MAX_SAVED_TURNS))
+    }
+
+    fn try_follow_up<'b>(
+        &'b mut self,
+        session_id: &'b str,
+    ) -> LocalBoxFuture<'b, Result<bool, String>> {
+        let sessions_dir = self.config.sessions_dir.as_deref();
+        Box::pin(async move {
+            progress::follow_up(
+                self.tool_ctx.proxy.as_ref(),
+                &mut self.turns,
+                |user| Turn {
+                    user,
+                    attachments: Vec::new(),
+                    steps: Vec::new(),
+                },
+                |history| save_turn_session(sessions_dir, session_id, history, MAX_SAVED_TURNS),
+            )
+            .await
+        })
+    }
+
+    fn scrub_final_text(&self, text: &str) -> String {
+        text.to_owned()
+    }
+
+    fn max_turns_error(&self, max_iterations: usize, _scrubbed_final: &str) -> (String, String) {
+        let msg = format!("Reached maximum tool loop limit ({max_iterations} iterations)");
+        (msg.clone(), msg)
+    }
 }
 
 async fn run_spawn_subagent(
@@ -2856,7 +2365,7 @@ async fn run_spawn_subagent(
             let sub_cfg = sub_config.clone();
             let ws = workspace.to_path_buf();
             async move {
-                let mut sink = tokio::io::sink();
+                let mut noop = NoopEventSink;
                 execute_run_inner(
                     &sub_cfg,
                     &ws,
@@ -2864,7 +2373,7 @@ async fn run_spawn_subagent(
                     api_key,
                     None,
                     client,
-                    &mut sink,
+                    &mut noop,
                     1,
                     crate::bridge_extras::SUBAGENT_MAX_ITERATIONS,
                     false,
@@ -2873,13 +2382,13 @@ async fn run_spawn_subagent(
                 .await
             }
         },
-        |total: &mut UsageTotals, sub| total.add(sub),
+        |total: &mut UsageTotals, sub| total.add_from(&sub),
         |text| tool_ctx.scrub(text),
     )
     .await
 }
 
-async fn execute_run<W: AsyncWrite + Unpin + Send>(
+async fn execute_run<W: AsyncWrite + Unpin>(
     config: &Config,
     workspace: &Path,
     prompt: &str,
@@ -2888,6 +2397,7 @@ async fn execute_run<W: AsyncWrite + Unpin + Send>(
     client: &reqwest::Client,
     out: &mut W,
 ) -> Result<(), String> {
+    let mut sink = AsyncWriterSink(out);
     execute_run_inner(
         config,
         workspace,
@@ -2895,7 +2405,7 @@ async fn execute_run<W: AsyncWrite + Unpin + Send>(
         api_key,
         lease_config,
         client,
-        out,
+        &mut sink,
         0,
         MAX_ITERATIONS,
         true,
@@ -2906,28 +2416,28 @@ async fn execute_run<W: AsyncWrite + Unpin + Send>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
+fn execute_run_inner<'a>(
     config: &'a Config,
     workspace: &'a Path,
     prompt: &'a str,
     api_key: &'a str,
     lease_config: Option<ProxyConfig>,
     client: &'a reqwest::Client,
-    out: &'a mut W,
+    sink: &'a mut dyn EventSink,
     subagent_depth: u8,
     max_iterations: usize,
     persist_session: bool,
-    usage_acc: Option<std::sync::Arc<std::sync::Mutex<UsageTotals>>>,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + 'a>> {
+    usage_acc: Option<Arc<Mutex<UsageTotals>>>,
+) -> LocalBoxFuture<'a, Result<String, String>> {
     Box::pin(async move {
         validate_credential_policy(&config.base_url, api_key)?;
         validate_loopback_target(&config.base_url, &config.blocked_loopback_ports)?;
-        let mut session_id = config
+        let session_id = config
             .resume
             .clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let mut turns = if persist_session && config.resume.is_some() {
-            load_session(config.sessions_dir.as_deref(), &session_id)?
+            load_turn_session(config.sessions_dir.as_deref(), &session_id)?
         } else {
             Vec::new()
         };
@@ -2938,32 +2448,12 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
             config.offline_commands,
             config.no_builtin_tools,
             api_key.to_owned(),
-            if subagent_depth == 0 {
-                lease_config
-            } else {
-                None
-            },
-            if subagent_depth == 0 {
-                config.lease.as_deref()
-            } else {
-                None
-            },
+            lease_config,
+            config.lease.as_deref(),
             subagent_depth,
         )
         .await;
-        emit_json(
-            out,
-            &json!({
-                "type": "system",
-                "subtype": "init",
-                "api_bridge": true,
-                "session_id": session_id,
-                "model": config.model,
-                "step_follow_up": persist_session && config.sessions_dir.is_some() && tool_ctx.can_follow_up,
-            }),
-        )
-        .await?;
-
+        let can_follow_up = config.sessions_dir.is_some() && tool_ctx.can_follow_up;
         let system = system_prompt(
             config.access,
             config.offline_commands,
@@ -2979,7 +2469,6 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
         let prefix_bytes = system
             .len()
             .saturating_add(crate::bridge_extras::json_entries_bytes(&tools));
-
         let (user, attachments, active_attachments) = if config.no_builtin_tools {
             (prompt.to_owned(), Vec::new(), Vec::new())
         } else {
@@ -2991,434 +2480,52 @@ fn execute_run_inner<'a, W: AsyncWrite + Unpin + Send + 'a>(
             steps: Vec::new(),
         });
 
-        let mut total_usage = UsageTotals::default();
-        let mut final_text = String::new();
-        let mut anthropic_compat = AnthropicCompat::default();
-        let mut openai_compat = OpenAiCompat::default();
-        let context_budget = crate::bridge_extras::model_context_budget_tokens(&config.model);
-        let mut subagent_calls_total: usize = 0;
-        let mut subagent_tasks_total: usize = 0;
-
-        let mut progress = Progress::default();
-        let mut checkpointed = false;
-        for iteration in 0..max_iterations {
-            let mut call = ModelCall::start();
-            let reminder = progress.hint.map(|hint| format!("{system}\n{hint}"));
-            let instructions = reminder.as_deref().unwrap_or(&system);
-            compact_turns_for_budget(
-                &mut turns,
-                prefix_bytes,
-                &active_attachments,
-                context_budget,
-            );
-            let mut emergency_compacted = false;
-            let mut retried_stream = false;
-            let step_result = loop {
-                // A replay can have a different prefix. Publish only its authoritative blocks,
-                // never a second series of deltas for the same step.
-                let mut sink = tokio::io::sink();
-                let mut stream: &mut (dyn AsyncWrite + Unpin + Send) =
-                    if retried_stream { &mut sink } else { &mut *out };
-                let res = match config.protocol {
-                    Protocol::Anthropic => {
-                        call_anthropic(
-                            client,
-                            config,
-                            api_key,
-                            instructions,
-                            &turns,
-                            &active_attachments,
-                            &tools,
-                            &mut anthropic_compat,
-                            &mut call,
-                            &mut stream,
-                        )
-                        .await
-                    }
-                    Protocol::OpenAi | Protocol::Responses => {
-                        call_openai(
-                            client,
-                            config,
-                            api_key,
-                            instructions,
-                            &turns,
-                            &active_attachments,
-                            &tools,
-                            &mut openai_compat,
-                            &mut call,
-                            &mut stream,
-                        )
-                        .await
-                    }
-                };
-                match res {
-                    Ok(outcome) => break Ok(outcome),
-                    Err(CallError::ContextLength(err)) if !emergency_compacted => {
-                        emergency_compacted = true;
-                        if compact_turns_emergency(&mut turns, prefix_bytes, &active_attachments) {
-                            continue;
-                        }
-                        break Err(err);
-                    }
-                    Err(CallError::Interrupted(_)) if !retried_stream => {
-                        retried_stream = true;
-                        continue;
-                    }
-                    Err(err) => break Err(err.into_message()),
-                }
-            };
-
-            let outcome = match step_result {
-                Ok(outcome) => outcome,
-                Err(err) => {
-                    let scrubbed = truncate_utf8(&scrub_text(&err, api_key), MAX_ERROR_MSG_BYTES);
-                    let _ = emit_json(
-                        out,
-                        &json!({
-                            "type": "result",
-                            "subtype": "error_during_execution",
-                            "is_error": true,
-                            "session_id": if checkpointed {session_id.as_str()} else {""},
-                            "result": scrubbed,
-                            "runtime": call.metrics(None),
-                            "usage": total_usage.to_json(),
-                        }),
-                    )
-                    .await;
-                    return Err(scrubbed);
-                }
-            };
-
-            total_usage.add(outcome.usage);
-            if let Some(acc) = &usage_acc {
-                *acc.lock().unwrap() = total_usage;
-            }
-
-            let step_text: String = outcome
-                .blocks
-                .iter()
-                .filter_map(|b| match b {
-                    ContentBlock::Text { text } => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect();
-            if !step_text.is_empty() {
-                final_text = step_text;
-            }
-
-            if !outcome.blocks.is_empty() {
-                emit_json(
-                    out,
-                    &json!({
-                        "type": "assistant",
-                        "runtime": call.metrics((outcome.usage != UsageTotals::default()).then(|| outcome.usage.to_json())),
-                        "message": {
-                            "content": assistant_event_blocks(&outcome.blocks),
-                        }
-                    }),
-                )
-                .await?;
-            }
-
-            let tool_uses: Vec<(&str, &str, &Value)> = outcome
-                .blocks
-                .iter()
-                .filter_map(|b| match b {
-                    ContentBlock::ToolUse { id, name, input } => {
-                        Some((id.as_str(), name.as_str(), input))
-                    }
-                    _ => None,
-                })
-                .collect();
-
-            if tool_uses.is_empty() {
-                if outcome.blocks.is_empty() {
-                    let msg = "API Error: upstream returned an empty response".to_owned();
-                    let _ = emit_json(
-                        out,
-                        &json!({
-                            "type": "result",
-                            "subtype": "error_during_execution",
-                            "is_error": true,
-                            "session_id": if checkpointed {session_id.as_str()} else {""},
-                            "result": msg,
-                            "runtime": call.metrics((outcome.usage != UsageTotals::default()).then(|| outcome.usage.to_json())),
-                            "usage": total_usage.to_json()
-                        }),
-                    )
-                    .await;
-                    return Err(msg);
-                }
-                if let Some(current) = turns.last_mut() {
-                    current.steps.push(Step {
-                        assistant: outcome.blocks,
-                        tool_results: Vec::new(),
-                    });
-                }
-                break;
-            }
-
-            let mut tool_results = Vec::with_capacity(tool_uses.len());
-            let mut user_content = Vec::with_capacity(tool_uses.len());
-            let mut subagent_calls_this_turn: usize = 0;
-            let mut reads = Vec::new().into_iter();
-            for (index, &(id, name, input)) in tool_uses.iter().enumerate() {
-                if reads.len() == 0 {
-                    let batch = crate::bridge_extras::independent_reads(
-                        &tool_uses[index..],
-                        |&(id, name, _)| {
-                            (!config.no_builtin_tools
-                                && !outcome.malformed_tools.contains_key(id)
-                                && tool_ctx.resolve_mcp_name(name).is_none())
-                            .then_some(name)
-                        },
-                    );
-                    reads =
-                        futures_util::future::join_all(batch.iter().map(|&(_, name, input)| {
-                            progress::timed(tool_ctx.execute(name, input))
-                        }))
-                        .await
-                        .into_iter();
-                }
-                let started = Instant::now();
-                let mut measured = None;
-                let (content, is_error) = if let Some((result, elapsed)) = reads.next() {
-                    measured = Some(elapsed);
-                    result
-                } else if let Some(parse_err) = outcome.malformed_tools.get(id) {
-                    (scrub_text(parse_err, api_key), true)
-                } else if name == "spawn_subagent" && tool_ctx.resolve_mcp_name(name).is_none() {
-                    if config.no_builtin_tools {
-                        (
-                            tool_ctx.scrub("Built-in tool spawn_subagent is disabled"),
-                            true,
-                        )
-                    } else if subagent_depth > 0 {
-                        (
-                            tool_ctx.scrub("spawn_subagent is not allowed inside a subagent"),
-                            true,
-                        )
-                    } else if subagent_calls_this_turn
-                        >= crate::bridge_extras::SUBAGENT_MAX_CALLS_PER_TURN
-                    {
-                        (
-                            format!(
-                                "At most {} spawn_subagent call is allowed per assistant turn. Combine independent research tasks into a single spawn_subagent call using the 'tasks' array (up to {} tasks).",
-                                crate::bridge_extras::SUBAGENT_MAX_CALLS_PER_TURN,
-                                crate::bridge_extras::SUBAGENT_MAX_TASKS
-                            ),
-                            true,
-                        )
-                    } else if subagent_calls_total
-                        >= crate::bridge_extras::SUBAGENT_MAX_CALLS_PER_RUN
-                    {
-                        (
-                            format!(
-                                "Per-run spawn_subagent limit reached ({} calls max per run).",
-                                crate::bridge_extras::SUBAGENT_MAX_CALLS_PER_RUN
-                            ),
-                            true,
-                        )
-                    } else {
-                        match crate::bridge_extras::parse_subagent_tasks(input) {
-                            Err(err) => (tool_ctx.scrub(&err), true),
-                            Ok(tasks) => {
-                                if subagent_tasks_total.saturating_add(tasks.len())
-                                    > crate::bridge_extras::SUBAGENT_MAX_TASKS_PER_RUN
-                                {
-                                    (
-                                        format!(
-                                            "Per-run spawn_subagent task budget exceeded ({} used + {} requested > {} max tasks per run).",
-                                            subagent_tasks_total,
-                                            tasks.len(),
-                                            crate::bridge_extras::SUBAGENT_MAX_TASKS_PER_RUN
-                                        ),
-                                        true,
-                                    )
-                                } else {
-                                    subagent_calls_this_turn += 1;
-                                    subagent_calls_total += 1;
-                                    subagent_tasks_total += tasks.len();
-                                    let (report, is_err, sub_usage) = run_spawn_subagent(
-                                        config, workspace, api_key, client, &tool_ctx, tasks,
-                                    )
-                                    .await;
-                                    total_usage.add(sub_usage);
-                                    if let Some(acc) = &usage_acc {
-                                        *acc.lock().unwrap() = total_usage;
-                                    }
-                                    (report, is_err)
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    tool_ctx.execute(name, input).await
-                };
-                let duration = measured.unwrap_or_else(|| progress::elapsed_ms(started));
-                progress.observe(
-                    name,
-                    input,
-                    &content,
-                    is_error,
-                    tool_ctx.resolve_mcp_name(name).is_none(),
-                );
-                user_content.push(json!({
-                    "type": "tool_result",
-                    "duration_ms": duration,
-                    "tool_use_id": id,
-                    "content": content,
-                    "is_error": is_error,
-                }));
-                tool_results.push(ToolResultBlock {
-                    tool_use_id: id.to_owned(),
-                    content,
-                    is_error,
-                });
-            }
-
-            if let Some(current) = turns.last_mut() {
-                current.steps.push(Step {
-                    assistant: outcome.blocks,
-                    tool_results,
-                });
-            }
-
-            // Commit the entire tool-use/result pair before acknowledging it to the parent.
-            // An error saving history must never cause a completed write to run again.
-            checkpointed = persist_session
-                && config.sessions_dir.is_some()
-                && save_session(config.sessions_dir.as_deref(), &session_id, &turns)
-                    .map_err(|error| eprintln!("{error}"))
-                    .is_ok();
-            emit_json(
-                out,
-                &json!({
-                    "type": "user",
-                    "checkpoint_saved": checkpointed,
-                    "message": { "content": user_content },
-                }),
-            )
-            .await?;
-
-            let stalled = progress.stalled();
-            if !stalled
-                && iteration + 1 < max_iterations
-                && checkpointed
-                && tool_ctx.can_follow_up
-                && progress::follow_up(
-                    tool_ctx.proxy.as_ref(),
-                    &mut turns,
-                    |user| Turn {
-                        user,
-                        attachments: Vec::new(),
-                        steps: Vec::new(),
-                    },
-                    |history| save_session(config.sessions_dir.as_deref(), &session_id, history),
-                )
-                .await?
-            {
-                progress = Progress::default();
-            }
-            if stalled || iteration + 1 == max_iterations {
-                if !checkpointed {
-                    session_id.clear();
-                }
-                let msg = if stalled {
-                    progress::STOP.to_owned()
-                } else {
-                    format!("Reached maximum tool loop limit ({max_iterations} iterations)")
-                };
-                let _ = emit_json(
-                    out,
-                    &json!({
-                        "type": "result",
-                        "subtype": if stalled {"error_no_progress"} else {"error_max_turns"},
-                        "is_error": true,
-                        "session_id": session_id,
-                        "result": msg,
-                        "usage": total_usage.to_json()
-                    }),
-                )
-                .await;
-                return Err(msg);
-            }
-        }
-
-        // A completed write must not be repeated because the optional resume file failed.
-        if persist_session {
-            if let Err(error) = save_session(config.sessions_dir.as_deref(), &session_id, &turns) {
-                eprintln!("{error}");
-                session_id.clear();
-            }
-        }
-        emit_json(
-            out,
-            &json!({
-                "type": "result",
-                "subtype": "success",
-                "is_error": false,
-                "session_id": session_id,
-                "result": final_text,
-                "usage": total_usage.to_json()
-            }),
+        let mut adapter = ApiAdapter {
+            config,
+            workspace,
+            api_key,
+            client,
+            tool_ctx,
+            system,
+            tools,
+            prefix_bytes,
+            active_attachments,
+            turns,
+            anthropic_compat: AnthropicCompat::default(),
+            openai_compat: OpenAiCompat::default(),
+        };
+        run_agent_turn_loop(
+            &mut adapter,
+            LoopOpts {
+                model: config.model.clone(),
+                session_id,
+                subagent_depth,
+                max_iterations,
+                persist_session,
+                no_builtin_tools: config.no_builtin_tools,
+                can_follow_up,
+                api_bridge_init_flag: true,
+                usage_acc,
+            },
+            sink,
         )
-        .await?;
-        Ok(final_text)
+        .await
     })
-}
-
-fn load_credential(key_file: Option<&Path>) -> Result<SecretString, String> {
-    if let Some(path) = key_file {
-        let mut raw = std::fs::read_to_string(path).map_err(|_| "Cannot read API key file")?;
-        let _ = std::fs::remove_file(path);
-        let trimmed = raw.trim().to_owned();
-        zeroize_string(&mut raw);
-        return Ok(SecretString(trimmed));
-    }
-    Ok(SecretString(String::new()))
 }
 
 pub async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::parse(args)?;
+    let launch = read_bridge_launch(
+        LAUNCH_ENVELOPE_PREFIX,
+        "API",
+        config.key_file.as_deref(),
+        "Cannot read API key file",
+        None,
+        None,
+    )
+    .await?;
 
-    let mut raw_bytes = Vec::new();
-    #[cfg(windows)]
-    {
-        let mut stdin = crate::runner::windows::await_launch().await?;
-        stdin.read_to_end(&mut raw_bytes).await?;
-    }
-    #[cfg(not(windows))]
-    {
-        tokio::io::stdin().read_to_end(&mut raw_bytes).await?;
-    }
-    let raw_stdin = String::from_utf8_lossy(&raw_bytes).into_owned();
-    zeroize_bytes(&mut raw_bytes);
-    let mut envelope = LaunchEnvelope::decode(raw_stdin, LAUNCH_ENVELOPE_PREFIX, "API")?;
-
-    let api_key = match envelope
-        .credential
-        .take()
-        .map(|mut c| {
-            let trimmed = c.trim().to_owned();
-            zeroize_string(&mut c);
-            trimmed
-        })
-        .filter(|c| !c.is_empty() && c != "none")
-    {
-        Some(cred) => SecretString(cred),
-        None => load_credential(config.key_file.as_deref())?,
-    };
-    let lease_config = envelope
-        .lease_endpoint
-        .take()
-        .zip(envelope.lease_token.take())
-        .filter(|(ep, tok)| !ep.is_empty() && !tok.is_empty())
-        .map(|(endpoint, token)| ProxyConfig { endpoint, token });
-    let prompt = std::mem::take(&mut envelope.prompt);
-    drop(envelope);
-
-    validate_credential_policy(&config.base_url, api_key.as_str())?;
+    validate_credential_policy(&config.base_url, launch.credential.as_str())?;
     validate_loopback_target(&config.base_url, &config.blocked_loopback_ports)?;
 
     let workspace = std::env::current_dir()?;
@@ -3449,14 +2556,24 @@ pub async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     execute_run(
         &config,
         &workspace,
-        &prompt,
-        api_key.as_str(),
-        lease_config,
+        &launch.prompt,
+        launch.credential.as_str(),
+        launch.lease_config,
         client,
         &mut stdout,
     )
     .await
     .map_err(|e| -> Box<dyn std::error::Error> { e.into() })
+}
+
+#[cfg(test)]
+fn load_session(dir: Option<&Path>, id: &str) -> Result<Vec<Turn>, String> {
+    load_turn_session(dir, id)
+}
+
+#[cfg(test)]
+fn save_session(dir: Option<&Path>, id: &str, turns: &[Turn]) -> Result<(), String> {
+    save_turn_session(dir, id, turns, MAX_SAVED_TURNS)
 }
 
 #[cfg(test)]

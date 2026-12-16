@@ -323,7 +323,7 @@ fn run_with_hooks(hooks: std::sync::Arc<dyn crate::hooks::ClientHooks>) -> Resul
         app = app.keep_running().release_gpu_when_closed().on_close(close);
     }
     hooks.register_locales();
-    let startup_update = hooks.session().startup_updates_enabled()
+    let startup_update = hooks.policy().startup_updates_enabled
         && desktop::updates_expected()
         && !fixture
         && configuration.is_some();

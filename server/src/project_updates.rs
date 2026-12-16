@@ -1431,9 +1431,6 @@ mod tests {
             fn vault(&self) -> &dyn VaultHooks {
                 &NoopServerHooks
             }
-            fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
-                self
-            }
             fn fork_fresh(&self) -> Arc<dyn ServerHooks> {
                 Arc::new(Shared)
             }

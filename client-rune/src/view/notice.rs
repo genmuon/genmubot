@@ -293,11 +293,13 @@ pub(super) fn recovery_button(
     })
 }
 
-/// Plain `danger` notice without the Ask Kitty button: used for pure local form validation errors
-/// and whenever the cat cannot be opened.
-pub(super) fn validation(k: &Kit, msg: impl Into<String>) -> El {
-    let ink = crate::theme::danger(k);
-    let words = genmubot_client_core::i18n::t_server(&msg.into());
+fn notice_banner(
+    k: &Kit,
+    role: &'static str,
+    glyph: &'static rune::Icon,
+    ink: rune::Color,
+    words: impl rune::el::IntoTextStr,
+) -> El {
     row()
         .w_full()
         .gap(6.0)
@@ -305,13 +307,8 @@ pub(super) fn validation(k: &Kit, msg: impl Into<String>) -> El {
         .py(6.0)
         .radius(crate::theme::radius::MD)
         .fill(crate::theme::tint(k))
-        .role("alert")
-        .child(
-            rune::icon(&super::icons::CIRCLE_ALERT, 16.0)
-                .color(ink)
-                .mt(2.0)
-                .a11y_hidden(),
-        )
+        .role(role)
+        .child(rune::icon(glyph, 16.0).color(ink).mt(2.0).a11y_hidden())
         .child(
             text(words)
                 .font(font(k, 12.0, 400.0))
@@ -320,6 +317,18 @@ pub(super) fn validation(k: &Kit, msg: impl Into<String>) -> El {
                 .grow(1.0)
                 .min_w(0.0),
         )
+}
+
+/// Plain `danger` notice without the Ask Kitty button: used for pure local form validation errors
+/// and whenever the cat cannot be opened.
+pub(super) fn validation(k: &Kit, msg: impl Into<String>) -> El {
+    notice_banner(
+        k,
+        "alert",
+        &super::icons::CIRCLE_ALERT,
+        crate::theme::danger(k),
+        genmubot_client_core::i18n::t_server(&msg.into()),
+    )
 }
 
 /// `danger` news: a failure to read or save, in the reader's language. Read out at once
@@ -341,98 +350,44 @@ pub(super) fn danger_in<S: 'static>(
     words: impl Into<String>,
     on_ask_cat: impl Fn(&mut S, String) + 'static,
 ) -> El {
-    let ink = crate::theme::danger(k);
     let words = genmubot_client_core::i18n::t_server(&words.into());
     let question =
         genmubot_client_core::i18n::bundled_t("遇到这个报错，该怎么办？\n\n{0}", &[&words]);
-    row()
-        .w_full()
-        .gap(6.0)
-        .px(10.0)
-        .py(6.0)
-        .radius(crate::theme::radius::MD)
-        .fill(crate::theme::tint(k))
-        .role("alert")
-        .child(
-            rune::icon(&super::icons::CIRCLE_ALERT, 16.0)
-                .color(ink)
-                .mt(2.0)
-                .a11y_hidden(),
-        )
-        .child(
-            text(words)
-                .font(font(k, 12.0, 400.0))
-                .color(ink)
-                .wrap_anywhere()
-                .grow(1.0)
-                .min_w(0.0),
-        )
-        .child(
-            crate::theme::Button::new(crate::theme::tr("问小猫"))
-                .variant(rune_kit::ButtonVariant::Ghost)
-                .control_size(rune_kit::ControlSize::Mini)
-                .build(k)
-                .key("notice-ask-cat")
-                .press_scale(0.96)
-                .on_press(move |s: &mut S| on_ask_cat(s, question.clone())),
-        )
+    notice_banner(
+        k,
+        "alert",
+        &super::icons::CIRCLE_ALERT,
+        crate::theme::danger(k),
+        words,
+    )
+    .child(
+        crate::theme::Button::new(crate::theme::tr("问小猫"))
+            .variant(rune_kit::ButtonVariant::Ghost)
+            .control_size(rune_kit::ControlSize::Mini)
+            .build(k)
+            .key("notice-ask-cat")
+            .press_scale(0.96)
+            .on_press(move |s: &mut S| on_ask_cat(s, question.clone())),
+    )
 }
 
 /// `caution`: something to keep in mind before acting, such as figures nobody has checked yet;
 /// it stays, so it does not rise and fade like `success`.
 pub fn caution(k: &Kit, words: impl rune::el::IntoTextStr) -> El {
-    let ink = k.c.warning.fg;
-    row()
-        .w_full()
-        .gap(6.0)
-        .px(10.0)
-        .py(6.0)
-        .radius(crate::theme::radius::MD)
-        .fill(crate::theme::tint(k))
-        .role("status")
-        .child(
-            rune::icon(&super::icons::CIRCLE_ALERT, 16.0)
-                .color(ink)
-                .mt(2.0)
-                .a11y_hidden(),
-        )
-        .child(
-            text(words)
-                .font(font(k, 12.0, 400.0))
-                .color(ink)
-                .wrap_anywhere()
-                .grow(1.0)
-                .min_w(0.0),
-        )
+    notice_banner(
+        k,
+        "status",
+        &super::icons::CIRCLE_ALERT,
+        k.c.warning.fg,
+        words,
+    )
 }
 
 /// `success` news, such as a letter saved to drafts; read out politely (`role="status"`).
 pub fn success(k: &Kit, words: impl rune::el::IntoTextStr) -> El {
-    let ink = k.c.text_accent;
-    row()
-        // A confirmation goes on its own after a few seconds: it rises and fades out.
+    // A confirmation goes on its own after a few seconds: it rises and fades out.
+    notice_banner(k, "status", &super::icons::CHECK, k.c.text_accent, words)
         .transition(rune::Transition::opacity().combined(rune::Transition::offset(0.0, -6.0)))
-        .w_full()
-        .gap(6.0)
-        .px(10.0)
-        .py(6.0)
-        .radius(crate::theme::radius::MD)
-        .fill(crate::theme::tint(k))
-        .role("status")
-        .child(
-            rune::icon(&super::icons::CHECK, 16.0)
-                .color(ink)
-                .mt(2.0)
-                .a11y_hidden(),
-        )
-        .child(
-            text(words)
-                .font(font(k, 12.0, 400.0))
-                .color(ink)
-                .wrap_anywhere()
-                .grow(1.0)
-                .min_w(0.0),
-        )
 }
 
 #[cfg(test)]

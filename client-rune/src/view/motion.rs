@@ -434,7 +434,11 @@ pub(super) fn anchored_overlay(
             | "about"
             | "usage"
             | super::panels::screen::PAGE => Some("settings-entry".into()),
-            _ => s.hooks.navigation().company_menu_trigger(s, panel),
+            _ => s.hooks.navigation().extension_menu_trigger(
+                s,
+                crate::hooks::ExtensionMenuKind::Company,
+                panel,
+            ),
         });
     let anchor = target.and_then(|key| s.motion.anchor(&key));
     let pivot = anchor.map_or([0.5, 0.5], |rect| {

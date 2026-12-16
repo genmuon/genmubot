@@ -230,12 +230,14 @@ pub fn thread_visible_for_pulls(a: &App, headers: &HeaderMap, bot: &str, thread:
     let Some((user, _)) = policy.author(a, headers) else {
         return !thread.starts_with("u-");
     };
-    policy.central_member_thread_visible(
-        &user,
-        bot,
-        policy.central_main_header(headers),
-        policy.central_private_enabled(headers),
+    policy.central_thread_matches(
         thread,
+        crate::hooks::CentralThreadQuery::MemberVisible {
+            user: &user,
+            bot,
+            main: policy.central_main_header(headers),
+            private: policy.central_private_enabled(headers),
+        },
     )
 }
 

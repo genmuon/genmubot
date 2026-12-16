@@ -1,6 +1,9 @@
 //! Shared core for `api_bridge` and `gemini_bridge`:
 //! path sandboxing, built-in tool schemas and implementations, context-budget helpers,
-//! secret-zeroizing wrappers, and subagent fan-out.
+//! secret-zeroizing wrappers, SSE framing, compaction, and agentic turn-loop execution.
+mod runtime;
+pub(crate) use runtime::*;
+
 use crate::bridge_extras::{
     self, compact_tool_output, extract_office_or_pdf_text, format_subagent_prompt,
     format_subagent_report, is_office_or_pdf_path, optional_path, positive_argument,
@@ -48,6 +51,26 @@ impl Drop for SecretString {
     fn drop(&mut self) {
         zeroize_string(&mut self.0);
     }
+}
+
+/// Decodes a PKCS#8 `-----BEGIN PRIVATE KEY-----` PEM block into raw DER bytes.
+pub(crate) fn decode_pkcs8_pem_bytes(pem: &str) -> Result<Vec<u8>, &'static str> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    const BEGIN: &str = "-----BEGIN PRIVATE KEY-----";
+    const END: &str = "-----END PRIVATE KEY-----";
+    let start = pem.find(BEGIN).ok_or("Missing PKCS#8 PRIVATE KEY header")? + BEGIN.len();
+    let rest = &pem[start..];
+    let end = rest.find(END).ok_or("Missing PKCS#8 PRIVATE KEY footer")?;
+    let body: String = rest[..end]
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    if body.is_empty() {
+        return Err("Empty PKCS#8 private key");
+    }
+    STANDARD
+        .decode(body.as_bytes())
+        .map_err(|_| "Invalid base64 in private key")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

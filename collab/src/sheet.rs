@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod format;
 
+use crate::ooxml::{attr, parse_xml, rel_id, resolve_target};
 use crate::zip::{Zip, ZipLimits};
 pub use format::{general, show};
 
@@ -498,15 +499,7 @@ fn to_delimited(sheet: &Sheet, comma: char, crlf: bool) -> Option<String> {
 // ---- Excel ----
 
 fn xml(text: &str) -> Result<roxmltree::Document<'_>, String> {
-    roxmltree::Document::parse_with_options(
-        text,
-        roxmltree::ParsingOptions {
-            allow_dtd: false,
-            nodes_limit: 8_000_000,
-            ..Default::default()
-        },
-    )
-    .map_err(|_| "表格文件坏了".to_string())
+    parse_xml(text).map_err(|_| "表格文件坏了".to_string())
 }
 
 fn kids<'a, 'i>(
@@ -521,12 +514,6 @@ fn kid<'a, 'i>(
 ) -> Option<roxmltree::Node<'a, 'i>> {
     kids(node, name).next()
 }
-/// An attribute by its local name, whatever its namespace (`r:id`).
-fn attr<'a>(node: roxmltree::Node<'a, '_>, name: &str) -> Option<&'a str> {
-    node.attributes()
-        .find(|a| a.name() == name)
-        .map(|a| a.value())
-}
 fn flag(node: roxmltree::Node, name: &str) -> bool {
     matches!(attr(node, name), Some("1" | "true"))
 }
@@ -538,36 +525,6 @@ fn plain(node: roxmltree::Node) -> String {
         })
         .filter_map(|n| n.text())
         .collect()
-}
-
-/// A path a relationship points at, from the part that points.
-fn beside(from: &str, target: &str) -> String {
-    let target = target.trim().replace('\\', "/");
-    if let Some(absolute) = target.strip_prefix('/') {
-        let mut parts: Vec<&str> = Vec::new();
-        for piece in absolute.split('/') {
-            match piece {
-                ".." => {
-                    parts.pop();
-                }
-                "." | "" => {}
-                piece => parts.push(piece),
-            }
-        }
-        return parts.join("/");
-    }
-    let mut parts: Vec<&str> = from.split('/').collect();
-    parts.pop();
-    for piece in target.split('/') {
-        match piece {
-            ".." => {
-                parts.pop();
-            }
-            "." | "" => {}
-            piece => parts.push(piece),
-        }
-    }
-    parts.join("/")
 }
 
 /// The workbook's sheets in tab order: name, part, hidden.
@@ -596,19 +553,19 @@ fn sheet_parts(zip: &Zip, lenient: bool) -> Result<Vec<(String, String, bool)>, 
         } else {
             &rels_text
         })?;
-        let targets: HashMap<&str, &str> = rels
+        let targets: HashMap<&str, String> = rels
             .descendants()
             .filter(|n| n.tag_name().name() == "Relationship")
-            .filter_map(|n| Some((attr(n, "Id")?, attr(n, "Target")?)))
+            .filter_map(|n| Some((attr(n, "Id")?, resolve_target("xl", attr(n, "Target")?))))
             .collect();
         let mut idx = 0usize;
         book.descendants()
             .filter(|n| n.tag_name().name() == "sheet")
             .filter_map(|n| {
                 idx += 1;
-                let target = attr(n, "id")
-                    .and_then(|id| targets.get(id).copied())
-                    .map(|t| beside("xl/workbook.xml", t));
+                let target = rel_id(n)
+                    .or_else(|| attr(n, "id"))
+                    .and_then(|id| targets.get(id).cloned());
                 let target = match target {
                     Some(t) => t,
                     None if lenient => format!("xl/worksheets/sheet{idx}.xml"),

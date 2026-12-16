@@ -122,46 +122,7 @@ pub(crate) struct Edge {
 /// What the edge shows of the main window's state: the rings, and while the card is open the
 /// usage page's data.
 /// The main window's look, so the card is drawn as its usage sheet is.
-#[derive(Clone, PartialEq)]
-pub(super) struct Look {
-    theme_mode: String,
-    glass_mode: String,
-    flow_palette: String,
-    glass_clay: String,
-    glass_solid: String,
-    glass_tint: f32,
-    glass_colors: Vec<String>,
-    font_size: f32,
-    ui_size: f32,
-}
-
-impl Look {
-    pub(super) fn of(s: &State) -> Self {
-        Self {
-            theme_mode: s.theme_mode.clone(),
-            glass_mode: s.glass_mode.clone(),
-            flow_palette: s.flow_palette.clone(),
-            glass_clay: s.glass_clay.clone(),
-            glass_solid: s.glass_solid.clone(),
-            glass_tint: s.glass_tint,
-            glass_colors: s.glass_colors.clone(),
-            font_size: s.font_size,
-            ui_size: s.ui_size,
-        }
-    }
-
-    pub(super) fn apply(self, s: &mut State) {
-        s.theme_mode = self.theme_mode;
-        s.glass_mode = self.glass_mode;
-        s.flow_palette = self.flow_palette;
-        s.glass_clay = self.glass_clay;
-        s.glass_solid = self.glass_solid;
-        s.glass_tint = self.glass_tint;
-        s.glass_colors = self.glass_colors;
-        s.font_size = self.font_size;
-        s.ui_size = self.ui_size;
-    }
-}
+pub(super) type Look = crate::theme::ThemeFingerprint;
 
 #[derive(Clone, PartialEq)]
 struct Shown {

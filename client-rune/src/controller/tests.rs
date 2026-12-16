@@ -1545,31 +1545,6 @@ fn snapshots_keep_valid_saved_bot_selections_and_clear_missing_ones() {
 }
 
 #[test]
-fn legacy_sleeping_bots_entitlements_do_not_deselect_a_saved_or_open_bot() {
-    let mut state = State::default();
-    let asleep = json!({"entitlements":{"sleeping_bots":["alpha"]}});
-    let bots = vec![json!({"id":"main","main":true}), json!({"id":"alpha"})];
-    apply_ev(&mut state, snap_ev(asleep.clone(), bots.clone(), vec![]));
-    apply_ev(
-        &mut state,
-        restored_preferences(0, json!({"selected":"alpha"})),
-    );
-    assert_eq!(state.selected.as_deref(), Some("alpha"));
-
-    apply_ev(&mut state, snap_ev(Value::Null, bots.clone(), vec![]));
-    state.select_bot("alpha".into());
-    state.actions.clear();
-    apply_ev(&mut state, snap_ev(asleep, bots, vec![]));
-    assert_eq!(state.selected.as_deref(), Some("alpha"));
-    assert!(
-        !state
-            .actions
-            .iter()
-            .any(|action| matches!(action, Action::DeselectBot))
-    );
-}
-
-#[test]
 fn hiding_the_selected_bot_keeps_its_draft_and_deselects_the_worker() {
     use crate::bot_operations::{BotAction, BotResult, Effect, Resource};
     let (mut state, receive, _) = connected();
@@ -1944,12 +1919,11 @@ fn connector_widget_reply_from_previous_session_cannot_consume_current_read() {
         // The new scope has started its own read of exactly the same path.
         state.connector_widgets.reading.insert(path.into());
         let send_read = |session, value| {
+            let path = path.to_owned();
             events
-                .send(Event::ConnectorWidgetRead {
-                    session,
-                    path: path.into(),
-                    value,
-                })
+                .send(Event::Ui(UiApply::state(move |s| {
+                    apply_connector_widget_read(s, session, path, value)
+                })))
                 .unwrap();
         };
         send_read(0, old_reply.clone());
@@ -3112,7 +3086,7 @@ fn start_screen_waits_for_the_saved_look_and_background_then_never_returns() {
     let read = receive
         .try_iter()
         .find_map(|command| match command {
-            Command::ReadBackground(read) => Some(read),
+            Command::Async(job) => job.background,
             _ => None,
         })
         .expect("the background is read");
