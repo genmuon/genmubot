@@ -77,9 +77,9 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     } else {
         // The widget's list, and the card a letter or a draft opens in beside it.
         let id = s.mail.current.clone().unwrap_or_default();
-        row()
-            .child(widget(s, &k, &id).w(560.0).h(2000.0))
-            .children((s.panel.as_deref() == Some(CARD)).then(|| card(s, &k).w(600.0).h(2000.0)))
+        row().child(widget(s, &k, &id).w(560.0).h(2000.0)).children(
+            (s.panel.as_deref() == Some(CARD)).then(|| card(s, &k, 600.0).w(600.0).h(2000.0)),
+        )
     };
     let menu = (s.panel.as_deref() == Some(FOLDERS_MENU))
         .then(|| folders_menu(s, &k))
@@ -90,6 +90,19 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .children(menu)
         .children(confirm_layer(s, &k, [1200.0, 2000.0], true))
 }
+fn card_runtime(s: State, size: (f32, f32)) -> Runtime<State> {
+    let mut rt = Runtime::new(
+        s,
+        |s, cx| card(s, &Kit::neutral(false), cx.window_size().0),
+        size,
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    rt
+}
+
 fn runtime(s: State) -> Runtime<State> {
     let mut rt = Runtime::new(s, view, (1200.0, 2000.0), Env::new(false, 1.0));
     for _ in 0..4 {
@@ -328,8 +341,8 @@ fn point(rt: &mut Runtime<State>, key: &str) {
     rt.settle_all();
     rt.frame(0.0);
 }
-#[test]
-fn the_letters_key_under_the_pointer_says_what_it_does() {
+
+fn fixture_with_archive_and_junk() -> State {
     let mut s = fixture();
     let b = s.mail.mailbox_mut().unwrap();
     for (name, role) in [("Archive", "archive"), ("Junk", "junk")] {
@@ -339,7 +352,12 @@ fn the_letters_key_under_the_pointer_says_what_it_does() {
             role: Some(role.into()),
         });
     }
-    let mut rt = runtime(s);
+    s
+}
+
+#[test]
+fn the_letters_key_under_the_pointer_says_what_it_does() {
+    let mut rt = runtime(fixture_with_archive_and_junk());
     let tools = [
         ("mail-archive", "归档"),
         ("mail-junk", "垃圾邮件"),
@@ -375,6 +393,35 @@ fn the_letters_key_under_the_pointer_says_what_it_does() {
     assert!(rt.find("mail-junk").is_none());
 }
 #[test]
+fn all_mail_actions_fit_when_the_window_is_narrow_and_zoomed() {
+    let mut s = fixture_with_archive_and_junk();
+    let b = s.mail.mailbox_mut().unwrap();
+    b.letter
+        .as_mut()
+        .unwrap()
+        .cc
+        .push("other@example.invalid".into());
+    let mut rt = card_runtime(s, (320.0 / 1.3, 420.0));
+    let [left, _, width, _] = rt.presented("mail-letter-footer").unwrap().0;
+    for key in [
+        "mail-letter-reply",
+        "mail-letter-reply-all",
+        "mail-letter-forward",
+        "mail-archive",
+        "mail-junk",
+        "mail-delete",
+        "mail-to-chat",
+    ] {
+        point(&mut rt, key);
+        let [x, _, w, _] = rt.presented(key).unwrap().0;
+        assert!(
+            x >= left - 0.01 && w >= 24.0 && x + w <= left + width + 0.01,
+            "{key}"
+        );
+    }
+}
+
+#[test]
 fn draft_actions_keep_their_positions_when_the_pointer_crosses_the_row() {
     let mut s = fixture();
     s.mail.reply().unwrap();
@@ -408,15 +455,7 @@ fn composing_lines_up_the_whole_card_and_uses_the_blank_space_for_typing() {
         s.mail.reply().unwrap();
         s.mail
             .attach_space_file("project/summary.pdf".into(), "report.pdf".into(), 4096);
-        let mut rt = Runtime::new(
-            s,
-            |s, _| card(s, &Kit::neutral(false)),
-            (width, height),
-            Env::new(false, 1.0),
-        );
-        rt.frame(0.0);
-        rt.settle_all();
-        rt.frame(0.0);
+        let mut rt = card_runtime(s, (width, height));
         for show_cc in [false, true] {
             if show_cc {
                 click(&mut rt, "mail-show-cc");
@@ -496,15 +535,7 @@ fn send_confirmation_remains_reachable_with_a_short_window() {
     draft.uncertain = true;
     s.mail
         .attach_space_file("draft/report.pdf".into(), "report.pdf".into(), 4096);
-    let mut rt = Runtime::new(
-        s,
-        |s, _| card(s, &Kit::neutral(false)),
-        (290.0, 368.0),
-        Env::new(false, 1.0),
-    );
-    rt.frame(0.0);
-    rt.settle_all();
-    rt.frame(0.0);
+    let mut rt = card_runtime(s, (290.0, 368.0));
     let send = rt.presented("mail-compose-send").unwrap().0;
     click(&mut rt, "mail-compose-send");
     assert!(rt.state.mail.actions.is_empty());
@@ -540,15 +571,7 @@ fn check_draft_scrolling(size: (f32, f32)) {
         let file = format!("long-{}-{i}.pdf", "name".repeat(15));
         s.mail.attach_space_file(file.clone(), file, 4096);
     }
-    let mut rt = Runtime::new(
-        s,
-        |s, _| card(s, &Kit::neutral(false)),
-        size,
-        Env::new(false, 1.0),
-    );
-    rt.frame(0.0);
-    rt.settle_all();
-    rt.frame(0.0);
+    let mut rt = card_runtime(s, size);
     let doc = rt.presented("mail-draft-text-mail-1").unwrap().0;
     let files = rt.presented("mail-draft-files").unwrap().0;
     let send = rt.presented("mail-compose-send").unwrap().0;
@@ -1453,6 +1476,108 @@ fn letter_fields_share_one_card_and_end_before_the_message() {
 }
 
 #[test]
+fn the_message_and_quoted_original_share_one_aligned_reading_card() {
+    for width in [320.0, 640.0] {
+        let mut s = fixture();
+        let l = s.mail.mailbox_mut().unwrap().letter.as_mut().unwrap();
+        l.text = "New message\n\n> Original message".into();
+        l.attachments.push(Part {
+            name: "report.pdf".into(),
+            size: 120,
+        });
+        let mut rt = card_runtime(s, (width, 600.0));
+        for step in 0..=2 {
+            if step != 0 {
+                click(&mut rt, "mail-toggle-quote");
+            }
+            let elements = rt.elements();
+            let get = |key| {
+                elements
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap()
+            };
+            let body = get("mail-letter");
+            assert_eq!(body.radius, crate::theme::radius::MD);
+            assert_eq!(body.fill, get("mail-envelope").fill);
+            let [left, top, w, h] = body.rect;
+            let end = left + w;
+            for key in ["mail-envelope", "mail-attachments", "mail-letter-footer"] {
+                let [x, _, width, _] = get(key).rect;
+                assert_eq!((x, width), (left, w), "{key}");
+            }
+            assert_eq!(get("mail-card-title").rect[0], left);
+            let [x, _, w, _] = get("mail-card-close").rect;
+            assert_eq!(x + w, end);
+            let [x, y, w, height] = get("mail-toggle-quote").rect;
+            assert!(x > left && x + w < end && y > top && y + height < top + h);
+            for line in elements
+                .iter()
+                .filter(|e| e.path.starts_with(&body.path) && e.text.is_some() && e.opacity > 0.0)
+            {
+                let [x, y, w, height] = line.rect;
+                assert!(
+                    x > left && x + w < end && y > top && y + height < top + h,
+                    "outside reading card: {:?}",
+                    line.text
+                );
+            }
+            assert!(top + h < get("mail-attachments").rect[1]);
+            let content = words(&rt, "mail-letter").join(" ");
+            assert!(content.contains("New message"));
+            assert_eq!(content.contains("Original message"), step == 1);
+        }
+    }
+}
+
+#[test]
+fn long_mail_scrolls_to_the_last_attachment_with_the_footer_fixed() {
+    let mut s = fixture();
+    let l = s.mail.mailbox_mut().unwrap().letter.as_mut().unwrap();
+    l.text = format!("{}\n> Previous reply", "A line of text.\n".repeat(48));
+    l.attachments.push(Part {
+        name: "report.pdf".into(),
+        size: 120,
+    });
+    let mut rt = card_runtime(s, (320.0, 440.0));
+    let footer = rt.presented("mail-letter-footer").unwrap().0;
+    assert!(rt.presented("mail-attachments").unwrap().0[1] > footer[1]);
+    rt.wheel(100.0, 200.0, -2000.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    click(&mut rt, "mail-toggle-quote");
+    rt.wheel(100.0, 200.0, -2000.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    let [_, top, _, height] = rt.presented("mail-letter").unwrap().0;
+    let [_, files, _, h] = rt.presented("mail-attachments").unwrap().0;
+    assert!(
+        words(&rt, "mail-letter")
+            .join(" ")
+            .contains("Previous reply")
+    );
+    assert!(
+        top < 0.0 && top + height < files && files + h < footer[1],
+        "body {top}+{height}, files {files}+{h}, footer {footer:?}"
+    );
+    assert_eq!(rt.presented("mail-letter-footer").unwrap().0, footer);
+}
+
+#[test]
+fn attachment_only_mail_has_no_empty_body_card() {
+    let mut s = fixture();
+    let letter = s.mail.mailbox_mut().unwrap().letter.as_mut().unwrap();
+    letter.text = "  \n".into();
+    letter.attachments.push(Part {
+        name: "report.pdf".into(),
+        size: 120,
+    });
+    let rt = runtime(s);
+    assert!(rt.find("mail-letter").is_none());
+    assert!(rt.find("mail-attachments").is_some());
+}
+
+#[test]
 fn saved_letters_share_the_envelope_without_live_mail_controls() {
     let mut rt = Runtime::new(
         fixture(),
@@ -1468,43 +1593,46 @@ fn saved_letters_share_the_envelope_without_live_mail_controls() {
     assert!(rt.find("mail-from").is_some());
     assert!(rt.find("mail-cc").is_none());
     assert!(rt.find("mail-letter-star").is_none());
+    let body = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("mail-letter"))
+        .unwrap();
+    assert_eq!(body.radius, crate::theme::radius::MD);
 }
 
 #[test]
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn long_lists_leave_the_native_message_visible_in_a_narrow_card() {
-    let mut s = fixture();
-    let letter = s.mail.mailbox_mut().unwrap().letter.as_mut().unwrap();
-    letter.html = true;
-    letter.subject = Some("Account changes on the current device".into());
-    letter.to = (0..26)
-        .map(|i| format!("recipient-{i}@example.invalid"))
-        .collect();
-    letter.cc = vec!["cc@example.invalid".into()];
-    letter.attachments = (0..16)
-        .map(|i| Part {
-            name: format!("report-{i}.pdf"),
-            size: 100,
-        })
-        .collect();
-    let mut rt = Runtime::new(
-        s,
-        |s: &State, _| card(s, &Kit::neutral(false)),
-        (380.0, 594.0),
-        Env::new(false, 1.0),
-    );
-    for _ in 0..4 {
-        rt.frame(0.0);
+    for size in [(380.0, 594.0), (320.0, 440.0)] {
+        let mut s = fixture();
+        let letter = s.mail.mailbox_mut().unwrap().letter.as_mut().unwrap();
+        letter.html = true;
+        letter.subject = Some("Account changes on the current device".into());
+        letter.to = (0..26)
+            .map(|i| format!("recipient-{i}@example.invalid"))
+            .collect();
+        letter.cc = vec!["cc@example.invalid".into()];
+        letter.attachments = (0..16)
+            .map(|i| Part {
+                name: format!("report-{i}.pdf"),
+                size: 100,
+            })
+            .collect();
+        let rt = card_runtime(s, size);
+        let [_, y, _, h] = rt.presented("mail-envelope").unwrap().0;
+        let [left, top, width, height] = rt.presented("content-slot").unwrap().0;
+        let [_, bottom, _, ah] = rt.presented("mail-attachments").unwrap().0;
+        let [x, y0, w, h0] = rt.presented("mail-letter").unwrap().0;
+        assert!(left > x && left + width < x + w && top > y0 && top + height < y0 + h0);
+        assert!(
+            y + h <= top
+                && top + height <= bottom
+                && height >= 80.0
+                && bottom + ah <= rt.presented("mail-letter-footer").unwrap().0[1],
+            "header {y} + {h}, body {top} + {height}, files {bottom} + {ah}"
+        );
     }
-    rt.settle_all();
-    rt.frame(0.0);
-    let [_, y, _, h] = rt.presented("mail-envelope").unwrap().0;
-    let [_, top, _, height] = rt.presented("content-slot").unwrap().0;
-    let [_, bottom, _, ah] = rt.presented("mail-attachments").unwrap().0;
-    assert!(
-        y + h <= top && top + height <= bottom && height >= 80.0 && bottom + ah <= 594.0,
-        "header {y} + {h}, body {top} + {height}, files {bottom} + {ah}"
-    );
 }
 
 #[test]

@@ -437,46 +437,31 @@ pub(crate) fn take_rejected_letter(s: &mut State, island: String, draft: DraftDa
     open_card(s);
 }
 
-const COMPOSE_SIDE: f32 = 20.0;
+const CARD_SIDE: f32 = 20.0;
 
 fn composing(s: &View<'_>) -> bool {
     !s.docked && signed_in(s) && s.mail.writing && s.mail.compose().is_some()
 }
 
-pub(crate) fn card(state: &State, k: &Kit) -> El {
+pub(crate) fn card(state: &State, k: &Kit, width: f32) -> El {
     let fallback = MailUi::default();
     let view = View::new(state, state.mail.card.clone(), false, &fallback);
     let id = state.mail.card.clone().unwrap_or_default();
-    let body = panel_body(&view, k);
-    // Without a page the letter's words are drawn: those scroll with the card. A page sets its
-    // own widths, so it runs the card's width (the reading layout's bleed).
-    let page = html_request(state, &id).is_some();
-    let body = if page {
-        super::reader::bleed(body.grow(1.0).min_h(0.0))
-            .grow(1.0)
-            .min_h(0.0)
-    } else if composing(&view) {
+    let body = panel_body(&view, k)
+        .px(CARD_SIDE)
+        .pt(10.0)
+        .pb(if composing(&view) { 4.0 } else { 10.0 })
+        .grow(1.0)
+        .min_h(0.0);
+    // A native HTML message scrolls its own page. Plain text scrolls with the envelope.
+    let body = if html_request(state, &id).is_some() {
+        body
+    } else {
         super::parts::bare_scrollbar(
             k,
-            body.px(COMPOSE_SIDE)
-                .pt(10.0)
-                .pb(4.0)
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(rune::ScrollSpec {
-                    stick_bottom: false,
-                }),
-        )
-    } else {
-        super::parts::scrollbar(
-            k,
-            col()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(rune::ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(super::reader::column(body)),
+            body.scroll(rune::ScrollSpec {
+                stick_bottom: false,
+            }),
         )
     };
     let owner = state.mail.card.clone();
@@ -492,7 +477,7 @@ pub(crate) fn card(state: &State, k: &Kit) -> El {
         })
         .child(head(&view, k, &id))
         .child(body)
-        .children(foot(&view, k))
+        .children(foot(&view, k, width))
 }
 
 /// A drop opens the exact mailbox's draft. Sending and saving stay explicit actions.
@@ -901,7 +886,7 @@ fn head(s: &View<'_>, k: &Kit, id: &str) -> El {
     let name = island_name(s, id);
     let name = name.as_str();
     if !s.docked {
-        let bar = super::reader::bar("mail-widget-header");
+        let bar = super::reader::bar("mail-widget-header").px(CARD_SIDE);
         let bar = if composing(s) {
             let address = s
                 .mail
@@ -909,8 +894,7 @@ fn head(s: &View<'_>, k: &Kit, id: &str) -> El {
                 .and_then(|b| b.status.as_ref()?.address.as_deref())
                 .unwrap_or_default();
             let title = tr("写邮件");
-            bar.px(COMPOSE_SIDE)
-                .gap(10.0)
+            bar.gap(10.0)
                 .label(title.clone())
                 .child(
                     text(title)
@@ -1138,23 +1122,27 @@ fn panel_body(s: &View<'_>, k: &Kit) -> El {
 }
 
 /// Reading and composing both keep their actions outside the scroll viewport.
-fn foot(s: &View<'_>, k: &Kit) -> Option<El> {
+fn foot(s: &View<'_>, k: &Kit, width: f32) -> Option<El> {
     let b = s.mail.mailbox()?;
     if !signed_in(s) {
         return None;
     }
     let tools = if composing(s) {
-        return Some(compose_tools(s, k).px(COMPOSE_SIDE).pt(8.0).pb(14.0));
+        return Some(compose_tools(s, k).px(CARD_SIDE).pt(8.0).pb(14.0));
     } else if b.letter.is_some() {
-        letter_tools(s, k)
+        letter_tools(s, k, width - 2.0 * CARD_SIDE)
     } else {
         return None;
     };
     Some(
-        col()
-            .w_full()
-            .child(crate::theme::hairline(k))
-            .child(tools.w_full().pt(8.0).px(12.0).pb(12.0)),
+        col().w_full().child(crate::theme::hairline(k)).child(
+            col()
+                .w_full()
+                .px(CARD_SIDE)
+                .pt(8.0)
+                .pb(14.0)
+                .child(tools.w_full()),
+        ),
     )
 }
 
@@ -1451,6 +1439,15 @@ fn sign_in(s: &View<'_>, k: &Kit) -> El {
     super::divided(k, rows).gap(3.5)
 }
 
+fn address_label_width(k: &Kit, labels: [&str; 3]) -> f32 {
+    let face = crate::theme::font(k, 12.0, 500.0);
+    labels
+        .into_iter()
+        .map(|label| rune::text::measure(&tr(label), &[], face, None).0)
+        .fold(0.0, f32::max)
+        .ceil()
+}
+
 fn compose(s: &View<'_>, k: &Kit, body: El) -> El {
     let d = s.mail.compose().unwrap();
     let id = s.mail.current.clone().unwrap();
@@ -1504,12 +1501,7 @@ fn compose(s: &View<'_>, k: &Kit, body: El) -> El {
         );
     }
     // Include Cc while hidden so expanding it never shifts the input column.
-    let face = crate::theme::font(k, 12.0, 500.0);
-    let label_width = ["收件人", "抄送", "邮件主题"]
-        .into_iter()
-        .map(|label| rune::text::measure(&tr(label), &[], face, None).0)
-        .fold(0.0, f32::max)
-        .ceil();
+    let label_width = address_label_width(k, ["收件人", "抄送", "邮件主题"]);
     let field =
         |label: &str, input| super::reader::fact_with_width(k, label, input, label_width).py(3.0);
     let mut rows = vec![field("收件人", recipients)];
@@ -1877,7 +1869,7 @@ struct FootTool {
 fn foot_row(
     s: &View<'_>,
     k: &Kit,
-    key: &'static str,
+    width: f32,
     rest: Option<&'static str>,
     tools: Vec<FootTool>,
 ) -> El {
@@ -1886,13 +1878,15 @@ fn foot_row(
         .foot_hover
         .filter(|key| tools.iter().any(|t| t.key == *key && !t.disabled))
         .or(rest);
-    // Five keys leave the open one little room: closer together, it holds its words.
+    // Reserve the other icons before expanding the active label in this language.
     let gap = if tools.len() > 3 { 4.0 } else { 8.0 };
-    // The keys sit at the card's right edge; the open one is a third of the row at most.
+    let count = tools.len() as f32;
+    let icon_width = ((width + gap) / count - gap).min(32.0);
+    let available = (width - (count - 1.0) * (icon_width + gap)).min(190.0);
     // Clear `foot_hover` only when the pointer leaves the row so crossing the gap between
     // adjacent keys never snaps the default key back open and oscillates under the pointer.
     let mut row = row()
-        .key(key)
+        .key("mail-letter-footer")
         .w_full()
         .gap(gap)
         .center_y()
@@ -1911,13 +1905,18 @@ fn foot_row(
         action,
     } in tools
     {
-        let open = open == Some(key);
+        let active = open == Some(key);
         // One button open or closed: the glyph slides and the words fade inside it, rather
         // than a glyph key and a primary cross-fading their two glyphs over each other.
         let motion = rune::Spring::from_motion(0.42, 0.0);
         let words = tr(words);
+        let open = active && {
+            let font = crate::theme::font(k, 13.0, 600.0);
+            let label = rune::text::measure(&words, &[], font, None).0;
+            label + 16.0 + 6.0 + 2.0 * 12.0 <= available
+        };
         let button = crate::theme::Button::new(tr(aloud))
-            .variant(if open {
+            .variant(if active {
                 ButtonVariant::Submit
             } else {
                 ButtonVariant::Ghost
@@ -1959,10 +1958,12 @@ fn foot_row(
         let button = if open {
             button.grow(1.0).max_w(190.0)
         } else {
-            button.px(0.0).w(32.0)
+            button.px(0.0).w(icon_width)
         };
         let button = if let Some(tip) = help {
             button.help(tip)
+        } else if active && !open {
+            button.help(tr(aloud))
         } else {
             button
         };
@@ -3276,7 +3277,7 @@ pub(crate) fn drag_chip(s: &State, k: &Kit, width: f32) -> Option<[El; 2]> {
     ))
 }
 
-fn letter_tools(s: &View<'_>, k: &Kit) -> El {
+fn letter_tools(s: &View<'_>, k: &Kit, width: f32) -> El {
     let b = s.mail.mailbox().unwrap();
     let l = b.letter.as_ref().unwrap();
     let blocked = s.mail.busy || !s.ready || s.mail.session.is_none();
@@ -3412,7 +3413,7 @@ fn letter_tools(s: &View<'_>, k: &Kit) -> El {
     let keys = foot_row(
         s,
         k,
-        "mail-letter-footer",
+        width,
         (!elsewhere).then_some("mail-letter-reply"),
         tools,
     );
@@ -3471,7 +3472,7 @@ impl LetterTextCache {
         let has_quote = !quoted_raw.is_empty();
         let parsed = std::sync::Arc::new(CachedLetterBody {
             body: std::sync::Arc::from(shown),
-            plain: parse_letter_text(&plain_raw),
+            plain: parse_letter_text(plain_raw.trim_end_matches(['\r', '\n'])),
             has_quote,
             quoted: (show_quote && has_quote).then(|| parse_letter_text(&quoted_raw)),
         });
@@ -3580,9 +3581,13 @@ fn letter_group(k: &Kit, rows: Vec<El>, inline_html: bool, limit: f32) -> El {
     if inline_html {
         super::parts::bare_scrollbar(
             k,
-            group.max_h(limit).scroll(rune::ScrollSpec {
-                stick_bottom: false,
-            }),
+            group
+                .max_h(limit)
+                .min_h(44.0)
+                .shrink()
+                .scroll(rune::ScrollSpec {
+                    stick_bottom: false,
+                }),
         )
     } else {
         group
@@ -3623,13 +3628,16 @@ fn letter_heading(l: &Letter, language: &str, star: Option<El>, inline_html: boo
                     .children(star),
             ),
     ];
+    let label_width = address_label_width(k, ["发件人", "收件人", "抄送"]);
     for (key, label, address) in [
         ("mail-from", "发件人", l.from.clone().unwrap_or_default()),
         ("mail-to", "收件人", l.to.join(", ")),
         ("mail-cc", "抄送", l.cc.join(", ")),
     ] {
         if !address.trim().is_empty() {
-            rows.push(reader::fact(k, label, reader::value(k, address)).key(key));
+            rows.push(
+                reader::fact_with_width(k, label, reader::value(k, address), label_width).key(key),
+            );
         }
     }
     let fields = letter_group(k, rows, inline_html, 184.0).key("mail-envelope");
@@ -3640,30 +3648,51 @@ fn letter_heading(l: &Letter, language: &str, star: Option<El>, inline_html: boo
         .child(fields)
 }
 
+fn message_card(k: &Kit, mut content: El, truncated: bool) -> El {
+    if truncated {
+        content = content.child(note(tr("邮件正文过长，当前只显示部分内容。"), k));
+    }
+    // Clip the expanding quote to the moving face, leaving the card shadow outside it.
+    crate::theme::card(k).key("mail-letter").child(
+        content
+            .w_full()
+            .padding(10.0)
+            .gap(8.0)
+            .clip_rounded(crate::theme::radius::MD),
+    )
+}
+
 fn letter_text(
     l: &Letter,
-    shown: &str,
+    (shown, truncated): (&str, bool),
     expanded: bool,
     toggle: impl Fn(&mut State) + 'static,
     k: &Kit,
-) -> El {
+) -> Option<El> {
+    if shown.trim().is_empty() && !truncated {
+        return None;
+    }
     let parsed =
         LETTER_TEXT_CACHE.with(|cache| cache.borrow_mut().get_or_parse(&l.id, expanded, shown));
-    let mut letter = col()
-        .key("mail-letter")
-        .w_full()
-        .gap(8.0)
-        .child(render_parsed_letter_text(&parsed.plain, k, k.c.text_base));
+    let mut letter = col();
+    let has_plain = !parsed.plain.content.trim().is_empty();
+    if has_plain {
+        letter = letter.child(render_parsed_letter_text(&parsed.plain, k, k.c.text_base));
+    }
     if parsed.has_quote {
+        if has_plain {
+            letter = letter.child(crate::theme::hairline(k));
+        }
         letter = letter.child(
             super::quiet_disclosure(k, "mail-toggle-quote", tr("引用的原文"), expanded)
+                .px(0.0)
                 .on_press(toggle),
         );
         if let Some(quoted) = &parsed.quoted {
             letter = letter.child(render_parsed_letter_text(quoted, k, k.c.text_muted));
         }
     }
-    letter
+    Some(message_card(k, letter, truncated))
 }
 
 fn part_row(part: &Part, k: &Kit) -> El {
@@ -3677,9 +3706,9 @@ fn part_row(part: &Part, k: &Kit) -> El {
 
 /// A saved letter can be read without binding a view to the currently active mailbox.
 pub(super) fn chat_letter(l: &Letter, language: &str, expanded: bool, k: &Kit) -> El {
-    let mut body = letter_heading(l, language, None, false, k).child(letter_text(
+    let mut body = letter_heading(l, language, None, false, k).children(letter_text(
         l,
-        &l.text,
+        (&l.text, l.truncated),
         expanded,
         |s| {
             if let Some(p) = &mut s.source_preview {
@@ -3688,9 +3717,6 @@ pub(super) fn chat_letter(l: &Letter, language: &str, expanded: bool, k: &Kit) -
         },
         k,
     ));
-    if l.truncated {
-        body = body.child(note(tr("邮件正文过长，当前只显示部分内容。"), k));
-    }
     if !l.attachments.is_empty() {
         body = body.child(super::grouped(
             k,
@@ -3704,7 +3730,6 @@ fn letter(s: &View<'_>, k: &Kit) -> El {
     let b = s.mail.mailbox().unwrap();
     let l = b.letter.as_ref().unwrap();
     let blocked = s.mail.busy || !s.ready || s.mail.session.is_none();
-    let mut truncated = l.truncated;
     let star = (!b.pop()).then(|| {
         star_button(
             s,
@@ -3718,17 +3743,27 @@ fn letter(s: &View<'_>, k: &Kit) -> El {
     let inline_html = l.html && PAGES;
     let mut body = letter_heading(l, &s.language, star, inline_html, k);
     if inline_html {
-        body = body.grow(1.0).min_h(0.0).child(super::content::mail(
+        let page = col().grow(1.0).min_h(0.0).child(super::content::mail(
             s,
             k,
             s.mail.current.as_deref().unwrap(),
         ));
+        // Leave room for the native page, its optional selection row and the card insets.
+        let min_height = 100.0
+            + if s.selection_bar.is_empty() {
+                0.0
+            } else {
+                36.0
+            };
+        body = body.grow(1.0).min_h(0.0).child(
+            message_card(k, page, l.truncated)
+                .grow(1.0)
+                .min_h(min_height),
+        );
     } else {
-        let shown;
-        (shown, truncated) = l.shown_text(!PAGES);
-        body = body.child(letter_text(
+        body = body.children(letter_text(
             l,
-            shown,
+            l.shown_text(!PAGES),
             b.show_quote,
             s.action(|s: &mut State| {
                 if let Some(b) = s.mail.mailbox_mut() {
@@ -3737,9 +3772,6 @@ fn letter(s: &View<'_>, k: &Kit) -> El {
             }),
             k,
         ));
-    }
-    if truncated {
-        body = body.child(note(tr("邮件正文过长，当前只显示部分内容。"), k));
     }
     if !l.attachments.is_empty() {
         let rows = l

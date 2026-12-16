@@ -2077,7 +2077,7 @@ fn sheet_body(s: &State, k: &Kit, panel: &str, w: f32, viewport: f32, narrow: bo
     } else if panel == space::CARD {
         space::card(s, k)
     } else if panel == mail::CARD {
-        mail::card(s, k)
+        mail::card(s, k, w)
     } else if panel == connector_widget::pull::CARD {
         connector_widget::pull::card(s, k)
     } else if panel == connector_widget::notion::CARD {
